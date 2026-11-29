@@ -139,32 +139,56 @@ impl TrustStore {
     /// Load trusted devices from a legacy `.txt` path (or start empty if the file does not exist yet).
     /// If `path` is `None`, operates in-memory only (or delegates persistence to a YAML persist hook).
     pub fn load(path: Option<PathBuf>) -> Self {
-        let mut devices = Vec::new();
-        if let Some(ref p) = path {
-            match fs::read_to_string(p) {
-                Ok(content) => {
-                    devices = parse_trusted_file(&content);
-                    info!(
-                        "Loaded {} trusted device(s) from {}",
-                        devices.len(),
-                        p.display()
-                    );
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    debug!("Trusted devices file not found yet: {}", p.display());
-                }
+        match path {
+            Some(p) => match Self::try_load(p.clone()) {
+                Ok(store) => store,
                 Err(e) => {
                     warn!("Failed to read trusted devices file {}: {e}", p.display());
+                    Self {
+                        path: Some(p),
+                        legacy_file_persist: true,
+                        devices: Mutex::new(Vec::new()),
+                        save_lock: Mutex::new(()),
+                        persist_hook: Mutex::new(None),
+                    }
                 }
-            }
+            },
+            None => Self {
+                path: None,
+                legacy_file_persist: true,
+                devices: Mutex::new(Vec::new()),
+                save_lock: Mutex::new(()),
+                persist_hook: Mutex::new(None),
+            },
         }
-        Self {
-            path,
+    }
+
+    /// Strict variant of [`Self::load`] that surfaces I/O errors (such as Windows sharing
+    /// violations during concurrent atomic replacement) instead of falling back to an empty store.
+    pub fn try_load(path: PathBuf) -> std::io::Result<Self> {
+        let devices = match read_trusted_file_string(&path) {
+            Ok(content) => {
+                let parsed = parse_trusted_file(&content);
+                info!(
+                    "Loaded {} trusted device(s) from {}",
+                    parsed.len(),
+                    path.display()
+                );
+                parsed
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                debug!("Trusted devices file not found yet: {}", path.display());
+                Vec::new()
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(Self {
+            path: Some(path),
             legacy_file_persist: true,
             devices: Mutex::new(devices),
             save_lock: Mutex::new(()),
             persist_hook: Mutex::new(None),
-        }
+        })
     }
 
     /// Construct a `TrustStore` backed by `~/.config/idis.yaml` with pre-loaded devices.
@@ -494,6 +518,30 @@ fn parse_trusted_file(content: &str) -> Vec<TrustedDevice> {
         });
     }
     out
+}
+
+fn read_trusted_file_string(path: &Path) -> std::io::Result<String> {
+    #[cfg(windows)]
+    {
+        for attempt in 0..6u32 {
+            match fs::read_to_string(path) {
+                Ok(content) => return Ok(content),
+                Err(e)
+                    if attempt < 5
+                        && (e.kind() == std::io::ErrorKind::PermissionDenied
+                            || matches!(e.raw_os_error(), Some(5 | 32 | 33))) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        fs::read_to_string(path)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::read_to_string(path)
+    }
 }
 
 static TMP_SAVE_SEQ: AtomicU64 = AtomicU64::new(1);

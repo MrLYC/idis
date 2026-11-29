@@ -2148,12 +2148,23 @@ fn chaos_concurrent_atomic_persistence_and_truncation_recovery() {
         let rc = tsv_reads.clone();
         readers.push(thread::spawn(move || {
             while !d.load(Ordering::Acquire) {
-                let st = TrustStore::load(Some(tp.clone()));
-                assert!(
-                    st.is_trusted(Some(sentinel_fp)),
-                    "sentinel device missing in concurrent TrustStore reload"
-                );
-                rc.fetch_add(1, Ordering::Relaxed);
+                match TrustStore::try_load(tp.clone()) {
+                    Ok(st) => {
+                        assert!(
+                            st.is_trusted(Some(sentinel_fp)),
+                            "sentinel device missing in concurrent TrustStore reload"
+                        );
+                        rc.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        #[cfg(unix)]
+                        panic!("concurrent TrustStore reload failed on Unix: {e}");
+                        #[cfg(windows)]
+                        {
+                            let _ = e;
+                        }
+                    }
+                }
             }
         }));
     }
@@ -2167,6 +2178,10 @@ fn chaos_concurrent_atomic_persistence_and_truncation_recovery() {
     }
     assert!(yaml_reads.load(Ordering::Relaxed) > 0);
     assert!(tsv_reads.load(Ordering::Relaxed) > 0);
+    assert!(
+        TrustStore::load(Some(tsv_path.clone())).is_trusted(Some(sentinel_fp)),
+        "sentinel device must remain persisted after concurrent save storm"
+    );
 
     // Zero leftover `.tmp` files after concurrent save storm
     for entry in std::fs::read_dir(&dir).unwrap().flatten() {

@@ -1145,7 +1145,7 @@ tr:last-child td {
     <a class="brand" href="#top">
       <span class="brand-mark">id</span>
       <span>idis</span>
-      <span class="brand-ver">v0.3.9</span>
+      <span class="brand-ver">v0.3.10</span>
     </a>
     <nav class="nav-links" aria-label="章节导航">
       <a href="#workflow" data-nav="workflow">使用流程</a>
@@ -1280,7 +1280,7 @@ tr:last-child td {
       <div class="metric-label">弱网 5 档调速始终保持原始分辨率，零黑屏</div>
     </div>
     <div class="metric-card">
-      <div class="metric-val">149 + 5</div>
+      <div class="metric-val">151 + 5</div>
       <div class="metric-label">项跨平台自动质检与定期异常乱码轰炸演练</div>
     </div>
     <div class="metric-card">
@@ -1566,6 +1566,8 @@ tr:last-child td {
               <button type="button" class="chip" data-gest-act="input" aria-pressed="false">切换触控与只读</button>
               <button type="button" class="chip" data-gest-act="preset" aria-pressed="false">切换场景预设</button>
               <button type="button" class="chip" data-gest-act="hotkey" aria-pressed="false">发送自定义快捷键</button>
+              <button type="button" class="chip" data-gest-act="lockhost" aria-pressed="false">一键锁定电脑屏幕</button>
+              <button type="button" class="chip" data-gest-act="closeweb" aria-pressed="false">关闭网页分享</button>
               <button type="button" class="chip" data-gest-act="disconnect" aria-pressed="false">安全断开当前设备</button>
             </div>
           </div>
@@ -2080,14 +2082,14 @@ tr:last-child td {
                 <text x="270" y="180" text-anchor="middle" font-size="13" font-weight="700" fill="#15803D">31 项异常乱码轰炸与极端断网演练</text>
               </g>
               <!-- Layer 1 Base -->
-              <g class="pyr-layer selected" data-pyr="0" role="button" tabindex="0" aria-pressed="true" aria-label="查看底座层：118 项核心与流程测试及 5 组界面校验" style="cursor:pointer;">
+              <g class="pyr-layer selected" data-pyr="0" role="button" tabindex="0" aria-pressed="true" aria-label="查看底座层：120 项核心与流程测试及 5 组界面校验" style="cursor:pointer;">
                 <polygon id="pyr-poly-0" points="56,210 484,210 520,260 20,260" fill="#FFFFFF" stroke="#1C1917" stroke-width="2"/>
-                <text x="270" y="240" text-anchor="middle" font-size="13" font-weight="700" fill="#1C1917">118 项核心与流程测试 + 5 组界面校验</text>
+                <text x="270" y="240" text-anchor="middle" font-size="13" font-weight="700" fill="#1C1917">120 项核心与流程测试 + 5 组界面校验</text>
               </g>
             </svg>
           </div>
           <div class="status-box" id="pyr-detail" aria-live="polite">
-            <strong>底座 · 基础功能与完整流程：</strong>涵盖 90 项核心逻辑体检、25 项完整连接流程检验、3 项模拟器验证与 5 组界面按钮核验，每次更新都在 macOS、Linux、Windows 三端自动全量跑通。
+            <strong>底座 · 基础功能与完整流程：</strong>涵盖 90 项核心逻辑体检、27 项完整连接流程检验、3 项模拟器验证与 5 组界面按钮核验，每次更新都在 macOS、Linux、Windows 三端自动全量跑通。
           </div>
         </div>
 
@@ -2197,7 +2199,7 @@ tr:last-child td {
 <footer class="site-footer">
   <div class="container footer-inner">
     <div>
-      <strong style="font-size: 15px;">idis v0.3.9</strong>
+      <strong style="font-size: 15px;">idis v0.3.10</strong>
       <div style="font-size: 13.5px; color: var(--ink-secondary); margin-top: 4px;">
         免费开源，不收集上传任何隐私数据，默认仅限本机访问。
       </div>
@@ -3798,7 +3800,7 @@ tr:last-child td {
   // 9. Chapter 6: Testing Pyramid & Chaos Fault Injector
   // =========================================================================
   var pyrDetails = [
-    "<strong>底座 · 基础功能与完整流程：</strong>涵盖 90 项核心逻辑体检、25 项完整连接流程检验、3 项模拟器验证与 5 组界面按钮核验，每次更新都在 macOS、Linux、Windows 三端自动全量跑通。",
+    "<strong>底座 · 基础功能与完整流程：</strong>涵盖 90 项核心逻辑体检、27 项完整连接流程检验、3 项模拟器验证与 5 组界面按钮核验，每次更新都在 macOS、Linux、Windows 三端自动全量跑通。",
     "<strong>中层 · 31 项异常乱码轰炸与极端断网演练：</strong>专门向系统投喂残缺乱码、模拟极端弱网并反复执行 19 种突然拔线与强退故障，每次代码更新几秒内全部重跑一遍。",
     "<strong>高层 · 仿真设备与真实画面播放检验：</strong>用仿真平板与浏览器批量检验横竖屏旋转、弱网波动、多人接力切换，并确认收到的视频画面每一帧都能清晰播出来。",
     "<strong>塔尖 · 数学全路径穷举与定期轰炸：</strong>用 3 套数学模型穷举所有极端并发组合，再配合每两周自动运行的 5 组高强度乱码轰炸测试，持续挖掘隐蔽边界隐患。"
@@ -4347,6 +4349,20 @@ tr:last-child td {
       tone: "ok",
       title: "已向主机发送自定义组合键",
       desc: "支持在管理页为任意热区绑定常用组合键，例如锁屏、切换桌面空间或静音麦，一滑即达。"
+    },
+    lockhost: {
+      short: "锁屏",
+      label: "一键锁定电脑屏幕",
+      tone: "warn",
+      title: "已瞬间锁定主机电脑屏幕",
+      desc: "离开工位时在平板边缘轻滑一下即可直接锁定主机屏幕并联动副屏隐私保护，只读模式下也可用。"
+    },
+    closeweb: {
+      short: "关分享",
+      label: "关闭网页分享",
+      tone: "danger",
+      title: "已彻底关闭网页扩展屏分享",
+      desc: "一键清空观看口令、断开全部网页观看端并立刻关闭局域网观看入口，彻底收起分享通道。"
     },
     disconnect: {
       short: "断开",

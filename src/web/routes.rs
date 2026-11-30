@@ -35,6 +35,12 @@ struct KickViewerReq {
 }
 
 #[derive(Deserialize)]
+struct SetViewerControlReq {
+    id: u64,
+    grant: bool,
+}
+
+#[derive(Deserialize)]
 struct DecidePendingReq {
     id: u64,
     decision: String,
@@ -141,6 +147,7 @@ struct UpdateSettingsReq {
     web_hidpi: Option<u32>,
     web_max_pixel_edge: Option<u32>,
     reset_web_video: Option<bool>,
+    ipad_screen_mode: Option<crate::config::IpadScreenMode>,
     web_independent_screen: Option<bool>,
     web_screen_mode: Option<WebScreenMode>,
     web_require_approval: Option<bool>,
@@ -149,6 +156,8 @@ struct UpdateSettingsReq {
     lock_action_web: Option<LockAction>,
     lock_delay_secs: Option<u64>,
     port_idle_close_secs: Option<u64>,
+    trust_ttl_hours: Option<u64>,
+    trust_cleanup_mins: Option<u64>,
     wifi_enabled: Option<bool>,
     p2p_relay_enabled: Option<bool>,
     low_power: Option<bool>,
@@ -189,13 +198,14 @@ pub(super) fn handle_connection(
         .filter(|s| s.len() >= 16 && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
     let (viewer_id, vid_set_cookie) = match existing_vid {
         Some(v) => (v.to_string(), None),
-        None => {
+        None if scope == ListenerScope::Viewer => {
             let v = generate_random_hex(16);
             let hdr = format!(
                 "Set-Cookie: idis_vid={v}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000"
             );
             (v, Some(hdr))
         }
+        None => (String::new(), None),
     };
     let viewer_label = parse_web_client_label(
         req.headers
@@ -416,7 +426,13 @@ pub(super) fn handle_connection(
                 // Refresh OS lock state on demand (without cutting active sessions' grace windows)
                 // so a viewer recovering after zero-wakeup idle standby sees the live unlock state
                 // instead of a stale `host_lock_disconnect_blocked: true` lockout (Iter-6 P1-C1).
-                state.registry.refresh_host_lock_state_now(false);
+                // On the Admin port, dispatch transitions asynchronously so FFmpeg restarts never
+                // stall admin HTTP requests.
+                if scope == ListenerScope::Viewer {
+                    state.registry.refresh_host_lock_state_now(false);
+                } else {
+                    state.trigger_async_lock_refresh();
+                }
                 body["total_screen_connections"] =
                     serde_json::json!(state.registry.total_screen_connections());
                 body["max_extended_screens"] =
@@ -904,6 +920,10 @@ pub(super) fn handle_connection(
                     }),
                 );
             }
+            // Trigger unified trusted-device refresh on every Web viewer stream connection.
+            if !is_preview && !viewer_fp.is_empty() {
+                let _ = state.registry.refresh_trusted_devices(Some(&viewer_fp));
+            }
             let ws_auth = if is_admin {
                 if loopback_auto_admin {
                     WsAuth::LoopbackAdmin
@@ -1031,6 +1051,17 @@ pub(super) fn handle_connection(
                 );
             }
             handle_admin_viewer_set_screen(&mut stream, peer, &state, &req.body)
+        }
+        ("POST", "/api/admin/viewers/control") => {
+            if !is_admin {
+                return send_json(
+                    &mut stream,
+                    "401 Unauthorized",
+                    &[],
+                    &serde_json::json!({ "error": "unauthorized" }),
+                );
+            }
+            handle_admin_viewer_set_control(&mut stream, peer, &state, &req.body)
         }
         ("POST", "/api/admin/pending/decide") => {
             if !is_admin {
@@ -1434,7 +1465,7 @@ pub(super) fn handle_connection(
 }
 
 fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
-    state.registry.refresh_host_lock_state_now(false);
+    state.trigger_async_lock_refresh();
     let cfg = state.registry.config();
     let host = state.registry.host_info();
     let video = state.registry.video_settings();
@@ -1453,12 +1484,10 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
     let web_viewer_idle_remaining_secs = state.viewer_remaining_idle_close().map(|d| d.as_secs());
     let wifi_qr_svg = conn
         .primary_wifi_endpoint()
-        .and_then(|s| crate::qr::QrCode::encode(s).ok())
-        .map(|q| q.to_svg());
+        .and_then(|s| state.cached_qr_svg(s));
     let web_viewer_qr_svg = conn
         .primary_web_viewer_url()
-        .and_then(|s| crate::qr::QrCode::encode(s).ok())
-        .map(|q| q.to_svg());
+        .and_then(|s| state.cached_qr_svg(s));
     let (web_viewer_token_urls, web_viewer_token_qr_svg) = if let Some(ref vt) = view_token_opt {
         let encoded = percent_encode_query_val(vt);
         let urls: Vec<String> = conn
@@ -1466,10 +1495,7 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
             .iter()
             .map(|u| format!("{u}?token={encoded}"))
             .collect();
-        let qr = urls
-            .first()
-            .and_then(|u| crate::qr::QrCode::encode(u).ok())
-            .map(|q| q.to_svg());
+        let qr = urls.first().and_then(|u| state.cached_qr_svg(u));
         (urls, qr)
     } else {
         (Vec::new(), None)
@@ -1490,6 +1516,8 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
                 "connected_secs": v.connected_secs,
                 "target_screen": v.target_screen,
                 "screen_label": v.screen_label,
+                "can_control": v.can_control,
+                "is_preview_only": v.is_preview_only,
                 "p2p_role": p2p_snap.p2p_role,
                 "p2p_parent_id": p2p_snap.p2p_parent_id,
                 "p2p_children": p2p_snap.p2p_children,
@@ -1518,7 +1546,7 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
         "debug_logging_enabled": crate::debug_trace::is_debug_logging_enabled(),
         "debug_trace_active": crate::debug_trace::is_enabled(),
         "version": env!("CARGO_PKG_VERSION"),
-        "mode": format!("{:?}", cfg.mode),
+        "mode": format!("{:?}", state.registry.effective_ipad_capture_mode()),
         "fps": video.fps,
         "bitrate_mbps": video.bitrate_mbps,
         "wifi": wifi_addrs.is_some(),
@@ -1569,6 +1597,8 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
         "last_gesture": state.registry.last_gesture(),
         "wifi_enabled": wifi_addrs.is_some(),
         "port_idle_close_secs": state.registry.port_idle_close_secs(),
+        "trust_ttl_hours": state.registry.trust_ttl_hours(),
+        "trust_cleanup_mins": state.registry.trust_cleanup_mins(),
         "max_extended_screens": state.registry.max_extended_screens(),
         "active_extended_screens": state.registry.active_extended_screens(),
         "max_web_viewers": state.registry.max_web_viewers(),
@@ -1581,6 +1611,7 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
         "view_token_enabled": view_token_enabled,
         "view_token": view_token_opt,
         "web_independent_screen": state.registry.is_web_independent_screen(),
+        "ipad_screen_mode": state.registry.ipad_screen_mode(),
         "web_screen_mode": state.registry.web_screen_mode(),
         "web_require_approval": state.registry.is_web_require_approval(),
         "lock_action": state.registry.lock_action_ipad(),
@@ -1597,7 +1628,7 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
         "ffmpeg_path": state.registry.ffmpeg_path(),
     });
     let cli_config_json = serde_json::json!({
-        "mode": format!("{:?}", cfg.mode).to_lowercase(),
+        "mode": format!("{:?}", state.registry.effective_ipad_capture_mode()).to_lowercase(),
         "wifi": wifi_addrs.is_some(),
         "no_usb": cfg.no_usb,
         "no_bonjour": cfg.no_bonjour,
@@ -1611,6 +1642,8 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
         "half_fps_when_unfocused": video.half_fps_when_unfocused,
         "web_screen_mode": state.registry.web_screen_mode(),
         "web_require_approval": state.registry.is_web_require_approval(),
+        "trust_ttl_hours": state.registry.trust_ttl_hours(),
+        "trust_cleanup_mins": state.registry.trust_cleanup_mins(),
         "ping_timeout_secs": cfg.ping_timeout_secs,
         "idle_exit_secs": cfg.idle_exit_secs,
         "port_idle_close_secs": state.registry.port_idle_close_secs(),
@@ -1635,6 +1668,21 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
         "ffmpeg_path": state.registry.ffmpeg_path(),
         "has_explicit_admin_token": state.admin_token_explicit,
     });
+    let trust_ttl_secs = state.registry.trust_ttl_secs();
+    let trusted_devices_json: Vec<serde_json::Value> = state
+        .registry
+        .trust_store()
+        .list()
+        .into_iter()
+        .map(|d| {
+            let expires_at = d.expires_at(trust_ttl_secs);
+            let mut v = serde_json::to_value(&d).unwrap_or_default();
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("expires_at".to_string(), serde_json::json!(expires_at));
+            }
+            v
+        })
+        .collect();
     send_json(
         stream,
         "200 OK",
@@ -1651,7 +1699,7 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
             "sessions": state.registry.list_sessions(),
             "web_viewers": web_viewers,
             "pending_approvals": state.list_pending_approvals(),
-            "trusted_devices": state.registry.trust_store().list(),
+            "trusted_devices": trusted_devices_json,
             "active_preset": active_preset,
             "presets": custom_presets,
             "builtin_presets": crate::user_config::ConfigPreset::builtin_presets(),
@@ -1747,6 +1795,9 @@ fn handle_admin_settings(
             );
         }
     }
+    if let Some(imode) = payload.ipad_screen_mode {
+        state.registry.set_ipad_screen_mode(imode);
+    }
     if let Some(cc) = payload.client_cursor {
         state.registry.set_client_cursor(cc);
     }
@@ -1813,6 +1864,12 @@ fn handle_admin_settings(
     }
     if let Some(secs) = payload.port_idle_close_secs {
         state.registry.set_port_idle_close_secs(secs);
+    }
+    if let Some(hours) = payload.trust_ttl_hours {
+        state.registry.set_trust_ttl_hours(hours);
+    }
+    if let Some(mins) = payload.trust_cleanup_mins {
+        state.registry.set_trust_cleanup_mins(mins);
     }
     if let Some(wifi_en) = payload.wifi_enabled {
         if wifi_en {
@@ -1962,9 +2019,12 @@ fn handle_admin_settings(
             "web_viewer_listening": viewer_addr.is_some(),
             "wifi_enabled": state.effective_wifi_addrs().is_some(),
             "port_idle_close_secs": state.registry.port_idle_close_secs(),
+            "trust_ttl_hours": state.registry.trust_ttl_hours(),
+            "trust_cleanup_mins": state.registry.trust_cleanup_mins(),
             "max_extended_screens": state.registry.max_extended_screens(),
             "max_web_viewers": state.registry.max_web_viewers(),
             "client_cursor": state.registry.is_client_cursor(),
+            "ipad_screen_mode": state.registry.ipad_screen_mode(),
             "web_independent_screen": state.registry.is_web_independent_screen(),
             "web_screen_mode": state.registry.web_screen_mode(),
             "web_require_approval": state.registry.is_web_require_approval(),
@@ -2049,13 +2109,13 @@ fn handle_admin_debug_bundle(stream: &mut TcpStream, state: &WebState) -> Result
             })
         })
         .collect();
-    let bundle = crate::debug_trace::sanitize_json_value(serde_json::json!({
+    let bundle = crate::debug_trace::sanitize_bundle_json(serde_json::json!({
         "schema_version": 1,
         "generated_unix_secs": unix_now_secs(),
         "version": env!("CARGO_PKG_VERSION"),
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
-        "mode": format!("{:?}", cfg.mode),
+        "mode": format!("{:?}", state.registry.effective_ipad_capture_mode()),
         "all_intra": cfg.all_intra,
         "uptime_secs": state.started_at.elapsed().as_secs(),
         "debug_enabled": crate::debug_trace::is_enabled(),
@@ -2530,6 +2590,50 @@ fn handle_admin_viewer_set_screen(
                     "ok": true,
                     "target_screen": applied,
                     "screen_label": state.registry.describe_target_screen(applied.as_deref()),
+                    "web_viewers": state.registry.list_web_viewers(),
+                }),
+            )
+        }
+        Err(e) => send_json(
+            stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": format!("{e:#}") }),
+        ),
+    }
+}
+
+fn handle_admin_viewer_set_control(
+    stream: &mut TcpStream,
+    peer: SocketAddr,
+    state: &WebState,
+    body: &[u8],
+) -> Result<()> {
+    let Ok(payload) = serde_json::from_slice::<SetViewerControlReq>(body) else {
+        return send_json(
+            stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": "invalid json" }),
+        );
+    };
+    match state
+        .registry
+        .set_web_viewer_control(payload.id, payload.grant)
+    {
+        Ok(granted) => {
+            info!(
+                "[web {peer}] Admin set viewer #{} remote control -> {}",
+                payload.id, granted
+            );
+            send_json(
+                stream,
+                "200 OK",
+                &[],
+                &serde_json::json!({
+                    "ok": true,
+                    "granted": granted,
+                    "web_controller_id": state.registry.web_controller_id(),
                     "web_viewers": state.registry.list_web_viewers(),
                 }),
             )

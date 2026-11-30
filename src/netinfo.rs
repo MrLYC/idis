@@ -171,15 +171,18 @@ pub fn detect_lan_ipv4s() -> Vec<String> {
             ips.push(*ip);
         }
     }
-    // Fall back to remaining probed/virtual IPs only if still useful (e.g. Tailscale/VPN when no LAN exists).
-    for ip in probed {
-        if !ips.contains(&ip) {
-            ips.push(ip);
+    // Fall back to remaining probed/virtual IPs ONLY when no physical LAN interface was found
+    // (prevents unreachable Docker/WSL/Hyper-V virtual bridges from polluting LAN QR codes & URLs).
+    if ips.is_empty() {
+        for ip in probed {
+            if !ips.contains(&ip) {
+                ips.push(ip);
+            }
         }
-    }
-    for (ip, _) in iface_entries {
-        if is_usable_lan_ipv4(ip) && !ips.contains(&ip) {
-            ips.push(ip);
+        for (ip, _) in iface_entries {
+            if is_usable_lan_ipv4(ip) && !ips.contains(&ip) {
+                ips.push(ip);
+            }
         }
     }
 

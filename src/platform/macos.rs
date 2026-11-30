@@ -504,6 +504,9 @@ impl CaptureHandle for MacCaptureHandle {
                 };
                 unsafe { id_macos_inject_mouse(self.ptr, vw, vh, kind, x, y) };
             }
+            InputEvent::MouseMoved { x, y } => {
+                unsafe { id_macos_inject_mouse(self.ptr, vw, vh, 6, x, y) };
+            }
             InputEvent::MouseDragged { x, y } => {
                 unsafe { id_macos_inject_mouse(self.ptr, vw, vh, 1, x, y) };
             }

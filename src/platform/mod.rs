@@ -394,6 +394,10 @@ pub struct CaptureParams {
     /// When `true`, force every frame to be an IDR keyframe; when `false` (default), use IPPP
     /// temporal compression with on-demand keyframes (cuts bandwidth/power 60-80%).
     pub all_intra: bool,
+    /// When `true`, construct the capture handle in a paused state without probing hardware
+    /// capture or spawning external encoder subprocesses until `set_paused(false)` is called
+    /// (prevents lock-screen probe failures and spawn-then-pause races on Windows).
+    pub start_paused: bool,
 }
 
 /// Active headless/standalone virtual display handle (zero video capture or encoding overhead).
@@ -495,6 +499,16 @@ pub trait CaptureHandle: Send {
         Some(png)
     }
     fn stop(&mut self);
+
+    /// Human-readable active capture/encoder label for diagnostics (e.g. `"DXGI ddagrab / libx264"`).
+    fn backend_label(&self) -> Option<String> {
+        None
+    }
+
+    /// Most recent runtime capture/encoder error captured asynchronously (e.g. FFmpeg stderr).
+    fn last_runtime_error(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Active Bonjour/mDNS publisher handle. Dropping unpublishes services.

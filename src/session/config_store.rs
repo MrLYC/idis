@@ -154,8 +154,11 @@ impl SessionRegistry {
             lock_delay_secs: self.lock_delay_secs(),
             port_idle_close_secs: self.port_idle_close_secs(),
             web_independent_screen: self.is_web_independent_screen(),
+            ipad_screen_mode: self.ipad_screen_mode(),
             web_screen_mode: self.web_screen_mode(),
             web_require_approval: self.is_web_require_approval(),
+            trust_ttl_hours: self.trust_ttl_hours(),
+            trust_cleanup_mins: self.trust_cleanup_mins(),
             p2p_relay_enabled: self.is_p2p_relay_enabled(),
             ipad: IpadConfigSection {
                 width: v.width,
@@ -411,6 +414,8 @@ impl SessionRegistry {
         *self.polling.lock().unwrap() = eff_cfg.polling.clone();
         *self.active_preset.lock().unwrap() = eff_cfg.active_preset.clone();
         *self.presets.lock().unwrap() = eff_cfg.presets.clone();
+        self.ipad_screen_mode
+            .store(eff_cfg.ipad_screen_mode.as_u8(), Ordering::Release);
         *self.gestures.lock().unwrap() = eff_cfg.gestures.clone();
         *self.ffmpeg_path.lock().unwrap() = if eff_cfg.ffmpeg_path.is_empty() {
             "ffmpeg".to_string()
@@ -439,6 +444,10 @@ impl SessionRegistry {
             .store(eff_cfg.lock_delay_secs.min(3600), Ordering::Release);
         self.port_idle_close_secs
             .store(eff_cfg.port_idle_close_secs.min(86_400), Ordering::Release);
+        self.trust_ttl_hours
+            .store(eff_cfg.trust_ttl_hours.min(8_760), Ordering::Release);
+        self.trust_cleanup_mins
+            .store(eff_cfg.trust_cleanup_mins.min(10_080), Ordering::Release);
         self.notify_lifecycle_wakeup();
         self.refresh_lock_policy_if_locked();
         let _ = self.set_web_screen_mode_inner(eff_cfg.web_screen_mode, false);
@@ -1397,6 +1406,7 @@ impl SessionRegistry {
             info!("Runtime setting updated: low_power={enabled}");
         }
         if enabled {
+            self.revoke_web_controller("low_power_enabled");
             // Low-power basic mode: trusted devices only (cancel any pending approvals),
             // disable Web viewing & P2P, drop stream to 4M/15fps eco 1x, and switch active polling
             // intervals to low-power defaults without clobbering saved YAML baseline preferences.
@@ -1552,6 +1562,33 @@ impl SessionRegistry {
         Ok(effective)
     }
 
+    pub fn ipad_screen_mode(&self) -> crate::config::IpadScreenMode {
+        crate::config::IpadScreenMode::from_u8(self.ipad_screen_mode.load(Ordering::Acquire))
+    }
+
+    /// Effective capture mode used for iPad sessions (honors explicit CLI `--mode mirror`,
+    /// otherwise maps `ipad_screen_mode` to `Extend` or `Main`).
+    pub fn effective_ipad_capture_mode(&self) -> crate::config::CaptureMode {
+        if self.config.mode == crate::config::CaptureMode::Mirror {
+            crate::config::CaptureMode::Mirror
+        } else {
+            match self.ipad_screen_mode() {
+                crate::config::IpadScreenMode::Extend => crate::config::CaptureMode::Extend,
+                crate::config::IpadScreenMode::Main => crate::config::CaptureMode::Main,
+            }
+        }
+    }
+
+    pub fn set_ipad_screen_mode(&self, mode: crate::config::IpadScreenMode) {
+        let prev = crate::config::IpadScreenMode::from_u8(
+            self.ipad_screen_mode.swap(mode.as_u8(), Ordering::AcqRel),
+        );
+        self.persist_config_patch(|c| c.ipad_screen_mode = mode);
+        if prev != mode {
+            info!("Runtime setting updated: ipad_screen_mode={:?}", mode);
+        }
+    }
+
     pub fn set_input_allowed(&self, allowed: bool) {
         let prev = self.allow_input.swap(allowed, Ordering::AcqRel);
         info!("Runtime setting updated: allow_input={allowed}");
@@ -1559,6 +1596,7 @@ impl SessionRegistry {
             self.persist_config_patch(|c| c.allow_input = allowed);
             if !allowed {
                 self.release_all_stuck_mouse_buttons();
+                self.revoke_web_controller("allow_input_disabled");
             }
         }
         let caps = self.backend.capabilities();

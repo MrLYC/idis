@@ -1,6 +1,6 @@
 use super::flow_control::FlowControl;
 use super::{ClientSession, ConfirmDecision, PendingDevice, SessionRegistry, VideoSettings};
-use crate::config::QualityPreset;
+use crate::config::{LockAction, QualityPreset};
 use crate::platform::compute_integer_scaled_logical;
 use crate::protocol::keyed_archive::{now_apple_secs, ArchivedValue};
 use crate::protocol::messages::{
@@ -546,6 +546,7 @@ impl SessionRegistry {
         is_usb: bool,
         hs: &ClientHandshake,
     ) -> bool {
+        let (is_trusted_valid, _) = self.refresh_trusted_devices(Some(fingerprint));
         if self.config.auto_accept {
             crate::debug_trace::record(
                 "auth",
@@ -584,7 +585,7 @@ impl SessionRegistry {
             );
             return true;
         }
-        if self.trust_store.is_trusted(Some(fingerprint)) {
+        if is_trusted_valid {
             info!(
                 "[{key}] Trusted device recognized by fingerprint (name={:?}, fp={fingerprint})",
                 hs.name
@@ -983,7 +984,7 @@ impl SessionRegistry {
             &sys.os_version,
             sys.physical_memory,
             sys.cpu_count,
-            self.config.mode.legacy_type_capture(),
+            self.effective_ipad_capture_mode().legacy_type_capture(),
             hs.data_protocol_version,
         );
         tel_writer.send_frame(&ac_pkt.encode()?)?;
@@ -1357,7 +1358,11 @@ impl SessionRegistry {
         if let Ok(mut g) = self.standalone_web_resume_after.lock() {
             *g = None;
         }
-        if self.is_host_lock_paused_web() || self.is_web_lock_disconnect_blocking() {
+        if self.is_host_lock_paused_web()
+            || self.is_web_lock_disconnect_blocking()
+            || (self.is_host_screen_locked()
+                && (self.lock_action_web() != LockAction::Keep || cfg!(target_os = "windows")))
+        {
             return;
         }
         let screen_mode = self.web_screen_mode();

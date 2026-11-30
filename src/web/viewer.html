@@ -322,10 +322,18 @@
           <span class="badge info" id="streamStatus">未连接</span>
           <span class="badge info hidden" id="streamSourceBadge"></span>
           <span class="badge ok hidden" id="streamP2pBadge"></span>
-          <span class="badge info" title="网页观看端为只读模式，支持滚轮/双指缩放和拖拽浏览">只读 · 滚轮/双指缩放 · 拖拽</span>
+          <span class="badge info" id="controlModeBadge" title="网页观看端默认为只读模式；管理员授予主控后可直接操作键鼠">只读 · 滚轮/双指缩放 · 拖拽</span>
           <span id="streamMeta" style="color:var(--muted);font-size:12px"></span>
         </div>
         <div class="row">
+          <button class="hidden" id="btnToggleControlPause" onclick="toggleRemoteControlActive()">暂停控制</button>
+          <span class="row hidden" id="controlQuickKeys" style="gap:4px">
+            <button type="button" onclick="sendQuickKeySpecial(0x35)" title="发送 Esc">Esc</button>
+            <button type="button" onclick="sendQuickKeySpecial(0x30)" title="发送 Tab">Tab</button>
+            <button type="button" onclick="sendQuickKeySpecial(0x33)" title="发送退格">⌫</button>
+            <button type="button" onclick="sendQuickKeySpecial(0x24)" title="发送回车">⏎</button>
+            <input id="remoteTextInput" type="text" placeholder="输入中文/文本后回车发送" style="width:170px;padding:4px 8px;font-size:12px" onkeydown="if(event.key==='Enter'&&!event.isComposing){event.preventDefault();sendRemoteTextInput();}">
+          </span>
           <button class="hidden" id="btnToggleWebIndepView" onclick="toggleWebIndependentScreen()">切换为独立网页副屏</button>
           <span class="zoom-group" title="缩放画面（支持鼠标滚轮、触控板/双指捏合，放大后可拖拽，按 0 重置）">
             <button onclick="stepViewZoom(-0.25)">−</button>
@@ -373,6 +381,10 @@ let lastWebIndependent = false;
 let lastWebScreenMode = 'follow_ipad';
 let supportsWebIndependent = false;
 let viewerApprovalInFlight = false;
+let remoteControlGranted = false;
+let remoteControlActive = false;
+let ctrlPointerDown = false;
+let ctrlLastMoveSentAt = 0;
 let viewerApprovalDenied = false;
 let viewerApprovalAbort = null;
 let ws = null;
@@ -1573,6 +1585,18 @@ function startStream() {
       can_relay: relayPrio > 0,
       relay_priority: relayPrio,
     });
+    // If the viewer tab was backgrounded while waiting for Admin approval, schedule the standard
+    // 3s hidden-tab pause so the host doesn't stream 1080p into an invisible tab indefinitely.
+    if (document.hidden) {
+      if (tabHidePauseTimer) clearTimeout(tabHidePauseTimer);
+      tabHidePauseTimer = setTimeout(() => {
+        tabHidePauseTimer = null;
+        if (document.hidden && ws === myWs && myWs.readyState === WebSocket.OPEN && p2pChildren.size === 0) {
+          tabVisibilitySentHidden = true;
+          sendWsJson({ type: 'viewer_visibility', visible: false });
+        }
+      }, 3000);
+    }
     if (wsWatchdogTimer) clearInterval(wsWatchdogTimer);
     wsWatchdogTimer = setInterval(() => {
       if (ws !== myWs || document.hidden) return;
@@ -1642,6 +1666,25 @@ function startStream() {
           handleP2pSignal(meta.from, meta.signal);
           return;
         }
+        if (meta.type === 'control_state') {
+          const prevGranted = remoteControlGranted;
+          remoteControlGranted = !!meta.granted;
+          if (remoteControlGranted) {
+            remoteControlActive = true;
+            if (!prevGranted) {
+              resetViewZoom();
+              showToast('管理员已授予临时主控权：现在可直接操作鼠标与键盘', 'ok');
+            }
+          } else {
+            remoteControlActive = false;
+            ctrlPointerDown = false;
+            if (prevGranted) {
+              showToast('主控权已收回，已切回只读观看模式', 'warn');
+            }
+          }
+          updateControlUi();
+          return;
+        }
         if (meta.type === 'host_lock') {
           p2pHostLocked = !!meta.locked;
           mseAwaitingIdr = true;
@@ -1690,6 +1733,11 @@ function startStream() {
       if (streamGen !== myGen) return;
       if (r.ok && (!r.data.viewer_logged_in || (r.data.web_require_approval && r.data.viewer_approved === false))) {
         manualReconnectRequired = false;
+        // When revoked by the admin while streaming, do NOT immediately re-enqueue a new pending
+        // approval loop — require explicit user click on "重新申请审批".
+        if (r.data.web_require_approval && r.data.viewer_approved === false) {
+          viewerApprovalDenied = true;
+        }
         checkAuth();
         return;
       }
@@ -1753,6 +1801,10 @@ function startStream() {
 function stopStream(preserveMseCounter = false) {
   streamGen++;
   teardownP2p();
+  remoteControlGranted = false;
+  remoteControlActive = false;
+  ctrlPointerDown = false;
+  updateControlUi();
   setStreamSourceBadge('', null);
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   if (tabHidePauseTimer) { clearTimeout(tabHidePauseTimer); tabHidePauseTimer = null; }
@@ -1823,6 +1875,103 @@ let touchPrevY = 0;
 let pinchPrevDist = 0;
 let pinchPrevMidX = 0;
 let pinchPrevMidY = 0;
+
+function isRemoteControlActive() {
+  return !!(remoteControlGranted && remoteControlActive && ws && ws.readyState === WebSocket.OPEN);
+}
+
+function updateControlUi() {
+  const badge = document.getElementById('controlModeBadge');
+  const btnPause = document.getElementById('btnToggleControlPause');
+  const quick = document.getElementById('controlQuickKeys');
+  const stage = document.getElementById('viewerStage');
+  if (remoteControlGranted) {
+    if (btnPause) {
+      btnPause.classList.remove('hidden');
+      btnPause.textContent = remoteControlActive ? '暂停控制(缩放)' : '继续主控';
+    }
+    if (quick) quick.classList.toggle('hidden', !remoteControlActive);
+    if (badge) {
+      badge.className = remoteControlActive ? 'badge ok' : 'badge warn';
+      badge.textContent = remoteControlActive ? '主控中 · 可操作键鼠' : '主控已暂停 · 缩放浏览';
+    }
+    if (stage) stage.style.cursor = remoteControlActive ? 'default' : '';
+  } else {
+    if (btnPause) btnPause.classList.add('hidden');
+    if (quick) quick.classList.add('hidden');
+    if (badge) {
+      badge.className = 'badge info';
+      badge.textContent = '只读 · 滚轮/双指缩放 · 拖拽';
+    }
+    if (stage) stage.style.cursor = '';
+  }
+}
+
+function toggleRemoteControlActive() {
+  if (!remoteControlGranted) return;
+  remoteControlActive = !remoteControlActive;
+  if (remoteControlActive) {
+    resetViewZoom();
+  } else if (ctrlPointerDown) {
+    ctrlPointerDown = false;
+    sendWsJson({ type: 'input', kind: 'up', x: 0.5, y: 0.5 });
+  }
+  updateControlUi();
+}
+
+function sendQuickKeySpecial(keyCode) {
+  if (!isRemoteControlActive()) return;
+  sendWsJson({ type: 'input', kind: 'key_special', key_code: keyCode });
+}
+
+function sendRemoteTextInput() {
+  if (!isRemoteControlActive()) return;
+  const el = document.getElementById('remoteTextInput');
+  if (!el) return;
+  const txt = el.value;
+  if (!txt) return;
+  sendWsJson({ type: 'input', kind: 'key_text', text: txt.slice(0, 64) });
+  el.value = '';
+}
+
+function clientToNormalizedVideo(clientX, clientY, clampOutside) {
+  const stage = document.getElementById('viewerStage');
+  const video = document.getElementById('screenVideo');
+  if (!stage || !video) return null;
+  const rect = stage.getBoundingClientRect();
+  const rendered = getRenderedVideoSize(stage, video);
+  const rw = rendered.w * viewScale;
+  const rh = rendered.h * viewScale;
+  if (rw <= 1 || rh <= 1) return null;
+  const left = rect.left + rect.width / 2 + viewTx - rw / 2;
+  const top = rect.top + rect.height / 2 + viewTy - rh / 2;
+  const nx = (clientX - left) / rw;
+  const ny = (clientY - top) / rh;
+  if (!clampOutside && (nx < 0 || nx > 1 || ny < 0 || ny > 1)) return null;
+  return {
+    x: Math.max(0, Math.min(1, nx)),
+    y: Math.max(0, Math.min(1, ny)),
+  };
+}
+
+function mapBrowserSpecialKeyCode(key) {
+  switch (key) {
+    case 'Backspace': return 0x33;
+    case 'Enter': return 0x24;
+    case 'Tab': return 0x30;
+    case 'Escape': return 0x35;
+    case 'Delete': return 0x75;
+    case 'ArrowUp': return 0x7E;
+    case 'ArrowDown': return 0x7D;
+    case 'ArrowLeft': return 0x7B;
+    case 'ArrowRight': return 0x7C;
+    case 'Home': return 0x73;
+    case 'End': return 0x77;
+    case 'PageUp': return 0x74;
+    case 'PageDown': return 0x79;
+    default: return null;
+  }
+}
 
 function getRenderedVideoSize(stage, video) {
   const sw = stage.clientWidth || 1;
@@ -1925,10 +2074,32 @@ function initViewerPanZoom() {
   }
 
   // Mouse wheel & trackpad pinch zoom (centered on cursor)
+  stage.addEventListener('contextmenu', (e) => {
+    if (isRemoteControlActive()) {
+      e.preventDefault();
+    }
+  });
+
   stage.addEventListener('wheel', (e) => {
     if (e.target && e.target.closest('#fsHud')) return;
     e.preventDefault();
     wakeFsHud();
+    if (isRemoteControlActive()) {
+      const pt = clientToNormalizedVideo(e.clientX, e.clientY, true);
+      let dx = e.deltaX || 0;
+      let dy = e.deltaY || 0;
+      if (e.deltaMode === 1) { dx *= 24; dy *= 24; }
+      else if (e.deltaMode === 2) { dx *= 120; dy *= 120; }
+      sendWsJson({
+        type: 'input',
+        kind: 'wheel',
+        x: pt ? pt.x : undefined,
+        y: pt ? pt.y : undefined,
+        dx: Math.max(-120, Math.min(120, -dx * 0.25)),
+        dy: Math.max(-120, Math.min(120, -dy * 0.25)),
+      });
+      return;
+    }
     let dy = e.deltaY;
     if (e.deltaMode === 1) dy *= 32;
     else if (e.deltaMode === 2) dy *= 240;
@@ -1945,9 +2116,26 @@ function initViewerPanZoom() {
   stage.addEventListener('gesturestart', blockGesture, { passive: false });
   stage.addEventListener('gesturechange', blockGesture, { passive: false });
 
-  // Mouse click-and-drag pan when zoomed
+  // Mouse remote-control (when controller) or click-and-drag pan (when zoomed in read-only)
   stage.addEventListener('mousedown', (e) => {
-    if (e.button !== 0 || (e.target && e.target.closest('#fsHud'))) return;
+    if (e.target && e.target.closest('#fsHud')) return;
+    if (isRemoteControlActive() && (e.button === 0 || e.button === 2)) {
+      const pt = clientToNormalizedVideo(e.clientX, e.clientY, false);
+      if (!pt) return;
+      e.preventDefault();
+      const txtEl = document.getElementById('remoteTextInput');
+      if (txtEl && document.activeElement === txtEl) txtEl.blur();
+      if (e.button === 0) ctrlPointerDown = true;
+      sendWsJson({
+        type: 'input',
+        kind: 'down',
+        x: pt.x,
+        y: pt.y,
+        right_click: e.button === 2,
+      });
+      return;
+    }
+    if (e.button !== 0) return;
     if (viewScale <= 1.001) return;
     e.preventDefault();
     mouseDragging = true;
@@ -1959,7 +2147,27 @@ function initViewerPanZoom() {
     stage.classList.add('dragging');
   });
 
+  stage.addEventListener('mousemove', (e) => {
+    if (!isRemoteControlActive() || ctrlPointerDown) return;
+    if (e.target && e.target.closest('#fsHud')) return;
+    const now = Date.now();
+    if (now - ctrlLastMoveSentAt < 25) return;
+    const pt = clientToNormalizedVideo(e.clientX, e.clientY, false);
+    if (!pt) return;
+    ctrlLastMoveSentAt = now;
+    sendWsJson({ type: 'input', kind: 'move', x: pt.x, y: pt.y });
+  });
+
   window.addEventListener('mousemove', (e) => {
+    if (ctrlPointerDown && isRemoteControlActive()) {
+      const now = Date.now();
+      if (now - ctrlLastMoveSentAt < 16) return;
+      const pt = clientToNormalizedVideo(e.clientX, e.clientY, true);
+      if (!pt) return;
+      ctrlLastMoveSentAt = now;
+      sendWsJson({ type: 'input', kind: 'drag', x: pt.x, y: pt.y });
+      return;
+    }
     if (!mouseDragging) return;
     const dx = e.clientX - mouseStartX;
     const dy = e.clientY - mouseStartY;
@@ -1969,7 +2177,21 @@ function initViewerPanZoom() {
     applyViewTransform();
   });
 
-  const endMouseDrag = () => {
+  const endMouseDrag = (e) => {
+    if (ctrlPointerDown) {
+      ctrlPointerDown = false;
+      if (isRemoteControlActive()) {
+        const pt = (e && typeof e.clientX === 'number')
+          ? clientToNormalizedVideo(e.clientX, e.clientY, true)
+          : null;
+        sendWsJson({
+          type: 'input',
+          kind: 'up',
+          x: pt ? pt.x : 0.5,
+          y: pt ? pt.y : 0.5,
+        });
+      }
+    }
     if (!mouseDragging) return;
     mouseDragging = false;
     stage.classList.remove('dragging');
@@ -1986,9 +2208,13 @@ function initViewerPanZoom() {
     wakeFsHud();
   });
 
-  // Double-click: reset zoom if zoomed in, otherwise toggle fullscreen
+  // Double-click: skip fullscreen/zoom toggle while controlling so remote double-clicks work normally
   stage.addEventListener('dblclick', (e) => {
     if (e.target && e.target.closest('#fsHud')) return;
+    if (isRemoteControlActive()) {
+      e.preventDefault();
+      return;
+    }
     if (viewScale > 1.001) {
       resetViewZoom();
     } else {
@@ -2154,6 +2380,33 @@ document.addEventListener('keydown', (e) => {
   if (stageEl && stageEl.classList.contains('hidden')) return;
   const tag = (e.target && e.target.tagName || '').toLowerCase();
   if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+  if (isRemoteControlActive()) {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Shift' || e.key === 'Control' || e.key === 'Alt' || e.key === 'Meta' || e.key === 'CapsLock') return;
+    const specialCode = mapBrowserSpecialKeyCode(e.key);
+    const mods = (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+    const hasNonShiftMod = !!(e.ctrlKey || e.altKey || e.metaKey);
+    if (specialCode !== null) {
+      e.preventDefault();
+      if (mods) {
+        sendWsJson({ type: 'input', kind: 'key_mod', key_code: specialCode, modifiers: mods });
+      } else {
+        sendWsJson({ type: 'input', kind: 'key_special', key_code: specialCode });
+      }
+      return;
+    }
+    if (hasNonShiftMod && e.key && e.key.length === 1) {
+      e.preventDefault();
+      sendWsJson({ type: 'input', kind: 'key_mod', ch: e.key.charCodeAt(0), modifiers: mods });
+      return;
+    }
+    if (!hasNonShiftMod && e.key && e.key.length === 1) {
+      e.preventDefault();
+      sendWsJson({ type: 'input', kind: 'key_text', text: e.key });
+      return;
+    }
+    return;
+  }
   if (e.key === 'Escape' && isPageFullscreen()) {
     exitPageFullscreen();
   } else if ((e.key === 'f' || e.key === 'F') && !e.ctrlKey && !e.metaKey && !e.altKey) {

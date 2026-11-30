@@ -65,6 +65,40 @@ impl CaptureMode {
     }
 }
 
+/// Screen mode for connected iPad / legacy display clients.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IpadScreenMode {
+    /// Prefer acting as an extended screen (creates virtual display on macOS, or uses a secondary/virtual display on Windows when present; falls back to mirroring main screen if unavailable).
+    #[default]
+    Extend,
+    /// Share / mirror the host main screen directly without creating a virtual display.
+    Main,
+}
+
+impl IpadScreenMode {
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Extend => 0,
+            Self::Main => 1,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Main,
+            _ => Self::Extend,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Extend => "extend",
+            Self::Main => "main",
+        }
+    }
+}
+
 /// Screen source mode for Web viewers (`/view`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -319,8 +353,8 @@ pub struct AppConfig {
     #[arg(long, value_parser = CaptureRect::parse, help_heading = "Display & Capture")]
     pub capture_rect: Option<CaptureRect>,
 
-    /// FFmpeg H.264 encoder name on Linux/Windows (e.g. libx264, h264_nvenc, h264_vaapi, h264_qsv)
-    #[arg(long, default_value = "libx264", help_heading = "Video & Quality")]
+    /// FFmpeg H.264 encoder name on Linux/Windows (`auto` probes GPU encoders on Windows and falls back to `libx264`; or explicit e.g. libx264, h264_nvenc, h264_vaapi, h264_qsv, h264_amf)
+    #[arg(long, default_value = "auto", help_heading = "Video & Quality")]
     pub encoder: String,
 
     /// Path to ffmpeg executable (used on Linux and Windows)
@@ -412,6 +446,14 @@ pub struct AppConfig {
     /// Auto-close open external Web Viewer and iPad Wi-Fi listening ports after N seconds with no active clients on that port (default: 300s, 0 = disable)
     #[arg(long, default_value_t = 300, help_heading = "Diagnostics & Runtime")]
     pub port_idle_close_secs: u64,
+
+    /// Global sliding expiration TTL (in hours) for all trusted devices (default: 72h = 3 days; renews on activity/check; 0 = never expire)
+    #[arg(long, default_value_t = 72, help_heading = "Security & Access")]
+    pub trust_ttl_hours: u64,
+
+    /// Periodic check interval (in minutes) to renew active clients and prune expired trusted devices (default: 120m = 2 hours; 0 = disable periodic timer)
+    #[arg(long, default_value_t = 120, help_heading = "Security & Access")]
+    pub trust_cleanup_mins: u64,
 
     /// Auto-accept untrusted connections without interactive confirmation (insecure on shared networks)
     #[arg(long, default_value_t = false, help_heading = "Security & Access")]

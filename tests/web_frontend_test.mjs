@@ -1326,6 +1326,12 @@ console.log('PASS [2/5]: viewer.html approval, 4001 non-reconnect, QuotaExceeded
     'gestureMinSwipeChips must render .selected highlight class'
   );
   assert.ok(
+    envPerm.elements.get('ipadScreenModeChips').innerHTML.includes('优先扩展屏')
+      && envPerm.elements.get('ipadScreenModeChips').innerHTML.includes('共享主屏')
+      && envPerm.elements.get('ipadScreenModeChips').innerHTML.includes('sku-chip selected-ok'),
+    'ipadScreenModeChips must render 优先扩展屏 / 共享主屏 toggle with highlight'
+  );
+  assert.ok(
     envPerm.elements.get('gestureMoveCursorChips').innerHTML.includes('sku-chip selected')
       && envPerm.elements.get('gestureMoveCursorChips').innerHTML.includes('保持原位')
       && envPerm.elements.get('gestureMoveCursorChips').innerHTML.includes('切到当前 iPad 屏'),

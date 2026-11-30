@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
@@ -267,13 +267,27 @@ fn main() -> Result<()> {
                             local_host, h.addr.port()
                         );
                     }
-                    (Some(_), false) => {
+                    (Some(tok), false) => {
+                        if !h.addr.ip().is_loopback()
+                            && (tok.len() < 8 || tok.bytes().all(|b| b.is_ascii_digit()))
+                        {
+                            warn!(
+                                "Web Admin token on non-loopback bind ({}) is short or digits-only (len={}); consider using a >=12-char alphanumeric token",
+                                h.addr,
+                                tok.len()
+                            );
+                        }
                         if h.addr.ip().is_loopback() {
                             info!("Web Admin token configured via --web-admin-token / IDIS_WEB_ADMIN_TOKEN");
-                        } else {
+                        } else if h.addr.ip().is_unspecified() {
                             info!(
                                 "Web Admin token configured via --web-admin-token / IDIS_WEB_ADMIN_TOKEN for LAN/remote access (local http://{}:{}/ is passwordless)",
                                 local_host, h.addr.port()
+                            );
+                        } else {
+                            info!(
+                                "Web Admin token configured via --web-admin-token / IDIS_WEB_ADMIN_TOKEN for http://{}/",
+                                h.addr
                             );
                         }
                     }

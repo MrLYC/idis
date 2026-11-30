@@ -121,6 +121,10 @@ pub struct SessionSnapshot {
     pub max_in_flight: u32,
     pub auto_max_in_flight: bool,
     pub dropped_frames: u64,
+    pub frames_sent: u64,
+    pub actual_fps: f32,
+    pub actual_bitrate_kbps: u32,
+    pub capture_backend: Option<String>,
     pub udp_cursor: bool,
     pub abr: Option<AbrStatusSnapshot>,
 }
@@ -135,6 +139,8 @@ pub struct WebViewerSnapshot {
     pub connected_secs: u64,
     pub target_screen: Option<String>,
     pub screen_label: String,
+    pub can_control: bool,
+    pub is_preview_only: bool,
 }
 
 /// Serializable snapshot of the Web extended-screen mode and active stream source.
@@ -292,6 +298,8 @@ pub struct CaptureErrorNotice {
 /// Central session coordinator shared by Wi-Fi, USB, and Web transports.
 pub(super) type CachedWebFrameSlot = Arc<Mutex<Option<(u64, Arc<EncodedFrame>)>>>;
 pub(super) type CustomWebLastFramesMap = Arc<Mutex<HashMap<String, (u32, Arc<EncodedFrame>)>>>;
+pub(super) type WebControllerMouseSlot =
+    Arc<Mutex<Option<(u64, flow_control::SharedCaptureHandle, f64, f64)>>>;
 
 pub struct SessionRegistry {
     config: AppConfig,
@@ -325,7 +333,7 @@ pub struct SessionRegistry {
     gestures: Mutex<EdgeGesturesConfig>,
     ffmpeg_path: Mutex<String>,
     last_gesture: Mutex<Option<LastGestureSnapshot>>,
-    last_capture_error: Mutex<Option<CaptureErrorNotice>>,
+    last_capture_error: Arc<Mutex<Option<CaptureErrorNotice>>>,
     next_virtual_display_id: AtomicU64,
     virtual_display_shutdown_epoch: AtomicU64,
     standalone_virtual_displays: Mutex<Vec<StandaloneVirtualDisplayEntry>>,
@@ -342,10 +350,16 @@ pub struct SessionRegistry {
     custom_web_last_frames: CustomWebLastFramesMap,
     standalone_web_resume_after: Mutex<Option<Instant>>,
     web_abr_accum: Arc<Mutex<WebAbrAccum>>,
+    ipad_screen_mode: Arc<AtomicU8>,
     web_screen_mode: Arc<AtomicU8>,
     /// Session ID of the single primary iPad streaming to `FollowIpad` Web viewers (prevents
     /// multi-iPad IPPP stream interleaving into one SharedWebMuxer).
     web_follow_ipad_session_id: Arc<AtomicU64>,
+    /// Exclusive Web viewer ID currently granted temporary remote mouse/keyboard control (`0` = none).
+    web_controller_id: Arc<AtomicU64>,
+    /// Tracks an in-progress left mouse drag from the active Web controller so disconnect, revoke,
+    /// screen switch, or host lock always synthesizes a safety `MouseUp`.
+    web_controller_mouse_down: WebControllerMouseSlot,
     /// Monotonic epoch bumped on every Web screen mode change, standalone capture lifecycle change,
     /// FollowIpad owner handover, or Web lock pause so stale in-flight frames are never mislabeled
     /// or muxed onto a different source's H.264 DPB (P1-B1).
@@ -354,6 +368,8 @@ pub struct SessionRegistry {
     lock_action_web: Mutex<LockAction>,
     lock_delay_secs: AtomicU64,
     port_idle_close_secs: AtomicU64,
+    trust_ttl_hours: AtomicU64,
+    trust_cleanup_mins: AtomicU64,
     host_lock_mutex: Mutex<()>,
     lock_apply_mutex: Mutex<()>,
     lock_state_epoch: AtomicU64,
@@ -631,6 +647,19 @@ impl SessionRegistry {
         } else {
             requested_web_mode
         };
+        let eff_ipad_mode = if has_cli_flag("--mode") || config.mode != crate::config::CaptureMode::Extend {
+            if config.mode == crate::config::CaptureMode::Main {
+                crate::config::IpadScreenMode::Main
+            } else {
+                crate::config::IpadScreenMode::Extend
+            }
+        } else {
+            loaded_yaml
+                .as_ref()
+                .map(|y| y.ipad_screen_mode)
+                .unwrap_or(crate::config::IpadScreenMode::Extend)
+        };
+        let ipad_screen_mode = Arc::new(AtomicU8::new(eff_ipad_mode.as_u8()));
         let web_screen_mode = Arc::new(AtomicU8::new(eff_web_mode.as_u8()));
         let (init_fps, init_bitrate, init_quality) = match config.quality {
             Some(q) => {
@@ -758,6 +787,28 @@ impl SessionRegistry {
                     .unwrap_or(config.port_idle_close_secs)
             }
             .min(86_400);
+        let eff_trust_ttl_hours = if has_cli_flag("--trust-ttl-hours")
+            || config.trust_ttl_hours != crate::user_config::DEFAULT_TRUST_TTL_HOURS
+        {
+            config.trust_ttl_hours
+        } else {
+            loaded_yaml
+                .as_ref()
+                .map(|y| y.trust_ttl_hours)
+                .unwrap_or(config.trust_ttl_hours)
+        }
+        .min(8_760);
+        let eff_trust_cleanup_mins = if has_cli_flag("--trust-cleanup-mins")
+            || config.trust_cleanup_mins != crate::user_config::DEFAULT_TRUST_CLEANUP_MINS
+        {
+            config.trust_cleanup_mins
+        } else {
+            loaded_yaml
+                .as_ref()
+                .map(|y| y.trust_cleanup_mins)
+                .unwrap_or(config.trust_cleanup_mins)
+        }
+        .min(10_080);
         let raw_web_w = if has_cli_flag("--web-width") || config.web_width != 1280 {
             config.web_width
         } else {
@@ -898,7 +949,7 @@ impl SessionRegistry {
             gestures: Mutex::new(init_gestures),
             ffmpeg_path: Mutex::new(init_ffmpeg_path),
             last_gesture: Mutex::new(None),
-            last_capture_error: Mutex::new(None),
+            last_capture_error: Arc::new(Mutex::new(None)),
             next_virtual_display_id: AtomicU64::new(1),
             virtual_display_shutdown_epoch: AtomicU64::new(1),
             standalone_virtual_displays: Mutex::new(Vec::new()),
@@ -915,13 +966,18 @@ impl SessionRegistry {
             custom_web_last_frames: Arc::new(Mutex::new(HashMap::new())),
             standalone_web_resume_after: Mutex::new(None),
             web_abr_accum: Arc::new(Mutex::new(WebAbrAccum::default())),
+            ipad_screen_mode,
             web_screen_mode,
             web_follow_ipad_session_id: Arc::new(AtomicU64::new(0)),
+            web_controller_id: Arc::new(AtomicU64::new(0)),
+            web_controller_mouse_down: Arc::new(Mutex::new(None)),
             web_source_epoch: Arc::new(AtomicU64::new(1)),
             lock_action_ipad: Mutex::new(eff_lock_ipad),
             lock_action_web: Mutex::new(eff_lock_web),
             lock_delay_secs: AtomicU64::new(eff_lock_delay),
             port_idle_close_secs: AtomicU64::new(eff_port_idle_close),
+            trust_ttl_hours: AtomicU64::new(eff_trust_ttl_hours),
+            trust_cleanup_mins: AtomicU64::new(eff_trust_cleanup_mins),
             host_lock_mutex: Mutex::new(()),
             lock_apply_mutex: Mutex::new(()),
             lock_state_epoch: AtomicU64::new(1),
@@ -943,6 +999,9 @@ impl SessionRegistry {
         };
         if migrated_or_new {
             reg.persist_current_settings();
+        }
+        if !reg.is_config_corrupt() {
+            let _ = reg.refresh_trusted_devices(None);
         }
         reg
     }
@@ -991,6 +1050,15 @@ impl SessionRegistry {
             && !caps.screen_recording_granted)
             || msg.contains("屏幕录制权限")
             || msg.contains("Screen Recording permission");
+        Self::record_capture_error_raw(&self.last_capture_error, source, msg, is_perm_denied);
+    }
+
+    pub(super) fn record_capture_error_raw(
+        slot: &Arc<Mutex<Option<CaptureErrorNotice>>>,
+        source: &str,
+        msg: String,
+        is_perm_denied: bool,
+    ) {
         let code = if is_perm_denied {
             "screen_recording_denied"
         } else {
@@ -1000,12 +1068,14 @@ impl SessionRegistry {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        *self.last_capture_error.lock().unwrap() = Some(CaptureErrorNotice {
-            code: code.to_string(),
-            source: source.to_string(),
-            message: msg,
-            ts_unix,
-        });
+        if let Ok(mut g) = slot.lock() {
+            *g = Some(CaptureErrorNotice {
+                code: code.to_string(),
+                source: source.to_string(),
+                message: msg,
+                ts_unix,
+            });
+        }
     }
 
     pub fn request_os_permission(&self, kind: &str) -> anyhow::Result<String> {
@@ -1155,6 +1225,74 @@ impl SessionRegistry {
             self.persist_config_patch(|c| c.port_idle_close_secs = clamped);
         }
         self.notify_lifecycle_wakeup();
+    }
+
+    pub fn trust_ttl_hours(&self) -> u64 {
+        self.trust_ttl_hours.load(Ordering::Acquire)
+    }
+
+    pub fn trust_ttl_secs(&self) -> u64 {
+        self.trust_ttl_hours().saturating_mul(3600)
+    }
+
+    pub fn set_trust_ttl_hours(&self, hours: u64) {
+        let clamped = hours.min(8_760);
+        let prev = self.trust_ttl_hours.swap(clamped, Ordering::AcqRel);
+        if prev != clamped {
+            info!("Global trusted-device TTL updated: {prev}h -> {clamped}h");
+            self.persist_config_patch(|c| c.trust_ttl_hours = clamped);
+            if clamped > 0 {
+                let _ = self.refresh_trusted_devices(None);
+            }
+        }
+        self.notify_lifecycle_wakeup();
+    }
+
+    pub fn trust_cleanup_mins(&self) -> u64 {
+        self.trust_cleanup_mins.load(Ordering::Acquire)
+    }
+
+    pub fn set_trust_cleanup_mins(&self, mins: u64) {
+        let clamped = mins.min(10_080);
+        let prev = self.trust_cleanup_mins.swap(clamped, Ordering::AcqRel);
+        if prev != clamped {
+            info!("Trusted-device periodic check interval updated: {prev}m -> {clamped}m");
+            self.persist_config_patch(|c| c.trust_cleanup_mins = clamped);
+        }
+        self.notify_lifecycle_wakeup();
+    }
+
+    fn connected_client_fingerprints(&self) -> Vec<String> {
+        let mut fps = Vec::new();
+        if let Ok(map) = self.sessions.lock() {
+            for s in map.values() {
+                if s.authorized {
+                    if let Some(ref fp) = s.fingerprint {
+                        fps.push(fp.clone());
+                    }
+                }
+            }
+        }
+        if let Ok(subs) = self.web_subscribers.lock() {
+            for s in subs.iter() {
+                if let Some(ref fp) = s.fingerprint {
+                    fps.push(fp.clone());
+                }
+            }
+        }
+        fps
+    }
+
+    /// Unified trusted-device lifecycle update (triggered on startup, new connection, or periodic check):
+    /// renews currently connected clients & valid connecting client back to global `trust_ttl_hours`,
+    /// and prunes any offline expired devices. Returns `(connecting_is_trusted, pruned_count)`.
+    pub fn refresh_trusted_devices(&self, connecting_fp: Option<&str>) -> (bool, usize) {
+        if self.is_config_corrupt() {
+            return (self.trust_store.is_trusted(connecting_fp), 0);
+        }
+        let connected = self.connected_client_fingerprints();
+        self.trust_store
+            .refresh_trusted_devices(&connected, connecting_fp, self.trust_ttl_secs())
     }
 
     pub fn record_wifi_activity(&self) {

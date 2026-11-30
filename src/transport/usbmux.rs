@@ -585,6 +585,8 @@ pub fn start_usbmux_watcher(
     let stop_t = stop;
     let local_stop_t = local_stop.clone();
     let thread = thread::spawn(move || {
+        let mut fail_streak: u32 = 0;
+        let mut logged_unavailable = false;
         while !stop_t.load(Ordering::SeqCst)
             && !local_stop_t.load(Ordering::SeqCst)
             && !wake_t.is_woken()
@@ -602,6 +604,8 @@ pub fn start_usbmux_watcher(
             }
             match run_listen_loop(&addr, &registry, &stop_t, &local_stop_t, &wake_t) {
                 Ok(()) => {
+                    fail_streak = 0;
+                    logged_unavailable = false;
                     if !stop_t.load(Ordering::SeqCst)
                         && !local_stop_t.load(Ordering::SeqCst)
                         && !wake_t.is_woken()
@@ -611,12 +615,31 @@ pub fn start_usbmux_watcher(
                     }
                 }
                 Err(e) => {
+                    fail_streak = fail_streak.saturating_add(1);
                     if !stop_t.load(Ordering::SeqCst)
                         && !local_stop_t.load(Ordering::SeqCst)
                         && !wake_t.is_woken()
                     {
-                        debug!("usbmuxd listen loop exited: {e:#}; retrying in 2s");
-                        sleep_interruptible(&stop_t, &wake_t, Duration::from_secs(2));
+                        let base_secs = (2u64 << fail_streak.min(3)).min(15);
+                        let wait_secs = if registry.is_low_power() {
+                            base_secs.clamp(15, 30)
+                        } else {
+                            base_secs
+                        };
+                        if !logged_unavailable && fail_streak >= 2 {
+                            logged_unavailable = true;
+                            #[cfg(target_os = "windows")]
+                            info!(
+                                "usbmuxd ({addr}) unavailable — USB wired iPad mode requires Apple Mobile Device Service (iTunes / Apple Devices); backing off retries to {wait_secs}s"
+                            );
+                            #[cfg(not(target_os = "windows"))]
+                            debug!(
+                                "usbmuxd ({addr}) unavailable ({e:#}); backing off retries to {wait_secs}s"
+                            );
+                        } else {
+                            debug!("usbmuxd listen loop exited: {e:#}; retrying in {wait_secs}s");
+                        }
+                        sleep_interruptible(&stop_t, &wake_t, Duration::from_secs(wait_secs));
                     }
                 }
             }

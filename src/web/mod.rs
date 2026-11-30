@@ -191,6 +191,8 @@ struct WebState {
     login_failures: Mutex<HashMap<(IpAddr, bool), Vec<Instant>>>,
     debug_event_rates: Mutex<HashMap<IpAddr, (Instant, u32)>>,
     lan_ip_cache: Mutex<Option<(Instant, Vec<String>)>>,
+    qr_svg_cache: Mutex<HashMap<String, String>>,
+    lock_refresh_in_flight: Arc<AtomicBool>,
     next_approval_id: AtomicU64,
     pending_approvals: Mutex<Vec<PendingApprovalSlot>>,
     active_conns: AtomicUsize,
@@ -358,6 +360,41 @@ impl WebState {
         if let Some(tok) = token {
             self.viewer_sessions.lock().unwrap().remove(tok);
         }
+    }
+
+    pub(super) fn cached_qr_svg(&self, payload: &str) -> Option<String> {
+        if let Ok(map) = self.qr_svg_cache.lock() {
+            if let Some(svg) = map.get(payload) {
+                return Some(svg.clone());
+            }
+        }
+        let svg = crate::qr::QrCode::encode(payload).ok()?.to_svg();
+        if let Ok(mut map) = self.qr_svg_cache.lock() {
+            if map.len() >= 24 {
+                map.clear();
+            }
+            map.insert(payload.to_string(), svg.clone());
+        }
+        Some(svg)
+    }
+
+    pub(super) fn trigger_async_lock_refresh(&self) {
+        if !self.registry.has_pending_lock_transition() {
+            return;
+        }
+        if self
+            .lock_refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let reg = self.registry.clone();
+        let flag = self.lock_refresh_in_flight.clone();
+        std::thread::spawn(move || {
+            reg.refresh_host_lock_state_now(false);
+            flag.store(false, Ordering::Release);
+        });
     }
 
     pub(super) fn create_preview_ticket(&self, screen_id: &str) -> String {
@@ -733,7 +770,7 @@ impl WebState {
         let Some(fp) = fingerprint.and_then(crate::trust::normalize_fingerprint) else {
             return false;
         };
-        if self.registry.trust_store().is_trusted(Some(&fp)) {
+        if self.registry.refresh_trusted_devices(Some(&fp)).0 {
             return true;
         }
         let now = unix_now_secs();
@@ -915,6 +952,11 @@ impl WebState {
                 );
                 let _ = std::io::stdout().flush();
             }
+        } else if peer_gone {
+            info!(
+                "[TRUST] Pending approval #{id} cancelled: client disconnected ({})",
+                device.addr
+            );
         }
         crate::debug_trace::record(
             "auth",
@@ -923,6 +965,7 @@ impl WebState {
                 "approval_id": id,
                 "decision": format!("{decision:?}"),
                 "timed_out": timed_out,
+                "peer_gone": peer_gone,
                 "wait_ms": started.elapsed().as_millis() as u64,
             }),
         );
@@ -1173,6 +1216,8 @@ pub fn start_web_server_with_listener(
         debug_event_rates: Mutex::new(HashMap::new()),
         per_ip_conns: Mutex::new(HashMap::new()),
         lan_ip_cache: Mutex::new(None),
+        qr_svg_cache: Mutex::new(HashMap::new()),
+        lock_refresh_in_flight: Arc::new(AtomicBool::new(false)),
         next_approval_id: AtomicU64::new(1),
         pending_approvals: Mutex::new(Vec::new()),
         active_conns: AtomicUsize::new(0),
@@ -1296,10 +1341,24 @@ pub fn start_web_server_with_listener(
     let idle_thread = thread::Builder::new()
         .name("web-port-idle-watchdog".to_string())
         .spawn(move || {
+            let mut last_trust_refresh = Instant::now();
             while !stop_wa.load(Ordering::SeqCst) && !stop_wg.load(Ordering::SeqCst) {
                 let seq = st_watch.registry.lifecycle_seq();
                 let limit = st_watch.registry.port_idle_close_secs();
                 let mut next_wait: Option<Duration> = None;
+                let cleanup_mins = st_watch.registry.trust_cleanup_mins();
+                if cleanup_mins > 0 && st_watch.registry.trust_ttl_hours() > 0 {
+                    let cleanup_interval = Duration::from_secs(cleanup_mins.saturating_mul(60));
+                    let elapsed = last_trust_refresh.elapsed();
+                    if elapsed >= cleanup_interval {
+                        let _ = st_watch.registry.refresh_trusted_devices(None);
+                        last_trust_refresh = Instant::now();
+                        next_wait = Some(next_wait.map_or(cleanup_interval, |cur| cur.min(cleanup_interval)));
+                    } else {
+                        let rem = cleanup_interval.saturating_sub(elapsed);
+                        next_wait = Some(next_wait.map_or(rem, |cur| cur.min(rem)));
+                    }
+                }
                 if limit > 0 {
                     let limit_dur = Duration::from_secs(limit);
                     if let Some(v_idle) = st_watch.viewer_idle_duration() {

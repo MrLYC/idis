@@ -674,7 +674,11 @@ impl P2pRelayHub {
             if node.relay_priority == next_prio {
                 return;
             }
+            let prev_prio = node.relay_priority;
             node.relay_priority = next_prio;
+            debug!(
+                "[p2p] viewer #{viewer_id} caps update (relay_priority={prev_prio} -> {next_prio})"
+            );
             let allowed_fanout = node.max_fanout();
             if node.children.len() > allowed_fanout {
                 let kids = node.children.split_off(allowed_fanout);

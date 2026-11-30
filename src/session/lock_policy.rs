@@ -291,6 +291,29 @@ impl SessionRegistry {
         self.is_host_screen_locked() && self.lock_action_web() == LockAction::Disconnect
     }
 
+    /// Fast non-blocking check indicating whether the live OS lock state differs from cached state
+    /// or a pending lock grace countdown needs evaluation (used by HTTP handlers to defer heavy
+    /// FFmpeg/capture transitions off the request thread).
+    pub fn has_pending_lock_transition(&self) -> bool {
+        if !self.backend.capabilities().screen_lock_detection {
+            return false;
+        }
+        let cur_locked = self.backend.is_host_screen_locked();
+        if cur_locked != self.is_host_screen_locked() {
+            return true;
+        }
+        if cur_locked && !self.is_host_lock_enforced() {
+            let delay = Duration::from_secs(self.lock_delay_secs());
+            return self
+                .host_locked_since
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .is_some_and(|since| since.elapsed() >= delay);
+        }
+        false
+    }
+
     /// Lazily synchronize cached host screen-lock state with the live OS lock status.
     ///
     /// Because the main loop skips periodic `is_host_screen_locked()` WindowServer IPC while idle,
@@ -478,6 +501,7 @@ impl SessionRegistry {
                 if !was {
                     info!("Host locked (web=pause): pausing Web viewer transmission");
                 }
+                self.revoke_web_controller("host_locked");
                 // Clear cached pre-lock IDRs and bump source epoch so unlock waits for a live
                 // post-unlock IDR instead of flashing a stale pre-lock preview (P2-B2).
                 self.bump_web_source_epoch();
@@ -506,6 +530,7 @@ impl SessionRegistry {
                     *lf = None;
                 }
                 info!("Host locked (web=disconnect): disconnecting all Web viewers and releasing standalone Web virtual display");
+                self.revoke_web_controller("host_locked");
                 self.kick_all_web_viewers();
             }
             (true, LockAction::Keep) | (false, _) => {
@@ -529,8 +554,14 @@ impl SessionRegistry {
                     }
                     self.request_active_keyframes();
                 }
-                // Always check if standalone Web capture needs to resume (covers grace-period mode/iPad transitions).
-                self.resume_standalone_web_capture_if_needed();
+                // Always check if standalone Web capture needs to resume (covers grace-period mode/iPad transitions),
+                // EXCEPT while the host screen is actively locked under a non-Keep policy (or on Windows where
+                // Winlogon secure desktop revokes capture access and would immediately crash FFmpeg with error 5).
+                if !self.is_host_screen_locked()
+                    || (act_web == LockAction::Keep && !cfg!(target_os = "windows"))
+                {
+                    self.resume_standalone_web_capture_if_needed();
+                }
             }
         }
 

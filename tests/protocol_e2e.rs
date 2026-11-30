@@ -61,6 +61,8 @@ fn test_config() -> AppConfig {
         max_web_viewers: 0,
         idle_exit_secs: 300,
         port_idle_close_secs: 300,
+        trust_ttl_hours: 72,
+        trust_cleanup_mins: 120,
         auto_accept: true,
         no_confirm: false,
         trust_usb: false,
@@ -563,14 +565,14 @@ fn wifi_trust_confirm_persist_fingerprint_rename_and_connection_limit() {
 #[test]
 fn ffmpeg_pipeline_produces_valid_h264_annexb_frames() {
     use idis::platform::ffmpeg_capture::{FfmpegPipelineSpec, FfmpegProcess};
-    use idis::platform::{latest_frame_channel, IPAD_MAX_PIXEL_EDGE};
+    use idis::platform::IPAD_MAX_PIXEL_EDGE;
     use std::process::Command;
 
     if Command::new("ffmpeg").arg("-version").output().is_err() {
         return; // skip if ffmpeg not installed in environment
     }
 
-    let (tx, rx) = latest_frame_channel();
+    let (tx, rx) = idis::platform::bounded_frame_channel(4);
     let spec = FfmpegPipelineSpec {
         ffmpeg_path: "ffmpeg".to_string(),
         input_args: vec![
@@ -582,6 +584,7 @@ fn ffmpeg_pipeline_produces_valid_h264_annexb_frames() {
             "1".to_string(),
         ],
         video_filter_prefix: None,
+        content_viewport: None,
         out_width: 320,
         out_height: 240,
         max_pixel_edge: IPAD_MAX_PIXEL_EDGE,
@@ -6508,4 +6511,515 @@ fn edge_gesture_lock_host_and_close_web_sharing_e2e() {
     stop.store(true, Ordering::SeqCst);
     reg.close_all();
     web.stop();
+}
+
+#[test]
+fn web_viewer_remote_control_mvp_e2e() {
+    use idis::protocol::messages::InputEvent;
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+    use std::time::Instant;
+
+    fn http_call(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, Vec<String>, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let b = body.unwrap_or("");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nConnection: close\r\n"
+        );
+        if let Some(c) = cookie {
+            req.push_str(&format!("Cookie: {c}\r\n"));
+        }
+        if !b.is_empty() {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(b);
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let cookies = head
+            .lines()
+            .filter_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.eq_ignore_ascii_case("set-cookie") {
+                    Some(v.trim().split(';').next().unwrap_or("").to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        (code, cookies, resp_body.to_string())
+    }
+
+    fn send_ws_text(ws: &mut TcpStream, msg: &str) {
+        let payload = msg.as_bytes();
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut frame = Vec::with_capacity(14 + payload.len());
+        frame.push(0x81);
+        if payload.len() < 126 {
+            frame.push(0x80 | (payload.len() as u8));
+        } else {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        ws.write_all(&frame).unwrap();
+    }
+
+    fn wait_for_control_state(ws: &mut TcpStream, expected: bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let mut h = [0u8; 2];
+            if ws.read_exact(&mut h).is_err() {
+                continue;
+            }
+            let opcode = h[0] & 0x0F;
+            let len7 = (h[1] & 0x7F) as usize;
+            let len = if len7 == 126 {
+                let mut b = [0u8; 2];
+                if ws.read_exact(&mut b).is_err() {
+                    break;
+                }
+                u16::from_be_bytes(b) as usize
+            } else if len7 == 127 {
+                let mut b = [0u8; 8];
+                if ws.read_exact(&mut b).is_err() {
+                    break;
+                }
+                u64::from_be_bytes(b) as usize
+            } else {
+                len7
+            };
+            let mut body = vec![0u8; len];
+            if ws.read_exact(&mut body).is_err() {
+                break;
+            }
+            if opcode == 0x1 {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
+                    if v.get("type").and_then(|t| t.as_str()) == Some("control_state")
+                        && v.get("granted").and_then(|g| g.as_bool()) == Some(expected)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    let mut cfg = test_config();
+    cfg.auto_accept = true;
+    cfg.wifi = false;
+    cfg.max_web_viewers = 4;
+    cfg.web_screen_mode = Some(idis::config::WebScreenMode::Main);
+    cfg.web_require_approval = false;
+    cfg.port_idle_close_secs = 0;
+
+    let mock = Arc::new(MockBackend::new());
+    let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        None,
+        Some("ctrlview".to_string()),
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .unwrap();
+    let admin_addr = web.addr;
+    let viewer_addr = web.viewer_addr().expect("viewer listener must be open");
+
+    let open_viewer = |addr: SocketAddr| -> TcpStream {
+        let (st, cookies, _) = http_call(
+            addr,
+            "POST",
+            "/api/view/login",
+            None,
+            Some(r#"{"token":"ctrlview"}"#),
+        );
+        assert_eq!(st, 200);
+        let cookie = cookies
+            .into_iter()
+            .find(|c| c.starts_with("idis_view="))
+            .expect("missing idis_view cookie");
+        let mut ws = TcpStream::connect(addr).unwrap();
+        ws.set_read_timeout(Some(Duration::from_millis(250))).unwrap();
+        let req = format!(
+            "GET /ws/stream HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nCookie: {cookie}\r\n\r\n"
+        );
+        ws.write_all(req.as_bytes()).unwrap();
+        let mut hdr = Vec::new();
+        while !hdr.ends_with(b"\r\n\r\n") {
+            let mut b1 = [0u8; 1];
+            ws.read_exact(&mut b1).unwrap();
+            hdr.push(b1[0]);
+        }
+        assert!(String::from_utf8_lossy(&hdr).contains("101 Switching Protocols"));
+        ws
+    };
+
+    let mut ws_a = open_viewer(viewer_addr);
+    let mut ws_b = open_viewer(viewer_addr);
+    let viewers = reg.list_web_viewers();
+    assert_eq!(viewers.len(), 2);
+    let id_a = viewers[0].id;
+    let id_b = viewers[1].id;
+    assert!(!viewers[0].can_control && !viewers[1].can_control);
+
+    // 1) Unprivileged viewer A cannot inject input
+    send_ws_text(&mut ws_a, r#"{"type":"input","kind":"down","x":0.5,"y":0.5}"#);
+    thread::sleep(Duration::from_millis(80));
+    assert!(
+        mock.recorded_inputs.lock().unwrap().is_empty(),
+        "unprivileged viewer must NOT be allowed to inject input"
+    );
+
+    // 2) Admin promotes Viewer A -> receives control_state(true) -> mouse/wheel/keyboard injected!
+    let (st, _, _) = http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/viewers/control",
+        None,
+        Some(&format!(r#"{{"id":{id_a},"grant":true}}"#)),
+    );
+    assert_eq!(st, 200);
+    assert!(
+        wait_for_control_state(&mut ws_a, true),
+        "Viewer A must receive control_state granted=true"
+    );
+
+    send_ws_text(&mut ws_a, r#"{"type":"input","kind":"move","x":0.25,"y":0.5}"#);
+    send_ws_text(&mut ws_a, r#"{"type":"input","kind":"down","x":0.25,"y":0.5}"#);
+    send_ws_text(&mut ws_a, r#"{"type":"input","kind":"drag","x":0.5,"y":0.5}"#);
+    send_ws_text(&mut ws_a, r#"{"type":"input","kind":"wheel","x":0.5,"y":0.5,"dx":0,"dy":-10}"#);
+    send_ws_text(&mut ws_a, r#"{"type":"input","kind":"key_text","text":"你好"}"#);
+    send_ws_text(&mut ws_a, r#"{"type":"input","kind":"key_mod","ch":99,"modifiers":2}"#);
+
+    let mut saw_all = false;
+    for _ in 0..40 {
+        let evs = mock.recorded_inputs.lock().unwrap().clone();
+        if evs.iter().any(|e| matches!(e, InputEvent::MouseMoved { .. }))
+            && evs.iter().any(|e| matches!(e, InputEvent::MouseDown { .. }))
+            && evs.iter().any(|e| matches!(e, InputEvent::MouseDragged { .. }))
+            && evs.iter().any(|e| matches!(e, InputEvent::Scroll { .. }))
+            && evs.iter().any(|e| matches!(e, InputEvent::KeyText { text } if text == "你好"))
+            && evs.iter().any(|e| matches!(e, InputEvent::KeyModified { ch: Some(99), modifiers: 2, .. }))
+        {
+            saw_all = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(saw_all, "authorized controller must inject move/down/drag/wheel/text/mod events");
+
+    // 3) Promoting Viewer B while Viewer A is mid-drag revokes A AND synthesizes safety MouseUp!
+    let (st, _, _) = http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/viewers/control",
+        None,
+        Some(&format!(r#"{{"id":{id_b},"grant":true}}"#)),
+    );
+    assert_eq!(st, 200);
+    assert!(
+        wait_for_control_state(&mut ws_a, false),
+        "Viewer A must receive control_state granted=false on transfer"
+    );
+    assert!(
+        wait_for_control_state(&mut ws_b, true),
+        "Viewer B must receive control_state granted=true"
+    );
+    assert!(
+        mock.recorded_inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, InputEvent::MouseUp { .. })),
+        "revoking a mid-drag controller must synthesize safety MouseUp"
+    );
+
+    // 4) Switching Viewer B's target screen auto-revokes control!
+    let (st, _, _) = http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/viewers/screen",
+        None,
+        Some(&format!(r#"{{"id":{id_b},"screen_id":"main"}}"#)),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(reg.web_controller_id(), 0);
+    assert!(
+        wait_for_control_state(&mut ws_b, false),
+        "switching controller target_screen must auto-revoke control"
+    );
+
+    // 5) Re-grant Viewer B, then toggling global allow_input=false acts as emergency stop!
+    let (st, _, _) = http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/viewers/control",
+        None,
+        Some(&format!(r#"{{"id":{id_b},"grant":true}}"#)),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(reg.web_controller_id(), id_b);
+    reg.set_input_allowed(true);
+    reg.set_input_allowed(false);
+    assert_eq!(reg.web_controller_id(), 0);
+
+    drop(ws_a);
+    drop(ws_b);
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+}
+
+#[test]
+fn trusted_device_global_ttl_renew_and_cleanup_e2e() {
+    use idis::trust::{DevicePreferences, TrustedDevice};
+    use idis::user_config::UserConfigFile;
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn http_call(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let b = body.unwrap_or("");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nConnection: close\r\n"
+        );
+        if !b.is_empty() {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(b);
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        (code, resp_body.to_string())
+    }
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let stale_ts = now.saturating_sub(100 * 3600); // > 72h ago
+    let fresh_ts = now.saturating_sub(24 * 3600); // 1 day ago (within 72h)
+
+    let tmp_yaml = std::env::temp_dir().join(format!(
+        "idis_trust_ttl_e2e_{}_{}.yaml",
+        std::process::id(),
+        now
+    ));
+    let seed_yaml = UserConfigFile {
+        trusted_devices: vec![
+            TrustedDevice {
+                fingerprint: "fp:111111111111111111111111".to_string(),
+                mac: String::new(),
+                uid: "ipad-stale-1".to_string(),
+                name: "Stale iPad".to_string(),
+                model: "iPad13,4".to_string(),
+                trusted_at: stale_ts,
+                last_seen_at: None,
+                prefs: DevicePreferences::default(),
+            },
+            TrustedDevice {
+                fingerprint: "fp:222222222222222222222222".to_string(),
+                mac: String::new(),
+                uid: "fp:222222222222222222222222".to_string(),
+                name: "Stale Chrome".to_string(),
+                model: "Web Browser".to_string(),
+                trusted_at: stale_ts,
+                last_seen_at: None,
+                prefs: DevicePreferences::default(),
+            },
+            TrustedDevice {
+                fingerprint: "fp:333333333333333333333333".to_string(),
+                mac: String::new(),
+                uid: "fp:333333333333333333333333".to_string(),
+                name: "Fresh Safari".to_string(),
+                model: "Web Browser".to_string(),
+                trusted_at: fresh_ts,
+                last_seen_at: None,
+                prefs: DevicePreferences::default(),
+            },
+            TrustedDevice {
+                fingerprint: "fp:666666666666666666666666".to_string(),
+                mac: String::new(),
+                uid: "ipad-fresh-2".to_string(),
+                name: "Fresh iPad".to_string(),
+                model: "iPad14,5".to_string(),
+                trusted_at: fresh_ts,
+                last_seen_at: None,
+                prefs: DevicePreferences::default(),
+            },
+        ],
+        ..Default::default()
+    };
+    idis::user_config::save_yaml_file(&tmp_yaml, &seed_yaml).unwrap();
+
+    let mut cfg = test_config();
+    cfg.config_file = Some(tmp_yaml.to_string_lossy().to_string());
+    cfg.wifi = false;
+    cfg.max_web_viewers = 4;
+    cfg.web_screen_mode = Some(idis::config::WebScreenMode::Main);
+    cfg.port_idle_close_secs = 0;
+
+    let mock = Arc::new(MockBackend::new());
+    let reg = Arc::new(SessionRegistry::new(cfg, mock));
+
+    // Startup check prunes BOTH stale iPad and stale Web device uniformly, keeping fresh ones.
+    assert!(!reg
+        .trust_store()
+        .is_trusted(Some("fp:111111111111111111111111")));
+    assert!(!reg
+        .trust_store()
+        .is_trusted(Some("fp:222222222222222222222222")));
+    assert!(reg
+        .trust_store()
+        .is_trusted(Some("fp:333333333333333333333333")));
+    assert!(reg
+        .trust_store()
+        .is_trusted(Some("fp:666666666666666666666666")));
+
+    // Reconnecting valid device resets its remaining validity to the global TTL (~72h from now).
+    assert!(reg.refresh_trusted_devices(Some("fp:333333333333333333333333")).0);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        None,
+        None,
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .unwrap();
+
+    // 1) Admin state exposes global defaults + uniform expires_at for all trusted devices
+    let (st, body) = http_call(web.addr, "GET", "/api/admin/state", None);
+    assert_eq!(st, 200);
+    let state: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(state["settings"]["trust_ttl_hours"], 72);
+    assert_eq!(state["settings"]["trust_cleanup_mins"], 120);
+    assert_eq!(state["cli_config"]["trust_ttl_hours"], 72);
+    assert_eq!(state["cli_config"]["trust_cleanup_mins"], 120);
+    let devices = state["trusted_devices"].as_array().unwrap();
+    let fresh_ipad = devices
+        .iter()
+        .find(|d| d["fingerprint"] == "fp:666666666666666666666666")
+        .unwrap();
+    assert!(fresh_ipad["expires_at"].as_u64().is_some());
+    let fresh_web = devices
+        .iter()
+        .find(|d| d["fingerprint"] == "fp:333333333333333333333333")
+        .unwrap();
+    let fresh_exp = fresh_web["expires_at"].as_u64().unwrap();
+    assert!(
+        fresh_exp >= now + 71 * 3600,
+        "renewed device expires_at ({fresh_exp}) must be reset to ~72h from now ({now})"
+    );
+
+    // 2) Update global TTL to 24h & periodic check interval to 30m via admin settings API
+    let (st, body) = http_call(
+        web.addr,
+        "POST",
+        "/api/admin/settings",
+        Some(r#"{"trust_ttl_hours":24,"trust_cleanup_mins":30}"#),
+    );
+    assert_eq!(st, 200);
+    let resp: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(resp["trust_ttl_hours"], 24);
+    assert_eq!(resp["trust_cleanup_mins"], 30);
+    assert_eq!(reg.trust_ttl_hours(), 24);
+    assert_eq!(reg.trust_cleanup_mins(), 30);
+
+    // 3) Periodic refresh: connected client is renewed (reset to global TTL), offline expired is pruned.
+    let mut next_devs = reg.trust_store().list();
+    next_devs.push(TrustedDevice {
+        fingerprint: "fp:444444444444444444444444".to_string(),
+        mac: String::new(),
+        uid: "fp:444444444444444444444444".to_string(),
+        name: "Inactive Old".to_string(),
+        model: "iPad".to_string(),
+        trusted_at: now.saturating_sub(48 * 3600),
+        last_seen_at: None,
+        prefs: DevicePreferences::default(),
+    });
+    next_devs.push(TrustedDevice {
+        fingerprint: "fp:555555555555555555555555".to_string(),
+        mac: String::new(),
+        uid: "fp:555555555555555555555555".to_string(),
+        name: "Active Old".to_string(),
+        model: "Web Browser".to_string(),
+        trusted_at: now.saturating_sub(48 * 3600),
+        last_seen_at: None,
+        prefs: DevicePreferences::default(),
+    });
+    reg.trust_store().replace_all_in_memory(next_devs);
+
+    let active_sub = reg
+        .subscribe_web_stream_for_screen(
+            "127.0.0.1:50000".to_string(),
+            None,
+            Some("fp:555555555555555555555555".to_string()),
+            Some("Active Old".to_string()),
+            false,
+            Some("main"),
+            false,
+        )
+        .unwrap();
+    let (_, pruned) = reg.refresh_trusted_devices(None);
+    assert_eq!(pruned, 1, "only the offline expired device should be pruned");
+    assert!(!reg
+        .trust_store()
+        .is_trusted(Some("fp:444444444444444444444444")));
+    assert!(
+        reg.trust_store()
+            .is_trusted(Some("fp:555555555555555555555555")),
+        "currently connected client must be renewed instead of pruned"
+    );
+
+    drop(active_sub);
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+    let _ = std::fs::remove_file(&tmp_yaml);
 }

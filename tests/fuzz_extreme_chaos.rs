@@ -77,6 +77,8 @@ fn base_config() -> AppConfig {
         max_web_viewers: 4,
         idle_exit_secs: 300,
         port_idle_close_secs: 300,
+        trust_ttl_hours: 72,
+        trust_cleanup_mins: 120,
         auto_accept: true,
         no_confirm: false,
         trust_usb: false,
@@ -1388,6 +1390,7 @@ fn chaos_ffmpeg_subprocess_sigkill_mid_nal_and_stderr_flood() {
         ffmpeg_path: shim_paths[idx].to_string_lossy().to_string(),
         input_args: vec!["-f".into(), "lavfi".into(), "-i".into(), "nullsrc".into()],
         video_filter_prefix: None,
+        content_viewport: None,
         out_width: 1280,
         out_height: 720,
         max_pixel_edge: 1920,
@@ -1689,6 +1692,7 @@ fn chaos_subprocess_sigkill_mid_stream_and_config_write_clean_rebind() {
                 name: "SentinelPad".to_string(),
                 model: "iPad".to_string(),
                 trusted_at: 1_700_000_000,
+                last_seen_at: None,
                 prefs: Default::default(),
             });
             let yaml = ucfg.to_yaml_string().unwrap();
@@ -2040,6 +2044,7 @@ fn chaos_concurrent_atomic_persistence_and_truncation_recovery() {
         name: "SentinelPad".to_string(),
         model: "iPad".to_string(),
         trusted_at: 1_700_000_000,
+        last_seen_at: None,
         prefs: DevicePreferences::default(),
     });
     save_yaml_file(&yaml_path, &seed_cfg).unwrap();
@@ -2070,6 +2075,7 @@ fn chaos_concurrent_atomic_persistence_and_truncation_recovery() {
                     name: "SentinelPad".to_string(),
                     model: "iPad".to_string(),
                     trusted_at: 1_700_000_000,
+                    last_seen_at: None,
                     prefs: DevicePreferences::default(),
                 });
                 if i % 2 == 0 {
@@ -2080,6 +2086,7 @@ fn chaos_concurrent_atomic_persistence_and_truncation_recovery() {
                         name: format!("Pad-{tid}"),
                         model: "iPad".to_string(),
                         trusted_at: 1_700_000_001,
+                        last_seen_at: None,
                         prefs: DevicePreferences::default(),
                     });
                 }

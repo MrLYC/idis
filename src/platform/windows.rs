@@ -1,7 +1,7 @@
 use crate::config::CaptureRect;
 use crate::platform::ffmpeg_capture::{
-    build_windows_ddagrab_input_args, build_windows_gdigrab_input_args, FfmpegPipelineSpec,
-    FfmpegProcess,
+    build_windows_ddagrab_input_args, build_windows_gdigrab_input_args, compute_letterbox_viewport,
+    parse_ddagrab_probed_dimensions, ContentViewport, FfmpegPipelineSpec, FfmpegProcess,
 };
 use crate::platform::mdns::publish_mdns;
 use crate::platform::{
@@ -13,11 +13,14 @@ use crate::protocol::messages::{
     InputEvent, KEY_MOD_ALT, KEY_MOD_CTRL, KEY_MOD_META, KEY_MOD_SHIFT,
 };
 use anyhow::{anyhow, Result};
+use std::collections::HashMap;
+use std::io::Read;
 use std::mem::{size_of, zeroed};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tracing::info;
+use tracing::{debug, info};
 use windows_sys::Win32::Foundation::{BOOL, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
@@ -222,9 +225,8 @@ enum WindowsCaptureSource {
     Gdigrab,
 }
 
-/// Fast one-shot probe verifying that the local FFmpeg build supports `ddagrab` AND DXGI Desktop
-/// Duplication can acquire a frame for `output_idx` in the active desktop session (not RDP/headless).
-fn probe_ddagrab(ffmpeg_path: &str, output_idx: u32) -> bool {
+/// Probe a single FFmpeg hardware H.264 encoder with a fast 1-frame synthetic test.
+fn probe_windows_hw_encoder(ffmpeg_path: &str, encoder: &str) -> bool {
     let mut cmd = Command::new(ffmpeg_path);
     crate::proxy::strip_proxy_env_on_command(&mut cmd);
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -236,9 +238,17 @@ fn probe_ddagrab(ffmpeg_path: &str, output_idx: u32) -> bool {
         "-f",
         "lavfi",
         "-i",
-        &format!("ddagrab=output_idx={output_idx}:framerate=15:draw_mouse=0"),
+        "color=c=black:s=256x256:r=30",
         "-frames:v",
         "1",
+        "-vf",
+        "format=nv12",
+        "-c:v",
+        encoder,
+        "-profile:v",
+        "main",
+        "-bf",
+        "0",
         "-f",
         "null",
         "-",
@@ -250,7 +260,7 @@ fn probe_ddagrab(ffmpeg_path: &str, output_idx: u32) -> bool {
     let Ok(mut child) = cmd.spawn() else {
         return false;
     };
-    let deadline = Instant::now() + Duration::from_millis(2500);
+    let deadline = Instant::now() + Duration::from_millis(2000);
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return status.success(),
@@ -269,6 +279,142 @@ fn probe_ddagrab(ffmpeg_path: &str, output_idx: u32) -> bool {
             }
         }
     }
+}
+
+/// Resolve the Windows FFmpeg H.264 encoder: when `requested` is `"auto"` (or empty), probes
+/// GPU hardware encoders (`h264_nvenc` -> `h264_qsv` -> `h264_amf`) once per `ffmpeg_path`
+/// and caches the result, falling back cleanly to `libx264`.
+fn resolve_windows_encoder(ffmpeg_path: &str, requested: &str) -> String {
+    let req = requested.trim();
+    if !req.is_empty() && !req.eq_ignore_ascii_case("auto") {
+        return req.to_string();
+    }
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some(enc) = map.get(ffmpeg_path) {
+            return enc.clone();
+        }
+    }
+    let chosen = ["h264_nvenc", "h264_qsv", "h264_amf"]
+        .into_iter()
+        .find(|enc| probe_windows_hw_encoder(ffmpeg_path, enc))
+        .unwrap_or("libx264")
+        .to_string();
+    info!("Windows FFmpeg encoder auto-selected: {chosen}");
+    if let Ok(mut map) = cache.lock() {
+        map.insert(ffmpeg_path.to_string(), chosen.clone());
+    }
+    chosen
+}
+
+/// Fast one-shot probe verifying that the local FFmpeg build supports `ddagrab` AND DXGI Desktop
+/// Duplication can acquire a frame for `output_idx` in the active desktop session, returning
+/// `Some(probed_dims_opt)` on success.
+fn probe_ddagrab(ffmpeg_path: &str, output_idx: u32) -> Option<Option<(u32, u32)>> {
+    let mut cmd = Command::new(ffmpeg_path);
+    crate::proxy::strip_proxy_env_on_command(&mut cmd);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "info",
+        "-nostdin",
+        "-f",
+        "lavfi",
+        "-i",
+        &format!("ddagrab=output_idx={output_idx}:framerate=15:draw_mouse=0:output_fmt=bgra"),
+        "-frames:v",
+        "1",
+        "-f",
+        "null",
+        "-",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+
+    let Ok(mut child) = cmd.spawn() else {
+        return None;
+    };
+    let mut err_pipe = child.stderr.take();
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    info!(
+                        "Windows ddagrab probe timed out (2500ms) for output_idx={output_idx}"
+                    );
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let mut buf = Vec::new();
+    if let Some(ref mut p) = err_pipe {
+        let _ = p.take(4096).read_to_end(&mut buf);
+    }
+    let stderr_text = String::from_utf8_lossy(&buf);
+    if !ok {
+        let reason = stderr_text
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim();
+        if !reason.is_empty() {
+            info!("Windows ddagrab probe failed for output_idx={output_idx}: {reason}");
+        }
+        return None;
+    }
+    Some(parse_ddagrab_probed_dimensions(&stderr_text))
+}
+
+/// Select the DXGI `output_idx` matching `expected_dims` when possible (guards against DXGI
+/// connector order differing from Win32 geometric monitor sort on multi-monitor / VDD hosts).
+fn select_ddagrab_output_idx(
+    ffmpeg_path: &str,
+    preferred_idx: u32,
+    expected_dims: (u32, u32),
+    monitor_count: usize,
+) -> Option<u32> {
+    if let Some(dims) = probe_ddagrab(ffmpeg_path, preferred_idx) {
+        if preferred_idx == 0 || dims.is_none_or(|d| d == expected_dims) {
+            return Some(preferred_idx);
+        }
+        info!(
+            "Windows ddagrab output_idx={preferred_idx} reported {:?} != target {:?}; scanning alternate DXGI outputs",
+            dims, expected_dims
+        );
+    }
+    if preferred_idx > 0 && monitor_count > 1 {
+        let max_scan = monitor_count.min(4) as u32;
+        for alt in 0..max_scan {
+            if alt == preferred_idx {
+                continue;
+            }
+            if let Some(Some(dims)) = probe_ddagrab(ffmpeg_path, alt) {
+                if dims == expected_dims {
+                    info!(
+                        "Windows ddagrab matched target {:?} at DXGI output_idx={alt}",
+                        expected_dims
+                    );
+                    return Some(alt);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn send_mouse_input(dx: i32, dy: i32, flags: u32, mouse_data: u32) {
@@ -387,10 +533,14 @@ fn send_unicode(ch: u16) {
 
 struct WindowsCaptureHandle {
     os_display_id: u32,
+    preferred_output_idx: u32,
+    allow_ddagrab: bool,
     capture_source: WindowsCaptureSource,
     src_rect: CaptureRect,
+    custom_capture_rect: Option<CaptureRect>,
     out_w: u32,
     out_h: u32,
+    viewport: ContentViewport,
     max_pixel_edge: u32,
     fps: u32,
     bitrate_mbps: u32,
@@ -404,19 +554,78 @@ struct WindowsCaptureHandle {
 }
 
 impl WindowsCaptureHandle {
-    /// Convert local client display coordinates `(x, y)` into Win32 normalized virtual desktop `[0..65535]`.
+    fn source_label(&self) -> String {
+        match self.capture_source {
+            WindowsCaptureSource::Ddagrab { output_idx } => {
+                format!("DXGI ddagrab (output_idx={output_idx})")
+            }
+            WindowsCaptureSource::Gdigrab => "GDI gdigrab".to_string(),
+        }
+    }
+
+    fn refresh_monitor_geometry(&mut self) {
+        if let Some(custom) = self.custom_capture_rect {
+            self.src_rect = custom;
+        } else if let Some(mon) = enumerate_monitors()
+            .into_iter()
+            .find(|m| m.display_id == self.os_display_id)
+        {
+            self.src_rect = mon.rect;
+        }
+        self.viewport = compute_letterbox_viewport(
+            self.src_rect.width,
+            self.src_rect.height,
+            self.out_w,
+            self.out_h,
+        );
+    }
+
+    fn maybe_upgrade_to_ddagrab(&mut self) {
+        if !self.allow_ddagrab || is_screen_locked() {
+            return;
+        }
+        if matches!(self.capture_source, WindowsCaptureSource::Gdigrab) {
+            let mon_count = enumerate_monitors().len().max(1);
+            if let Some(idx) = select_ddagrab_output_idx(
+                &self.ffmpeg_path,
+                self.preferred_output_idx,
+                (self.src_rect.width, self.src_rect.height),
+                mon_count,
+            ) {
+                self.preferred_output_idx = idx;
+                self.capture_source = WindowsCaptureSource::Ddagrab { output_idx: idx };
+                info!(
+                    "Windows capture upgraded from GDI gdigrab back to DXGI ddagrab (output_idx={idx}, display_id={})",
+                    self.os_display_id
+                );
+            }
+        }
+    }
+
+    fn spawn_ffmpeg(&mut self, w: u32, h: u32) -> Result<FfmpegProcess> {
+        self.out_w = w;
+        self.out_h = h;
+        self.viewport = compute_letterbox_viewport(self.src_rect.width, self.src_rect.height, w, h);
+        let spec = self.build_spec(w, h);
+        let lock_guard: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(is_screen_locked);
+        FfmpegProcess::spawn_with_exit_guard(&spec, self.tx.clone(), Some(lock_guard))
+    }
+
+    /// Convert local client display coordinates `(x, y)` into Win32 normalized virtual desktop `[0..65535]`,
+    /// accounting for letterbox/pillarbox padding and clamping strictly within this monitor's pixel bounds.
     fn map_to_win32_abs(&self, x: f64, y: f64) -> (i32, i32) {
-        let cx = x.clamp(0.0, self.out_w.max(1) as f64);
-        let cy = y.clamp(0.0, self.out_h.max(1) as f64);
-        let px = self.src_rect.x as f64
-            + cx * (self.src_rect.width as f64 / self.out_w.max(1) as f64);
-        let py = self.src_rect.y as f64
-            + cy * (self.src_rect.height as f64 / self.out_h.max(1) as f64);
+        let vp = self.viewport;
+        let rel_x = ((x - vp.pad_x as f64) / vp.content_w.max(1) as f64).clamp(0.0, 1.0);
+        let rel_y = ((y - vp.pad_y as f64) / vp.content_h.max(1) as f64).clamp(0.0, 1.0);
+        let max_dx = self.src_rect.width.saturating_sub(1) as f64;
+        let max_dy = self.src_rect.height.saturating_sub(1) as f64;
+        let px = self.src_rect.x as f64 + rel_x * max_dx;
+        let py = self.src_rect.y as f64 + rel_y * max_dy;
 
         let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) } as f64;
         let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) } as f64;
-        let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1) as f64;
-        let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1) as f64;
+        let vw = (unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(2) - 1) as f64;
+        let vh = (unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(2) - 1) as f64;
 
         let nx = (((px - vx) * 65535.0) / vw).clamp(0.0, 65535.0).round() as i32;
         let ny = (((py - vy) * 65535.0) / vh).clamp(0.0, 65535.0).round() as i32;
@@ -434,10 +643,12 @@ impl WindowsCaptureHandle {
                 None,
             ),
         };
+        let vp = compute_letterbox_viewport(self.src_rect.width, self.src_rect.height, w, h);
         FfmpegPipelineSpec {
             ffmpeg_path: self.ffmpeg_path.clone(),
             input_args,
             video_filter_prefix,
+            content_viewport: Some(vp),
             out_width: w,
             out_height: h,
             max_pixel_edge: self.max_pixel_edge,
@@ -466,34 +677,67 @@ impl CaptureHandle for WindowsCaptureHandle {
     }
 
     fn set_paused(&mut self, paused: bool) -> Result<()> {
-        if self.paused == paused {
-            return Ok(());
-        }
-        self.paused = paused;
         if paused {
+            if self.paused && self.proc.is_none() {
+                return Ok(());
+            }
+            self.paused = true;
             if let Some(mut p) = self.proc.take() {
                 p.stop();
             }
-            info!("Windows capture paused (FFmpeg stopped)");
-            Ok(())
-        } else {
-            let spec = self.build_spec(self.out_w, self.out_h);
-            match FfmpegProcess::spawn(&spec, self.tx.clone()) {
-                Ok(p) => {
-                    self.proc = Some(p);
-                    info!("Windows capture resumed (FFmpeg restarted)");
-                    Ok(())
-                }
-                Err(e) => {
-                    self.paused = true;
-                    Err(e)
-                }
+            info!(
+                "Windows capture paused [{} display_id={} {}x{}] (FFmpeg stopped)",
+                self.source_label(),
+                self.os_display_id,
+                self.out_w,
+                self.out_h
+            );
+            return Ok(());
+        }
+
+        // Unpausing: skip work ONLY if already unpaused AND the child FFmpeg is still alive.
+        // If FFmpeg exited during a Windows lock-screen grace window (`has_exited() == true`),
+        // re-probe ddagrab and restart cleanly on unlock!
+        if !self.paused && self.proc.as_ref().is_some_and(|p| !p.has_exited()) {
+            return Ok(());
+        }
+        if is_screen_locked() {
+            debug!(
+                "Windows capture resume deferred while desktop is still locked (display_id={})",
+                self.os_display_id
+            );
+            return Ok(());
+        }
+        if let Some(mut p) = self.proc.take() {
+            p.stop();
+        }
+        self.paused = false;
+        self.refresh_monitor_geometry();
+        self.maybe_upgrade_to_ddagrab();
+        let (w, h) = (self.out_w, self.out_h);
+        match self.spawn_ffmpeg(w, h) {
+            Ok(p) => {
+                self.proc = Some(p);
+                info!(
+                    "Windows capture resumed [{} display_id={} {}x{}] (FFmpeg restarted)",
+                    self.source_label(),
+                    self.os_display_id,
+                    self.out_w,
+                    self.out_h
+                );
+                Ok(())
+            }
+            Err(e) => {
+                self.paused = true;
+                Err(e)
             }
         }
     }
 
     fn set_show_cursor(&mut self, show_cursor: bool) -> Result<()> {
-        if self.show_cursor == show_cursor && (self.paused || self.proc.is_some()) {
+        if self.show_cursor == show_cursor
+            && (self.paused || self.proc.as_ref().is_some_and(|p| !p.has_exited()))
+        {
             return Ok(());
         }
         let prev = self.show_cursor;
@@ -504,8 +748,8 @@ impl CaptureHandle for WindowsCaptureHandle {
         if let Some(mut p) = self.proc.take() {
             p.stop();
         }
-        let spec = self.build_spec(self.out_w, self.out_h);
-        match FfmpegProcess::spawn(&spec, self.tx.clone()) {
+        let (w, h) = (self.out_w, self.out_h);
+        match self.spawn_ffmpeg(w, h) {
             Ok(p) => {
                 self.proc = Some(p);
                 Ok(())
@@ -538,14 +782,15 @@ impl CaptureHandle for WindowsCaptureHandle {
         if bitrate_mbps > 0 {
             self.bitrate_mbps = bitrate_mbps;
         }
+        self.refresh_monitor_geometry();
         if self.paused {
             return Ok(());
         }
         if let Some(mut p) = self.proc.take() {
             p.stop();
         }
-        let spec = self.build_spec(w, h);
-        self.proc = Some(FfmpegProcess::spawn(&spec, self.tx.clone())?);
+        self.maybe_upgrade_to_ddagrab();
+        self.proc = Some(self.spawn_ffmpeg(w, h)?);
         Ok(())
     }
 
@@ -565,6 +810,10 @@ impl CaptureHandle for WindowsCaptureHandle {
                 } else {
                     send_mouse_input(nx, ny, abs | MOUSEEVENTF_LEFTDOWN, 0);
                 }
+            }
+            InputEvent::MouseMoved { x, y } => {
+                let (nx, ny) = self.map_to_win32_abs(x, y);
+                send_mouse_input(nx, ny, abs, 0);
             }
             InputEvent::MouseDragged { x, y } => {
                 let (nx, ny) = self.map_to_win32_abs(x, y);
@@ -610,6 +859,10 @@ impl CaptureHandle for WindowsCaptureHandle {
                 ch,
                 modifiers,
             } => {
+                #[link(name = "user32")]
+                extern "system" {
+                    fn VkKeyScanW(ch: u16) -> i16;
+                }
                 if let Some(vk) = key_code.and_then(map_special_key_to_vk) {
                     send_vk_with_mods(vk, modifiers);
                 } else if let Some(u) = ch {
@@ -619,7 +872,18 @@ impl CaptureHandle for WindowsCaptureHandle {
                     } else if u < 0x80 && (ascii.is_ascii_uppercase() || ascii.is_ascii_digit()) {
                         send_vk_with_mods(ascii as u16, modifiers);
                     } else {
-                        send_unicode(u);
+                        let scan = unsafe { VkKeyScanW(u) };
+                        if scan != -1 {
+                            let vk = (scan & 0xFF) as u16;
+                            let shift_flag = if (scan & 0x0100) != 0 {
+                                KEY_MOD_SHIFT
+                            } else {
+                                0
+                            };
+                            send_vk_with_mods(vk, modifiers | shift_flag);
+                        } else {
+                            send_unicode(u);
+                        }
                     }
                 }
             }
@@ -659,10 +923,17 @@ impl CaptureHandle for WindowsCaptureHandle {
             && pt.y >= self.src_rect.y
             && pt.y < self.src_rect.y + self.src_rect.height as i32;
         if inside {
-            let lx = ((pt.x - self.src_rect.x) as f64 * self.out_w as f64
-                / self.src_rect.width.max(1) as f64) as u32;
-            let ly = ((pt.y - self.src_rect.y) as f64 * self.out_h as f64
-                / self.src_rect.height.max(1) as f64) as u32;
+            let vp = self.viewport;
+            let rel_x = (pt.x - self.src_rect.x) as f64
+                / self.src_rect.width.saturating_sub(1).max(1) as f64;
+            let rel_y = (pt.y - self.src_rect.y) as f64
+                / self.src_rect.height.saturating_sub(1).max(1) as f64;
+            let lx = (vp.pad_x as f64 + rel_x * vp.content_w.saturating_sub(1) as f64)
+                .round()
+                .clamp(0.0, self.out_w.saturating_sub(1) as f64) as u32;
+            let ly = (vp.pad_y as f64 + rel_y * vp.content_h.saturating_sub(1) as f64)
+                .round()
+                .clamp(0.0, self.out_h.saturating_sub(1) as f64) as u32;
             Some(CursorState {
                 x: lx,
                 y: ly,
@@ -685,8 +956,23 @@ impl CaptureHandle for WindowsCaptureHandle {
         self.tx.close();
     }
 
+    fn backend_label(&self) -> Option<String> {
+        let cap = match self.capture_source {
+            WindowsCaptureSource::Ddagrab { .. } => "DXGI ddagrab",
+            WindowsCaptureSource::Gdigrab => "GDI gdigrab",
+        };
+        Some(format!("{cap} / {}", self.encoder))
+    }
+
+    fn last_runtime_error(&self) -> Option<String> {
+        self.proc.as_ref().and_then(|p| p.last_stderr())
+    }
+
     fn save_screenshot_png(&self, dest: &std::path::Path) -> Result<()> {
-        let status = std::process::Command::new(&self.ffmpeg_path)
+        let mut cmd = std::process::Command::new(&self.ffmpeg_path);
+        crate::proxy::strip_proxy_env_on_command(&mut cmd);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        let status = cmd
             .args([
                 "-y",
                 "-loglevel",
@@ -705,6 +991,7 @@ impl CaptureHandle for WindowsCaptureHandle {
                 "1",
             ])
             .arg(dest)
+            .stdin(Stdio::null())
             .status()?;
         if !status.success() {
             return Err(anyhow::anyhow!("ffmpeg gdigrab 截屏失败: {status}"));
@@ -746,13 +1033,14 @@ impl DisplayBackend for WindowsBackend {
     }
 
     fn lock_host_screen(&self) -> Result<()> {
-        let st = std::process::Command::new("rundll32.exe")
-            .arg("user32.dll,LockWorkStation")
-            .status()?;
-        if st.success() {
+        #[link(name = "user32")]
+        extern "system" {
+            fn LockWorkStation() -> i32;
+        }
+        if unsafe { LockWorkStation() } != 0 {
             Ok(())
         } else {
-            Err(anyhow!("Windows 锁屏命令退出异常: {st}"))
+            Err(anyhow!("Windows LockWorkStation 调用失败"))
         }
     }
 
@@ -821,44 +1109,64 @@ impl DisplayBackend for WindowsBackend {
         params: &CaptureParams,
     ) -> Result<(Box<dyn CaptureHandle>, FrameReceiver)> {
         let monitors = enumerate_monitors();
-        let mon_idx = (params.display_id as usize).min(monitors.len().saturating_sub(1));
+        let mon_idx = if params.mode == crate::config::CaptureMode::Main {
+            0
+        } else if params.display_id > 0 {
+            // Match 1-based OS `display_id` directly (display_id=1 -> primary, display_id=2 -> secondary)
+            // instead of indexing with raw 1-based ID (which was off by one on multi-monitor hosts).
+            monitors
+                .iter()
+                .position(|m| m.display_id == params.display_id)
+                .unwrap_or_else(|| {
+                    (params.display_id as usize)
+                        .saturating_sub(1)
+                        .min(monitors.len().saturating_sub(1))
+                })
+        } else if params.mode == crate::config::CaptureMode::Extend && monitors.len() >= 2 {
+            info!(
+                "Windows Extend mode: auto-selecting secondary/virtual monitor #1 (of {} displays) as extended screen",
+                monitors.len()
+            );
+            1
+        } else {
+            if params.mode == crate::config::CaptureMode::Extend && monitors.len() <= 1 {
+                info!(
+                    "Windows Extend mode requested, but only 1 display detected (no virtual display driver installed) — falling back to mirroring main display"
+                );
+            }
+            0
+        };
         let chosen_mon = &monitors[mon_idx];
         let src_rect = params.capture_rect.unwrap_or(chosen_mon.rect);
         let (out_w, out_h) =
             clamp_pixel_dimensions(params.width, params.height, params.max_pixel_edge);
+        let allow_ddagrab = params.capture_rect.is_none();
+        let mut preferred_output_idx = mon_idx as u32;
+        let viewport = compute_letterbox_viewport(src_rect.width, src_rect.height, out_w, out_h);
+        let encoder = resolve_windows_encoder(&params.ffmpeg_path, &params.encoder);
 
-        let capture_source = if params.capture_rect.is_some() {
+        let start_paused = params.start_paused || is_screen_locked();
+        let capture_source = if !allow_ddagrab {
             WindowsCaptureSource::Gdigrab
-        } else if probe_ddagrab(&params.ffmpeg_path, mon_idx as u32) {
-            WindowsCaptureSource::Ddagrab {
-                output_idx: mon_idx as u32,
-            }
+        } else if start_paused {
+            // Defer DXGI probing until unlock/resume so a lock-screen reconnect never poisons
+            // `capture_source` into a permanent `gdigrab` downgrade!
+            WindowsCaptureSource::Gdigrab
+        } else if let Some(idx) = select_ddagrab_output_idx(
+            &params.ffmpeg_path,
+            preferred_output_idx,
+            (src_rect.width, src_rect.height),
+            monitors.len(),
+        ) {
+            preferred_output_idx = idx;
+            WindowsCaptureSource::Ddagrab { output_idx: idx }
         } else {
             info!(
                 "Windows ddagrab unavailable for output_idx={}, falling back to gdigrab",
-                mon_idx
+                preferred_output_idx
             );
             WindowsCaptureSource::Gdigrab
         };
-
-        let source_label = match capture_source {
-            WindowsCaptureSource::Ddagrab { output_idx } => {
-                format!("DXGI ddagrab (output_idx={output_idx})")
-            }
-            WindowsCaptureSource::Gdigrab => "GDI gdigrab".to_string(),
-        };
-        info!(
-            "Windows capture source [{}]: monitor #{} (display_id={}) rect=({},{} {}x{}) -> output={}x{}",
-            source_label,
-            mon_idx,
-            chosen_mon.display_id,
-            src_rect.x,
-            src_rect.y,
-            src_rect.width,
-            src_rect.height,
-            out_w,
-            out_h
-        );
 
         let (tx, rx) = if params.all_intra {
             latest_frame_channel()
@@ -867,23 +1175,56 @@ impl DisplayBackend for WindowsBackend {
         };
         let mut handle = WindowsCaptureHandle {
             os_display_id: chosen_mon.display_id,
+            preferred_output_idx,
+            allow_ddagrab,
             capture_source,
             src_rect,
+            custom_capture_rect: params.capture_rect,
             out_w,
             out_h,
+            viewport,
             max_pixel_edge: params.max_pixel_edge,
             fps: params.fps,
             bitrate_mbps: params.bitrate_mbps,
-            encoder: params.encoder.clone(),
+            encoder,
             ffmpeg_path: params.ffmpeg_path.clone(),
             all_intra: params.all_intra,
             show_cursor: params.show_cursor,
-            paused: false,
-            tx: tx.clone(),
+            paused: start_paused,
+            tx,
             proc: None,
         };
-        let spec = handle.build_spec(out_w, out_h);
-        handle.proc = Some(FfmpegProcess::spawn(&spec, tx)?);
+        if start_paused {
+            info!(
+                "Windows capture initialized in paused state (host locked): monitor #{} (display_id={}) rect=({},{} {}x{}) -> output={}x{} (ddagrab probe deferred until unlock)",
+                mon_idx,
+                chosen_mon.display_id,
+                src_rect.x,
+                src_rect.y,
+                src_rect.width,
+                src_rect.height,
+                out_w,
+                out_h
+            );
+        } else {
+            info!(
+                "Windows capture source [{}]: monitor #{} (display_id={}) rect=({},{} {}x{}) -> output={}x{} (content={}x{} pad=({},{}))",
+                handle.source_label(),
+                mon_idx,
+                chosen_mon.display_id,
+                src_rect.x,
+                src_rect.y,
+                src_rect.width,
+                src_rect.height,
+                out_w,
+                out_h,
+                viewport.content_w,
+                viewport.content_h,
+                viewport.pad_x,
+                viewport.pad_y
+            );
+            handle.proc = Some(handle.spawn_ffmpeg(out_w, out_h)?);
+        }
         Ok((Box::new(handle), rx))
     }
 }

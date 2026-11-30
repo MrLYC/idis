@@ -216,6 +216,7 @@ pub(super) fn handle_ws_stream(
         let mut ctrl_win_start = Instant::now();
         let mut ctrl_win_count: u32 = 0;
         let mut sig_win_count: u32 = 0;
+        let mut input_win_count: u32 = 0;
         let mut ping_sec: u64 = 0;
         let mut ping_count: u32 = 0;
         let mut last_idr_req = Instant::now() - Duration::from_secs(1);
@@ -236,6 +237,7 @@ pub(super) fn handle_ws_stream(
                                     ctrl_win_start = Instant::now();
                                     ctrl_win_count = 0;
                                     sig_win_count = 0;
+                                    input_win_count = 0;
                                 }
                                 if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&payload)
                                 {
@@ -243,6 +245,14 @@ pub(super) fn handle_ws_stream(
                                     if msg_type == Some("p2p_signal") {
                                         sig_win_count = sig_win_count.saturating_add(1);
                                         if sig_win_count > 200 {
+                                            continue;
+                                        }
+                                    } else if msg_type == Some("input") {
+                                        if payload.len() > 512 {
+                                            continue;
+                                        }
+                                        input_win_count = input_win_count.saturating_add(1);
+                                        if input_win_count > 160 {
                                             continue;
                                         }
                                     } else {
@@ -352,6 +362,55 @@ pub(super) fn handle_ws_stream(
                                                     .set_web_viewer_visible(viewer_id, visible);
                                             }
                                         }
+                                        Some("input") => {
+                                            if let Some(kind) =
+                                                val.get("kind").and_then(|v| v.as_str())
+                                            {
+                                                let nx = val.get("x").and_then(|v| v.as_f64());
+                                                let ny = val.get("y").and_then(|v| v.as_f64());
+                                                let right_click = val
+                                                    .get("right_click")
+                                                    .and_then(|v| v.as_bool())
+                                                    .unwrap_or(false);
+                                                let dx = val
+                                                    .get("dx")
+                                                    .and_then(|v| v.as_f64())
+                                                    .unwrap_or(0.0);
+                                                let dy = val
+                                                    .get("dy")
+                                                    .and_then(|v| v.as_f64())
+                                                    .unwrap_or(0.0);
+                                                let key_code = val
+                                                    .get("key_code")
+                                                    .and_then(|v| v.as_u64())
+                                                    .and_then(|n| u16::try_from(n).ok());
+                                                let ch = val
+                                                    .get("ch")
+                                                    .and_then(|v| v.as_u64())
+                                                    .and_then(|n| u16::try_from(n).ok());
+                                                let text =
+                                                    val.get("text").and_then(|v| v.as_str());
+                                                let modifiers = val
+                                                    .get("modifiers")
+                                                    .and_then(|v| v.as_u64())
+                                                    .unwrap_or(0)
+                                                    as u8;
+                                                let _ = reader_registry
+                                                    .inject_web_viewer_normalized_input(
+                                                        viewer_id,
+                                                        kind,
+                                                        nx,
+                                                        ny,
+                                                        right_click,
+                                                        dx,
+                                                        dy,
+                                                        key_code,
+                                                        ch,
+                                                        text,
+                                                        modifiers,
+                                                    );
+                                            }
+                                        }
                                         _ => {}
                                     }
                                 }
@@ -423,6 +482,7 @@ pub(super) fn handle_ws_stream(
     });
 
     let mut last_ping = Instant::now();
+    let mut last_sent_control = false;
     let mut last_sent_source: Option<(&'static str, bool)> = None;
     let mut last_sent_epoch: u64 = 0;
     let mut last_sent_init_gen: u64 = 0;
@@ -615,6 +675,45 @@ pub(super) fn handle_ws_stream(
                 break;
             }
             state.registry.request_active_keyframes();
+        }
+
+        // 2c) Push remote-control grant/revoke state changes immediately & switch active
+        //     controller off P2P relay to direct WS for lower interactive latency.
+        let cur_is_ctrl = state.registry.is_web_viewer_controller(viewer_id);
+        if cur_is_ctrl != last_sent_control {
+            if cur_is_ctrl && p2p_registered {
+                let _ = state.p2p.unregister_and_maybe_reset(viewer_id, || {});
+                ws_direct_paused.store(false, Ordering::Release);
+                p2p_registered = false;
+            }
+            let meta = serde_json::json!({
+                "type": "control_state",
+                "granted": cur_is_ctrl,
+            })
+            .to_string();
+            let mut w = shared_writer.lock().unwrap();
+            if kicked_io.load(Ordering::Acquire) {
+                if state.registry.is_web_lock_disconnect_blocking() {
+                    kicked_by_lock = true;
+                } else {
+                    kicked_by_admin = true;
+                }
+                break;
+            }
+            if main_write_failed.load(Ordering::Acquire)
+                || write_ws_frame_tcp_deadline(
+                    &mut w,
+                    0x1,
+                    meta.as_bytes(),
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .is_err()
+            {
+                write_failed = true;
+                main_write_failed.store(true, Ordering::Release);
+                break;
+            }
+            last_sent_control = cur_is_ctrl;
         }
 
         // 3) Seed a static cached IDR on initial connect or P2P->WS fallback for instant display,

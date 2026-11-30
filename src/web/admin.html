@@ -327,7 +327,7 @@
   </div>
   <div class="tabs">
     <button class="tab active" id="tabAdmin">管理后台</button>
-    <a class="tab" id="tabView" href="/view" style="text-decoration:none;display:inline-flex;align-items:center">扩展屏观看</a>
+    <a class="tab hidden" id="tabView" href="#" target="_blank" rel="noopener" style="text-decoration:none;display:inline-flex;align-items:center">网页副屏观看 ↗</a>
   </div>
 </header>
 
@@ -605,6 +605,14 @@
         </span>
       </h2>
       <div class="sku-form">
+        <div class="sku-row">
+          <div class="sku-label">屏幕模式</div>
+          <div class="sku-body">
+            <div class="sku-chips" id="ipadScreenModeChips"></div>
+            <div style="color:var(--muted);font-size:12px" id="ipadScreenModeHint"></div>
+          </div>
+        </div>
+
         <div class="sku-row">
           <div class="sku-label">画质预设</div>
           <div class="sku-body">
@@ -924,6 +932,18 @@
         <span class="summary-title">受信设备 <span id="trustedCountBadge" class="badge info">0</span></span>
         <span style="color:var(--muted);font-size:12px;font-weight:400" id="trustFilePath"></span>
       </summary>
+      <div class="row" style="margin-bottom:10px;padding:8px 10px;background:var(--bg);border:1px solid var(--border);border-radius:6px;gap:8px;flex-wrap:wrap">
+        <span style="font-size:12px;color:var(--muted)">受信有效期(小时，0=永不过期)</span>
+        <input id="trustTtlInput" type="number" min="0" max="8760" value="72" style="width:74px;padding:4px 8px;font-size:12px">
+        <button type="button" onclick="saveTrustPolicy(24)">1天</button>
+        <button type="button" onclick="saveTrustPolicy(72)">3天</button>
+        <button type="button" onclick="saveTrustPolicy(168)">7天</button>
+        <button type="button" onclick="saveTrustPolicy(0)">永不过期</button>
+        <span style="font-size:12px;color:var(--muted);margin-left:6px">检查间隔(分钟)</span>
+        <input id="trustCleanupInput" type="number" min="0" max="10080" value="120" style="width:74px;padding:4px 8px;font-size:12px">
+        <button type="button" class="primary" onclick="saveTrustPolicy()">保存</button>
+        <span style="font-size:11px;color:var(--muted)">全局统一生效：启动、连接或周期检查时，在线/重连设备重置有效期，超期离线设备自动清理</span>
+      </div>
       <div class="row" style="margin-bottom:12px">
         <input id="addFingerprint" type="text" placeholder="设备指纹，如 fp:a1b2c3d4e5f60718293a4b5c">
         <input id="addName" type="text" placeholder="备注名称，如 My iPad">
@@ -932,7 +952,7 @@
       <div id="trustMsg" class="msg"></div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>设备指纹</th><th>名称</th><th>型号</th><th>独立偏好</th><th>操作</th></tr></thead>
+          <thead><tr><th>设备指纹</th><th>名称</th><th>型号</th><th>有效期</th><th>独立偏好</th><th>操作</th></tr></thead>
           <tbody id="trustedBody"></tbody>
         </table>
       </div>
@@ -985,6 +1005,7 @@ let webServerBaseline = null;
 let lastNativeDims = { w: 1024, h: 768, connected: false };
 let lastSupportsHidpi = true;
 let lastSupportsLiveAbr = true;
+let lastSupportsVirtualDisplay = true;
 let lastWebScreenMode = 'follow_ipad';
 let lastLogText = '';
 function debugTrace(event, data = {}) {
@@ -1344,8 +1365,26 @@ async function refreshAdmin() {
 
   const maxExtTxt = d.settings.max_extended_screens === 0 ? '不限' : d.settings.max_extended_screens;
   const maxWebTxt = d.settings.max_web_viewers === 0 ? '禁止' : d.settings.max_web_viewers;
+  const tabViewEl = document.getElementById('tabView');
+  if (tabViewEl) {
+    const viewUrl = (d.connection && d.connection.web_viewer_listening)
+      ? ((d.connection.web_viewer_token_urls && d.connection.web_viewer_token_urls[0])
+          || (d.connection.web_viewer_urls && d.connection.web_viewer_urls[0])
+          || '')
+      : '';
+    if (viewUrl) {
+      tabViewEl.href = viewUrl;
+      tabViewEl.classList.remove('hidden');
+    } else {
+      tabViewEl.removeAttribute('href');
+      tabViewEl.classList.add('hidden');
+    }
+  }
+  const effectiveModeTxt = (d.host.mode === 'Extend' && !lastSupportsVirtualDisplay && Array.isArray(d.screens) && d.screens.length <= 1)
+    ? 'Extend (当前镜像主屏)'
+    : d.host.mode;
   const hostStatsSig = JSON.stringify([
-    d.host.host_name, d.host.os, d.host.arch, d.host.usb, d.host.wifi, d.host.mode,
+    d.host.host_name, d.host.os, d.host.arch, d.host.usb, d.host.wifi, effectiveModeTxt,
     d.host.idle_exit_secs,
     d.settings.active_extended_screens, maxExtTxt, d.settings.active_web_viewers, maxWebTxt,
   ]);
@@ -1353,7 +1392,7 @@ async function refreshAdmin() {
     lastHostStatsSig = hostStatsSig;
     document.getElementById('hostStats').innerHTML = [
       ['主机', `<div class="metric-lines"><div class="metric-line">${esc(d.host.host_name)}</div><div class="metric-line" style="color:var(--muted);font-weight:500;font-size:12px">${esc(d.host.os)} / ${esc(d.host.arch)}</div></div>`],
-      ['传输通道', `<div class="metric-lines"><div class="metric-line">${d.host.usb ? 'USB 已启' : 'USB 关闭'} · ${d.host.wifi ? 'Wi-Fi 已启' : 'Wi-Fi 关闭'}</div><div class="metric-line" style="color:var(--muted);font-weight:500;font-size:12px">模式 ${esc(d.host.mode)}</div></div>`],
+      ['传输通道', `<div class="metric-lines"><div class="metric-line">${d.host.usb ? 'USB 已启' : 'USB 关闭'} · ${d.host.wifi ? 'Wi-Fi 已启' : 'Wi-Fi 关闭'}</div><div class="metric-line" style="color:var(--muted);font-weight:500;font-size:12px">模式 ${esc(effectiveModeTxt)}</div></div>`],
       ['连接概况', `<div class="metric-lines"><div class="metric-line">扩展屏 ${d.settings.active_extended_screens} / ${maxExtTxt}</div><div class="metric-line" style="color:var(--muted);font-weight:500;font-size:12px">网页观众 ${d.settings.active_web_viewers} / ${maxWebTxt}</div></div>`],
       ['运行时长', `<div class="metric-lines"><div class="metric-line" data-uptime-val>${d.host.uptime_secs}s</div><div class="metric-line" style="color:var(--muted);font-weight:500;font-size:12px">空闲退出 ${d.host.idle_exit_secs ? d.host.idle_exit_secs + 's' : '关闭'}</div></div>`],
     ].map(([k,v]) => `<div class="stat"><div class="label">${k}</div><div class="val">${v}</div></div>`).join('');
@@ -1420,6 +1459,7 @@ async function refreshAdmin() {
     return [s.id, s.key, s.name, s.model, s.transport, s.fingerprint, s.authorized, s.awaiting_confirm, s.streaming, s.stream_paused,
       s.logical_width, s.logical_height, s.width, s.height, s.hidpi, s.is_pixel_exact,
       s.in_flight, s.max_in_flight, s.dropped_frames, s.auto_max_in_flight,
+      s.frames_sent, s.actual_fps, s.actual_bitrate_kbps, s.capture_backend,
       s.abr && s.abr.enabled, s.abr && s.abr.tier, s.abr && s.abr.scale_pct, s.abr && s.abr.target_bitrate_mbps, s.abr && s.abr.rtt_ms, s.abr && s.abr.unfocused_fps_halved, s.abr && s.abr.target_fps,
       p && p.id, p && p.fingerprint];
   }));
@@ -1455,7 +1495,20 @@ async function refreshAdmin() {
           ${s.is_pixel_exact ? '<span class="badge ok" style="margin-left:4px">1:1 对齐</span>' : (s.width && s.logical_width ? '<span class="badge warn" style="margin-left:4px">非整数缩放</span>' : '')}
           ${s.abr && s.abr.enabled && s.abr.tier > 0 ? `<span class="badge warn" style="margin-left:4px">ABR ${s.abr.scale_pct}%·${s.abr.target_bitrate_mbps}M</span>` : ''}
           ${s.abr && s.abr.unfocused_fps_halved ? `<span class="badge info" style="margin-left:4px">失焦降帧 ${s.abr.target_fps}fps</span>` : ''}
-          ${(s.width && s.logical_width && (s.width !== s.logical_width || s.height !== s.logical_height)) ? `<div style="color:var(--muted);font-size:11px">推流 ${s.width}×${s.height}${s.abr && s.abr.rtt_ms != null ? ` · RTT ${s.abr.rtt_ms}ms` : ''}</div>` : (s.abr && s.abr.rtt_ms != null ? `<div style="color:var(--muted);font-size:11px">RTT ${s.abr.rtt_ms}ms</div>` : '')}
+          ${(() => {
+            const bits = [];
+            if (s.width && s.logical_width && (s.width !== s.logical_width || s.height !== s.logical_height)) {
+              bits.push(`推流 ${s.width}×${s.height}`);
+            }
+            if (s.streaming && !s.stream_paused && (s.actual_fps > 0 || s.frames_sent > 0)) {
+              const fpsTxt = `${Number(s.actual_fps || 0).toFixed(1)}fps`;
+              const brTxt = s.actual_bitrate_kbps > 0 ? ` · ${(s.actual_bitrate_kbps / 1000).toFixed(1)}Mbps` : '';
+              bits.push(`${fpsTxt}${brTxt}`);
+            }
+            if (s.abr && s.abr.rtt_ms != null) bits.push(`RTT ${s.abr.rtt_ms}ms`);
+            if (s.capture_backend) bits.push(esc(s.capture_backend));
+            return bits.length ? `<div style="color:var(--muted);font-size:11px">${bits.join(' · ')}</div>` : '';
+          })()}
         </td>
         <td>${statusBadge}</td>
         <td>${s.in_flight}/${s.max_in_flight || '∞'} · 丢 ${s.dropped_frames}${s.auto_max_in_flight ? ' <span class="badge ok">自动</span>' : ''}</td>
@@ -1491,6 +1544,7 @@ async function refreshAdmin() {
 
   lastSupportsHidpi = d.host.supports_hidpi !== false;
   lastSupportsLiveAbr = !d.host.capabilities || d.host.capabilities.live_abr_quality !== false;
+  lastSupportsVirtualDisplay = !d.host.capabilities || d.host.capabilities.virtual_display !== false;
   supportsWebIndependent = !!d.host.supports_independent_web_screen;
   lastWebScreenMode = d.settings.web_screen_mode || (d.settings.web_independent_screen ? 'independent' : 'follow_ipad');
   lastWebIndependent = lastWebScreenMode === 'independent';
@@ -1646,11 +1700,11 @@ async function refreshAdmin() {
     const mifTag = d.settings.auto_max_in_flight !== false ? ' · 在途自动' : ` · 在途${d.settings.max_in_flight}`;
     const abrTag = (v.adaptive_quality && lastSupportsLiveAbr) ? ' · ABR' : '';
     const curTag = d.settings.client_cursor ? ' · 客户端鼠标' : '';
-    const focusTag = v.half_fps_when_unfocused ? ' · 失焦降帧' : '';
+    const focusTag = (v.half_fps_when_unfocused && lastSupportsLiveAbr) ? ' · 失焦降帧' : '';
     document.getElementById('videoSummaryBadge').textContent = `${resText} · ${v.fps}fps · ${v.bitrate_mbps}Mbps · ${v.hidpi}x${edgeTag}${mifTag}${abrTag}${curTag}${focusTag}`;
     if (!videoFormDirty) {
       syncIpadDraftFromServer(d);
-      const ipadSig = JSON.stringify([ipadDraft, lastNativeDims, lastSupportsHidpi, lastSupportsLiveAbr]);
+      const ipadSig = JSON.stringify([ipadDraft, lastNativeDims, lastSupportsHidpi, lastSupportsLiveAbr, lastSupportsVirtualDisplay]);
       if (ipadSig !== lastIpadSkuSig) {
         lastIpadSkuSig = ipadSig;
         renderIpadSkuForm();
@@ -1695,6 +1749,7 @@ async function refreshAdmin() {
   const viewersSig = JSON.stringify([
     (d.web_viewers || []).map(v => [
       v.id, v.peer, v.fingerprint, v.label, v.target_screen || '', v.screen_label || '',
+      !!v.can_control, !!v.is_preview_only,
       v.p2p_active, v.p2p_parent_id, v.p2p_children,
       v.p2p_supported, v.p2p_can_relay, v.p2p_fallback_reason,
     ]),
@@ -1727,9 +1782,11 @@ async function refreshAdmin() {
       const optsHtml = screenOpts.map(o =>
         `<option value="${esc(o.value)}"${o.value === curTarget ? ' selected' : ''}>${esc(o.label)}</option>`
       ).join('');
+      const ctrlBadge = v.can_control ? ' <span class="badge ok">主控中</span>' : (v.is_preview_only ? ' <span class="badge">预览</span>' : '');
+      const ctrlBtn = v.is_preview_only ? '' : `<button class="${v.can_control ? 'warn' : 'primary'} btn-toggle-control" data-id="${v.id}" data-grant="${v.can_control ? '0' : '1'}">${v.can_control ? '收回主控' : '设为主控'}</button>`;
       return `
       <tr>
-        <td>#${v.id}</td>
+        <td>#${v.id}${ctrlBadge}</td>
         <td><code>${esc(v.peer)}</code>${v.label || v.fingerprint ? `<div style="color:var(--muted);font-size:11px">${esc(v.label || '')}${v.fingerprint ? ` · <code>${esc(v.fingerprint)}</code>` : ''}</div>` : ''}</td>
         <td>
           <select class="viewer-screen-select" data-id="${v.id}" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-size:12px;max-width:190px">
@@ -1738,12 +1795,15 @@ async function refreshAdmin() {
         </td>
         <td>${p2pTag}</td>
         <td data-viewer-conn="${v.id}">${v.connected_secs}s</td>
-        <td><button class="danger btn-kick-viewer" data-id="${v.id}">踢出</button></td>
+        <td><div class="row">${ctrlBtn}<button class="danger btn-kick-viewer" data-id="${v.id}">踢出</button></div></td>
       </tr>
     `;
     }).join('') : '<tr><td colspan="6" style="color:var(--muted)">暂无在线网页观众</td></tr>';
     vbody.querySelectorAll('.btn-kick-viewer').forEach(btn => {
       btn.addEventListener('click', () => kickViewer(Number(btn.dataset.id)));
+    });
+    vbody.querySelectorAll('.btn-toggle-control').forEach(btn => {
+      btn.addEventListener('click', () => toggleViewerControl(Number(btn.dataset.id), btn.dataset.grant === '1'));
     });
     vbody.querySelectorAll('.viewer-screen-select').forEach(sel => {
       sel.addEventListener('change', () => assignViewerScreen(Number(sel.dataset.id), sel.value));
@@ -1864,6 +1924,14 @@ async function refreshAdmin() {
   if (cfgCard && cfgCard.open && !configLoadedOnce) {
     loadConfigYaml(false);
   }
+  const tTtlInp = document.getElementById('trustTtlInput');
+  if (tTtlInp && d.settings.trust_ttl_hours !== undefined && document.activeElement !== tTtlInp) {
+    tTtlInp.value = d.settings.trust_ttl_hours;
+  }
+  const tCleanInp = document.getElementById('trustCleanupInput');
+  if (tCleanInp && d.settings.trust_cleanup_mins !== undefined && document.activeElement !== tCleanInp) {
+    tCleanInp.value = d.settings.trust_cleanup_mins;
+  }
   const tCount = document.getElementById('trustedCountBadge');
   if (tCount) tCount.textContent = String(d.trusted_devices.length);
   const tb = document.getElementById('trustedBody');
@@ -1877,9 +1945,25 @@ async function refreshAdmin() {
     if (t.adaptive_quality != null) parts.push(t.adaptive_quality ? 'ABR开' : 'ABR关');
     return parts.join(' · ');
   };
-  const trustedSig = JSON.stringify(d.trusted_devices.map(t => [
-    t.fingerprint, t.name, t.model, t.width, t.height, t.fps, t.bitrate_mbps, t.hidpi, t.max_pixel_edge, t.adaptive_quality,
-  ]));
+  const nowSec = Math.floor(Date.now() / 1000);
+  const formatTrustExpiry = (t) => {
+    if (!t.expires_at) return '<span class="badge ok">永不过期</span>';
+    const rem = Math.max(0, Number(t.expires_at) - nowSec);
+    if (rem <= 0) return '<span class="badge warn">已到期(待清理)</span>';
+    const days = Math.floor(rem / 86400);
+    const hrs = Math.floor((rem % 86400) / 3600);
+    const mins = Math.floor((rem % 3600) / 60);
+    const remTxt = days > 0 ? `${days}天${hrs}小时` : (hrs > 0 ? `${hrs}小时${mins}分` : `${Math.max(1, mins)}分钟`);
+    return `<span class="badge ${rem < 21600 ? 'warn' : 'info'}" title="在线或有效期内再次连接将重置为全局有效期">剩余 ${remTxt}</span>`;
+  };
+  const trustedSig = JSON.stringify([
+    Math.floor(nowSec / 60),
+    d.settings.trust_ttl_hours,
+    d.trusted_devices.map(t => [
+      t.fingerprint, t.name, t.model, t.expires_at, t.last_seen_at,
+      t.width, t.height, t.fps, t.bitrate_mbps, t.hidpi, t.max_pixel_edge, t.adaptive_quality,
+    ]),
+  ]);
   if (trustedSig !== lastTrustedSig && !tb.querySelector('[data-armed="1"]')) {
     lastTrustedSig = trustedSig;
     tb.innerHTML = d.trusted_devices.length ? d.trusted_devices.map(t => {
@@ -1895,11 +1979,12 @@ async function refreshAdmin() {
         <td><code>${esc(t.fingerprint)}</code></td>
         <td>${esc(t.name)}</td>
         <td>${esc(t.model)}</td>
+        <td>${formatTrustExpiry(t)}</td>
         <td>${prefCell}</td>
         <td>${clearBtn}<button class="danger btn-revoke-trusted" data-fp="${esc(t.fingerprint)}">撤销</button></td>
       </tr>
     `;
-    }).join('') : '<tr><td colspan="5" style="color:var(--muted)">暂无受信设备</td></tr>';
+    }).join('') : '<tr><td colspan="6" style="color:var(--muted)">暂无受信设备</td></tr>';
     tb.querySelectorAll('.btn-clear-dev-prefs').forEach(btn => {
       btn.addEventListener('click', () => clearTrustedPrefs(btn.dataset.fp || null));
     });
@@ -1931,9 +2016,10 @@ async function refreshAdmin() {
   }
 }
 
-function shellQuote(s) {
+function shellQuote(s, isWin) {
   const str = String(s ?? '');
   if (/^[A-Za-z0-9_./:@=+-]+$/.test(str)) return str;
+  if (isWin) return '"' + str.replace(/"/g, '\\"') + '"';
   return "'" + str.replace(/'/g, "'\\''") + "'";
 }
 
@@ -1941,13 +2027,14 @@ function buildCliCommand(d) {
   const c = d.cli_config || {};
   const v = d.video || {};
   const s = d.settings || {};
+  const isWin = !!(d.host && d.host.os === 'windows');
   const includeToken = !!document.getElementById('cliIncludeToken')?.checked;
   const showAll = !!document.getElementById('cliShowAll')?.checked;
   const multiline = !!document.getElementById('cliMultiline')?.checked;
-  const parts = ['idis'];
+  const parts = [isWin ? 'idis.exe' : 'idis'];
   const pushFlag = (flag, val) => {
     if (val === undefined) parts.push(flag);
-    else parts.push(`${flag} ${shellQuote(val)}`);
+    else parts.push(`${flag} ${shellQuote(val, isWin)}`);
   };
 
   if (c.mode && (showAll || c.mode !== 'extend')) pushFlag('--mode', c.mode);
@@ -1970,12 +2057,15 @@ function buildCliCommand(d) {
   if (v.hidpi >= 2 || (showAll && v.hidpi)) pushFlag('--hidpi', v.hidpi >= 2 ? 2 : 1);
   if (v.integer_scale) pushFlag('--integer-scale');
   if (v.max_pixel_edge > 0) pushFlag('--max-pixel-edge', v.max_pixel_edge);
-  if (v.adaptive_quality === false) {
-    pushFlag('--no-adaptive-quality');
-  } else if (v.abr_sensitivity && (showAll || v.abr_sensitivity !== 'balanced')) {
-    pushFlag('--abr-sensitivity', v.abr_sensitivity);
+  const supportsLiveAbr = !(d.host && d.host.capabilities && d.host.capabilities.live_abr_quality === false);
+  if (supportsLiveAbr) {
+    if (v.adaptive_quality === false) {
+      pushFlag('--no-adaptive-quality');
+    } else if (v.abr_sensitivity && (showAll || v.abr_sensitivity !== 'balanced')) {
+      pushFlag('--abr-sensitivity', v.abr_sensitivity);
+    }
+    if (v.half_fps_when_unfocused) pushFlag('--half-fps-unfocused');
   }
-  if (v.half_fps_when_unfocused) pushFlag('--half-fps-unfocused');
 
   // Live runtime policies
   if (s.allow_input) pushFlag('--allow-input');
@@ -2036,6 +2126,10 @@ function buildCliCommand(d) {
     pushFlag('--web-independent-screen');
   }
   if (s.web_require_approval) pushFlag('--web-require-approval');
+  const tTtl = s.trust_ttl_hours !== undefined ? s.trust_ttl_hours : c.trust_ttl_hours;
+  if (tTtl !== undefined && (showAll || tTtl !== 72)) pushFlag('--trust-ttl-hours', tTtl);
+  const tClean = s.trust_cleanup_mins !== undefined ? s.trust_cleanup_mins : c.trust_cleanup_mins;
+  if (tClean !== undefined && (showAll || tClean !== 120)) pushFlag('--trust-cleanup-mins', tClean);
   if (c.web_width && (showAll || c.web_width !== 1280)) pushFlag('--web-width', c.web_width);
   if (c.web_height && (showAll || c.web_height !== 720)) pushFlag('--web-height', c.web_height);
   if (c.web_fps && (showAll || c.web_fps !== 30)) pushFlag('--web-fps', c.web_fps);
@@ -2049,7 +2143,7 @@ function buildCliCommand(d) {
   if (c.qr) pushFlag('--qr');
   if (c.debug) pushFlag('--debug');
 
-  return multiline ? parts.join(' \\\n  ') : parts.join(' ');
+  return multiline ? parts.join(isWin ? ' `\n  ' : ' \\\n  ') : parts.join(' ');
 }
 
 function renderCliCommand() {
@@ -2094,15 +2188,23 @@ async function kickViewer(id) {
   refreshAdmin();
 }
 
+const pendingInFlight = new Set();
 async function decidePending(id, decision) {
-  const r = await api('/api/admin/pending/decide', { method: 'POST', body: JSON.stringify({ id, decision }) });
-  if (!r.ok || !r.data || r.data.ok === false) {
-    showToast((r.data && r.data.error) || '审批请求已过期或对方已断开', 'warn');
+  if (pendingInFlight.has(id)) return;
+  pendingInFlight.add(id);
+  document.querySelectorAll(`.btn-decide-pending[data-id="${id}"]`).forEach(b => { b.disabled = true; });
+  try {
+    const r = await api('/api/admin/pending/decide', { method: 'POST', body: JSON.stringify({ id, decision }) });
+    if (!r.ok || !r.data || r.data.ok === false) {
+      showToast((r.data && r.data.error) || '审批请求已过期或对方已断开', 'warn');
+      refreshAdmin();
+      return;
+    }
+    showToast(decision === 'deny' ? '已拒绝连接请求' : '已放行连接请求', 'ok');
     refreshAdmin();
-    return;
+  } finally {
+    pendingInFlight.delete(id);
   }
-  showToast(decision === 'deny' ? '已拒绝连接请求' : '已放行连接请求', 'ok');
-  refreshAdmin();
 }
 
 async function toggleAllowInput() {
@@ -2176,6 +2278,33 @@ async function savePortIdleClose(presetSecs) {
   if (!r.ok) { showToast((r.data && r.data.error) || '保存端口空闲自动关闭失败', 'err'); return; }
   showToast(secs === 0 ? '已关闭端口空闲自动关闭' : `端口空闲自动关闭已设为 ${fmtIdleCountdown(secs)}`, 'ok');
   lastConnSig = '';
+  refreshAdmin();
+}
+
+async function saveTrustPolicy(presetTtlHours) {
+  const ttlInp = document.getElementById('trustTtlInput');
+  const cleanInp = document.getElementById('trustCleanupInput');
+  const hours = presetTtlHours !== undefined ? Number(presetTtlHours) : parseInt(ttlInp ? ttlInp.value : '', 10);
+  const mins = parseInt(cleanInp ? cleanInp.value : '120', 10);
+  if (isNaN(hours) || hours < 0 || hours > 8760) {
+    showToast('受信有效期需在 0 ~ 8760 小时之间', 'err');
+    return;
+  }
+  if (isNaN(mins) || mins < 0 || mins > 10080) {
+    showToast('检查间隔需在 0 ~ 10080 分钟之间', 'err');
+    return;
+  }
+  if (ttlInp) ttlInp.value = hours;
+  if (cleanInp) cleanInp.value = mins;
+  const r = await api('/api/admin/settings', {
+    method: 'POST',
+    body: JSON.stringify({ trust_ttl_hours: hours, trust_cleanup_mins: mins }),
+  });
+  if (!r.ok) { showToast((r.data && r.data.error) || '保存受信有效期失败', 'err'); return; }
+  const ttlDesc = hours === 0 ? '永不过期' : `${hours}小时（在线/重连自动续期）`;
+  const cleanDesc = mins === 0 ? '关闭定时检查' : `每 ${mins} 分钟检查`;
+  showToast(`受信策略已更新：${ttlDesc} · ${cleanDesc}`, 'ok');
+  lastTrustedSig = '';
   refreshAdmin();
 }
 
@@ -2392,6 +2521,7 @@ function syncIpadDraftFromServer(d) {
     mifMode = [0, 2, 4].includes(mif) ? String(mif) : 'custom';
   }
   const next = {
+    screenMode: s.ipad_screen_mode || 'extend',
     qualityMode: inferQualityKey(fps, bitrate),
     fps,
     bitrate,
@@ -2422,6 +2552,35 @@ function renderIpadSkuForm() {
     resLbl.textContent = lastNativeDims.connected
       ? `分辨率 · ${lastNativeDims.w}×${lastNativeDims.h}`
       : '分辨率';
+  }
+
+  // Screen mode chips (Extend preferred vs Share Main)
+  const smEl = document.getElementById('ipadScreenModeChips');
+  if (smEl) {
+    const smOpts = [
+      { v: 'extend', label: '优先扩展屏' },
+      { v: 'main', label: '共享主屏' },
+    ];
+    smEl.innerHTML = smOpts.map(o =>
+      `<button type="button" class="sku-chip ${d.screenMode === o.v ? (o.v === 'extend' ? 'selected-ok' : 'selected') : ''}" data-ism="${o.v}">${esc(o.label)}</button>`
+    ).join('');
+    smEl.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+      if (!ipadDraft) return;
+      ipadDraft.screenMode = b.dataset.ism;
+      setVideoDirty(true);
+      renderIpadSkuForm();
+    }));
+  }
+  const smHint = document.getElementById('ipadScreenModeHint');
+  if (smHint) {
+    const hasNativeVd = !!lastSupportsVirtualDisplay;
+    if (d.screenMode === 'main') {
+      smHint.textContent = '已设为共享主屏：iPad 连接后将直接镜像电脑主屏幕，不创建虚拟显示器（新建连接或重连后生效）。';
+    } else if (hasNativeVd) {
+      smHint.textContent = '优先创建独立虚拟扩展屏；如只需同屏镜像，可切换为「共享主屏」（新建连接或重连后生效）。';
+    } else {
+      smHint.textContent = '当前系统未内置虚拟屏驱动：检测到已有副屏或虚拟显示器驱动（如 Windows VDD）时自动作为扩展屏，否则自动降级为镜像主屏。';
+    }
   }
 
   // Quality chips
@@ -2612,33 +2771,38 @@ function renderIpadSkuForm() {
   }
   updateIpadCursorWarn();
 
-  // Unfocused half-FPS chips
+  // Unfocused half-FPS chips (requires live_abr_quality backend support)
   const ffEl = document.getElementById('ipadFocusFpsChips');
   if (ffEl) {
-    ffEl.innerHTML = [
-      { v: false, label: '关闭' },
-      { v: true, label: '开启' },
-    ].map(o =>
-      `<button type="button" class="sku-chip ${d.halfFpsUnfocused === o.v ? (o.v ? 'selected-ok' : 'selected') : ''}" data-ff="${o.v ? '1' : '0'}">${esc(o.label)}</button>`
-    ).join('');
-    ffEl.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
-      if (!ipadDraft) return;
-      ipadDraft.halfFpsUnfocused = b.dataset.ff === '1';
-      setVideoDirty(true);
-      renderIpadSkuForm();
-    }));
+    if (!lastSupportsLiveAbr) {
+      ffEl.innerHTML = '<span class="badge warn">当前后端不支持失焦动态降帧（仅 macOS 硬件编码支持）</span>';
+    } else {
+      ffEl.innerHTML = [
+        { v: false, label: '关闭' },
+        { v: true, label: '开启' },
+      ].map(o =>
+        `<button type="button" class="sku-chip ${d.halfFpsUnfocused === o.v ? (o.v ? 'selected-ok' : 'selected') : ''}" data-ff="${o.v ? '1' : '0'}">${esc(o.label)}</button>`
+      ).join('');
+      ffEl.querySelectorAll('button').forEach(b => b.addEventListener('click', () => {
+        if (!ipadDraft) return;
+        ipadDraft.halfFpsUnfocused = b.dataset.ff === '1';
+        setVideoDirty(true);
+        renderIpadSkuForm();
+      }));
+    }
   }
 
   const prev = document.getElementById('ipadDraftPreview');
   if (prev) {
+    const smStr = d.screenMode === 'main' ? '共享主屏' : '扩展屏';
     const resStr = (d.width && d.height) ? `${d.width}×${d.height}` : '自动分辨率';
     const edgeStr = d.maxEdge ? `推流≤${d.maxEdge}px` : '推流自适应';
     const mifStr = d.autoMif ? '在途帧自动' : `在途帧=${d.maxInFlight}`;
     const abrLabelMap = { conservative: 'ABR保守', balanced: 'ABR均衡', aggressive: 'ABR灵敏' };
     const abrStr = !lastSupportsLiveAbr ? 'ABR不支持' : (d.adaptive ? (abrLabelMap[d.abrSensitivity] || 'ABR均衡') : 'ABR关');
     const ccStr = d.clientCursor ? '客户端鼠标' : '合成鼠标';
-    const ffStr = d.halfFpsUnfocused ? '失焦降帧开' : '失焦降帧关';
-    prev.textContent = `当前已选：${resStr} · ${d.hidpi}x HiDPI · ${d.fps}fps / ${d.bitrate}Mbps · ${edgeStr} · ${mifStr} · ${abrStr} · ${ccStr} · ${ffStr}`;
+    const ffStr = !lastSupportsLiveAbr ? '失焦降帧不支持' : (d.halfFpsUnfocused ? '失焦降帧开' : '失焦降帧关');
+    prev.textContent = `当前已选：${smStr} · ${resStr} · ${d.hidpi}x HiDPI · ${d.fps}fps / ${d.bitrate}Mbps · ${edgeStr} · ${mifStr} · ${abrStr} · ${ccStr} · ${ffStr}`;
   }
 }
 
@@ -2712,6 +2876,7 @@ async function applyIpadSkuSettings() {
   // Submit ONLY modified fields (diff-patch) so untouched settings never leak CLI overrides (CFG-1),
   // never clobber pre-low-power baselines (CFG-4), and never over-stamp per-device prefs (SEC-4).
   const body = {};
+  if (!base || d.screenMode !== base.screenMode) body.ipad_screen_mode = d.screenMode;
   if (!base || effW !== baseW || effH !== baseH) {
     body.width = effW;
     body.height = effH;
@@ -3205,11 +3370,22 @@ async function clearTrustedPrefs(fingerprint) {
   refreshAdmin();
 }
 
+const revokeInFlight = new Set();
 async function revokeTrusted(fingerprint) {
-  const r = await api('/api/admin/trusted/revoke', { method: 'POST', body: JSON.stringify({ fingerprint }) });
-  if (!r.ok) { showToast((r.data && r.data.error) || '撤销受信设备失败', 'err'); return; }
-  showToast('已撤销受信设备并断开对应连接', 'ok');
-  refreshAdmin();
+  if (revokeInFlight.has(fingerprint)) return;
+  revokeInFlight.add(fingerprint);
+  try {
+    const r = await api('/api/admin/trusted/revoke', { method: 'POST', body: JSON.stringify({ fingerprint }) });
+    if (!r.ok || (r.data && r.data.ok === false)) {
+      showToast((r.data && r.data.error) || '该受信设备不存在或已被撤销', 'warn');
+      refreshAdmin();
+      return;
+    }
+    showToast('已撤销受信设备并断开对应连接', 'ok');
+    refreshAdmin();
+  } finally {
+    revokeInFlight.delete(fingerprint);
+  }
 }
 
 function setConfigDirty(dirty) {
@@ -3474,6 +3650,31 @@ async function assignViewerScreen(viewerId, screenId) {
   }
 }
 
+async function toggleViewerControl(viewerId, grant) {
+  const r = await api('/api/admin/viewers/control', {
+    method: 'POST',
+    body: JSON.stringify({ id: viewerId, grant: !!grant }),
+  });
+  if (r.ok) {
+    if (grant) {
+      const caps = (lastAdminState && lastAdminState.host && lastAdminState.host.capabilities) || {};
+      if (caps.accessibility_permission_required && !caps.accessibility_granted) {
+        showToast(`已将观众 #${viewerId} 设为主控（提示：当前主机未授辅助功能权限，远程键鼠可能被系统忽略）`, 'warn');
+      } else {
+        showToast(`已将观众 #${viewerId} 设为临时主控（可操作当前所看屏幕的键鼠）`, 'ok');
+      }
+    } else {
+      showToast(`已收回观众 #${viewerId} 的主控权`, 'ok');
+    }
+    lastViewersSig = '';
+    refreshAdmin();
+  } else {
+    showToast((r.data && r.data.error) || '切换观众主控状态失败', 'err');
+    lastViewersSig = '';
+    refreshAdmin();
+  }
+}
+
 function renderVirtualDisplays(d) {
   const caps = (d.host && d.host.capabilities) || {};
   const supportsVd = caps.virtual_display !== false;
@@ -3488,9 +3689,13 @@ function renderVirtualDisplays(d) {
   }
   const btnCreate = document.getElementById('btnCreateVd');
   if (btnCreate) btnCreate.disabled = !supportsVd;
+  const newVdName = document.getElementById('newVdName');
+  const newVdSize = document.getElementById('newVdSize');
+  if (newVdName) newVdName.disabled = !supportsVd;
+  if (newVdSize) newVdSize.disabled = !supportsVd;
 
   const vds = Array.isArray(d.virtual_displays) ? d.virtual_displays : [];
-  const sig = JSON.stringify(vds);
+  const sig = JSON.stringify([supportsVd, vds]);
   if (sig === lastVdSig) return;
   lastVdSig = sig;
 
@@ -3502,7 +3707,9 @@ function renderVirtualDisplays(d) {
   const vdBox = document.getElementById('vdListBox');
   if (vdBox) {
     if (!vds.length) {
-      vdBox.innerHTML = '<span style="color:var(--muted)">暂无临时虚拟屏，可点击上方「新建虚拟屏」创建。</span>';
+      vdBox.innerHTML = supportsVd
+        ? '<span style="color:var(--muted)">暂无临时虚拟屏，可点击上方「新建虚拟屏」创建。</span>'
+        : '<span style="color:var(--muted)">当前平台不支持原生虚拟屏创建（如需扩展屏可外接显示器或安装系统级虚拟显示驱动）。</span>';
     } else {
       vdBox.innerHTML = vds.map(v => `
         <div class="row" style="justify-content:space-between;padding:6px 8px;border:1px solid var(--border);border-radius:6px;margin-bottom:6px">

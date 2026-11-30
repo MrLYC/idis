@@ -257,6 +257,7 @@ fn is_sensitive_json_key(key: &str) -> bool {
             | "idis_admin"
             | "idis_view"
             | "idis_vid"
+            | "idis_preview"
             | "idisplay_admin"
             | "idisplay_view"
             | "idisplay_vid"
@@ -379,11 +380,23 @@ pub fn sanitize_log_message(input: &str) -> String {
         path_redacted.push_str(&rest[..keep_end]);
         path_redacted.push('~');
         let after_prefix = &rest[idx + plen..];
-        let user_end = after_prefix
-            .find(|c: char| {
-                c == '/' || c == '\\' || c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ',')
-            })
-            .unwrap_or(after_prefix.len());
+        // On Windows (`\Users\John Doe\...`), usernames may contain spaces, so stop at path
+        // separators or quotes first rather than splitting mid-username at whitespace.
+        let user_end = if sep == '\\' {
+            after_prefix
+                .find(['\\', '/', '"', '\'', ')', ','])
+                .unwrap_or_else(|| {
+                    after_prefix
+                        .find(|c: char| c.is_whitespace())
+                        .unwrap_or(after_prefix.len())
+                })
+        } else {
+            after_prefix
+                .find(|c: char| {
+                    c == '/' || c == '\\' || c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ',')
+                })
+                .unwrap_or(after_prefix.len())
+        };
         rest = &after_prefix[user_end..];
     }
 
@@ -417,6 +430,8 @@ pub fn sanitize_log_message(input: &str) -> String {
                 Some(("idis_view=", 10usize))
             } else if lb[i..].starts_with(b"idis_vid=") {
                 Some(("idis_vid=", 9usize))
+            } else if lb[i..].starts_with(b"idis_preview=") {
+                Some(("idis_preview=", 13usize))
             } else if lb[i..].starts_with(b"idisplay_admin=") {
                 Some(("idisplay_admin=", 15usize))
             } else if lb[i..].starts_with(b"idisplay_view=") {
@@ -558,6 +573,121 @@ fn redact_bare_colon_macs(s: &str) -> String {
     out
 }
 
+/// Redact IPv4 addresses and Bonjour hostnames in exported diagnostic bundle text so
+/// shared bug reports do not leak LAN/Tailscale/Docker IPs or `COMPUTERNAME`.
+pub fn redact_bundle_network_text(input: &str) -> String {
+    // 1) Redact Bonjour `as "<hostname>"`
+    let mut host_clean = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find("as \"") {
+        host_clean.push_str(&rest[..pos + 4]);
+        let after = &rest[pos + 4..];
+        if let Some(end_q) = after.find('"') {
+            host_clean.push_str("<host>\"");
+            rest = &after[end_q + 1..];
+        } else {
+            host_clean.push_str(after);
+            rest = "";
+            break;
+        }
+    }
+    host_clean.push_str(rest);
+
+    // 2) Redact IPv4 literals (keep 0.0.0.0 and 127.0.0.1 intact for diagnostic clarity)
+    let bytes = host_clean.as_bytes();
+    let mut out = String::with_capacity(host_clean.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let prev_ok = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'.');
+        if prev_ok && bytes[i].is_ascii_digit() {
+            let mut j = i;
+            let mut dots = 0u8;
+            let mut ok = true;
+            let mut octets = [0u16; 4];
+            let mut part_len = 0u8;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+                if bytes[j] == b'.' {
+                    if part_len == 0 || dots >= 3 {
+                        ok = false;
+                        break;
+                    }
+                    dots += 1;
+                    part_len = 0;
+                } else {
+                    if part_len >= 3 {
+                        ok = false;
+                        break;
+                    }
+                    octets[dots as usize] = octets[dots as usize] * 10 + (bytes[j] - b'0') as u16;
+                    if octets[dots as usize] > 255 {
+                        ok = false;
+                        break;
+                    }
+                    part_len += 1;
+                }
+                j += 1;
+            }
+            let next_ok = j >= bytes.len() || (!bytes[j].is_ascii_alphanumeric() && bytes[j] != b'.');
+            if ok && dots == 3 && part_len > 0 && next_ok {
+                let candidate = &host_clean[i..j];
+                if candidate == "0.0.0.0" || candidate == "127.0.0.1" {
+                    out.push_str(candidate);
+                } else {
+                    out.push_str("<ip>");
+                }
+                i = j;
+                continue;
+            }
+        }
+        let ch = host_clean[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_bundle_network_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "key"
+            | "peer"
+            | "addr"
+            | "host_name"
+            | "lan_ips"
+            | "primary_ip"
+            | "web_bind"
+            | "web_admin_urls"
+            | "web_viewer_urls"
+            | "web_viewer_token_urls"
+            | "wifi_endpoints"
+    )
+}
+
+fn sanitize_bundle_value(val: Value) -> Value {
+    match val {
+        Value::String(s) => Value::String(redact_bundle_network_text(&s)),
+        Value::Array(arr) => Value::Array(arr.into_iter().map(sanitize_bundle_value).collect()),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if is_bundle_network_key(&k) {
+                    out.insert(k, Value::String("<redacted>".to_string()));
+                } else {
+                    out.insert(k, sanitize_bundle_value(v));
+                }
+            }
+            Value::Object(out)
+        }
+        other => other,
+    }
+}
+
+/// Sanitize a JSON diagnostic bundle for safe external sharing (removes PII, tokens, cookies,
+/// home usernames, raw LAN/VPN IPv4 addresses, and Bonjour hostnames).
+pub fn sanitize_bundle_json(val: Value) -> Value {
+    sanitize_bundle_value(sanitize_json_value(val))
+}
+
 impl<S: tracing::Subscriber> Layer<S> for DebugTraceLayer {
     fn on_event(
         &self,
@@ -641,6 +771,33 @@ mod tests {
         assert!(sanitized.contains("~/x"));
         assert!(sanitized.contains("~\\idis"));
         assert!(sanitized.contains("view_token=false"));
+
+        // Windows usernames with spaces & idis_preview cookie redaction
+        let win_space = sanitize_log_message(
+            r#"Config C:\Users\John Doe\.config\idis.yaml cookie idis_preview=abcdef0123456789"#,
+        );
+        assert!(!win_space.contains("John"));
+        assert!(!win_space.contains("Doe"));
+        assert!(!win_space.contains("abcdef0123456789"));
+        assert!(win_space.contains("~\\.config\\idis.yaml"));
+
+        // Exported diagnostic bundle must redact LAN/VPN IPs and Bonjour hostnames while keeping 0.0.0.0/127.0.0.1
+        let bundle = sanitize_bundle_json(json!({
+            "sessions": [{"key": "10.0.0.10", "name": "My iPad"}],
+            "recent_logs": [
+                "Web Admin Console listening on http://100.64.0.10:8787/",
+                "Bonjour: _MSM_Video_Control_Service._tcp. as \"EXAMPLE-HOST\" on 0.0.0.0:51848"
+            ],
+            "lan_ips": ["10.0.0.20", "172.16.0.1"]
+        }));
+        let bstr = bundle.to_string();
+        assert!(!bstr.contains("10.0.0.10"));
+        assert!(!bstr.contains("100.64.0.10"));
+        assert!(!bstr.contains("172.16.0.1"));
+        assert!(!bstr.contains("EXAMPLE-HOST"));
+        assert!(bstr.contains("0.0.0.0:51848"));
+        assert!(bstr.contains("<ip>:8787"));
+        assert!(bstr.contains("as \\\"<host>\\\""));
 
         // Regression test: multi-byte UTF-8 (Chinese device names & emojis) must never panic in MAC scanner
         let cjk = sanitize_log_message(

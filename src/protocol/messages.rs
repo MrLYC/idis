@@ -445,6 +445,7 @@ pub enum InputEvent {
         right_click: bool,
         tap_count: u8,
     },
+    MouseMoved { x: f64, y: f64 },
     MouseDragged { x: f64, y: f64 },
     MouseUp { x: f64, y: f64, double_click: bool },
     /// Special non-printable key using macOS virtual key code convention:

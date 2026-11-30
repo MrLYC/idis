@@ -1,7 +1,7 @@
 //! Unified YAML configuration file (`~/.config/idis.yaml`) storing trusted devices
 //! (deterministic handshake fingerprint auth), per-device connection preferences, and global host settings.
 
-use crate::config::{AbrSensitivity, LockAction, WebScreenMode};
+use crate::config::{AbrSensitivity, IpadScreenMode, LockAction, WebScreenMode};
 use crate::protocol::messages::{
     InputEvent, KEY_MOD_ALT, KEY_MOD_CTRL, KEY_MOD_META, KEY_MOD_SHIFT,
 };
@@ -31,6 +31,17 @@ fn default_lock_delay_secs() -> u64 {
 
 fn default_port_idle_close_secs() -> u64 {
     300
+}
+
+pub const DEFAULT_TRUST_TTL_HOURS: u64 = 72;
+pub const DEFAULT_TRUST_CLEANUP_MINS: u64 = 120;
+
+fn default_trust_ttl_hours() -> u64 {
+    DEFAULT_TRUST_TTL_HOURS
+}
+
+fn default_trust_cleanup_mins() -> u64 {
+    DEFAULT_TRUST_CLEANUP_MINS
 }
 
 fn default_fps() -> u32 {
@@ -867,9 +878,17 @@ pub struct UserConfigFile {
     #[serde(default)]
     pub web_independent_screen: bool,
     #[serde(default)]
+    pub ipad_screen_mode: IpadScreenMode,
+    #[serde(default)]
     pub web_screen_mode: WebScreenMode,
     #[serde(default)]
     pub web_require_approval: bool,
+    /// Global sliding expiration TTL (in hours) for all trusted devices (default: 72h = 3 days; 0 = never expire).
+    #[serde(default = "default_trust_ttl_hours", alias = "web_trust_ttl_hours")]
+    pub trust_ttl_hours: u64,
+    /// Periodic check interval (in minutes) to renew active clients and prune expired trusted devices (default: 120m = 2 hours; 0 = disable periodic timer).
+    #[serde(default = "default_trust_cleanup_mins", alias = "web_trust_cleanup_mins")]
+    pub trust_cleanup_mins: u64,
     #[serde(default = "default_true")]
     pub p2p_relay_enabled: bool,
     #[serde(default)]
@@ -906,8 +925,11 @@ impl Default for UserConfigFile {
             lock_delay_secs: default_lock_delay_secs(),
             port_idle_close_secs: default_port_idle_close_secs(),
             web_independent_screen: false,
+            ipad_screen_mode: IpadScreenMode::Extend,
             web_screen_mode: WebScreenMode::FollowIpad,
             web_require_approval: false,
+            trust_ttl_hours: default_trust_ttl_hours(),
+            trust_cleanup_mins: default_trust_cleanup_mins(),
             p2p_relay_enabled: true,
             ipad: IpadConfigSection::default(),
             web: WebConfigSection::default(),
@@ -1011,6 +1033,8 @@ impl UserConfigFile {
         self.max_in_flight = self.max_in_flight.min(12);
         self.lock_delay_secs = self.lock_delay_secs.min(3600);
         self.port_idle_close_secs = self.port_idle_close_secs.min(86_400);
+        self.trust_ttl_hours = self.trust_ttl_hours.min(8_760);
+        self.trust_cleanup_mins = self.trust_cleanup_mins.min(10_080);
         if self.web_screen_mode == WebScreenMode::FollowIpad && self.web_independent_screen {
             self.web_screen_mode = WebScreenMode::Independent;
         }
@@ -1095,6 +1119,12 @@ impl UserConfigFile {
             dev.name = clean_field(&dev.name);
             dev.model = clean_field(&dev.model);
             dev.uid = clean_field(&dev.uid);
+            if dev.trusted_at == 0 && dev.last_seen_at.is_none() {
+                dev.trusted_at = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+            }
             dev.prefs.normalize();
             normalized.retain(|d| d.fingerprint != dev.fingerprint);
             if normalized.len() >= MAX_TRUSTED_DEVICES {
@@ -1274,6 +1304,7 @@ mod tests {
             name: "测试设备".to_string(),
             model: "iPad".to_string(),
             trusted_at: 1700000000,
+            last_seen_at: None,
             prefs: DevicePreferences {
                 width: Some(1024),
                 height: Some(768),

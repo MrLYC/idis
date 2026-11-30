@@ -249,6 +249,19 @@ use std::time::Duration;
         .unwrap();
         assert!(on_disk4.ffmpeg_path.is_empty());
 
+        // iPad screen mode (Extend preferred vs Share Main) runtime update & YAML persistence
+        assert_eq!(reg.ipad_screen_mode(), crate::config::IpadScreenMode::Extend);
+        assert_eq!(reg.effective_ipad_capture_mode(), crate::config::CaptureMode::Extend);
+        reg.set_ipad_screen_mode(crate::config::IpadScreenMode::Main);
+        assert_eq!(reg.ipad_screen_mode(), crate::config::IpadScreenMode::Main);
+        assert_eq!(reg.effective_ipad_capture_mode(), crate::config::CaptureMode::Main);
+        let on_disk5 = crate::user_config::UserConfigFile::from_yaml_str(
+            &std::fs::read_to_string(&tmp).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(on_disk5.ipad_screen_mode, crate::config::IpadScreenMode::Main);
+        reg.set_ipad_screen_mode(crate::config::IpadScreenMode::Extend);
+
         let _ = std::fs::remove_file(&tmp);
     }
 

@@ -3866,6 +3866,14 @@ void id_macos_inject_mouse(void *handle, uint32_t video_w, uint32_t video_h, int
         );
     }
 
+    // Hover pointer move (`kind == 6`, used by Web remote control).
+    if (kind == 6) {
+        id_warp_cursor_to_display(targetDisplay, localPt, pt, usedFallback);
+        CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+        if (move) { CGEventPost(kCGSessionEventTap, move); CFRelease(move); }
+        return;
+    }
+
     // Right-click fires down+up immediately on Began (`kind == 4`). Suppress both micro-drags
     // (`kind == 1`) and the trailing release (`kind == 2`) until the finger lifts so the context
     // menu is never disturbed or dismissed.

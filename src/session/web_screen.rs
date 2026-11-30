@@ -1,6 +1,7 @@
 use super::flow_control::{
     broadcast_to_web_subscribers_tagged, send_frame_to_web_subscribers_for_target,
-    stable_display_serial, ActiveCapture, WebAbrAccum, WebStreamSubscription, WebSubscriberEntry,
+    stable_display_serial, ActiveCapture, StreamTelemetry, WebAbrAccum, WebStreamSubscription,
+    WebSubscriberEntry,
 };
 use super::{SessionRegistry, SessionSnapshot, WebScreenSnapshot, WebViewerSnapshot};
 use crate::abr::{AbrController, AbrStatusSnapshot, AbrTargets, AbrWindowSample};
@@ -298,6 +299,9 @@ impl SessionRegistry {
         }
 
         info!("Runtime setting updated: web_screen_mode={:?}", mode);
+        // Revoke any active Web controller following the global default screen so switching
+        // global screen mode (e.g. virtual -> main) can never escalate control to a different screen.
+        self.revoke_web_controller("web_screen_mode_changed");
         crate::debug_trace::record(
             "web_screen",
             "mode_changed",
@@ -440,6 +444,23 @@ impl SessionRegistry {
                         true
                     };
                     let is_pixel_exact = backing_exact && panel_exact;
+                    let host_lock_paused = self.host_lock_paused_ipad.load(Ordering::Acquire);
+                    let (frames_sent, actual_fps, actual_bitrate_kbps, capture_backend) = s
+                        .capture
+                        .as_ref()
+                        .map(|c| {
+                            let fs = c.telemetry.frames_sent.load(Ordering::Relaxed);
+                            let fps = c.telemetry.actual_fps_x10.load(Ordering::Relaxed) as f32 / 10.0;
+                            let kbps = c.telemetry.actual_bitrate_kbps.load(Ordering::Relaxed);
+                            let backend = c
+                                .telemetry
+                                .backend_label
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.clone());
+                            (fs, fps, kbps, backend)
+                        })
+                        .unwrap_or((0, 0.0, 0, None));
                     (
                         SessionSnapshot {
                             id: s.id,
@@ -452,7 +473,8 @@ impl SessionRegistry {
                             authorized: s.authorized,
                             awaiting_confirm: s.awaiting_confirm,
                             streaming: s.capture.is_some(),
-                            stream_paused: s.stream_paused.load(Ordering::Acquire),
+                            stream_paused: s.stream_paused.load(Ordering::Acquire)
+                                || host_lock_paused,
                             width: w,
                             height: h,
                             native_width: phys_w,
@@ -468,6 +490,10 @@ impl SessionRegistry {
                             max_in_flight: s.flow.max_in_flight(),
                             auto_max_in_flight: self.is_auto_max_in_flight(),
                             dropped_frames: s.flow.dropped_frames(),
+                            frames_sent,
+                            actual_fps,
+                            actual_bitrate_kbps,
+                            capture_backend,
                             udp_cursor: !s.is_usb
                                 && s.handshake.as_ref().is_some_and(|hs| hs.udp_port > 0)
                                 && s.udp_cursor_enabled.load(Ordering::Acquire),
@@ -646,6 +672,7 @@ impl SessionRegistry {
     }
 
     pub fn list_web_viewers(&self) -> Vec<WebViewerSnapshot> {
+        let ctrl_id = self.web_controller_id.load(Ordering::Acquire);
         let raw: Vec<_> = {
             let subs = self.web_subscribers.lock().unwrap();
             subs.iter()
@@ -657,24 +684,339 @@ impl SessionRegistry {
                         s.label.clone(),
                         s.connected_at.elapsed().as_secs(),
                         s.target_screen.clone(),
+                        s.is_preview_only,
                     )
                 })
                 .collect()
         };
         raw.into_iter()
-            .map(|(id, peer, fingerprint, label, connected_secs, target_screen)| {
-                let screen_label = self.describe_target_screen(target_screen.as_deref());
-                WebViewerSnapshot {
-                    id,
-                    peer,
-                    fingerprint,
-                    label,
-                    connected_secs,
-                    target_screen,
-                    screen_label,
-                }
-            })
+            .map(
+                |(id, peer, fingerprint, label, connected_secs, target_screen, is_preview_only)| {
+                    let screen_label = self.describe_target_screen(target_screen.as_deref());
+                    WebViewerSnapshot {
+                        id,
+                        peer,
+                        fingerprint,
+                        label,
+                        connected_secs,
+                        target_screen,
+                        screen_label,
+                        can_control: ctrl_id != 0 && ctrl_id == id && !is_preview_only,
+                        is_preview_only,
+                    }
+                },
+            )
             .collect()
+    }
+
+    pub fn web_controller_id(&self) -> u64 {
+        self.web_controller_id.load(Ordering::Acquire)
+    }
+
+    pub fn is_web_viewer_controller(&self, viewer_id: u64) -> bool {
+        viewer_id != 0 && self.web_controller_id.load(Ordering::Acquire) == viewer_id
+    }
+
+    pub(super) fn release_web_controller_stuck_mouse(&self) {
+        let stuck = self
+            .web_controller_mouse_down
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some((_, hdl, x, y)) = stuck {
+            Self::release_stuck_mouse_handle(&hdl, Some((x, y)));
+        }
+    }
+
+    /// Revoke the active Web controller lease (if any), release any held left mouse button,
+    /// and wake the revoked viewer's stream loop so it immediately receives `control_state=false`.
+    pub fn revoke_web_controller(&self, reason: &str) -> Option<u64> {
+        let prev = self.web_controller_id.swap(0, Ordering::AcqRel);
+        if prev == 0 {
+            return None;
+        }
+        self.release_web_controller_stuck_mouse();
+        let waker = self
+            .web_subscribers
+            .lock()
+            .ok()
+            .and_then(|subs| subs.iter().find(|s| s.id == prev).map(|s| s.tx.waker()));
+        if let Some(w) = waker {
+            w.wake();
+        }
+        info!("Web viewer #{prev} remote control revoked ({reason})");
+        Some(prev)
+    }
+
+    /// Grant or revoke exclusive temporary mouse/keyboard control for a specific Web viewer.
+    /// Granting to viewer B automatically revokes any previous viewer A.
+    pub fn set_web_viewer_control(&self, viewer_id: u64, grant: bool) -> Result<bool> {
+        if !grant {
+            if self
+                .web_controller_id
+                .compare_exchange(viewer_id, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.release_web_controller_stuck_mouse();
+                let waker = self
+                    .web_subscribers
+                    .lock()
+                    .ok()
+                    .and_then(|subs| subs.iter().find(|s| s.id == viewer_id).map(|s| s.tx.waker()));
+                if let Some(w) = waker {
+                    w.wake();
+                }
+                info!("Web viewer #{viewer_id} remote control revoked by Admin");
+            }
+            return Ok(false);
+        }
+
+        if self.is_low_power() {
+            return Err(anyhow!("当前处于低电量省电模式，无法授予网页主控权"));
+        }
+        if self.is_host_lock_paused_web() || self.is_web_lock_disconnect_blocking() {
+            return Err(anyhow!("主机已锁屏，无法授予网页主控权"));
+        }
+        let target_waker = {
+            let subs = self.web_subscribers.lock().unwrap();
+            let Some(entry) = subs.iter().find(|s| s.id == viewer_id) else {
+                return Err(anyhow!("网页观众 #{viewer_id} 不存在或已断开"));
+            };
+            if entry.is_preview_only {
+                return Err(anyhow!("预览窗口不支持授予主控权"));
+            }
+            entry.tx.waker()
+        };
+
+        let prev = self.web_controller_id.swap(viewer_id, Ordering::AcqRel);
+        if prev != 0 && prev != viewer_id {
+            self.release_web_controller_stuck_mouse();
+            let prev_waker = self
+                .web_subscribers
+                .lock()
+                .ok()
+                .and_then(|subs| subs.iter().find(|s| s.id == prev).map(|s| s.tx.waker()));
+            if let Some(w) = prev_waker {
+                w.wake();
+            }
+            info!("Web viewer #{prev} remote control transferred -> viewer #{viewer_id}");
+        } else {
+            info!("Web viewer #{viewer_id} promoted to remote controller by Admin");
+        }
+        let caps = self.backend.capabilities();
+        if caps.accessibility_permission_required && !caps.accessibility_granted {
+            warn!(
+                "Web viewer #{viewer_id} granted control, but macOS Accessibility permission is NOT granted — remote clicks/keys will be ignored until granted in System Settings -> Privacy & Security -> Accessibility."
+            );
+        }
+        target_waker.wake();
+        Ok(true)
+    }
+
+    /// Resolve the active `(CaptureHandle, (pixel_w, pixel_h))` currently viewed by `viewer_id`.
+    /// Follows canonical lock order: `standalone_web_capture` -> `custom_web_captures` -> `sessions` -> `web_subscribers`.
+    fn resolve_web_viewer_capture(
+        &self,
+        viewer_id: u64,
+    ) -> Option<(super::flow_control::SharedCaptureHandle, (u32, u32))> {
+        let standalone = self.standalone_web_capture.lock().unwrap();
+        let custom = self.custom_web_captures.lock().unwrap();
+        let sessions = self.sessions.lock().unwrap();
+        let subs = self.web_subscribers.lock().unwrap();
+        let entry = subs.iter().find(|s| s.id == viewer_id)?;
+        if entry.is_preview_only {
+            return None;
+        }
+        let pick_cap = |cap: &ActiveCapture| {
+            let sz = cap.actual_size.lock().map(|g| *g).unwrap_or((1920, 1080));
+            (cap.handle.clone(), sz)
+        };
+        if let Some(ref tid) = entry.target_screen {
+            if let Some(ipad_key) = tid.strip_prefix("ipad:") {
+                let target_lower = ipad_key.to_ascii_lowercase();
+                for sess in sessions.values() {
+                    if let Some(ref cap) = sess.capture {
+                        let matches_fp = sess
+                            .fingerprint
+                            .as_deref()
+                            .is_some_and(|fp| fp.eq_ignore_ascii_case(&target_lower));
+                        let matches_name = sess
+                            .handshake
+                            .as_ref()
+                            .is_some_and(|hs| hs.name.trim().eq_ignore_ascii_case(&target_lower));
+                        if matches_fp || matches_name {
+                            return Some(pick_cap(cap));
+                        }
+                    }
+                }
+                None
+            } else {
+                custom.get(tid).map(pick_cap)
+            }
+        } else if let Some(ref cap) = *standalone {
+            Some(pick_cap(cap))
+        } else {
+            let owner_id = self.web_follow_ipad_session_id.load(Ordering::Acquire);
+            if owner_id != 0 {
+                if let Some(cap) = sessions
+                    .values()
+                    .find(|s| s.id == owner_id)
+                    .and_then(|s| s.capture.as_ref())
+                {
+                    return Some(pick_cap(cap));
+                }
+            }
+            sessions
+                .values()
+                .filter_map(|s| s.capture.as_ref())
+                .next()
+                .map(pick_cap)
+        }
+    }
+
+    /// Inject a normalized mouse/keyboard input event from an authorized Web controller viewer.
+    /// Coordinates `(nx, ny)` are normalized `[0.0, 1.0]` relative to the active stream pixel frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inject_web_viewer_normalized_input(
+        &self,
+        viewer_id: u64,
+        kind: &str,
+        nx: Option<f64>,
+        ny: Option<f64>,
+        right_click: bool,
+        dx: f64,
+        dy: f64,
+        key_code: Option<u16>,
+        ch: Option<u16>,
+        text: Option<&str>,
+        modifiers: u8,
+    ) -> Result<bool> {
+        if !self.is_web_viewer_controller(viewer_id)
+            || self.is_low_power()
+            || self.is_host_lock_paused_web()
+            || self.is_web_lock_disconnect_blocking()
+        {
+            self.input_counters
+                .dropped_view_only
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        let Some((handle, (w, h))) = self.resolve_web_viewer_capture(viewer_id) else {
+            return Ok(false);
+        };
+        let to_px = |rx: f64, ry: f64| -> Option<(f64, f64)> {
+            if !rx.is_finite() || !ry.is_finite() {
+                return None;
+            }
+            let px = rx.clamp(0.0, 1.0) * w.saturating_sub(1).max(1) as f64;
+            let py = ry.clamp(0.0, 1.0) * h.saturating_sub(1).max(1) as f64;
+            Some((px, py))
+        };
+
+        use crate::protocol::messages::InputEvent;
+        let mut pre_move: Option<InputEvent> = None;
+        let ev = match kind {
+            "move" => {
+                let Some((x, y)) = nx.zip(ny).and_then(|(a, b)| to_px(a, b)) else {
+                    return Ok(false);
+                };
+                InputEvent::MouseMoved { x, y }
+            }
+            "down" => {
+                let Some((x, y)) = nx.zip(ny).and_then(|(a, b)| to_px(a, b)) else {
+                    return Ok(false);
+                };
+                if !right_click {
+                    if let Ok(mut g) = self.web_controller_mouse_down.lock() {
+                        *g = Some((viewer_id, handle.clone(), x, y));
+                    }
+                }
+                InputEvent::MouseDown {
+                    x,
+                    y,
+                    right_click,
+                    tap_count: 1,
+                }
+            }
+            "drag" => {
+                let Some((x, y)) = nx.zip(ny).and_then(|(a, b)| to_px(a, b)) else {
+                    return Ok(false);
+                };
+                if let Ok(mut g) = self.web_controller_mouse_down.lock() {
+                    if g.as_ref().is_some_and(|(vid, _, _, _)| *vid == viewer_id) {
+                        *g = Some((viewer_id, handle.clone(), x, y));
+                    }
+                }
+                InputEvent::MouseDragged { x, y }
+            }
+            "up" => {
+                let Some((x, y)) = nx.zip(ny).and_then(|(a, b)| to_px(a, b)) else {
+                    return Ok(false);
+                };
+                if let Ok(mut g) = self.web_controller_mouse_down.lock() {
+                    if g.as_ref().is_some_and(|(vid, _, _, _)| *vid == viewer_id) {
+                        *g = None;
+                    }
+                }
+                InputEvent::MouseUp {
+                    x,
+                    y,
+                    double_click: false,
+                }
+            }
+            "wheel" => {
+                if !dx.is_finite() || !dy.is_finite() {
+                    return Ok(false);
+                }
+                if let Some((x, y)) = nx.zip(ny).and_then(|(a, b)| to_px(a, b)) {
+                    pre_move = Some(InputEvent::MouseMoved { x, y });
+                }
+                InputEvent::Scroll {
+                    dx: dx.clamp(-240.0, 240.0),
+                    dy: dy.clamp(-240.0, 240.0),
+                }
+            }
+            "key_special" => {
+                let Some(kc) = key_code else {
+                    return Ok(false);
+                };
+                InputEvent::KeySpecial { key_code: kc }
+            }
+            "key_unicode" => {
+                let Some(u) = ch else {
+                    return Ok(false);
+                };
+                InputEvent::KeyUnicode { ch: u }
+            }
+            "key_text" => {
+                let Some(t) = text.filter(|s| !s.is_empty()) else {
+                    return Ok(false);
+                };
+                let bounded: String = t.chars().take(64).collect();
+                InputEvent::KeyText { text: bounded }
+            }
+            "key_mod" => InputEvent::KeyModified {
+                key_code,
+                ch,
+                modifiers: modifiers & 0x0F,
+            },
+            _ => return Ok(false),
+        };
+
+        self.input_counters
+            .received
+            .fetch_add(1, Ordering::Relaxed);
+        if let Ok(hdl) = handle.lock() {
+            if let Some(mv) = pre_move {
+                let _ = hdl.inject_input(&mv);
+            }
+            hdl.inject_input(&ev)?;
+        }
+        self.input_counters
+            .injected
+            .fetch_add(1, Ordering::Relaxed);
+        self.record_web_activity();
+        Ok(true)
     }
 
     /// Reassign an active Web viewer to watch a specific screen (`None` = follow global default).
@@ -704,6 +1046,11 @@ impl SessionRegistry {
         };
         if !found {
             return Err(anyhow!("网页观众 #{viewer_id} 不存在或已断开"));
+        }
+        // Automatically revoke remote control whenever a viewer is reassigned to a different screen
+        // so control granted for Screen A never silently carries over to Screen B (e.g. main screen).
+        if self.is_web_viewer_controller(viewer_id) {
+            self.revoke_web_controller("target_screen_changed");
         }
         let start_res = if let Some(ref tid) = target {
             if !tid.starts_with("ipad:") {
@@ -764,10 +1111,15 @@ impl SessionRegistry {
         }
         let mut need_default_standalone = false;
         let mut wakers = Vec::new();
+        let mut revoke_ctrl = false;
+        let active_ctrl = self.web_controller_id.load(Ordering::Acquire);
         {
             let mut subs = self.web_subscribers.lock().unwrap();
             subs.retain_mut(|s| {
                 if s.target_screen.as_deref() == Some(key.as_str()) {
+                    if s.id == active_ctrl {
+                        revoke_ctrl = true;
+                    }
                     if s.is_preview_only {
                         s.kick();
                         return false;
@@ -780,6 +1132,9 @@ impl SessionRegistry {
                 }
                 true
             });
+        }
+        if revoke_ctrl {
+            self.revoke_web_controller("virtual_display_removed");
         }
         if need_default_standalone {
             let _ = self.ensure_standalone_web_capture();
@@ -866,15 +1221,30 @@ impl SessionRegistry {
     }
 
     pub fn kick_web_viewers_unless(&self, keep: impl Fn(bool, Option<&str>) -> bool) -> usize {
+        // Snapshot candidates before evaluating `keep(...)` so callbacks that inspect
+        // `SessionRegistry` (e.g. `refresh_trusted_devices`) never re-enter `web_subscribers`.
+        let snapshot: Vec<(u64, bool, Option<String>)> = {
+            let subs = self.web_subscribers.lock().unwrap();
+            subs.iter()
+                .map(|s| (s.id, s.is_admin, s.fingerprint.clone()))
+                .collect()
+        };
+        let kick_ids: Vec<u64> = snapshot
+            .into_iter()
+            .filter_map(|(id, is_admin, fp)| (!keep(is_admin, fp.as_deref())).then_some(id))
+            .collect();
+        if kick_ids.is_empty() {
+            return 0;
+        }
         let removed = {
             let mut subs = self.web_subscribers.lock().unwrap();
             let before = subs.len();
             subs.retain(|s| {
-                if keep(s.is_admin, s.fingerprint.as_deref()) {
-                    true
-                } else {
+                if kick_ids.contains(&s.id) {
                     s.kick();
                     false
+                } else {
+                    true
                 }
             });
             before - subs.len()
@@ -1084,6 +1454,7 @@ impl SessionRegistry {
             fps,
             bitrate_mbps: vs.web_bitrate_mbps,
             all_intra: self.config.all_intra,
+            start_paused: false,
             encoder: self.config.encoder.clone(),
             ffmpeg_path: self.ffmpeg_path(),
             show_cursor: true,
@@ -1125,6 +1496,7 @@ impl SessionRegistry {
         let host_lock_paused_web_v = self.host_lock_paused_web.clone();
         let web_lock_disconnecting_v = self.web_lock_disconnecting.clone();
         let hdl_v = shared_handle.clone();
+        let last_capture_err_v = self.last_capture_error.clone();
         let all_intra_v = self.config.all_intra;
         let screen_id_v = screen_id.to_string();
         let stream_thread = thread::spawn(move || {
@@ -1227,7 +1599,15 @@ impl SessionRegistry {
                 }
             }
             if unexpected_disconnect {
-                warn!("[web-screen:{screen_id_v}] Capture backend terminated unexpectedly");
+                let err_detail = hdl_v
+                    .try_lock()
+                    .ok()
+                    .and_then(|h| h.last_runtime_error())
+                    .unwrap_or_else(|| "网页副屏采集进程意外退出".to_string());
+                warn!(
+                    "[web-screen:{screen_id_v}] Capture backend terminated unexpectedly ({err_detail})"
+                );
+                Self::record_capture_error_raw(&last_capture_err_v, "web", err_detail, false);
                 if let Ok(mut lf) = custom_last_v.lock() {
                     lf.remove(&screen_id_v);
                 }
@@ -1253,6 +1633,7 @@ impl SessionRegistry {
             stop_flag,
             actual_size,
             abr_status,
+            telemetry: Arc::new(StreamTelemetry::default()),
             stream_thread: Some(stream_thread),
             cursor_thread: None,
         };
@@ -1370,6 +1751,7 @@ impl SessionRegistry {
             fps,
             bitrate_mbps: vs.web_bitrate_mbps,
             all_intra: self.config.all_intra,
+            start_paused: false,
             encoder: self.config.encoder.clone(),
             ffmpeg_path: self.ffmpeg_path(),
             show_cursor: true,
@@ -1420,6 +1802,7 @@ impl SessionRegistry {
         let host_lock_paused_web_v = self.host_lock_paused_web.clone();
         let web_lock_disconnecting_v = self.web_lock_disconnecting.clone();
         let hdl_v = shared_handle.clone();
+        let last_capture_err_v = self.last_capture_error.clone();
         let all_intra_v = self.config.all_intra;
         let video_v = self.video.clone();
         let video_gen_v = self.web_video_settings_gen.clone();
@@ -1663,7 +2046,15 @@ impl SessionRegistry {
                 }
             }
             if unexpected_disconnect {
-                warn!("[web-stream] Standalone capture backend terminated unexpectedly — clearing stale handle");
+                let err_detail = hdl_v
+                    .try_lock()
+                    .ok()
+                    .and_then(|h| h.last_runtime_error())
+                    .unwrap_or_else(|| "网页独立采集进程意外退出".to_string());
+                warn!(
+                    "[web-stream] Standalone capture backend terminated unexpectedly — clearing stale handle ({err_detail})"
+                );
+                Self::record_capture_error_raw(&last_capture_err_v, "web", err_detail, false);
                 if let Ok(mut lf) = last_f.lock() {
                     *lf = None;
                 }
@@ -1689,6 +2080,7 @@ impl SessionRegistry {
             stop_flag,
             actual_size,
             abr_status,
+            telemetry: Arc::new(StreamTelemetry::default()),
             stream_thread: Some(stream_thread),
             cursor_thread: None,
         };
@@ -1978,6 +2370,8 @@ impl SessionRegistry {
             sessions: self.sessions.clone(),
             web_screen_mode: self.web_screen_mode.clone(),
             web_follow_ipad_session_id: self.web_follow_ipad_session_id.clone(),
+            web_controller_id: self.web_controller_id.clone(),
+            web_controller_mouse_down: self.web_controller_mouse_down.clone(),
             web_source_epoch: self.web_source_epoch.clone(),
             last_ipad_web_frame: self.last_ipad_web_frame.clone(),
             host_lock_paused_ipad: self.host_lock_paused_ipad.clone(),

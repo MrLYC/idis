@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Instant;
-use tracing::{debug, info};
+use tracing::{info, warn};
 
 
 #[derive(Default)]
@@ -360,12 +360,21 @@ impl FlowControl {
 
 pub(super) type SharedCaptureHandle = Arc<Mutex<Box<dyn CaptureHandle>>>;
 
+#[derive(Debug, Default)]
+pub(super) struct StreamTelemetry {
+    pub(super) frames_sent: AtomicU64,
+    pub(super) actual_fps_x10: AtomicU32,
+    pub(super) actual_bitrate_kbps: AtomicU32,
+    pub(super) backend_label: Mutex<Option<String>>,
+}
+
 pub(super) struct ActiveCapture {
     pub(super) id: u64,
     pub(super) handle: SharedCaptureHandle,
     pub(super) stop_flag: Arc<AtomicBool>,
     pub(super) actual_size: Arc<Mutex<(u32, u32)>>,
     pub(super) abr_status: Arc<Mutex<AbrStatusSnapshot>>,
+    pub(super) telemetry: Arc<StreamTelemetry>,
     pub(super) stream_thread: Option<thread::JoinHandle<()>>,
     pub(super) cursor_thread: Option<thread::JoinHandle<()>>,
 }
@@ -446,6 +455,8 @@ pub struct WebStreamSubscription {
     pub(super) sessions: Arc<Mutex<HashMap<String, ClientSession>>>,
     pub(super) web_screen_mode: Arc<AtomicU8>,
     pub(super) web_follow_ipad_session_id: Arc<AtomicU64>,
+    pub(super) web_controller_id: Arc<AtomicU64>,
+    pub(super) web_controller_mouse_down: super::WebControllerMouseSlot,
     pub(super) web_source_epoch: Arc<AtomicU64>,
     pub(super) last_ipad_web_frame: super::CachedWebFrameSlot,
     pub(super) host_lock_paused_ipad: Arc<AtomicBool>,
@@ -615,7 +626,7 @@ pub(super) fn sync_capture_pause_states_inner(
     for (hdl, paused) in updates {
         if let Ok(mut g) = hdl.lock() {
             if let Err(e) = g.set_paused(paused) {
-                debug!("Capture set_paused({paused}) failed: {e:#}");
+                warn!("Capture set_paused({paused}) failed: {e:#}");
             }
             if !paused {
                 g.request_keyframe();
@@ -636,6 +647,23 @@ impl Drop for WebStreamSubscription {
         {
             let mut subs = self.subscribers.lock().unwrap();
             subs.retain(|s| s.id != self.id);
+        }
+        // If this disconnecting viewer held the Web controller lease, revoke it and release any
+        // held left mouse button immediately outside all registry locks.
+        if self
+            .web_controller_id
+            .compare_exchange(self.id, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let stuck = self
+                .web_controller_mouse_down
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let Some((_, hdl, x, y)) = stuck {
+                super::SessionRegistry::release_stuck_mouse_handle(&hdl, Some((x, y)));
+            }
+            info!("Web viewer #{} disconnected — remote control lease revoked", self.id);
         }
         {
             let (lock, cvar) = &*self.activity_signal;

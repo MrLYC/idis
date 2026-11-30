@@ -1,5 +1,7 @@
 use crate::config::CaptureRect;
-use crate::platform::ffmpeg_capture::{FfmpegPipelineSpec, FfmpegProcess};
+use crate::platform::ffmpeg_capture::{
+    compute_letterbox_viewport, ContentViewport, FfmpegPipelineSpec, FfmpegProcess,
+};
 use crate::platform::mdns::publish_mdns;
 use crate::platform::{
     bounded_frame_channel, clamp_pixel_dimensions, latest_frame_channel, BonjourHandle,
@@ -225,10 +227,18 @@ struct LinuxCaptureHandle {
 
 impl LinuxCaptureHandle {
     fn map_point(&self, x: f64, y: f64) -> (i16, i16) {
-        let cx = x.clamp(0.0, self.out_w.max(1) as f64);
-        let cy = y.clamp(0.0, self.out_h.max(1) as f64);
-        let sx = self.src_rect.x as f64 + cx * (self.src_rect.width as f64 / self.out_w.max(1) as f64);
-        let sy = self.src_rect.y as f64 + cy * (self.src_rect.height as f64 / self.out_h.max(1) as f64);
+        let vp = compute_letterbox_viewport(
+            self.src_rect.width,
+            self.src_rect.height,
+            self.out_w,
+            self.out_h,
+        );
+        let rel_x = ((x - vp.pad_x as f64) / vp.content_w.max(1) as f64).clamp(0.0, 1.0);
+        let rel_y = ((y - vp.pad_y as f64) / vp.content_h.max(1) as f64).clamp(0.0, 1.0);
+        let max_dx = self.src_rect.width.saturating_sub(1) as f64;
+        let max_dy = self.src_rect.height.saturating_sub(1) as f64;
+        let sx = self.src_rect.x as f64 + rel_x * max_dx;
+        let sy = self.src_rect.y as f64 + rel_y * max_dy;
         let min_x = self.src_rect.x as f64;
         let max_x = (self.src_rect.x + self.src_rect.width.saturating_sub(1) as i32) as f64;
         let min_y = self.src_rect.y as f64;
@@ -241,6 +251,8 @@ impl LinuxCaptureHandle {
 
     fn build_spec(&self, w: u32, h: u32) -> FfmpegPipelineSpec {
         let input = format!("{}+{},{}", self.display_env, self.src_rect.x, self.src_rect.y);
+        let vp: ContentViewport =
+            compute_letterbox_viewport(self.src_rect.width, self.src_rect.height, w, h);
         FfmpegPipelineSpec {
             ffmpeg_path: self.ffmpeg_path.clone(),
             input_args: vec![
@@ -256,6 +268,7 @@ impl LinuxCaptureHandle {
                 input,
             ],
             video_filter_prefix: None,
+            content_viewport: Some(vp),
             out_width: w,
             out_height: h,
             max_pixel_edge: self.max_pixel_edge,
@@ -340,6 +353,10 @@ impl CaptureHandle for LinuxCaptureHandle {
                 } else {
                     x11.button(1, true);
                 }
+            }
+            InputEvent::MouseMoved { x, y } => {
+                let (ax, ay) = self.map_point(x, y);
+                x11.move_pointer(ax, ay);
             }
             InputEvent::MouseDragged { x, y } => {
                 let (ax, ay) = self.map_point(x, y);
@@ -452,6 +469,14 @@ impl CaptureHandle for LinuxCaptureHandle {
             p.stop();
         }
         self.tx.close();
+    }
+
+    fn backend_label(&self) -> Option<String> {
+        Some(format!("X11 x11grab / {}", self.encoder))
+    }
+
+    fn last_runtime_error(&self) -> Option<String> {
+        self.proc.as_ref().and_then(|p| p.last_stderr())
     }
 }
 
@@ -591,6 +616,13 @@ impl DisplayBackend for LinuxBackend {
         } else {
             bounded_frame_channel(4)
         };
+        let encoder = if params.encoder.trim().is_empty()
+            || params.encoder.eq_ignore_ascii_case("auto")
+        {
+            "libx264".to_string()
+        } else {
+            params.encoder.clone()
+        };
         let mut handle = LinuxCaptureHandle {
             x11: x11.map(Mutex::new),
             src_rect,
@@ -599,7 +631,7 @@ impl DisplayBackend for LinuxBackend {
             max_pixel_edge: params.max_pixel_edge,
             fps: params.fps,
             bitrate_mbps: params.bitrate_mbps,
-            encoder: params.encoder.clone(),
+            encoder,
             ffmpeg_path: params.ffmpeg_path.clone(),
             all_intra: params.all_intra,
             show_cursor: params.show_cursor,

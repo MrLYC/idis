@@ -1,6 +1,6 @@
 use super::flow_control::{
     extract_sps_hex, send_frame_to_web_subscribers_for_target,
-    send_frame_to_web_subscribers_tagged, stable_display_serial, ActiveCapture,
+    send_frame_to_web_subscribers_tagged, stable_display_serial, ActiveCapture, StreamTelemetry,
 };
 use super::SessionRegistry;
 use crate::abr::{
@@ -148,9 +148,10 @@ impl SessionRegistry {
         let (w, h) = Self::resolve_dimensions_for_settings(&hs, &vs, self.backend.supports_hidpi());
         let eff_edge = Self::effective_ipad_max_pixel_edge(&hs, &vs);
         let fps = vs.fps.max(1);
+        let eff_capture_mode = self.effective_ipad_capture_mode();
         info!(
             "[{key}] Starting capture ({:?}) at {w}x{h} @ {fps}fps, {}Mbps H.264 (hidpi={}x, integer_scale={}, max_edge={eff_edge}px, proto v{}, max_in_flight={})",
-            self.config.mode,
+            eff_capture_mode,
             vs.bitrate_mbps,
             eff_hidpi,
             vs.integer_scale,
@@ -163,8 +164,10 @@ impl SessionRegistry {
         );
 
         let initial_show_cursor = !self.is_client_cursor();
+        let initial_start_paused = self.is_host_lock_paused_ipad()
+            || (cfg!(target_os = "windows") && self.is_host_screen_locked());
         let (mut cap_handle, frame_rx) = match self.backend.start_capture(&CaptureParams {
-            mode: self.config.mode,
+            mode: eff_capture_mode,
             display_id: self.config.display_id,
             capture_rect: self.config.capture_rect,
             width: w,
@@ -174,6 +177,7 @@ impl SessionRegistry {
             fps,
             bitrate_mbps: vs.bitrate_mbps,
             all_intra: self.config.all_intra,
+            start_paused: initial_start_paused,
             encoder: self.config.encoder.clone(),
             ffmpeg_path: self.ffmpeg_path(),
             show_cursor: initial_show_cursor,
@@ -215,12 +219,19 @@ impl SessionRegistry {
             let _ = cap_handle.set_low_power(true);
         }
 
+        let initial_backend_label = cap_handle.backend_label();
         let frame_waker = frame_rx.waker();
         let cap_id = self.next_capture_id.fetch_add(1, Ordering::Relaxed);
         let shared_handle = Arc::new(Mutex::new(cap_handle));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let init_pix = clamp_pixel_dimensions(w * eff_hidpi.max(1), h * eff_hidpi.max(1), eff_edge);
         let actual_size = Arc::new(Mutex::new(init_pix));
+        let telemetry = Arc::new(StreamTelemetry::default());
+        if let Ok(mut b) = telemetry.backend_label.lock() {
+            *b = initial_backend_label;
+        }
+        let telemetry_v = telemetry.clone();
+        let last_capture_err_v = self.last_capture_error.clone();
         let supports_live_abr_v = self.backend.capabilities().live_abr_quality;
         let abr_status = Arc::new(Mutex::new(AbrStatusSnapshot {
             enabled: supports_live_abr_v && vs.adaptive_quality,
@@ -299,6 +310,7 @@ impl SessionRegistry {
             let mut last_video_gen = video_gen_v.load(Ordering::Acquire);
             let mut abr_win_start = Instant::now();
             let mut abr_win_sent: u64 = 0;
+            let mut abr_win_bytes: u64 = 0;
             let mut abr_win_flow_blocked: u64 = 0;
             let mut abr_win_send_ms_sum: u64 = 0;
             let mut abr_win_max_send_ms: u64 = 0;
@@ -651,9 +663,24 @@ impl SessionRegistry {
                         }
                     }
                     Err(RecvFrameError::Disconnected) => {
-                        // Capture backend terminated unexpectedly — close data writer so session tears down.
+                        // Capture backend terminated unexpectedly — record runtime stderr & close data writer so session tears down.
                         if !stop_v.load(Ordering::SeqCst) {
-                            warn!("[{key_v}] capture frame channel closed unexpectedly — closing data socket");
+                            let err_detail = hdl_v
+                                .try_lock()
+                                .ok()
+                                .and_then(|h| h.last_runtime_error())
+                                .unwrap_or_else(|| {
+                                    "采集/编码进程意外退出，视频流已中断".to_string()
+                                });
+                            warn!(
+                                "[{key_v}] capture frame channel closed unexpectedly — closing data socket ({err_detail})"
+                            );
+                            Self::record_capture_error_raw(
+                                &last_capture_err_v,
+                                "ipad",
+                                err_detail,
+                                false,
+                            );
                             dw.close();
                         }
                         break;
@@ -748,6 +775,7 @@ impl SessionRegistry {
                     }
                     let send_ms = send_t0.elapsed().as_millis() as u64;
                     abr_win_sent += 1;
+                    abr_win_bytes += frame_len as u64;
                     abr_win_send_ms_sum += send_ms;
                     abr_win_max_send_ms = abr_win_max_send_ms.max(send_ms);
 
@@ -755,6 +783,7 @@ impl SessionRegistry {
                         last_sent_idr = Some(frame);
                     }
                     sent_frames += 1;
+                    telemetry_v.frames_sent.store(sent_frames, Ordering::Relaxed);
                     stats_frames += 1;
                     stats_bytes += frame_len as u64;
                     stats_max_bytes = stats_max_bytes.max(frame_len);
@@ -960,6 +989,18 @@ impl SessionRegistry {
                             unfocused_fps_halved: eff_fps < targets.fps,
                         };
                     }
+                    let win_secs = abr_win_start.elapsed().as_secs_f64().max(0.2);
+                    let fps_x10 = ((abr_win_sent as f64 / win_secs) * 10.0).round() as u32;
+                    let kbps = ((abr_win_bytes as f64 * 8.0) / (win_secs * 1000.0)).round() as u32;
+                    telemetry_v.actual_fps_x10.store(fps_x10, Ordering::Relaxed);
+                    telemetry_v.actual_bitrate_kbps.store(kbps, Ordering::Relaxed);
+                    if let Ok(hdl) = hdl_v.try_lock() {
+                        if let Some(lbl) = hdl.backend_label() {
+                            if let Ok(mut b) = telemetry_v.backend_label.lock() {
+                                *b = Some(lbl);
+                            }
+                        }
+                    }
 
                     // Adaptive in-flight window control (when auto mode is active).
                     if auto_mif_v.load(Ordering::Acquire) {
@@ -1067,6 +1108,7 @@ impl SessionRegistry {
 
                     abr_win_start = now;
                     abr_win_sent = 0;
+                    abr_win_bytes = 0;
                     abr_win_flow_blocked = 0;
                     abr_win_send_ms_sum = 0;
                     abr_win_max_send_ms = 0;
@@ -1370,6 +1412,7 @@ impl SessionRegistry {
             stop_flag,
             actual_size,
             abr_status,
+            telemetry,
             stream_thread: Some(stream_thread),
             cursor_thread,
         });

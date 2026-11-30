@@ -376,6 +376,8 @@ pub struct InFlightController {
     expand_streak: u32,
     trim_streak: u32,
     last_change: Instant,
+    last_expand_at: Option<Instant>,
+    failed_expand_backoff: u32,
 }
 
 impl InFlightController {
@@ -409,14 +411,24 @@ impl InFlightController {
             expand_streak: 0,
             trim_streak: 0,
             last_change: past,
+            last_expand_at: None,
+            failed_expand_backoff: 0,
         }
     }
 
     fn windowed_min_rtt(&self) -> Option<f64> {
-        self.rtt_history
-            .iter()
-            .copied()
-            .reduce(f64::min)
+        if self.rtt_history.is_empty() {
+            return None;
+        }
+        // Use the 2nd-smallest RTT once >=5 samples are collected so a single lucky outlier ACK
+        // does not depress baseline RTT by 15-20ms and cause false `2 <-> 3` oscillation on Wi-Fi.
+        let mut sorted: Vec<f64> = self.rtt_history.iter().copied().collect();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        if sorted.len() >= 5 {
+            Some(sorted[1])
+        } else {
+            sorted.first().copied()
+        }
     }
 
     pub fn limit(&self) -> u32 {
@@ -517,10 +529,22 @@ impl InFlightController {
             {
                 self.limit -= 1;
                 self.congested_streak = 0;
+                if self
+                    .last_expand_at
+                    .is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_secs(30))
+                {
+                    self.failed_expand_backoff = (self.failed_expand_backoff + 1).min(3);
+                }
                 self.last_change = now;
                 return Some(self.limit);
             }
             return None;
+        }
+
+        if self.failed_expand_backoff > 0
+            && now.saturating_duration_since(self.last_change) >= Duration::from_secs(60)
+        {
+            self.failed_expand_backoff = 0;
         }
 
         self.congested_streak = 0;
@@ -560,12 +584,17 @@ impl InFlightController {
                 || high_fps_active;
             if needs_depth {
                 self.expand_streak = self.expand_streak.saturating_add(1);
-                if self.expand_streak >= Self::EXPAND_STREAK_REQUIRED
-                    && now.saturating_duration_since(self.last_change) >= Self::EXPAND_COOLDOWN
+                let req_streak =
+                    Self::EXPAND_STREAK_REQUIRED.saturating_add(self.failed_expand_backoff);
+                let req_cooldown =
+                    Self::EXPAND_COOLDOWN.saturating_mul(1u32 << self.failed_expand_backoff);
+                if self.expand_streak >= req_streak
+                    && now.saturating_duration_since(self.last_change) >= req_cooldown
                 {
                     self.limit = (self.limit + 1).min(ideal);
                     self.expand_streak = 0;
                     self.last_change = now;
+                    self.last_expand_at = Some(now);
                     return Some(self.limit);
                 }
             }

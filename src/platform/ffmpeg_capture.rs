@@ -5,9 +5,75 @@ use anyhow::{anyhow, Context, Result};
 use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use tracing::{debug, info, warn};
+
+/// Exact active content rectangle inside the encoded output frame `(out_w, out_h)` when
+/// aspect-ratio-preserving letterboxing/pillarboxing is enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentViewport {
+    pub out_w: u32,
+    pub out_h: u32,
+    pub pad_x: u32,
+    pub pad_y: u32,
+    pub content_w: u32,
+    pub content_h: u32,
+}
+
+impl ContentViewport {
+    pub fn full(out_w: u32, out_h: u32) -> Self {
+        Self {
+            out_w,
+            out_h,
+            pad_x: 0,
+            pad_y: 0,
+            content_w: out_w,
+            content_h: out_h,
+        }
+    }
+
+    pub fn has_padding(&self) -> bool {
+        self.pad_x > 0
+            || self.pad_y > 0
+            || self.content_w != self.out_w
+            || self.content_h != self.out_h
+    }
+}
+
+/// Compute an even-aligned letterbox/pillarbox content viewport inside `(out_w, out_h)` that
+/// preserves `(src_w, src_h)` aspect ratio without stretching. If the aspect ratios already match
+/// within 2 pixels, returns the full frame with zero padding overhead.
+pub fn compute_letterbox_viewport(
+    src_w: u32,
+    src_h: u32,
+    out_w: u32,
+    out_h: u32,
+) -> ContentViewport {
+    let out_w = out_w.max(2) & !1;
+    let out_h = out_h.max(2) & !1;
+    if src_w == 0 || src_h == 0 {
+        return ContentViewport::full(out_w, out_h);
+    }
+    let scale = (out_w as f64 / src_w as f64).min(out_h as f64 / src_h as f64);
+    let mut cw = ((src_w as f64 * scale).round() as u32).clamp(2, out_w) & !1;
+    let mut ch = ((src_h as f64 * scale).round() as u32).clamp(2, out_h) & !1;
+    if out_w.saturating_sub(cw) <= 2 && out_h.saturating_sub(ch) <= 2 {
+        return ContentViewport::full(out_w, out_h);
+    }
+    cw = cw.max(2);
+    ch = ch.max(2);
+    let pad_x = ((out_w - cw) / 2) & !1;
+    let pad_y = ((out_h - ch) / 2) & !1;
+    ContentViewport {
+        out_w,
+        out_h,
+        pad_x,
+        pad_y,
+        content_w: cw,
+        content_h: ch,
+    }
+}
 
 /// Specification for launching an FFmpeg screen-capture + H.264 Annex-B encoding pipeline.
 #[derive(Debug, Clone)]
@@ -17,6 +83,9 @@ pub struct FfmpegPipelineSpec {
     /// Optional video filter stage prepended before scaling/pixel-format conversion
     /// (e.g. `"hwdownload,format=bgra"` for Windows DXGI `ddagrab`).
     pub video_filter_prefix: Option<String>,
+    /// Optional aspect-ratio-preserving content viewport; when `Some` with non-zero padding,
+    /// scales into `(content_w, content_h)` and pads with black bars to `(out_w, out_h)`.
+    pub content_viewport: Option<ContentViewport>,
     pub out_width: u32,
     pub out_height: u32,
     pub max_pixel_edge: u32,
@@ -39,10 +108,38 @@ pub fn build_windows_ddagrab_input_args(
         "lavfi".to_string(),
         "-i".to_string(),
         format!(
-            "ddagrab=output_idx={output_idx}:framerate={}:draw_mouse={draw_mouse}",
+            "ddagrab=output_idx={output_idx}:framerate={}:draw_mouse={draw_mouse}:output_fmt=bgra",
             fps.max(1)
         ),
     ]
+}
+
+/// Parse probed frame dimensions `(width, height)` from FFmpeg `ddagrab` `-loglevel info` stderr
+/// (matches `Stream #0:0: Video: ... 2560x1440 ...` or `w:2560 h:1440`) so multi-monitor Windows hosts
+/// can verify a DXGI `output_idx` matches the target monitor geometry.
+#[allow(dead_code)]
+pub fn parse_ddagrab_probed_dimensions(stderr: &str) -> Option<(u32, u32)> {
+    for line in stderr.lines() {
+        if !line.contains("Video:") {
+            continue;
+        }
+        for tok in line.split(|c: char| c.is_whitespace() || matches!(c, ',' | '[' | ']' | '(' | ')')) {
+            if let Some((ws, hs)) = tok.split_once('x') {
+                if !ws.is_empty()
+                    && !hs.is_empty()
+                    && ws.bytes().all(|b| b.is_ascii_digit())
+                    && hs.bytes().all(|b| b.is_ascii_digit())
+                {
+                    if let (Ok(w), Ok(h)) = (ws.parse::<u32>(), hs.parse::<u32>()) {
+                        if (320..=16384).contains(&w) && (240..=16384).contains(&h) {
+                            return Some((w, h));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Build FFmpeg input arguments for Windows GDI capture (`gdigrab` fallback / custom crop rect).
@@ -73,6 +170,8 @@ pub fn build_windows_gdigrab_input_args(
 pub struct FfmpegProcess {
     child: Child,
     stop: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
+    last_stderr: Arc<Mutex<Option<String>>>,
     reader_thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -96,15 +195,23 @@ impl FfmpegPipelineSpec {
         let bitrate = format!("{}M", self.bitrate_mbps.max(2));
         let bufsize = format!("{}M", (self.bitrate_mbps.max(2) * 2));
 
+        let scale_stage = match self.content_viewport {
+            Some(vp) if vp.out_w == w && vp.out_h == h && vp.has_padding() => format!(
+                "scale={}:{}:flags=lanczos:out_color_matrix=bt709,pad={w}:{h}:{}:{}:color=black",
+                vp.content_w, vp.content_h, vp.pad_x, vp.pad_y
+            ),
+            _ => format!("scale={w}:{h}:flags=lanczos:out_color_matrix=bt709"),
+        };
+
         let base_vf = if self.encoder == "h264_vaapi" {
-            format!("scale={w}:{h}:flags=lanczos:out_color_matrix=bt709,format=nv12,hwupload")
+            format!("{scale_stage},format=nv12,hwupload")
         } else if matches!(
             self.encoder.as_str(),
             "h264_nvenc" | "h264_qsv" | "h264_amf"
         ) {
-            format!("scale={w}:{h}:flags=lanczos:out_color_matrix=bt709,format=nv12")
+            format!("{scale_stage},format=nv12")
         } else {
-            format!("scale={w}:{h}:flags=lanczos:out_color_matrix=bt709,format=yuv420p")
+            format!("{scale_stage},format=yuv420p")
         };
         let vf = match self
             .video_filter_prefix
@@ -144,10 +251,16 @@ impl FfmpegPipelineSpec {
             } else {
                 "23"
             };
+            // Force single-slice Main-profile yuv420p (`sliced-threads=0:slices=1`) so legacy iOS
+            // VideoToolbox hardware decoders (e.g. iOS 12 iPad) never fail with a solid green screen
+            // caused by `-tune zerolatency`'s multi-slice `sliced-threads=1` mode, while capping
+            // `threads=2` + zero lookahead to keep latency low.
             let x264_params = format!(
-                "repeat-headers=1:annexb=1:keyint={gop}:min-keyint={gop}:scenecut=0"
+                "threads=2:sliced-threads=0:slices=1:rc-lookahead=0:sync-lookahead=0:bframes=0:ref=1:mbtree=0:repeat-headers=1:annexb=1:keyint={gop}:min-keyint={gop}:scenecut=0"
             );
             args.extend([
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
                 "-preset".to_string(),
                 "superfast".to_string(),
                 "-tune".to_string(),
@@ -164,6 +277,66 @@ impl FfmpegPipelineSpec {
                 crf.to_string(),
                 "-x264-params".to_string(),
                 x264_params,
+            ]);
+        } else if self.encoder == "h264_nvenc" {
+            // Ultra-low-latency single-slice Main profile for NVIDIA NVENC (compatible with iOS 12 VideoToolbox).
+            args.extend([
+                "-preset".to_string(),
+                "p1".to_string(),
+                "-tune".to_string(),
+                "ull".to_string(),
+                "-zerolatency".to_string(),
+                "1".to_string(),
+                "-rc".to_string(),
+                "cbr".to_string(),
+                "-profile:v".to_string(),
+                "main".to_string(),
+                "-refs".to_string(),
+                "1".to_string(),
+                "-g".to_string(),
+                gop_str,
+                "-bf".to_string(),
+                "0".to_string(),
+                "-b:v".to_string(),
+                bitrate.clone(),
+                "-bsf:v".to_string(),
+                "dump_extra".to_string(),
+            ]);
+        } else if self.encoder == "h264_qsv" {
+            args.extend([
+                "-preset".to_string(),
+                "veryfast".to_string(),
+                "-low_power".to_string(),
+                "1".to_string(),
+                "-async_depth".to_string(),
+                "1".to_string(),
+                "-profile:v".to_string(),
+                "main".to_string(),
+                "-g".to_string(),
+                gop_str,
+                "-bf".to_string(),
+                "0".to_string(),
+                "-b:v".to_string(),
+                bitrate.clone(),
+                "-bsf:v".to_string(),
+                "dump_extra".to_string(),
+            ]);
+        } else if self.encoder == "h264_amf" {
+            args.extend([
+                "-usage".to_string(),
+                "ultralowlatency".to_string(),
+                "-quality".to_string(),
+                "speed".to_string(),
+                "-profile:v".to_string(),
+                "main".to_string(),
+                "-g".to_string(),
+                gop_str,
+                "-bf".to_string(),
+                "0".to_string(),
+                "-b:v".to_string(),
+                bitrate.clone(),
+                "-bsf:v".to_string(),
+                "dump_extra".to_string(),
             ]);
         } else {
             args.extend([
@@ -197,6 +370,17 @@ impl FfmpegPipelineSpec {
 
 impl FfmpegProcess {
     pub fn spawn(spec: &FfmpegPipelineSpec, tx: FrameSender) -> Result<Self> {
+        Self::spawn_with_exit_guard(spec, tx, None)
+    }
+
+    /// Spawn FFmpeg with an optional predicate consulted on unexpected EOF. When
+    /// `suppress_close_on_exit` returns `true` (e.g. Windows Winlogon secure desktop lock),
+    /// the frame channel `tx` is kept open instead of tearing down active client sessions.
+    pub fn spawn_with_exit_guard(
+        spec: &FfmpegPipelineSpec,
+        tx: FrameSender,
+        suppress_close_on_exit: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Result<Self> {
         let (args, w, h) = spec.build_args();
         let mut cmd = Command::new(&spec.ffmpeg_path);
         crate::proxy::strip_proxy_env_on_command(&mut cmd);
@@ -227,6 +411,8 @@ impl FfmpegProcess {
             .take()
             .ok_or_else(|| anyhow!("failed to capture ffmpeg stdout"))?;
         let stderr = child.stderr.take();
+        let last_stderr = Arc::new(Mutex::new(None));
+        let last_stderr_bg = last_stderr.clone();
 
         if let Some(mut err_pipe) = stderr {
             thread::spawn(move || {
@@ -244,6 +430,12 @@ impl FfmpegProcess {
                             if kept.len() < MAX_STDERR_BYTES {
                                 let take = n.min(MAX_STDERR_BYTES - kept.len());
                                 kept.extend_from_slice(&scratch[..take]);
+                                let snapshot = String::from_utf8_lossy(&kept).trim().to_string();
+                                if !snapshot.is_empty() {
+                                    if let Ok(mut g) = last_stderr_bg.lock() {
+                                        *g = Some(snapshot);
+                                    }
+                                }
                             }
                         }
                         Err(_) => break,
@@ -252,6 +444,9 @@ impl FfmpegProcess {
                 let msg = String::from_utf8_lossy(&kept);
                 let trimmed = msg.trim();
                 if !trimmed.is_empty() {
+                    if let Ok(mut g) = last_stderr_bg.lock() {
+                        *g = Some(trimmed.to_string());
+                    }
                     if total > MAX_STDERR_BYTES {
                         warn!(
                             "ffmpeg stderr (truncated to {MAX_STDERR_BYTES}B of {total}B): {trimmed}"
@@ -264,7 +459,9 @@ impl FfmpegProcess {
         }
 
         let stop = Arc::new(AtomicBool::new(false));
+        let exited = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
+        let exited_bg = exited.clone();
         let reader_thread = thread::spawn(move || {
             let mut splitter = AnnexBSplitter::new();
             let mut buf = [0u8; 65536];
@@ -281,6 +478,7 @@ impl FfmpegProcess {
                                 annex_b: au,
                                 is_keyframe: is_kf,
                             }) {
+                                exited_bg.store(true, Ordering::Release);
                                 return;
                             }
                         }
@@ -291,20 +489,36 @@ impl FfmpegProcess {
                     }
                 }
             }
+            exited_bg.store(true, Ordering::Release);
             // Live FFmpeg screen capture never reaches a clean natural EOF unless stopped or
             // externally killed/crashed — do NOT flush `splitter.finish()`, which would emit a
             // truncated mid-write partial NAL (e.g. half an IDR slice) into `tx`.
             if !stop_bg.load(Ordering::SeqCst) {
-                warn!("FFmpeg capture process exited unexpectedly — closing frame stream");
-                tx.close();
+                if suppress_close_on_exit.as_ref().is_some_and(|f| f()) {
+                    info!("FFmpeg capture exited while host screen is locked — keeping frame stream alive until unlock");
+                } else {
+                    warn!("FFmpeg capture process exited unexpectedly — closing frame stream");
+                    tx.close();
+                }
             }
         });
 
         Ok(Self {
             child,
             stop,
+            exited,
+            last_stderr,
             reader_thread: Some(reader_thread),
         })
+    }
+
+    #[allow(dead_code)]
+    pub fn has_exited(&self) -> bool {
+        self.exited.load(Ordering::Acquire)
+    }
+
+    pub fn last_stderr(&self) -> Option<String> {
+        self.last_stderr.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn stop(&mut self) {
@@ -314,6 +528,7 @@ impl FfmpegProcess {
         if let Some(t) = self.reader_thread.take() {
             let _ = t.join();
         }
+        self.exited.store(true, Ordering::Release);
     }
 }
 
@@ -333,6 +548,7 @@ mod tests {
             ffmpeg_path: "ffmpeg".to_string(),
             input_args: vec!["-draw_mouse".to_string(), "0".to_string()],
             video_filter_prefix: None,
+            content_viewport: None,
             out_width: 1920,
             out_height: 1080,
             max_pixel_edge: 0,
@@ -343,13 +559,18 @@ mod tests {
         };
         let (args_ai, w, h) = base.build_args();
         assert_eq!((w, h), (1920, 1080));
-        assert!(args_ai.iter().any(|a| a.contains("keyint=1:min-keyint=1")));
+        assert!(args_ai.windows(2).any(|w| w == ["-pix_fmt", "yuv420p"]));
+        assert!(args_ai
+            .iter()
+            .any(|a| a.contains("sliced-threads=0:slices=1") && a.contains("keyint=1:min-keyint=1")));
         assert!(args_ai.windows(2).any(|w| w == ["-draw_mouse", "0"]));
 
         let mut ippp = base.clone();
         ippp.all_intra = false;
         let (args_ippp, _, _) = ippp.build_args();
-        assert!(args_ippp.iter().any(|a| a.contains("keyint=60:min-keyint=60")));
+        assert!(args_ippp
+            .iter()
+            .any(|a| a.contains("sliced-threads=0:slices=1") && a.contains("keyint=60:min-keyint=60")));
 
         let mut vaapi = ippp.clone();
         vaapi.encoder = "h264_vaapi".to_string();
@@ -357,11 +578,12 @@ mod tests {
         assert!(args_v.iter().any(|a| a.contains("hwupload")));
         assert!(args_v.windows(2).any(|w| w == ["-bsf:v", "dump_extra"]));
 
-        // Windows ddagrab + hardware encoder (NVENC/QSV/AMF) uses hwdownload,format=bgra -> scale -> nv12
+        // Windows ddagrab + hardware encoder (NVENC/QSV/AMF) uses output_fmt=bgra + hwdownload,format=bgra -> scale -> nv12
         let ddagrab_nvenc = FfmpegPipelineSpec {
             ffmpeg_path: "ffmpeg".to_string(),
             input_args: build_windows_ddagrab_input_args(0, 60, true),
             video_filter_prefix: Some("hwdownload,format=bgra".to_string()),
+            content_viewport: None,
             out_width: 1920,
             out_height: 1080,
             max_pixel_edge: 3840,
@@ -371,9 +593,12 @@ mod tests {
             all_intra: false,
         };
         let (args_dda, _, _) = ddagrab_nvenc.build_args();
-        assert!(args_dda
-            .windows(2)
-            .any(|w| w == ["-i", "ddagrab=output_idx=0:framerate=60:draw_mouse=1"]));
+        assert!(args_dda.windows(2).any(|w| {
+            w == [
+                "-i",
+                "ddagrab=output_idx=0:framerate=60:draw_mouse=1:output_fmt=bgra",
+            ]
+        }));
         assert!(args_dda.iter().any(|a| a.starts_with("hwdownload,format=bgra,scale=1920:1080:") && a.ends_with(",format=nv12")));
 
         // Windows gdigrab fallback preserves offset/size and uses yuv420p for libx264
@@ -390,5 +615,62 @@ mod tests {
         assert!(gdi_args.windows(2).any(|w| w == ["-offset_x", "1920"]));
         assert!(gdi_args.windows(2).any(|w| w == ["-video_size", "1280x720"]));
         assert!(gdi_args.windows(2).any(|w| w == ["-draw_mouse", "0"]));
+    }
+
+    #[test]
+    fn letterbox_viewport_preserves_aspect_ratio_without_stretch() {
+        // 16:9 monitor (2560x1440) -> 4:3 iPad (2048x1536): 2048x1152 centered with 192px top/bottom bars
+        let vp = compute_letterbox_viewport(2560, 1440, 2048, 1536);
+        assert_eq!(vp.content_w, 2048);
+        assert_eq!(vp.content_h, 1152);
+        assert_eq!(vp.pad_x, 0);
+        assert_eq!(vp.pad_y, 192);
+        assert!(vp.has_padding());
+
+        // Matching 16:9 (2560x1440 -> 1920x1080): zero padding
+        let vp_same = compute_letterbox_viewport(2560, 1440, 1920, 1080);
+        assert!(!vp_same.has_padding());
+        assert_eq!((vp_same.content_w, vp_same.content_h), (1920, 1080));
+
+        let spec = FfmpegPipelineSpec {
+            ffmpeg_path: "ffmpeg".to_string(),
+            input_args: build_windows_ddagrab_input_args(0, 30, true),
+            video_filter_prefix: Some("hwdownload,format=bgra".to_string()),
+            content_viewport: Some(vp),
+            out_width: 2048,
+            out_height: 1536,
+            max_pixel_edge: 2048,
+            fps: 30,
+            bitrate_mbps: 16,
+            encoder: "libx264".to_string(),
+            all_intra: false,
+        };
+        let (args, w, h) = spec.build_args();
+        assert_eq!((w, h), (2048, 1536));
+        assert!(args.iter().any(|a| {
+            a.contains("scale=2048:1152:flags=lanczos:out_color_matrix=bt709,pad=2048:1536:0:192:color=black")
+        }));
+
+        // Verify GPU hardware encoder ultra-low-latency tuning flags (NVENC / QSV / AMF)
+        let mut nv = spec.clone();
+        nv.encoder = "h264_nvenc".to_string();
+        let (nv_args, _, _) = nv.build_args();
+        assert!(nv_args.windows(2).any(|w| w == ["-tune", "ull"]));
+        assert!(nv_args.windows(2).any(|w| w == ["-zerolatency", "1"]));
+
+        let mut qsv = spec.clone();
+        qsv.encoder = "h264_qsv".to_string();
+        let (qsv_args, _, _) = qsv.build_args();
+        assert!(qsv_args.windows(2).any(|w| w == ["-async_depth", "1"]));
+
+        let mut amf = spec.clone();
+        amf.encoder = "h264_amf".to_string();
+        let (amf_args, _, _) = amf.build_args();
+        assert!(amf_args.windows(2).any(|w| w == ["-usage", "ultralowlatency"]));
+
+        // Verify ddagrab dimension parser for Windows multi-monitor output verification
+        let sample_stderr = "Input #0, lavfi, from 'ddagrab=output_idx=1':\n  Stream #0:0: Video: wrapped_avframe, d3d11(tv, bgra), 2048x1536 [SAR 1:1 DAR 4:3], 15 tbr\n";
+        assert_eq!(parse_ddagrab_probed_dimensions(sample_stderr), Some((2048, 1536)));
+        assert_eq!(parse_ddagrab_probed_dimensions("no video stream here"), None);
     }
 }

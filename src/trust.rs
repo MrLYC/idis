@@ -119,9 +119,38 @@ pub struct TrustedDevice {
     /// Unix timestamp (seconds) when the device was trusted.
     #[serde(default)]
     pub trusted_at: u64,
+    /// Last active connection Unix timestamp (seconds) used for global sliding trust expiration
+    /// (defaults to `trusted_at` when omitted in older YAML configs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<u64>,
     /// Optional per-device display & streaming preferences (fall back to global iPad settings when omitted).
     #[serde(flatten, default)]
     pub prefs: DevicePreferences,
+}
+
+impl TrustedDevice {
+    /// Reference timestamp for global sliding trust expiration (falls back to `trusted_at`).
+    pub fn last_active_at(&self) -> u64 {
+        self.last_seen_at.unwrap_or(self.trusted_at).max(self.trusted_at)
+    }
+
+    /// Returns `true` if this trusted device has expired under global `ttl_secs` (`0` = never expires).
+    pub fn is_expired_at(&self, now_secs: u64, ttl_secs: u64) -> bool {
+        if ttl_secs == 0 {
+            return false;
+        }
+        let anchor = self.last_active_at();
+        anchor > 0 && now_secs.saturating_sub(anchor) >= ttl_secs
+    }
+
+    /// Compute the Unix expiration timestamp under global `ttl_secs` (`None` when `ttl_secs == 0`).
+    pub fn expires_at(&self, ttl_secs: u64) -> Option<u64> {
+        if ttl_secs == 0 {
+            return None;
+        }
+        let anchor = self.last_active_at();
+        (anchor > 0).then_some(anchor.saturating_add(ttl_secs))
+    }
 }
 
 type PersistHook = Arc<dyn Fn() -> Result<()> + Send + Sync>;
@@ -275,13 +304,15 @@ impl TrustStore {
             .find(|d| d.fingerprint == norm_fp)
             .map(|d| d.prefs.clone())
             .unwrap_or_default();
+        let clean_model = sanitize_field(model);
         let record = TrustedDevice {
             fingerprint: norm_fp.clone(),
             mac: String::new(),
             uid: clean_uid,
             name: sanitize_field(name),
-            model: sanitize_field(model),
+            model: clean_model,
             trusted_at: now,
+            last_seen_at: Some(now),
             prefs: existing_prefs,
         };
         let mut next = prev.clone();
@@ -415,6 +446,147 @@ impl TrustStore {
         }
         Ok(removed)
     }
+
+    /// Unified trusted-device lifecycle update (triggered on startup, new connection, or periodic check).
+    ///
+    /// For every trusted device under global `ttl_secs` (`0` = never expires):
+    /// - Currently connected clients (`connected_fps`) are renewed (`last_seen_at = Some(now)`),
+    ///   resetting their remaining validity to the global TTL.
+    /// - Offline devices past `ttl_secs` are expired and pruned.
+    /// - If `connecting_fp` survives expiration (is trusted and not expired), it is also renewed
+    ///   (`last_seen_at = Some(now)`).
+    ///
+    /// Returns `(connecting_is_trusted, pruned_count)`.
+    pub fn refresh_trusted_devices(
+        &self,
+        connected_fps: &[String],
+        connecting_fp: Option<&str>,
+        ttl_secs: u64,
+    ) -> (bool, usize) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.refresh_trusted_devices_at(connected_fps, connecting_fp, ttl_secs, now)
+    }
+
+    pub fn refresh_trusted_devices_at(
+        &self,
+        connected_fps: &[String],
+        connecting_fp: Option<&str>,
+        ttl_secs: u64,
+        now: u64,
+    ) -> (bool, usize) {
+        let norm_connecting = connecting_fp.and_then(normalize_fingerprint);
+        if ttl_secs == 0 {
+            let trusted = norm_connecting.as_ref().is_some_and(|fp| {
+                self.devices
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|d| d.fingerprint == *fp)
+            });
+            return (trusted, 0);
+        }
+
+        let connected_norm: Vec<String> = connected_fps
+            .iter()
+            .filter_map(|fp| normalize_fingerprint(fp))
+            .collect();
+
+        // Fast read-only pre-check to avoid taking `save_lock` on frequent no-op auth polls.
+        {
+            let devs = self.devices.lock().unwrap();
+            let mut any_work = false;
+            let mut connecting_trusted = false;
+            for d in devs.iter() {
+                let is_connected = connected_norm.iter().any(|fp| fp == &d.fingerprint);
+                let is_connecting = norm_connecting.as_deref() == Some(d.fingerprint.as_str());
+                if is_connected {
+                    if now > d.last_active_at() || d.last_seen_at.is_none() {
+                        any_work = true;
+                        break;
+                    }
+                    if is_connecting {
+                        connecting_trusted = true;
+                    }
+                } else if d.is_expired_at(now, ttl_secs) {
+                    any_work = true;
+                    break;
+                } else if is_connecting {
+                    connecting_trusted = true;
+                    if now > d.last_active_at() || d.last_seen_at.is_none() {
+                        any_work = true;
+                        break;
+                    }
+                }
+            }
+            if !any_work {
+                return (connecting_trusted, 0);
+            }
+        }
+
+        let _save_guard = self.save_lock.lock().unwrap();
+        let prev = self.devices.lock().unwrap().clone();
+        let mut kept = Vec::with_capacity(prev.len());
+        let mut pruned = 0usize;
+        let mut changed = false;
+        let mut need_persist = false;
+        let mut connecting_trusted = false;
+
+        for mut dev in prev {
+            let is_connected = connected_norm.iter().any(|fp| fp == &dev.fingerprint);
+            let is_connecting = norm_connecting.as_deref() == Some(dev.fingerprint.as_str());
+            if is_connected {
+                let prev_ts = dev.last_active_at();
+                if now > prev_ts || dev.last_seen_at.is_none() {
+                    if dev.last_seen_at.is_none() || now.saturating_sub(prev_ts) >= 300 {
+                        need_persist = true;
+                    }
+                    dev.last_seen_at = Some(now);
+                    changed = true;
+                }
+                if is_connecting {
+                    connecting_trusted = true;
+                }
+                kept.push(dev);
+            } else if dev.is_expired_at(now, ttl_secs) {
+                info!(
+                    "Trusted device expired (fingerprint={}, name={:?}, model={:?}, ttl={}h) — pruned",
+                    dev.fingerprint,
+                    dev.name,
+                    dev.model,
+                    ttl_secs / 3600
+                );
+                pruned += 1;
+                changed = true;
+                need_persist = true;
+            } else {
+                if is_connecting {
+                    connecting_trusted = true;
+                    let prev_ts = dev.last_active_at();
+                    if now > prev_ts || dev.last_seen_at.is_none() {
+                        if dev.last_seen_at.is_none() || now.saturating_sub(prev_ts) >= 300 {
+                            need_persist = true;
+                        }
+                        dev.last_seen_at = Some(now);
+                        changed = true;
+                    }
+                }
+                kept.push(dev);
+            }
+        }
+
+        if changed {
+            *self.devices.lock().unwrap() = kept.clone();
+            if need_persist {
+                if let Err(e) = self.persist_devices(&kept) {
+                    warn!("Failed to persist trusted-device lifecycle update: {e:#}");
+                }
+            }
+        }
+        (connecting_trusted, pruned)
+    }
 }
 
 /// Default per-user path for storing legacy trusted client devices across macOS, Linux, and Windows.
@@ -514,6 +686,7 @@ fn parse_trusted_file(content: &str) -> Vec<TrustedDevice> {
             name,
             model,
             trusted_at,
+            last_seen_at: None,
             prefs: DevicePreferences::default(),
         });
     }
@@ -941,5 +1114,89 @@ mod tests {
         assert_eq!(saved.hidpi, Some(2));
         assert_eq!(saved.max_pixel_edge, Some(2048));
         assert_eq!(saved.adaptive_quality, Some(false));
+    }
+
+    #[test]
+    fn global_trusted_devices_renew_on_connect_or_active_and_prune_when_expired() {
+        let ttl_3d: u64 = 72 * 3600;
+        let t0: u64 = 1_700_000_000;
+        let web_fp = "fp:11223344556677889900aabb";
+        let web_stale_fp = "fp:223344556677889900aabbcc";
+        let ipad_fp = "fp:aabbccddeeff001122334455";
+
+        let store = TrustStore::from_devices(
+            None,
+            vec![
+                TrustedDevice {
+                    fingerprint: web_fp.to_string(),
+                    mac: String::new(),
+                    uid: String::new(),
+                    name: "Chrome / macOS".to_string(),
+                    model: "Web Browser".to_string(),
+                    trusted_at: t0,
+                    last_seen_at: Some(t0),
+                    prefs: DevicePreferences::default(),
+                },
+                TrustedDevice {
+                    fingerprint: web_stale_fp.to_string(),
+                    mac: String::new(),
+                    uid: String::new(),
+                    name: "Safari / iOS".to_string(),
+                    model: "Web Browser".to_string(),
+                    trusted_at: t0,
+                    last_seen_at: None,
+                    prefs: DevicePreferences::default(),
+                },
+                TrustedDevice {
+                    fingerprint: ipad_fp.to_string(),
+                    mac: String::new(),
+                    uid: "ipad-uid".to_string(),
+                    name: "My iPad".to_string(),
+                    model: "iPad".to_string(),
+                    trusted_at: t0,
+                    last_seen_at: None,
+                    prefs: DevicePreferences::default(),
+                },
+            ],
+        );
+
+        // Day 2: web_fp reconnects -> renewed to day2 + 3d; nothing expired yet.
+        let day2 = t0 + 48 * 3600;
+        let (ok, pruned) = store.refresh_trusted_devices_at(&[], Some(web_fp), ttl_3d, day2);
+        assert!(ok);
+        assert_eq!(pruned, 0);
+        let renewed = store.get_device(web_fp).unwrap();
+        assert_eq!(renewed.last_seen_at, Some(day2));
+        assert_eq!(renewed.expires_at(ttl_3d), Some(day2 + ttl_3d));
+
+        // Day 4: periodic check while ipad_fp is actively connected ->
+        // ipad_fp is renewed to day4 + 3d, web_fp (renewed on day 2) survives, web_stale_fp is pruned!
+        let day4 = t0 + 96 * 3600;
+        let (_, pruned) =
+            store.refresh_trusted_devices_at(&[ipad_fp.to_string()], None, ttl_3d, day4);
+        assert_eq!(pruned, 1);
+        assert!(!store.is_trusted(Some(web_stale_fp)));
+        assert!(store.is_trusted(Some(web_fp)));
+        assert_eq!(
+            store.get_device(ipad_fp).unwrap().last_seen_at,
+            Some(day4),
+            "connected iPad must be renewed to global TTL"
+        );
+
+        // Day 6: web_fp has been idle > 3d since day 2 -> rejected & pruned on reconnect;
+        // ipad_fp (renewed on day 4) still valid!
+        let day6 = t0 + 144 * 3600;
+        let (ok, pruned) = store.refresh_trusted_devices_at(&[], Some(web_fp), ttl_3d, day6);
+        assert!(!ok);
+        assert_eq!(pruned, 1);
+        assert!(!store.is_trusted(Some(web_fp)));
+        assert!(store.is_trusted(Some(ipad_fp)));
+
+        // Day 10 with TTL=0 (never expire) -> ipad_fp is never pruned.
+        let day10 = t0 + 240 * 3600;
+        let (ok, pruned) = store.refresh_trusted_devices_at(&[], Some(ipad_fp), 0, day10);
+        assert!(ok);
+        assert_eq!(pruned, 0);
+        assert!(store.is_trusted(Some(ipad_fp)));
     }
 }

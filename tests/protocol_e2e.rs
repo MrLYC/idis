@@ -6648,7 +6648,8 @@ fn web_viewer_remote_control_mvp_e2e() {
     )
     .unwrap();
     let admin_addr = web.addr;
-    let viewer_addr = web.viewer_addr().expect("viewer listener must be open");
+    let raw_viewer_addr = web.viewer_addr().expect("viewer listener must be open");
+    let viewer_addr = SocketAddr::from(([127, 0, 0, 1], raw_viewer_addr.port()));
 
     let open_viewer = |addr: SocketAddr| -> TcpStream {
         let (st, cookies, _) = http_call(

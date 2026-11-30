@@ -2,8 +2,8 @@ use crate::config::CaptureMode;
 use crate::platform::{
     bounded_frame_channel, latest_frame_channel, BonjourHandle, CaptureHandle, CaptureParams,
     CursorState,
-    DesktopWindowInfo, DisplayBackend, EncodedFrame, FrameReceiver, FrameSender, HostSystemInfo,
-    StandaloneVirtualDisplayHandle, WindowMoveLayout,
+    DisplayBackend, EncodedFrame, FrameReceiver, FrameSender, HostSystemInfo,
+    StandaloneVirtualDisplayHandle,
 };
 use crate::protocol::messages::InputEvent;
 use anyhow::{anyhow, Result};
@@ -103,6 +103,7 @@ extern "C" {
     fn id_macos_capture_stop(handle: *mut c_void);
     fn id_macos_capture_size(handle: *mut c_void, out_w: *mut u32, out_h: *mut u32);
 
+    fn id_macos_move_cursor_to_display(handle: *mut c_void);
     fn id_macos_inject_mouse(
         handle: *mut c_void,
         video_w: u32,
@@ -189,15 +190,6 @@ extern "C" {
     ) -> *mut c_void;
     fn id_macos_virtual_display_id(handle: *mut c_void) -> u32;
     fn id_macos_virtual_display_destroy(handle: *mut c_void);
-    fn id_macos_list_windows_json(out_ptr: *mut *mut u8, out_len: *mut usize) -> i32;
-    fn id_macos_move_window(
-        window_id: u32,
-        pid: i32,
-        target_display_id: u32,
-        fill_screen: i32,
-        err_buf: *mut c_char,
-        err_cap: usize,
-    ) -> i32;
 }
 
 /// Internal subprocess entrypoint invoked by `macos/bridge.m` to set a virtual display's exact
@@ -552,6 +544,14 @@ impl CaptureHandle for MacCaptureHandle {
         Ok(())
     }
 
+    fn move_cursor_to_display(&self) -> Result<()> {
+        if self.ptr.is_null() || !is_accessibility_trusted() {
+            return Ok(());
+        }
+        unsafe { id_macos_move_cursor_to_display(self.ptr) };
+        Ok(())
+    }
+
     fn query_cursor(&self) -> Option<CursorState> {
         if self.ptr.is_null() {
             return None;
@@ -681,10 +681,6 @@ impl DisplayBackend for MacOsBackend {
         true
     }
 
-    fn supports_window_routing(&self) -> bool {
-        true
-    }
-
     fn main_display_id(&self) -> u32 {
         unsafe { id_macos_main_display_id() }
     }
@@ -719,63 +715,10 @@ impl DisplayBackend for MacOsBackend {
         Ok(Box::new(MacStandaloneVirtualDisplay { ptr, display_id }))
     }
 
-    fn list_desktop_windows(&self) -> Result<Vec<DesktopWindowInfo>> {
-        let mut ptr: *mut u8 = std::ptr::null_mut();
-        let mut len: usize = 0;
-        let ok = unsafe { id_macos_list_windows_json(&mut ptr, &mut len) };
-        if ok == 0 || ptr.is_null() || len == 0 {
-            if !ptr.is_null() {
-                unsafe { id_macos_free_bytes(ptr) };
-            }
-            return Ok(Vec::new());
-        }
-        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
-        unsafe { id_macos_free_bytes(ptr) };
-        let windows: Vec<DesktopWindowInfo> = serde_json::from_slice(&bytes)
-            .map_err(|e| anyhow!("解析 macOS 窗口列表失败: {e}"))?;
-        Ok(windows)
-    }
-
-    fn move_desktop_window(
-        &self,
-        window_id: u32,
-        pid: i32,
-        target_display_id: u32,
-        layout: WindowMoveLayout,
-    ) -> Result<()> {
-        let mut err_buf = [0 as c_char; 512];
-        let fill = if layout == WindowMoveLayout::FillScreen {
-            1
-        } else {
-            0
-        };
-        let rc = unsafe {
-            id_macos_move_window(
-                window_id,
-                pid,
-                target_display_id,
-                fill,
-                err_buf.as_mut_ptr(),
-                err_buf.len(),
-            )
-        };
-        if rc == 0 {
-            Ok(())
-        } else {
-            let msg = cbuf_to_string(&err_buf);
-            if msg.is_empty() {
-                Err(anyhow!("移动窗口 {window_id} 失败（code={rc}）"))
-            } else {
-                Err(anyhow!("{msg}"))
-            }
-        }
-    }
-
     fn capabilities(&self) -> crate::platform::PlatformCapabilities {
         crate::platform::PlatformCapabilities {
             hidpi: true,
             virtual_display: true,
-            window_routing: true,
             screen_lock_detection: true,
             live_abr_quality: true,
             true_capture_pause: true,

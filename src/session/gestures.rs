@@ -458,6 +458,7 @@ mod tests {
             edge_zone_pct: 8,
             min_swipe_pct: 6,
             screenshot_dir: String::new(),
+            move_cursor_on_hotkey: false,
             left_top_swipe_right: GestureAction::Hotkey {
                 keys: "ctrl+left".into(),
             },

@@ -23,14 +23,14 @@ src/
 │   ├── usbmux.rs           # USB usbmuxd 监听器与多路复用流
 │   └── socket_activation.rs# macOS launchd / Linux systemd 预绑定套接字接管
 ├── platform/
-│   ├── macos.rs            # macOS 桥接层（ScreenCaptureKit、VideoToolbox、虚拟屏、AX 窗口）
+│   ├── macos.rs            # macOS 桥接层（ScreenCaptureKit、VideoToolbox、虚拟屏）
 │   ├── linux.rs / windows.rs / ffmpeg_capture.rs
 │   └── mock.rs             # 全链路端到端测试用 Mock 后端
 ├── session/
 │   ├── mod.rs              # SessionRegistry 核心状态与并发锁协调
 │   ├── config_store.rs     # 事务性配置更新、预设切换与低电量快照恢复
-│   ├── web_screen.rs       # 网页扩展屏订阅、画面源切换与独立虚拟屏管理
-│   ├── window_routing.rs   # 临时独立虚拟屏生命周期与窗口自动路由引擎
+│   ├── web_screen.rs       # 网页副屏订阅、单观众屏幕分配与按需采集管理
+│   ├── window_routing.rs   # 临时独立虚拟屏生命周期与可选目标屏幕列表
 │   ├── lock_policy.rs      # 锁屏状态机、宽限期、零唤醒等待与唤醒恢复
 │   ├── flow_control.rs     # 在途帧流控、失焦降帧与采集暂停同步
 │   └── handshake.rs        # 传统兼容客户端握手、会话隔离与重连清理

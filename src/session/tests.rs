@@ -227,6 +227,28 @@ use std::time::Duration;
         assert_eq!(on_disk2.web_screen_mode, crate::config::WebScreenMode::Main);
         assert!(!on_disk2.web_independent_screen);
         assert!(on_disk2.ipad.half_fps_when_unfocused);
+
+        // FFmpeg executable path runtime update, validation, persistence & reset to default
+        assert_eq!(reg.ffmpeg_path(), "ffmpeg");
+        assert!(reg.set_ffmpeg_path("/bad/path\nnewline").is_err());
+        assert_eq!(
+            reg.set_ffmpeg_path("  /opt/homebrew/bin/ffmpeg  ").unwrap(),
+            "/opt/homebrew/bin/ffmpeg"
+        );
+        assert_eq!(reg.ffmpeg_path(), "/opt/homebrew/bin/ffmpeg");
+        let on_disk3 = crate::user_config::UserConfigFile::from_yaml_str(
+            &std::fs::read_to_string(&tmp).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(on_disk3.ffmpeg_path, "/opt/homebrew/bin/ffmpeg");
+        assert_eq!(reg.set_ffmpeg_path("").unwrap(), "ffmpeg");
+        assert_eq!(reg.ffmpeg_path(), "ffmpeg");
+        let on_disk4 = crate::user_config::UserConfigFile::from_yaml_str(
+            &std::fs::read_to_string(&tmp).unwrap(),
+        )
+        .unwrap();
+        assert!(on_disk4.ffmpeg_path.is_empty());
+
         let _ = std::fs::remove_file(&tmp);
     }
 
@@ -684,6 +706,7 @@ use std::time::Duration;
             edge_zone_pct: 10,
             min_swipe_pct: 8,
             screenshot_dir: String::new(),
+            move_cursor_on_hotkey: false,
             left_top_swipe_right: GestureAction::Hotkey {
                 keys: "ctrl+left".to_string(),
             },
@@ -702,7 +725,7 @@ use std::time::Duration;
                 .unwrap();
         };
 
-        // 1) Left-top swipe right -> injects ctrl+left hotkey without leaking MouseDown/MouseUp.
+        // 1) Left-top swipe right -> injects ctrl+left hotkey without moving cursor when move_cursor_on_hotkey=false.
         send_swipe(12.0, sh as f64 * 0.2, sw as f64 * 0.25, sh as f64 * 0.21);
         {
             let rec = backend.recorded_inputs.lock().unwrap();
@@ -716,8 +739,25 @@ use std::time::Duration;
             );
         }
         assert_eq!(
+            backend.move_cursor_to_display_calls.load(Ordering::Acquire),
+            0,
+            "move_cursor_on_hotkey=false must keep host cursor untouched"
+        );
+        assert_eq!(
             reg.last_gesture().unwrap().slot,
             EdgeGestureSlot::LeftTopSwipeRight
+        );
+        backend.recorded_inputs.lock().unwrap().clear();
+
+        // 1b) Enabling move_cursor_on_hotkey=true MUST move cursor to this display before hotkey injection!
+        let mut mc_cfg = reg.gestures_config();
+        mc_cfg.move_cursor_on_hotkey = true;
+        reg.set_gestures_config(mc_cfg).unwrap();
+        send_swipe(12.0, sh as f64 * 0.2, sw as f64 * 0.25, sh as f64 * 0.21);
+        assert_eq!(
+            backend.move_cursor_to_display_calls.load(Ordering::Acquire),
+            1,
+            "move_cursor_on_hotkey=true must move host cursor onto this iPad display before hotkey"
         );
         backend.recorded_inputs.lock().unwrap().clear();
 
@@ -2730,154 +2770,127 @@ use std::time::Duration;
     }
 
     #[test]
-    fn standalone_virtual_displays_and_notion_floating_window_routing() {
+    fn standalone_virtual_displays_and_per_viewer_screen_assignment() {
         use crate::platform::mock::MockBackend;
-        use crate::platform::{DesktopWindowInfo, WindowMoveLayout};
-        use crate::user_config::{load_yaml_file, WindowRouteTarget, WindowRule};
+        use crate::user_config::UserConfigFile;
         use clap::Parser;
 
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "idis-win-routing-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        std::fs::create_dir_all(&tmp_dir).unwrap();
-        let cfg_file = tmp_dir.join("idis.yaml");
+        // Backward-compatibility: legacy YAML files containing `window_rules:` must still parse cleanly.
+        let legacy_yaml = "port_idle_close_secs: 180\nwindow_rules:\n  - id: r1\n    app_name: Notion\n";
+        let parsed = UserConfigFile::from_yaml_str(legacy_yaml).unwrap();
+        assert_eq!(parsed.port_idle_close_secs, 180);
 
         let mut cfg = AppConfig::try_parse_from(["idis"]).unwrap();
-        cfg.config_file = Some(cfg_file.display().to_string());
+        cfg.config_file = Some("none".into());
+        cfg.max_web_viewers = 0;
         let mock = Arc::new(MockBackend::new());
-        *mock.mock_windows.lock().unwrap() = vec![
-            DesktopWindowInfo {
-                window_id: 10,
-                pid: 4201,
-                app_name: "Notion".into(),
-                bundle_id: "notion.id".into(),
-                title: "Q4 Notes".into(),
-                x: 100,
-                y: 80,
-                width: 1100,
-                height: 760,
-                layer: 0,
-                is_floating: false,
-                display_id: 1,
-            },
-            DesktopWindowInfo {
-                window_id: 11,
-                pid: 4201,
-                app_name: "Notion".into(),
-                bundle_id: "notion.id".into(),
-                title: "".into(),
-                x: 1120,
-                y: 60,
-                width: 240,
-                height: 54,
-                layer: 3,
-                is_floating: true,
-                display_id: 1,
-            },
-        ];
+        mock.manual_frame_mode.store(true, Ordering::Release);
 
         let reg = SessionRegistry::new(cfg, mock.clone());
         assert!(!reg.has_any_sessions_or_viewers());
         assert!(reg.idle_duration().is_some());
 
-        // Invalid rule with empty matchers must fail validation.
-        let bad_rule = WindowRule {
-            id: "".into(),
-            enabled: true,
-            app_name: "".into(),
-            bundle_id: "".into(),
-            title_contains: "".into(),
-            floating_only: true,
-            target: WindowRouteTarget::AnyVirtual,
-            layout: WindowMoveLayout::KeepSize,
-        };
-        assert!(reg.upsert_window_rule(bad_rule).is_err());
-
-        // Persist rule targeting ONLY Notion floating widgets -> AnyVirtual.
-        let saved = reg
-            .upsert_window_rule(WindowRule {
-                id: "notion-rec".into(),
-                enabled: true,
-                app_name: "Notion".into(),
-                bundle_id: "notion.id".into(),
-                title_contains: "".into(),
-                floating_only: true,
-                target: WindowRouteTarget::AnyVirtual,
-                layout: WindowMoveLayout::KeepSize,
-            })
-            .unwrap();
-        assert_eq!(saved.id, "notion-rec");
-        let on_disk = load_yaml_file(&cfg_file).unwrap();
-        assert_eq!(on_disk.window_rules.len(), 1);
-        assert!(on_disk.window_rules[0].floating_only);
-
-        // No virtual display yet -> floating widget stays on main display.
-        assert_eq!(mock.recorded_window_moves.lock().unwrap().len(), 0);
-
-        // Create ephemeral standalone virtual display -> floating widget auto-moves, main Notion window stays put!
+        // 1) Create standalone virtual display -> listed in target screens, prevents idle exit.
         let vd = reg
             .create_standalone_virtual_display("隐藏屏", 1024, 768)
             .unwrap();
         assert_eq!(vd.name, "隐藏屏");
         assert!(reg.has_any_sessions_or_viewers());
         assert!(reg.idle_duration().is_none());
+        let screens = reg.list_target_screens();
+        assert!(screens.iter().any(|s| s.kind == "main"));
+        assert!(screens
+            .iter()
+            .any(|s| s.kind == "virtual" && s.display_id == vd.display_id && s.name == "隐藏屏"));
 
-        let wins = mock.mock_windows.lock().unwrap().clone();
-        assert_eq!(wins[0].window_id, 10);
-        assert_eq!(wins[0].display_id, 1, "Notion main editor window must remain on main screen");
-        assert_eq!(wins[1].window_id, 11);
+        // 2) Preview-only popup subscription MUST succeed even when max_web_viewers == 0,
+        //    and MUST capture the existing standalone virtual display by display_id (no ghost VD!).
+        let vd_screen_id = format!("vd:{}", vd.id);
+        let preview_sub = reg
+            .subscribe_web_stream_for_screen(
+                "127.0.0.1:50001".into(),
+                Some("preview-1".into()),
+                None,
+                Some("管理端预览".into()),
+                true,
+                Some(&vd_screen_id),
+                true,
+            )
+            .unwrap();
         assert_eq!(
-            wins[1].display_id, vd.display_id,
-            "Notion floating recording widget must auto-move to ephemeral virtual display"
+            preview_sub.target_screen().as_deref(),
+            Some(vd_screen_id.as_str())
+        );
+        assert!(
+            mock.recorded_capture_display_ids
+                .lock()
+                .unwrap()
+                .contains(&vd.display_id),
+            "on-demand browse capture must target the existing standalone virtual display_id"
+        );
+        assert_eq!(
+            mock.live_virtual_display_ids().len(),
+            1,
+            "browsing a standalone virtual display must NOT create an extra ghost virtual display"
         );
 
-        // Anti-fighting: if user drags floating widget #11 back to main screen, periodic tick must NOT yank it back.
-        mock.mock_windows.lock().unwrap()[1].display_id = 1;
-        let rep_skip = reg.tick_window_rules().unwrap();
-        assert_eq!(rep_skip.moved, 0);
-        assert_eq!(mock.mock_windows.lock().unwrap()[1].display_id, 1);
+        // 3) Regular viewer can be dynamically reassigned between default -> vd:1 -> main -> default.
+        reg.set_max_web_viewers(2);
+        let viewer_sub = reg
+            .subscribe_web_stream("192.168.1.20:50002".into(), Some("viewer-1".into()))
+            .unwrap();
+        assert_eq!(viewer_sub.target_screen(), None);
+        let ep0 = viewer_sub.screen_epoch();
 
-        // New floating recording widget #12 appearing later MUST auto-move immediately on tick!
-        mock.mock_windows.lock().unwrap().push(DesktopWindowInfo {
-            window_id: 12,
-            pid: 4201,
-            app_name: "Notion".into(),
-            bundle_id: "notion.id".into(),
-            title: "Recording".into(),
-            x: 900,
-            y: 50,
-            width: 240,
-            height: 54,
-            layer: 3,
-            is_floating: true,
-            display_id: 1,
-        });
-        let rep_new = reg.tick_window_rules().unwrap();
-        assert_eq!(rep_new.moved, 1);
-        assert_eq!(mock.mock_windows.lock().unwrap()[2].display_id, vd.display_id);
+        let assigned = reg
+            .set_web_viewer_target_screen(viewer_sub.id, Some(&vd_screen_id))
+            .unwrap();
+        assert_eq!(assigned.as_deref(), Some(vd_screen_id.as_str()));
+        assert!(viewer_sub.screen_epoch() > ep0);
+        let ep1 = viewer_sub.screen_epoch();
+        let viewers = reg.list_web_viewers();
+        let snap = viewers.iter().find(|v| v.id == viewer_sub.id).unwrap();
+        assert_eq!(snap.target_screen.as_deref(), Some(vd_screen_id.as_str()));
+        assert!(snap.screen_label.contains("隐藏屏"));
 
-        // Explicit apply_window_rules_now() re-moves even previously dragged #11.
-        let rep_force = reg.apply_window_rules_now().unwrap();
-        assert_eq!(rep_force.moved, 1);
-        assert_eq!(mock.mock_windows.lock().unwrap()[1].display_id, vd.display_id);
+        let assigned_main = reg
+            .set_web_viewer_target_screen(viewer_sub.id, Some("main"))
+            .unwrap();
+        assert_eq!(assigned_main.as_deref(), Some("main"));
+        assert!(viewer_sub.screen_epoch() > ep1);
 
-        // Enforce max 4 ephemeral virtual displays.
+        // Pin viewer back to vd:1, then destroy the standalone virtual display:
+        // preview-only popup MUST be kicked, while regular viewer falls back cleanly to default (`None`).
+        reg.set_web_viewer_target_screen(viewer_sub.id, Some(&vd_screen_id))
+            .unwrap();
+        assert!(reg.remove_standalone_virtual_display(vd.id));
+        assert!(
+            preview_sub
+                .rx
+                .recv_timeout_shared_tagged(Duration::from_millis(50))
+                .is_err(),
+            "preview-only viewer must be kicked when its standalone virtual display is destroyed"
+        );
+        assert_eq!(
+            viewer_sub.target_screen(),
+            None,
+            "regular viewer pinned to a destroyed virtual display must fall back to default"
+        );
+        drop(preview_sub);
+        drop(viewer_sub);
+
+        // 4) Enforce max 4 ephemeral virtual displays & clean close_all teardown.
+        let vd1 = reg.create_standalone_virtual_display("V1", 1280, 720).unwrap();
         let vd2 = reg.create_standalone_virtual_display("V2", 1280, 720).unwrap();
         let vd3 = reg.create_standalone_virtual_display("V3", 1280, 720).unwrap();
         let vd4 = reg.create_standalone_virtual_display("V4", 1280, 720).unwrap();
         assert!(reg.create_standalone_virtual_display("V5", 1280, 720).is_err());
 
-        // Ephemeral virtual displays are NEVER persisted to YAML, and close_all() destroys all of them.
         assert!(reg.remove_standalone_virtual_display(vd2.id));
         assert!(!reg.remove_standalone_virtual_display(vd2.id));
-        let _ = (vd3, vd4);
+        let _ = (vd1, vd3, vd4);
         reg.close_all();
         assert!(!reg.has_standalone_virtual_displays());
         assert!(!reg.has_any_sessions_or_viewers());
-        assert!(reg.delete_window_rule("notion-rec"));
-        assert_eq!(load_yaml_file(&cfg_file).unwrap().window_rules.len(), 0);
-
-        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(mock.live_virtual_display_ids().is_empty());
     }

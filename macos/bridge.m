@@ -514,9 +514,23 @@ static BOOL id_spawn_set_display_mode_helper(
            NSClassFromString(@"CGVirtualDisplayMode") != nil;
 }
 
+static _Atomic uint64_t gLastVirtualDisplayTopologyChangeNs = 0;
+
+static void id_mark_virtual_display_topology_change(void) {
+    atomic_store_explicit(&gLastVirtualDisplayTopologyChangeNs, id_monotonic_ns(), memory_order_release);
+}
+
+static BOOL id_in_virtual_display_topology_guard_window(void) {
+    uint64_t ts = atomic_load_explicit(&gLastVirtualDisplayTopologyChangeNs, memory_order_acquire);
+    if (ts == 0) return NO;
+    uint64_t now = id_monotonic_ns();
+    return now >= ts && (now - ts) < 3500000000ULL;
+}
+
 - (nullable instancetype)initWithWidth:(uint32_t)width
                                 height:(uint32_t)height
                                  hiDPI:(uint32_t)hiDPI
+                             productID:(uint32_t)productID
                              serialNum:(uint32_t)serialNum
                                   name:(NSString *)name
                     terminationHandler:(nullable void (^)(id display, NSError * _Nullable error))termHandler {
@@ -524,6 +538,7 @@ static BOOL id_spawn_set_display_mode_helper(
     if (!self) return nil;
     if (![IDVirtualDisplayWrapper isAvailable]) return nil;
 
+    id_mark_virtual_display_topology_change();
     self.hiDPI = hiDPI >= 2 ? 2 : 1;
     // Keep maxPixels, sizeInMillimeters, vendorID, productID, and serialNum deterministic across
     // reconnects so macOS WindowServer recognizes the same monitor and preserves arrangement & windows.
@@ -531,6 +546,7 @@ static BOOL id_spawn_set_display_mode_helper(
     uint32_t maxW = 7680;
     uint32_t maxH = 4320;
     uint32_t stableSerial = serialNum != 0 ? serialNum : 0x49440001u;
+    uint32_t stableProductID = productID != 0 ? productID : 0x5B11u;
 
     Class descCls = NSClassFromString(@"CGVirtualDisplayDescriptor");
     id desc = [descCls new];
@@ -544,7 +560,7 @@ static BOOL id_spawn_set_display_mode_helper(
     CGSize sizeMM = CGSizeMake(mmW, mmH);
     [desc setValue:[NSValue valueWithSize:sizeMM] forKey:@"sizeInMillimeters"];
     [desc setValue:@(0x1E6D) forKey:@"vendorID"];
-    [desc setValue:@(0x5B11) forKey:@"productID"];
+    [desc setValue:@(stableProductID) forKey:@"productID"];
     [desc setValue:@(stableSerial) forKey:@"serialNum"];
     [desc setValue:dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0) forKey:@"queue"];
     if (termHandler && [desc respondsToSelector:NSSelectorFromString(@"setTerminationHandler:")]) {
@@ -1829,9 +1845,9 @@ static inline CMTime id_sc_min_frame_interval(uint32_t fps) {
                         }
                     }
                     if (!found) {
-                        if (hasVirtual) {
+                        if (hasVirtual || (targetID != kCGNullDirectDisplay && targetID != CGMainDisplayID())) {
                             // NEVER fall back to content.displays.firstObject (Mac built-in screen)
-                            // when a CGVirtualDisplay was created — retry until SCShareableContent sees it!
+                            // when capturing a virtual display or explicit non-main displayID!
                             displayMissing = YES;
                             id_diag_log("sc_virtual_display_missing", @"attempt=%d targetID=%u count=%lu", attempt, targetID, (unsigned long)content.displays.count);
                             dispatch_semaphore_signal(sem);
@@ -2069,6 +2085,7 @@ static inline CMTime id_sc_min_frame_interval(uint32_t fps) {
         initWithWidth:logW
                height:logH
                 hiDPI:self.hiDPI
+            productID:0x5B11u
             serialNum:self.displaySerial
                  name:(self.displayName ?: @"idis")
    terminationHandler:^(id display, NSError * _Nullable error) {
@@ -2434,16 +2451,34 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
         uint32_t modeLogW = 0, modeLogH = 0, modeW = 0, modeH = 0;
         [self queryDisplayLogicalWidth:&modeLogW logicalHeight:&modeLogH pixelWidth:&modeW pixelHeight:&modeH];
         if (modeW >= 320 && modeH >= 240 && (modeW != self.lastModePixW || modeH != self.lastModePixH)) {
-            // If WindowServer silently dropped a 2x HiDPI virtual display back to 1x at the same logical
-            // geometry after wake/clamshell, re-assert HiDPI instead of adopting degraded 1x!
-            if (self.hiDPI >= 2
-                && modeLogW == self.requestedLogicalW
-                && modeLogH == self.requestedLogicalH
+            uint32_t wantLogW = self.requestedLogicalW;
+            uint32_t wantLogH = self.requestedLogicalH;
+            uint32_t wantPixW = (wantLogW * (self.hiDPI >= 2 ? 2 : 1)) & ~1u;
+            uint32_t wantPixH = (wantLogH * (self.hiDPI >= 2 ? 2 : 1)) & ~1u;
+            BOOL inTopologyGuard = id_in_virtual_display_topology_guard_window();
+            BOOL hidpiDroppedTo1x = (self.hiDPI >= 2
+                && modeLogW == wantLogW
+                && modeLogH == wantLogH
                 && modeW == modeLogW
-                && modeH == modeLogH) {
-                id_diag_log("mode_hidpi_restore", @"modeLog=%ux%u modePix=%ux%u -> reassert 2x", modeLogW, modeLogH, modeW, modeH);
-                [self.virtualDisplay selectMatchingCGDisplayModeLogicalW:self.requestedLogicalW logicalH:self.requestedLogicalH];
-                [self scheduleCaptureRestartAfterMs:120 targetW:0 targetH:0];
+                && modeH == modeLogH);
+            // Guard against macOS WindowServer switching this virtual display's mode when a
+            // standalone/additional CGVirtualDisplay changes the DisplaySets topology (e.g.
+            // 2048x1536 -> 1600x1200), or dropping a 2x HiDPI display back to 1x after wake.
+            if ((inTopologyGuard || hidpiDroppedTo1x)
+                && wantLogW >= 320 && wantLogH >= 240
+                && (modeLogW != wantLogW || modeLogH != wantLogH || modeW != wantPixW || modeH != wantPixH)) {
+                uint64_t nowNs = id_monotonic_ns();
+                uint64_t prevHeal = atomic_load_explicit(&_lastScaleHealNs, memory_order_relaxed);
+                if (nowNs - prevHeal > 350000000ULL
+                    && atomic_compare_exchange_strong_explicit(&_lastScaleHealNs, &prevHeal, nowNs, memory_order_acq_rel, memory_order_relaxed)) {
+                    id_diag_log(
+                        inTopologyGuard ? "mode_topology_restore" : "mode_hidpi_restore",
+                        @"displayID=%u modeLog=%ux%u modePix=%ux%u -> reassert %ux%u(%ux%u)",
+                        self.displayID, modeLogW, modeLogH, modeW, modeH, wantLogW, wantLogH, wantPixW, wantPixH
+                    );
+                    [self.virtualDisplay selectMatchingCGDisplayModeLogicalW:wantLogW logicalH:wantLogH];
+                    [self scheduleCaptureRestartAfterMs:120 targetW:0 targetH:0 attempt:0];
+                }
                 return;
             }
             uint32_t targetW = modeW;
@@ -2963,6 +2998,8 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
     return [self reconfigureWidth:w height:h fps:self.fps bitrateMbps:self.bitrateMbps hiDPI:self.hiDPI maxPixelEdge:self.maxPixelEdge];
 }
 
+static void id_unregister_active_virtual_controller(IDCaptureController *ctrl);
+
 - (void)stop {
     atomic_store_explicit(&_stopped, YES, memory_order_release);
     atomic_fetch_add_explicit(&_generation, 1, memory_order_acq_rel);
@@ -3017,6 +3054,10 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
         IOPMAssertionRelease(self.sleepAssertionID);
         self.sleepAssertionID = 0;
     }
+    if (self.virtualDisplay) {
+        id_mark_virtual_display_topology_change();
+    }
+    id_unregister_active_virtual_controller(self);
     self.virtualDisplay = nil;
     @synchronized(self) {
         if (self.unlockRunLoop) {
@@ -3026,6 +3067,90 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
     self.unlockObserverThread = nil;
 }
 @end
+
+static os_unfair_lock gActiveVirtualControllersLock = OS_UNFAIR_LOCK_INIT;
+static NSHashTable<IDCaptureController *> *gActiveVirtualControllers = nil;
+
+static void id_register_active_virtual_controller(IDCaptureController *ctrl) {
+    if (!ctrl) return;
+    os_unfair_lock_lock(&gActiveVirtualControllersLock);
+    if (!gActiveVirtualControllers) {
+        gActiveVirtualControllers = [NSHashTable weakObjectsHashTable];
+    }
+    [gActiveVirtualControllers addObject:ctrl];
+    os_unfair_lock_unlock(&gActiveVirtualControllersLock);
+}
+
+static void id_unregister_active_virtual_controller(IDCaptureController *ctrl) {
+    if (!ctrl) return;
+    os_unfair_lock_lock(&gActiveVirtualControllersLock);
+    if (gActiveVirtualControllers) {
+        [gActiveVirtualControllers removeObject:ctrl];
+    }
+    os_unfair_lock_unlock(&gActiveVirtualControllersLock);
+}
+
+static void id_reassert_active_virtual_displays_after_topology_change(void) {
+    NSArray<IDCaptureController *> *snapshot = nil;
+    os_unfair_lock_lock(&gActiveVirtualControllersLock);
+    if (gActiveVirtualControllers) {
+        snapshot = [gActiveVirtualControllers allObjects];
+    }
+    os_unfair_lock_unlock(&gActiveVirtualControllersLock);
+    if (!snapshot || snapshot.count == 0) return;
+
+    // Re-check twice (150ms & 550ms) because macOS WindowServer applies DisplaySets topology
+    // profiles asynchronously after a standalone CGVirtualDisplay attaches or detaches.
+    static const int64_t delaysMs[2] = { 150, 550 };
+    for (int i = 0; i < 2; i++) {
+        int64_t delayMs = delaysMs[i];
+        for (IDCaptureController *ctrl in snapshot) {
+            __weak IDCaptureController *weakCtrl = ctrl;
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW, delayMs * NSEC_PER_MSEC),
+                dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                ^{
+                    @autoreleasepool {
+                        IDCaptureController *strongCtrl = weakCtrl;
+                        if (!strongCtrl
+                            || !strongCtrl.virtualDisplay
+                            || !strongCtrl.lifecycleQueue
+                            || atomic_load_explicit(&strongCtrl->_stopped, memory_order_acquire)
+                            || atomic_load_explicit(&strongCtrl->_sleeping, memory_order_acquire)) {
+                            return;
+                        }
+                        dispatch_async(strongCtrl.lifecycleQueue, ^{
+                            if (atomic_load_explicit(&strongCtrl->_stopped, memory_order_acquire)
+                                || atomic_load_explicit(&strongCtrl->_sleeping, memory_order_acquire)
+                                || !strongCtrl.virtualDisplay) {
+                                return;
+                            }
+                            uint32_t wantLogW = strongCtrl.requestedLogicalW;
+                            uint32_t wantLogH = strongCtrl.requestedLogicalH;
+                            if (wantLogW < 320 || wantLogH < 240) return;
+                            uint32_t wantPixW = (wantLogW * (strongCtrl.hiDPI >= 2 ? 2 : 1)) & ~1u;
+                            uint32_t wantPixH = (wantLogH * (strongCtrl.hiDPI >= 2 ? 2 : 1)) & ~1u;
+                            uint32_t curLogW = 0, curLogH = 0, curPixW = 0, curPixH = 0;
+                            [strongCtrl queryDisplayLogicalWidth:&curLogW logicalHeight:&curLogH pixelWidth:&curPixW pixelHeight:&curPixH];
+                            if (curLogW != wantLogW || curLogH != wantLogH || curPixW != wantPixW || curPixH != wantPixH) {
+                                id_diag_log(
+                                    "vd_topology_reassert",
+                                    @"displayID=%u cur=%ux%u(%ux%u) -> want=%ux%u(%ux%u)",
+                                    strongCtrl.displayID, curLogW, curLogH, curPixW, curPixH,
+                                    wantLogW, wantLogH, wantPixW, wantPixH
+                                );
+                                [strongCtrl.virtualDisplay selectMatchingCGDisplayModeLogicalW:wantLogW logicalH:wantLogH];
+                                if (!atomic_load_explicit(&strongCtrl->_paused, memory_order_acquire)) {
+                                    [strongCtrl scheduleCaptureRestartAfterMs:120 targetW:0 targetH:0 attempt:0];
+                                }
+                            }
+                        });
+                    }
+                }
+            );
+        }
+    }
+}
 
 static void capture_power_callback(void *refCon, io_service_t service, natural_t messageType, void *messageArgument) {
     (void)service;
@@ -3140,6 +3265,7 @@ void *id_macos_capture_start(
                 initWithWidth:width
                        height:height
                         hiDPI:ctrl.hiDPI
+                    productID:0x5B11u
                     serialNum:display_serial
                          name:name
            terminationHandler:^(id display, NSError * _Nullable error) {
@@ -3216,6 +3342,9 @@ void *id_macos_capture_start(
         if (!started) {
             [ctrl stop];
             return NULL;
+        }
+        if (ctrl.virtualDisplay) {
+            id_register_active_virtual_controller(ctrl);
         }
 
         IOPMAssertionID assertionID = 0;
@@ -3655,6 +3784,41 @@ static void id_warp_cursor_to_display(
     CGAssociateMouseAndMouseCursorPosition(true);
 }
 
+void id_macos_move_cursor_to_display(void *handle) {
+    if (!handle) {
+        return;
+    }
+    IDCaptureController *ctrl = (__bridge IDCaptureController *)handle;
+    uint32_t display_id = atomic_load_explicit(&ctrl->_atomicDisplayID, memory_order_acquire);
+    CGDirectDisplayID targetDisplay = (display_id != 0) ? display_id : CGMainDisplayID();
+    BOOL usedFallback = NO;
+    CGRect bounds = id_resolve_display_bounds(ctrl, targetDisplay, &usedFallback);
+    if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) {
+        return;
+    }
+    CGEventRef curEv = CGEventCreate(NULL);
+    if (curEv) {
+        CGPoint curLoc = CGEventGetLocation(curEv);
+        CFRelease(curEv);
+        if (CGRectContainsPoint(bounds, curLoc)) {
+            return;
+        }
+    }
+    CGPoint localPt = CGPointMake(bounds.size.width * 0.5, bounds.size.height * 0.5);
+    CGPoint globalPt = CGPointMake(bounds.origin.x + localPt.x, bounds.origin.y + localPt.y);
+    ctrl->_lastInputLocalX = localPt.x;
+    ctrl->_lastInputLocalY = localPt.y;
+    ctrl->_hasLastInputPoint = YES;
+    id_warp_cursor_to_display(targetDisplay, localPt, globalPt, usedFallback);
+    CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, globalPt, kCGMouseButtonLeft);
+    if (move) {
+        CGEventPost(kCGHIDEventTap, move);
+        CFRelease(move);
+    }
+    // Give WindowServer a brief moment to register the pointer on this display before hotkey injection.
+    usleep(15000);
+}
+
 void id_macos_inject_mouse(void *handle, uint32_t video_w, uint32_t video_h, int32_t kind, double x, double y) {
     if (!handle || !isfinite(x) || !isfinite(y)) {
         return;
@@ -3850,20 +4014,89 @@ static int32_t id_ascii_to_ansi_keycode(uint16_t ch) {
     }
 }
 
+static CGEventFlags id_extra_flags_for_keycode(uint16_t key_code) {
+    switch (key_code) {
+        case 0x7B: // Left Arrow
+        case 0x7C: // Right Arrow
+        case 0x7D: // Down Arrow
+        case 0x7E: // Up Arrow
+            return kCGEventFlagMaskNumericPad | kCGEventFlagMaskSecondaryFn;
+        case 0x73: // Home
+        case 0x74: // PageUp
+        case 0x75: // ForwardDelete
+        case 0x77: // End
+        case 0x79: // PageDown
+        case 0x7A: case 0x78: case 0x63: case 0x76: // F1-F4
+        case 0x60: case 0x61: case 0x62: case 0x64: // F5-F8
+        case 0x65: case 0x6D: case 0x67: case 0x6F: // F9-F12
+            return kCGEventFlagMaskSecondaryFn;
+        default:
+            return 0;
+    }
+}
+
 void id_macos_inject_key_code_mods(uint16_t key_code, uint8_t mods) {
-    CGEventFlags flags = id_mods_to_cg_flags(mods);
-    CGEventRef down = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)key_code, true);
-    CGEventRef up = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)key_code, false);
+    CGEventFlags modFlags = id_mods_to_cg_flags(mods);
+    CGEventFlags keyFlags = modFlags | id_extra_flags_for_keycode(key_code);
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    // Global macOS Symbolic Hotkeys (Spaces Ctrl+Left/Right, Mission Control Ctrl+Up, Cmd+Tab)
+    // are intercepted at kCGHIDEventTap and require SecondaryFn/NumericPad flags on arrow keys
+    // plus explicit kCGEventFlagsChanged modifier press/release transitions.
+    CGEventTapLocation tap = (mods != 0) ? kCGHIDEventTap : kCGSessionEventTap;
+
+    CGKeyCode modKeys[4];
+    CGEventFlags modKeyFlags[4];
+    int modCount = 0;
+    if (mods & (1u << 1)) { modKeys[modCount] = 0x3B; modKeyFlags[modCount] = kCGEventFlagMaskControl; modCount++; }
+    if (mods & (1u << 2)) { modKeys[modCount] = 0x3A; modKeyFlags[modCount] = kCGEventFlagMaskAlternate; modCount++; }
+    if (mods & (1u << 0)) { modKeys[modCount] = 0x38; modKeyFlags[modCount] = kCGEventFlagMaskShift; modCount++; }
+    if (mods & (1u << 3)) { modKeys[modCount] = 0x37; modKeyFlags[modCount] = kCGEventFlagMaskCommand; modCount++; }
+
+    CGEventFlags heldFlags = 0;
+    for (int i = 0; i < modCount; i++) {
+        heldFlags |= modKeyFlags[i];
+        CGEventRef mDown = CGEventCreateKeyboardEvent(src, modKeys[i], true);
+        if (mDown) {
+            CGEventSetType(mDown, kCGEventFlagsChanged);
+            CGEventSetFlags(mDown, heldFlags);
+            CGEventPost(tap, mDown);
+            CFRelease(mDown);
+        }
+    }
+    if (modCount > 0) {
+        usleep(4000);
+    }
+
+    CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)key_code, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(src, (CGKeyCode)key_code, false);
     if (down) {
-        if (flags != 0) CGEventSetFlags(down, flags);
-        CGEventPost(kCGSessionEventTap, down);
+        if (keyFlags != 0) CGEventSetFlags(down, keyFlags);
+        CGEventPost(tap, down);
         CFRelease(down);
     }
+    if (modCount > 0) {
+        usleep(12000);
+    }
     if (up) {
-        if (flags != 0) CGEventSetFlags(up, flags);
-        CGEventPost(kCGSessionEventTap, up);
+        if (keyFlags != 0) CGEventSetFlags(up, keyFlags);
+        CGEventPost(tap, up);
         CFRelease(up);
     }
+
+    if (modCount > 0) {
+        usleep(4000);
+        for (int i = modCount - 1; i >= 0; i--) {
+            heldFlags &= ~modKeyFlags[i];
+            CGEventRef mUp = CGEventCreateKeyboardEvent(src, modKeys[i], false);
+            if (mUp) {
+                CGEventSetType(mUp, kCGEventFlagsChanged);
+                CGEventSetFlags(mUp, heldFlags);
+                CGEventPost(tap, mUp);
+                CFRelease(mUp);
+            }
+        }
+    }
+    if (src) CFRelease(src);
 }
 
 void id_macos_inject_key_code(uint16_t key_code) {
@@ -4188,7 +4421,7 @@ void id_macos_free_bytes(uint8_t *ptr) {
 }
 
 // ============================================================================
-// Standalone Ephemeral Virtual Displays & AX Desktop Window Routing (macOS)
+// Standalone Ephemeral Virtual Displays (macOS)
 // ============================================================================
 
 uint32_t id_macos_main_display_id(void) {
@@ -4222,11 +4455,14 @@ void *id_macos_virtual_display_create(
         uint32_t w = (width >= 320 && width <= 3840) ? (width & ~1u) : 1280;
         uint32_t h = (height >= 240 && height <= 2160) ? (height & ~1u) : 720;
         NSString *nsName = (name && name[0]) ? [NSString stringWithUTF8String:name] : @"idis Virtual";
-        // Headless standalone virtual display: 1x non-HiDPI, zero SCStream / VideoToolbox overhead.
+        id_mark_virtual_display_topology_change();
+        // Headless standalone virtual display: distinct productID (0x5B12 vs iPad 0x5B11) so
+        // macOS WindowServer does not conflate DisplaySets modes with active iPad virtual displays.
         IDVirtualDisplayWrapper *vd = [[IDVirtualDisplayWrapper alloc]
             initWithWidth:w
                    height:h
                     hiDPI:1
+                productID:0x5B12u
                 serialNum:(serial_num != 0 ? serial_num : 0x49448001u)
                      name:nsName
        terminationHandler:nil];
@@ -4234,12 +4470,14 @@ void *id_macos_virtual_display_create(
             id_diag_log("standalone_vd_create_failed", @"name=%@ req=%ux%u", nsName, w, h);
             return NULL;
         }
-        // Brief settle window so WindowServer registers bounds for immediate window moves.
+        // Brief settle window so WindowServer registers bounds before immediate preview/capture.
         for (int i = 0; i < 6; i++) {
             CGRect b = CGDisplayBounds(vd.displayID);
             if (b.size.width >= 320.0 && b.size.height >= 240.0) break;
             usleep(35000);
         }
+        id_mark_virtual_display_topology_change();
+        id_reassert_active_virtual_displays_after_topology_change();
         id_diag_log("standalone_vd_created", @"name=%@ displayID=%u req=%ux%u", nsName, vd.displayID, w, h);
         return (__bridge_retained void *)vd;
     }
@@ -4254,374 +4492,11 @@ uint32_t id_macos_virtual_display_id(void *handle) {
 void id_macos_virtual_display_destroy(void *handle) {
     @autoreleasepool {
         if (!handle) return;
+        id_mark_virtual_display_topology_change();
         IDVirtualDisplayWrapper *vd = (__bridge_transfer IDVirtualDisplayWrapper *)handle;
         id_diag_log("standalone_vd_destroyed", @"displayID=%u", vd.displayID);
         vd.displayObj = nil;
-    }
-}
-
-int32_t id_macos_list_windows_json(uint8_t **out_ptr, size_t *out_len) {
-    @autoreleasepool {
-        if (!out_ptr || !out_len) return 0;
-        *out_ptr = NULL;
-        *out_len = 0;
-
-        CGDirectDisplayID displays[16];
-        CGRect dispBounds[16];
-        uint32_t dispCount = 0;
-        if (CGGetOnlineDisplayList(16, displays, &dispCount) == kCGErrorSuccess) {
-            for (uint32_t i = 0; i < dispCount; i++) {
-                dispBounds[i] = CGDisplayBounds(displays[i]);
-            }
-        }
-        CGDirectDisplayID mainID = CGMainDisplayID();
-
-        CFArrayRef rawList = CGWindowListCopyWindowInfo(
-            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
-            kCGNullWindowID
-        );
-        if (!rawList) return 0;
-
-        pid_t selfPid = getpid();
-        NSMutableDictionary<NSNumber *, NSRunningApplication *> *appCache = [NSMutableDictionary dictionary];
-        NSSet<NSString *> *ignoredBundles = [NSSet setWithObjects:
-            @"com.apple.dock",
-            @"com.apple.controlcenter",
-            @"com.apple.notificationcenterui",
-            @"com.apple.systemuiserver",
-            @"com.apple.WindowManager",
-            @"com.apple.Spotlight",
-            @"com.apple.loginwindow",
-            nil
-        ];
-        NSMutableArray *result = [NSMutableArray array];
-        CFIndex count = CFArrayGetCount(rawList);
-        for (CFIndex i = 0; i < count; i++) {
-            NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(rawList, i);
-            if (![info isKindOfClass:[NSDictionary class]]) continue;
-
-            NSNumber *pidNum = info[(id)kCGWindowOwnerPID];
-            NSNumber *widNum = info[(id)kCGWindowNumber];
-            NSNumber *layerNum = info[(id)kCGWindowLayer];
-            NSNumber *alphaNum = info[(id)kCGWindowAlpha];
-            NSDictionary *boundsDict = info[(id)kCGWindowBounds];
-            if (!pidNum || !widNum || !boundsDict) continue;
-
-            pid_t pid = (pid_t)pidNum.intValue;
-            if (pid <= 0 || pid == selfPid) continue;
-
-            int32_t layer = layerNum ? layerNum.intValue : 0;
-            // Include standard windows (layer == 0) AND floating overlays / widgets (0 < layer <= 100,
-            // e.g. Notion AI recording bar at NSFloatingWindowLevel = 3 / NSStatusWindowLevel = 25).
-            if (layer < 0 || layer > 100) continue;
-            if (alphaNum && alphaNum.doubleValue <= 0.01) continue;
-
-            CGRect bounds = CGRectZero;
-            if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
-                continue;
-            }
-            if (bounds.size.width < 24.0 || bounds.size.height < 20.0) continue;
-
-            NSString *ownerName = info[(id)kCGWindowOwnerName] ?: @"";
-            if ([ownerName isEqualToString:@"Window Server"]
-                || [ownerName isEqualToString:@"Dock"]
-                || [ownerName isEqualToString:@"Control Center"]
-                || [ownerName isEqualToString:@"Notification Center"]
-                || [ownerName isEqualToString:@"SystemUIServer"]) {
-                continue;
-            }
-
-            NSRunningApplication *app = appCache[pidNum];
-            if (!app) {
-                app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-                if (app) appCache[pidNum] = app;
-            }
-            NSString *bundleId = (app && app.bundleIdentifier) ? app.bundleIdentifier : @"";
-            if (bundleId.length > 0 && [ignoredBundles containsObject:bundleId]) continue;
-
-            NSString *appName = (app && app.localizedName.length > 0) ? app.localizedName : ownerName;
-            NSString *title = info[(id)kCGWindowName] ?: @"";
-            if (appName.length == 0 && title.length == 0) continue;
-
-            CGPoint center = CGPointMake(CGRectGetMidX(bounds), CGRectGetMidY(bounds));
-            CGDirectDisplayID onDisplay = mainID;
-            for (uint32_t d = 0; d < dispCount; d++) {
-                if (CGRectContainsPoint(dispBounds[d], center)) {
-                    onDisplay = displays[d];
-                    break;
-                }
-            }
-
-            [result addObject:@{
-                @"window_id": @((uint32_t)widNum.unsignedIntValue),
-                @"pid": @((int32_t)pid),
-                @"app_name": appName ?: @"",
-                @"bundle_id": bundleId ?: @"",
-                @"title": title ?: @"",
-                @"x": @((int32_t)llround(bounds.origin.x)),
-                @"y": @((int32_t)llround(bounds.origin.y)),
-                @"width": @((uint32_t)llround(bounds.size.width)),
-                @"height": @((uint32_t)llround(bounds.size.height)),
-                @"layer": @(layer),
-                @"is_floating": ((layer > 0) ? @YES : @NO),
-                @"display_id": @((uint32_t)onDisplay),
-            }];
-        }
-        CFRelease(rawList);
-
-        NSError *jsonErr = nil;
-        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:result options:0 error:&jsonErr];
-        if (!jsonData || jsonErr || jsonData.length == 0) return 0;
-        uint8_t *buf = (uint8_t *)malloc(jsonData.length);
-        if (!buf) return 0;
-        memcpy(buf, jsonData.bytes, jsonData.length);
-        *out_ptr = buf;
-        *out_len = jsonData.length;
-        return 1;
-    }
-}
-
-typedef AXError (*IDAXGetWindowFn)(AXUIElementRef, CGWindowID *);
-
-static AXUIElementRef id_match_ax_window_in_array(
-    CFArrayRef arr,
-    CGWindowID targetWinID,
-    BOOL haveBounds,
-    CGRect cgBounds,
-    IDAXGetWindowFn getWinFn,
-    AXUIElementRef *outBoundsFallback
-) {
-    if (!arr) return NULL;
-    CFIndex cnt = CFArrayGetCount(arr);
-    for (CFIndex i = 0; i < cnt; i++) {
-        AXUIElementRef elem = (AXUIElementRef)CFArrayGetValueAtIndex(arr, i);
-        if (!elem) continue;
-        if (getWinFn) {
-            CGWindowID wid = kCGNullWindowID;
-            if (getWinFn(elem, &wid) == kAXErrorSuccess && wid == targetWinID) {
-                CFRetain(elem);
-                return elem;
-            }
-        }
-        if (haveBounds && outBoundsFallback && !*outBoundsFallback) {
-            CFTypeRef roleVal = NULL;
-            BOOL isWindowLike = YES;
-            if (AXUIElementCopyAttributeValue(elem, kAXRoleAttribute, &roleVal) == kAXErrorSuccess && roleVal) {
-                if (CFGetTypeID(roleVal) == CFStringGetTypeID()) {
-                    isWindowLike = CFEqual(roleVal, kAXWindowRole);
-                }
-                CFRelease(roleVal);
-            }
-            if (!isWindowLike) continue;
-            CFTypeRef posVal = NULL;
-            CFTypeRef sizeVal = NULL;
-            CGPoint axPos = CGPointZero;
-            CGSize axSize = CGSizeZero;
-            BOOL okPos = (AXUIElementCopyAttributeValue(elem, kAXPositionAttribute, &posVal) == kAXErrorSuccess
-                          && posVal && AXValueGetValue((AXValueRef)posVal, kAXValueTypeCGPoint, &axPos));
-            BOOL okSize = (AXUIElementCopyAttributeValue(elem, kAXSizeAttribute, &sizeVal) == kAXErrorSuccess
-                           && sizeVal && AXValueGetValue((AXValueRef)sizeVal, kAXValueTypeCGSize, &axSize));
-            if (posVal) CFRelease(posVal);
-            if (sizeVal) CFRelease(sizeVal);
-            if (okPos && okSize
-                && fabs(axPos.x - cgBounds.origin.x) <= 8.0
-                && fabs(axPos.y - cgBounds.origin.y) <= 8.0
-                && fabs(axSize.width - cgBounds.size.width) <= 8.0
-                && fabs(axSize.height - cgBounds.size.height) <= 8.0) {
-                CFRetain(elem);
-                *outBoundsFallback = elem;
-            }
-        }
-    }
-    return NULL;
-}
-
-static AXUIElementRef id_find_ax_window_for_cgid(
-    AXUIElementRef appRef,
-    CGWindowID targetWinID,
-    BOOL haveBounds,
-    CGRect cgBounds
-) {
-    static IDAXGetWindowFn sGetWinFn = NULL;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        sGetWinFn = (IDAXGetWindowFn)dlsym(RTLD_DEFAULT, "_AXUIElementGetWindow");
-    });
-
-    for (int pass = 0; pass < 2; pass++) {
-        if (pass == 1) {
-            // Some Electron apps hide floating overlay windows from AX until
-            // AXManualAccessibility is enabled on the target application element.
-            AXUIElementSetAttributeValue(appRef, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
-            usleep(30000);
-        }
-        AXUIElementRef fallback = NULL;
-        CFTypeRef winsVal = NULL;
-        if (AXUIElementCopyAttributeValue(appRef, kAXWindowsAttribute, &winsVal) == kAXErrorSuccess && winsVal) {
-            if (CFGetTypeID(winsVal) == CFArrayGetTypeID()) {
-                AXUIElementRef exact = id_match_ax_window_in_array(
-                    (CFArrayRef)winsVal, targetWinID, haveBounds, cgBounds, sGetWinFn, &fallback
-                );
-                if (exact) {
-                    if (fallback) CFRelease(fallback);
-                    CFRelease(winsVal);
-                    return exact;
-                }
-            }
-            CFRelease(winsVal);
-        }
-        // Also scan kAXChildrenAttribute for floating NSPanel / Electron overlay windows.
-        CFTypeRef childrenVal = NULL;
-        if (AXUIElementCopyAttributeValue(appRef, kAXChildrenAttribute, &childrenVal) == kAXErrorSuccess && childrenVal) {
-            if (CFGetTypeID(childrenVal) == CFArrayGetTypeID()) {
-                AXUIElementRef exact = id_match_ax_window_in_array(
-                    (CFArrayRef)childrenVal, targetWinID, haveBounds, cgBounds, sGetWinFn, &fallback
-                );
-                if (exact) {
-                    if (fallback) CFRelease(fallback);
-                    CFRelease(childrenVal);
-                    return exact;
-                }
-            }
-            CFRelease(childrenVal);
-        }
-        if (fallback) {
-            return fallback;
-        }
-    }
-    return NULL;
-}
-
-int32_t id_macos_move_window(
-    uint32_t window_id,
-    int32_t pid,
-    uint32_t target_display_id,
-    int32_t fill_screen,
-    char *err_buf,
-    size_t err_cap
-) {
-    @autoreleasepool {
-        if (err_buf && err_cap > 0) err_buf[0] = '\0';
-        if (!AXIsProcessTrusted()) {
-            if (err_buf && err_cap > 0) {
-                snprintf(err_buf, err_cap, "未授予 macOS 辅助功能权限，请在系统设置 -> 隐私与安全性 -> 辅助功能中允许 idis");
-            }
-            return -2;
-        }
-        if (target_display_id == kCGNullDirectDisplay) {
-            if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "目标屏幕 ID 无效");
-            return -3;
-        }
-        CGRect targetBounds = CGDisplayBounds((CGDirectDisplayID)target_display_id);
-        if (targetBounds.size.width < 100.0 || targetBounds.size.height < 100.0) {
-            if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "目标屏幕 %u 不可用或已断开", target_display_id);
-            return -3;
-        }
-        if (fill_screen != 0 && (CGDirectDisplayID)target_display_id == CGMainDisplayID() && targetBounds.size.height > 120.0) {
-            targetBounds.origin.y += 25.0;
-            targetBounds.size.height -= 25.0;
-        }
-
-        // Resolve live CGWindow bounds & owner PID strictly from WindowServer (fail-closed;
-        // do not trust caller-supplied pid when window_id does not exist).
-        (void)pid;
-        CGRect cgBounds = CGRectZero;
-        BOOL haveBounds = NO;
-        pid_t resolvedPid = 0;
-        CFArrayRef singleList = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, (CGWindowID)window_id);
-        if (singleList) {
-            if (CFArrayGetCount(singleList) > 0) {
-                NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(singleList, 0);
-                if ([info isKindOfClass:[NSDictionary class]]) {
-                    NSNumber *p = info[(id)kCGWindowOwnerPID];
-                    if (p && p.intValue > 0) resolvedPid = (pid_t)p.intValue;
-                    NSDictionary *bd = info[(id)kCGWindowBounds];
-                    if (bd && CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bd, &cgBounds)) {
-                        haveBounds = YES;
-                    }
-                }
-            }
-            CFRelease(singleList);
-        }
-        if (resolvedPid <= 0) {
-            if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "找不到窗口 %u 对应的应用进程", window_id);
-            return -4;
-        }
-
-        AXUIElementRef appRef = AXUIElementCreateApplication(resolvedPid);
-        if (!appRef) {
-            if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "无法访问进程 %d 的辅助功能对象", (int)resolvedPid);
-            return -4;
-        }
-        AXUIElementRef targetWin = id_find_ax_window_for_cgid(appRef, (CGWindowID)window_id, haveBounds, cgBounds);
-        CFRelease(appRef);
-        if (!targetWin) {
-            if (err_buf && err_cap > 0) snprintf(err_buf, err_cap, "未找到窗口 %u 的可控制对象（可能为系统受保护或原生全屏窗口）", window_id);
-            return -5;
-        }
-
-        CGSize curSize = haveBounds ? cgBounds.size : CGSizeMake(640.0, 480.0);
-        CFTypeRef sizeAttr = NULL;
-        if (AXUIElementCopyAttributeValue(targetWin, kAXSizeAttribute, &sizeAttr) == kAXErrorSuccess && sizeAttr) {
-            CGSize axSize = CGSizeZero;
-            if (AXValueGetValue((AXValueRef)sizeAttr, kAXValueTypeCGSize, &axSize) && axSize.width >= 10.0 && axSize.height >= 10.0) {
-                curSize = axSize;
-            }
-            CFRelease(sizeAttr);
-        }
-
-        CGPoint destPos;
-        CGSize destSize = curSize;
-        BOOL needResize = NO;
-        if (fill_screen != 0) {
-            destPos = targetBounds.origin;
-            destSize = targetBounds.size;
-            needResize = YES;
-        } else {
-            if (destSize.width > targetBounds.size.width) {
-                destSize.width = targetBounds.size.width;
-                needResize = YES;
-            }
-            if (destSize.height > targetBounds.size.height) {
-                destSize.height = targetBounds.size.height;
-                needResize = YES;
-            }
-            destPos.x = targetBounds.origin.x + floor((targetBounds.size.width - destSize.width) * 0.5);
-            destPos.y = targetBounds.origin.y + floor((targetBounds.size.height - destSize.height) * 0.5);
-        }
-
-        AXValueRef posVal = AXValueCreate(kAXValueTypeCGPoint, &destPos);
-        AXError posErr1 = posVal ? AXUIElementSetAttributeValue(targetWin, kAXPositionAttribute, posVal) : kAXErrorFailure;
-        if (needResize) {
-            AXValueRef sizeVal = AXValueCreate(kAXValueTypeCGSize, &destSize);
-            if (sizeVal) {
-                AXUIElementSetAttributeValue(targetWin, kAXSizeAttribute, sizeVal);
-                CFRelease(sizeVal);
-            }
-        }
-        // Re-apply position after optional resize so macOS does not clamp across monitor boundaries.
-        AXError posErr2 = posVal ? AXUIElementSetAttributeValue(targetWin, kAXPositionAttribute, posVal) : kAXErrorFailure;
-        if (posVal) CFRelease(posVal);
-        CFRelease(targetWin);
-
-        if (posErr1 != kAXErrorSuccess && posErr2 != kAXErrorSuccess) {
-            if (err_buf && err_cap > 0) {
-                snprintf(err_buf, err_cap, "移动窗口 %u 失败（AXError=%d/%d）", window_id, (int)posErr1, (int)posErr2);
-            }
-            return -6;
-        }
-        id_diag_log(
-            "ax_window_moved",
-            @"wid=%u pid=%d targetDisplay=%u fill=%d dest=(%.0f,%.0f %.0fx%.0f)",
-            window_id,
-            (int)resolvedPid,
-            target_display_id,
-            fill_screen,
-            destPos.x,
-            destPos.y,
-            destSize.width,
-            destSize.height
-        );
-        return 0;
+        id_mark_virtual_display_topology_change();
+        id_reassert_active_virtual_displays_after_topology_change();
     }
 }

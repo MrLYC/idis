@@ -1,12 +1,11 @@
 use super::SessionRegistry;
-use crate::platform::{DesktopWindowInfo, StandaloneVirtualDisplayHandle, WindowMoveLayout};
-use crate::user_config::{WindowRouteTarget, WindowRule, MAX_WINDOW_RULES};
+use crate::platform::StandaloneVirtualDisplayHandle;
 use anyhow::{anyhow, Result};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tracing::{debug, info, warn};
+use tracing::info;
 
 pub const MAX_STANDALONE_VIRTUAL_DISPLAYS: usize = 4;
 
@@ -45,14 +44,6 @@ pub struct ScreenTargetInfo {
     pub device_fingerprint: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct ApplyRulesReport {
-    pub moved: usize,
-    pub skipped: usize,
-    pub failed: usize,
-    pub errors: Vec<String>,
-}
-
 fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -74,35 +65,6 @@ fn sanitize_virtual_display_name(raw: &str, seq: u64) -> String {
     } else {
         cleaned
     }
-}
-
-pub(crate) fn rule_matches_window(rule: &WindowRule, win: &DesktopWindowInfo) -> bool {
-    if !rule.enabled {
-        return false;
-    }
-    if rule.floating_only && !win.is_floating {
-        return false;
-    }
-    if !rule.bundle_id.is_empty()
-        && !win.bundle_id.eq_ignore_ascii_case(rule.bundle_id.trim())
-    {
-        return false;
-    }
-    if !rule.app_name.is_empty() {
-        let needle = rule.app_name.trim().to_lowercase();
-        let app_lc = win.app_name.to_lowercase();
-        if !app_lc.contains(&needle) {
-            return false;
-        }
-    }
-    if !rule.title_contains.is_empty() {
-        let needle = rule.title_contains.trim().to_lowercase();
-        let title_lc = win.title.to_lowercase();
-        if !title_lc.contains(&needle) {
-            return false;
-        }
-    }
-    true
 }
 
 impl SessionRegistry {
@@ -199,10 +161,7 @@ impl SessionRegistry {
             });
         }
         info!("Created ephemeral standalone virtual display #{seq} '{name}' ({w}x{h}, display_id={display_id})");
-        // Clear prior dedup entries for virtual-display rules so existing matching windows move immediately.
-        self.clear_applied_moves_for_virtual_targets();
         self.record_external_activity();
-        let _ = self.tick_window_rules();
         Ok(info_out)
     }
 
@@ -217,6 +176,9 @@ impl SessionRegistry {
                 "Destroying ephemeral standalone virtual display #{} '{}' (display_id={})",
                 entry.id, entry.name, entry.display_id
             );
+            // Tear down any on-demand Web viewer capture targeting this virtual display BEFORE
+            // destroying the underlying CGVirtualDisplay handle.
+            self.on_standalone_virtual_display_removed(entry.id);
             entry.handle.stop();
             drop(entry);
             self.record_external_activity();
@@ -235,6 +197,7 @@ impl SessionRegistry {
             std::mem::take(&mut *list)
         };
         for mut entry in entries {
+            self.on_standalone_virtual_display_removed(entry.id);
             entry.handle.stop();
         }
     }
@@ -319,7 +282,12 @@ impl SessionRegistry {
                 .or(handle_bounds)
                 .unwrap_or((0, 0, 0, 0));
             out.push(ScreenTargetInfo {
-                id: format!("ipad:{}", fp.as_deref().unwrap_or(&name)),
+                id: format!(
+                    "ipad:{}",
+                    fp.as_deref()
+                        .map(|f| f.to_ascii_lowercase())
+                        .unwrap_or_else(|| name.clone())
+                ),
                 kind: "ipad".to_string(),
                 name,
                 display_id: did,
@@ -352,7 +320,7 @@ impl SessionRegistry {
                 out.push(ScreenTargetInfo {
                     id: "web:independent".to_string(),
                     kind: "web".to_string(),
-                    name: "网页独立屏".to_string(),
+                    name: "独立网页副屏".to_string(),
                     display_id: did,
                     x,
                     y,
@@ -383,280 +351,5 @@ impl SessionRegistry {
         }
 
         out
-    }
-
-    pub fn list_desktop_windows(&self) -> Result<Vec<DesktopWindowInfo>> {
-        self.backend.list_desktop_windows()
-    }
-
-    pub fn move_desktop_window(
-        &self,
-        window_id: u32,
-        pid: i32,
-        target_display_id: u32,
-        layout: WindowMoveLayout,
-    ) -> Result<()> {
-        self.backend
-            .move_desktop_window(window_id, pid, target_display_id, layout)
-    }
-
-    pub fn list_window_rules(&self) -> Vec<WindowRule> {
-        self.window_rules.lock().unwrap().clone()
-    }
-
-    pub fn upsert_window_rule(&self, mut rule: WindowRule) -> Result<WindowRule> {
-        if rule.id.trim().is_empty() {
-            let seq = self.next_window_rule_id.fetch_add(1, Ordering::AcqRel);
-            rule.id = format!("rule-{}-{seq}", unix_now_secs());
-        }
-        rule.validate_and_normalize()?;
-        let saved = {
-            let mut rules = self.window_rules.lock().unwrap();
-            if let Some(existing) = rules.iter_mut().find(|r| r.id == rule.id) {
-                *existing = rule.clone();
-            } else {
-                if rules.len() >= MAX_WINDOW_RULES {
-                    return Err(anyhow!("窗口规则数量不能超过 {MAX_WINDOW_RULES} 条"));
-                }
-                rules.push(rule.clone());
-            }
-            rules.clone()
-        };
-        self.persist_config_patch(|c| c.window_rules = saved);
-        // Clear dedup for this rule so newly added/edited enabled rule takes effect immediately.
-        self.applied_window_moves
-            .lock()
-            .unwrap()
-            .retain(|(_, rid)| rid != &rule.id);
-        self.record_external_activity();
-        let _ = self.tick_window_rules();
-        Ok(rule)
-    }
-
-    pub fn delete_window_rule(&self, id: &str) -> bool {
-        let needle = id.trim();
-        let (removed, snapshot) = {
-            let mut rules = self.window_rules.lock().unwrap();
-            let before = rules.len();
-            rules.retain(|r| r.id != needle);
-            (rules.len() != before, rules.clone())
-        };
-        if removed {
-            self.persist_config_patch(|c| c.window_rules = snapshot);
-            self.applied_window_moves
-                .lock()
-                .unwrap()
-                .retain(|(_, rid)| rid != needle);
-        }
-        removed
-    }
-
-    fn resolve_target_display_id(
-        target: &WindowRouteTarget,
-        screens: &[ScreenTargetInfo],
-    ) -> Option<u32> {
-        match target {
-            WindowRouteTarget::AnyVirtual => screens
-                .iter()
-                .find(|s| s.kind == "virtual")
-                .map(|s| s.display_id),
-            WindowRouteTarget::VirtualName { name } => {
-                let needle = name.trim();
-                screens
-                    .iter()
-                    .find(|s| s.kind == "virtual" && s.name.eq_ignore_ascii_case(needle))
-                    .map(|s| s.display_id)
-            }
-            WindowRouteTarget::AnyIpad => screens
-                .iter()
-                .find(|s| s.kind == "ipad")
-                .map(|s| s.display_id),
-            WindowRouteTarget::Device { fingerprint } => {
-                let needle = fingerprint.trim();
-                screens
-                    .iter()
-                    .find(|s| {
-                        s.kind == "ipad"
-                            && s.device_fingerprint
-                                .as_deref()
-                                .is_some_and(|fp| fp.eq_ignore_ascii_case(needle))
-                    })
-                    .map(|s| s.display_id)
-            }
-            WindowRouteTarget::WebScreen => screens
-                .iter()
-                .find(|s| s.kind == "web")
-                .map(|s| s.display_id),
-            WindowRouteTarget::Display { display_id } => screens
-                .iter()
-                .find(|s| s.display_id == *display_id)
-                .map(|s| s.display_id),
-            WindowRouteTarget::MainDisplay => screens
-                .iter()
-                .find(|s| s.is_main)
-                .map(|s| s.display_id),
-        }
-    }
-
-    fn clear_applied_moves_for_virtual_targets(&self) {
-        let virtual_rule_ids: HashSet<String> = self
-            .window_rules
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|r| {
-                matches!(
-                    r.target,
-                    WindowRouteTarget::AnyVirtual | WindowRouteTarget::VirtualName { .. }
-                )
-            })
-            .map(|r| r.id.clone())
-            .collect();
-        if !virtual_rule_ids.is_empty() {
-            self.applied_window_moves
-                .lock()
-                .unwrap()
-                .retain(|(_, rid)| !virtual_rule_ids.contains(rid));
-        }
-    }
-
-    /// Clear prior dedup entries for iPad targets when an iPad capture starts so auto-rules run once.
-    pub(super) fn on_ipad_screen_online_for_window_rules(&self) {
-        let ipad_rule_ids: HashSet<String> = self
-            .window_rules
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|r| {
-                matches!(
-                    r.target,
-                    WindowRouteTarget::AnyIpad | WindowRouteTarget::Device { .. }
-                )
-            })
-            .map(|r| r.id.clone())
-            .collect();
-        if !ipad_rule_ids.is_empty() {
-            self.applied_window_moves
-                .lock()
-                .unwrap()
-                .retain(|(_, rid)| !ipad_rule_ids.contains(rid));
-        }
-    }
-
-    /// Returns true only when window routing is supported AND at least one enabled rule exists.
-    pub fn has_active_window_routing_work(&self) -> bool {
-        if !self.backend.supports_window_routing() {
-            return false;
-        }
-        let rules = self.window_rules.lock().unwrap();
-        if !rules.iter().any(|r| r.enabled) {
-            return false;
-        }
-        // Only wake/poll if there is at least one target screen (virtual display, iPad, or Web screen)
-        // OR an enabled MainDisplay rule.
-        let has_non_main = self.has_standalone_virtual_displays()
-            || !self.sessions.lock().unwrap().is_empty()
-            || self.standalone_web_capture.lock().unwrap().is_some();
-        has_non_main
-            || rules.iter().any(|r| {
-                r.enabled
-                    && matches!(
-                        r.target,
-                        WindowRouteTarget::MainDisplay | WindowRouteTarget::Display { .. }
-                    )
-            })
-    }
-
-    /// Force-apply all enabled rules right now (ignoring prior anti-fighting dedup).
-    pub fn apply_window_rules_now(&self) -> Result<ApplyRulesReport> {
-        self.applied_window_moves.lock().unwrap().clear();
-        self.tick_window_rules_inner(true)
-    }
-
-    /// Lightweight periodic tick called from the main loop (~1.5s when active).
-    pub fn tick_window_rules(&self) -> Result<ApplyRulesReport> {
-        self.tick_window_rules_inner(false)
-    }
-
-    fn tick_window_rules_inner(&self, force: bool) -> Result<ApplyRulesReport> {
-        if !self.backend.supports_window_routing() {
-            return Ok(ApplyRulesReport::default());
-        }
-        if !force && self.is_host_screen_locked() {
-            return Ok(ApplyRulesReport::default());
-        }
-        let rules: Vec<WindowRule> = self
-            .window_rules
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|r| r.enabled)
-            .cloned()
-            .collect();
-        if rules.is_empty() {
-            return Ok(ApplyRulesReport::default());
-        }
-        let screens = self.list_target_screens();
-        let active_rules: Vec<(WindowRule, u32)> = rules
-            .into_iter()
-            .filter_map(|r| {
-                let did = Self::resolve_target_display_id(&r.target, &screens)?;
-                Some((r, did))
-            })
-            .collect();
-        if active_rules.is_empty() {
-            return Ok(ApplyRulesReport::default());
-        }
-
-        let windows = self.backend.list_desktop_windows()?;
-        let live_wids: HashSet<u32> = windows.iter().map(|w| w.window_id).collect();
-        {
-            let mut applied = self.applied_window_moves.lock().unwrap();
-            applied.retain(|(wid, _)| live_wids.contains(wid));
-        }
-
-        let mut report = ApplyRulesReport::default();
-        for win in &windows {
-            let Some((rule, target_did)) = active_rules
-                .iter()
-                .find(|(r, _)| rule_matches_window(r, win))
-            else {
-                continue;
-            };
-            let key = (win.window_id, rule.id.clone());
-            if win.display_id == *target_did {
-                self.applied_window_moves.lock().unwrap().insert(key);
-                report.skipped += 1;
-                continue;
-            }
-            if !force && self.applied_window_moves.lock().unwrap().contains(&key) {
-                report.skipped += 1;
-                continue;
-            }
-            match self
-                .backend
-                .move_desktop_window(win.window_id, win.pid, *target_did, rule.layout)
-            {
-                Ok(()) => {
-                    debug!(
-                        "Window rule '{}' moved '{}' ({}) wid={} -> display {}",
-                        rule.id, win.app_name, win.title, win.window_id, target_did
-                    );
-                    self.applied_window_moves.lock().unwrap().insert(key);
-                    report.moved += 1;
-                }
-                Err(e) => {
-                    warn!(
-                        "Window rule '{}' failed to move wid={} ('{}'): {e:#}",
-                        rule.id, win.window_id, win.app_name
-                    );
-                    report.failed += 1;
-                    if report.errors.len() < 8 {
-                        report.errors.push(format!("{}: {e}", win.app_name));
-                    }
-                }
-            }
-        }
-        Ok(report)
     }
 }

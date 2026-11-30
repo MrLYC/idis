@@ -39,7 +39,6 @@ enum StateAction {
     ResetVideoSettings,
     CreateStandaloneVd(u8),
     RemoveStandaloneVd,
-    TickWindowRules(bool),
     InjectCorruptDiskYaml,
     RepairDiskYaml,
 }
@@ -53,7 +52,7 @@ fn gen_actions(rng: &mut FuzzRng, len: usize) -> Vec<StateAction> {
     ];
     let presets = ["eco", "balanced", "max"];
     (0..len)
-        .map(|_| match rng.next_usize(19) {
+        .map(|_| match rng.next_usize(18) {
             0 => StateAction::HostLock,
             1 => StateAction::HostUnlock,
             2 => StateAction::SetLockPolicyIpad(*rng.pick(&lock_actions)),
@@ -70,8 +69,7 @@ fn gen_actions(rng: &mut FuzzRng, len: usize) -> Vec<StateAction> {
             13 => StateAction::ResetVideoSettings,
             14 => StateAction::CreateStandaloneVd(rng.range_u64(1, 4) as u8),
             15 => StateAction::RemoveStandaloneVd,
-            16 => StateAction::TickWindowRules(rng.next_bool()),
-            17 => StateAction::InjectCorruptDiskYaml,
+            16 => StateAction::InjectCorruptDiskYaml,
             _ => StateAction::RepairDiskYaml,
         })
         .collect()
@@ -153,13 +151,6 @@ fn run_trace(actions: &[StateAction], tag: &str) -> Option<String> {
             ));
         }
 
-        // INV-WIN-IDEMPOTENT: second tick_window_rules without changes moves 0 windows
-        if let Ok(r2) = reg.tick_window_rules() {
-            if r2.moved > 0 {
-                return Some(format!("INV-WIN-IDEMPOTENT: second tick moved {} windows", r2.moved));
-            }
-        }
-
         None
     };
 
@@ -215,13 +206,6 @@ fn run_trace(actions: &[StateAction], tag: &str) -> Option<String> {
                 if let Some(first) = reg.list_standalone_virtual_displays().first() {
                     reg.remove_standalone_virtual_display(first.id);
                 }
-            }
-            StateAction::TickWindowRules(force) => {
-                let _ = if *force {
-                    reg.apply_window_rules_now()
-                } else {
-                    reg.tick_window_rules()
-                };
             }
             StateAction::InjectCorruptDiskYaml => {
                 let corrupt = b"ipad: [\nunclosed-corrupt-yaml".to_vec();
@@ -308,7 +292,7 @@ fn fuzz_multithread_lock_order_chaos_with_deadlock_watchdog() {
         workers.push(thread::spawn(move || {
             let mut rng = FuzzRng::new(0xD400 + tid * 997);
             for _ in 0..40 {
-                match rng.next_usize(10) {
+                match rng.next_usize(9) {
                     0 => r.set_low_power(rng.next_bool()),
                     1 => {
                         let _ = r.reset_video_settings();
@@ -340,14 +324,11 @@ fn fuzz_multithread_lock_order_chaos_with_deadlock_watchdog() {
                         LockAction::Disconnect,
                         LockAction::Keep,
                     ])),
-                    8 => r.set_lock_action_web(*rng.pick(&[
+                    _ => r.set_lock_action_web(*rng.pick(&[
                         LockAction::Pause,
                         LockAction::Disconnect,
                         LockAction::Keep,
                     ])),
-                    _ => {
-                        let _ = r.tick_window_rules();
-                    }
                 }
                 thread::yield_now();
             }

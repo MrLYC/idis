@@ -1,5 +1,6 @@
 use super::flow_control::{
-    extract_sps_hex, send_frame_to_web_subscribers_tagged, stable_display_serial, ActiveCapture,
+    extract_sps_hex, send_frame_to_web_subscribers_for_target,
+    send_frame_to_web_subscribers_tagged, stable_display_serial, ActiveCapture,
 };
 use super::SessionRegistry;
 use crate::abr::{
@@ -174,7 +175,7 @@ impl SessionRegistry {
             bitrate_mbps: vs.bitrate_mbps,
             all_intra: self.config.all_intra,
             encoder: self.config.encoder.clone(),
-            ffmpeg_path: self.config.ffmpeg_path.clone(),
+            ffmpeg_path: self.ffmpeg_path(),
             show_cursor: initial_show_cursor,
             client_name: hs.name.clone(),
             display_serial: stable_display_serial(if !hs.uid.is_empty() {
@@ -240,6 +241,14 @@ impl SessionRegistry {
         let flow_v = flow.clone();
         let web_subs_v = self.web_subscribers.clone();
         let last_ipad_f_v = self.last_ipad_web_frame.clone();
+        let custom_last_f_v = self.custom_web_last_frames.clone();
+        let my_ipad_screen_id_v = format!(
+            "ipad:{}",
+            fingerprint
+                .as_deref()
+                .map(|fp| fp.to_ascii_lowercase())
+                .unwrap_or_else(|| hs.name.trim().to_string())
+        );
         let web_screen_mode_v = self.web_screen_mode.clone();
         let web_follow_sid_v = self.web_follow_ipad_session_id.clone();
         let web_source_epoch_v = self.web_source_epoch.clone();
@@ -528,6 +537,23 @@ impl SessionRegistry {
                                     // Leaving FollowIpad mode (Main/Independent) or host-locked Web pause:
                                     // require a fresh IDR before resuming FollowIpad Web fan-out (P1-B1).
                                     web_follow_needs_idr = true;
+                                }
+                                // Fan out directly to any Web viewer explicitly pinned to THIS iPad screen.
+                                if !stop_v.load(Ordering::Acquire)
+                                    && !host_lock_paused_web_v.load(Ordering::Acquire)
+                                    && !web_lock_disconnecting_v.load(Ordering::Acquire)
+                                {
+                                    if frame.is_keyframe {
+                                        if let Ok(mut cf) = custom_last_f_v.lock() {
+                                            let cur_fps = video_v.lock().map(|v| v.fps.max(1)).unwrap_or(30);
+                                            cf.insert(my_ipad_screen_id_v.clone(), (cur_fps, frame.clone()));
+                                        }
+                                    }
+                                    send_frame_to_web_subscribers_for_target(
+                                        &web_subs_v,
+                                        &my_ipad_screen_id_v,
+                                        frame.clone(),
+                                    );
                                 }
                                 if ipad_locked_pause || paused_v.load(Ordering::Acquire) {
                                     was_paused = true;
@@ -1392,8 +1418,6 @@ impl SessionRegistry {
             self.stop_standalone_web_capture_if_following_ipad();
             // Immediately sync hardware capture pause state in case host lock or stream pause is already active.
             self.sync_capture_pause_states();
-            // Clear dedup for iPad window-routing rules so newly connected iPad pulls matching windows once.
-            self.on_ipad_screen_online_for_window_rules();
             // Wake main thread so macOS immediately pumps CoreGraphics display reconfiguration notifications.
             self.notify_lifecycle_wakeup();
         }
@@ -1973,8 +1997,16 @@ impl SessionRegistry {
             }
             GestureAction::Hotkey { keys } => match parse_hotkey_spec(keys) {
                 Ok(parsed) => {
+                    let move_cursor = self.gestures_config().move_cursor_on_hotkey;
                     if let Some(ref hdl) = handle_opt {
                         if let Ok(g) = hdl.lock() {
+                            if move_cursor {
+                                if let Err(e) = g.move_cursor_to_display() {
+                                    warn!(
+                                        "[{key}] Gesture Hotkey({keys}) move_cursor_to_display failed: {e:#}"
+                                    );
+                                }
+                            }
                             g.inject_input(&parsed.to_input_event())?;
                             self.input_counters.injected.fetch_add(1, Ordering::Relaxed);
                         }

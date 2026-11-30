@@ -21,6 +21,7 @@ use tracing::{info, warn};
 pub(super) enum WsAuth {
     AdminCookie(String),
     ViewerCookie(String),
+    PreviewCookie(String),
     LoopbackAdmin,
     QueryViewToken(u64),
 }
@@ -34,6 +35,8 @@ pub(super) fn handle_ws_stream(
     ws_auth: WsAuth,
     viewer_fingerprint: Option<String>,
     viewer_label: Option<String>,
+    initial_target_screen: Option<String>,
+    is_preview_only: bool,
     state: Arc<WebState>,
     stop_a: Arc<AtomicBool>,
     stop_g: Arc<AtomicBool>,
@@ -60,16 +63,23 @@ pub(super) fn handle_ws_stream(
         );
     }
     let session_tag = match &ws_auth {
-        WsAuth::AdminCookie(tok) | WsAuth::ViewerCookie(tok) => Some(tok.clone()),
+        WsAuth::AdminCookie(tok) | WsAuth::ViewerCookie(tok) | WsAuth::PreviewCookie(tok) => {
+            Some(tok.clone())
+        }
         WsAuth::LoopbackAdmin | WsAuth::QueryViewToken(_) => None,
     };
-    let is_admin_ws = matches!(ws_auth, WsAuth::AdminCookie(_) | WsAuth::LoopbackAdmin);
-    let sub = match state.registry.subscribe_web_stream_with_identity(
+    let is_admin_ws = matches!(
+        ws_auth,
+        WsAuth::AdminCookie(_) | WsAuth::PreviewCookie(_) | WsAuth::LoopbackAdmin
+    );
+    let sub = match state.registry.subscribe_web_stream_for_screen(
         peer.to_string(),
         session_tag,
         viewer_fingerprint.clone(),
         viewer_label,
         is_admin_ws,
+        initial_target_screen.as_deref(),
+        is_preview_only,
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -87,6 +97,7 @@ pub(super) fn handle_ws_stream(
     let post_sub_auth_ok = match &ws_auth {
         WsAuth::AdminCookie(tok) => state.verify_admin_cookie(Some(tok)),
         WsAuth::ViewerCookie(tok) => state.verify_viewer_cookie(Some(tok)),
+        WsAuth::PreviewCookie(tok) => state.verify_preview_cookie(Some(tok)).is_some(),
         WsAuth::LoopbackAdmin => true,
         WsAuth::QueryViewToken(tok_gen) => {
             state.view_token.lock().unwrap().is_some()
@@ -97,7 +108,7 @@ pub(super) fn handle_ws_stream(
         is_admin_ws || state.is_web_viewer_approved(false, viewer_fingerprint.as_deref());
     if !post_sub_auth_ok
         || !post_sub_approval_ok
-        || state.registry.max_web_viewers() == 0
+        || (!is_preview_only && state.registry.max_web_viewers() == 0)
         || state.registry.is_low_power()
         || stop_a.load(Ordering::Acquire)
         || stop_g.load(Ordering::Acquire)
@@ -173,12 +184,16 @@ pub(super) fn handle_ws_stream(
     let ws_started_wall = unix_now_secs();
     let last_pong_ms = Arc::new(AtomicU64::new(0));
 
-    // Register viewer with the LAN P2P relay hub (signaling piggybacks on this authenticated WS).
+    // Register viewer with the LAN P2P relay hub ONLY when following the default shared stream
+    // (viewers pinned to an individual screen must never cross-relay different displays).
     let (sig_tx, sig_rx) = std::sync::mpsc::sync_channel::<String>(64);
     let viewer_id = sub.id;
-    let ws_direct_paused = state
-        .p2p
-        .register(viewer_id, sig_tx, sub.rx.waker());
+    let mut p2p_registered = sub.target_screen().is_none();
+    let ws_direct_paused = if p2p_registered {
+        state.p2p.register(viewer_id, sig_tx, sub.rx.waker())
+    } else {
+        Arc::new(AtomicBool::new(false))
+    };
 
     // Reader thread handles client Ping/Pong/Close frames AND P2P/stream JSON control frames with a
     // short 2s read timeout so shutdown is prompt and frozen tabs are evicted within 45s.
@@ -413,6 +428,11 @@ pub(super) fn handle_ws_stream(
     let mut last_sent_init_gen: u64 = 0;
     let mut last_sent_lock_paused = false;
     let mut last_lock_epoch = state.registry.lock_state_epoch();
+    let mut last_screen_epoch = sub.screen_epoch();
+    let mut local_muxer = crate::fmp4::Fmp4Muxer::new(30);
+    let mut local_init_ws_frame: Option<Vec<u8>> = None;
+    let mut local_mux_epoch: u64 = 1;
+    let mut local_init_sent = false;
     let mut was_ws_paused = false;
     let mut initial_seed_done = false;
     let mut viewer_awaiting_idr = true;
@@ -541,6 +561,62 @@ pub(super) fn handle_ws_stream(
             last_sent_lock_paused = cur_lock_paused;
         }
 
+        // 2b) Detect live per-viewer target screen reassignments from Web Admin.
+        let cur_screen_epoch = sub.screen_epoch();
+        let cur_target_screen = sub.target_screen();
+        if cur_screen_epoch != last_screen_epoch {
+            last_screen_epoch = cur_screen_epoch;
+            viewer_awaiting_idr = true;
+            initial_seed_done = false;
+            last_sent_source = None;
+            last_sent_epoch = 0;
+            last_sent_init_gen = 0;
+            local_muxer = crate::fmp4::Fmp4Muxer::new(30);
+            local_init_ws_frame = None;
+            local_mux_epoch = local_mux_epoch.wrapping_add(1).max(1);
+            local_init_sent = false;
+            if cur_target_screen.is_some() && p2p_registered {
+                let _ = state.p2p.unregister_and_maybe_reset(viewer_id, || {});
+                ws_direct_paused.store(false, Ordering::Release);
+                p2p_registered = false;
+            }
+            let screen_label = state
+                .registry
+                .describe_target_screen(cur_target_screen.as_deref());
+            let meta = serde_json::json!({
+                "type": "source",
+                "source": cur_target_screen.as_deref().unwrap_or_else(|| state.registry.current_web_stream_source()),
+                "target_screen": cur_target_screen,
+                "screen_label": screen_label,
+                "independent": cur_target_screen.as_deref() == Some("independent")
+                    || (cur_target_screen.is_none() && state.registry.is_web_independent_screen()),
+            })
+            .to_string();
+            let mut w = shared_writer.lock().unwrap();
+            if kicked_io.load(Ordering::Acquire) {
+                if state.registry.is_web_lock_disconnect_blocking() {
+                    kicked_by_lock = true;
+                } else {
+                    kicked_by_admin = true;
+                }
+                break;
+            }
+            if main_write_failed.load(Ordering::Acquire)
+                || write_ws_frame_tcp_deadline(
+                    &mut w,
+                    0x1,
+                    meta.as_bytes(),
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .is_err()
+            {
+                write_failed = true;
+                main_write_failed.store(true, Ordering::Release);
+                break;
+            }
+            state.registry.request_active_keyframes();
+        }
+
         // 3) Seed a static cached IDR on initial connect or P2P->WS fallback for instant display,
         //    WITHOUT clearing `viewer_awaiting_idr` (so no stale mid-GOP P-frame can ever pass
         //    before a real live IDR arrives!). Never seed while locked or after a lock-pause transition (P1-A2/P2-B2).
@@ -574,45 +650,105 @@ pub(super) fn handle_ws_stream(
             initial_seed_done = true;
             was_ws_paused = false;
             viewer_awaiting_idr = true;
-            let cur_source = state.registry.current_web_stream_source();
-            let cur_source_epoch = state.registry.web_source_epoch();
-            let seed_pkt = state
-                .mux_cache
-                .latest_packet_for_source(cur_source, cur_source_epoch)
-                .or_else(|| {
-                    state
-                        .registry
-                        .cached_web_idr_frame()
-                        .filter(|(src, ep, _, _)| *src == cur_source && *ep == cur_source_epoch)
-                        .and_then(|(src, ep, fps, f)| {
-                            state.mux_cache.seed_if_empty(src, ep, fps, &f)
-                        })
-                });
-            if let Some(pkt) = seed_pkt {
-                let is_indep = state.registry.is_web_independent_screen();
-                let mut w = shared_writer.lock().unwrap();
-                if kicked_io.load(Ordering::Acquire) {
-                    if state.registry.is_web_lock_disconnect_blocking() {
-                        kicked_by_lock = true;
-                    } else {
-                        kicked_by_admin = true;
+            if let Some(ref pinned_id) = cur_target_screen {
+                if let Some((fps, frame)) = state.registry.cached_custom_web_idr_frame(pinned_id) {
+                    local_muxer.set_fps(fps.max(1));
+                    if let Some(chunk) =
+                        local_muxer.mux_frame(frame.width, frame.height, &frame.annex_b)
+                    {
+                        if let Some(init_seg) = chunk.init_segment {
+                            local_init_ws_frame =
+                                Some(p2p::build_ws_frame_with_prefix(0x2, 0x01, &init_seg));
+                        }
+                        if let Some(ref init_ws) = local_init_ws_frame {
+                            let media_ws = p2p::build_ws_frame_with_prefix(
+                                0x2,
+                                if chunk.is_keyframe { 0x02 } else { 0x03 },
+                                &chunk.media_segment,
+                            );
+                            let screen_label =
+                                state.registry.describe_target_screen(Some(pinned_id));
+                            let meta = serde_json::json!({
+                                "type": "init",
+                                "codec": chunk.codec,
+                                "width": frame.width,
+                                "height": frame.height,
+                                "fps": fps.max(1),
+                                "source": pinned_id,
+                                "target_screen": pinned_id,
+                                "screen_label": screen_label,
+                                "independent": pinned_id == "independent",
+                                "epoch": local_mux_epoch,
+                                "reset": true,
+                            })
+                            .to_string();
+                            local_init_sent = true;
+                            let mut w = shared_writer.lock().unwrap();
+                            if kicked_io.load(Ordering::Acquire) {
+                                if state.registry.is_web_lock_disconnect_blocking() {
+                                    kicked_by_lock = true;
+                                } else {
+                                    kicked_by_admin = true;
+                                }
+                                break;
+                            }
+                            let dl = Instant::now() + Duration::from_secs(5);
+                            if write_ws_frame_tcp_deadline(&mut w, 0x1, meta.as_bytes(), dl)
+                                .is_err()
+                                || write_tcp_vectored_with_deadline(
+                                    &mut w,
+                                    &[init_ws, &media_ws],
+                                    dl,
+                                )
+                                .is_err()
+                            {
+                                write_failed = true;
+                                break;
+                            }
+                        }
                     }
-                    break;
                 }
-                if write_shared_pkt(
-                    &mut w,
-                    &pkt,
-                    cur_source,
-                    is_indep,
-                    &mut last_sent_source,
-                    &mut last_sent_epoch,
-                    &mut last_sent_init_gen,
-                    true,
-                )
-                .is_err()
-                {
-                    write_failed = true;
-                    break;
+            } else {
+                let cur_source = state.registry.current_web_stream_source();
+                let cur_source_epoch = state.registry.web_source_epoch();
+                let seed_pkt = state
+                    .mux_cache
+                    .latest_packet_for_source(cur_source, cur_source_epoch)
+                    .or_else(|| {
+                        state
+                            .registry
+                            .cached_web_idr_frame()
+                            .filter(|(src, ep, _, _)| *src == cur_source && *ep == cur_source_epoch)
+                            .and_then(|(src, ep, fps, f)| {
+                                state.mux_cache.seed_if_empty(src, ep, fps, &f)
+                            })
+                    });
+                if let Some(pkt) = seed_pkt {
+                    let is_indep = state.registry.is_web_independent_screen();
+                    let mut w = shared_writer.lock().unwrap();
+                    if kicked_io.load(Ordering::Acquire) {
+                        if state.registry.is_web_lock_disconnect_blocking() {
+                            kicked_by_lock = true;
+                        } else {
+                            kicked_by_admin = true;
+                        }
+                        break;
+                    }
+                    if write_shared_pkt(
+                        &mut w,
+                        &pkt,
+                        cur_source,
+                        is_indep,
+                        &mut last_sent_source,
+                        &mut last_sent_epoch,
+                        &mut last_sent_init_gen,
+                        true,
+                    )
+                    .is_err()
+                    {
+                        write_failed = true;
+                        break;
+                    }
                 }
             }
             state.registry.request_active_keyframes();
@@ -620,18 +756,126 @@ pub(super) fn handle_ws_stream(
 
         match sub.rx.recv_timeout_shared_tagged(Duration::from_millis(120)) {
             Ok((frame_seq, frame_source_epoch, frame, ov)) => {
+                let live_target_screen = sub.target_screen();
+                let live_screen_epoch = sub.screen_epoch();
+                if live_screen_epoch != last_screen_epoch {
+                    viewer_awaiting_idr = true;
+                    continue;
+                }
                 if ov > 0 {
                     let got_fresh_idr = frame.is_keyframe
                         && crate::protocol::annexb::is_self_contained_idr(&frame.annex_b);
                     if !got_fresh_idr {
                         viewer_awaiting_idr = true;
                     }
-                    if matches!(
-                        state.registry.current_web_stream_source(),
-                        "standalone" | "main"
-                    ) {
+                    if live_target_screen.is_none()
+                        && matches!(
+                            state.registry.current_web_stream_source(),
+                            "standalone" | "main"
+                        )
+                    {
                         state.registry.record_web_viewer_write_sample(0, ov);
                     }
+                }
+                if let Some(ref pinned_id) = live_target_screen {
+                    // Drop frames tagged with an older per-viewer screen_epoch (from before a screen switch).
+                    if frame_source_epoch != live_screen_epoch {
+                        viewer_awaiting_idr = true;
+                        continue;
+                    }
+                    let post_lock_epoch = state.registry.lock_state_epoch();
+                    if post_lock_epoch != last_lock_epoch {
+                        last_lock_epoch = post_lock_epoch;
+                        viewer_awaiting_idr = true;
+                    }
+                    if viewer_needs_idr.swap(false, Ordering::AcqRel) {
+                        viewer_awaiting_idr = true;
+                    }
+                    if state.registry.is_host_lock_paused_web()
+                        || state.registry.is_web_lock_disconnect_blocking()
+                        || tab_hidden.load(Ordering::Acquire)
+                    {
+                        viewer_awaiting_idr = true;
+                        continue;
+                    }
+                    if viewer_awaiting_idr && !frame.is_keyframe {
+                        if last_kf_req.elapsed() >= Duration::from_millis(300) {
+                            last_kf_req = Instant::now();
+                            state.registry.request_active_keyframes();
+                        }
+                        continue;
+                    }
+                    let vs = state.registry.video_settings();
+                    let cur_fps = if pinned_id.starts_with("ipad:") {
+                        vs.fps.max(1)
+                    } else {
+                        vs.web_fps.max(1)
+                    };
+                    local_muxer.set_fps(cur_fps);
+                    let Some(chunk) =
+                        local_muxer.mux_frame(frame.width, frame.height, &frame.annex_b)
+                    else {
+                        viewer_awaiting_idr = true;
+                        continue;
+                    };
+                    let mut send_init = !local_init_sent;
+                    if let Some(init_seg) = chunk.init_segment {
+                        local_init_ws_frame =
+                            Some(p2p::build_ws_frame_with_prefix(0x2, 0x01, &init_seg));
+                        send_init = true;
+                    }
+                    let media_ws = p2p::build_ws_frame_with_prefix(
+                        0x2,
+                        if chunk.is_keyframe { 0x02 } else { 0x03 },
+                        &chunk.media_segment,
+                    );
+                    let mut w = shared_writer.lock().unwrap();
+                    if kicked_io.load(Ordering::Acquire) {
+                        if state.registry.is_web_lock_disconnect_blocking() {
+                            kicked_by_lock = true;
+                        } else {
+                            kicked_by_admin = true;
+                        }
+                        break;
+                    }
+                    let dl = Instant::now() + Duration::from_secs(5);
+                    let write_res = if send_init {
+                        if let Some(ref init_ws) = local_init_ws_frame {
+                            let screen_label =
+                                state.registry.describe_target_screen(Some(pinned_id));
+                            let meta = serde_json::json!({
+                                "type": "init",
+                                "codec": chunk.codec,
+                                "width": frame.width,
+                                "height": frame.height,
+                                "fps": cur_fps,
+                                "source": pinned_id,
+                                "target_screen": pinned_id,
+                                "screen_label": screen_label,
+                                "independent": pinned_id == "independent",
+                                "epoch": local_mux_epoch,
+                                "reset": !local_init_sent,
+                            })
+                            .to_string();
+                            local_init_sent = true;
+                            write_ws_frame_tcp_deadline(&mut w, 0x1, meta.as_bytes(), dl).and_then(
+                                |_| write_tcp_vectored_with_deadline(&mut w, &[init_ws, &media_ws], dl),
+                            )
+                        } else {
+                            Ok(())
+                        }
+                    } else {
+                        write_tcp_vectored_with_deadline(&mut w, &[&media_ws], dl)
+                    };
+                    drop(w);
+                    if write_res.is_err() {
+                        write_failed = true;
+                        break;
+                    }
+                    if chunk.is_keyframe {
+                        viewer_awaiting_idr = false;
+                    }
+                    continue;
                 }
                 // Drop stale frames emitted before the latest source/mode/owner transition (P1-B1).
                 let active_source_epoch = state.registry.web_source_epoch();
@@ -777,38 +1021,40 @@ pub(super) fn handle_ws_stream(
                     last_kf_req = Instant::now();
                     state.registry.request_active_keyframes();
                 }
-                let cur_source = state.registry.current_web_stream_source();
-                let is_indep = state.registry.is_web_independent_screen();
-                if last_sent_source.is_some() && last_sent_source != Some((cur_source, is_indep)) {
-                    viewer_awaiting_idr = true;
-                    let meta = serde_json::json!({
-                        "type": "source",
-                        "source": cur_source,
-                        "independent": is_indep,
-                    })
-                    .to_string();
-                    last_sent_source = Some((cur_source, is_indep));
-                    let mut w = shared_writer.lock().unwrap();
-                    if kicked_io.load(Ordering::Acquire) {
-                        if state.registry.is_web_lock_disconnect_blocking() {
-                            kicked_by_lock = true;
-                        } else {
-                            kicked_by_admin = true;
+                if sub.target_screen().is_none() {
+                    let cur_source = state.registry.current_web_stream_source();
+                    let is_indep = state.registry.is_web_independent_screen();
+                    if last_sent_source.is_some() && last_sent_source != Some((cur_source, is_indep)) {
+                        viewer_awaiting_idr = true;
+                        let meta = serde_json::json!({
+                            "type": "source",
+                            "source": cur_source,
+                            "independent": is_indep,
+                        })
+                        .to_string();
+                        last_sent_source = Some((cur_source, is_indep));
+                        let mut w = shared_writer.lock().unwrap();
+                        if kicked_io.load(Ordering::Acquire) {
+                            if state.registry.is_web_lock_disconnect_blocking() {
+                                kicked_by_lock = true;
+                            } else {
+                                kicked_by_admin = true;
+                            }
+                            break;
                         }
-                        break;
-                    }
-                    if main_write_failed.load(Ordering::Acquire)
-                        || write_ws_frame_tcp_deadline(
-                            &mut w,
-                            0x1,
-                            meta.as_bytes(),
-                            Instant::now() + Duration::from_secs(5),
-                        )
-                        .is_err()
-                    {
-                        write_failed = true;
-                        main_write_failed.store(true, Ordering::Release);
-                        break;
+                        if main_write_failed.load(Ordering::Acquire)
+                            || write_ws_frame_tcp_deadline(
+                                &mut w,
+                                0x1,
+                                meta.as_bytes(),
+                                Instant::now() + Duration::from_secs(5),
+                            )
+                            .is_err()
+                        {
+                            write_failed = true;
+                            main_write_failed.store(true, Ordering::Release);
+                            break;
+                        }
                     }
                 }
             }
@@ -846,6 +1092,7 @@ pub(super) fn handle_ws_stream(
             let ttl_valid = match &ws_auth {
                 WsAuth::AdminCookie(tok) => state.verify_admin_cookie(Some(tok)),
                 WsAuth::ViewerCookie(tok) => state.verify_viewer_cookie(Some(tok)),
+                WsAuth::PreviewCookie(tok) => state.verify_preview_cookie(Some(tok)).is_some(),
                 WsAuth::LoopbackAdmin => true,
                 WsAuth::QueryViewToken(tok_gen) => {
                     unix_now_secs().saturating_sub(ws_started_wall) < SESSION_TTL.as_secs()
@@ -853,8 +1100,10 @@ pub(super) fn handle_ws_stream(
                         && state.view_token_gen.load(Ordering::Acquire) == *tok_gen
                 }
             };
-            let approval_valid = matches!(ws_auth, WsAuth::AdminCookie(_) | WsAuth::LoopbackAdmin)
-                || state.is_web_viewer_approved(false, viewer_fingerprint.as_deref());
+            let approval_valid = matches!(
+                ws_auth,
+                WsAuth::AdminCookie(_) | WsAuth::PreviewCookie(_) | WsAuth::LoopbackAdmin
+            ) || state.is_web_viewer_approved(false, viewer_fingerprint.as_deref());
             let viewers_enabled =
                 state.registry.max_web_viewers() > 0 && !state.registry.is_low_power();
             if !ttl_valid || !approval_valid || !viewers_enabled {
@@ -889,7 +1138,9 @@ pub(super) fn handle_ws_stream(
                     break;
                 }
             }
-            state.p2p.maybe_rebalance_periodic();
+            if p2p_registered {
+                state.p2p.maybe_rebalance_periodic();
+            }
             last_ping = Instant::now();
         }
     }
@@ -897,9 +1148,11 @@ pub(super) fn handle_ws_stream(
     closed.store(true, Ordering::SeqCst);
     // Unregister from P2P hub FIRST so downstream children immediately restore direct WS video
     // before `drop(sub)` runs any blocking virtual-display/capture teardown.
-    let _remaining_viewers = state
-        .p2p
-        .unregister_and_maybe_reset(viewer_id, || state.mux_cache.reset());
+    if p2p_registered {
+        let _remaining_viewers = state
+            .p2p
+            .unregister_and_maybe_reset(viewer_id, || state.mux_cache.reset());
+    }
     drop(sub);
     if !write_failed && !main_write_failed.load(Ordering::Acquire) {
         if let Ok(mut w) = shared_writer.try_lock() {

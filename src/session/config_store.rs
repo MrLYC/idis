@@ -180,8 +180,9 @@ impl SessionRegistry {
             polling: self.polling_config(),
             active_preset: self.active_preset.lock().unwrap().clone(),
             presets: self.presets.lock().unwrap().clone(),
-            window_rules: self.window_rules.lock().unwrap().clone(),
             gestures: self.gestures_config(),
+            ffmpeg_path: crate::user_config::normalize_ffmpeg_path(&self.ffmpeg_path())
+                .unwrap_or_default(),
             trusted_devices: self.trust_store.list(),
         }
     }
@@ -343,7 +344,7 @@ impl SessionRegistry {
                     .count();
                 if auth_ipads + 1 > cfg.max_extended_screens.min(32) {
                     anyhow::bail!(
-                        "扩展屏数量已达上限 ({}/{})，无法切换为独立网页扩展屏（请先断开一台设备、调大最大扩展屏数或选择「电脑主屏幕」）",
+                        "扩展屏数量已达上限 ({}/{})，无法切换为独立网页副屏（请先断开一台设备、调大最大扩展屏数或选择「电脑主屏幕」）",
                         auth_ipads,
                         cfg.max_extended_screens.min(32)
                     );
@@ -410,9 +411,12 @@ impl SessionRegistry {
         *self.polling.lock().unwrap() = eff_cfg.polling.clone();
         *self.active_preset.lock().unwrap() = eff_cfg.active_preset.clone();
         *self.presets.lock().unwrap() = eff_cfg.presets.clone();
-        *self.window_rules.lock().unwrap() = eff_cfg.window_rules.clone();
         *self.gestures.lock().unwrap() = eff_cfg.gestures.clone();
-        self.applied_window_moves.lock().unwrap().clear();
+        *self.ffmpeg_path.lock().unwrap() = if eff_cfg.ffmpeg_path.is_empty() {
+            "ffmpeg".to_string()
+        } else {
+            eff_cfg.ffmpeg_path.clone()
+        };
         self.max_extended_screens
             .store(eff_cfg.max_extended_screens.min(32), Ordering::Release);
         self.set_max_web_viewers_inner(eff_cfg.max_web_viewers, false);
@@ -1520,10 +1524,32 @@ impl SessionRegistry {
         let persisted = cfg.clone();
         self.persist_config_patch(|c| c.gestures = persisted);
         info!(
-            "Runtime setting updated: gestures.enabled={} edge_zone={}% min_swipe={}%",
-            cfg.enabled, cfg.edge_zone_pct, cfg.min_swipe_pct
+            "Runtime setting updated: gestures.enabled={} edge_zone={}% min_swipe={}% move_cursor_on_hotkey={}",
+            cfg.enabled, cfg.edge_zone_pct, cfg.min_swipe_pct, cfg.move_cursor_on_hotkey
         );
         Ok(cfg)
+    }
+
+    pub fn ffmpeg_path(&self) -> String {
+        let cur = self.ffmpeg_path.lock().unwrap().clone();
+        if cur.trim().is_empty() {
+            "ffmpeg".to_string()
+        } else {
+            cur
+        }
+    }
+
+    pub fn set_ffmpeg_path(&self, raw: &str) -> Result<String> {
+        let normalized = crate::user_config::normalize_ffmpeg_path(raw)?;
+        let effective = if normalized.is_empty() {
+            "ffmpeg".to_string()
+        } else {
+            normalized.clone()
+        };
+        *self.ffmpeg_path.lock().unwrap() = effective.clone();
+        self.persist_config_patch(|c| c.ffmpeg_path = normalized);
+        info!("Runtime setting updated: ffmpeg_path={effective:?}");
+        Ok(effective)
     }
 
     pub fn set_input_allowed(&self, allowed: bool) {

@@ -1,8 +1,7 @@
 use crate::platform::{
     bounded_frame_channel, latest_frame_channel, BonjourHandle, CaptureHandle, CaptureParams,
-    CursorState,
-    DesktopWindowInfo, DisplayBackend, EncodedFrame, FrameReceiver, FrameSender, HostSystemInfo,
-    StandaloneVirtualDisplayHandle, WindowMoveLayout,
+    CursorState, DisplayBackend, EncodedFrame, FrameReceiver, FrameSender, HostSystemInfo,
+    StandaloneVirtualDisplayHandle,
 };
 use crate::protocol::messages::InputEvent;
 use anyhow::{anyhow, Result};
@@ -29,7 +28,6 @@ pub const SYNTHETIC_H264_P_FRAME: &[u8] = &[
 
 pub type ReconfigureRecord = (u32, u32, u32, u32, u32, u32);
 pub type DisplayBoundsMap = Arc<Mutex<HashMap<u32, (i32, i32, u32, u32)>>>;
-pub type WindowMoveRecord = (u32, i32, u32, WindowMoveLayout);
 
 /// Cross-platform mock backend for testing on Linux/CI without macOS frameworks.
 pub struct MockBackend {
@@ -39,6 +37,7 @@ pub struct MockBackend {
     pub recorded_show_cursor: Arc<Mutex<Vec<bool>>>,
     pub recorded_quality_updates: Arc<Mutex<Vec<(u32, u32, u32)>>>,
     pub recorded_capture_modes: Arc<Mutex<Vec<crate::config::CaptureMode>>>,
+    pub recorded_capture_display_ids: Arc<Mutex<Vec<u32>>>,
     pub recorded_pauses: Arc<Mutex<Vec<bool>>>,
     pub keyframe_requests: Arc<AtomicUsize>,
     pub query_cursor_calls: Arc<AtomicUsize>,
@@ -53,8 +52,6 @@ pub struct MockBackend {
     pub frame_senders: Arc<Mutex<Vec<FrameSender>>>,
     pub next_mock_display_id: Arc<AtomicU32>,
     pub mock_display_bounds: DisplayBoundsMap,
-    pub mock_windows: Arc<Mutex<Vec<DesktopWindowInfo>>>,
-    pub recorded_window_moves: Arc<Mutex<Vec<WindowMoveRecord>>>,
     pub accessibility_permission_required: Arc<AtomicBool>,
     pub accessibility_granted: Arc<AtomicBool>,
     pub screen_recording_permission_required: Arc<AtomicBool>,
@@ -63,6 +60,7 @@ pub struct MockBackend {
     pub recheck_permission_calls: Arc<AtomicUsize>,
     pub auto_grant_screen_recording_on_recheck: Arc<AtomicBool>,
     pub lock_host_screen_calls: Arc<AtomicUsize>,
+    pub move_cursor_to_display_calls: Arc<AtomicUsize>,
 }
 
 impl Default for MockBackend {
@@ -76,6 +74,7 @@ impl Default for MockBackend {
             recorded_show_cursor: Arc::new(Mutex::new(Vec::new())),
             recorded_quality_updates: Arc::new(Mutex::new(Vec::new())),
             recorded_capture_modes: Arc::new(Mutex::new(Vec::new())),
+            recorded_capture_display_ids: Arc::new(Mutex::new(Vec::new())),
             recorded_pauses: Arc::new(Mutex::new(Vec::new())),
             keyframe_requests: Arc::new(AtomicUsize::new(0)),
             query_cursor_calls: Arc::new(AtomicUsize::new(0)),
@@ -90,8 +89,6 @@ impl Default for MockBackend {
             frame_senders: Arc::new(Mutex::new(Vec::new())),
             next_mock_display_id: Arc::new(AtomicU32::new(100)),
             mock_display_bounds: Arc::new(Mutex::new(bounds)),
-            mock_windows: Arc::new(Mutex::new(Vec::new())),
-            recorded_window_moves: Arc::new(Mutex::new(Vec::new())),
             accessibility_permission_required: Arc::new(AtomicBool::new(false)),
             accessibility_granted: Arc::new(AtomicBool::new(true)),
             screen_recording_permission_required: Arc::new(AtomicBool::new(false)),
@@ -100,6 +97,7 @@ impl Default for MockBackend {
             recheck_permission_calls: Arc::new(AtomicUsize::new(0)),
             auto_grant_screen_recording_on_recheck: Arc::new(AtomicBool::new(false)),
             lock_host_screen_calls: Arc::new(AtomicUsize::new(0)),
+            move_cursor_to_display_calls: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -186,6 +184,8 @@ struct MockCapture {
     cursor_pos: Arc<Mutex<(u32, u32)>>,
     cursor_png: Arc<Mutex<Option<Vec<u8>>>>,
     fail_quality_updates: Arc<AtomicBool>,
+    move_cursor_to_display_calls: Arc<AtomicUsize>,
+    tx: FrameSender,
     join: Option<thread::JoinHandle<()>>,
 }
 
@@ -257,6 +257,12 @@ impl CaptureHandle for MockCapture {
         Ok(())
     }
 
+    fn move_cursor_to_display(&self) -> Result<()> {
+        self.move_cursor_to_display_calls
+            .fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    }
+
     fn query_cursor(&self) -> Option<CursorState> {
         self.query_cursor_calls.fetch_add(1, Ordering::AcqRel);
         let visible = self.cursor_visible.load(Ordering::Acquire);
@@ -287,6 +293,7 @@ impl CaptureHandle for MockCapture {
 
     fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
+        self.tx.close();
         if self.is_virtual {
             self.bounds_map.lock().unwrap().remove(&self.display_id);
         }
@@ -304,10 +311,6 @@ impl Drop for MockCapture {
 
 impl DisplayBackend for MockBackend {
     fn supports_virtual_display(&self) -> bool {
-        true
-    }
-
-    fn supports_window_routing(&self) -> bool {
         true
     }
 
@@ -346,61 +349,10 @@ impl DisplayBackend for MockBackend {
         }))
     }
 
-    fn list_desktop_windows(&self) -> Result<Vec<DesktopWindowInfo>> {
-        Ok(self.mock_windows.lock().unwrap().clone())
-    }
-
-    fn move_desktop_window(
-        &self,
-        window_id: u32,
-        pid: i32,
-        target_display_id: u32,
-        layout: WindowMoveLayout,
-    ) -> Result<()> {
-        if !self.accessibility_granted.load(Ordering::Acquire) {
-            return Err(anyhow!("未获得辅助功能权限"));
-        }
-        let target_bounds = self
-            .mock_display_bounds
-            .lock()
-            .unwrap()
-            .get(&target_display_id)
-            .copied()
-            .ok_or_else(|| anyhow!("目标屏幕 {target_display_id} 不存在"))?;
-        let mut wins = self.mock_windows.lock().unwrap();
-        let Some(win) = wins
-            .iter_mut()
-            .find(|w| w.window_id == window_id && (pid <= 0 || w.pid == pid))
-        else {
-            return Err(anyhow!("窗口 {window_id} 不存在或已关闭"));
-        };
-        win.display_id = target_display_id;
-        match layout {
-            WindowMoveLayout::FillScreen => {
-                win.x = target_bounds.0;
-                win.y = target_bounds.1;
-                win.width = target_bounds.2;
-                win.height = target_bounds.3;
-            }
-            WindowMoveLayout::KeepSize => {
-                win.width = win.width.min(target_bounds.2);
-                win.height = win.height.min(target_bounds.3);
-                win.x = target_bounds.0 + ((target_bounds.2.saturating_sub(win.width)) / 2) as i32;
-                win.y = target_bounds.1 + ((target_bounds.3.saturating_sub(win.height)) / 2) as i32;
-            }
-        }
-        self.recorded_window_moves
-            .lock()
-            .unwrap()
-            .push((window_id, pid, target_display_id, layout));
-        Ok(())
-    }
-
     fn capabilities(&self) -> crate::platform::PlatformCapabilities {
         crate::platform::PlatformCapabilities {
             hidpi: false,
             virtual_display: true,
-            window_routing: true,
             screen_lock_detection: true,
             live_abr_quality: self.live_abr_quality.load(Ordering::Acquire),
             true_capture_pause: true,
@@ -492,11 +444,16 @@ impl DisplayBackend for MockBackend {
             anyhow::bail!("mock injected start_capture failure");
         }
         self.recorded_capture_modes.lock().unwrap().push(params.mode);
+        self.recorded_capture_display_ids
+            .lock()
+            .unwrap()
+            .push(params.display_id);
         let (tx, rx) = if params.all_intra {
             latest_frame_channel()
         } else {
             bounded_frame_channel(4)
         };
+        let tx_close = tx.clone();
         self.frame_senders.lock().unwrap().push(tx.clone());
         let stop_flag = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
@@ -511,7 +468,7 @@ impl DisplayBackend for MockBackend {
         let join = thread::spawn(move || {
             while !stop_bg.load(Ordering::SeqCst) {
                 if paused_bg.load(Ordering::Acquire) || manual_bg.load(Ordering::Acquire) {
-                    thread::sleep(Duration::from_millis(20));
+                    thread::sleep(Duration::from_millis(5));
                     continue;
                 }
                 let (w, h) = *size_bg.lock().unwrap();
@@ -538,6 +495,8 @@ impl DisplayBackend for MockBackend {
                 .unwrap()
                 .insert(id, (x, 0, params.width, params.height));
             id
+        } else if params.display_id != 0 {
+            params.display_id
         } else {
             1
         };
@@ -562,6 +521,8 @@ impl DisplayBackend for MockBackend {
                 cursor_pos: self.cursor_pos.clone(),
                 cursor_png: self.cursor_png.clone(),
                 fail_quality_updates: self.fail_quality_updates.clone(),
+                move_cursor_to_display_calls: self.move_cursor_to_display_calls.clone(),
+                tx: tx_close,
                 join: Some(join),
             }),
             rx,

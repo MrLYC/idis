@@ -458,7 +458,6 @@ fn main() -> Result<()> {
 
     let mut last_reap = std::time::Instant::now();
     let mut last_lock_check = std::time::Instant::now();
-    let mut last_window_rule_tick = std::time::Instant::now();
     let mut last_tick_mono = std::time::Instant::now();
     let mut last_tick_wall = std::time::SystemTime::now();
     if platform::is_host_screen_locked() {
@@ -582,13 +581,6 @@ fn main() -> Result<()> {
                 registry.on_host_screen_lock_changed(cur_locked);
             } else if cur_locked {
                 registry.tick_host_lock_policy();
-            }
-        }
-
-        if last_window_rule_tick.elapsed() >= Duration::from_millis(1500) {
-            last_window_rule_tick = std::time::Instant::now();
-            if registry.has_active_window_routing_work() {
-                let _ = registry.tick_window_rules();
             }
         }
 
@@ -721,7 +713,7 @@ fn print_connection_guide(
                 conn.web_viewer_urls.join(" | ")
             );
         } else {
-            println!("Web Viewer : 已关闭（在管理后台开启网页扩展屏并设置口令后，自动监听 0.0.0.0 随机端口）");
+            println!("Web Viewer : 已关闭（在管理后台开启网页副屏并设置口令后，自动监听 0.0.0.0 随机端口）");
             info!("Web Extended-Screen Viewer port is closed until Web viewing is enabled");
         }
         info!("Web Admin Console URL => {}", conn.web_admin_urls.join(" | "));
@@ -746,7 +738,7 @@ fn print_connection_guide(
             None => viewer_url.to_string(),
         };
         if let Ok(qr) = QrCode::encode(&qr_url) {
-            println!("\n=== 网页扩展屏观看二维码 (Web Viewer) ===");
+            println!("\n=== 网页副屏观看二维码 (Web Viewer) ===");
             println!("URL: {qr_url}");
             print!("{}", qr.to_terminal_string());
             printed_any = true;

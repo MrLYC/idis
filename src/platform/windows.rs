@@ -5,32 +5,24 @@ use crate::platform::ffmpeg_capture::{
 };
 use crate::platform::mdns::publish_mdns;
 use crate::platform::{
-    bounded_frame_channel, clamp_pixel_dimensions, compute_window_move_rect, latest_frame_channel,
-    BonjourHandle,
-    CaptureHandle, CaptureParams, CursorState, DesktopWindowInfo, DisplayBackend, FrameReceiver,
-    FrameSender, HostSystemInfo, WindowMoveLayout,
+    bounded_frame_channel, clamp_pixel_dimensions, latest_frame_channel, BonjourHandle,
+    CaptureHandle, CaptureParams, CursorState, DisplayBackend, FrameReceiver, FrameSender,
+    HostSystemInfo,
 };
 use crate::protocol::messages::{
     InputEvent, KEY_MOD_ALT, KEY_MOD_CTRL, KEY_MOD_META, KEY_MOD_SHIFT,
 };
 use anyhow::{anyhow, Result};
-use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::os::windows::process::CommandExt;
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use tracing::{debug, info};
-use windows_sys::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, POINT, RECT};
-use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use tracing::info;
+use windows_sys::Win32::Foundation::{BOOL, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
-    MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-use windows_sys::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
-};
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -43,26 +35,22 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetCursorPos, GetShellWindow, GetSystemMetrics, GetWindowLongW, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
-    SetProcessDPIAware, SetWindowPos, ShowWindow, GWL_EXSTYLE, MONITORINFOF_PRIMARY, SM_CXSCREEN,
+    GetCursorPos, GetSystemMetrics, SetProcessDPIAware, MONITORINFOF_PRIMARY, SM_CXSCREEN,
     SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE, WS_EX_TOPMOST,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Native Windows backend:
-/// - Per-Monitor DPI Awareness v2 for accurate physical-pixel capture, cursor, and window geometry
+/// - Per-Monitor DPI Awareness v2 for accurate physical-pixel capture and cursor geometry
 /// - Pure-Rust `mdns-sd` Bonjour advertisement
 /// - `ffmpeg` DXGI Desktop Duplication (`ddagrab`) with automatic `gdigrab` fallback
 ///   (supports `libx264`, `h264_nvenc`, `h264_qsv`, `h264_amf`) and true pause/resume
-/// - Direct Win32 `SendInput`, `GetCursorPos`, `EnumDisplayMonitors`, `EnumWindows`, and `SetWindowPos`
+/// - Direct Win32 `SendInput`, `GetCursorPos`, and `EnumDisplayMonitors`
 pub struct WindowsBackend;
 
 /// Enable Per-Monitor DPI Awareness v2 early on startup so `EnumDisplayMonitors`, `GetSystemMetrics`,
-/// `GetCursorPos`, `SendInput`, `GetWindowRect`, and `SetWindowPos` all operate in consistent
-/// physical pixel coordinates on 125%/150%/200% DPI-scaled displays.
+/// and `GetCursorPos` all operate in consistent physical pixel coordinates on 125%/150%/200% DPI-scaled displays.
 pub fn init_process_dpi_awareness() {
     unsafe {
         if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
@@ -639,6 +627,27 @@ impl CaptureHandle for WindowsCaptureHandle {
         Ok(())
     }
 
+    fn move_cursor_to_display(&self) -> Result<()> {
+        let mut pt = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut pt) } != 0 {
+            let inside = pt.x >= self.src_rect.x
+                && pt.x < self.src_rect.x + self.src_rect.width as i32
+                && pt.y >= self.src_rect.y
+                && pt.y < self.src_rect.y + self.src_rect.height as i32;
+            if inside {
+                return Ok(());
+            }
+        }
+        let (nx, ny) = self.map_to_win32_abs(self.out_w as f64 * 0.5, self.out_h as f64 * 0.5);
+        send_mouse_input(
+            nx,
+            ny,
+            MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE,
+            0,
+        );
+        Ok(())
+    }
+
     fn query_cursor(&self) -> Option<CursorState> {
         let mut pt = POINT { x: 0, y: 0 };
         let ok = unsafe { GetCursorPos(&mut pt) };
@@ -710,155 +719,6 @@ impl Drop for WindowsCaptureHandle {
     }
 }
 
-fn query_process_app_names(pid: u32) -> (String, String) {
-    let hproc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    if hproc.is_null() {
-        return (String::new(), String::new());
-    }
-    let mut buf = [0u16; 512];
-    let mut len = buf.len() as u32;
-    let ok = unsafe { QueryFullProcessImageNameW(hproc, 0, buf.as_mut_ptr(), &mut len) };
-    unsafe {
-        CloseHandle(hproc);
-    }
-    if ok == 0 || len == 0 {
-        return (String::new(), String::new());
-    }
-    let full = String::from_utf16_lossy(&buf[..len as usize]);
-    let p = Path::new(&full);
-    let exe_name = p
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_lowercase();
-    let app_name = p
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&exe_name)
-        .to_string();
-    (app_name, exe_name)
-}
-
-struct EnumWindowsCtx<'a> {
-    shell_hwnd: HWND,
-    monitors: &'a [WinMonitorInfo],
-    main_display_id: u32,
-    windows: Vec<DesktopWindowInfo>,
-}
-
-unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    if lparam == 0 {
-        return 1;
-    }
-    let ctx = &mut *(lparam as *mut EnumWindowsCtx<'_>);
-    if hwnd == ctx.shell_hwnd || IsWindowVisible(hwnd) == 0 {
-        return 1;
-    }
-
-    // Skip cloaked UWP / virtual-desktop background windows.
-    let mut cloaked: u32 = 0;
-    let hr = DwmGetWindowAttribute(
-        hwnd,
-        DWMWA_CLOAKED as u32,
-        (&mut cloaked as *mut u32).cast::<c_void>(),
-        size_of::<u32>() as u32,
-    );
-    if hr == 0 && cloaked != 0 {
-        return 1;
-    }
-
-    let mut rect: RECT = zeroed();
-    if GetWindowRect(hwnd, &mut rect) == 0 {
-        return 1;
-    }
-    let w = rect.right - rect.left;
-    let h = rect.bottom - rect.top;
-    if w < 30 || h < 20 {
-        return 1;
-    }
-
-    let mut title_buf = [0u16; 256];
-    let title_len = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
-    let title = if title_len > 0 {
-        String::from_utf16_lossy(&title_buf[..title_len as usize])
-            .trim()
-            .to_string()
-    } else {
-        String::new()
-    };
-
-    let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-    let is_topmost = (ex_style & WS_EX_TOPMOST) != 0;
-    if title.is_empty() && !is_topmost {
-        return 1;
-    }
-
-    let mut pid: u32 = 0;
-    GetWindowThreadProcessId(hwnd, &mut pid);
-    if pid == 0 {
-        return 1;
-    }
-
-    let (app_name, bundle_id) = query_process_app_names(pid);
-    if title.is_empty()
-        && matches!(
-            bundle_id.as_str(),
-            "" | "textinputhost.exe"
-                | "shellexperiencehost.exe"
-                | "startmenuexperiencehost.exe"
-                | "searchhost.exe"
-                | "applicationframehost.exe"
-                | "explorer.exe"
-        )
-    {
-        return 1;
-    }
-
-    let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    let cx = rect.left + w / 2;
-    let cy = rect.top + h / 2;
-    let display_id = ctx
-        .monitors
-        .iter()
-        .find(|m| !m.hmon.is_null() && m.hmon == hmon)
-        .or_else(|| {
-            ctx.monitors.iter().find(|m| {
-                cx >= m.rect.x
-                    && cx < m.rect.x + m.rect.width as i32
-                    && cy >= m.rect.y
-                    && cy < m.rect.y + m.rect.height as i32
-            })
-        })
-        .map(|m| m.display_id)
-        .unwrap_or(ctx.main_display_id);
-
-    // Win32 HWND handles are guaranteed to fit in 32 bits (WOW64 sign-extended on 64-bit).
-    let window_id = hwnd as usize as u32;
-    if window_id == 0 {
-        return 1;
-    }
-
-    ctx.windows.push(DesktopWindowInfo {
-        window_id,
-        pid: pid as i32,
-        app_name: if app_name.is_empty() {
-            format!("PID {pid}")
-        } else {
-            app_name
-        },
-        bundle_id,
-        title,
-        x: rect.left,
-        y: rect.top,
-        width: w as u32,
-        height: h as u32,
-        layer: if is_topmost { 1 } else { 0 },
-        is_floating: is_topmost,
-        display_id,
-    });
-    1
-}
-
 fn read_windows_mem_bytes() -> u64 {
     unsafe {
         let mut st: MEMORYSTATUSEX = zeroed();
@@ -871,15 +731,10 @@ fn read_windows_mem_bytes() -> u64 {
 }
 
 impl DisplayBackend for WindowsBackend {
-    fn supports_window_routing(&self) -> bool {
-        true
-    }
-
     fn capabilities(&self) -> crate::platform::PlatformCapabilities {
         crate::platform::PlatformCapabilities {
             hidpi: false,
             virtual_display: false,
-            window_routing: true,
             screen_lock_detection: true,
             live_abr_quality: false,
             true_capture_pause: true,
@@ -931,98 +786,6 @@ impl DisplayBackend for WindowsBackend {
                 )
             })
             .collect()
-    }
-
-    fn list_desktop_windows(&self) -> Result<Vec<DesktopWindowInfo>> {
-        let monitors = enumerate_monitors();
-        let main_display_id = monitors
-            .iter()
-            .find(|m| m.is_primary)
-            .map(|m| m.display_id)
-            .unwrap_or(1);
-        let mut ctx = EnumWindowsCtx {
-            shell_hwnd: unsafe { GetShellWindow() },
-            monitors: &monitors,
-            main_display_id,
-            windows: Vec::new(),
-        };
-        unsafe {
-            EnumWindows(
-                Some(enum_windows_cb),
-                (&mut ctx as *mut EnumWindowsCtx<'_>) as LPARAM,
-            );
-        }
-        Ok(ctx.windows)
-    }
-
-    fn move_desktop_window(
-        &self,
-        window_id: u32,
-        pid: i32,
-        target_display_id: u32,
-        layout: WindowMoveLayout,
-    ) -> Result<()> {
-        let monitors = enumerate_monitors();
-        let target = monitors
-            .iter()
-            .find(|m| m.display_id == target_display_id)
-            .ok_or_else(|| anyhow!("未找到目标显示器 (display_id={target_display_id})"))?;
-
-        let hwnd = window_id as usize as HWND;
-        if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
-            return Err(anyhow!("目标窗口已关闭或无效 (window_id={window_id})"));
-        }
-
-        // Fail-closed PID verification to prevent moving a recycled HWND belonging to another process.
-        let mut actual_pid: u32 = 0;
-        unsafe {
-            GetWindowThreadProcessId(hwnd, &mut actual_pid);
-        }
-        if pid > 0 && actual_pid as i32 != pid {
-            return Err(anyhow!(
-                "目标窗口所属进程已变更 (expected pid={pid}, actual={actual_pid})"
-            ));
-        }
-
-        if unsafe { IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 } {
-            unsafe {
-                ShowWindow(hwnd, SW_RESTORE);
-            }
-        }
-
-        let mut cur_rect: RECT = unsafe { zeroed() };
-        if unsafe { GetWindowRect(hwnd, &mut cur_rect) } == 0 {
-            return Err(anyhow!("无法读取目标窗口坐标 (window_id={window_id})"));
-        }
-        let cur_w = cur_rect.right - cur_rect.left;
-        let cur_h = cur_rect.bottom - cur_rect.top;
-        let work = target.work_rect;
-        let work_w = (work.right - work.left).max(320);
-        let work_h = (work.bottom - work.top).max(240);
-
-        let (nx, ny, nw, nh) =
-            compute_window_move_rect(cur_w, cur_h, work.left, work.top, work_w, work_h, layout);
-        let ok = unsafe {
-            SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                nx,
-                ny,
-                nw,
-                nh,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            )
-        };
-        if ok == 0 {
-            return Err(anyhow!(
-                "SetWindowPos 移动窗口失败（若目标应用以管理员权限运行，请以管理员身份运行 idis）"
-            ));
-        }
-        debug!(
-            "Moved Windows hwnd={window_id} (pid={actual_pid}) -> display {} ({nx},{ny} {nw}x{nh})",
-            target.display_id
-        );
-        Ok(())
     }
 
     fn host_system_info(&self, override_host_name: &str) -> HostSystemInfo {

@@ -6,10 +6,9 @@ use super::http::{
 use super::ws_stream::{handle_ws_stream, WsAuth};
 use super::{unix_now_secs, ListenerScope, WebState, SESSION_TTL};
 use crate::config::{AbrSensitivity, LockAction, QualityPreset, WebScreenMode};
-use crate::platform::WindowMoveLayout;
 use crate::session::{ConfirmDecision, PendingDevice, PollingPatch, VideoSettingsPatch};
 use crate::trust::{compute_web_viewer_fingerprint, parse_web_client_label};
-use crate::user_config::{EdgeGesturesConfig, WindowRule};
+use crate::user_config::EdgeGesturesConfig;
 use anyhow::Result;
 use serde::Deserialize;
 use std::net::{Shutdown, SocketAddr, TcpStream};
@@ -95,18 +94,15 @@ struct RemoveVirtualDisplayReq {
 }
 
 #[derive(Deserialize)]
-struct MoveWindowReq {
-    window_id: u32,
+struct SetViewerScreenReq {
+    id: u64,
     #[serde(default)]
-    pid: i32,
-    target_display_id: u32,
-    #[serde(default)]
-    layout: WindowMoveLayout,
+    screen_id: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct DeleteWindowRuleReq {
-    id: String,
+struct BrowseScreenReq {
+    screen_id: String,
 }
 
 fn default_true_opt() -> bool {
@@ -162,6 +158,7 @@ struct UpdateSettingsReq {
     admin_poll_ms: Option<u64>,
     reset_polling: Option<bool>,
     gestures: Option<EdgeGesturesConfig>,
+    ffmpeg_path: Option<String>,
 }
 
 pub(super) fn handle_connection(
@@ -185,6 +182,7 @@ pub(super) fn handle_connection(
     let cookies = parse_cookies(&req.headers);
     let admin_cookie = cookies.get("idis_admin").map(String::as_str);
     let viewer_cookie = cookies.get("idis_view").map(String::as_str);
+    let preview_cookie = cookies.get("idis_preview").map(String::as_str);
     let existing_vid = cookies
         .get("idis_vid")
         .map(String::as_str)
@@ -220,8 +218,15 @@ pub(super) fn handle_connection(
         && is_safe_loopback_host(&req.headers, state.web_addr.port());
     let is_admin =
         scope == ListenerScope::Admin && (loopback_auto_admin || state.verify_admin_cookie(admin_cookie));
-    let is_viewer =
+    let preview_screen = if scope == ListenerScope::Viewer {
+        state.verify_preview_cookie(preview_cookie)
+    } else {
+        None
+    };
+    let is_preview = preview_screen.is_some();
+    let is_viewer_cookie =
         scope == ListenerScope::Viewer && state.verify_viewer_cookie(viewer_cookie);
+    let is_viewer = is_viewer_cookie || is_preview;
 
     // Gate idle activity refresh on authenticated requests so unauthenticated LAN scanners
     // cannot perpetually defeat `--idle-exit-secs` or `--port-idle-close-secs`.
@@ -282,6 +287,50 @@ pub(super) fn handle_connection(
                 .map(|v| v.trim().eq_ignore_ascii_case("document"))
                 .unwrap_or(true);
             if sfm_ok && sfd_ok {
+                if let Some(raw_ticket) = parse_query_param(req.query.as_deref(), "ticket") {
+                    let candidate = raw_ticket.trim();
+                    if !candidate.is_empty() {
+                        if let Some((sid, bound_screen)) = state.consume_preview_ticket(candidate) {
+                            state.registry.record_external_activity();
+                            state.registry.record_web_activity();
+                            info!(
+                                "[web {peer}] Admin popup preview authenticated for screen {:?}",
+                                bound_screen
+                            );
+                            let is_popup = parse_query_param(req.query.as_deref(), "popup")
+                                .as_deref()
+                                == Some("1");
+                            let redirect_loc = if is_popup {
+                                format!(
+                                    "Location: /view?popup=1&screen={}",
+                                    percent_encode_query_val(&bound_screen)
+                                )
+                            } else {
+                                format!(
+                                    "Location: /view?screen={}",
+                                    percent_encode_query_val(&bound_screen)
+                                )
+                            };
+                            let mut hdrs = vec![
+                                format!(
+                                    "Set-Cookie: idis_preview={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+                                    SESSION_TTL.as_secs()
+                                ),
+                                redirect_loc,
+                            ];
+                            if let Some(vc) = vid_set_cookie {
+                                hdrs.push(vc);
+                            }
+                            return send_response(
+                                &mut stream,
+                                "302 Found",
+                                "text/plain; charset=utf-8",
+                                &hdrs,
+                                b"Redirecting to preview",
+                            );
+                        }
+                    }
+                }
                 if let Some(raw_tok) = parse_query_param(req.query.as_deref(), "token") {
                     let candidate = raw_tok.trim();
                     if !candidate.is_empty() {
@@ -353,13 +402,15 @@ pub(super) fn handle_connection(
             )
         }
         ("GET", "/api/auth/status") => {
-            let viewer_enabled = state.view_token.lock().unwrap().is_some();
+            let viewer_enabled = state.view_token.lock().unwrap().is_some() || is_preview;
             let authed = is_viewer || is_admin;
             let mut body = serde_json::json!({
                 "admin_logged_in": is_admin,
                 "admin_auth_required": scope == ListenerScope::Admin && !loopback_auto_admin && state.admin_token.is_some(),
                 "viewer_logged_in": if scope == ListenerScope::Viewer { is_viewer } else { is_admin },
                 "viewer_enabled": viewer_enabled,
+                "viewer_is_preview": is_preview,
+                "viewer_target_screen": preview_screen,
             });
             if authed {
                 // Refresh OS lock state on demand (without cutting active sessions' grace windows)
@@ -381,10 +432,15 @@ pub(super) fn handle_connection(
                 body["web_screen_mode"] = serde_json::json!(state.registry.web_screen_mode());
                 body["web_require_approval"] =
                     serde_json::json!(state.registry.is_web_require_approval());
-                body["viewer_approved"] =
-                    serde_json::json!(state.is_web_viewer_approved(is_admin, Some(&viewer_fp)));
+                body["viewer_approved"] = serde_json::json!(
+                    is_preview || state.is_web_viewer_approved(is_admin, Some(&viewer_fp))
+                );
                 body["viewer_fingerprint"] = serde_json::json!(viewer_fp);
                 body["viewer_label"] = serde_json::json!(viewer_label);
+                if let Some(ref scr) = preview_screen {
+                    body["viewer_screen_label"] =
+                        serde_json::json!(state.registry.describe_target_screen(Some(scr)));
+                }
                 body["supports_independent_web_screen"] =
                     serde_json::json!(state.registry.supports_independent_web_screen());
                 body["host_lock_disconnect_blocked"] =
@@ -544,7 +600,7 @@ pub(super) fn handle_connection(
                     &mut stream,
                     "403 Forbidden",
                     &[],
-                    &serde_json::json!({ "error": "管理员尚未开启网页扩展屏观看口令" }),
+                    &serde_json::json!({ "error": "管理员尚未开启网页副屏观看口令" }),
                 );
             }
             if !state.check_rate_limit(peer.ip(), false) {
@@ -745,18 +801,26 @@ pub(super) fn handle_connection(
             // Revoke the viewer session cookie FIRST so any concurrent waking `request-approval`
             // handler sees `still_authed == false` and skips ghost trust / AllowOnce (Iter-6 P1-C3).
             state.revoke_viewer_cookie(viewer_cookie);
+            state.revoke_preview_cookie(preview_cookie);
             if let Some(tok) = viewer_cookie {
+                state.registry.kick_web_viewers_by_tag(tok);
+            }
+            if let Some(tok) = preview_cookie {
                 state.registry.kick_web_viewers_by_tag(tok);
             }
             state.cancel_pending_web_approvals(Some(&viewer_fp));
             state.revoke_web_viewer_once(&viewer_fp);
             state.registry.kick_web_viewers_by_fingerprint(&viewer_fp);
+            state.sync_viewer_listener();
             let clear = "Set-Cookie: idis_view=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
                 .to_string();
+            let clear_preview =
+                "Set-Cookie: idis_preview=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+                    .to_string();
             send_json(
                 &mut stream,
                 "200 OK",
-                &[clear],
+                &[clear, clear_preview],
                 &serde_json::json!({ "ok": true }),
             )
         }
@@ -812,7 +876,15 @@ pub(super) fn handle_connection(
                     &serde_json::json!({ "error": "主机已锁屏（当前网页端锁屏策略为自动断开），请先解锁主机" }),
                 );
             }
-            if state.registry.max_web_viewers() == 0 {
+            if state.registry.is_low_power() {
+                return send_json(
+                    &mut stream,
+                    "403 Forbidden",
+                    &[],
+                    &serde_json::json!({ "error": "当前处于极简省电模式，已暂停网页副屏观看" }),
+                );
+            }
+            if !is_preview && state.registry.max_web_viewers() == 0 {
                 return send_json(
                     &mut stream,
                     "403 Forbidden",
@@ -820,7 +892,7 @@ pub(super) fn handle_connection(
                     &serde_json::json!({ "error": "网页观看已关闭（当前网页观看上限为 0，请在管理后台调大观看上限）" }),
                 );
             }
-            if !state.is_web_viewer_approved(is_admin, Some(&viewer_fp)) {
+            if !is_preview && !state.is_web_viewer_approved(is_admin, Some(&viewer_fp)) {
                 return send_json(
                     &mut stream,
                     "403 Forbidden",
@@ -840,13 +912,24 @@ pub(super) fn handle_connection(
                 } else {
                     WsAuth::LoopbackAdmin
                 }
-            } else if is_viewer {
+            } else if is_preview {
+                WsAuth::PreviewCookie(preview_cookie.unwrap_or_default().to_string())
+            } else if is_viewer_cookie {
                 match viewer_cookie {
                     Some(tok) => WsAuth::ViewerCookie(tok.to_string()),
                     None => WsAuth::QueryViewToken(matched_query_token_gen.unwrap_or(0)),
                 }
             } else {
                 WsAuth::QueryViewToken(matched_query_token_gen.unwrap_or(0))
+            };
+            // Only admin-issued preview popups can bind their initial target screen via URL/cookie;
+            // normal external passcode viewers start on default and are assigned screens by Admin.
+            let initial_target_screen = if is_preview {
+                preview_screen
+            } else if is_admin {
+                parse_query_param(req.query.as_deref(), "screen")
+            } else {
+                None
             };
             handle_ws_stream(
                 stream,
@@ -855,6 +938,8 @@ pub(super) fn handle_connection(
                 ws_auth,
                 Some(viewer_fp),
                 Some(viewer_label),
+                initial_target_screen,
+                is_preview,
                 state,
                 stop_a,
                 stop_g,
@@ -931,8 +1016,21 @@ pub(super) fn handle_connection(
                     state.revoke_web_viewer_once(&fp);
                 }
                 state.clear_web_once_approvals();
+                state.clear_preview_access();
+                state.sync_viewer_listener();
             }
             send_json(&mut stream, "200 OK", &[], &serde_json::json!({ "ok": true }))
+        }
+        ("POST", "/api/admin/viewers/screen") => {
+            if !is_admin {
+                return send_json(
+                    &mut stream,
+                    "401 Unauthorized",
+                    &[],
+                    &serde_json::json!({ "error": "unauthorized" }),
+                );
+            }
+            handle_admin_viewer_set_screen(&mut stream, peer, &state, &req.body)
         }
         ("POST", "/api/admin/pending/decide") => {
             if !is_admin {
@@ -1304,7 +1402,7 @@ pub(super) fn handle_connection(
             }
             handle_admin_virtual_display_remove(&mut stream, peer, &state, &req.body)
         }
-        ("GET", "/api/admin/windows") => {
+        ("POST", "/api/admin/screens/browse") => {
             if !is_admin {
                 return send_json(
                     &mut stream,
@@ -1313,51 +1411,7 @@ pub(super) fn handle_connection(
                     &serde_json::json!({ "error": "unauthorized" }),
                 );
             }
-            handle_admin_windows_list(&mut stream, &state)
-        }
-        ("POST", "/api/admin/windows/move") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
-            handle_admin_window_move(&mut stream, peer, &state, &req.body)
-        }
-        ("POST", "/api/admin/window-rules/upsert") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
-            handle_admin_window_rule_upsert(&mut stream, peer, &state, &req.body)
-        }
-        ("POST", "/api/admin/window-rules/delete") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
-            handle_admin_window_rule_delete(&mut stream, peer, &state, &req.body)
-        }
-        ("POST", "/api/admin/window-rules/apply") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
-            handle_admin_window_rules_apply(&mut stream, peer, &state)
+            handle_admin_screens_browse(&mut stream, peer, &state, &req.body)
         }
         ("POST", "/api/admin/permissions/request") => {
             if !is_admin {
@@ -1434,6 +1488,8 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
                 "fingerprint": v.fingerprint,
                 "label": v.label,
                 "connected_secs": v.connected_secs,
+                "target_screen": v.target_screen,
+                "screen_label": v.screen_label,
                 "p2p_role": p2p_snap.p2p_role,
                 "p2p_parent_id": p2p_snap.p2p_parent_id,
                 "p2p_children": p2p_snap.p2p_children,
@@ -1538,6 +1594,7 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
         "p2p_relay_enabled": state.p2p.is_enabled(),
         "low_power": state.registry.is_low_power(),
         "polling": state.registry.polling_config(),
+        "ffmpeg_path": state.registry.ffmpeg_path(),
     });
     let cli_config_json = serde_json::json!({
         "mode": format!("{:?}", cfg.mode).to_lowercase(),
@@ -1575,6 +1632,7 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
         "allow_ips": cfg.allow_ips,
         "allow_fingerprints": cfg.allow_fingerprints,
         "use_system_proxy": cfg.use_system_proxy,
+        "ffmpeg_path": state.registry.ffmpeg_path(),
         "has_explicit_admin_token": state.admin_token_explicit,
     });
     send_json(
@@ -1599,7 +1657,6 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
             "builtin_presets": crate::user_config::ConfigPreset::builtin_presets(),
             "virtual_displays": state.registry.list_standalone_virtual_displays(),
             "screens": state.registry.list_target_screens(),
-            "window_rules": state.registry.list_window_rules(),
             "logs": state.logs.snapshot(),
         }),
     )
@@ -1672,6 +1729,16 @@ fn handle_admin_settings(
     }
     if let Some(gestures) = payload.gestures {
         if let Err(e) = state.registry.set_gestures_config(gestures) {
+            return send_json(
+                stream,
+                "400 Bad Request",
+                &[],
+                &serde_json::json!({ "error": format!("{e:#}") }),
+            );
+        }
+    }
+    if let Some(ref raw_ffmpeg) = payload.ffmpeg_path {
+        if let Err(e) = state.registry.set_ffmpeg_path(raw_ffmpeg) {
             return send_json(
                 stream,
                 "400 Bad Request",
@@ -2353,7 +2420,6 @@ fn handle_admin_screens(stream: &mut TcpStream, state: &WebState) -> Result<()> 
         &serde_json::json!({
             "screens": state.registry.list_target_screens(),
             "virtual_displays": state.registry.list_standalone_virtual_displays(),
-            "window_rules": state.registry.list_window_rules(),
         }),
     )
 }
@@ -2433,34 +2499,13 @@ fn handle_admin_virtual_display_remove(
     )
 }
 
-fn handle_admin_windows_list(stream: &mut TcpStream, state: &WebState) -> Result<()> {
-    match state.registry.list_desktop_windows() {
-        Ok(windows) => send_json(
-            stream,
-            "200 OK",
-            &[],
-            &serde_json::json!({
-                "ok": true,
-                "windows": windows,
-                "screens": state.registry.list_target_screens(),
-            }),
-        ),
-        Err(e) => send_json(
-            stream,
-            "400 Bad Request",
-            &[],
-            &serde_json::json!({ "error": format!("{e:#}") }),
-        ),
-    }
-}
-
-fn handle_admin_window_move(
+fn handle_admin_viewer_set_screen(
     stream: &mut TcpStream,
     peer: SocketAddr,
     state: &WebState,
     body: &[u8],
 ) -> Result<()> {
-    let Ok(payload) = serde_json::from_slice::<MoveWindowReq>(body) else {
+    let Ok(payload) = serde_json::from_slice::<SetViewerScreenReq>(body) else {
         return send_json(
             stream,
             "400 Bad Request",
@@ -2468,47 +2513,14 @@ fn handle_admin_window_move(
             &serde_json::json!({ "error": "invalid json" }),
         );
     };
-    match state.registry.move_desktop_window(
-        payload.window_id,
-        payload.pid,
-        payload.target_display_id,
-        payload.layout,
-    ) {
-        Ok(()) => {
+    match state
+        .registry
+        .set_web_viewer_target_screen(payload.id, payload.screen_id.as_deref())
+    {
+        Ok(applied) => {
             info!(
-                "[web {peer}] Admin moved window {} (pid={}) -> display {} ({:?})",
-                payload.window_id, payload.pid, payload.target_display_id, payload.layout
-            );
-            send_json(stream, "200 OK", &[], &serde_json::json!({ "ok": true }))
-        }
-        Err(e) => send_json(
-            stream,
-            "400 Bad Request",
-            &[],
-            &serde_json::json!({ "error": format!("{e:#}") }),
-        ),
-    }
-}
-
-fn handle_admin_window_rule_upsert(
-    stream: &mut TcpStream,
-    peer: SocketAddr,
-    state: &WebState,
-    body: &[u8],
-) -> Result<()> {
-    let Ok(rule) = serde_json::from_slice::<WindowRule>(body) else {
-        return send_json(
-            stream,
-            "400 Bad Request",
-            &[],
-            &serde_json::json!({ "error": "invalid json" }),
-        );
-    };
-    match state.registry.upsert_window_rule(rule) {
-        Ok(saved) => {
-            info!(
-                "[web {peer}] Admin upserted window rule {:?} (app={:?}, floating_only={})",
-                saved.id, saved.app_name, saved.floating_only
+                "[web {peer}] Admin assigned viewer #{} target screen -> {:?}",
+                payload.id, applied
             );
             send_json(
                 stream,
@@ -2516,8 +2528,9 @@ fn handle_admin_window_rule_upsert(
                 &[],
                 &serde_json::json!({
                     "ok": true,
-                    "rule": saved,
-                    "window_rules": state.registry.list_window_rules(),
+                    "target_screen": applied,
+                    "screen_label": state.registry.describe_target_screen(applied.as_deref()),
+                    "web_viewers": state.registry.list_web_viewers(),
                 }),
             )
         }
@@ -2530,13 +2543,13 @@ fn handle_admin_window_rule_upsert(
     }
 }
 
-fn handle_admin_window_rule_delete(
+fn handle_admin_screens_browse(
     stream: &mut TcpStream,
     peer: SocketAddr,
-    state: &WebState,
+    state: &Arc<WebState>,
     body: &[u8],
 ) -> Result<()> {
-    let Ok(payload) = serde_json::from_slice::<DeleteWindowRuleReq>(body) else {
+    let Ok(payload) = serde_json::from_slice::<BrowseScreenReq>(body) else {
         return send_json(
             stream,
             "400 Bad Request",
@@ -2544,50 +2557,59 @@ fn handle_admin_window_rule_delete(
             &serde_json::json!({ "error": "invalid json" }),
         );
     };
-    let removed = state.registry.delete_window_rule(&payload.id);
+    if state.registry.is_low_power() {
+        return send_json(
+            stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": "当前处于极简省电模式，无法开启网页副屏弹窗预览" }),
+        );
+    }
+    let (screen_id, screen_label, width, height) =
+        match state.registry.resolve_browse_screen(&payload.screen_id) {
+            Ok(v) => v,
+            Err(e) => {
+                return send_json(
+                    stream,
+                    "400 Bad Request",
+                    &[],
+                    &serde_json::json!({ "error": format!("{e:#}") }),
+                );
+            }
+        };
+    let ticket = state.create_preview_ticket(&screen_id);
+    state.sync_viewer_listener();
+    let Some(vaddr) = state.viewer_addr() else {
+        return send_json(
+            stream,
+            "503 Service Unavailable",
+            &[],
+            &serde_json::json!({ "error": "网页副屏监听端口启动失败" }),
+        );
+    };
+    let path = format!(
+        "/view?popup=1&screen={}&ticket={}",
+        percent_encode_query_val(&screen_id),
+        percent_encode_query_val(&ticket)
+    );
     info!(
-        "[web {peer}] Admin deleted window rule {:?} (removed={removed})",
-        payload.id
+        "[web {peer}] Admin opened popup preview for screen {screen_id:?} ({screen_label}, {width}x{height}) on viewer port {}",
+        vaddr.port()
     );
     send_json(
         stream,
         "200 OK",
         &[],
         &serde_json::json!({
-            "ok": removed,
-            "window_rules": state.registry.list_window_rules(),
+            "ok": true,
+            "viewer_port": vaddr.port(),
+            "screen_id": screen_id,
+            "screen_label": screen_label,
+            "width": width,
+            "height": height,
+            "path": path,
         }),
     )
-}
-
-fn handle_admin_window_rules_apply(
-    stream: &mut TcpStream,
-    peer: SocketAddr,
-    state: &WebState,
-) -> Result<()> {
-    match state.registry.apply_window_rules_now() {
-        Ok(report) => {
-            info!(
-                "[web {peer}] Admin triggered apply window rules: moved={}, skipped={}, failed={}",
-                report.moved, report.skipped, report.failed
-            );
-            send_json(
-                stream,
-                "200 OK",
-                &[],
-                &serde_json::json!({
-                    "ok": true,
-                    "report": report,
-                }),
-            )
-        }
-        Err(e) => send_json(
-            stream,
-            "400 Bad Request",
-            &[],
-            &serde_json::json!({ "error": format!("{e:#}") }),
-        ),
-    }
 }
 
 fn handle_admin_permissions_request(

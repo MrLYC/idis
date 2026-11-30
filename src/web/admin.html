@@ -424,7 +424,7 @@
       <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px;padding:8px 12px;margin-bottom:10px;border:1px solid var(--border);border-radius:10px;background:rgba(15,23,42,0.45)">
         <div class="row" style="gap:6px;flex-wrap:wrap">
           <span style="font-size:12px;color:var(--text);font-weight:600">端口空闲自动关闭</span>
-          <input id="portIdleCloseInput" type="number" min="0" max="86400" style="width:76px;min-width:74px" title="网页扩展屏与 iPad Wi-Fi 端口无连接超时秒数，0 表示不自动关闭" onkeydown="if(event.key==='Enter')savePortIdleClose()">
+          <input id="portIdleCloseInput" type="number" min="0" max="86400" style="width:76px;min-width:74px" title="网页副屏与 iPad Wi-Fi 端口无连接超时秒数，0 表示不自动关闭" onkeydown="if(event.key==='Enter')savePortIdleClose()">
           <span style="color:var(--muted);font-size:12px">秒</span>
           <button class="primary" style="padding:4px 10px;font-size:12px" onclick="savePortIdleClose()">保存</button>
           <button style="padding:4px 8px;font-size:12px" onclick="savePortIdleClose(0)">关闭</button>
@@ -484,7 +484,7 @@
       </div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Viewer ID</th><th>来源地址</th><th>传输模式</th><th>已连接</th><th>操作</th></tr></thead>
+          <thead><tr><th>Viewer ID</th><th>来源地址</th><th>观看屏幕</th><th>传输模式</th><th>已连接</th><th>操作</th></tr></thead>
           <tbody id="viewersBody"></tbody>
         </table>
       </div>
@@ -528,6 +528,12 @@
             <button onclick="saveMaxExtendedScreens()">保存</button>
             <span style="color:var(--muted);font-size:12px">0 表示不限</span>
           </div>
+          <div class="row" style="margin-top:10px">
+            <span>FFmpeg 路径：</span>
+            <input id="ffmpegPathInput" type="text" placeholder="ffmpeg（留空从 PATH 查找）" style="width:190px;min-width:120px;flex:1" onkeydown="if(event.key==='Enter')saveFfmpegPath()">
+            <button onclick="saveFfmpegPath()">保存</button>
+          </div>
+          <div style="color:var(--muted);font-size:12px;margin-top:4px">Linux / Windows 采集与编码可执行文件路径（留空默认 ffmpeg，新建连接时生效）</div>
         </div>
         <div class="stat" id="lockPolicyStat">
           <div class="label">锁屏后策略</div>
@@ -719,6 +725,14 @@
         </div>
 
         <div class="sku-row">
+          <div class="sku-label">快捷键鼠标跟随</div>
+          <div class="sku-body">
+            <div class="sku-chips" id="gestureMoveCursorChips"></div>
+            <div style="color:var(--muted);font-size:12px">触发「快捷键」类手势（如 Ctrl+←/→ 切桌面）前，是否先将主机鼠标切换到当前 iPad 屏幕；关闭时保持鼠标原位（在 macOS「显示器具有单独的空间」下会切换鼠标所在屏幕的桌面）。</div>
+          </div>
+        </div>
+
+        <div class="sku-row">
           <div class="sku-label">截屏保存路径</div>
           <div class="sku-body">
             <input id="gestureScreenshotDir" type="text" placeholder="留空使用默认路径，例如 ~/Pictures" style="width:100%;max-width:420px" oninput="onGestureScreenshotDirInput()">
@@ -742,7 +756,7 @@
 
     <div class="card">
       <h2>
-        <span>网页扩展屏</span>
+        <span>网页副屏</span>
         <span class="row">
           <span class="badge warn hidden" id="webDirtyBadge">待应用</span>
           <span class="badge info" id="webScreenModeBadge">-</span>
@@ -837,21 +851,14 @@
       <div id="webScreenModeMsg" class="msg"></div>
     </div>
 
-    <div class="card" id="virtualDisplayWindowCard">
+    <div class="card" id="virtualDisplayCard">
       <div class="row" style="justify-content:space-between;margin-bottom:10px">
-        <h3 style="margin:0">虚拟屏与窗口归位 <span id="vdCountBadge" class="badge info">0 块虚拟屏</span></h3>
-        <span class="row">
-          <button onclick="refreshDesktopWindows(true)">刷新窗口</button>
-          <button class="primary" onclick="applyWindowRulesNow()">立即执行规则</button>
-        </span>
+        <h3 style="margin:0">独立虚拟屏 <span id="vdCountBadge" class="badge info">0 块虚拟屏</span></h3>
+        <span style="color:var(--muted);font-size:12px">当次有效，平时零编码开销，点击「浏览」弹出网页副屏小窗</span>
       </div>
-      <div id="windowRoutingUnsupportedHint" class="hidden" style="color:var(--warn);font-size:12px;margin-bottom:10px"></div>
+      <div id="vdUnsupportedHint" class="hidden" style="color:var(--warn);font-size:12px;margin-bottom:10px"></div>
 
-      <div style="border-top:1px solid var(--border);padding-top:10px;margin-bottom:12px">
-        <div class="row" style="justify-content:space-between;margin-bottom:8px">
-          <strong style="font-size:13px">临时虚拟屏</strong>
-          <span style="color:var(--muted);font-size:12px">当次有效，零编码开销，退出自动销毁</span>
-        </div>
+      <div style="border-top:1px solid var(--border);padding-top:10px">
         <div class="row" style="margin-bottom:8px;flex-wrap:wrap">
           <input id="newVdName" type="text" placeholder="名称，如 隐藏屏" style="width:180px">
           <select id="newVdSize" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;font-size:13px">
@@ -864,40 +871,6 @@
         </div>
         <div id="vdListBox" style="font-size:12px;color:var(--muted)">暂无临时虚拟屏</div>
         <div id="vdActionMsg" class="msg"></div>
-      </div>
-
-      <div style="border-top:1px solid var(--border);padding-top:10px;margin-bottom:12px">
-        <div class="row" style="justify-content:space-between;margin-bottom:8px">
-          <strong style="font-size:13px">自动归位规则 <span id="windowRuleCountBadge" class="badge info">0</span></strong>
-          <span style="color:var(--muted);font-size:12px">持久化到 idis.yaml，支持按应用与悬浮窗过滤</span>
-        </div>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>状态</th><th>匹配条件</th><th>目标屏幕</th><th>落位</th><th>操作</th></tr></thead>
-            <tbody id="windowRulesBody"></tbody>
-          </table>
-        </div>
-        <div id="windowRuleMsg" class="msg"></div>
-      </div>
-
-      <div style="border-top:1px solid var(--border);padding-top:10px">
-        <div class="row" style="justify-content:space-between;margin-bottom:8px;flex-wrap:wrap">
-          <strong style="font-size:13px">当前桌面窗口 <span id="desktopWinCountBadge" class="badge info">0</span></strong>
-          <span class="row">
-            <input id="windowFilterText" type="text" placeholder="筛选应用或标题，如悬浮控件" style="width:190px" oninput="renderDesktopWindowsTable()">
-            <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);cursor:pointer">
-              <input id="windowFloatingOnlyFilter" type="checkbox" onchange="renderDesktopWindowsTable()">
-              <span>仅悬浮窗</span>
-            </label>
-          </span>
-        </div>
-        <div class="table-wrap" style="max-height:260px;overflow:auto">
-          <table>
-            <thead><tr><th>应用 / 窗口</th><th>当前屏幕</th><th>目标屏幕</th><th>落位</th><th>操作</th></tr></thead>
-            <tbody id="desktopWindowsBody"></tbody>
-          </table>
-        </div>
-        <div id="desktopWinMsg" class="msg"></div>
       </div>
     </div>
 
@@ -1240,7 +1213,7 @@ function renderConnectionGuide(conn, maxWebViewers, lowPower = lastLowPower) {
              当前处于低电量模式，网页观看已自动暂停，独立观看端口已关闭（退出低电量模式后将自动恢复）。
            </div>`
         : `<div style="background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.35);border-radius:8px;padding:8px 10px;margin-bottom:8px;font-size:12px;color:var(--warn);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-             <span>当前网页观看上限为 0（已关闭网页扩展屏及随机端口）。</span>
+             <span>当前网页观看上限为 0（已关闭网页副屏及随机端口）。</span>
              <button class="ok" style="padding:4px 10px;font-size:12px" onclick="enableWebViewingQuick()">一键允许观看（上限设为 1）</button>
            </div>`)
       : '';
@@ -1277,7 +1250,7 @@ function renderConnectionGuide(conn, maxWebViewers, lowPower = lastLowPower) {
         ${webCapWarn}
         <div style="color:var(--muted);font-size:12px;margin-bottom:6px">
           ${webViewDisabled
-            ? '开启网页扩展屏并配置观看口令后，将自动在 <code>0.0.0.0</code> 上开启随机端口并生成局域网直达链接与二维码。'
+            ? '开启网页副屏并配置观看口令后，将自动在 <code>0.0.0.0</code> 上开启随机端口并生成局域网直达链接与二维码。'
             : '尚未配置观看口令。请在上方输入自定义口令或点击「随机生成」，自动开启 <code>0.0.0.0</code> 随机观看端口并生成 <code>/view?token=xxx</code> 链接与二维码。'}
         </div>
       `;
@@ -1589,6 +1562,10 @@ async function refreshAdmin() {
   if (maxExtInp && document.activeElement !== maxExtInp) {
     maxExtInp.value = d.settings.max_extended_screens;
   }
+  const ffmpegInp = document.getElementById('ffmpegPathInput');
+  if (ffmpegInp && document.activeElement !== ffmpegInp && d.settings.ffmpeg_path !== undefined) {
+    ffmpegInp.value = d.settings.ffmpeg_path === 'ffmpeg' ? '' : d.settings.ffmpeg_path;
+  }
   const lockIpadSel = document.getElementById('lockActionIpadSel');
   if (lockIpadSel && d.settings.lock_action_ipad && document.activeElement !== lockIpadSel) {
     lockIpadSel.value = d.settings.lock_action_ipad;
@@ -1692,7 +1669,7 @@ async function refreshAdmin() {
 
   // Viewers & LAN P2P relay summary
   syncGesturesFromServer(d);
-  renderVirtualDisplaysAndRules(d);
+  renderVirtualDisplays(d);
   const p2pInfo = d.web_p2p || {};
   const p2pBadge = document.getElementById('p2pSummaryBadge');
   if (p2pBadge) {
@@ -1713,15 +1690,25 @@ async function refreshAdmin() {
     }
   }
   const vbody = document.getElementById('viewersBody');
-  const viewersSig = JSON.stringify((d.web_viewers || []).map(v => [
-    v.id, v.peer, v.fingerprint, v.label, v.p2p_active, v.p2p_parent_id, v.p2p_children,
-    v.p2p_supported, v.p2p_can_relay, v.p2p_fallback_reason,
-  ]));
-  if (viewersSig !== lastViewersSig && !vbody.querySelector('[data-armed="1"]')) {
+  const screenList = Array.isArray(d.screens) ? d.screens : [];
+  const screenOpts = buildViewerScreenOptions(screenList, !!(d.host && d.host.supports_independent_web_screen));
+  const viewersSig = JSON.stringify([
+    (d.web_viewers || []).map(v => [
+      v.id, v.peer, v.fingerprint, v.label, v.target_screen || '', v.screen_label || '',
+      v.p2p_active, v.p2p_parent_id, v.p2p_children,
+      v.p2p_supported, v.p2p_can_relay, v.p2p_fallback_reason,
+    ]),
+    screenOpts.map(o => [o.value, o.label]),
+  ]);
+  const viewerSelectFocused = vbody && typeof vbody.contains === 'function' && vbody.contains(document.activeElement)
+    && document.activeElement && document.activeElement.tagName === 'SELECT';
+  if (viewersSig !== lastViewersSig && !vbody.querySelector('[data-armed="1"]') && !viewerSelectFocused) {
     lastViewersSig = viewersSig;
     vbody.innerHTML = d.web_viewers.length ? d.web_viewers.map(v => {
       let p2pTag = '<span class="badge info">WS 直连</span>';
-      if (v.p2p_active && v.p2p_children > 0) {
+      if (v.target_screen) {
+        p2pTag = '<span class="badge info">独立屏幕流 (WS)</span>';
+      } else if (v.p2p_active && v.p2p_children > 0) {
         p2pTag = `<span class="badge ok">P2P 接力 (← #${v.p2p_parent_id} · 中继 ${v.p2p_children} 人)</span>`;
       } else if (v.p2p_active) {
         p2pTag = `<span class="badge ok">P2P 加速 (← #${v.p2p_parent_id})</span>`;
@@ -1736,18 +1723,30 @@ async function refreshAdmin() {
       } else if (v.p2p_can_relay === false) {
         p2pTag = '<span class="badge info">WS 直连 (后台/仅接收)</span>';
       }
+      const curTarget = v.target_screen || '';
+      const optsHtml = screenOpts.map(o =>
+        `<option value="${esc(o.value)}"${o.value === curTarget ? ' selected' : ''}>${esc(o.label)}</option>`
+      ).join('');
       return `
       <tr>
         <td>#${v.id}</td>
         <td><code>${esc(v.peer)}</code>${v.label || v.fingerprint ? `<div style="color:var(--muted);font-size:11px">${esc(v.label || '')}${v.fingerprint ? ` · <code>${esc(v.fingerprint)}</code>` : ''}</div>` : ''}</td>
+        <td>
+          <select class="viewer-screen-select" data-id="${v.id}" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-size:12px;max-width:190px">
+            ${optsHtml}
+          </select>
+        </td>
         <td>${p2pTag}</td>
         <td data-viewer-conn="${v.id}">${v.connected_secs}s</td>
         <td><button class="danger btn-kick-viewer" data-id="${v.id}">踢出</button></td>
       </tr>
     `;
-    }).join('') : '<tr><td colspan="5" style="color:var(--muted)">暂无在线网页观众</td></tr>';
+    }).join('') : '<tr><td colspan="6" style="color:var(--muted)">暂无在线网页观众</td></tr>';
     vbody.querySelectorAll('.btn-kick-viewer').forEach(btn => {
       btn.addEventListener('click', () => kickViewer(Number(btn.dataset.id)));
+    });
+    vbody.querySelectorAll('.viewer-screen-select').forEach(sel => {
+      sel.addEventListener('change', () => assignViewerScreen(Number(sel.dataset.id), sel.value));
     });
   } else {
     for (const v of d.web_viewers || []) {
@@ -2044,6 +2043,7 @@ function buildCliCommand(d) {
   if (c.web_hidpi >= 2 || (showAll && c.web_hidpi)) pushFlag('--web-hidpi', c.web_hidpi >= 2 ? 2 : 1);
   if (c.web_max_pixel_edge > 0) pushFlag('--web-max-pixel-edge', c.web_max_pixel_edge);
 
+  if (c.ffmpeg_path && (showAll || c.ffmpeg_path !== 'ffmpeg')) pushFlag('--ffmpeg-path', c.ffmpeg_path);
   if (c.use_system_proxy) pushFlag('--use-system-proxy');
   if (c.all_intra) pushFlag('--all-intra');
   if (c.qr) pushFlag('--qr');
@@ -2150,8 +2150,8 @@ async function enableWebViewingQuick() {
 
 async function closeWebViewerPort() {
   const r = await api('/api/admin/settings', { method: 'POST', body: JSON.stringify({ max_web_viewers: 0 }) });
-  if (!r.ok) { showToast((r.data && r.data.error) || '关闭网页扩展屏端口失败', 'err'); return; }
-  showToast('已关闭网页扩展屏端口并断开全部网页观众', 'ok');
+  if (!r.ok) { showToast((r.data && r.data.error) || '关闭网页副屏端口失败', 'err'); return; }
+  showToast('已关闭网页副屏端口并断开全部网页观众', 'ok');
   lastConnSig = '';
   refreshAdmin();
 }
@@ -2185,6 +2185,16 @@ async function saveMaxExtendedScreens() {
   const r = await api('/api/admin/settings', { method: 'POST', body: JSON.stringify({ max_extended_screens: val }) });
   if (!r.ok) { showToast((r.data && r.data.error) || '更新扩展屏上限失败', 'err'); return; }
   showToast(`扩展屏上限已更新为 ${val === 0 ? '不限' : val}`, 'ok');
+  refreshAdmin();
+}
+
+async function saveFfmpegPath() {
+  const inp = document.getElementById('ffmpegPathInput');
+  if (!inp) return;
+  const val = inp.value.trim();
+  const r = await api('/api/admin/settings', { method: 'POST', body: JSON.stringify({ ffmpeg_path: val }) });
+  if (!r.ok) { showToast((r.data && r.data.error) || '保存 FFmpeg 路径失败', 'err'); return; }
+  showToast(val && val !== 'ffmpeg' ? `FFmpeg 路径已保存：${val}` : 'FFmpeg 路径已恢复默认（ffmpeg）', 'ok');
   refreshAdmin();
 }
 
@@ -3029,7 +3039,7 @@ async function applyWebSkuSettings() {
   if (!webDraft) return;
   const d = webDraft;
   if (d.width < 320 || d.height < 240) {
-    showToast('网页扩展屏分辨率至少为 320×240', 'err');
+    showToast('网页副屏分辨率至少为 320×240', 'err');
     return;
   }
   if (d.edgeMode === 'custom' && (d.maxEdge < 640 || d.maxEdge > 3840)) {
@@ -3055,7 +3065,7 @@ async function applyWebSkuSettings() {
   if (!base || d.p2p !== base.p2p) body.p2p_relay_enabled = d.p2p;
   if (Object.keys(body).length === 0) {
     setWebDirty(false);
-    showToast('当前没有待应用的网页扩展屏设置变更', 'ok');
+    showToast('当前没有待应用的网页副屏设置变更', 'ok');
     return;
   }
   debugTrace('apply_web_sku', body);
@@ -3068,7 +3078,7 @@ async function applyWebSkuSettings() {
       renderWebSkuForm();
     }
     const v = r.data.video;
-    const txt = `网页扩展屏设置已生效：观看上限 ${r.data.max_web_viewers} 人 · ${v.web_width}×${v.web_height} · ${v.web_hidpi}x · ${v.web_fps}fps / ${v.web_bitrate_mbps}Mbps`;
+    const txt = `网页副屏设置已生效：观看上限 ${r.data.max_web_viewers} 人 · ${v.web_width}×${v.web_height} · ${v.web_hidpi}x · ${v.web_fps}fps / ${v.web_bitrate_mbps}Mbps`;
     showToast(txt, 'ok');
     if (msg) { msg.className = 'msg ok'; msg.textContent = txt; }
     refreshAdmin();
@@ -3092,7 +3102,7 @@ async function resetWebSkuSettings() {
       syncWebDraftFromServer({ video: r.data.video, settings: r.data });
       renderWebSkuForm();
     }
-    const txt = '网页扩展屏已重置为默认：观看上限 0（禁止观看）· 跟随 iPad · 1280×720 · 30fps / 16Mbps · 1x · P2P开';
+    const txt = '网页副屏已重置为默认：观看上限 0（禁止观看）· 跟随 iPad · 1280×720 · 30fps / 16Mbps · 1x · P2P开';
     showToast(txt, 'ok');
     if (msg) { msg.className = 'msg ok'; msg.textContent = txt; }
     refreshAdmin();
@@ -3421,38 +3431,56 @@ async function resetConfigYaml() {
   }
 }
 
-let lastVdRulesSig = '';
-let cachedDesktopWindows = [];
-let desktopWindowsLoadedOnce = false;
+let lastVdSig = '';
 
-function describeRuleTarget(target) {
-  if (!target || typeof target !== 'object') return '任意临时虚拟屏';
-  switch (target.kind) {
-    case 'any_virtual': return '任意临时虚拟屏';
-    case 'virtual_name': return `虚拟屏 · ${target.name || '-'}`;
-    case 'any_ipad': return '任意 iPad 扩展屏';
-    case 'device': return `指定 iPad · ${target.fingerprint || '-'}`;
-    case 'web_screen': return '网页独立屏';
-    case 'display': return `显示器 · ID ${target.display_id || '-'}`;
-    case 'main_display': return '电脑主屏幕';
-    default: return String(target.kind || '-');
+function buildViewerScreenOptions(screens, supportsIndep) {
+  const opts = [
+    { value: '', label: '跟随默认' },
+    { value: 'main', label: '电脑主屏幕' },
+  ];
+  const seen = new Set(['', 'main']);
+  for (const s of screens || []) {
+    if (!s || !s.id || seen.has(s.id)) continue;
+    if (s.kind === 'virtual') {
+      seen.add(s.id);
+      opts.push({ value: s.id, label: `虚拟屏 · ${s.name} (${s.width}×${s.height})` });
+    } else if (s.kind === 'ipad') {
+      seen.add(s.id);
+      opts.push({ value: s.id, label: `iPad · ${s.name}` });
+    } else if (s.kind === 'display') {
+      seen.add(s.id);
+      opts.push({ value: s.id, label: s.name || `显示器 ${s.display_id}` });
+    }
+  }
+  if (supportsIndep && !seen.has('independent')) {
+    opts.push({ value: 'independent', label: '独立网页副屏' });
+  }
+  return opts;
+}
+
+async function assignViewerScreen(viewerId, screenId) {
+  const r = await api('/api/admin/viewers/screen', {
+    method: 'POST',
+    body: JSON.stringify({ id: viewerId, screen_id: screenId || null }),
+  });
+  if (r.ok) {
+    const lbl = (r.data && r.data.screen_label) || '跟随默认';
+    showToast(`观众 #${viewerId} 已切换至：${lbl}`, 'ok');
+    refreshAdmin();
+  } else {
+    showToast((r.data && r.data.error) || '切换观众屏幕失败', 'err');
+    lastViewersSig = '';
+    refreshAdmin();
   }
 }
 
-function renderVirtualDisplaysAndRules(d) {
+function renderVirtualDisplays(d) {
   const caps = (d.host && d.host.capabilities) || {};
   const supportsVd = caps.virtual_display !== false;
-  const supportsRouting = caps.window_routing !== false;
-  const hint = document.getElementById('windowRoutingUnsupportedHint');
+  const hint = document.getElementById('vdUnsupportedHint');
   if (hint) {
-    if (!supportsVd && !supportsRouting) {
-      hint.textContent = '当前主机平台暂不支持独立虚拟屏与跨屏窗口归位。';
-      hint.classList.remove('hidden');
-    } else if (!supportsVd && supportsRouting) {
-      hint.textContent = '当前平台支持多屏窗口列表、一键挪窗与自动归位规则；独立虚拟屏创建仅 macOS 原生支持（Windows 可配合虚拟显示器驱动使用）。';
-      hint.classList.remove('hidden');
-    } else if (caps.accessibility_permission_required && !caps.accessibility_granted) {
-      hint.textContent = '未授予 macOS 辅助功能权限，可正常创建虚拟屏，但自动/手动挪动窗口需在系统设置中开启辅助功能授权。';
+    if (!supportsVd) {
+      hint.textContent = '当前主机平台暂不支持原生创建独立虚拟屏（仅 macOS 原生支持）。';
       hint.classList.remove('hidden');
     } else {
       hint.classList.add('hidden');
@@ -3462,17 +3490,9 @@ function renderVirtualDisplaysAndRules(d) {
   if (btnCreate) btnCreate.disabled = !supportsVd;
 
   const vds = Array.isArray(d.virtual_displays) ? d.virtual_displays : [];
-  const rules = Array.isArray(d.window_rules) ? d.window_rules : [];
-  const screens = Array.isArray(d.screens) ? d.screens : [];
-  const sig = JSON.stringify([vds, rules, screens.map(s => [s.id, s.display_id, s.name, s.kind])]);
-  if (sig === lastVdRulesSig) {
-    if (!desktopWindowsLoadedOnce && supportsRouting) {
-      desktopWindowsLoadedOnce = true;
-      refreshDesktopWindows(false);
-    }
-    return;
-  }
-  lastVdRulesSig = sig;
+  const sig = JSON.stringify(vds);
+  if (sig === lastVdSig) return;
+  lastVdSig = sig;
 
   const vdBadge = document.getElementById('vdCountBadge');
   if (vdBadge) {
@@ -3487,46 +3507,13 @@ function renderVirtualDisplaysAndRules(d) {
       vdBox.innerHTML = vds.map(v => `
         <div class="row" style="justify-content:space-between;padding:6px 8px;border:1px solid var(--border);border-radius:6px;margin-bottom:6px">
           <span><strong>${esc(v.name)}</strong> <span class="badge info">${v.width}×${v.height}</span> <span style="color:var(--muted)">ID ${v.display_id}</span></span>
-          <button class="danger" data-vd-id="${v.id}" onclick="removeVirtualDisplay(Number(this.dataset.vdId))">销毁</button>
+          <span class="row">
+            <button class="primary" data-vd-id="${v.id}" data-vd-w="${v.width}" data-vd-h="${v.height}" onclick="browseVirtualDisplay(Number(this.dataset.vdId), Number(this.dataset.vdW), Number(this.dataset.vdH))">浏览</button>
+            <button class="danger" data-vd-id="${v.id}" onclick="removeVirtualDisplay(Number(this.dataset.vdId))">销毁</button>
+          </span>
         </div>
       `).join('');
     }
-  }
-
-  const ruleBadge = document.getElementById('windowRuleCountBadge');
-  if (ruleBadge) ruleBadge.textContent = String(rules.length);
-  const rb = document.getElementById('windowRulesBody');
-  if (rb) {
-    if (!rules.length) {
-      rb.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">暂无自动规则，可在下方窗口列表中点「存为规则」快速生成</td></tr>';
-    } else {
-      rb.innerHTML = rules.map((r, idx) => {
-        const condParts = [];
-        if (r.app_name) condParts.push(`应用: ${r.app_name}`);
-        if (r.bundle_id) condParts.push(`ID: ${r.bundle_id}`);
-        if (r.title_contains) condParts.push(`标题含: ${r.title_contains}`);
-        const flBadge = r.floating_only ? ' <span class="badge warn">仅悬浮窗</span>' : '';
-        const layoutTxt = r.layout === 'fill_screen' ? '铺满屏幕' : '保持尺寸';
-        return `<tr>
-          <td><span class="badge ${r.enabled ? 'ok' : 'info'}">${r.enabled ? '启用' : '停用'}</span></td>
-          <td>${esc(condParts.join(' · ') || '-')}${flBadge}</td>
-          <td>${esc(describeRuleTarget(r.target))}</td>
-          <td>${layoutTxt}</td>
-          <td>
-            <span class="row">
-              <button data-rule-idx="${idx}" onclick="toggleWindowRule(Number(this.dataset.ruleIdx))">${r.enabled ? '停用' : '启用'}</button>
-              <button class="danger" data-rule-id="${esc(r.id)}" onclick="deleteWindowRule(this.dataset.ruleId)">删除</button>
-            </span>
-          </td>
-        </tr>`;
-      }).join('');
-    }
-  }
-
-  renderDesktopWindowsTable();
-  if (!desktopWindowsLoadedOnce && supportsRouting) {
-    desktopWindowsLoadedOnce = true;
-    refreshDesktopWindows(false);
   }
 }
 
@@ -3548,12 +3535,43 @@ async function createVirtualDisplay() {
     if (msg) { msg.className = 'msg ok'; msg.textContent = '临时虚拟屏已创建。'; }
     showToast('已创建临时虚拟屏', 'ok');
     await refreshAdmin();
-    refreshDesktopWindows(false);
   } else {
     const err = (r.data && r.data.error) || '创建虚拟屏失败';
     if (msg) { msg.className = 'msg err'; msg.textContent = err; }
     showToast(err, 'err');
   }
+}
+
+async function browseVirtualDisplay(id, width, height) {
+  const msg = document.getElementById('vdActionMsg');
+  const popupW = Math.min(Math.max(Math.round((width || 1280) * 0.72), 640), 1120);
+  const popupH = Math.min(Math.max(Math.round((height || 720) * 0.72) + 74, 420), 760);
+  const popup = window.open(
+    'about:blank',
+    `idis_vd_preview_${id}`,
+    `popup=yes,width=${popupW},height=${popupH},resizable=yes,scrollbars=no`
+  );
+  const r = await api('/api/admin/screens/browse', {
+    method: 'POST',
+    body: JSON.stringify({ screen_id: `vd:${id}` }),
+  });
+  if (!r.ok || !r.data || !r.data.viewer_port || !r.data.path) {
+    if (popup && !popup.closed) popup.close();
+    const err = (r.data && r.data.error) || '打开虚拟屏浏览窗口失败';
+    if (msg) { msg.className = 'msg err'; msg.textContent = err; }
+    showToast(err, 'err');
+    return;
+  }
+  const url = `${location.protocol}//${location.hostname}:${r.data.viewer_port}${r.data.path}`;
+  if (popup && !popup.closed) {
+    popup.location.href = url;
+    popup.focus();
+  } else {
+    window.open(url, '_blank');
+  }
+  if (msg) { msg.className = 'msg ok'; msg.textContent = `已打开虚拟屏「${r.data.screen_label || id}」网页副屏小窗。`; }
+  showToast(`已弹出「${r.data.screen_label || id}」预览小窗`, 'ok');
+  refreshAdmin();
 }
 
 async function removeVirtualDisplay(id) {
@@ -3566,194 +3584,8 @@ async function removeVirtualDisplay(id) {
     if (msg) { msg.className = 'msg ok'; msg.textContent = '临时虚拟屏已销毁。'; }
     showToast('已销毁临时虚拟屏', 'ok');
     await refreshAdmin();
-    refreshDesktopWindows(false);
   } else {
     const err = (r.data && r.data.error) || '销毁失败';
-    if (msg) { msg.className = 'msg err'; msg.textContent = err; }
-    showToast(err, 'err');
-  }
-}
-
-async function refreshDesktopWindows(showFeedback) {
-  const msg = document.getElementById('desktopWinMsg');
-  const r = await api('/api/admin/windows');
-  if (r.ok && r.data) {
-    cachedDesktopWindows = Array.isArray(r.data.windows) ? r.data.windows : [];
-    if (lastAdminState && Array.isArray(r.data.screens)) {
-      lastAdminState.screens = r.data.screens;
-    }
-    renderDesktopWindowsTable();
-    if (showFeedback) {
-      if (msg) { msg.className = 'msg ok'; msg.textContent = `已刷新，检测到 ${cachedDesktopWindows.length} 个窗口。`; }
-    }
-  } else if (showFeedback) {
-    const err = (r.data && r.data.error) || '读取窗口列表失败';
-    if (msg) { msg.className = 'msg err'; msg.textContent = err; }
-  }
-}
-
-function renderDesktopWindowsTable() {
-  const body = document.getElementById('desktopWindowsBody');
-  const badge = document.getElementById('desktopWinCountBadge');
-  if (!body) return;
-  const screens = (lastAdminState && Array.isArray(lastAdminState.screens)) ? lastAdminState.screens : [];
-  const screenById = new Map(screens.map(s => [s.display_id, s]));
-  const filterTxt = String((document.getElementById('windowFilterText') || {}).value || '').trim().toLowerCase();
-  const floatingOnly = Boolean((document.getElementById('windowFloatingOnlyFilter') || {}).checked);
-  const filtered = cachedDesktopWindows.filter(w => {
-    if (floatingOnly && !w.is_floating) return false;
-    if (!filterTxt) return true;
-    return String(w.app_name || '').toLowerCase().includes(filterTxt)
-      || String(w.title || '').toLowerCase().includes(filterTxt)
-      || String(w.bundle_id || '').toLowerCase().includes(filterTxt);
-  });
-  if (badge) badge.textContent = String(filtered.length);
-  if (!filtered.length) {
-    body.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">暂无匹配窗口，可点击「刷新窗口」</td></tr>';
-    return;
-  }
-  const defaultTarget = screens.find(s => s.kind === 'virtual')
-    || screens.find(s => s.kind === 'web')
-    || screens.find(s => s.kind === 'ipad')
-    || screens.find(s => !s.is_main)
-    || screens[0];
-  body.innerHTML = filtered.map((w, idx) => {
-    const curScreen = screenById.get(w.display_id);
-    const curLabel = curScreen ? curScreen.name : `屏幕 ${w.display_id}`;
-    const flBadge = w.is_floating ? ' <span class="badge warn">悬浮窗</span>' : '';
-    const titleSub = w.title ? `<div style="color:var(--muted);font-size:11px">${esc(w.title)}</div>` : '';
-    const opts = screens.map(s => {
-      const sel = (defaultTarget && s.display_id === defaultTarget.display_id) ? ' selected' : '';
-      return `<option value="${s.display_id}"${sel}>${esc(s.name)}</option>`;
-    }).join('');
-    return `<tr>
-      <td><strong>${esc(w.app_name || w.bundle_id || '未知应用')}</strong>${flBadge}<div style="color:var(--muted);font-size:11px">${w.width}×${w.height}</div>${titleSub}</td>
-      <td>${esc(curLabel)}</td>
-      <td><select id="winTargetSel_${idx}" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 6px;font-size:12px">${opts}</select></td>
-      <td><select id="winLayoutSel_${idx}" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 6px;font-size:12px"><option value="keep_size" selected>保持尺寸</option><option value="fill_screen">铺满屏幕</option></select></td>
-      <td>
-        <span class="row">
-          <button class="primary" data-wid="${w.window_id}" data-pid="${w.pid}" data-row="${idx}" onclick="moveDesktopWindowRow(Number(this.dataset.wid), Number(this.dataset.pid), Number(this.dataset.row))">挪过去</button>
-          <button data-wid="${w.window_id}" data-row="${idx}" onclick="saveRuleFromWindowRow(Number(this.dataset.wid), Number(this.dataset.row))">存为规则</button>
-        </span>
-      </td>
-    </tr>`;
-  }).join('');
-}
-
-async function moveDesktopWindowRow(windowId, pid, rowIdx) {
-  const msg = document.getElementById('desktopWinMsg');
-  const tSel = document.getElementById(`winTargetSel_${rowIdx}`);
-  const lSel = document.getElementById(`winLayoutSel_${rowIdx}`);
-  const targetDisplayId = Number(tSel && tSel.value);
-  const layout = (lSel && lSel.value) || 'keep_size';
-  if (!targetDisplayId) {
-    if (msg) { msg.className = 'msg err'; msg.textContent = '请先新建虚拟屏或选择目标屏幕。'; }
-    return;
-  }
-  const r = await api('/api/admin/windows/move', {
-    method: 'POST',
-    body: JSON.stringify({ window_id: windowId, pid, target_display_id: targetDisplayId, layout }),
-  });
-  if (r.ok) {
-    if (msg) { msg.className = 'msg ok'; msg.textContent = '窗口已挪动到目标屏幕。'; }
-    showToast('已挪动窗口', 'ok');
-    refreshDesktopWindows(false);
-  } else {
-    const err = (r.data && r.data.error) || '移动窗口失败';
-    if (msg) { msg.className = 'msg err'; msg.textContent = err; }
-    showToast(err, 'err');
-  }
-}
-
-async function saveRuleFromWindowRow(windowId, rowIdx) {
-  const msg = document.getElementById('windowRuleMsg');
-  const w = cachedDesktopWindows.find(item => item.window_id === windowId);
-  if (!w) return;
-  const screens = (lastAdminState && Array.isArray(lastAdminState.screens)) ? lastAdminState.screens : [];
-  const tSel = document.getElementById(`winTargetSel_${rowIdx}`);
-  const lSel = document.getElementById(`winLayoutSel_${rowIdx}`);
-  const targetDisplayId = Number(tSel && tSel.value);
-  const targetScreen = screens.find(s => s.display_id === targetDisplayId);
-  let target = { kind: 'any_virtual' };
-  if (targetScreen) {
-    if (targetScreen.kind === 'virtual') target = { kind: 'any_virtual' };
-    else if (targetScreen.kind === 'ipad' && targetScreen.device_fingerprint) target = { kind: 'device', fingerprint: targetScreen.device_fingerprint };
-    else if (targetScreen.kind === 'ipad') target = { kind: 'any_ipad' };
-    else if (targetScreen.kind === 'web') target = { kind: 'web_screen' };
-    else if (targetScreen.kind === 'display') target = { kind: 'display', display_id: targetScreen.display_id };
-    else if (targetScreen.is_main) target = { kind: 'main_display' };
-  }
-  const rule = {
-    id: '',
-    enabled: true,
-    app_name: w.app_name || '',
-    bundle_id: w.bundle_id || '',
-    title_contains: w.is_floating ? '' : (w.title || '').slice(0, 64),
-    floating_only: Boolean(w.is_floating),
-    target,
-    layout: (lSel && lSel.value) || 'keep_size',
-  };
-  const r = await api('/api/admin/window-rules/upsert', {
-    method: 'POST',
-    body: JSON.stringify(rule),
-  });
-  if (r.ok) {
-    if (msg) { msg.className = 'msg ok'; msg.textContent = '已保存自动归位规则并立即生效。'; }
-    showToast('已保存自动归位规则', 'ok');
-    await refreshAdmin();
-    refreshDesktopWindows(false);
-  } else {
-    const err = (r.data && r.data.error) || '保存规则失败';
-    if (msg) { msg.className = 'msg err'; msg.textContent = err; }
-    showToast(err, 'err');
-  }
-}
-
-async function toggleWindowRule(idx) {
-  const rules = (lastAdminState && Array.isArray(lastAdminState.window_rules)) ? lastAdminState.window_rules : [];
-  const rule = rules[idx];
-  if (!rule) return;
-  const r = await api('/api/admin/window-rules/upsert', {
-    method: 'POST',
-    body: JSON.stringify({ ...rule, enabled: !rule.enabled }),
-  });
-  if (r.ok) {
-    showToast(rule.enabled ? '规则已停用' : '规则已启用', 'ok');
-    refreshAdmin();
-  } else {
-    showToast((r.data && r.data.error) || '更新规则失败', 'err');
-  }
-}
-
-async function deleteWindowRule(id) {
-  const r = await api('/api/admin/window-rules/delete', {
-    method: 'POST',
-    body: JSON.stringify({ id }),
-  });
-  if (r.ok) {
-    showToast('已删除自动规则', 'ok');
-    refreshAdmin();
-  } else {
-    showToast((r.data && r.data.error) || '删除规则失败', 'err');
-  }
-}
-
-async function applyWindowRulesNow() {
-  const msg = document.getElementById('windowRuleMsg');
-  const r = await api('/api/admin/window-rules/apply', {
-    method: 'POST',
-    body: JSON.stringify({}),
-  });
-  if (r.ok && r.data && r.data.report) {
-    const rep = r.data.report;
-    const summary = `已执行：挪动 ${rep.moved} 个，跳过 ${rep.skipped} 个，失败 ${rep.failed} 个`
-      + (rep.errors && rep.errors.length ? `（${rep.errors[0]}）` : '');
-    if (msg) { msg.className = 'msg ' + (rep.failed > 0 ? 'err' : 'ok'); msg.textContent = summary; }
-    showToast(summary, rep.failed > 0 ? 'warn' : 'ok');
-    refreshDesktopWindows(false);
-  } else {
-    const err = (r.data && r.data.error) || '执行规则失败';
     if (msg) { msg.className = 'msg err'; msg.textContent = err; }
     showToast(err, 'err');
   }
@@ -3800,6 +3632,7 @@ function defaultGesturesDraft() {
     edge_zone_pct: 8,
     min_swipe_pct: 6,
     screenshot_dir: '',
+    move_cursor_on_hotkey: false,
     left_top_swipe_right: { kind: 'hotkey', keys: 'ctrl+left' },
     left_bottom_swipe_right: { kind: 'hotkey', keys: 'cmd+tab' },
     right_top_swipe_left: { kind: 'toggle_pause' },
@@ -3822,6 +3655,7 @@ function cloneGesturesConfig(g) {
     edge_zone_pct: Number(g.edge_zone_pct || base.edge_zone_pct),
     min_swipe_pct: Number(g.min_swipe_pct || base.min_swipe_pct),
     screenshot_dir: String(g.screenshot_dir || ''),
+    move_cursor_on_hotkey: Boolean(g.move_cursor_on_hotkey),
     left_top_swipe_right: copyAction(g.left_top_swipe_right, base.left_top_swipe_right),
     left_bottom_swipe_right: copyAction(g.left_bottom_swipe_right, base.left_bottom_swipe_right),
     right_top_swipe_left: copyAction(g.right_top_swipe_left, base.right_top_swipe_left),
@@ -3963,6 +3797,22 @@ function renderGesturesForm() {
     msBox.querySelectorAll('[data-gesture-ms]').forEach(btn => {
       btn.addEventListener('click', () => {
         gestureDraft.min_swipe_pct = Number(btn.dataset.gestureMs);
+        gestureFormDirty = true;
+        updateGestureDirtyUI();
+        renderGesturesForm();
+      });
+    });
+  }
+
+  const mcBox = document.getElementById('gestureMoveCursorChips');
+  if (mcBox) {
+    mcBox.innerHTML = [
+      { v: false, label: '保持原位' },
+      { v: true, label: '切到当前 iPad 屏' },
+    ].map(it => `<button type="button" class="sku-chip${Boolean(gestureDraft.move_cursor_on_hotkey) === it.v ? (it.v ? ' selected-ok' : ' selected') : ''}" data-gesture-mc="${it.v ? '1' : '0'}">${it.label}</button>`).join('');
+    mcBox.querySelectorAll('[data-gesture-mc]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        gestureDraft.move_cursor_on_hotkey = btn.dataset.gestureMc === '1';
         gestureFormDirty = true;
         updateGestureDirtyUI();
         renderGesturesForm();

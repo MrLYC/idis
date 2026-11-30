@@ -238,28 +238,25 @@ e: &e [*d,*d,*d,*d,*d,*d,*d,*d,*d]
         "trusted_devices > MAX_TRUSTED_DEVICES must be rejected"
     );
 
-    let rules_yaml = "\
+    let legacy_yaml = "\
 port_idle_close_secs: 999999999999
 window_rules:
   - id: \"rule-1\"
     app_name: \"ExistingApp\"
-  - id: \"\"
-    app_name: \"AutoNamedApp\"
 ";
-    let parsed = UserConfigFile::from_yaml_str(rules_yaml).unwrap();
+    let parsed = UserConfigFile::from_yaml_str(legacy_yaml).unwrap();
     assert_eq!(parsed.port_idle_close_secs, 86_400);
-    assert_eq!(parsed.window_rules.len(), 2, "empty rule id must NOT clobber existing rule-1");
     let rt_yaml = parsed.to_yaml_string().unwrap();
     let reparsed = UserConfigFile::from_yaml_str(&rt_yaml).unwrap();
     assert_eq!(parsed, reparsed, "normalized YAML config must be roundtrip-idempotent");
 
-    // 4. Quoted `&` / `*` in app/device names must NOT be falsely rejected as YAML anchors!
-    let quoted_ok = "window_rules:\n  - id: r1\n    app_name: \"R&D *Notes*\"\n";
+    // 4. Quoted `&` / `*` in device names must NOT be falsely rejected as YAML anchors!
+    let quoted_ok = "trusted_devices:\n  - fingerprint: fp:00112233445566778899aabb\n    name: \"R&D *iPad*\"\n";
     assert!(UserConfigFile::from_yaml_str(quoted_ok).is_ok());
 
     // 5. Seeded byte mutations (zero panic, fast)
     let base_yaml = UserConfigFile::default().to_yaml_string().unwrap().into_bytes();
-    let corpus = [base_yaml, rules_yaml.as_bytes().to_vec()];
+    let corpus = [base_yaml, legacy_yaml.as_bytes().to_vec()];
     for seed in fuzz_seeds(0xA104, 64) {
         let mut rng = FuzzRng::new(seed);
         for _ in 0..16 {

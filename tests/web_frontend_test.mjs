@@ -1220,7 +1220,6 @@ console.log('PASS [2/5]: viewer.html approval, 4001 non-reconnect, QuotaExceeded
       capabilities: {
         hidpi: true,
         virtual_display: true,
-        window_routing: true,
         screen_lock_detection: true,
         live_abr_quality: true,
         true_capture_pause: true,
@@ -1262,10 +1261,16 @@ console.log('PASS [2/5]: viewer.html approval, 4001 non-reconnect, QuotaExceeded
     sessions: [],
     pending_approvals: [],
     trusted_devices: [],
-    web_viewers: [],
-    screens: [],
-    virtual_displays: [],
-    window_rules: [],
+    web_viewers: [
+      { id: 42, peer: '192.168.1.50:55123', label: 'Safari', connected_secs: 15, target_screen: 'vd:1', screen_label: '虚拟屏 · 预览屏' },
+    ],
+    screens: [
+      { id: 'main', display_id: 1, name: '主屏幕', kind: 'main', width: 1728, height: 1117, virtual_id: null },
+      { id: 'vd:1', display_id: 234, name: '预览屏', kind: 'virtual', width: 1280, height: 720, virtual_id: 1 },
+    ],
+    virtual_displays: [
+      { id: 1, display_id: 234, name: '预览屏', width: 1280, height: 720, uptime_secs: 5 },
+    ],
     presets: [],
     builtin_presets: [],
     logs: [],
@@ -1321,6 +1326,12 @@ console.log('PASS [2/5]: viewer.html approval, 4001 non-reconnect, QuotaExceeded
     'gestureMinSwipeChips must render .selected highlight class'
   );
   assert.ok(
+    envPerm.elements.get('gestureMoveCursorChips').innerHTML.includes('sku-chip selected')
+      && envPerm.elements.get('gestureMoveCursorChips').innerHTML.includes('保持原位')
+      && envPerm.elements.get('gestureMoveCursorChips').innerHTML.includes('切到当前 iPad 屏'),
+    'gestureMoveCursorChips must render 保持原位 / 切到当前 iPad 屏 toggle with highlight'
+  );
+  assert.ok(
     envPerm.elements.get('gestureSlotsGrid').innerHTML.includes('gesture-quick-chip selected'),
     'gestureSlotsGrid must highlight matching hotkey quick chip with .selected'
   );
@@ -1328,6 +1339,25 @@ console.log('PASS [2/5]: viewer.html approval, 4001 non-reconnect, QuotaExceeded
     envPerm.elements.get('gestureSlotsGrid').innerHTML.includes('value="lock_host"')
       && envPerm.elements.get('gestureSlotsGrid').innerHTML.includes('value="close_web_sharing"'),
     'gestureSlotsGrid must expose lock_host and close_web_sharing gesture action options'
+  );
+
+  // Guard: 网页副屏 rename, window routing removal, virtual display Browse button, and per-viewer screen selector
+  assert.ok(!adminHtml.includes('网页扩展屏'), 'admin.html must use 网页副屏 instead of 网页扩展屏');
+  assert.ok(!adminHtml.includes('窗口归位'), 'admin.html must not contain removed 窗口归位 UI');
+  assert.ok(!viewerHtml.includes('网页扩展屏'), 'viewer.html must use 网页副屏 instead of 网页扩展屏');
+  assert.ok(
+    envPerm.elements.get('vdListBox').innerHTML.includes('data-vd-id="1"')
+      && envPerm.elements.get('vdListBox').innerHTML.includes('browseVirtualDisplay(')
+      && envPerm.elements.get('vdListBox').innerHTML.includes('浏览'),
+    'vdListBox must render a 浏览 button calling browseVirtualDisplay for each virtual display'
+  );
+  assert.ok(
+    envPerm.elements.get('viewersBody').innerHTML.includes('viewer-screen-select')
+      && envPerm.elements.get('viewersBody').innerHTML.includes('data-id="42"')
+      && envPerm.elements.get('viewersBody').innerHTML.includes('value="vd:1" selected')
+      && envPerm.elements.get('viewersBody').innerHTML.includes('跟随默认')
+      && typeof envPerm.ctx.assignViewerScreen === 'function',
+    'viewersBody must render per-viewer screen selector wired to assignViewerScreen'
   );
 }
 console.log('PASS [3/5]: admin.html pendingByAddr isolation, XSS escaping, unfocused badge & low_power toast');
@@ -1347,7 +1377,7 @@ console.log('PASS [3/5]: admin.html pendingByAddr isolation, XSS escaping, unfoc
       ping_timeout_secs: 20, idle_exit_secs: 300, trust_usb: false, require_usb_confirm: false,
       low_power: false, auto_accept: false, no_confirm: false, web_bind: '0.0.0.0:8787',
       web_width: 1280, web_height: 720, web_fps: 30, web_bitrate_mbps: 16, web_hidpi: 1,
-      web_max_pixel_edge: 0, qr: false, debug: false, all_intra: false, allow_ips: [], allow_fingerprints: [],
+      web_max_pixel_edge: 0, ffmpeg_path: '/opt/custom/bin/ffmpeg', qr: false, debug: false, all_intra: false, allow_ips: [], allow_fingerprints: [],
     },
     video: {
       width: 0, height: 0, fps: 30, bitrate_mbps: 16, hidpi: 1, integer_scale: false,
@@ -1358,6 +1388,7 @@ console.log('PASS [3/5]: admin.html pendingByAddr isolation, XSS escaping, unfoc
       allow_input: true, client_cursor: true, max_extended_screens: 2, max_web_viewers: 4,
       auto_max_in_flight: true, max_in_flight: 2, web_screen_mode: 'main', web_require_approval: true,
       lock_action_ipad: 'pause', lock_action_web: 'disconnect', lock_delay_secs: 10, low_power: false,
+      ffmpeg_path: '/opt/custom/bin/ffmpeg',
     },
   });
   assert.ok(cli.includes('--client-cursor'), `expected --client-cursor in: ${cli}`);
@@ -1365,6 +1396,8 @@ console.log('PASS [3/5]: admin.html pendingByAddr isolation, XSS escaping, unfoc
   assert.ok(cli.includes('--abr-sensitivity conservative'), `expected --abr-sensitivity conservative in: ${cli}`);
   assert.ok(cli.includes('--web-screen-mode main'), `expected --web-screen-mode main in: ${cli}`);
   assert.ok(cli.includes('--web-require-approval'), `expected --web-require-approval in: ${cli}`);
+  assert.ok(cli.includes('--ffmpeg-path /opt/custom/bin/ffmpeg'), `expected --ffmpeg-path in: ${cli}`);
+  assert.ok(typeof env.ctx.saveFfmpegPath === 'function' && env.elements.has('ffmpegPathInput'), 'admin.html must expose ffmpegPathInput and saveFfmpegPath');
 }
 console.log('PASS [4/5]: admin.html CLI builder emits all new feature flags cleanly');
 
@@ -1470,20 +1503,29 @@ console.log('PASS [4/5]: admin.html CLI builder emits all new feature flags clea
     !bridgeSrc.includes('CGSizeMake(197.0, 148.0)'),
     'macos/bridge.m must compute orientation-aware sizeInMillimeters instead of hardcoded landscape 197x148mm'
   );
-  // Guard: standalone ephemeral virtual display & AX window routing symbols must remain wired cleanly
+  // Guard: standalone ephemeral virtual display & topology resolution-drift protection must remain wired cleanly
   for (const sym of [
     'id_macos_virtual_display_create',
     'id_macos_virtual_display_destroy',
-    'id_macos_list_windows_json',
-    'id_macos_move_window',
-    '_AXUIElementGetWindow',
-    'AXManualAccessibility',
+    'productID:0x5B12u',
+    'id_mark_virtual_display_topology_change',
+    'id_in_virtual_display_topology_guard_window',
+    'id_reassert_active_virtual_displays_after_topology_change',
+    'id_macos_move_cursor_to_display',
+    'id_extra_flags_for_keycode',
+    'kCGEventFlagMaskSecondaryFn',
+    'kCGHIDEventTap',
+    'kCGEventFlagsChanged',
   ]) {
     assert.ok(
       bridgeSrc.includes(sym),
-      `macos/bridge.m missing required virtual display / AX window routing symbol: ${sym}`
+      `macos/bridge.m missing required virtual display / topology / hotkey symbol: ${sym}`
     );
   }
+  assert.ok(
+    !bridgeSrc.includes('id_macos_list_windows_json') && !bridgeSrc.includes('id_macos_move_window'),
+    'macos/bridge.m must not keep removed window-routing C bridge symbols'
+  );
   // Guard: no duplicate exported C bridge function definitions (`id_macos_*`)
   const cFuncCounts = new Map();
   for (const m of bridgeSrc.matchAll(/^(?:void|int32_t|uint32_t|void\s*\*)\s*\*?\s*(id_macos_\w+)\s*\(/gm)) {
@@ -1495,11 +1537,6 @@ console.log('PASS [4/5]: admin.html CLI builder emits all new feature flags clea
     dupCFuncs,
     [],
     `macos/bridge.m has duplicate exported C function definition(s): ${dupCFuncs.join(', ')}`
-  );
-  // Guard: JSON boolean fields in macos/bridge.m must box @YES/@NO (NOT C int `@(expr > 0)`)
-  assert.ok(
-    bridgeSrc.includes('@"is_floating": ((layer > 0) ? @YES : @NO)'),
-    'macos/bridge.m must emit true JSON booleans (@YES/@NO) for is_floating'
   );
   // Guard: sub-60fps VSync phase-slip helper & 8s IPPP keyframe cadence must remain intact
   assert.ok(

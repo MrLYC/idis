@@ -3809,63 +3809,19 @@ fn chaos_auth_rotation_dynamic_listener_low_power_preset_wifi_storm() {
 }
 
 #[test]
-fn chaos_standalone_virtual_display_window_routing_and_close_all_race() {
-    use idis::platform::{DesktopWindowInfo, WindowMoveLayout};
+fn chaos_standalone_virtual_display_browse_and_close_all_race() {
     use idis::session::MAX_STANDALONE_VIRTUAL_DISPLAYS;
-    use idis::user_config::{WindowRouteTarget, WindowRule};
 
     let _wd = DeadlockWatchdog::arm(
-        "chaos_standalone_virtual_display_window_routing_and_close_all_race",
+        "chaos_standalone_virtual_display_browse_and_close_all_race",
         Duration::from_secs(12),
     );
     for seed in fuzz_seeds(0xC4A0_5D03, 2) {
         let mut cfg = base_config();
         cfg.on_lock_delay_secs = 0;
+        cfg.max_web_viewers = 4;
         let mock = Arc::new(MockBackend::new());
-        *mock.mock_windows.lock().unwrap() = vec![
-            DesktopWindowInfo {
-                window_id: 101,
-                pid: 1001,
-                app_name: "Safari".into(),
-                bundle_id: "com.apple.Safari".into(),
-                title: "Docs".into(),
-                x: 100,
-                y: 100,
-                width: 900,
-                height: 600,
-                layer: 0,
-                is_floating: false,
-                display_id: 1,
-            },
-            DesktopWindowInfo {
-                window_id: 102,
-                pid: 1002,
-                app_name: "Notion".into(),
-                bundle_id: "notion.id".into(),
-                title: "Notes".into(),
-                x: 150,
-                y: 120,
-                width: 800,
-                height: 500,
-                layer: 3,
-                is_floating: true,
-                display_id: 1,
-            },
-            DesktopWindowInfo {
-                window_id: 103,
-                pid: 1003,
-                app_name: "Terminal".into(),
-                bundle_id: "com.apple.Terminal".into(),
-                title: "bash".into(),
-                x: 200,
-                y: 140,
-                width: 700,
-                height: 450,
-                layer: 0,
-                is_floating: false,
-                display_id: 1,
-            },
-        ];
+        mock.manual_frame_mode.store(true, Ordering::Release);
         let registry = Arc::new(SessionRegistry::new(cfg, mock.clone()));
         let barrier = Arc::new(std::sync::Barrier::new(4));
 
@@ -3896,7 +3852,7 @@ fn chaos_standalone_virtual_display_window_routing_and_close_all_race() {
             })
         };
 
-        // W1: Window rules & target screens storm
+        // W1: Per-viewer screen browse & reassignment storm
         let w1 = {
             let reg = registry.clone();
             let b = barrier.clone();
@@ -3904,45 +3860,43 @@ fn chaos_standalone_virtual_display_window_routing_and_close_all_race() {
                 let mut rng = FuzzRng::new(seed ^ 0xE5E5_F6F6_1717_2828);
                 b.wait();
                 for i in 0..80 {
-                    let rule_id = format!("r-{}", i % 3);
-                    if rng.chance(2, 3) {
-                        let target = match rng.next_usize(3) {
-                            0 => WindowRouteTarget::AnyVirtual,
-                            1 => WindowRouteTarget::VirtualName {
-                                name: "Work".to_string(),
-                            },
-                            _ => WindowRouteTarget::MainDisplay,
-                        };
-                        let _ = reg.upsert_window_rule(WindowRule {
-                            id: rule_id,
-                            enabled: true,
-                            app_name: if rng.next_bool() { "Notion".into() } else { "Safari".into() },
-                            bundle_id: String::new(),
-                            title_contains: String::new(),
-                            floating_only: rng.next_bool(),
-                            target,
-                            layout: if rng.next_bool() {
-                                WindowMoveLayout::FillScreen
-                            } else {
-                                WindowMoveLayout::KeepSize
-                            },
-                        });
-                    } else {
-                        let _ = reg.delete_window_rule(&rule_id);
-                    }
-                    let _ = reg.apply_window_rules_now();
-                    let _ = reg.tick_window_rules();
-                    let _ = reg.has_active_window_routing_work();
                     let targets = reg.list_target_screens();
                     let mut seen = std::collections::HashSet::new();
                     for t in &targets {
-                        assert!(seen.insert(t.display_id), "duplicate display_id in list_target_screens");
+                        assert!(
+                            seen.insert(t.display_id),
+                            "duplicate display_id in list_target_screens"
+                        );
+                    }
+                    let screen_choice = if let Some(vd) = reg.list_standalone_virtual_displays().first() {
+                        if rng.next_bool() {
+                            Some(format!("vd:{}", vd.id))
+                        } else {
+                            Some("main".to_string())
+                        }
+                    } else if rng.next_bool() {
+                        Some("main".to_string())
+                    } else {
+                        None
+                    };
+                    if let Ok(sub) = reg.subscribe_web_stream_for_screen(
+                        format!("127.0.0.1:{}", 41000 + i),
+                        Some(format!("chaos-v-{i}")),
+                        None,
+                        None,
+                        true,
+                        screen_choice.as_deref(),
+                        rng.next_bool(),
+                    ) {
+                        let _ = reg.set_web_viewer_target_screen(sub.id, Some("main"));
+                        let _ = reg.set_web_viewer_target_screen(sub.id, None);
+                        drop(sub);
                     }
                 }
             })
         };
 
-        // W2: Accessibility & Lock mutator + window reset
+        // W2: Lock state mutator
         let w2 = {
             let reg = registry.clone();
             let m = mock.clone();
@@ -3951,16 +3905,9 @@ fn chaos_standalone_virtual_display_window_routing_and_close_all_race() {
                 let mut rng = FuzzRng::new(seed ^ 0x3939_4A4A_5B5B_6C6C);
                 b.wait();
                 for _ in 0..80 {
-                    m.accessibility_granted
-                        .store(rng.next_bool(), Ordering::Release);
                     let locked = rng.next_bool();
                     m.screen_locked.store(locked, Ordering::Release);
                     reg.on_host_screen_lock_changed(locked);
-                    if let Ok(mut ws) = m.mock_windows.lock() {
-                        for win in ws.iter_mut() {
-                            win.display_id = 1;
-                        }
-                    }
                 }
             })
         };
@@ -3999,67 +3946,26 @@ fn chaos_standalone_virtual_display_window_routing_and_close_all_race() {
             mock.live_virtual_display_ids()
         );
 
-        // Golden post-storm routing recovery & lock/accessibility gate checks
-        for old_id in ["r-0", "r-1", "r-2"] {
-            let _ = registry.delete_window_rule(old_id);
-        }
+        // Golden post-storm recovery: create VD, browse it, verify no extra ghost VD, then destroy cleanly
         mock.screen_locked.store(false, Ordering::Release);
         registry.on_host_screen_lock_changed(false);
-        mock.accessibility_granted.store(true, Ordering::Release);
-        for w in mock.mock_windows.lock().unwrap().iter_mut() {
-            w.display_id = 1;
-        }
         let vd = registry
             .create_standalone_virtual_display("GoldenVD", 1280, 720)
             .unwrap();
         assert!(mock.live_virtual_display_ids().contains(&vd.display_id));
-        registry
-            .upsert_window_rule(WindowRule {
-                id: "golden-rule".into(),
-                enabled: true,
-                app_name: "Notion".into(),
-                bundle_id: String::new(),
-                title_contains: String::new(),
-                floating_only: true,
-                target: WindowRouteTarget::VirtualName {
-                    name: "GoldenVD".into(),
-                },
-                layout: WindowMoveLayout::FillScreen,
-            })
+        let sub = registry
+            .subscribe_web_stream_for_screen(
+                "127.0.0.1:49999".into(),
+                Some("golden-preview".into()),
+                None,
+                None,
+                true,
+                Some(&format!("vd:{}", vd.id)),
+                true,
+            )
             .unwrap();
-
-        // Locked host skips tick_window_rules cleanly
-        for w in mock.mock_windows.lock().unwrap().iter_mut() {
-            w.display_id = 1;
-        }
-        mock.screen_locked.store(true, Ordering::Release);
-        registry.on_host_screen_lock_changed(true);
-        let lock_rep = registry.tick_window_rules().unwrap();
-        assert_eq!(lock_rep.moved, 0);
-        assert_eq!(lock_rep.failed, 0);
-
-        // Missing accessibility fails cleanly
-        for w in mock.mock_windows.lock().unwrap().iter_mut() {
-            w.display_id = 1;
-        }
-        mock.screen_locked.store(false, Ordering::Release);
-        registry.on_host_screen_lock_changed(false);
-        mock.accessibility_granted.store(false, Ordering::Release);
-        let no_ax_rep = registry.apply_window_rules_now().unwrap();
-        assert_eq!(no_ax_rep.moved, 0);
-        assert!(no_ax_rep.failed >= 1);
-
-        // Restored accessibility routes floating Notion window onto GoldenVD at 1280x720
-        mock.accessibility_granted.store(true, Ordering::Release);
-        let ok_rep = registry.apply_window_rules_now().unwrap();
-        assert!(ok_rep.moved >= 1 && ok_rep.failed == 0);
-        {
-            let ws = mock.mock_windows.lock().unwrap();
-            let notion = ws.iter().find(|w| w.window_id == 102).unwrap();
-            assert_eq!(notion.display_id, vd.display_id);
-            assert_eq!(notion.width, 1280);
-            assert_eq!(notion.height, 720);
-        }
+        assert_eq!(mock.live_virtual_display_ids().len(), 1);
+        drop(sub);
 
         registry.close_all();
         assert!(registry.list_standalone_virtual_displays().is_empty());

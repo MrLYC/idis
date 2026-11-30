@@ -1,21 +1,59 @@
 use super::flow_control::{
-    broadcast_to_web_subscribers_tagged, stable_display_serial, ActiveCapture, WebAbrAccum,
-    WebStreamSubscription, WebSubscriberEntry,
+    broadcast_to_web_subscribers_tagged, send_frame_to_web_subscribers_for_target,
+    stable_display_serial, ActiveCapture, WebAbrAccum, WebStreamSubscription, WebSubscriberEntry,
 };
 use super::{SessionRegistry, SessionSnapshot, WebScreenSnapshot, WebViewerSnapshot};
 use crate::abr::{AbrController, AbrStatusSnapshot, AbrTargets, AbrWindowSample};
 use crate::config::{CaptureMode, WebScreenMode};
 use crate::platform::{
     bounded_frame_channel, clamp_pixel_dimensions, latest_frame_channel, CaptureParams,
-    RecvFrameError,
+    EncodedFrame, RecvFrameError,
 };
 use anyhow::{anyhow, Result};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
+
+/// Normalize a user/API target screen identifier into its canonical form (`None` = follow global default).
+pub fn normalize_target_screen_id(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("default") || s.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    if s.eq_ignore_ascii_case("main") {
+        return Some("main".to_string());
+    }
+    if s.eq_ignore_ascii_case("independent") || s.eq_ignore_ascii_case("web:independent") {
+        return Some("independent".to_string());
+    }
+    if let Some(rest) = s.strip_prefix("vd:").or_else(|| s.strip_prefix("virtual:")) {
+        if let Ok(id) = rest.trim().parse::<u64>() {
+            if id > 0 {
+                return Some(format!("vd:{id}"));
+            }
+        }
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("ipad:") {
+        let trimmed = rest.trim();
+        if !trimmed.is_empty() {
+            return Some(format!("ipad:{}", trimmed.to_ascii_lowercase()));
+        }
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix("display:") {
+        if let Ok(did) = rest.trim().parse::<u32>() {
+            if did > 0 {
+                return Some(format!("display:{did}"));
+            }
+        }
+        return None;
+    }
+    None
+}
 
 impl SessionRegistry {
     pub fn supports_hidpi(&self) -> bool {
@@ -312,12 +350,15 @@ impl SessionRegistry {
             self.bump_web_source_epoch();
             self.web_screen_mode.store(mode.as_u8(), Ordering::Release);
         }
-        let (has_viewers, has_ipad) = {
+        let (has_default_viewers, has_ipad) = {
             let map = self.sessions.lock().unwrap();
             let subs = self.web_subscribers.lock().unwrap();
-            (!subs.is_empty(), map.values().any(|s| s.capture.is_some()))
+            (
+                subs.iter().any(|s| s.target_screen.is_none()),
+                map.values().any(|s| s.capture.is_some()),
+            )
         };
-        let need_dedicated = has_viewers && (mode != WebScreenMode::FollowIpad || !has_ipad);
+        let need_dedicated = has_default_viewers && (mode != WebScreenMode::FollowIpad || !has_ipad);
         if need_dedicated {
             if let Err(e) = self.ensure_standalone_web_capture_locked() {
                 self.web_screen_mode
@@ -475,17 +516,278 @@ impl SessionRegistry {
         out
     }
 
+    pub fn describe_target_screen(&self, target: Option<&str>) -> String {
+        let Some(id) = target else {
+            return match self.web_screen_mode() {
+                WebScreenMode::Main => "跟随默认（电脑主屏幕）".to_string(),
+                WebScreenMode::Independent => "跟随默认（独立网页副屏）".to_string(),
+                WebScreenMode::FollowIpad => "跟随默认（跟随 iPad）".to_string(),
+            };
+        };
+        if id == "main" {
+            return "电脑主屏幕".to_string();
+        }
+        if id == "independent" {
+            return "独立网页副屏".to_string();
+        }
+        if let Some(rest) = id.strip_prefix("vd:") {
+            if let Ok(vd_id) = rest.parse::<u64>() {
+                if let Some(vd) = self
+                    .standalone_virtual_displays
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|v| v.id == vd_id)
+                {
+                    return format!("虚拟屏 · {}", vd.name);
+                }
+            }
+            return format!("虚拟屏 #{rest}");
+        }
+        if let Some(fp_lc) = id.strip_prefix("ipad:") {
+            if let Ok(map) = self.sessions.lock() {
+                if let Some(sess) = map.values().find(|s| {
+                    s.fingerprint
+                        .as_deref()
+                        .is_some_and(|fp| fp.eq_ignore_ascii_case(fp_lc))
+                        || s.handshake
+                            .as_ref()
+                            .is_some_and(|h| h.name.trim().eq_ignore_ascii_case(fp_lc))
+                }) {
+                    let name = sess
+                        .handshake
+                        .as_ref()
+                        .map(|h| h.name.trim())
+                        .filter(|n| !n.is_empty())
+                        .unwrap_or("iPad");
+                    return format!("iPad · {name}");
+                }
+            }
+            return "iPad 扩展屏".to_string();
+        }
+        if let Some(did_str) = id.strip_prefix("display:") {
+            return format!("显示器 #{did_str}");
+        }
+        id.to_string()
+    }
+
+    /// Validate a target screen ID for admin "浏览" popup creation and return `(canonical_id, label, width, height)`.
+    pub fn resolve_browse_screen(&self, raw: &str) -> Result<(String, String, u32, u32)> {
+        let canonical = normalize_target_screen_id(Some(raw))
+            .ok_or_else(|| anyhow!("无效的目标屏幕标识: {raw:?}"))?;
+        let vs = self.video_settings();
+        if canonical == "main" {
+            let main_id = self.backend.main_display_id();
+            let (_, _, w, h) = self
+                .backend
+                .display_bounds(main_id)
+                .filter(|(_, _, w, h)| *w >= 320 && *h >= 240)
+                .unwrap_or((0, 0, vs.web_width.max(1280), vs.web_height.max(720)));
+            return Ok((canonical, "电脑主屏幕".to_string(), w, h));
+        }
+        if canonical == "independent" {
+            if !self.supports_independent_web_screen() {
+                return Err(anyhow!("当前平台或模式不支持独立网页副屏"));
+            }
+            let (w, h) = self.resolve_web_dimensions(&vs);
+            return Ok((canonical, "独立网页副屏".to_string(), w, h));
+        }
+        if let Some(rest) = canonical.strip_prefix("vd:") {
+            let vd_id: u64 = rest
+                .parse()
+                .map_err(|_| anyhow!("无效的虚拟屏 ID: {raw:?}"))?;
+            let list = self.standalone_virtual_displays.lock().unwrap();
+            let vd = list
+                .iter()
+                .find(|v| v.id == vd_id)
+                .ok_or_else(|| anyhow!("虚拟屏 #{vd_id} 不存在或已销毁"))?;
+            return Ok((canonical, vd.name.clone(), vd.width, vd.height));
+        }
+        if let Some(fp_lc) = canonical.strip_prefix("ipad:") {
+            let map = self.sessions.lock().unwrap();
+            let sess = map
+                .values()
+                .find(|s| {
+                    s.capture.is_some()
+                        && (s
+                            .fingerprint
+                            .as_deref()
+                            .is_some_and(|fp| fp.eq_ignore_ascii_case(fp_lc))
+                            || s.handshake
+                                .as_ref()
+                                .is_some_and(|h| h.name.trim().eq_ignore_ascii_case(fp_lc)))
+                })
+                .ok_or_else(|| anyhow!("指定的 iPad 屏幕未在线"))?;
+            let name = sess
+                .handshake
+                .as_ref()
+                .map(|h| h.name.trim().to_string())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "iPad".to_string());
+            let (w, h) = sess
+                .capture
+                .as_ref()
+                .and_then(|c| c.actual_size.lock().ok().map(|g| *g))
+                .filter(|&(w, h)| w >= 320 && h >= 240)
+                .unwrap_or((1280, 960));
+            return Ok((canonical, name, w, h));
+        }
+        if let Some(rest) = canonical.strip_prefix("display:") {
+            let did: u32 = rest
+                .parse()
+                .map_err(|_| anyhow!("无效的显示器 ID: {raw:?}"))?;
+            let (_, _, w, h) = self
+                .backend
+                .display_bounds(did)
+                .ok_or_else(|| anyhow!("显示器 #{did} 不存在"))?;
+            return Ok((canonical, format!("显示器 #{did}"), w, h));
+        }
+        Err(anyhow!("不支持的屏幕标识: {raw:?}"))
+    }
+
     pub fn list_web_viewers(&self) -> Vec<WebViewerSnapshot> {
-        let subs = self.web_subscribers.lock().unwrap();
-        subs.iter()
-            .map(|s| WebViewerSnapshot {
-                id: s.id,
-                peer: s.peer.clone(),
-                fingerprint: s.fingerprint.clone(),
-                label: s.label.clone(),
-                connected_secs: s.connected_at.elapsed().as_secs(),
+        let raw: Vec<_> = {
+            let subs = self.web_subscribers.lock().unwrap();
+            subs.iter()
+                .map(|s| {
+                    (
+                        s.id,
+                        s.peer.clone(),
+                        s.fingerprint.clone(),
+                        s.label.clone(),
+                        s.connected_at.elapsed().as_secs(),
+                        s.target_screen.clone(),
+                    )
+                })
+                .collect()
+        };
+        raw.into_iter()
+            .map(|(id, peer, fingerprint, label, connected_secs, target_screen)| {
+                let screen_label = self.describe_target_screen(target_screen.as_deref());
+                WebViewerSnapshot {
+                    id,
+                    peer,
+                    fingerprint,
+                    label,
+                    connected_secs,
+                    target_screen,
+                    screen_label,
+                }
             })
             .collect()
+    }
+
+    /// Reassign an active Web viewer to watch a specific screen (`None` = follow global default).
+    pub fn set_web_viewer_target_screen(
+        &self,
+        viewer_id: u64,
+        raw_target: Option<&str>,
+    ) -> Result<Option<String>> {
+        let target = normalize_target_screen_id(raw_target);
+        if let Some(ref tid) = target {
+            let _ = self.resolve_browse_screen(tid)?;
+        }
+        let (found, prev_target, waker) = {
+            let mut subs = self.web_subscribers.lock().unwrap();
+            if let Some(entry) = subs.iter_mut().find(|s| s.id == viewer_id) {
+                let prev = entry.target_screen.clone();
+                if prev == target {
+                    return Ok(target);
+                }
+                entry.target_screen = target.clone();
+                entry.screen_epoch.fetch_add(1, Ordering::AcqRel);
+                entry.tx.clear_pending();
+                (true, prev, Some(entry.tx.waker()))
+            } else {
+                (false, None, None)
+            }
+        };
+        if !found {
+            return Err(anyhow!("网页观众 #{viewer_id} 不存在或已断开"));
+        }
+        let start_res = if let Some(ref tid) = target {
+            if !tid.starts_with("ipad:") {
+                self.ensure_custom_web_capture(tid)
+            } else {
+                Ok(())
+            }
+        } else {
+            self.ensure_standalone_web_capture()
+        };
+        if let Err(e) = start_res {
+            let mut subs = self.web_subscribers.lock().unwrap();
+            if let Some(entry) = subs.iter_mut().find(|s| s.id == viewer_id) {
+                entry.target_screen = prev_target;
+                entry.screen_epoch.fetch_add(1, Ordering::AcqRel);
+                entry.tx.clear_pending();
+            }
+            drop(subs);
+            self.stop_standalone_web_capture_if_no_viewers();
+            self.sync_capture_pause_states();
+            return Err(e);
+        }
+        self.stop_standalone_web_capture_if_no_viewers();
+        self.sync_capture_pause_states();
+        self.request_active_keyframes();
+        if let Some(w) = waker {
+            w.wake();
+        }
+        info!(
+            "Web viewer #{viewer_id} target screen switched -> {}",
+            target.as_deref().unwrap_or("default")
+        );
+        Ok(target)
+    }
+
+    pub fn cached_custom_web_idr_frame(&self, screen_id: &str) -> Option<(u32, Arc<EncodedFrame>)> {
+        if self.is_host_lock_paused_web() || self.is_web_lock_disconnect_blocking() {
+            return None;
+        }
+        self.custom_web_last_frames
+            .lock()
+            .ok()
+            .and_then(|g| g.get(screen_id).cloned())
+    }
+
+    pub(super) fn on_standalone_virtual_display_removed(&self, vd_id: u64) {
+        let key = format!("vd:{vd_id}");
+        let cap_opt = {
+            let mut custom = self.custom_web_captures.lock().unwrap();
+            custom.remove(&key)
+        };
+        if let Ok(mut lf) = self.custom_web_last_frames.lock() {
+            lf.remove(&key);
+        }
+        if let Some(mut cap) = cap_opt {
+            info!("Stopping on-demand capture for destroyed virtual display '{key}'");
+            cap.shutdown();
+        }
+        let mut need_default_standalone = false;
+        let mut wakers = Vec::new();
+        {
+            let mut subs = self.web_subscribers.lock().unwrap();
+            subs.retain_mut(|s| {
+                if s.target_screen.as_deref() == Some(key.as_str()) {
+                    if s.is_preview_only {
+                        s.kick();
+                        return false;
+                    }
+                    s.target_screen = None;
+                    s.screen_epoch.fetch_add(1, Ordering::AcqRel);
+                    s.tx.clear_pending();
+                    wakers.push(s.tx.waker());
+                    need_default_standalone = true;
+                }
+                true
+            });
+        }
+        if need_default_standalone {
+            let _ = self.ensure_standalone_web_capture();
+        }
+        self.sync_capture_pause_states();
+        for w in wakers {
+            w.wake();
+        }
     }
 
     /// Register an optional lock-free callback invoked when this viewer is kicked, allowing
@@ -614,21 +916,372 @@ impl SessionRegistry {
     }
 
     pub(super) fn stop_standalone_web_capture_if_no_viewers(&self) {
-        let cap_opt = {
+        let (cap_opt, unused_custom) = {
             let mut cap = self.standalone_web_capture.lock().unwrap();
+            let mut custom = self.custom_web_captures.lock().unwrap();
             let subs = self.web_subscribers.lock().unwrap();
-            if subs.is_empty() {
+            let has_default = subs.iter().any(|s| s.target_screen.is_none());
+            let standalone_dead = if !has_default {
                 if let Ok(mut g) = self.standalone_web_resume_after.lock() {
                     *g = None;
                 }
                 cap.take()
             } else {
                 None
+            };
+            let dead_keys: Vec<String> = custom
+                .keys()
+                .filter(|k| !subs.iter().any(|s| s.target_screen.as_deref() == Some(k.as_str())))
+                .cloned()
+                .collect();
+            let mut dead_caps = Vec::with_capacity(dead_keys.len());
+            for k in &dead_keys {
+                if let Some(c) = custom.remove(k) {
+                    dead_caps.push((k.clone(), c));
+                }
             }
+            if !dead_keys.is_empty() {
+                if let Ok(mut lf) = self.custom_web_last_frames.lock() {
+                    for k in &dead_keys {
+                        lf.remove(k);
+                    }
+                }
+            }
+            (standalone_dead, dead_caps)
         };
         if let Some(mut c) = cap_opt {
             c.shutdown();
         }
+        for (screen_id, mut c) in unused_custom {
+            info!("Stopping unused on-demand Web capture for screen '{screen_id}'");
+            c.shutdown();
+        }
+    }
+
+    pub(super) fn ensure_custom_web_capture(&self, screen_id: &str) -> Result<()> {
+        let _mode_guard = self.web_mode_lock.lock().unwrap();
+        if self.is_web_lock_disconnect_blocking()
+            || self.web_lock_disconnecting.load(Ordering::Acquire)
+            || self.is_host_lock_paused_web()
+            || self.is_low_power()
+        {
+            return Ok(());
+        }
+        {
+            let custom = self.custom_web_captures.lock().unwrap();
+            if custom.contains_key(screen_id) {
+                return Ok(());
+            }
+            let subs = self.web_subscribers.lock().unwrap();
+            let max_web = self.max_web_viewers();
+            if !subs.iter().any(|s| {
+                s.target_screen.as_deref() == Some(screen_id) && (s.is_preview_only || max_web > 0)
+            }) {
+                return Ok(());
+            }
+        }
+        let vs = self.video_settings();
+        let fps = vs.web_fps.max(1);
+        let web_edge = Self::effective_web_max_pixel_edge(&vs);
+        let (capture_mode, display_id, w, h, hidpi, client_name, display_serial) =
+            if screen_id == "main" {
+                let (rw, rh) = self.resolve_web_dimensions(&vs);
+                (
+                    CaptureMode::Main,
+                    0u32,
+                    rw,
+                    rh,
+                    1u32,
+                    "Web Main Display".to_string(),
+                    0u32,
+                )
+            } else if screen_id == "independent" {
+                if !self.supports_independent_web_screen() {
+                    return Err(anyhow!("当前平台或模式不支持独立网页副屏"));
+                }
+                let max_ext = self.max_extended_screens();
+                let auth_sessions = self
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .filter(|s| s.authorized)
+                    .count();
+                if max_ext > 0 && (auth_sessions + 1) > max_ext {
+                    return Err(anyhow!(
+                        "扩展屏数量已达上限（{max_ext}，当前已有 {auth_sessions} 块设备扩展屏）"
+                    ));
+                }
+                let (rw, rh) = self.resolve_web_dimensions(&vs);
+                let eff_hidpi = if self.backend.supports_hidpi() {
+                    vs.web_hidpi.max(1)
+                } else {
+                    1
+                };
+                (
+                    CaptureMode::Extend,
+                    self.config.display_id,
+                    rw,
+                    rh,
+                    eff_hidpi,
+                    "Web Viewer Independent".to_string(),
+                    stable_display_serial("idis-web-custom-independent"),
+                )
+            } else if let Some(rest) = screen_id.strip_prefix("vd:") {
+                let vd_id: u64 = rest
+                    .parse()
+                    .map_err(|_| anyhow!("无效的虚拟屏标识: {screen_id}"))?;
+                let (did, vw, vh, vname) = {
+                    let list = self.standalone_virtual_displays.lock().unwrap();
+                    let vd = list
+                        .iter()
+                        .find(|v| v.id == vd_id)
+                        .ok_or_else(|| anyhow!("虚拟屏 #{vd_id} 不存在或已销毁"))?;
+                    (vd.display_id, vd.width, vd.height, vd.name.clone())
+                };
+                (
+                    CaptureMode::Mirror,
+                    did,
+                    vw,
+                    vh,
+                    1u32,
+                    format!("Web Virtual ({vname})"),
+                    0u32,
+                )
+            } else if let Some(rest) = screen_id.strip_prefix("display:") {
+                let did: u32 = rest
+                    .parse()
+                    .map_err(|_| anyhow!("无效的显示器标识: {screen_id}"))?;
+                let (_, _, dw, dh) = self
+                    .backend
+                    .display_bounds(did)
+                    .ok_or_else(|| anyhow!("显示器 #{did} 不存在"))?;
+                (
+                    CaptureMode::Mirror,
+                    did,
+                    dw.max(320),
+                    dh.max(240),
+                    1u32,
+                    format!("Web Display #{did}"),
+                    0u32,
+                )
+            } else {
+                return Err(anyhow!("不支持自定义采集的目标屏幕: {screen_id}"));
+            };
+
+        info!(
+            "Starting on-demand Web capture for screen '{screen_id}' (mode={capture_mode:?}, display_id={display_id}, {w}x{h} @ {fps}fps, {}Mbps)",
+            vs.web_bitrate_mbps
+        );
+        let (mut cap_handle, frame_rx) = match self.backend.start_capture(&CaptureParams {
+            mode: capture_mode,
+            display_id,
+            capture_rect: None,
+            width: w,
+            height: h,
+            hidpi,
+            max_pixel_edge: web_edge,
+            fps,
+            bitrate_mbps: vs.web_bitrate_mbps,
+            all_intra: self.config.all_intra,
+            encoder: self.config.encoder.clone(),
+            ffmpeg_path: self.ffmpeg_path(),
+            show_cursor: true,
+            client_name,
+            display_serial,
+        }) {
+            Ok(v) => {
+                self.clear_capture_error();
+                v
+            }
+            Err(e) => {
+                self.record_capture_error("web", &e);
+                return Err(e);
+            }
+        };
+        if self.is_low_power() {
+            let _ = cap_handle.set_low_power(true);
+        }
+
+        let cap_id = self.next_capture_id.fetch_add(1, Ordering::Relaxed);
+        let shared_handle = Arc::new(Mutex::new(cap_handle));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let init_pix = clamp_pixel_dimensions(w * hidpi.max(1), h * hidpi.max(1), web_edge);
+        let actual_size = Arc::new(Mutex::new(init_pix));
+        let abr_status = Arc::new(Mutex::new(AbrStatusSnapshot {
+            enabled: false,
+            tier: 0,
+            scale_pct: 100,
+            target_fps: fps,
+            target_bitrate_mbps: vs.web_bitrate_mbps,
+            rtt_ms: None,
+            unfocused_fps_halved: false,
+        }));
+        let stop_v = stop_flag.clone();
+        let subs_v = self.web_subscribers.clone();
+        let custom_caps_v = self.custom_web_captures.clone();
+        let custom_last_v = self.custom_web_last_frames.clone();
+        let size_v = actual_size.clone();
+        let host_lock_paused_web_v = self.host_lock_paused_web.clone();
+        let web_lock_disconnecting_v = self.web_lock_disconnecting.clone();
+        let hdl_v = shared_handle.clone();
+        let all_intra_v = self.config.all_intra;
+        let screen_id_v = screen_id.to_string();
+        let stream_thread = thread::spawn(move || {
+            let mut last_logged_size = (0u32, 0u32);
+            let mut unexpected_disconnect = false;
+            let mut awaiting_idr = true;
+            let mut last_kf_req = Instant::now() - Duration::from_secs(1);
+            while !stop_v.load(Ordering::SeqCst) {
+                match frame_rx.recv_timeout_shared(Duration::from_millis(200)) {
+                    Ok((_seq, frame, ov)) => {
+                        if stop_v.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if ov > 0 && !all_intra_v {
+                            let got_fresh_idr = frame.is_keyframe
+                                && crate::protocol::annexb::is_self_contained_idr(&frame.annex_b);
+                            if !got_fresh_idr {
+                                awaiting_idr = true;
+                                if last_kf_req.elapsed() >= Duration::from_millis(250) {
+                                    last_kf_req = Instant::now();
+                                    if let Ok(hdl) = hdl_v.try_lock() {
+                                        hdl.request_keyframe();
+                                    }
+                                }
+                            }
+                        }
+                        if host_lock_paused_web_v.load(Ordering::Acquire)
+                            || web_lock_disconnecting_v.load(Ordering::Acquire)
+                        {
+                            awaiting_idr = true;
+                            continue;
+                        }
+                        if all_intra_v {
+                            if !frame.is_keyframe
+                                || !crate::protocol::annexb::is_self_contained_idr(&frame.annex_b)
+                            {
+                                continue;
+                            }
+                        } else if frame.is_keyframe {
+                            if !crate::protocol::annexb::is_self_contained_idr(&frame.annex_b) {
+                                awaiting_idr = true;
+                                continue;
+                            }
+                            awaiting_idr = false;
+                        } else if awaiting_idr {
+                            if last_kf_req.elapsed() >= Duration::from_millis(250) {
+                                last_kf_req = Instant::now();
+                                if let Ok(hdl) = hdl_v.try_lock() {
+                                    hdl.request_keyframe();
+                                }
+                            }
+                            continue;
+                        }
+                        if (frame.width, frame.height) != last_logged_size {
+                            last_logged_size = (frame.width, frame.height);
+                            if let Ok(mut g) = size_v.lock() {
+                                *g = last_logged_size;
+                            }
+                            info!(
+                                "[web-screen:{screen_id_v}] Active video stream pixel resolution: {}x{}",
+                                frame.width, frame.height
+                            );
+                        }
+                        if frame.is_keyframe {
+                            if let Ok(mut lf) = custom_last_v.lock() {
+                                lf.insert(screen_id_v.clone(), (fps, frame.clone()));
+                            }
+                        }
+                        send_frame_to_web_subscribers_for_target(&subs_v, &screen_id_v, frame);
+                    }
+                    Err(RecvFrameError::Timeout) => {
+                        if stop_v.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let has_visible = subs_v.lock().ok().is_some_and(|s| {
+                            s.iter().any(|e| {
+                                e.target_screen.as_deref() == Some(screen_id_v.as_str())
+                                    && e.visible.load(Ordering::Acquire)
+                            })
+                        });
+                        if !all_intra_v
+                            && awaiting_idr
+                            && has_visible
+                            && !host_lock_paused_web_v.load(Ordering::Acquire)
+                            && !web_lock_disconnecting_v.load(Ordering::Acquire)
+                            && last_kf_req.elapsed() >= Duration::from_millis(500)
+                        {
+                            last_kf_req = Instant::now();
+                            if let Ok(hdl) = hdl_v.try_lock() {
+                                hdl.request_keyframe();
+                            }
+                        }
+                    }
+                    Err(RecvFrameError::Disconnected) => {
+                        if !stop_v.load(Ordering::SeqCst) {
+                            unexpected_disconnect = true;
+                        }
+                        break;
+                    }
+                }
+            }
+            if unexpected_disconnect {
+                warn!("[web-screen:{screen_id_v}] Capture backend terminated unexpectedly");
+                if let Ok(mut lf) = custom_last_v.lock() {
+                    lf.remove(&screen_id_v);
+                }
+                let sid_cleanup = screen_id_v.clone();
+                thread::spawn(move || {
+                    let dead = {
+                        let mut guard = custom_caps_v.lock().unwrap();
+                        if guard.get(&sid_cleanup).map(|c| c.id) == Some(cap_id) {
+                            guard.remove(&sid_cleanup)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(mut c) = dead {
+                        c.shutdown();
+                    }
+                });
+            }
+        });
+        let new_cap = ActiveCapture {
+            id: cap_id,
+            handle: shared_handle,
+            stop_flag,
+            actual_size,
+            abr_status,
+            stream_thread: Some(stream_thread),
+            cursor_thread: None,
+        };
+        let orphan = {
+            let mut custom = self.custom_web_captures.lock().unwrap();
+            let subs = self.web_subscribers.lock().unwrap();
+            let max_web = self.max_web_viewers();
+            let still_needed = !custom.contains_key(screen_id)
+                && subs.iter().any(|s| {
+                    s.target_screen.as_deref() == Some(screen_id)
+                        && (s.is_preview_only || max_web > 0)
+                })
+                && !self.is_low_power()
+                && !self.is_web_lock_disconnect_blocking()
+                && !self.web_lock_disconnecting.load(Ordering::Acquire)
+                && !self.is_host_lock_paused_web();
+            if still_needed {
+                custom.insert(screen_id.to_string(), new_cap);
+                None
+            } else {
+                Some(new_cap)
+            }
+        };
+        if let Some(mut cap) = orphan {
+            cap.shutdown();
+        } else {
+            self.sync_capture_pause_states();
+        }
+        Ok(())
     }
 
     pub(super) fn ensure_standalone_web_capture(&self) -> Result<()> {
@@ -656,7 +1309,8 @@ impl SessionRegistry {
             }
             let map = self.sessions.lock().unwrap();
             let subs = self.web_subscribers.lock().unwrap();
-            if subs.is_empty()
+            let has_default_subs = subs.iter().any(|s| s.target_screen.is_none());
+            if !has_default_subs
                 || (screen_mode == WebScreenMode::FollowIpad
                     && map.values().any(|s| s.capture.is_some()))
             {
@@ -717,7 +1371,7 @@ impl SessionRegistry {
             bitrate_mbps: vs.web_bitrate_mbps,
             all_intra: self.config.all_intra,
             encoder: self.config.encoder.clone(),
-            ffmpeg_path: self.config.ffmpeg_path.clone(),
+            ffmpeg_path: self.ffmpeg_path(),
             show_cursor: true,
             client_name: if watch_main {
                 "Web Main Display".to_string()
@@ -1048,7 +1702,7 @@ impl SessionRegistry {
                 max_ext == 0 || (auth_sessions + 1) <= max_ext
             };
             let still_needed = standalone_guard.is_none()
-                && !subs.is_empty()
+                && subs.iter().any(|s| s.target_screen.is_none())
                 && within_quota
                 && self.max_web_viewers() > 0
                 && !self.is_low_power()
@@ -1125,18 +1779,49 @@ impl SessionRegistry {
         label: Option<String>,
         is_admin: bool,
     ) -> Result<WebStreamSubscription> {
+        self.subscribe_web_stream_for_screen(
+            peer,
+            session_tag,
+            fingerprint,
+            label,
+            is_admin,
+            None,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn subscribe_web_stream_for_screen(
+        &self,
+        peer: String,
+        session_tag: Option<String>,
+        fingerprint: Option<String>,
+        label: Option<String>,
+        is_admin: bool,
+        raw_target_screen: Option<&str>,
+        is_preview_only: bool,
+    ) -> Result<WebStreamSubscription> {
         self.record_external_activity();
         self.refresh_host_lock_state_now(true);
         if self.is_web_lock_disconnect_admit_blocked() {
             return Err(anyhow!("host screen is locked (on_lock_web=disconnect)"));
         }
-        let max_viewers = self.max_web_viewers();
-        if max_viewers == 0 {
-            return Err(anyhow!(
-                "网页观看已关闭（当前网页观看上限为 0，请在管理后台「网页扩展屏配置」调大观看上限）"
-            ));
+        const PINNED_SCREEN_EPOCH_BASE: u64 = 1u64 << 62;
+        const MAX_PREVIEW_POPUPS: usize = 8;
+        if !is_preview_only {
+            let max_viewers = self.max_web_viewers();
+            if max_viewers == 0 {
+                return Err(anyhow!(
+                    "网页观看已关闭（当前网页观看上限为 0，请在管理后台「网页副屏配置」调大观看上限）"
+                ));
+            }
+        }
+        let target_screen = normalize_target_screen_id(raw_target_screen);
+        if let Some(ref tid) = target_screen {
+            let _ = self.resolve_browse_screen(tid)?;
         }
         let sub_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        let screen_epoch = Arc::new(AtomicU64::new(PINNED_SCREEN_EPOCH_BASE));
         // Use an 8-frame bounded consecutive FIFO in IPPP mode so transient Wi-Fi TCP write
         // micro-stalls (>33ms) never overwrite in-flight P-frames or trigger 300-1000ms IDR storms.
         let (tx, rx) = if self.config.all_intra {
@@ -1154,70 +1839,87 @@ impl SessionRegistry {
             if self.is_web_lock_disconnect_admit_blocked() {
                 return Err(anyhow!("host screen is locked (on_lock_web=disconnect)"));
             }
-            let max_viewers = self.max_web_viewers();
-            if max_viewers == 0 || self.is_low_power() {
+            if self.is_low_power() {
                 return Err(anyhow!(
-                    "网页观看已关闭（当前网页观看上限为 0，请在管理后台「网页扩展屏配置」调大观看上限）"
+                    "网页观看已关闭（当前处于低电量模式，请退出低电量模式后再试）"
                 ));
             }
-            if subs.len() >= max_viewers {
-                // If the same authenticated browser session is reconnecting/switching tabs before
-                // its previous WebSocket finishes tearing down, replace that stale viewer cleanly
-                // instead of rejecting the user's own reconnect with HTTP 429.
-                let same_idx = if let Some(ref tag) = session_tag {
-                    subs.iter()
-                        .position(|s| s.session_tag.as_deref() == Some(tag.as_str()))
-                } else {
-                    let parse_peer_ip = |p: &str| -> Option<IpAddr> {
-                        p.parse::<SocketAddr>()
-                            .map(|sa| sa.ip())
-                            .ok()
-                            .or_else(|| {
-                                p.rsplit_once(':')
-                                    .map(|(ip, _)| ip.trim_matches(['[', ']']))
-                                    .unwrap_or(p)
-                                    .parse::<IpAddr>()
-                                    .ok()
-                            })
+            if is_preview_only {
+                let preview_count = subs.iter().filter(|s| s.is_preview_only).count();
+                if preview_count >= MAX_PREVIEW_POPUPS {
+                    return Err(anyhow!("虚拟屏浏览弹窗已达上限（{MAX_PREVIEW_POPUPS}）"));
+                }
+            } else {
+                let max_viewers = self.max_web_viewers();
+                if max_viewers == 0 {
+                    return Err(anyhow!(
+                        "网页观看已关闭（当前网页观看上限为 0，请在管理后台「网页副屏配置」调大观看上限）"
+                    ));
+                }
+                let regular_count = subs.iter().filter(|s| !s.is_preview_only).count();
+                if regular_count >= max_viewers {
+                    // If the same authenticated browser session is reconnecting/switching tabs before
+                    // its previous WebSocket finishes tearing down, replace that stale viewer cleanly
+                    // instead of rejecting the user's own reconnect with HTTP 429.
+                    let same_idx = if let Some(ref tag) = session_tag {
+                        subs.iter()
+                            .position(|s| !s.is_preview_only && s.session_tag.as_deref() == Some(tag.as_str()))
+                    } else {
+                        let parse_peer_ip = |p: &str| -> Option<IpAddr> {
+                            p.parse::<SocketAddr>()
+                                .map(|sa| sa.ip())
+                                .ok()
+                                .or_else(|| {
+                                    p.rsplit_once(':')
+                                        .map(|(ip, _)| ip.trim_matches(['[', ']']))
+                                        .unwrap_or(p)
+                                        .parse::<IpAddr>()
+                                        .ok()
+                                })
+                        };
+                        let peer_ip_opt = parse_peer_ip(&peer);
+                        let peer_raw = peer.rsplit_once(':').map(|(ip, _)| ip).unwrap_or(&peer);
+                        subs.iter().position(|s| {
+                            if s.is_preview_only || s.session_tag.is_some() {
+                                return false;
+                            }
+                            if let (Some(a), Some(b)) = (peer_ip_opt, parse_peer_ip(&s.peer)) {
+                                a == b || (a.is_loopback() && b.is_loopback())
+                            } else {
+                                s.peer.rsplit_once(':').map(|(ip, _)| ip).unwrap_or(&s.peer) == peer_raw
+                            }
+                        })
                     };
-                    let peer_ip_opt = parse_peer_ip(&peer);
-                    let peer_raw = peer.rsplit_once(':').map(|(ip, _)| ip).unwrap_or(&peer);
-                    subs.iter().position(|s| {
-                        if s.session_tag.is_some() {
-                            return false;
-                        }
-                        if let (Some(a), Some(b)) = (peer_ip_opt, parse_peer_ip(&s.peer)) {
-                            a == b || (a.is_loopback() && b.is_loopback())
-                        } else {
-                            s.peer.rsplit_once(':').map(|(ip, _)| ip).unwrap_or(&s.peer) == peer_raw
-                        }
-                    })
-                };
-                if let Some(idx) = same_idx {
-                    let old = subs.remove(idx);
-                    old.kick();
+                    if let Some(idx) = same_idx {
+                        let old = subs.remove(idx);
+                        old.kick();
+                    }
+                }
+                let regular_count = subs.iter().filter(|s| !s.is_preview_only).count();
+                if regular_count >= max_viewers {
+                    return Err(anyhow!("网页观看人数已达上限（{max_viewers}）"));
                 }
             }
-            if subs.len() >= max_viewers {
-                return Err(anyhow!(
-                    "网页观看人数已达上限（{max_viewers}）"
-                ));
-            }
-            let screen_mode = self.web_screen_mode();
-            let has_ipad = map.values().any(|s| s.capture.is_some());
-            let want_standalone = screen_mode != WebScreenMode::FollowIpad || !has_ipad;
-            let consumes_virtual_slot = want_standalone && screen_mode != WebScreenMode::Main;
-            let max_ext = self.max_extended_screens();
-            let auth_sessions = map.values().filter(|s| s.authorized).count();
-            if consumes_virtual_slot
-                && standalone.is_none()
-                && max_ext > 0
-                && (auth_sessions + 1) > max_ext
-            {
-                return Err(anyhow!(
-                    "扩展屏数量已达上限（{max_ext}，当前已有 {auth_sessions} 块设备扩展屏）"
-                ));
-            }
+            let want_standalone = if target_screen.is_none() {
+                let screen_mode = self.web_screen_mode();
+                let has_ipad = map.values().any(|s| s.capture.is_some());
+                let want = screen_mode != WebScreenMode::FollowIpad || !has_ipad;
+                let consumes_virtual_slot = want && screen_mode != WebScreenMode::Main;
+                let max_ext = self.max_extended_screens();
+                let auth_sessions = map.values().filter(|s| s.authorized).count();
+                if consumes_virtual_slot
+                    && standalone.is_none()
+                    && max_ext > 0
+                    && (auth_sessions + 1) > max_ext
+                {
+                    return Err(anyhow!(
+                        "扩展屏数量已达上限（{max_ext}，当前已有 {auth_sessions} 块设备扩展屏）"
+                    ));
+                }
+                want
+            } else {
+                false
+            };
             subs.push(WebSubscriberEntry {
                 id: sub_id,
                 peer,
@@ -1225,6 +1927,9 @@ impl SessionRegistry {
                 fingerprint,
                 label,
                 is_admin,
+                is_preview_only,
+                target_screen: target_screen.clone(),
+                screen_epoch: screen_epoch.clone(),
                 connected_at: Instant::now(),
                 visible: Arc::new(AtomicBool::new(true)),
                 tx,
@@ -1237,16 +1942,25 @@ impl SessionRegistry {
         self.record_web_activity();
         self.notify_lifecycle_wakeup();
 
-        if use_standalone {
-            if let Err(e) = self.ensure_standalone_web_capture() {
-                {
-                    let mut subs = self.web_subscribers.lock().unwrap();
-                    subs.retain(|s| s.id != sub_id);
-                }
-                self.stop_standalone_web_capture_if_no_viewers();
-                self.sync_capture_pause_states();
-                return Err(e);
+        let cap_start_res = if let Some(ref tid) = target_screen {
+            if !tid.starts_with("ipad:") {
+                self.ensure_custom_web_capture(tid)
+            } else {
+                Ok(())
             }
+        } else if use_standalone {
+            self.ensure_standalone_web_capture()
+        } else {
+            Ok(())
+        };
+        if let Err(e) = cap_start_res {
+            {
+                let mut subs = self.web_subscribers.lock().unwrap();
+                subs.retain(|s| s.id != sub_id);
+            }
+            self.stop_standalone_web_capture_if_no_viewers();
+            self.sync_capture_pause_states();
+            return Err(e);
         }
         // Always sync capture pause states on viewer join (e.g. Viewer 2 joining while Viewer 1
         // had paused standalone capture in a background tab, or shared-mode iPad paused).
@@ -1256,8 +1970,11 @@ impl SessionRegistry {
         Ok(WebStreamSubscription {
             id: sub_id,
             rx,
+            screen_epoch,
             subscribers: self.web_subscribers.clone(),
             standalone_capture: self.standalone_web_capture.clone(),
+            custom_captures: self.custom_web_captures.clone(),
+            custom_last_frames: self.custom_web_last_frames.clone(),
             sessions: self.sessions.clone(),
             web_screen_mode: self.web_screen_mode.clone(),
             web_follow_ipad_session_id: self.web_follow_ipad_session_id.clone(),

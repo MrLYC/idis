@@ -50,7 +50,7 @@ polling:
   admin_poll_ms: 2000
 
 presets: []
-window_rules: []
+# ffmpeg_path: /usr/bin/ffmpeg   # Linux / Windows 可选自定义 ffmpeg 路径（留空默认从 PATH 查找）
 trusted_devices: []
 ```
 
@@ -77,25 +77,25 @@ trusted_devices: []
 
 ## 3. 常用命令行参数
 
-### 网页扩展屏与管理端
+### 网页副屏与管理端
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `--web` | `false` | 启用 Web 管理端（启用后才开启管理端口） |
 | `--web-bind <ADDR>` | `127.0.0.1:8787` | 管理端监听地址（支持 `IP:port` 或 `网卡名:port`） |
 | `--web-admin-token <TOK>` | 空 | 管理端登录口令（环境变量 `IDIS_WEB_ADMIN_TOKEN`）；监听非回环地址且未指定时自动生成随机口令 |
-| `--web-view-token <TOK>` | 空 | 网页扩展屏观看口令（环境变量 `IDIS_WEB_VIEW_TOKEN`） |
+| `--web-view-token <TOK>` | 空 | 网页副屏观看口令（环境变量 `IDIS_WEB_VIEW_TOKEN`） |
 | `--max-web-viewers <N>` | `0` | 最大并发网页观众数（`>0` 且配置口令后自动开启 `0.0.0.0` 随机观看端口） |
 | `--web-screen-mode <MODE>` | `follow-ipad` | 网页画面来源：`independent` / `main` / `follow-ipad` |
 | `--web-require-approval` | `false` | 网页观众首次连接需管理员审批 |
-| `--web-width` / `--web-height` | `1280` / `720` | 独立网页扩展屏默认逻辑分辨率 |
-| `--web-fps` / `--web-bitrate-mbps` | `30` / `16` | 独立网页扩展屏目标帧率与码率 |
-| `--web-hidpi <1\|2>` | `1` | 独立网页扩展屏 HiDPI 倍率 |
+| `--web-width` / `--web-height` | `1280` / `720` | 独立网页副屏默认逻辑分辨率 |
+| `--web-fps` / `--web-bitrate-mbps` | `30` / `16` | 独立网页副屏目标帧率与码率 |
+| `--web-hidpi <1\|2>` | `1` | 独立网页副屏 HiDPI 倍率 |
 | `--qr` | `false` | 启动时在终端打印观看链接二维码 |
 
 ### 端口空闲、待机与锁屏策略
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `--port-idle-close-secs <N>` | `300` | 网页扩展屏与 iPad Wi-Fi 端口无活跃连接超时自动关闭秒数（`0` = 不自动关闭） |
+| `--port-idle-close-secs <N>` | `300` | 网页副屏与 iPad Wi-Fi 端口无活跃连接超时自动关闭秒数（`0` = 不自动关闭） |
 | `--idle-exit-secs <N>` | `300` | 全局无连接且无认证后台访问超时自动退出进程秒数（`0` = 常驻不退出） |
 | `--low-power` | `false` | 启动低电量模式 |
 | `--on-lock <ACTION>` | `pause` | 主机锁屏后统一策略：`pause` / `disconnect` / `keep` |
@@ -111,6 +111,7 @@ trusted_devices: []
 | `--hidpi <1\|2>` / `--integer-scale` | `1` / `false` | Retina HiDPI 与整数缩放 |
 | `--abr-sensitivity <LVL>` | `balanced` | 自适应码率灵敏度：`conservative` / `balanced` / `aggressive` |
 | `--no-adaptive-quality` | `false` | 禁用自适应码率 |
+| `--ffmpeg-path <PATH>` | `ffmpeg` | 自定义 Linux / Windows 采集编码使用的 `ffmpeg` 可执行文件路径（也可在管理页或 `idis.yaml` 中配置） |
 | `--debug` / `--debug-log <PATH>` | `false` | 开启结构化 JSONL 诊断日志（管理端可一键导出已脱敏诊断包） |
 | `--config <PATH>` | `~/.config/idis.yaml` | 配置文件路径（`none` = 不读写磁盘） |
 

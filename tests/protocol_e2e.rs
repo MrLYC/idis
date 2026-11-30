@@ -5356,18 +5356,18 @@ fn iter6_standalone_epoch_lock_resume_mux_cache_and_auth_status_e2e() {
 }
 
 #[test]
-fn web_admin_virtual_displays_and_window_routing_e2e() {
+fn web_admin_virtual_displays_browse_popup_and_per_viewer_screen_e2e() {
     use idis::web::{start_web_server, LogBuffer};
     use std::io::{Read, Write};
     use std::net::SocketAddr;
 
-    fn http_call(
+    fn http_call_full(
         addr: SocketAddr,
         method: &str,
         path: &str,
         cookie: Option<&str>,
         body: Option<&str>,
-    ) -> (u16, String) {
+    ) -> (u16, String, String) {
         let mut s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let body_str = body.unwrap_or("");
@@ -5398,50 +5398,70 @@ fn web_admin_virtual_displays_and_window_routing_e2e() {
             .and_then(|l| l.split_whitespace().nth(1))
             .and_then(|c| c.parse::<u16>().ok())
             .unwrap_or(0);
-        (code, b.to_string())
+        (code, hdr.to_string(), b.to_string())
     }
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "idis-e2e-vd-win-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir).unwrap();
-    let cfg_path = tmp_dir.join("idis.yaml");
+    fn extract_cookie(hdr: &str, name: &str) -> Option<String> {
+        let prefix = format!("{name}=");
+        for line in hdr.lines() {
+            let lower = line.to_ascii_lowercase();
+            if lower.starts_with("set-cookie:") {
+                let val = line.split_once(':')?.1.trim();
+                let first = val.split(';').next()?.trim();
+                if first.starts_with(&prefix) {
+                    return Some(first.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn ws_open_path(addr: SocketAddr, path: &str, cookie: &str) -> TcpStream {
+        let mut ws = TcpStream::connect(addr).unwrap();
+        ws.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nCookie: {cookie}\r\n\r\n",
+            addr.port(),
+            addr.port()
+        );
+        ws.write_all(req.as_bytes()).unwrap();
+        let mut hdr = Vec::new();
+        let mut b = [0u8; 1];
+        while !hdr.ends_with(b"\r\n\r\n") {
+            ws.read_exact(&mut b).unwrap();
+            hdr.push(b[0]);
+        }
+        let hs = String::from_utf8_lossy(&hdr);
+        assert!(hs.contains("101 Switching Protocols"), "WS upgrade failed: {hs}");
+        ws
+    }
+
+    fn ws_read(ws: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+        let mut h = [0u8; 2];
+        if ws.read_exact(&mut h).is_err() {
+            return None;
+        }
+        let op = h[0] & 0x0f;
+        let len7 = (h[1] & 0x7f) as usize;
+        let len = if len7 < 126 {
+            len7
+        } else if len7 == 126 {
+            let mut ext = [0u8; 2];
+            ws.read_exact(&mut ext).ok()?;
+            u16::from_be_bytes(ext) as usize
+        } else {
+            let mut ext = [0u8; 8];
+            ws.read_exact(&mut ext).ok()?;
+            u64::from_be_bytes(ext) as usize
+        };
+        let mut payload = vec![0u8; len];
+        ws.read_exact(&mut payload).ok()?;
+        Some((op, payload))
+    }
 
     let mut cfg = test_config();
-    cfg.config_file = Some(cfg_path.display().to_string());
+    cfg.max_web_viewers = 0;
     let mock = Arc::new(MockBackend::new());
-    *mock.mock_windows.lock().unwrap() = vec![
-        idis::platform::DesktopWindowInfo {
-            window_id: 201,
-            pid: 9001,
-            app_name: "Notion".into(),
-            bundle_id: "notion.id".into(),
-            title: "Meeting Notes".into(),
-            x: 60,
-            y: 60,
-            width: 1000,
-            height: 700,
-            layer: 0,
-            is_floating: false,
-            display_id: 1,
-        },
-        idis::platform::DesktopWindowInfo {
-            window_id: 202,
-            pid: 9001,
-            app_name: "Notion".into(),
-            bundle_id: "notion.id".into(),
-            title: "".into(),
-            x: 1100,
-            y: 40,
-            width: 220,
-            height: 48,
-            layer: 3,
-            is_floating: true,
-            display_id: 1,
-        },
-    ];
     let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
     let stop = Arc::new(AtomicBool::new(false));
     let mut web = start_web_server(
@@ -5455,13 +5475,20 @@ fn web_admin_virtual_displays_and_window_routing_e2e() {
     .unwrap();
     let addr = web.addr;
 
+    // 0) Removed window-routing endpoints MUST return 404
+    assert_eq!(http_call_full(addr, "GET", "/api/admin/windows", None, None).0, 404);
+    assert_eq!(
+        http_call_full(addr, "POST", "/api/admin/window-rules/upsert", None, Some("{}")).0,
+        404
+    );
+
     // 1) Create ephemeral virtual display via POST /api/admin/virtual-displays
-    let (code, body) = http_call(
+    let (code, _, body) = http_call_full(
         addr,
         "POST",
         "/api/admin/virtual-displays",
         None,
-        Some(r#"{"name":"隐藏屏","width":1280,"height":720}"#),
+        Some(r#"{"name":"预览屏","width":1280,"height":720}"#),
     );
     assert_eq!(code, 200, "create virtual display failed: {body}");
     let created: serde_json::Value = serde_json::from_str(&body).unwrap();
@@ -5470,56 +5497,145 @@ fn web_admin_virtual_displays_and_window_routing_e2e() {
     assert!(vd_display_id >= 100);
 
     // 2) GET /api/admin/screens lists main + virtual display
-    let (code, screens_body) = http_call(addr, "GET", "/api/admin/screens", None, None);
+    let (code, _, screens_body) = http_call_full(addr, "GET", "/api/admin/screens", None, None);
     assert_eq!(code, 200);
     let screens_json: serde_json::Value = serde_json::from_str(&screens_body).unwrap();
     let screens = screens_json["screens"].as_array().unwrap();
     assert!(screens.iter().any(|s| s["kind"] == "main"));
-    assert!(screens.iter().any(|s| s["kind"] == "virtual" && s["name"] == "隐藏屏"));
+    assert!(screens.iter().any(|s| s["kind"] == "virtual" && s["name"] == "预览屏"));
 
-    // 3) GET /api/admin/windows returns normal + floating Notion windows
-    let (code, win_body) = http_call(addr, "GET", "/api/admin/windows", None, None);
-    assert_eq!(code, 200);
-    let win_json: serde_json::Value = serde_json::from_str(&win_body).unwrap();
-    assert_eq!(win_json["windows"].as_array().unwrap().len(), 2);
-
-    // 4) POST /api/admin/windows/move moves floating widget #202 onto virtual display
-    let move_payload = format!(
-        r#"{{"window_id":202,"pid":9001,"target_display_id":{vd_display_id},"layout":"keep_size"}}"#
-    );
-    let (code, move_body) = http_call(addr, "POST", "/api/admin/windows/move", None, Some(&move_payload));
-    assert_eq!(code, 200, "move window failed: {move_body}");
-    assert_eq!(mock.mock_windows.lock().unwrap()[1].display_id, vd_display_id);
-
-    // 5) POST /api/admin/window-rules/upsert persists rule & /apply executes it cleanly
-    let rule_payload = r#"{"id":"notion-pill","enabled":true,"app_name":"Notion","bundle_id":"notion.id","title_contains":"","floating_only":true,"target":{"kind":"any_virtual"},"layout":"keep_size"}"#;
-    let (code, rule_body) = http_call(
+    // 3) Admin clicks "浏览" even while max_web_viewers == 0 and view_token == None!
+    let vd_screen_id = format!("vd:{vd_id}");
+    let browse_body_req = format!(r#"{{"screen_id":"{vd_screen_id}"}}"#);
+    let (code, _, browse_body) = http_call_full(
         addr,
         "POST",
-        "/api/admin/window-rules/upsert",
+        "/api/admin/screens/browse",
         None,
-        Some(rule_payload),
+        Some(&browse_body_req),
     );
-    assert_eq!(code, 200, "upsert rule failed: {rule_body}");
-    mock.mock_windows.lock().unwrap()[1].display_id = 1;
-    let (code, apply_body) = http_call(addr, "POST", "/api/admin/window-rules/apply", None, Some("{}"));
-    assert_eq!(code, 200, "apply rules failed: {apply_body}");
-    let apply_json: serde_json::Value = serde_json::from_str(&apply_body).unwrap();
-    assert_eq!(apply_json["report"]["moved"], 1);
-    assert_eq!(mock.mock_windows.lock().unwrap()[0].display_id, 1);
-    assert_eq!(mock.mock_windows.lock().unwrap()[1].display_id, vd_display_id);
+    assert_eq!(code, 200, "browse virtual display failed: {browse_body}");
+    let browse_json: serde_json::Value = serde_json::from_str(&browse_body).unwrap();
+    let ticket_path = browse_json["path"].as_str().unwrap().to_string();
+    let viewer_port = browse_json["viewer_port"].as_u64().unwrap() as u16;
+    assert_eq!(browse_json["screen_id"], vd_screen_id);
+    assert!(browse_json["screen_label"].as_str().unwrap().contains("预览屏"));
+    assert_eq!(
+        reg.max_web_viewers(),
+        0,
+        "browsing a virtual display must NOT silently bump max_web_viewers from 0"
+    );
+    let vaddr = SocketAddr::from(([127, 0, 0, 1], viewer_port));
+    assert!(web.viewer_addr().is_some(), "browse must dynamically open viewer listener");
 
-    // 6) Delete rule & destroy ephemeral virtual display
-    let (code, _) = http_call(
+    // 4) Exchange single-use ticket on viewer port -> 302 + idis_preview cookie; replay rejected!
+    assert!(ticket_path.starts_with("/view?popup=1&screen=") && ticket_path.contains("&ticket="));
+    let (r_code, r_hdr, _) = http_call_full(vaddr, "GET", &ticket_path, None, None);
+    assert_eq!(r_code, 302, "ticket exchange must redirect: {r_hdr}");
+    let preview_cookie = extract_cookie(&r_hdr, "idis_preview")
+        .expect("ticket exchange must set idis_preview cookie");
+    let (_, replay_hdr, _) = http_call_full(vaddr, "GET", &ticket_path, None, None);
+    assert!(
+        extract_cookie(&replay_hdr, "idis_preview").is_none(),
+        "single-use preview ticket must not be replayable"
+    );
+
+    // 5) Popup connects to /ws/stream?screen=vd:<id> with idis_preview cookie and receives fMP4 stream!
+    let mut preview_ws = ws_open_path(vaddr, &format!("/ws/stream?screen=vd%3A{vd_id}"), &preview_cookie);
+    let mut got_init = false;
+    let mut got_bin = false;
+    for _ in 0..16 {
+        if let Some((op, payload)) = ws_read(&mut preview_ws) {
+            if op == 0x1 {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                    if v["type"] == "init" && v["target_screen"] == vd_screen_id {
+                        got_init = true;
+                    }
+                }
+            } else if op == 0x2 && !payload.is_empty() {
+                got_bin = true;
+            }
+            if got_init && got_bin {
+                break;
+            }
+        }
+    }
+    assert!(got_init && got_bin, "preview popup must receive init JSON + binary fMP4 frames");
+    assert!(
+        mock.recorded_capture_display_ids
+            .lock()
+            .unwrap()
+            .contains(&vd_display_id),
+        "browsing standalone virtual display must capture its exact display_id"
+    );
+    assert_eq!(
+        mock.live_virtual_display_ids().len(),
+        1,
+        "browsing standalone virtual display must not spawn an extra ghost virtual display"
+    );
+
+    // 6) Enable regular Web viewer & dynamically reassign its watched screen via POST /api/admin/viewers/screen
+    let (sc, _, sb) = http_call_full(
         addr,
         "POST",
-        "/api/admin/window-rules/delete",
+        "/api/admin/settings",
         None,
-        Some(r#"{"id":"notion-pill"}"#),
+        Some(r#"{"max_web_viewers":2,"view_token":"pw-screen-99"}"#),
     );
-    assert_eq!(code, 200);
+    assert_eq!(sc, 200, "enable web viewer failed: {sb}");
+    let (lc, lhdr, lb) = http_call_full(
+        vaddr,
+        "POST",
+        "/api/view/login",
+        None,
+        Some(r#"{"token":"pw-screen-99"}"#),
+    );
+    assert_eq!(lc, 200, "viewer login failed: {lb}");
+    let viewer_cookie = extract_cookie(&lhdr, "idis_view").expect("viewer cookie missing");
+    let mut viewer_ws = ws_open_path(vaddr, "/ws/stream", &viewer_cookie);
+    // Read at least one frame to confirm subscription is live
+    let _ = ws_read(&mut viewer_ws);
+    let (_, _, st_body) = http_call_full(addr, "GET", "/api/admin/state", None, None);
+    let st_json: serde_json::Value = serde_json::from_str(&st_body).unwrap();
+    let viewers = st_json["web_viewers"].as_array().unwrap();
+    let regular_viewer = viewers
+        .iter()
+        .find(|v| v["target_screen"].is_null())
+        .expect("regular viewer must appear in admin state");
+    let regular_id = regular_viewer["id"].as_u64().unwrap();
+
+    // Assign regular viewer -> vd:1
+    let assign_req = format!(r#"{{"id":{regular_id},"screen_id":"{vd_screen_id}"}}"#);
+    let (ac, _, ab) = http_call_full(
+        addr,
+        "POST",
+        "/api/admin/viewers/screen",
+        None,
+        Some(&assign_req),
+    );
+    assert_eq!(ac, 200, "assign viewer screen failed: {ab}");
+    let assign_json: serde_json::Value = serde_json::from_str(&ab).unwrap();
+    assert_eq!(assign_json["target_screen"], vd_screen_id);
+
+    // Regular viewer WS must receive a live `source` / `init` notification for `vd:<id>`
+    let mut saw_switched = false;
+    for _ in 0..24 {
+        if let Some((op, payload)) = ws_read(&mut viewer_ws) {
+            if op == 0x1 {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                    if v["target_screen"] == vd_screen_id {
+                        saw_switched = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(saw_switched, "viewer WS must receive target_screen switch notification");
+
+    // 7) Destroy ephemeral virtual display -> kicks preview popup & cleans up cleanly
     let rm_payload = format!(r#"{{"id":{vd_id}}}"#);
-    let (code, _) = http_call(
+    let (code, _, _) = http_call_full(
         addr,
         "POST",
         "/api/admin/virtual-displays/remove",
@@ -5529,10 +5645,11 @@ fn web_admin_virtual_displays_and_window_routing_e2e() {
     assert_eq!(code, 200);
     assert!(!reg.has_standalone_virtual_displays());
 
+    drop(preview_ws);
+    drop(viewer_ws);
     stop.store(true, Ordering::SeqCst);
     reg.close_all();
     web.stop();
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 #[test]
@@ -6266,6 +6383,7 @@ fn edge_gesture_lock_host_and_close_web_sharing_e2e() {
         edge_zone_pct: 10,
         min_swipe_pct: 8,
         screenshot_dir: String::new(),
+        move_cursor_on_hotkey: false,
         left_top_swipe_right: GestureAction::CloseWebSharing,
         left_bottom_swipe_right: GestureAction::LockHost,
         right_top_swipe_left: GestureAction::None,

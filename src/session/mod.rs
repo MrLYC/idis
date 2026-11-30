@@ -12,8 +12,7 @@ mod tests;
 pub use flow_control::{FlowControl, WebStreamSubscription};
 pub use gestures::LastGestureSnapshot;
 pub use window_routing::{
-    ApplyRulesReport, ScreenTargetInfo, StandaloneVirtualDisplayInfo,
-    MAX_STANDALONE_VIRTUAL_DISPLAYS,
+    ScreenTargetInfo, StandaloneVirtualDisplayInfo, MAX_STANDALONE_VIRTUAL_DISPLAYS,
 };
 
 use crate::abr::AbrStatusSnapshot;
@@ -26,13 +25,13 @@ use crate::transport::SharedFrameWriter;
 use crate::trust::{default_trusted_devices_path, TrustStore};
 use crate::user_config::{
     default_config_path, load_yaml_file, ConfigPreset, EdgeGesturesConfig, PollingConfigSection,
-    UserConfigFile, WindowRule,
+    UserConfigFile,
 };
 use config_store::{has_cli_flag, load_persisted_settings, PersistedSettings};
 use flow_control::{ActiveCapture, LowPowerSnapshot, WebAbrAccum, WebSubscriberEntry};
 use gestures::EdgeGestureTracker;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use window_routing::StandaloneVirtualDisplayEntry;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -134,6 +133,8 @@ pub struct WebViewerSnapshot {
     pub fingerprint: Option<String>,
     pub label: Option<String>,
     pub connected_secs: u64,
+    pub target_screen: Option<String>,
+    pub screen_label: String,
 }
 
 /// Serializable snapshot of the Web extended-screen mode and active stream source.
@@ -290,6 +291,7 @@ pub struct CaptureErrorNotice {
 
 /// Central session coordinator shared by Wi-Fi, USB, and Web transports.
 pub(super) type CachedWebFrameSlot = Arc<Mutex<Option<(u64, Arc<EncodedFrame>)>>>;
+pub(super) type CustomWebLastFramesMap = Arc<Mutex<HashMap<String, (u32, Arc<EncodedFrame>)>>>;
 
 pub struct SessionRegistry {
     config: AppConfig,
@@ -320,15 +322,13 @@ pub struct SessionRegistry {
     polling: Arc<Mutex<PollingConfigSection>>,
     active_preset: Mutex<Option<String>>,
     presets: Mutex<Vec<ConfigPreset>>,
-    window_rules: Mutex<Vec<WindowRule>>,
     gestures: Mutex<EdgeGesturesConfig>,
+    ffmpeg_path: Mutex<String>,
     last_gesture: Mutex<Option<LastGestureSnapshot>>,
     last_capture_error: Mutex<Option<CaptureErrorNotice>>,
-    next_window_rule_id: AtomicU64,
     next_virtual_display_id: AtomicU64,
     virtual_display_shutdown_epoch: AtomicU64,
     standalone_virtual_displays: Mutex<Vec<StandaloneVirtualDisplayEntry>>,
-    applied_window_moves: Mutex<HashSet<(u32, String)>>,
     ipad_video_settings_gen: Arc<AtomicU64>,
     web_video_settings_gen: Arc<AtomicU64>,
     next_session_id: AtomicU64,
@@ -338,6 +338,8 @@ pub struct SessionRegistry {
     last_ipad_web_frame: CachedWebFrameSlot,
     last_standalone_web_frame: CachedWebFrameSlot,
     standalone_web_capture: Arc<Mutex<Option<ActiveCapture>>>,
+    custom_web_captures: Arc<Mutex<HashMap<String, ActiveCapture>>>,
+    custom_web_last_frames: CustomWebLastFramesMap,
     standalone_web_resume_after: Mutex<Option<Instant>>,
     web_abr_accum: Arc<Mutex<WebAbrAccum>>,
     web_screen_mode: Arc<AtomicU8>,
@@ -848,14 +850,22 @@ impl SessionRegistry {
             .as_ref()
             .map(|y| y.presets.clone())
             .unwrap_or_default();
-        let init_window_rules = loaded_yaml
-            .as_ref()
-            .map(|y| y.window_rules.clone())
-            .unwrap_or_default();
         let init_gestures = loaded_yaml
             .as_ref()
             .map(|y| y.gestures.clone())
             .unwrap_or_default();
+        let init_ffmpeg_path = if has_cli_flag("--ffmpeg-path")
+            || (!config.ffmpeg_path.trim().is_empty() && config.ffmpeg_path.trim() != "ffmpeg")
+        {
+            config.ffmpeg_path.trim().to_string()
+        } else {
+            loaded_yaml
+                .as_ref()
+                .map(|y| y.ffmpeg_path.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("ffmpeg")
+                .to_string()
+        };
         let reg = Self {
             config,
             backend,
@@ -885,15 +895,13 @@ impl SessionRegistry {
             polling: Arc::new(Mutex::new(init_polling)),
             active_preset: Mutex::new(init_active_preset),
             presets: Mutex::new(init_presets),
-            window_rules: Mutex::new(init_window_rules),
             gestures: Mutex::new(init_gestures),
+            ffmpeg_path: Mutex::new(init_ffmpeg_path),
             last_gesture: Mutex::new(None),
             last_capture_error: Mutex::new(None),
-            next_window_rule_id: AtomicU64::new(1),
             next_virtual_display_id: AtomicU64::new(1),
             virtual_display_shutdown_epoch: AtomicU64::new(1),
             standalone_virtual_displays: Mutex::new(Vec::new()),
-            applied_window_moves: Mutex::new(HashSet::new()),
             ipad_video_settings_gen: Arc::new(AtomicU64::new(1)),
             web_video_settings_gen: Arc::new(AtomicU64::new(1)),
             next_session_id: AtomicU64::new(1),
@@ -903,6 +911,8 @@ impl SessionRegistry {
             last_ipad_web_frame: Arc::new(Mutex::new(None)),
             last_standalone_web_frame: Arc::new(Mutex::new(None)),
             standalone_web_capture: Arc::new(Mutex::new(None)),
+            custom_web_captures: Arc::new(Mutex::new(HashMap::new())),
+            custom_web_last_frames: Arc::new(Mutex::new(HashMap::new())),
             standalone_web_resume_after: Mutex::new(None),
             web_abr_accum: Arc::new(Mutex::new(WebAbrAccum::default())),
             web_screen_mode,

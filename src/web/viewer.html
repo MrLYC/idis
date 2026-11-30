@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>idis 网页扩展屏</title>
+<title>idis 网页副屏</title>
 <style>
   :root {
     --bg: #0d1117;
@@ -219,6 +219,12 @@
   }
   body.page-fullscreen .fs-hud { display: flex; }
   body.page-fullscreen .fs-hud.idle { opacity: 0; pointer-events: none; }
+  body.popup-mode header { display: none !important; }
+  body.popup-mode main { max-width: none; margin: 0; padding: 6px; }
+  body.popup-mode #secViewStage .card { padding: 8px 10px; margin: 0; border-radius: 8px; }
+  body.popup-mode .viewer-toolbar { margin-bottom: 6px; gap: 6px; }
+  body.popup-mode .viewer-stage { min-height: calc(100vh - 68px); min-height: calc(100dvh - 68px); }
+  body.popup-mode .viewer-stage video { max-height: calc(100vh - 68px); max-height: calc(100dvh - 68px); }
   code { background: var(--panel-alt); padding: 2px 6px; border-radius: 4px; font-size: 12px; }
   .sku-form { display: flex; flex-direction: column; gap: 11px; }
   .sku-row { display: flex; align-items: flex-start; gap: 10px; flex-wrap: wrap; }
@@ -268,12 +274,12 @@
 <header>
   <div class="brand">
     <span>idis</span>
-    <span class="badge info" id="hdrVersion">扩展屏观看</span>
+    <span class="badge info" id="hdrVersion">网页副屏</span>
     <span class="badge warn hidden" id="hdrDebugBadge" title="DEBUG 日志级别已开启">DEBUG 日志</span>
   </div>
   <div class="tabs">
     <a class="tab hidden" id="tabAdmin" href="/" style="text-decoration:none;display:inline-flex;align-items:center">管理后台</a>
-    <button class="tab active" id="tabView">扩展屏观看</button>
+    <button class="tab active" id="tabView">网页副屏</button>
   </div>
 </header>
 
@@ -281,8 +287,8 @@
   <!-- ==================== VIEWER LOGIN ==================== -->
   <section id="secViewLogin" class="login-wrap hidden">
     <div class="card">
-      <h2>观看扩展屏</h2>
-      <p style="color:var(--muted);margin-top:0">请输入管理员指定的<strong>观看口令</strong>以实时查看主机扩展屏。</p>
+      <h2>观看网页副屏</h2>
+      <p style="color:var(--muted);margin-top:0">请输入管理员指定的<strong>观看口令</strong>以实时查看主机网页副屏。</p>
       <div class="row">
         <input id="viewPassInput" type="password" placeholder="观看口令" style="flex:1" onkeydown="if(event.key==='Enter')viewerLogin()">
         <button class="primary" onclick="viewerLogin()">进入观看</button>
@@ -320,7 +326,7 @@
           <span id="streamMeta" style="color:var(--muted);font-size:12px"></span>
         </div>
         <div class="row">
-          <button class="hidden" id="btnToggleWebIndepView" onclick="toggleWebIndependentScreen()">切换为独立扩展屏</button>
+          <button class="hidden" id="btnToggleWebIndepView" onclick="toggleWebIndependentScreen()">切换为独立网页副屏</button>
           <span class="zoom-group" title="缩放画面（支持鼠标滚轮、触控板/双指捏合，放大后可拖拽，按 0 重置）">
             <button onclick="stepViewZoom(-0.25)">−</button>
             <button id="btnZoomReset" onclick="resetViewZoom()">100%</button>
@@ -396,9 +402,21 @@ let lastIdrBufferedTime = 0;
 let tabHidePauseTimer = null;
 let tabVisibilitySentHidden = false;
 let urlTokenFailed = false;
-if (new URLSearchParams(location.search).has('token')) {
+const initSearchParams = new URLSearchParams(location.search);
+const isPopupMode = initSearchParams.get('popup') === '1';
+let currentTargetScreen = initSearchParams.get('screen') || '';
+if (isPopupMode) {
+  document.body.classList.add('popup-mode');
+}
+if (initSearchParams.has('token')) {
   urlTokenFailed = true;
   history.replaceState(null, '', '/view');
+} else if (initSearchParams.has('ticket')) {
+  const keep = new URLSearchParams();
+  if (isPopupMode) keep.set('popup', '1');
+  if (currentTargetScreen) keep.set('screen', currentTargetScreen);
+  const qs = keep.toString();
+  history.replaceState(null, '', qs ? `/view?${qs}` : '/view');
 }
 function debugTrace(event, data = {}) {
   if (!authStatus || !(authStatus.debug_trace_active ?? authStatus.debug_enabled)) return;
@@ -448,6 +466,12 @@ async function checkAuth() {
     }
     if (typeof authStatus.supports_independent_web_screen === 'boolean') {
       supportsWebIndependent = authStatus.supports_independent_web_screen;
+    }
+    if (authStatus.viewer_target_screen && !currentTargetScreen) {
+      currentTargetScreen = authStatus.viewer_target_screen;
+    }
+    if (authStatus.viewer_screen_label) {
+      setStreamSourceBadge(currentTargetScreen || 'virtual', false, authStatus.viewer_screen_label);
     }
   }
   const dbgBadge = document.getElementById('hdrDebugBadge');
@@ -623,32 +647,38 @@ function updateViewerModeButton() {
     btn.title = '当前网页正在观看电脑主屏幕，点击切回跟随 iPad';
   } else if (lastWebScreenMode === 'independent') {
     btn.textContent = '切至电脑主屏幕';
-    btn.title = '当前网页使用独立虚拟扩展屏，点击切换为观看电脑主屏幕';
+    btn.title = '当前网页使用独立网页副屏，点击切换为观看电脑主屏幕';
   } else if (supportsWebIndependent) {
-    btn.textContent = '独立扩展屏';
-    btn.title = '当前跟随 iPad，点击切换为独立虚拟扩展屏';
+    btn.textContent = '独立网页副屏';
+    btn.title = '当前跟随 iPad，点击切换为独立网页副屏';
   } else {
     btn.textContent = '观看电脑主屏幕';
     btn.title = '当前跟随 iPad，点击切换为观看电脑主屏幕';
   }
 }
 
-function setStreamSourceBadge(source, independent) {
-  if (source === 'main') {
-    lastWebScreenMode = 'main';
-    lastWebIndependent = false;
-    updateViewerModeButton();
-  } else if (typeof independent === 'boolean') {
-    lastWebIndependent = independent;
-    lastWebScreenMode = independent ? 'independent' : 'follow_ipad';
-    updateViewerModeButton();
+function setStreamSourceBadge(source, independent, customLabel) {
+  if (!customLabel) {
+    if (source === 'main') {
+      lastWebScreenMode = 'main';
+      lastWebIndependent = false;
+      updateViewerModeButton();
+    } else if (typeof independent === 'boolean') {
+      lastWebIndependent = independent;
+      lastWebScreenMode = independent ? 'independent' : 'follow_ipad';
+      updateViewerModeButton();
+    }
   }
-  const label = source === 'main'
-    ? '电脑主屏幕'
-    : (source === 'standalone'
-        ? '独立扩展屏'
-        : (source === 'ipad' ? '跟随 iPad 屏幕' : ''));
-  const cls = (source === 'main' || source === 'standalone') ? 'ok' : 'info';
+  const label = customLabel
+    || (source === 'main'
+      ? '电脑主屏幕'
+      : (source === 'standalone'
+          ? '独立网页副屏'
+          : (source === 'ipad' ? '跟随 iPad 屏幕' : '')));
+  if (label) {
+    document.title = `${label} · idis 网页副屏`;
+  }
+  const cls = (customLabel || source === 'main' || source === 'standalone') ? 'ok' : 'info';
   for (const id of ['streamSourceBadge', 'fsStreamSourceBadge']) {
     const el = document.getElementById(id);
     if (!el) continue;
@@ -682,7 +712,7 @@ async function toggleWebIndependentScreen() {
       }
       const modeName = lastWebScreenMode === 'main'
         ? '电脑主屏幕'
-        : (lastWebScreenMode === 'independent' ? '独立网页扩展屏' : '跟随 iPad 模式');
+        : (lastWebScreenMode === 'independent' ? '独立网页副屏' : '跟随 iPad 模式');
       showToast('已切换为 ' + modeName, 'ok');
     } else {
       const errTxt = (r.data && r.data.error) || '切换网页屏幕来源失败';
@@ -1418,7 +1448,9 @@ function handleStreamMeta(meta, rawJson, fromP2p) {
     document.getElementById('streamMeta').textContent = metaText;
     const fsMeta = document.getElementById('fsStreamMeta');
     if (fsMeta) fsMeta.textContent = metaText;
-    if (meta.source) setStreamSourceBadge(meta.source, meta.independent);
+    if (meta.source || meta.screen_label) {
+      setStreamSourceBadge(meta.source, meta.independent, meta.screen_label);
+    }
     if (!p2pHostLocked) setStreamStatus('实时画面中', 'ok');
     lastStreamMetaJson = rawJson;
     relayToP2pChildren(3, new TextEncoder().encode(rawJson));
@@ -1440,7 +1472,22 @@ function handleStreamMeta(meta, rawJson, fromP2p) {
       resetMediaSource(meta.codec);
     }
   } else if (meta.type === 'source') {
-    if (meta.source) setStreamSourceBadge(meta.source, meta.independent);
+    if (meta.source || meta.screen_label) {
+      setStreamSourceBadge(meta.source, meta.independent, meta.screen_label);
+    }
+    if ('target_screen' in meta) {
+      const nextTarget = meta.target_screen || '';
+      if (nextTarget !== currentTargetScreen) {
+        currentTargetScreen = nextTarget;
+        activeStreamNeedsFreshMs = true;
+        mseAwaitingIdr = true;
+        if (nextTarget) {
+          closeP2pParent(null);
+          for (const cid of Array.from(p2pChildren.keys())) closeP2pChild(cid);
+        }
+        setStreamStatus(`正在切换至 ${meta.screen_label || '目标屏幕'}...`, 'info');
+      }
+    }
     relayToP2pChildren(3, new TextEncoder().encode(rawJson));
   }
 }
@@ -1502,12 +1549,13 @@ function startStream() {
     return;
   }
 
-  setStreamStatus('连接扩展屏流中...', 'warn');
+  setStreamStatus('连接网页副屏流中...', 'warn');
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   let gotFrame = false;
   activeStreamNeedsFreshMs = true;
   const myGen = ++streamGen;
-  const myWs = new WebSocket(`${proto}//${location.host}/ws/stream`);
+  const wsQs = currentTargetScreen ? `?screen=${encodeURIComponent(currentTargetScreen)}` : '';
+  const myWs = new WebSocket(`${proto}//${location.host}/ws/stream${wsQs}`);
   ws = myWs;
   myWs.binaryType = 'arraybuffer';
 

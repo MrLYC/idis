@@ -156,6 +156,16 @@ struct ViewerListenerRuntime {
     thread: Option<thread::JoinHandle<()>>,
 }
 
+struct PreviewTicket {
+    screen_id: String,
+    created_at: Instant,
+}
+
+struct PreviewSession {
+    screen_id: String,
+    created_at: u64,
+}
+
 struct WebState {
     registry: Arc<SessionRegistry>,
     logs: LogBuffer,
@@ -175,6 +185,8 @@ struct WebState {
     view_token_gen: AtomicU64,
     admin_sessions: Mutex<HashMap<String, u64>>,
     viewer_sessions: Mutex<HashMap<String, u64>>,
+    preview_tickets: Mutex<HashMap<String, PreviewTicket>>,
+    preview_sessions: Mutex<HashMap<String, PreviewSession>>,
     web_once_approved: Mutex<HashMap<String, u64>>,
     login_failures: Mutex<HashMap<(IpAddr, bool), Vec<Instant>>>,
     debug_event_rates: Mutex<HashMap<IpAddr, (Instant, u32)>>,
@@ -348,6 +360,99 @@ impl WebState {
         }
     }
 
+    pub(super) fn create_preview_ticket(&self, screen_id: &str) -> String {
+        let ticket = generate_random_hex(24);
+        let mut map = self.preview_tickets.lock().unwrap();
+        map.retain(|_, v| v.created_at.elapsed() < Duration::from_secs(60));
+        while map.len() >= 32 {
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, v)| v.created_at)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        map.insert(
+            ticket.clone(),
+            PreviewTicket {
+                screen_id: screen_id.to_string(),
+                created_at: Instant::now(),
+            },
+        );
+        ticket
+    }
+
+    pub(super) fn consume_preview_ticket(&self, ticket: &str) -> Option<(String, String)> {
+        let entry = {
+            let mut map = self.preview_tickets.lock().unwrap();
+            map.retain(|_, v| v.created_at.elapsed() < Duration::from_secs(60));
+            map.remove(ticket)
+        }?;
+        let sid = generate_random_hex(24);
+        let now = unix_now_secs();
+        let ttl = SESSION_TTL.as_secs();
+        let mut sessions = self.preview_sessions.lock().unwrap();
+        sessions.retain(|_, s| now.saturating_sub(s.created_at) < ttl);
+        while sessions.len() >= MAX_ACTIVE_SESSIONS {
+            if let Some(oldest) = sessions
+                .iter()
+                .min_by_key(|(_, s)| s.created_at)
+                .map(|(k, _)| k.clone())
+            {
+                sessions.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        sessions.insert(
+            sid.clone(),
+            PreviewSession {
+                screen_id: entry.screen_id.clone(),
+                created_at: now,
+            },
+        );
+        Some((sid, entry.screen_id))
+    }
+
+    pub(super) fn verify_preview_cookie(&self, token: Option<&str>) -> Option<String> {
+        let tok = token?;
+        let now = unix_now_secs();
+        let ttl = SESSION_TTL.as_secs();
+        let mut map = self.preview_sessions.lock().unwrap();
+        map.retain(|_, s| now.saturating_sub(s.created_at) < ttl);
+        map.get(tok).map(|s| s.screen_id.clone())
+    }
+
+    pub(super) fn revoke_preview_cookie(&self, token: Option<&str>) {
+        if let Some(tok) = token {
+            self.preview_sessions.lock().unwrap().remove(tok);
+        }
+    }
+
+    pub(super) fn clear_preview_access(&self) {
+        self.preview_tickets.lock().unwrap().clear();
+        self.preview_sessions.lock().unwrap().clear();
+    }
+
+    pub(super) fn has_active_preview_access(&self) -> bool {
+        let has_ticket = {
+            let mut t = self.preview_tickets.lock().unwrap();
+            t.retain(|_, v| v.created_at.elapsed() < Duration::from_secs(60));
+            !t.is_empty()
+        };
+        if has_ticket {
+            return true;
+        }
+        let now = unix_now_secs();
+        let ttl = SESSION_TTL.as_secs();
+        let mut s = self.preview_sessions.lock().unwrap();
+        s.retain(|_, v| now.saturating_sub(v.created_at) < ttl);
+        !s.is_empty()
+    }
+
     /// Atomically verify `candidate` against `view_token` and mint a viewer session cookie
     /// under `view_token.lock()` so a concurrent `set_view_token` rotation can never let a stale
     /// passcode insert a surviving session after `viewer_sessions.clear()`.
@@ -405,6 +510,9 @@ impl WebState {
             // so `login_viewer_with_token` is totally ordered against rotation!
             self.viewer_sessions.lock().unwrap().clear();
             self.web_once_approved.lock().unwrap().clear();
+        }
+        if self.view_token.lock().unwrap().is_none() {
+            self.clear_preview_access();
         }
         self.cancel_pending_web_approvals(None);
         self.registry.kick_all_web_viewers();
@@ -485,8 +593,8 @@ impl WebState {
         let want_open = !self.stopping.load(Ordering::SeqCst)
             && !self.global_stop.load(Ordering::SeqCst)
             && !self.registry.is_low_power()
-            && self.registry.max_web_viewers() > 0
-            && self.view_token.lock().unwrap().is_some();
+            && ((self.registry.max_web_viewers() > 0 && self.view_token.lock().unwrap().is_some())
+                || self.has_active_preview_access());
 
         if want_open {
             let already_open = self.viewer_listener.lock().unwrap().is_some();
@@ -1058,6 +1166,8 @@ pub fn start_web_server_with_listener(
         view_token_gen: AtomicU64::new(1),
         admin_sessions: Mutex::new(HashMap::new()),
         viewer_sessions: Mutex::new(HashMap::new()),
+        preview_tickets: Mutex::new(HashMap::new()),
+        preview_sessions: Mutex::new(HashMap::new()),
         web_once_approved: Mutex::new(HashMap::new()),
         login_failures: Mutex::new(HashMap::new()),
         debug_event_rates: Mutex::new(HashMap::new()),
@@ -1087,8 +1197,11 @@ pub fn start_web_server_with_listener(
             }
         }));
         let st_viewer_weak = Arc::downgrade(&state);
-        registry.set_web_viewer_limit_handler(Arc::new(move |_max_viewers| {
+        registry.set_web_viewer_limit_handler(Arc::new(move |max_viewers| {
             if let Some(st) = st_viewer_weak.upgrade() {
+                if max_viewers == 0 {
+                    st.clear_preview_access();
+                }
                 st.sync_viewer_listener();
             }
         }));

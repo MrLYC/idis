@@ -500,7 +500,6 @@ impl DisplayBackend for LinuxBackend {
         crate::platform::PlatformCapabilities {
             hidpi: false,
             virtual_display: false,
-            window_routing: false,
             screen_lock_detection: false,
             live_abr_quality: false,
             true_capture_pause: false,

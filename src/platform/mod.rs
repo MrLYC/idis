@@ -115,6 +115,20 @@ impl FrameSender {
             self.slot.cvar.notify_all();
         }
     }
+
+    /// Discard any queued unread frames without closing the channel (e.g. on live target-screen switch).
+    pub fn clear_pending(&self) {
+        if let Ok(mut guard) = self.slot.state.lock() {
+            guard.queue.clear();
+        }
+    }
+
+    /// Return a lightweight wake handle to unblock a receiver waiting in `recv_timeout*`.
+    pub fn waker(&self) -> FrameWaker {
+        FrameWaker {
+            slot: self.slot.clone(),
+        }
+    }
 }
 
 impl Clone for FrameSender {
@@ -382,64 +396,8 @@ pub struct CaptureParams {
     pub all_intra: bool,
 }
 
-/// How a window should be sized when routed to a target screen.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum WindowMoveLayout {
-    /// Keep the window's original dimensions (clamping only if larger than the target display).
-    #[default]
-    KeepSize,
-    /// Resize the window to fill the target display's visible bounds.
-    FillScreen,
-}
-
-/// Compute destination `(x, y, width, height)` when moving a window into a target monitor work area.
-/// - `FillScreen`: fills the entire work area.
-/// - `KeepSize`: preserves the window's dimensions (clamped to the target work area) and centers it.
-pub fn compute_window_move_rect(
-    cur_w: i32,
-    cur_h: i32,
-    work_x: i32,
-    work_y: i32,
-    work_w: i32,
-    work_h: i32,
-    layout: WindowMoveLayout,
-) -> (i32, i32, i32, i32) {
-    let tw = work_w.max(320);
-    let th = work_h.max(240);
-    match layout {
-        WindowMoveLayout::FillScreen => (work_x, work_y, tw, th),
-        WindowMoveLayout::KeepSize => {
-            let nw = cur_w.max(120).min(tw);
-            let nh = cur_h.max(80).min(th);
-            let nx = work_x + (tw - nw) / 2;
-            let ny = work_y + (th - nh) / 2;
-            (nx, ny, nw, nh)
-        }
-    }
-}
-
-/// Snapshot of a visible desktop window (normal or floating overlay) reported by the OS.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct DesktopWindowInfo {
-    pub window_id: u32,
-    pub pid: i32,
-    pub app_name: String,
-    pub bundle_id: String,
-    pub title: String,
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-    pub layer: i32,
-    pub is_floating: bool,
-    pub display_id: u32,
-}
-
 /// Active headless/standalone virtual display handle (zero video capture or encoding overhead).
-/// Dropping immediately destroys the virtual display so macOS moves parked windows back cleanly.
+/// Dropping immediately destroys the virtual display cleanly.
 pub trait StandaloneVirtualDisplayHandle: Send {
     fn display_id(&self) -> u32;
     fn stop(&mut self);
@@ -505,6 +463,10 @@ pub trait CaptureHandle: Send {
     }
 
     fn inject_input(&self, event: &InputEvent) -> Result<()>;
+    /// Move the host mouse cursor onto this captured display (no-op if already within this display).
+    fn move_cursor_to_display(&self) -> Result<()> {
+        Ok(())
+    }
     fn query_cursor(&self) -> Option<CursorState>;
     fn cursor_image_png(&self) -> Option<Vec<u8>> {
         None
@@ -546,7 +508,6 @@ pub trait BonjourHandle: Send {
 pub struct PlatformCapabilities {
     pub hidpi: bool,
     pub virtual_display: bool,
-    pub window_routing: bool,
     pub screen_lock_detection: bool,
     pub live_abr_quality: bool,
     pub true_capture_pause: bool,
@@ -568,17 +529,11 @@ pub trait DisplayBackend: Send + Sync {
         false
     }
 
-    /// Whether this backend supports listing and moving desktop windows across displays.
-    fn supports_window_routing(&self) -> bool {
-        false
-    }
-
     /// Structured capability snapshot for runtime decisions and Web Admin feature disclosure.
     fn capabilities(&self) -> PlatformCapabilities {
         PlatformCapabilities {
             hidpi: self.supports_hidpi(),
             virtual_display: self.supports_virtual_display(),
-            window_routing: self.supports_window_routing(),
             screen_lock_detection: false,
             live_abr_quality: false,
             true_capture_pause: false,
@@ -631,22 +586,6 @@ pub trait DisplayBackend: Send + Sync {
         _serial_num: u32,
     ) -> Result<Box<dyn StandaloneVirtualDisplayHandle>> {
         anyhow::bail!("当前平台暂不支持创建独立虚拟屏（仅 macOS 支持）")
-    }
-
-    /// List visible desktop windows (including floating overlay widgets such as Notion recording bars).
-    fn list_desktop_windows(&self) -> Result<Vec<DesktopWindowInfo>> {
-        anyhow::bail!("当前平台暂不支持桌面窗口枚举（仅 macOS / Windows 支持）")
-    }
-
-    /// Move a desktop window onto the target OS display ID.
-    fn move_desktop_window(
-        &self,
-        _window_id: u32,
-        _pid: i32,
-        _target_display_id: u32,
-        _layout: WindowMoveLayout,
-    ) -> Result<()> {
-        anyhow::bail!("当前平台暂不支持跨屏窗口移动（仅 macOS / Windows 支持）")
     }
 
     fn host_system_info(&self, override_host_name: &str) -> HostSystemInfo;
@@ -869,25 +808,6 @@ mod tests {
         assert_eq!(
             compute_integer_scaled_logical(1920, 1080, Some((1920, 1080)), 2, WEB_MAX_PIXEL_EDGE),
             (1920, 1080)
-        );
-    }
-
-    #[test]
-    fn compute_window_move_rect_handles_keep_size_and_fill_screen() {
-        // FillScreen covers the target monitor work area verbatim
-        assert_eq!(
-            compute_window_move_rect(800, 600, 1920, 0, 1280, 720, WindowMoveLayout::FillScreen),
-            (1920, 0, 1280, 720)
-        );
-        // KeepSize centers smaller windows inside target work area
-        assert_eq!(
-            compute_window_move_rect(400, 120, 1920, 40, 1280, 680, WindowMoveLayout::KeepSize),
-            (1920 + 440, 40 + 280, 400, 120)
-        );
-        // KeepSize clamps oversized windows to target work area
-        assert_eq!(
-            compute_window_move_rect(2560, 1440, -1280, 0, 1280, 720, WindowMoveLayout::KeepSize),
-            (-1280, 0, 1280, 720)
         );
     }
 }

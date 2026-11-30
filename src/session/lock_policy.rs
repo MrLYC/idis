@@ -582,6 +582,7 @@ impl SessionRegistry {
     pub(super) fn sync_capture_pause_states(&self) {
         sync_capture_pause_states_inner(
             &self.standalone_web_capture,
+            &self.custom_web_captures,
             &self.sessions,
             &self.web_subscribers,
             &self.web_screen_mode,
@@ -601,6 +602,11 @@ impl SessionRegistry {
         {
             if let Ok(standalone) = self.standalone_web_capture.lock() {
                 if let Some(ref cap) = *standalone {
+                    handles.push(cap.handle.clone());
+                }
+            }
+            if let Ok(custom) = self.custom_web_captures.lock() {
+                for cap in custom.values() {
                     handles.push(cap.handle.clone());
                 }
             }
@@ -656,6 +662,11 @@ impl SessionRegistry {
         {
             if let Ok(standalone) = self.standalone_web_capture.lock() {
                 if let Some(ref cap) = *standalone {
+                    handles.push(cap.handle.clone());
+                }
+            }
+            if let Ok(custom) = self.custom_web_captures.lock() {
+                for cap in custom.values() {
                     handles.push(cap.handle.clone());
                 }
             }

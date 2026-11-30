@@ -2,7 +2,6 @@
 //! (deterministic handshake fingerprint auth), per-device connection preferences, and global host settings.
 
 use crate::config::{AbrSensitivity, LockAction, WebScreenMode};
-use crate::platform::WindowMoveLayout;
 use crate::protocol::messages::{
     InputEvent, KEY_MOD_ALT, KEY_MOD_CTRL, KEY_MOD_META, KEY_MOD_SHIFT,
 };
@@ -115,7 +114,6 @@ impl PollingConfigSection {
 }
 
 pub const MAX_CUSTOM_PRESETS: usize = 32;
-pub const MAX_WINDOW_RULES: usize = 64;
 
 fn default_gesture_edge_zone_pct() -> u8 {
     8
@@ -437,6 +435,11 @@ pub struct EdgeGesturesConfig {
     /// Base directory where screenshot gestures save `idis-YYYY-MM-DD/` folders (empty = `~/Pictures`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub screenshot_dir: String,
+    /// Whether triggering a hotkey gesture first moves the host mouse cursor onto this iPad display
+    /// (so macOS `Ctrl+Left/Right` switches this iPad display's desktop space instead of whichever
+    /// display currently holds the pointer).
+    #[serde(default)]
+    pub move_cursor_on_hotkey: bool,
     /// Left edge upper half -> swipe right.
     #[serde(default = "default_left_top_action")]
     pub left_top_swipe_right: GestureAction,
@@ -458,6 +461,7 @@ impl Default for EdgeGesturesConfig {
             edge_zone_pct: default_gesture_edge_zone_pct(),
             min_swipe_pct: default_gesture_min_swipe_pct(),
             screenshot_dir: String::new(),
+            move_cursor_on_hotkey: false,
             left_top_swipe_right: default_left_top_action(),
             left_bottom_swipe_right: default_left_bottom_action(),
             right_top_swipe_left: default_right_top_action(),
@@ -557,91 +561,6 @@ pub fn resolve_screenshot_base_dir(configured: &str) -> PathBuf {
         }
     }
     PathBuf::from(trimmed)
-}
-
-/// Target screen selector for an automatic window routing rule persisted in `~/.config/idis.yaml`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum WindowRouteTarget {
-    /// Route to any currently active ephemeral standalone virtual display.
-    #[default]
-    AnyVirtual,
-    /// Route to an ephemeral standalone virtual display matching `name` (case-insensitive).
-    VirtualName { name: String },
-    /// Route to any connected iPad extended screen.
-    AnyIpad,
-    /// Route to a specific connected iPad identified by its handshake fingerprint.
-    Device { fingerprint: String },
-    /// Route to the standalone Web independent screen when active.
-    WebScreen,
-    /// Route to a specific OS display ID (e.g. a secondary physical monitor or Windows Virtual Display Driver).
-    Display { display_id: u32 },
-    /// Route back to the host primary display.
-    MainDisplay,
-}
-
-/// Persistent automatic window-routing rule saved in `~/.config/idis.yaml`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WindowRule {
-    pub id: String,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default)]
-    pub app_name: String,
-    #[serde(default)]
-    pub bundle_id: String,
-    #[serde(default)]
-    pub title_contains: String,
-    /// When `true`, only matches floating overlay windows (`layer > 0`, e.g. Notion recording bar)
-    /// while leaving normal app windows untouched.
-    #[serde(default)]
-    pub floating_only: bool,
-    #[serde(default)]
-    pub target: WindowRouteTarget,
-    #[serde(default)]
-    pub layout: WindowMoveLayout,
-}
-
-impl WindowRule {
-    pub fn validate_and_normalize(&mut self) -> Result<()> {
-        let clean = |s: &str, max: usize| -> String {
-            s.chars()
-                .filter(|c| !c.is_control())
-                .collect::<String>()
-                .trim()
-                .chars()
-                .take(max)
-                .collect()
-        };
-        self.id = clean(&self.id, 64);
-        if self.id.is_empty() {
-            return Err(anyhow!("窗口规则 ID 不能为空"));
-        }
-        self.app_name = clean(&self.app_name, 128);
-        self.bundle_id = clean(&self.bundle_id, 128);
-        self.title_contains = clean(&self.title_contains, 128);
-        if self.app_name.is_empty() && self.bundle_id.is_empty() && self.title_contains.is_empty() {
-            return Err(anyhow!("窗口规则至少需要填写应用名、Bundle ID 或窗口标题关键字之一"));
-        }
-        match &mut self.target {
-            WindowRouteTarget::VirtualName { name } => {
-                *name = clean(name, 64);
-                if name.is_empty() {
-                    return Err(anyhow!("指定虚拟屏名称不能为空"));
-                }
-            }
-            WindowRouteTarget::Device { fingerprint } => {
-                let fp = normalize_fingerprint(fingerprint)
-                    .ok_or_else(|| anyhow!("窗口规则中的目标设备指纹无效: {fingerprint:?}"))?;
-                *fingerprint = fp;
-            }
-            WindowRouteTarget::Display { display_id } if *display_id == 0 => {
-                return Err(anyhow!("目标显示器 ID 必须大于 0"));
-            }
-            _ => {}
-        }
-        Ok(())
-    }
 }
 
 /// A named reusable configuration preset stored inside `~/.config/idis.yaml`.
@@ -898,6 +817,28 @@ impl Default for WebConfigSection {
     }
 }
 
+fn is_default_ffmpeg_path(s: &str) -> bool {
+    let t = s.trim();
+    t.is_empty() || t == "ffmpeg"
+}
+
+/// Sanitize and validate a configured FFmpeg executable path.
+/// Returns `""` for default (`""` or `"ffmpeg"`), or the trimmed custom path.
+pub fn normalize_ffmpeg_path(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() > 1024 {
+        return Err(anyhow!("FFmpeg 路径过长（上限 1024 字符）"));
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err(anyhow!("FFmpeg 路径不能包含控制字符或换行符"));
+    }
+    if trimmed.is_empty() || trimmed == "ffmpeg" {
+        Ok(String::new())
+    } else {
+        Ok(trimmed.to_string())
+    }
+}
+
 /// Unified YAML configuration model saved at `~/.config/idis.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserConfigFile {
@@ -941,10 +882,11 @@ pub struct UserConfigFile {
     pub active_preset: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub presets: Vec<ConfigPreset>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub window_rules: Vec<WindowRule>,
     #[serde(default, skip_serializing_if = "EdgeGesturesConfig::is_default")]
     pub gestures: EdgeGesturesConfig,
+    /// Optional custom FFmpeg executable path for Linux/Windows capture & encoding (empty = `"ffmpeg"` from `PATH`).
+    #[serde(default, skip_serializing_if = "is_default_ffmpeg_path")]
+    pub ffmpeg_path: String,
     #[serde(default)]
     pub trusted_devices: Vec<TrustedDevice>,
 }
@@ -972,8 +914,8 @@ impl Default for UserConfigFile {
             polling: PollingConfigSection::default(),
             active_preset: None,
             presets: Vec::new(),
-            window_rules: Vec::new(),
             gestures: EdgeGesturesConfig::default(),
+            ffmpeg_path: String::new(),
             trusted_devices: Vec::new(),
         }
     }
@@ -1117,36 +1059,8 @@ impl UserConfigFile {
             normalized_presets.push(p);
         }
         self.presets = normalized_presets;
-
-        let raw_rules = std::mem::take(&mut self.window_rules);
-        let mut used_rule_ids: std::collections::HashSet<String> = raw_rules
-            .iter()
-            .map(|r| r.id.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        let mut normalized_rules: Vec<WindowRule> =
-            Vec::with_capacity(raw_rules.len().min(MAX_WINDOW_RULES));
-        let mut auto_rule_seq = 1usize;
-        for (idx, mut rule) in raw_rules.into_iter().enumerate() {
-            if rule.id.trim().is_empty() {
-                let mut candidate = format!("rule-{auto_rule_seq}");
-                while !used_rule_ids.insert(candidate.clone()) {
-                    auto_rule_seq += 1;
-                    candidate = format!("rule-{auto_rule_seq}");
-                }
-                auto_rule_seq += 1;
-                rule.id = candidate;
-            }
-            rule.validate_and_normalize()
-                .with_context(|| format!("window_rules[{idx}] 配置无效"))?;
-            normalized_rules.retain(|existing| existing.id != rule.id);
-            if normalized_rules.len() >= MAX_WINDOW_RULES {
-                return Err(anyhow!("窗口规则数量不能超过 {MAX_WINDOW_RULES} 条"));
-            }
-            normalized_rules.push(rule);
-        }
-        self.window_rules = normalized_rules;
         self.gestures.validate_and_normalize()?;
+        self.ffmpeg_path = normalize_ffmpeg_path(&self.ffmpeg_path)?;
 
         let raw_devices = std::mem::take(&mut self.trusted_devices);
         let mut normalized: Vec<TrustedDevice> =

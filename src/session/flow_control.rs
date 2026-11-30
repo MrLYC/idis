@@ -416,6 +416,9 @@ pub(super) struct WebSubscriberEntry {
     pub(super) fingerprint: Option<String>,
     pub(super) label: Option<String>,
     pub(super) is_admin: bool,
+    pub(super) is_preview_only: bool,
+    pub(super) target_screen: Option<String>,
+    pub(super) screen_epoch: Arc<AtomicU64>,
     pub(super) connected_at: Instant,
     pub(super) visible: Arc<AtomicBool>,
     pub(super) tx: FrameSender,
@@ -435,8 +438,11 @@ impl WebSubscriberEntry {
 pub struct WebStreamSubscription {
     pub id: u64,
     pub rx: FrameReceiver,
+    pub(super) screen_epoch: Arc<AtomicU64>,
     pub(super) subscribers: Arc<Mutex<Vec<WebSubscriberEntry>>>,
     pub(super) standalone_capture: Arc<Mutex<Option<ActiveCapture>>>,
+    pub(super) custom_captures: Arc<Mutex<HashMap<String, ActiveCapture>>>,
+    pub(super) custom_last_frames: super::CustomWebLastFramesMap,
     pub(super) sessions: Arc<Mutex<HashMap<String, ClientSession>>>,
     pub(super) web_screen_mode: Arc<AtomicU8>,
     pub(super) web_follow_ipad_session_id: Arc<AtomicU64>,
@@ -450,9 +456,23 @@ pub struct WebStreamSubscription {
     pub(super) activity_signal: Arc<(Mutex<u64>, Condvar)>,
 }
 
+impl WebStreamSubscription {
+    pub fn screen_epoch(&self) -> u64 {
+        self.screen_epoch.load(Ordering::Acquire)
+    }
+
+    pub fn target_screen(&self) -> Option<String> {
+        self.subscribers
+            .lock()
+            .ok()
+            .and_then(|subs| subs.iter().find(|s| s.id == self.id)?.target_screen.clone())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sync_capture_pause_states_inner(
     standalone_capture: &Arc<Mutex<Option<ActiveCapture>>>,
+    custom_captures: &Arc<Mutex<HashMap<String, ActiveCapture>>>,
     sessions: &Arc<Mutex<HashMap<String, ClientSession>>>,
     subscribers: &Arc<Mutex<Vec<WebSubscriberEntry>>>,
     web_screen_mode: &Arc<AtomicU8>,
@@ -465,19 +485,28 @@ pub(super) fn sync_capture_pause_states_inner(
 ) {
     let mut updates: Vec<(SharedCaptureHandle, bool)> = Vec::new();
     {
-        // Consistent lock order: `standalone_web_capture` -> `sessions` -> `web_subscribers`.
+        // Consistent lock order: `standalone_web_capture` -> `custom_web_captures` -> `sessions` -> `web_subscribers`.
         let standalone = standalone_capture.lock().unwrap();
+        let custom = custom_captures.lock().unwrap();
         let sess_map = sessions.lock().unwrap();
         let subs = subscribers.lock().unwrap();
-        let visible_web_viewers = subs
+        let web_allowed =
+            !host_lock_paused_web.load(Ordering::Acquire) && !web_lock_disconnect_blocking;
+        let visible_default_viewers = subs
             .iter()
-            .filter(|s| s.visible.load(Ordering::Acquire))
+            .filter(|s| s.target_screen.is_none() && s.visible.load(Ordering::Acquire))
             .count();
-        let web_wants_frames = visible_web_viewers > 0
-            && !host_lock_paused_web.load(Ordering::Acquire)
-            && !web_lock_disconnect_blocking;
+        let web_wants_frames = visible_default_viewers > 0 && web_allowed;
         if let Some(ref cap) = *standalone {
             updates.push((cap.handle.clone(), !web_wants_frames));
+        }
+        for (screen_id, cap) in custom.iter() {
+            let has_visible = web_allowed
+                && subs.iter().any(|s| {
+                    s.target_screen.as_deref() == Some(screen_id.as_str())
+                        && s.visible.load(Ordering::Acquire)
+                });
+            updates.push((cap.handle.clone(), !has_visible));
         }
         let dedicated_web =
             WebScreenMode::from_u8(web_screen_mode.load(Ordering::Acquire)) != WebScreenMode::FollowIpad;
@@ -553,10 +582,28 @@ pub(super) fn sync_capture_pause_states_inner(
             if let Some(ref cap) = sess.capture {
                 let ipad_paused =
                     sess.stream_paused.load(Ordering::Acquire) || ipad_lock_paused;
-                // Only the single FollowIpad owner iPad needs to stay unpaused for visible Web viewers;
-                // non-owner paused iPads can cleanly pause & release their IOPMAssertion (PWR-1).
+                let my_screen_id = format!(
+                    "ipad:{}",
+                    sess.fingerprint
+                        .as_deref()
+                        .map(|fp| fp.to_ascii_lowercase())
+                        .unwrap_or_else(|| {
+                            sess.handshake
+                                .as_ref()
+                                .map(|h| h.name.trim().to_string())
+                                .unwrap_or_default()
+                        })
+                );
+                let has_pinned_web = web_allowed
+                    && subs.iter().any(|s| {
+                        s.target_screen.as_deref() == Some(my_screen_id.as_str())
+                            && s.visible.load(Ordering::Acquire)
+                    });
+                // Only the single FollowIpad owner iPad (or an iPad explicitly pinned by a viewer)
+                // needs to stay unpaused for visible Web viewers; non-owner paused iPads can cleanly
+                // pause & release their IOPMAssertion (PWR-1).
                 let is_web_owner = !dedicated_web && sess.id == first_active_sid;
-                let should_pause = if is_web_owner && web_wants_frames {
+                let should_pause = if (is_web_owner && web_wants_frames) || has_pinned_web {
                     false
                 } else {
                     ipad_paused
@@ -597,26 +644,51 @@ impl Drop for WebStreamSubscription {
             }
             cvar.notify_all();
         }
-        // Lock order: `standalone_capture` -> `subscribers` (never held by stream_thread).
-        // Re-check `subscribers.is_empty()` under `standalone_capture` to eliminate TOCTOU race
-        // with a concurrently subscribing Viewer 2.
-        let cap_opt = {
+        // Lock order: `standalone_capture` -> `custom_captures` -> `subscribers` (never held by stream_thread).
+        // Re-check subscribers under capture locks to eliminate TOCTOU races with concurrently joining viewers.
+        let (cap_opt, unused_custom) = {
             let mut cap_guard = self.standalone_capture.lock().unwrap();
+            let mut custom_guard = self.custom_captures.lock().unwrap();
             let subs = self.subscribers.lock().unwrap();
-            if subs.is_empty() {
+            let has_default_viewer = subs.iter().any(|s| s.target_screen.is_none());
+            let standalone_dead = if !has_default_viewer {
                 cap_guard.take()
             } else {
                 None
+            };
+            let dead_keys: Vec<String> = custom_guard
+                .keys()
+                .filter(|k| !subs.iter().any(|s| s.target_screen.as_deref() == Some(k.as_str())))
+                .cloned()
+                .collect();
+            let mut dead_caps = Vec::with_capacity(dead_keys.len());
+            for k in &dead_keys {
+                if let Some(c) = custom_guard.remove(k) {
+                    dead_caps.push((k.clone(), c));
+                }
             }
+            if !dead_keys.is_empty() {
+                if let Ok(mut lf) = self.custom_last_frames.lock() {
+                    for k in &dead_keys {
+                        lf.remove(k);
+                    }
+                }
+            }
+            (standalone_dead, dead_caps)
         };
         if let Some(mut cap) = cap_opt {
-            info!("Last Web viewer disconnected — releasing standalone extended virtual display");
+            info!("Last default Web viewer disconnected — releasing standalone extended virtual display");
+            cap.shutdown();
+        }
+        for (screen_id, mut cap) in unused_custom {
+            info!("Last Web viewer for screen '{screen_id}' disconnected — stopping on-demand capture");
             cap.shutdown();
         }
         // In shared (follow-iPad) mode, if the last Web viewer disconnected while the iPad was
         // paused (StopStream / lock-pause), immediately pause the iPad capture & release IOPMAssertion.
         sync_capture_pause_states_inner(
             &self.standalone_capture,
+            &self.custom_captures,
             &self.sessions,
             &self.subscribers,
             &self.web_screen_mode,
@@ -674,12 +746,39 @@ pub(super) fn send_frame_to_web_subscribers_tagged(
     }
     let seq = NEXT_WEB_FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
     subs.retain(|s| {
+        if s.target_screen.is_some() {
+            return true;
+        }
         if !s.visible.load(Ordering::Acquire) {
             // Hidden tab paused: skip waking WS writer while keeping the subscription alive
             // (`WebStreamSubscription::drop` removes entries on disconnect).
             return true;
         }
         s.tx.send_latest_shared_tagged(seq, source_epoch, frame.clone())
+    });
+}
+
+pub(super) fn send_frame_to_web_subscribers_for_target(
+    subscribers: &Arc<Mutex<Vec<WebSubscriberEntry>>>,
+    target_screen: &str,
+    frame: Arc<EncodedFrame>,
+) {
+    let Ok(mut subs) = subscribers.lock() else {
+        return;
+    };
+    if subs.is_empty() {
+        return;
+    }
+    let seq = NEXT_WEB_FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
+    subs.retain(|s| {
+        if s.target_screen.as_deref() != Some(target_screen) {
+            return true;
+        }
+        if !s.visible.load(Ordering::Acquire) {
+            return true;
+        }
+        let tag = s.screen_epoch.load(Ordering::Acquire);
+        s.tx.send_latest_shared_tagged(seq, tag, frame.clone())
     });
 }
 

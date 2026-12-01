@@ -167,8 +167,30 @@ pub fn build_windows_gdigrab_input_args(
     ]
 }
 
+enum SpawnedFfmpegChild {
+    Std(Child),
+    #[cfg(target_os = "windows")]
+    WinDesktop(crate::platform::windows_service::WinDesktopChild),
+}
+
+impl SpawnedFfmpegChild {
+    fn kill_and_wait(&mut self) {
+        match self {
+            Self::Std(c) => {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            #[cfg(target_os = "windows")]
+            Self::WinDesktop(c) => {
+                c.kill();
+                c.wait();
+            }
+        }
+    }
+}
+
 pub struct FfmpegProcess {
-    child: Child,
+    child: SpawnedFfmpegChild,
     stop: Arc<AtomicBool>,
     exited: Arc<AtomicBool>,
     last_stderr: Arc<Mutex<Option<String>>>,
@@ -381,40 +403,129 @@ impl FfmpegProcess {
         tx: FrameSender,
         suppress_close_on_exit: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     ) -> Result<Self> {
+        Self::spawn_with_exit_guard_on_desktop(spec, tx, suppress_close_on_exit, None)
+    }
+
+    /// Spawn FFmpeg, optionally targeting a specific Win32 desktop (`"Default"` / `"Winlogon"`)
+    /// when running in Windows `LocalSystem` service worker mode.
+    pub fn spawn_with_exit_guard_on_desktop(
+        spec: &FfmpegPipelineSpec,
+        tx: FrameSender,
+        suppress_close_on_exit: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+        win_desktop: Option<&str>,
+    ) -> Result<Self> {
         let (args, w, h) = spec.build_args();
-        let mut cmd = Command::new(&spec.ffmpeg_path);
-        crate::proxy::strip_proxy_env_on_command(&mut cmd);
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-        cmd.args(&args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        #[cfg(not(target_os = "windows"))]
+        let _ = win_desktop;
 
-        info!(
-            "Spawning FFmpeg capture ({} -> {}x{} @ {}fps, encoder={})",
-            spec.ffmpeg_path, w, h, spec.fps, spec.encoder
-        );
-        let mut child = cmd.spawn().with_context(|| {
-            format!(
-                "failed to launch {:?} — please install FFmpeg (Linux: `sudo apt install ffmpeg`, Windows: `winget install Gyan.FFmpeg`)",
-                spec.ffmpeg_path
-            )
-        })?;
-
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| anyhow!("failed to capture ffmpeg stdout"))?;
-        let stderr = child.stderr.take();
+        let (child, mut stdout, stderr): (
+            SpawnedFfmpegChild,
+            Box<dyn Read + Send>,
+            Option<Box<dyn Read + Send>>,
+        ) = {
+            #[cfg(target_os = "windows")]
+            if let Some(desk) = win_desktop.map(str::trim).filter(|s| !s.is_empty()) {
+                info!(
+                    "Spawning FFmpeg capture on desktop {:?} ({} -> {}x{} @ {}fps, encoder={})",
+                    desk, spec.ffmpeg_path, w, h, spec.fps, spec.encoder
+                );
+                let mut win_child = crate::platform::windows_service::spawn_process_on_desktop(
+                    &spec.ffmpeg_path,
+                    &args,
+                    desk,
+                )
+                .with_context(|| {
+                    format!(
+                        "failed to launch {:?} on Windows desktop {:?}",
+                        spec.ffmpeg_path, desk
+                    )
+                })?;
+                let out = win_child
+                    .stdout
+                    .take()
+                    .ok_or_else(|| anyhow!("failed to capture ffmpeg stdout on desktop {desk}"))?;
+                let err = win_child
+                    .stderr
+                    .take()
+                    .map(|f| Box::new(f) as Box<dyn Read + Send>);
+                (
+                    SpawnedFfmpegChild::WinDesktop(win_child),
+                    Box::new(out) as Box<dyn Read + Send>,
+                    err,
+                )
+            } else {
+                let mut cmd = Command::new(&spec.ffmpeg_path);
+                crate::proxy::strip_proxy_env_on_command(&mut cmd);
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
+                cmd.args(&args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                info!(
+                    "Spawning FFmpeg capture ({} -> {}x{} @ {}fps, encoder={})",
+                    spec.ffmpeg_path, w, h, spec.fps, spec.encoder
+                );
+                let mut std_child = cmd.spawn().with_context(|| {
+                    format!(
+                        "failed to launch {:?} — please install FFmpeg (Linux: `sudo apt install ffmpeg`, Windows: `winget install Gyan.FFmpeg`)",
+                        spec.ffmpeg_path
+                    )
+                })?;
+                let out = std_child
+                    .stdout
+                    .take()
+                    .ok_or_else(|| anyhow!("failed to capture ffmpeg stdout"))?;
+                let err = std_child
+                    .stderr
+                    .take()
+                    .map(|f| Box::new(f) as Box<dyn Read + Send>);
+                (
+                    SpawnedFfmpegChild::Std(std_child),
+                    Box::new(out) as Box<dyn Read + Send>,
+                    err,
+                )
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let mut cmd = Command::new(&spec.ffmpeg_path);
+                crate::proxy::strip_proxy_env_on_command(&mut cmd);
+                cmd.args(&args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                info!(
+                    "Spawning FFmpeg capture ({} -> {}x{} @ {}fps, encoder={})",
+                    spec.ffmpeg_path, w, h, spec.fps, spec.encoder
+                );
+                let mut std_child = cmd.spawn().with_context(|| {
+                    format!(
+                        "failed to launch {:?} — please install FFmpeg (Linux: `sudo apt install ffmpeg`, Windows: `winget install Gyan.FFmpeg`)",
+                        spec.ffmpeg_path
+                    )
+                })?;
+                let out = std_child
+                    .stdout
+                    .take()
+                    .ok_or_else(|| anyhow!("failed to capture ffmpeg stdout"))?;
+                let err = std_child
+                    .stderr
+                    .take()
+                    .map(|f| Box::new(f) as Box<dyn Read + Send>);
+                (
+                    SpawnedFfmpegChild::Std(std_child),
+                    Box::new(out) as Box<dyn Read + Send>,
+                    err,
+                )
+            }
+        };
         let last_stderr = Arc::new(Mutex::new(None));
         let last_stderr_bg = last_stderr.clone();
 
-        if let Some(mut err_pipe) = stderr {
+        let stderr_thread = stderr.map(|mut err_pipe| {
             thread::spawn(move || {
                 // Bound retained stderr to 8 KiB while draining the pipe so noisy FFmpeg stderr
                 // can never OOM `idis` or backpressure/SIGPIPE the encoder subprocess.
@@ -455,13 +566,15 @@ impl FfmpegProcess {
                         warn!("ffmpeg stderr: {trimmed}");
                     }
                 }
-            });
-        }
+            })
+        });
 
         let stop = Arc::new(AtomicBool::new(false));
         let exited = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
         let exited_bg = exited.clone();
+        let last_stderr_reader = last_stderr.clone();
+        let ffmpeg_path_log = spec.ffmpeg_path.clone();
         let reader_thread = thread::spawn(move || {
             let mut splitter = AnnexBSplitter::new();
             let mut buf = [0u8; 65536];
@@ -489,6 +602,11 @@ impl FfmpegProcess {
                     }
                 }
             }
+            // Wait for `stderr_thread` to flush the final error lines BEFORE closing `tx` so
+            // `last_runtime_error()` never races with stdout EOF on fast startup failures.
+            if let Some(st_h) = stderr_thread {
+                let _ = st_h.join();
+            }
             exited_bg.store(true, Ordering::Release);
             // Live FFmpeg screen capture never reaches a clean natural EOF unless stopped or
             // externally killed/crashed — do NOT flush `splitter.finish()`, which would emit a
@@ -497,6 +615,21 @@ impl FfmpegProcess {
                 if suppress_close_on_exit.as_ref().is_some_and(|f| f()) {
                     info!("FFmpeg capture exited while host screen is locked — keeping frame stream alive until unlock");
                 } else {
+                    if let Ok(mut g) = last_stderr_reader.lock() {
+                        match g.as_deref() {
+                            Some(err) if err.contains("Failed to capture image (error 5)") => {
+                                *g = Some(format!(
+                                    "Windows 拒绝抓屏访问 (error 5)：请确认主机未锁屏、远程桌面未断开，且 idis 运行在当前登录用户的交互式桌面中（非 Session 0 后台服务）。原始输出：{err}"
+                                ));
+                            }
+                            None => {
+                                *g = Some(format!(
+                                    "FFmpeg ({ffmpeg_path_log}) 无报错输出即退出：请检查 FFmpeg 路径是否为可直接运行的完整可执行文件（避免缺失 DLL 或 shim 失败），并确认运行在交互式桌面会话中"
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
                     warn!("FFmpeg capture process exited unexpectedly — closing frame stream");
                     tx.close();
                 }
@@ -523,8 +656,7 @@ impl FfmpegProcess {
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.child.kill_and_wait();
         if let Some(t) = self.reader_thread.take() {
             let _ = t.join();
         }

@@ -11,7 +11,7 @@ Turn any browser on your local network (tablet, laptop, phone, secondary PC) int
 
 - **Zero-Install Web Secondary Screen**
   - Hardware-accelerated H.264 capture with MSE fMP4 streaming for Chrome, Safari, Edge, and iOS 17+ (`ManagedMediaSource`). Scan a QR code or enter a passcode to go fullscreen immediately.
-  - Flexible display sources: **Independent virtual secondary display** (macOS), **Primary display**, or **Follow** mode, plus **per-viewer target screen assignment** from the Admin Console, custom resolution, Retina HiDPI, quality presets, and flicker-free constant-resolution ABR.
+  - Flexible display sources: **Independent virtual secondary display** (macOS), **Primary display**, or **Follow** mode, plus **per-viewer target screen assignment** from the Admin Console, **Auto (match host main display)** and custom resolutions, Retina HiDPI, quality presets, flicker-free constant-resolution ABR, jitter-aware Wi-Fi flow control, and domain-aware viewer links (works seamlessly over LAN hostnames & Tailscale).
   - Built-in **LAN WebRTC P2P Relay**: when multiple browsers watch simultaneously, viewers automatically form a shallow LAN relay tree to offload host bandwidth, with seamless WebSocket fallback.
 - **Strict Admin / Viewer Port Isolation & Idle Auto-Close**
   - The Web Admin Console defaults to loopback-only (`127.0.0.1:8787`, passwordless locally) and strictly rejects viewer/streaming endpoints.
@@ -60,7 +60,8 @@ idis --web --max-web-viewers 2 --web-view-token "your-passcode" --qr
 ### 3. Platform Prerequisites
 
 - **macOS (12.3+)**: Grant **Screen Recording** permission (and **Accessibility** if enabling optional remote input injection) in *System Settings → Privacy & Security*.
-- **Linux / Windows**: Ensure `ffmpeg` is in `PATH` (or pass `--ffmpeg-path`).
+- **Linux / Windows**: Ensure `ffmpeg` is in `PATH` (or pass `--ffmpeg-path` / set it in the Web Admin Console).
+  - **Windows interactive vs. service mode**: Standalone `idis.exe` must run inside a **local interactive desktop** (launching from SSH / Session 0 triggers an automatic terminal & Web Admin warning). For SSH deployment, auto-start at boot, and **viewing/unlocking the Windows Lock Screen (Winlogon) & UAC prompts remotely** (with `Ctrl+Alt+Del` SAS support), install as a `LocalSystem` service from an elevated PowerShell: `idis.exe --install-service --web --web-bind 0.0.0.0:8787`.
 
 ---
 

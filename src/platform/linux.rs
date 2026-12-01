@@ -532,6 +532,8 @@ impl DisplayBackend for LinuxBackend {
             accessibility_granted: true,
             screen_recording_permission_required: false,
             screen_recording_granted: true,
+            secure_desktop_capture: false,
+            can_send_sas: false,
         }
     }
 

@@ -461,9 +461,11 @@ mod tests {
             move_cursor_on_hotkey: false,
             left_top_swipe_right: GestureAction::Hotkey {
                 keys: "ctrl+left".into(),
+                move_cursor_to_ipad: None,
             },
             left_bottom_swipe_right: GestureAction::Hotkey {
                 keys: "cmd+tab".into(),
+                move_cursor_to_ipad: None,
             },
             right_top_swipe_left: GestureAction::TogglePause,
             right_bottom_swipe_left: GestureAction::ToggleInput,

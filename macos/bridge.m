@@ -887,6 +887,9 @@ static CVPixelBufferRef id_pixel_buffer_from_cgimage(CGImageRef image, uint32_t 
     _Atomic uint32_t _captureTier;
     _Atomic uint32_t _nullPbLogCount;
     _Atomic BOOL _fallbackBusy;
+    // Active SCStream capture FPS; focus/ABR FPS drops below this pace raw frames before
+    // VTCompressionSession instead of blocking on `[SCStream updateConfiguration:]`.
+    _Atomic uint32_t _scConfiguredFps;
 }
 @property (nonatomic, strong) IDVirtualDisplayWrapper *virtualDisplay;
 @property (nonatomic, assign) BOOL useVirtualDisplay;
@@ -1469,7 +1472,21 @@ static inline CMTime id_sc_min_frame_interval(uint32_t fps) {
         [self armRefineTimer];
     }
 
-    int32_t effFps = (int32_t)(self.fps > 0 ? self.fps : 30);
+    uint32_t effFpsU32 = self.fps > 0 ? self.fps : 30;
+    uint32_t scFpsU32 = atomic_load_explicit(&_scConfiguredFps, memory_order_acquire);
+    if (!needKeyframe && scFpsU32 > 0 && effFpsU32 < scFpsU32) {
+        uint64_t nowNs = id_monotonic_ns();
+        uint64_t lastEncNs = atomic_load_explicit(&_lastEncodeNs, memory_order_relaxed);
+        // Pace raw frames BEFORE VTCompressionSession (with 10% phase-jitter tolerance) so
+        // focus/ABR FPS throttling avoids SCStream `updateConfiguration:` stalls while keeping
+        // the encoded IPPP reference chain 100% contiguous.
+        uint64_t minIntervalNs = 900000000ULL / (uint64_t)effFpsU32;
+        if (lastEncNs > 0 && nowNs >= lastEncNs && (nowNs - lastEncNs) < minIntervalNs) {
+            return;
+        }
+    }
+
+    int32_t effFps = (int32_t)effFpsU32;
     int64_t step90k = 90000 / effFps;
     if (step90k < 1) step90k = 1;
     self.frameIndex++;
@@ -1909,6 +1926,7 @@ static inline CMTime id_sc_min_frame_interval(uint32_t fps) {
                         cfg.pixelFormat = kCVPixelFormatType_32BGRA;
                     }
                     cfg.minimumFrameInterval = id_sc_min_frame_interval(fps);
+                    atomic_store_explicit(&self->_scConfiguredFps, fps > 0 ? fps : 30, memory_order_release);
                     cfg.queueDepth = 4;
 
                     if (tier >= 2) {
@@ -2819,7 +2837,6 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
     __block uint32_t savedPrevMaxEdge = 0;
     dispatch_sync(self.queue, ^{
         if (atomic_load_explicit(&self->_stopped, memory_order_acquire)) return;
-        uint32_t prevFps = self.fps;
         uint32_t prevEncW = self.encWidth;
         uint32_t prevEncH = self.encHeight;
         savedPrevFps = self.fps;
@@ -2834,7 +2851,11 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
         uint32_t logW = self.requestedLogicalW >= 320 ? self.requestedLogicalW : 1024;
         uint32_t logH = self.requestedLogicalH >= 240 ? self.requestedLogicalH : 768;
         [self computeCapturePixelWidth:&newPixW height:&newPixH logicalWidth:logW logicalHeight:logH];
-        needStreamUpdate = (newPixW != prevEncW || newPixH != prevEncH || effFps != prevFps);
+        uint32_t scFps = atomic_load_explicit(&self->_scConfiguredFps, memory_order_acquire);
+        // Only reconfigure SCStream when pixel dimensions change or target FPS exceeds SCStream's
+        // configured capture rate; lower FPS (unfocused focus-halving / ABR step-down) is paced
+        // cleanly before VTCompressionSession with zero SCStream stall.
+        needStreamUpdate = (newPixW != prevEncW || newPixH != prevEncH || (scFps > 0 && effFps > scFps));
         // Apply bitrate/QP immediately on existing encoder so even before SCStream switches, bitrate drops cleanly.
         [self applyMotionEncoderBitratePropsLocked];
     });
@@ -2927,6 +2948,8 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
                     id_diag_log("abr_sc_update_err", @"timeout=%d err=%@", waitRes != 0 ? 1 : 0, updErr ? updErr.localizedDescription : @"none");
                     ok = NO;
                     [self scheduleCaptureRestartAfterMs:200 targetW:newPixW targetH:newPixH attempt:0];
+                } else {
+                    atomic_store_explicit(&self->_scConfiguredFps, effFps, memory_order_release);
                 }
             }
         });

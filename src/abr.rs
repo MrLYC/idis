@@ -431,6 +431,39 @@ impl InFlightController {
         }
     }
 
+    /// Robust natural RTT jitter spread (`P83 - P17`, capped at `0..=60ms`) from recent
+    /// non-congested samples so normal Wi-Fi airtime variance (e.g. 45–80ms) is distinguished
+    /// from genuine router bufferbloat.
+    pub fn rtt_jitter_ms(&self) -> f64 {
+        if self.rtt_history.len() < 4 {
+            return 0.0;
+        }
+        let mut sorted: Vec<f64> = self.rtt_history.iter().copied().collect();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let lo = sorted[sorted.len() / 6];
+        let hi = sorted[(sorted.len() * 5 / 6).min(sorted.len() - 1)];
+        (hi - lo).clamp(0.0, 60.0)
+    }
+
+    /// Suggested IPPP `pending_queue` capacity & max frame age based on current transport jitter:
+    /// stays tight (`4 frames / 180ms`) on USB and clean Wi-Fi, and elastically expands up to
+    /// `8 frames / 300ms` under fluctuating Wi-Fi RTT to absorb brief spikes without breaking the
+    /// P-frame chain and triggering heavy IDR snowballs.
+    pub fn suggested_pending_budget(&self) -> (usize, Duration) {
+        if self.is_usb {
+            return (4, Duration::from_millis(180));
+        }
+        let jitter = self.rtt_jitter_ms();
+        let base_rtt = self.windowed_min_rtt().unwrap_or(0.0);
+        if jitter >= 30.0 || base_rtt >= 75.0 {
+            (8, Duration::from_millis(300))
+        } else if jitter >= 15.0 || base_rtt >= 45.0 {
+            (6, Duration::from_millis(240))
+        } else {
+            (4, Duration::from_millis(180))
+        }
+    }
+
     pub fn limit(&self) -> u32 {
         self.limit
     }
@@ -475,6 +508,7 @@ impl InFlightController {
             Self::WIFI_MAX_WINDOW
         };
 
+        let jitter_ms = if self.is_usb { 0.0 } else { self.rtt_jitter_ms() };
         let queue_ms = if let Some(rtt) = sample.avg_ack_rtt_ms {
             let base = self.windowed_min_rtt().unwrap_or(rtt);
             (rtt - base).max(0.0)
@@ -491,8 +525,11 @@ impl InFlightController {
             || (sample.dropped_frames > 0 && total >= 4 && drop_ratio >= 0.15);
         let has_delivery_pressure = real_drop_pressure || sample.avg_send_ms >= 15.0;
         // Guard against positive-feedback bufferbloat when already expanded above baseline (`limit > 2`):
-        // if saturated queuing delay rises >=55ms above baseline, trim back toward floor=2 (never 1).
-        let expanded_queue_bloat = self.limit > 2 && sample.in_flight_saturated && queue_ms >= 55.0;
+        // scale threshold with observed natural Wi-Fi RTT jitter so normal airtime spread does not
+        // cause false `3 -> 2` oscillation, while real bloat spikes still trim back toward floor=2.
+        let bloat_queue_thresh = (55.0 + jitter_ms).min(95.0);
+        let expanded_queue_bloat =
+            self.limit > 2 && sample.in_flight_saturated && queue_ms >= bloat_queue_thresh;
         // Only collapse `max_in_flight` all the way to 1 when TCP socket writes themselves are
         // blocking or sustained drop pressure coincides with extreme RTT — normal Wi-Fi airtime
         // jitter at `avg_send_ms < 15ms` keeps >=2 frames in flight!
@@ -502,7 +539,7 @@ impl InFlightController {
             || (real_drop_pressure && sample.avg_ack_rtt_ms.is_some_and(|r| r >= 200.0));
         let congested = severe_congestion
             || expanded_queue_bloat
-            || (has_delivery_pressure && queue_ms >= 35.0)
+            || (has_delivery_pressure && queue_ms >= (35.0 + jitter_ms * 0.5).min(65.0))
             || sample.avg_send_ms >= 45.0
             || sample.max_send_ms >= 120
             || (has_delivery_pressure && sample.avg_ack_rtt_ms.is_some_and(|r| r >= 140.0));
@@ -533,7 +570,7 @@ impl InFlightController {
                     .last_expand_at
                     .is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_secs(30))
                 {
-                    self.failed_expand_backoff = (self.failed_expand_backoff + 1).min(3);
+                    self.failed_expand_backoff = (self.failed_expand_backoff + 1).min(2);
                 }
                 self.last_change = now;
                 return Some(self.limit);
@@ -542,15 +579,19 @@ impl InFlightController {
         }
 
         if self.failed_expand_backoff > 0
-            && now.saturating_duration_since(self.last_change) >= Duration::from_secs(60)
+            && now.saturating_duration_since(self.last_change) >= Duration::from_secs(30)
         {
             self.failed_expand_backoff = 0;
         }
 
         self.congested_streak = 0;
-        // Allow up to 20ms natural RTT spread on Wi-Fi (16.7ms 60Hz VSync quantization + airtime
-        // variance) while keeping 12ms tight bound on USB.
-        let clean_queue_cap = if self.is_usb { 12.0 } else { 20.0 };
+        // Adapt clean queue tolerance to observed Wi-Fi RTT jitter (20..=45ms) while keeping
+        // a tight 12ms bound on USB.
+        let clean_queue_cap = if self.is_usb {
+            12.0
+        } else {
+            (20.0 + jitter_ms).min(45.0)
+        };
         let clean_link = queue_ms < clean_queue_cap
             && sample.avg_send_ms < 18.0
             && sample.max_send_ms < 50
@@ -565,12 +606,13 @@ impl InFlightController {
         let base_rtt_ms = self
             .windowed_min_rtt()
             .unwrap_or(if self.is_usb { 10.0 } else { 20.0 });
+        let eff_rtt_ms = base_rtt_ms + if self.is_usb { 0.0 } else { jitter_ms * 0.75 };
         let fps = target_fps.clamp(10, 120) as f64;
-        // Little's law pipeline depth from clean baseline RTT (+2 frame jitter headroom at >=45fps
-        // on Wi-Fi so 60fps at 45-65ms RTT reaches 5-6 in-flight without starving on 67ms jitter).
+        // Little's law pipeline depth from clean baseline RTT + natural jitter allowance so
+        // fluctuating Wi-Fi RTT holds enough in-flight headroom instead of starving or oscillating.
         let min_healthy = 2.min(max_bound);
         let headroom = if !self.is_usb && fps >= 45.0 { 2 } else { 1 };
-        let ideal = (((fps * (base_rtt_ms / 1000.0)).ceil() as u32) + headroom)
+        let ideal = (((fps * (eff_rtt_ms / 1000.0)).ceil() as u32) + headroom)
             .clamp(min_healthy, max_bound);
 
         if self.limit < ideal {
@@ -921,5 +963,43 @@ mod tests {
         let mut usb_ctrl = InFlightController::new(true, now);
         usb_ctrl.sync_manual(4, now);
         assert_eq!(usb_ctrl.limit(), 2);
+    }
+
+    #[test]
+    fn in_flight_controller_absorbs_wifi_rtt_jitter_and_expands_pending_budget() {
+        let t0 = Instant::now();
+        let mut wifi = InFlightController::new(false, t0);
+        // Simulate fluctuating 30fps Wi-Fi (45..80ms natural RTT jitter, fast socket writes, 0 drops):
+        // jitter-aware controller should recognize the spread (~35ms), expand max_in_flight to >=3,
+        // and expand IPPP pending_queue budget above the 4-frame/180ms baseline.
+        let rtts = [46.0, 74.0, 50.0, 79.0, 48.0, 76.0, 52.0, 78.0];
+        for s in 1..=28u64 {
+            let rtt = rtts[(s as usize) % rtts.len()];
+            let sample = AbrWindowSample {
+                sent_frames: 28,
+                dropped_frames: 0,
+                avg_send_ms: 0.3,
+                max_send_ms: 3,
+                avg_ack_rtt_ms: Some(rtt),
+                in_flight_saturated: true,
+            };
+            let _ = wifi.evaluate(&sample, 30, t0 + Duration::from_secs(s));
+        }
+        assert!(
+            wifi.rtt_jitter_ms() >= 20.0,
+            "expected natural Wi-Fi RTT jitter >=20ms, got {:.1}",
+            wifi.rtt_jitter_ms()
+        );
+        assert!(
+            wifi.limit() >= 3,
+            "30fps Wi-Fi with 46-79ms jitter must expand max_in_flight to >=3 (got {})",
+            wifi.limit()
+        );
+        let (cap, age) = wifi.suggested_pending_budget();
+        assert!(cap >= 6 && age >= Duration::from_millis(240));
+
+        // USB stays tight at (4, 180ms) regardless.
+        let usb = InFlightController::new(true, t0);
+        assert_eq!(usb.suggested_pending_budget(), (4, Duration::from_millis(180)));
     }
 }

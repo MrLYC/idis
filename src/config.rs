@@ -519,11 +519,11 @@ pub struct AppConfig {
     #[arg(long, env = "IDIS_WEB_VIEW_TOKEN", help_heading = "Web Console & P2P")]
     pub web_view_token: Option<String>,
 
-    /// Default virtual display width for standalone Web viewer when no iPad is connected (default: 1280)
+    /// Default virtual/main display width for Web secondary screen (0 = auto match host main display / iPad; default: 1280)
     #[arg(long, default_value_t = 1280, help_heading = "Web Console & P2P")]
     pub web_width: u32,
 
-    /// Default virtual display height for standalone Web viewer when no iPad is connected (default: 720)
+    /// Default virtual/main display height for Web secondary screen (0 = auto match host main display / iPad; default: 720)
     #[arg(long, default_value_t = 720, help_heading = "Web Console & P2P")]
     pub web_height: u32,
 
@@ -578,6 +578,30 @@ pub struct AppConfig {
     /// Use synthetic mock display backend (for protocol testing without screen capture)
     #[arg(long, default_value_t = false, help_heading = "Diagnostics & Runtime")]
     pub mock: bool,
+
+    /// [Windows] Install (or update) and start idis as a LocalSystem service supporting lock-screen (Winlogon) and UAC remote unlock (requires Administrator)
+    #[arg(long = "install-service", default_value_t = false, help_heading = "Windows Service")]
+    pub install_service: bool,
+
+    /// [Windows] Stop and uninstall the idis LocalSystem service (requires Administrator)
+    #[arg(long = "uninstall-service", default_value_t = false, help_heading = "Windows Service")]
+    pub uninstall_service: bool,
+
+    /// [Windows] Show idis Windows service status, active console session, and Ctrl+Alt+Del (SAS) policy
+    #[arg(long = "service-status", default_value_t = false, help_heading = "Windows Service")]
+    pub service_status: bool,
+
+    /// Internal: run as Windows SCM Session 0 supervisor
+    #[arg(long = "windows-service", default_value_t = false, hide = true)]
+    pub windows_service: bool,
+
+    /// Internal: run as Windows LocalSystem worker inside active console session
+    #[arg(long = "windows-service-worker", default_value_t = false, hide = true)]
+    pub windows_service_worker: bool,
+
+    /// Internal: named Win32 event signaled by Session 0 supervisor on stop/session switch
+    #[arg(long = "windows-service-stop-event", hide = true)]
+    pub windows_service_stop_event: Option<String>,
 }
 
 impl AppConfig {

@@ -555,10 +555,12 @@ impl SessionRegistry {
                     self.request_active_keyframes();
                 }
                 // Always check if standalone Web capture needs to resume (covers grace-period mode/iPad transitions),
-                // EXCEPT while the host screen is actively locked under a non-Keep policy (or on Windows where
-                // Winlogon secure desktop revokes capture access and would immediately crash FFmpeg with error 5).
+                // EXCEPT while the host screen is actively locked under a non-Keep policy (or on non-service Windows
+                // where Winlogon secure desktop revokes capture access and would immediately crash FFmpeg with error 5).
+                let can_capture_while_locked =
+                    !cfg!(target_os = "windows") || self.backend.capabilities().secure_desktop_capture;
                 if !self.is_host_screen_locked()
-                    || (act_web == LockAction::Keep && !cfg!(target_os = "windows"))
+                    || (act_web == LockAction::Keep && can_capture_while_locked)
                 {
                     self.resume_standalone_web_capture_if_needed();
                 }

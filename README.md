@@ -11,7 +11,7 @@
 
 - **零安装网页副屏（Web Secondary Screen）**
   - 原生硬件 H.264 编码 + MSE fMP4 实时推流，支持 Chrome / Safari / Edge 及 iOS 17+（`ManagedMediaSource`），扫码或输入口令即可全屏观看。
-  - 支持多种屏幕来源：**独立虚拟副屏**（macOS）、**电脑主屏幕**与**跟随模式**，并可在管理端对**每个已连接的网页客户端单独指定要观看的屏幕**，支持自定义分辨率、Retina HiDPI、画质预设与零黑屏恒定分辨率自适应码率（ABR）。
+  - 支持多种屏幕来源：**独立虚拟副屏**（macOS）、**电脑主屏幕**与**跟随模式**，并可在管理端对**每个已连接的网页客户端单独指定要观看的屏幕**，支持「自动 · 跟随主屏」及自定义分辨率、Retina HiDPI、画质预设、零黑屏恒定分辨率自适应码率（ABR）与 Wi-Fi RTT 抖动弹性缓冲；管理端自动优先生成与当前访问域名（含 Tailscale / 内网域名）一致的直达观看链接。
   - 内置 **局域网 WebRTC P2P 中继**：多台浏览器同时观看时自动在局域网内分摊主机带宽，异常时无缝回退至 WebSocket 推流。
 - **管理端与观看端严格端口隔离 + 空闲自动关闭**
   - 管理端默认仅监听本机 `127.0.0.1:8787`（本机免密访问，完全拒绝任何观看端路由）。
@@ -39,8 +39,8 @@
 | 管理端 / 观看端端口隔离与空闲自动关闭 | ✅ | ✅ | ✅ |
 | 独立虚拟副屏与单客户端指定屏幕 | ✅（`CGVirtualDisplay`） | 镜像 / 主屏 | 镜像 / 主屏 |
 | 零编码临时虚拟屏 & 一键弹窗浏览 | ✅ | — | — |
-| 锁屏自动暂停 / 断开策略 | ✅ | ✅（logind / D-Bus） | ✅（OpenInputDesktop 真暂停） |
-| 后台按需唤醒（Socket Activation） | ✅（`launchd`） | ✅（`systemd --user`） | — |
+| 锁屏自动暂停 / 断开 / 远程解锁 | ✅ | ✅（logind / D-Bus） | ✅（OpenInputDesktop 真暂停；`--install-service` 系统服务支持锁屏 Winlogon / UAC 画面与 `Ctrl+Alt+Del` 远程解锁） |
+| 后台按需唤醒 / 系统服务托管 | ✅（`launchd`） | ✅（`systemd --user`） | ✅（`--install-service` LocalSystem 服务，支持 SSH 安装与开机自启） |
 | 可选传统 USB / Wi-Fi 客户端兼容 | ✅ | ✅ | ✅ |
 
 ---
@@ -75,7 +75,8 @@ idis --web
 ### 3. 平台前置依赖
 
 - **macOS（12.3+）**：首次使用时请在 **系统设置 → 隐私与安全性** 中授予 **屏幕录制** 权限；如需开启远程输入控制，还需授予 **辅助功能** 权限。
-- **Linux / Windows**：请确保 `ffmpeg` 位于 `PATH` 中（或通过 `--ffmpeg-path` 指定路径）。
+- **Linux / Windows**：请确保 `ffmpeg` 位于 `PATH` 中（或通过 `--ffmpeg-path` / Web 后台指定路径）。
+  - **Windows 运行模式说明**：绿色直接运行 `idis.exe` 时必须在**本地可交互桌面**中启动（若在 SSH / Session 0 非交互会话中启动，程序会在终端与管理端自动告警）；如需通过 SSH 远程安装、开机自启或在 **Windows 锁屏 / UAC 界面下直接观看并输入密码解锁**，请以管理员身份执行 `idis.exe --install-service --web --web-bind 0.0.0.0:8787`。
 
 ---
 

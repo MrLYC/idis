@@ -1145,7 +1145,7 @@ tr:last-child td {
     <a class="brand" href="#top">
       <span class="brand-mark">id</span>
       <span>idis</span>
-      <span class="brand-ver">v0.3.11</span>
+      <span class="brand-ver">v0.3.12</span>
     </a>
     <nav class="nav-links" aria-label="章节导航">
       <a href="#workflow" data-nav="workflow">使用流程</a>
@@ -1682,10 +1682,10 @@ tr:last-child td {
             <td>多屏与置顶小窗自动归位</td>
           </tr>
           <tr>
-            <td><strong>锁屏自动暂停与断开保护</strong></td>
-            <td>系统锁屏事件实时联动</td>
+            <td><strong>锁屏保护与远程解锁</strong></td>
+            <td>系统锁屏事件实时联动，支持暂停、断开或保持</td>
             <td>暂不支持系统锁屏自动检测</td>
-            <td>系统锁屏瞬间暂停画面或断开</td>
+            <td>支持锁屏瞬时暂停，可选系统服务模式在锁屏与提权界面远程输入密码并一键发送安全解锁快捷键</td>
           </tr>
         </tbody>
       </table>
@@ -2082,14 +2082,14 @@ tr:last-child td {
                 <text x="270" y="180" text-anchor="middle" font-size="13" font-weight="700" fill="#15803D">31 项异常乱码轰炸与极端断网演练</text>
               </g>
               <!-- Layer 1 Base -->
-              <g class="pyr-layer selected" data-pyr="0" role="button" tabindex="0" aria-pressed="true" aria-label="查看底座层：120 项核心与流程测试及 5 组界面校验" style="cursor:pointer;">
+              <g class="pyr-layer selected" data-pyr="0" role="button" tabindex="0" aria-pressed="true" aria-label="查看底座层：132 项核心与流程测试及 5 组界面校验" style="cursor:pointer;">
                 <polygon id="pyr-poly-0" points="56,210 484,210 520,260 20,260" fill="#FFFFFF" stroke="#1C1917" stroke-width="2"/>
-                <text x="270" y="240" text-anchor="middle" font-size="13" font-weight="700" fill="#1C1917">120 项核心与流程测试 + 5 组界面校验</text>
+                <text x="270" y="240" text-anchor="middle" font-size="13" font-weight="700" fill="#1C1917">132 项核心与流程测试 + 5 组界面校验</text>
               </g>
             </svg>
           </div>
           <div class="status-box" id="pyr-detail" aria-live="polite">
-            <strong>底座 · 基础功能与完整流程：</strong>涵盖 90 项核心逻辑体检、27 项完整连接流程检验、3 项模拟器验证与 5 组界面按钮核验，每次更新都在 macOS、Linux、Windows 三端自动全量跑通。
+            <strong>底座 · 基础功能与完整流程：</strong>涵盖 99 项核心逻辑体检、30 项完整连接流程检验、3 项模拟器验证与 5 组界面按钮核验，每次更新都在 macOS、Linux、Windows 三端自动全量跑通。
           </div>
         </div>
 
@@ -2199,7 +2199,7 @@ tr:last-child td {
 <footer class="site-footer">
   <div class="container footer-inner">
     <div>
-      <strong style="font-size: 15px;">idis v0.3.11</strong>
+      <strong style="font-size: 15px;">idis v0.3.12</strong>
       <div style="font-size: 13.5px; color: var(--ink-secondary); margin-top: 4px;">
         免费开源，不收集上传任何隐私数据，默认仅限本机访问。
       </div>
@@ -3348,9 +3348,9 @@ tr:last-child td {
       mods: ["macos", "fmp4", "webscreen", "ws"]
     },
     lock: {
-      title: "锁屏保护联动：瞬间截断画面与输入",
-      desc: "macOS 与 Windows 系统锁屏瞬间立刻清空历史画面残影、自动松开鼠标按键，并按你的设定暂停画面或通知观看端彻底断开。",
-      steps: "① 系统感知锁屏 → ② 锁屏保护引擎校验缓冲时间 → ③ 副屏管家暂停采集清残影 → ④ 通知浏览器遮罩或彻底断开。",
+      title: "锁屏保护与安全桌面联动：按策略暂停或远程解锁",
+      desc: "macOS 与 Windows 锁屏瞬间立刻清空历史画面残影并按设定暂停或断开；Windows 可选安装系统服务，在锁屏与提权界面无缝热切画面并支持远程输入密码解锁。",
+      steps: "① 系统感知锁屏 → ② 锁屏保护引擎校验缓冲时间 → ③ 按策略暂停清残影或热切安全桌面 → ④ 通知浏览器遮罩、断开或提供远程解锁按键。",
       layers: ["platform", "session", "web"],
       mods: ["macos", "windows", "lock", "webscreen", "ws"]
     },
@@ -3386,7 +3386,7 @@ tr:last-child td {
     trust: { label: "设备身份与信任管理", desc: "根据设备特征生成唯一身份标识，横竖屏旋转也能准确认出同一台设备，支持一次性放行与随时撤销。" },
     macos: { label: "macOS 虚拟屏与硬编", desc: "调用 macOS 原生高速录屏、芯片硬件加速、原生虚拟副屏与悬浮窗收纳能力，支持锁屏实时联动。" },
     linux: { label: "Linux 桌面采集", desc: "适配 Linux 桌面原生采集与主流显卡硬件加速，支持多屏几何坐标与高效压缩，暂不支持系统锁屏自动检测。" },
-    windows: { label: "Windows 桌面与窗口", desc: "完美适配多屏不同缩放比例、原生高速抓屏、主流显卡硬件加速、悬浮窗自动归位与锁屏即时联动。" }
+    windows: { label: "Windows 桌面与窗口", desc: "支持多屏不同缩放比例、原生高速抓屏、主流显卡硬件加速、活跃防息屏与非交互会话启动预警，并可选系统服务模式支持锁屏与提权界面远程解锁。" }
   };
 
   function restoreArchLabels() {
@@ -3800,7 +3800,7 @@ tr:last-child td {
   // 9. Chapter 6: Testing Pyramid & Chaos Fault Injector
   // =========================================================================
   var pyrDetails = [
-    "<strong>底座 · 基础功能与完整流程：</strong>涵盖 90 项核心逻辑体检、27 项完整连接流程检验、3 项模拟器验证与 5 组界面按钮核验，每次更新都在 macOS、Linux、Windows 三端自动全量跑通。",
+    "<strong>底座 · 基础功能与完整流程：</strong>涵盖 99 项核心逻辑体检、30 项完整连接流程检验、3 项模拟器验证与 5 组界面按钮核验，每次更新都在 macOS、Linux、Windows 三端自动全量跑通。",
     "<strong>中层 · 31 项异常乱码轰炸与极端断网演练：</strong>专门向系统投喂残缺乱码、模拟极端弱网并反复执行 19 种突然拔线与强退故障，每次代码更新几秒内全部重跑一遍。",
     "<strong>高层 · 仿真设备与真实画面播放检验：</strong>用仿真平板与浏览器批量检验横竖屏旋转、弱网波动、多人接力切换，并确认收到的视频画面每一帧都能清晰播出来。",
     "<strong>塔尖 · 数学全路径穷举与定期轰炸：</strong>用 3 套数学模型穷举所有极端并发组合，再配合每两周自动运行的 5 组高强度乱码轰炸测试，持续挖掘隐蔽边界隐患。"

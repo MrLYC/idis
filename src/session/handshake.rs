@@ -1358,10 +1358,12 @@ impl SessionRegistry {
         if let Ok(mut g) = self.standalone_web_resume_after.lock() {
             *g = None;
         }
+        let can_capture_while_locked =
+            !cfg!(target_os = "windows") || self.backend.capabilities().secure_desktop_capture;
         if self.is_host_lock_paused_web()
             || self.is_web_lock_disconnect_blocking()
             || (self.is_host_screen_locked()
-                && (self.lock_action_web() != LockAction::Keep || cfg!(target_os = "windows")))
+                && (self.lock_action_web() != LockAction::Keep || !can_capture_while_locked))
         {
             return;
         }

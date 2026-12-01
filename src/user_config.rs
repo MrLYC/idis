@@ -137,12 +137,14 @@ fn default_gesture_min_swipe_pct() -> u8 {
 fn default_left_top_action() -> GestureAction {
     GestureAction::Hotkey {
         keys: "ctrl+left".to_string(),
+        move_cursor_to_ipad: None,
     }
 }
 
 fn default_left_bottom_action() -> GestureAction {
     GestureAction::Hotkey {
         keys: "cmd+tab".to_string(),
+        move_cursor_to_ipad: None,
     }
 }
 
@@ -363,7 +365,13 @@ pub enum GestureAction {
     /// Disable Web extended-screen sharing (clears viewer passcode, kicks viewers, closes viewer port).
     CloseWebSharing,
     /// Inject a custom keyboard shortcut (e.g. `ctrl+left`, `cmd+tab`, `ctrl+up`).
-    Hotkey { keys: String },
+    /// Optional `move_cursor_to_ipad` overrides global `EdgeGesturesConfig::move_cursor_on_hotkey`
+    /// for this slot when set (`Some(true)` moves host cursor onto iPad before injecting the key).
+    Hotkey {
+        keys: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        move_cursor_to_ipad: Option<bool>,
+    },
     /// Inject a mouse right-click at the swipe start location.
     RightClick,
     /// Inject a vertical mouse wheel scroll (`delta` clamped to `-1000..=1000`, non-zero).
@@ -391,7 +399,7 @@ impl GestureAction {
             Self::ApplyPreset { preset } => {
                 *preset = ConfigPreset::sanitize_name(preset)?;
             }
-            Self::Hotkey { keys } => {
+            Self::Hotkey { keys, .. } => {
                 let parsed = parse_hotkey_spec(keys)?;
                 *keys = parsed.canonical;
             }
@@ -419,7 +427,16 @@ impl GestureAction {
             Self::Screenshot => "截屏并保存".to_string(),
             Self::LockHost => "锁定电脑屏幕".to_string(),
             Self::CloseWebSharing => "关闭网页分享".to_string(),
-            Self::Hotkey { keys } => format!("快捷键: {keys}"),
+            Self::Hotkey {
+                keys,
+                move_cursor_to_ipad,
+            } => {
+                if *move_cursor_to_ipad == Some(true) {
+                    format!("快捷键: {keys} (移鼠标到 iPad)")
+                } else {
+                    format!("快捷键: {keys}")
+                }
+            }
             Self::RightClick => "模拟鼠标右键".to_string(),
             Self::Scroll { delta } => {
                 if *delta > 0 {
@@ -697,8 +714,13 @@ impl ConfigPreset {
         } else {
             0
         };
-        self.web.width = self.web.width.clamp(320, 3840) & !1;
-        self.web.height = self.web.height.clamp(240, 2160) & !1;
+        if self.web.width >= 320 && self.web.height >= 240 {
+            self.web.width = self.web.width.clamp(320, 3840) & !1;
+            self.web.height = self.web.height.clamp(240, 2160) & !1;
+        } else {
+            self.web.width = 0;
+            self.web.height = 0;
+        }
         self.web.fps = self.web.fps.clamp(5, 120);
         self.web.bitrate_mbps = self.web.bitrate_mbps.clamp(2, 60);
         self.web.hidpi = if self.web.hidpi >= 2 { 2 } else { 1 };
@@ -1056,8 +1078,13 @@ impl UserConfigFile {
             0
         };
 
-        self.web.width = self.web.width.clamp(320, 3840) & !1;
-        self.web.height = self.web.height.clamp(240, 2160) & !1;
+        if self.web.width >= 320 && self.web.height >= 240 {
+            self.web.width = self.web.width.clamp(320, 3840) & !1;
+            self.web.height = self.web.height.clamp(240, 2160) & !1;
+        } else {
+            self.web.width = 0;
+            self.web.height = 0;
+        }
         self.web.fps = self.web.fps.clamp(5, 120);
         self.web.bitrate_mbps = self.web.bitrate_mbps.clamp(2, 60);
         self.web.hidpi = if self.web.hidpi >= 2 { 2 } else { 1 };
@@ -1420,7 +1447,8 @@ gestures:
         assert_eq!(
             parsed.gestures.left_top_swipe_right,
             GestureAction::Hotkey {
-                keys: "cmd+tab".to_string()
+                keys: "cmd+tab".to_string(),
+                move_cursor_to_ipad: None,
             }
         );
         assert_eq!(

@@ -12,15 +12,17 @@ use crate::platform::{
 use crate::protocol::messages::{
     InputEvent, KEY_MOD_ALT, KEY_MOD_CTRL, KEY_MOD_META, KEY_MOD_SHIFT,
 };
+use crate::platform::windows_service;
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
 use std::io::Read;
 use std::mem::{size_of, zeroed};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use windows_sys::Win32::Foundation::{BOOL, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
@@ -62,28 +64,14 @@ pub fn init_process_dpi_awareness() {
     }
 }
 
-/// Native zero-subprocess Windows lock-screen detection via `OpenInputDesktop(DESKTOP_SWITCHDESKTOP)`.
-/// Returns `true` only after an interactive unlocked desktop has been observed at least once,
-/// preventing false positives in headless/service CI environments.
+/// Native zero-subprocess Windows lock-screen detection via `ProcessIdToSessionId` +
+/// `OpenInputDesktop` + `GetUserObjectInformationW(UOI_NAME)`.
+/// - In Session 0 (non-interactive SSH/service), returns `false` (handled separately as a
+///   Session-0 permission warning instead of a fake lock state).
+/// - In Session >= 1 (both user mode and `LocalSystem` service worker mode), returns `true`
+///   whenever the active desktop is `Winlogon` / `Screen-saver` / UAC or inaccessible.
 pub fn is_screen_locked() -> bool {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
-    #[link(name = "user32")]
-    extern "system" {
-        fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> isize;
-        fn CloseDesktop(h_desktop: isize) -> i32;
-    }
-    static SEEN_UNLOCKED: AtomicBool = AtomicBool::new(false);
-    let h = unsafe { OpenInputDesktop(0, 0, DESKTOP_SWITCHDESKTOP) };
-    if h != 0 {
-        unsafe {
-            CloseDesktop(h);
-        }
-        SEEN_UNLOCKED.store(true, Ordering::Relaxed);
-        false
-    } else {
-        SEEN_UNLOCKED.load(Ordering::Relaxed)
-    }
+    windows_service::is_console_desktop_locked()
 }
 
 impl WindowsBackend {
@@ -101,8 +89,10 @@ impl Default for WindowsBackend {
 #[derive(Clone)]
 struct WinMonitorInfo {
     display_id: u32,
+    #[allow(dead_code)]
     hmon: HMONITOR,
     rect: CaptureRect,
+    #[allow(dead_code)]
     work_rect: RECT,
     is_primary: bool,
     device_name: String,
@@ -337,7 +327,25 @@ fn probe_ddagrab(ffmpeg_path: &str, output_idx: u32) -> Option<Option<(u32, u32)
     let Ok(mut child) = cmd.spawn() else {
         return None;
     };
-    let mut err_pipe = child.stderr.take();
+    let err_pipe = child.stderr.take();
+    // Drain stderr concurrently while polling `try_wait()` so Windows's 4 KiB pipe buffer can
+    // never fill up and deadlock verbose `-loglevel info` ddagrab probes.
+    let stderr_handle = err_pipe.map(|mut p| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut scratch = [0u8; 2048];
+            while let Ok(n) = p.read(&mut scratch) {
+                if n == 0 {
+                    break;
+                }
+                if buf.len() < 8192 {
+                    let take = n.min(8192 - buf.len());
+                    buf.extend_from_slice(&scratch[..take]);
+                }
+            }
+            buf
+        })
+    });
     let deadline = Instant::now() + Duration::from_millis(2500);
     let ok = loop {
         match child.try_wait() {
@@ -346,6 +354,9 @@ fn probe_ddagrab(ffmpeg_path: &str, output_idx: u32) -> Option<Option<(u32, u32)
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
                     info!(
                         "Windows ddagrab probe timed out (2500ms) for output_idx={output_idx}"
                     );
@@ -356,14 +367,16 @@ fn probe_ddagrab(ffmpeg_path: &str, output_idx: u32) -> Option<Option<(u32, u32)
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
                 return None;
             }
         }
     };
-    let mut buf = Vec::new();
-    if let Some(ref mut p) = err_pipe {
-        let _ = p.take(4096).read_to_end(&mut buf);
-    }
+    let buf = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
     let stderr_text = String::from_utf8_lossy(&buf);
     if !ok {
         let reason = stderr_text
@@ -417,7 +430,30 @@ fn select_ddagrab_output_idx(
     None
 }
 
-fn send_mouse_input(dx: i32, dy: i32, flags: u32, mouse_data: u32) {
+fn map_monitor_point_to_win32_abs(
+    src_rect: CaptureRect,
+    vp: ContentViewport,
+    x: f64,
+    y: f64,
+) -> (i32, i32) {
+    let rel_x = ((x - vp.pad_x as f64) / vp.content_w.max(1) as f64).clamp(0.0, 1.0);
+    let rel_y = ((y - vp.pad_y as f64) / vp.content_h.max(1) as f64).clamp(0.0, 1.0);
+    let max_dx = src_rect.width.saturating_sub(1) as f64;
+    let max_dy = src_rect.height.saturating_sub(1) as f64;
+    let px = src_rect.x as f64 + rel_x * max_dx;
+    let py = src_rect.y as f64 + rel_y * max_dy;
+
+    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) } as f64;
+    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) } as f64;
+    let vw = (unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(2) - 1) as f64;
+    let vh = (unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(2) - 1) as f64;
+
+    let nx = (((px - vx) * 65535.0) / vw).clamp(0.0, 65535.0).round() as i32;
+    let ny = (((py - vy) * 65535.0) / vh).clamp(0.0, 65535.0).round() as i32;
+    (nx, ny)
+}
+
+fn send_mouse_input_raw(dx: i32, dy: i32, flags: u32, mouse_data: u32) {
     let input = INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -455,7 +491,7 @@ fn map_special_key_to_vk(key_code: u16) -> Option<u16> {
     }
 }
 
-fn send_vk_with_mods(vk: u16, modifiers: u8) {
+fn build_vk_with_mods_inputs(vk: u16, modifiers: u8) -> Vec<INPUT> {
     let mut mods = Vec::with_capacity(4);
     if (modifiers & KEY_MOD_CTRL) != 0 {
         mods.push(VK_CONTROL);
@@ -490,17 +526,40 @@ fn send_vk_with_mods(vk: u16, modifiers: u8) {
     for &m in mods.iter().rev() {
         inputs.push(make_vk(m, true));
     }
-    unsafe {
-        SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32);
+    inputs
+}
+
+fn build_unicode_or_vk_inputs(ch: u16) -> Vec<INPUT> {
+    // Use real virtual-key codes for printable ASCII so Windows LogonUI / Windows Hello PIN
+    // password fields accept every keystroke reliably; fall back to `KEYEVENTF_UNICODE` for
+    // non-ASCII characters (CJK, symbols, emoji).
+    if (0x20..=0x7E).contains(&ch) {
+        #[link(name = "user32")]
+        extern "system" {
+            fn VkKeyScanW(ch: u16) -> i16;
+        }
+        let scan = unsafe { VkKeyScanW(ch) };
+        if scan != -1 {
+            let vk = (scan & 0xFF) as u16;
+            let shift = if (scan & 0x0100) != 0 {
+                KEY_MOD_SHIFT
+            } else {
+                0
+            };
+            let ctrl = if (scan & 0x0200) != 0 {
+                KEY_MOD_CTRL
+            } else {
+                0
+            };
+            let alt = if (scan & 0x0400) != 0 {
+                KEY_MOD_ALT
+            } else {
+                0
+            };
+            return build_vk_with_mods_inputs(vk, shift | ctrl | alt);
+        }
     }
-}
-
-fn send_vk(vk: u16) {
-    send_vk_with_mods(vk, 0);
-}
-
-fn send_unicode(ch: u16) {
-    let inputs = [
+    vec![
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
@@ -525,13 +584,155 @@ fn send_unicode(ch: u16) {
                 },
             },
         },
-    ];
-    unsafe {
-        SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32);
-    }
+    ]
 }
 
-struct WindowsCaptureHandle {
+enum WinInputCmd {
+    MouseAt {
+        src_rect: CaptureRect,
+        vp: ContentViewport,
+        x: f64,
+        y: f64,
+        flags: u32,
+        also_right_up: bool,
+    },
+    MouseRaw {
+        dx: i32,
+        dy: i32,
+        flags: u32,
+        mouse_data: u32,
+    },
+    KeyVk {
+        vk: u16,
+        modifiers: u8,
+    },
+    KeyUnicode(u16),
+    KeyText(Vec<u16>),
+    MoveToCenterIfOutside {
+        src_rect: CaptureRect,
+        vp: ContentViewport,
+        out_w: u32,
+        out_h: u32,
+    },
+    QueryCursor(mpsc::SyncSender<Option<POINT>>),
+}
+
+fn input_actor_tx() -> &'static mpsc::Sender<WinInputCmd> {
+    static TX: OnceLock<mpsc::Sender<WinInputCmd>> = OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<WinInputCmd>();
+        let _ = std::thread::Builder::new()
+            .name("win-input-actor".to_string())
+            .spawn(move || {
+                // Dedicated headless thread with zero HWNDs/hooks so `SetThreadDesktop`
+                // switches seamlessly between `WinSta0\Default` and `WinSta0\Winlogon`.
+                while let Ok(cmd) = rx.recv() {
+                    if windows_service::is_service_worker_mode() {
+                        let _ = windows_service::attach_current_thread_to_input_desktop();
+                    }
+                    match cmd {
+                        WinInputCmd::MouseAt {
+                            src_rect,
+                            vp,
+                            x,
+                            y,
+                            flags,
+                            also_right_up,
+                        } => {
+                            let (nx, ny) = map_monitor_point_to_win32_abs(src_rect, vp, x, y);
+                            send_mouse_input_raw(nx, ny, flags, 0);
+                            if also_right_up {
+                                let abs =
+                                    MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE;
+                                send_mouse_input_raw(nx, ny, abs | MOUSEEVENTF_RIGHTUP, 0);
+                            }
+                        }
+                        WinInputCmd::MouseRaw {
+                            dx,
+                            dy,
+                            flags,
+                            mouse_data,
+                        } => {
+                            send_mouse_input_raw(dx, dy, flags, mouse_data);
+                        }
+                        WinInputCmd::KeyVk { vk, modifiers } => {
+                            let inputs = build_vk_with_mods_inputs(vk, modifiers);
+                            unsafe {
+                                SendInput(
+                                    inputs.len() as u32,
+                                    inputs.as_ptr(),
+                                    size_of::<INPUT>() as i32,
+                                );
+                            }
+                        }
+                        WinInputCmd::KeyUnicode(ch) => {
+                            let inputs = build_unicode_or_vk_inputs(ch);
+                            unsafe {
+                                SendInput(
+                                    inputs.len() as u32,
+                                    inputs.as_ptr(),
+                                    size_of::<INPUT>() as i32,
+                                );
+                            }
+                        }
+                        WinInputCmd::KeyText(units) => {
+                            for ch in units {
+                                let inputs = build_unicode_or_vk_inputs(ch);
+                                unsafe {
+                                    SendInput(
+                                        inputs.len() as u32,
+                                        inputs.as_ptr(),
+                                        size_of::<INPUT>() as i32,
+                                    );
+                                }
+                            }
+                        }
+                        WinInputCmd::MoveToCenterIfOutside {
+                            src_rect,
+                            vp,
+                            out_w,
+                            out_h,
+                        } => {
+                            let mut pt = POINT { x: 0, y: 0 };
+                            if unsafe { GetCursorPos(&mut pt) } != 0 {
+                                let inside = pt.x >= src_rect.x
+                                    && pt.x < src_rect.x + src_rect.width as i32
+                                    && pt.y >= src_rect.y
+                                    && pt.y < src_rect.y + src_rect.height as i32;
+                                if inside {
+                                    continue;
+                                }
+                            }
+                            let (nx, ny) = map_monitor_point_to_win32_abs(
+                                src_rect,
+                                vp,
+                                out_w as f64 * 0.5,
+                                out_h as f64 * 0.5,
+                            );
+                            send_mouse_input_raw(
+                                nx,
+                                ny,
+                                MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE,
+                                0,
+                            );
+                        }
+                        WinInputCmd::QueryCursor(reply) => {
+                            let mut pt = POINT { x: 0, y: 0 };
+                            let res = if unsafe { GetCursorPos(&mut pt) } != 0 {
+                                Some(pt)
+                            } else {
+                                None
+                            };
+                            let _ = reply.send(res);
+                        }
+                    }
+                }
+            });
+        tx
+    })
+}
+
+struct WindowsCaptureInner {
     os_display_id: u32,
     preferred_output_idx: u32,
     allow_ddagrab: bool,
@@ -549,17 +750,30 @@ struct WindowsCaptureHandle {
     all_intra: bool,
     show_cursor: bool,
     paused: bool,
+    service_mode: bool,
+    active_desktop: String,
     tx: FrameSender,
     proc: Option<FfmpegProcess>,
 }
 
-impl WindowsCaptureHandle {
+struct WindowsCaptureHandle {
+    inner: Arc<Mutex<WindowsCaptureInner>>,
+    watcher_stop: Arc<AtomicBool>,
+    watcher_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WindowsCaptureInner {
     fn source_label(&self) -> String {
-        match self.capture_source {
+        let base = match self.capture_source {
             WindowsCaptureSource::Ddagrab { output_idx } => {
                 format!("DXGI ddagrab (output_idx={output_idx})")
             }
             WindowsCaptureSource::Gdigrab => "GDI gdigrab".to_string(),
+        };
+        if self.service_mode {
+            format!("{base} [{}]", self.active_desktop)
+        } else {
+            base
         }
     }
 
@@ -581,7 +795,14 @@ impl WindowsCaptureHandle {
     }
 
     fn maybe_upgrade_to_ddagrab(&mut self) {
-        if !self.allow_ddagrab || is_screen_locked() {
+        if !self.allow_ddagrab {
+            return;
+        }
+        if self.service_mode && !self.active_desktop.eq_ignore_ascii_case("Default") {
+            self.capture_source = WindowsCaptureSource::Gdigrab;
+            return;
+        }
+        if !self.service_mode && is_screen_locked() {
             return;
         }
         if matches!(self.capture_source, WindowsCaptureSource::Gdigrab) {
@@ -606,30 +827,29 @@ impl WindowsCaptureHandle {
         self.out_w = w;
         self.out_h = h;
         self.viewport = compute_letterbox_viewport(self.src_rect.width, self.src_rect.height, w, h);
+        if self.service_mode && !self.active_desktop.eq_ignore_ascii_case("Default") {
+            self.capture_source = WindowsCaptureSource::Gdigrab;
+        }
         let spec = self.build_spec(w, h);
-        let lock_guard: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(is_screen_locked);
-        FfmpegProcess::spawn_with_exit_guard(&spec, self.tx.clone(), Some(lock_guard))
-    }
-
-    /// Convert local client display coordinates `(x, y)` into Win32 normalized virtual desktop `[0..65535]`,
-    /// accounting for letterbox/pillarbox padding and clamping strictly within this monitor's pixel bounds.
-    fn map_to_win32_abs(&self, x: f64, y: f64) -> (i32, i32) {
-        let vp = self.viewport;
-        let rel_x = ((x - vp.pad_x as f64) / vp.content_w.max(1) as f64).clamp(0.0, 1.0);
-        let rel_y = ((y - vp.pad_y as f64) / vp.content_h.max(1) as f64).clamp(0.0, 1.0);
-        let max_dx = self.src_rect.width.saturating_sub(1) as f64;
-        let max_dy = self.src_rect.height.saturating_sub(1) as f64;
-        let px = self.src_rect.x as f64 + rel_x * max_dx;
-        let py = self.src_rect.y as f64 + rel_y * max_dy;
-
-        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) } as f64;
-        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) } as f64;
-        let vw = (unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(2) - 1) as f64;
-        let vh = (unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(2) - 1) as f64;
-
-        let nx = (((px - vx) * 65535.0) / vw).clamp(0.0, 65535.0).round() as i32;
-        let ny = (((py - vy) * 65535.0) / vh).clamp(0.0, 65535.0).round() as i32;
-        (nx, ny)
+        let service_mode = self.service_mode;
+        let lock_guard: Arc<dyn Fn() -> bool + Send + Sync> = if service_mode {
+            // In service worker mode, the desktop-watcher thread hot-swaps FFmpeg across
+            // `Default` <-> `Winlogon` transitions without ever closing `tx`.
+            Arc::new(|| true)
+        } else {
+            Arc::new(is_screen_locked)
+        };
+        let win_desktop = if self.service_mode {
+            Some(self.active_desktop.as_str())
+        } else {
+            None
+        };
+        FfmpegProcess::spawn_with_exit_guard_on_desktop(
+            &spec,
+            self.tx.clone(),
+            Some(lock_guard),
+            win_desktop,
+        )
     }
 
     fn build_spec(&self, w: u32, h: u32) -> FfmpegPipelineSpec {
@@ -660,102 +880,234 @@ impl WindowsCaptureHandle {
     }
 }
 
+impl WindowsCaptureHandle {
+    fn spawn_watcher(
+        inner: Arc<Mutex<WindowsCaptureInner>>,
+        stop: Arc<AtomicBool>,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        std::thread::Builder::new()
+            .name("win-capture-watch".to_string())
+            .spawn(move || {
+                let mut next_retry_at = Instant::now();
+                let mut retry_backoff_ms: u64 = 400;
+                let mut last_keep_awake = Instant::now() - Duration::from_secs(30);
+                while !stop.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let (service_mode, paused, cur_desk, exited) = {
+                        let g = inner.lock().unwrap();
+                        (
+                            g.service_mode,
+                            g.paused,
+                            g.active_desktop.clone(),
+                            g.proc.as_ref().is_none_or(|p| p.has_exited()),
+                        )
+                    };
+                    if !paused && last_keep_awake.elapsed() >= Duration::from_secs(15) {
+                        windows_service::set_keep_awake(true);
+                        last_keep_awake = Instant::now();
+                    }
+                    if paused {
+                        continue;
+                    }
+                    if !service_mode {
+                        // In normal user mode, if FFmpeg exited during a brief lock/UAC window
+                        // and the screen is now unlocked, auto-recover seamlessly without requiring
+                        // a manual page reload!
+                        if exited && !is_screen_locked() && Instant::now() >= next_retry_at {
+                            let mut g = inner.lock().unwrap();
+                            if !g.paused && g.proc.as_ref().is_none_or(|p| p.has_exited()) {
+                                if let Some(mut old) = g.proc.take() {
+                                    old.stop();
+                                }
+                                g.refresh_monitor_geometry();
+                                g.maybe_upgrade_to_ddagrab();
+                                let (w, h) = (g.out_w, g.out_h);
+                                match g.spawn_ffmpeg(w, h) {
+                                    Ok(p) => {
+                                        g.proc = Some(p);
+                                        retry_backoff_ms = 400;
+                                        info!(
+                                            "Windows capture auto-recovered after desktop unlock/UAC [{}]",
+                                            g.source_label()
+                                        );
+                                    }
+                                    Err(e) => {
+                                        warn!("Windows capture auto-recovery retry failed: {e:#}");
+                                        next_retry_at =
+                                            Instant::now() + Duration::from_millis(retry_backoff_ms);
+                                        retry_backoff_ms = (retry_backoff_ms * 2).min(3_000);
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Service worker mode: watch `Default` <-> `Winlogon` desktop transitions and
+                    // hot-swap FFmpeg onto the active desktop while keeping `tx` alive.
+                    let observed_desk = windows_service::active_input_desktop_name()
+                        .unwrap_or_else(|| "Winlogon".to_string());
+                    let desk_changed = !observed_desk.eq_ignore_ascii_case(&cur_desk);
+                    if !desk_changed && !exited {
+                        retry_backoff_ms = 400;
+                        continue;
+                    }
+                    if Instant::now() < next_retry_at && !desk_changed {
+                        continue;
+                    }
+                    let mut g = inner.lock().unwrap();
+                    if g.paused || stop.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let prev_desk = g.active_desktop.clone();
+                    g.active_desktop = observed_desk.clone();
+                    if let Some(mut old) = g.proc.take() {
+                        old.stop();
+                    }
+                    if observed_desk.eq_ignore_ascii_case("Default") {
+                        g.refresh_monitor_geometry();
+                        g.maybe_upgrade_to_ddagrab();
+                    } else {
+                        g.capture_source = WindowsCaptureSource::Gdigrab;
+                    }
+                    let (w, h) = (g.out_w, g.out_h);
+                    match g.spawn_ffmpeg(w, h) {
+                        Ok(p) => {
+                            g.proc = Some(p);
+                            retry_backoff_ms = 400;
+                            if desk_changed {
+                                info!(
+                                    "Windows service capture hot-swapped desktop {} -> {} [{}]",
+                                    prev_desk,
+                                    observed_desk,
+                                    g.source_label()
+                                );
+                            } else {
+                                info!(
+                                    "Windows service capture restarted on desktop {} [{}]",
+                                    observed_desk,
+                                    g.source_label()
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            warn!(
+                                "Windows service capture switch to desktop {} failed (will retry): {e:#}",
+                                observed_desk
+                            );
+                            next_retry_at = Instant::now() + Duration::from_millis(retry_backoff_ms);
+                            retry_backoff_ms = (retry_backoff_ms * 2).min(2_500);
+                        }
+                    }
+                }
+                windows_service::set_keep_awake(false);
+            })
+            .ok()
+    }
+}
+
 impl CaptureHandle for WindowsCaptureHandle {
     fn display_id(&self) -> Option<u32> {
-        (self.os_display_id != 0).then_some(self.os_display_id)
+        let id = self.inner.lock().unwrap().os_display_id;
+        (id != 0).then_some(id)
     }
 
     fn resize(&mut self, width: u32, height: u32) -> Result<()> {
-        self.reconfigure(
-            width,
-            height,
-            self.fps,
-            self.bitrate_mbps,
-            1,
-            self.max_pixel_edge,
-        )
+        let (fps, bitrate, edge) = {
+            let g = self.inner.lock().unwrap();
+            (g.fps, g.bitrate_mbps, g.max_pixel_edge)
+        };
+        self.reconfigure(width, height, fps, bitrate, 1, edge)
     }
 
     fn set_paused(&mut self, paused: bool) -> Result<()> {
+        let mut g = self.inner.lock().unwrap();
         if paused {
-            if self.paused && self.proc.is_none() {
+            if g.paused && g.proc.is_none() {
                 return Ok(());
             }
-            self.paused = true;
-            if let Some(mut p) = self.proc.take() {
+            g.paused = true;
+            if let Some(mut p) = g.proc.take() {
                 p.stop();
             }
+            windows_service::set_keep_awake(false);
             info!(
                 "Windows capture paused [{} display_id={} {}x{}] (FFmpeg stopped)",
-                self.source_label(),
-                self.os_display_id,
-                self.out_w,
-                self.out_h
+                g.source_label(),
+                g.os_display_id,
+                g.out_w,
+                g.out_h
             );
             return Ok(());
         }
 
-        // Unpausing: skip work ONLY if already unpaused AND the child FFmpeg is still alive.
-        // If FFmpeg exited during a Windows lock-screen grace window (`has_exited() == true`),
-        // re-probe ddagrab and restart cleanly on unlock!
-        if !self.paused && self.proc.as_ref().is_some_and(|p| !p.has_exited()) {
+        if !g.paused && g.proc.as_ref().is_some_and(|p| !p.has_exited()) {
             return Ok(());
         }
-        if is_screen_locked() {
+        if !g.service_mode && is_screen_locked() {
             debug!(
                 "Windows capture resume deferred while desktop is still locked (display_id={})",
-                self.os_display_id
+                g.os_display_id
             );
             return Ok(());
         }
-        if let Some(mut p) = self.proc.take() {
+        if let Some(mut p) = g.proc.take() {
             p.stop();
         }
-        self.paused = false;
-        self.refresh_monitor_geometry();
-        self.maybe_upgrade_to_ddagrab();
-        let (w, h) = (self.out_w, self.out_h);
-        match self.spawn_ffmpeg(w, h) {
+        g.paused = false;
+        if g.service_mode {
+            g.active_desktop = windows_service::active_input_desktop_name()
+                .unwrap_or_else(|| "Default".to_string());
+        }
+        g.refresh_monitor_geometry();
+        g.maybe_upgrade_to_ddagrab();
+        let (w, h) = (g.out_w, g.out_h);
+        match g.spawn_ffmpeg(w, h) {
             Ok(p) => {
-                self.proc = Some(p);
+                g.proc = Some(p);
+                windows_service::set_keep_awake(true);
                 info!(
                     "Windows capture resumed [{} display_id={} {}x{}] (FFmpeg restarted)",
-                    self.source_label(),
-                    self.os_display_id,
-                    self.out_w,
-                    self.out_h
+                    g.source_label(),
+                    g.os_display_id,
+                    g.out_w,
+                    g.out_h
                 );
                 Ok(())
             }
             Err(e) => {
-                self.paused = true;
+                g.paused = true;
                 Err(e)
             }
         }
     }
 
     fn set_show_cursor(&mut self, show_cursor: bool) -> Result<()> {
-        if self.show_cursor == show_cursor
-            && (self.paused || self.proc.as_ref().is_some_and(|p| !p.has_exited()))
+        let mut g = self.inner.lock().unwrap();
+        if g.show_cursor == show_cursor
+            && (g.paused || g.proc.as_ref().is_some_and(|p| !p.has_exited()))
         {
             return Ok(());
         }
-        let prev = self.show_cursor;
-        self.show_cursor = show_cursor;
-        if self.paused {
+        let prev = g.show_cursor;
+        g.show_cursor = show_cursor;
+        if g.paused {
             return Ok(());
         }
-        if let Some(mut p) = self.proc.take() {
+        if let Some(mut p) = g.proc.take() {
             p.stop();
         }
-        let (w, h) = (self.out_w, self.out_h);
-        match self.spawn_ffmpeg(w, h) {
+        let (w, h) = (g.out_w, g.out_h);
+        match g.spawn_ffmpeg(w, h) {
             Ok(p) => {
-                self.proc = Some(p);
+                g.proc = Some(p);
                 Ok(())
             }
             Err(e) => {
-                self.show_cursor = prev;
+                g.show_cursor = prev;
                 Err(e)
             }
         }
@@ -770,31 +1122,37 @@ impl CaptureHandle for WindowsCaptureHandle {
         _hidpi: u32,
         max_pixel_edge: u32,
     ) -> Result<()> {
+        let mut g = self.inner.lock().unwrap();
         if max_pixel_edge >= 320 {
-            self.max_pixel_edge = max_pixel_edge;
+            g.max_pixel_edge = max_pixel_edge;
         }
-        let (w, h) = clamp_pixel_dimensions(width, height, self.max_pixel_edge);
-        self.out_w = w;
-        self.out_h = h;
+        let (w, h) = clamp_pixel_dimensions(width, height, g.max_pixel_edge);
+        g.out_w = w;
+        g.out_h = h;
         if fps > 0 {
-            self.fps = fps;
+            g.fps = fps;
         }
         if bitrate_mbps > 0 {
-            self.bitrate_mbps = bitrate_mbps;
+            g.bitrate_mbps = bitrate_mbps;
         }
-        self.refresh_monitor_geometry();
-        if self.paused {
+        g.refresh_monitor_geometry();
+        if g.paused {
             return Ok(());
         }
-        if let Some(mut p) = self.proc.take() {
+        if let Some(mut p) = g.proc.take() {
             p.stop();
         }
-        self.maybe_upgrade_to_ddagrab();
-        self.proc = Some(self.spawn_ffmpeg(w, h)?);
+        g.maybe_upgrade_to_ddagrab();
+        g.proc = Some(g.spawn_ffmpeg(w, h)?);
         Ok(())
     }
 
     fn inject_input(&self, event: &InputEvent) -> Result<()> {
+        let (src_rect, vp) = {
+            let g = self.inner.lock().unwrap();
+            (g.src_rect, g.viewport)
+        };
+        let tx = input_actor_tx();
         let abs = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE;
         match *event {
             InputEvent::MouseDown {
@@ -803,55 +1161,79 @@ impl CaptureHandle for WindowsCaptureHandle {
                 right_click,
                 ..
             } => {
-                let (nx, ny) = self.map_to_win32_abs(x, y);
-                if right_click {
-                    send_mouse_input(nx, ny, abs | MOUSEEVENTF_RIGHTDOWN, 0);
-                    send_mouse_input(nx, ny, abs | MOUSEEVENTF_RIGHTUP, 0);
-                } else {
-                    send_mouse_input(nx, ny, abs | MOUSEEVENTF_LEFTDOWN, 0);
-                }
+                let _ = tx.send(WinInputCmd::MouseAt {
+                    src_rect,
+                    vp,
+                    x,
+                    y,
+                    flags: abs
+                        | if right_click {
+                            MOUSEEVENTF_RIGHTDOWN
+                        } else {
+                            MOUSEEVENTF_LEFTDOWN
+                        },
+                    also_right_up: right_click,
+                });
             }
-            InputEvent::MouseMoved { x, y } => {
-                let (nx, ny) = self.map_to_win32_abs(x, y);
-                send_mouse_input(nx, ny, abs, 0);
-            }
-            InputEvent::MouseDragged { x, y } => {
-                let (nx, ny) = self.map_to_win32_abs(x, y);
-                send_mouse_input(nx, ny, abs, 0);
+            InputEvent::MouseMoved { x, y } | InputEvent::MouseDragged { x, y } => {
+                let _ = tx.send(WinInputCmd::MouseAt {
+                    src_rect,
+                    vp,
+                    x,
+                    y,
+                    flags: abs,
+                    also_right_up: false,
+                });
             }
             InputEvent::MouseUp {
                 x,
                 y,
                 double_click: _,
             } => {
-                let (nx, ny) = self.map_to_win32_abs(x, y);
-                send_mouse_input(nx, ny, abs | MOUSEEVENTF_LEFTUP, 0);
+                let _ = tx.send(WinInputCmd::MouseAt {
+                    src_rect,
+                    vp,
+                    x,
+                    y,
+                    flags: abs | MOUSEEVENTF_LEFTUP,
+                    also_right_up: false,
+                });
             }
             InputEvent::Scroll { dx, dy } => {
                 if dy.is_finite() && dy != 0.0 {
                     let delta = (dy.clamp(-500.0, 500.0).round() as i32).saturating_mul(12);
-                    send_mouse_input(0, 0, MOUSEEVENTF_WHEEL, delta as u32);
+                    let _ = tx.send(WinInputCmd::MouseRaw {
+                        dx: 0,
+                        dy: 0,
+                        flags: MOUSEEVENTF_WHEEL,
+                        mouse_data: delta as u32,
+                    });
                 }
                 if dx.is_finite() && dx != 0.0 {
                     let delta = (dx.clamp(-500.0, 500.0).round() as i32).saturating_mul(12);
-                    send_mouse_input(0, 0, MOUSEEVENTF_HWHEEL, delta as u32);
+                    let _ = tx.send(WinInputCmd::MouseRaw {
+                        dx: 0,
+                        dy: 0,
+                        flags: MOUSEEVENTF_HWHEEL,
+                        mouse_data: delta as u32,
+                    });
                 }
             }
             InputEvent::KeySpecial { key_code } => {
                 if let Some(vk) = map_special_key_to_vk(key_code) {
-                    send_vk(vk);
+                    let _ = tx.send(WinInputCmd::KeyVk { vk, modifiers: 0 });
                 }
             }
             InputEvent::KeyUnicode { ch } => {
-                send_unicode(ch);
+                let _ = tx.send(WinInputCmd::KeyUnicode(ch));
             }
             InputEvent::KeyText { ref text } => {
                 let mut units: Vec<u16> = text.encode_utf16().take(64).collect();
                 if units.last().is_some_and(|&u| (0xD800..=0xDBFF).contains(&u)) {
                     units.pop();
                 }
-                for unit in units {
-                    send_unicode(unit);
+                if !units.is_empty() {
+                    let _ = tx.send(WinInputCmd::KeyText(units));
                 }
             }
             InputEvent::KeyModified {
@@ -864,13 +1246,19 @@ impl CaptureHandle for WindowsCaptureHandle {
                     fn VkKeyScanW(ch: u16) -> i16;
                 }
                 if let Some(vk) = key_code.and_then(map_special_key_to_vk) {
-                    send_vk_with_mods(vk, modifiers);
+                    let _ = tx.send(WinInputCmd::KeyVk { vk, modifiers });
                 } else if let Some(u) = ch {
                     let ascii = (u as u8).to_ascii_uppercase();
                     if u == 0x20 {
-                        send_vk_with_mods(VK_SPACE, modifiers);
+                        let _ = tx.send(WinInputCmd::KeyVk {
+                            vk: VK_SPACE,
+                            modifiers,
+                        });
                     } else if u < 0x80 && (ascii.is_ascii_uppercase() || ascii.is_ascii_digit()) {
-                        send_vk_with_mods(ascii as u16, modifiers);
+                        let _ = tx.send(WinInputCmd::KeyVk {
+                            vk: ascii as u16,
+                            modifiers,
+                        });
                     } else {
                         let scan = unsafe { VkKeyScanW(u) };
                         if scan != -1 {
@@ -880,9 +1268,12 @@ impl CaptureHandle for WindowsCaptureHandle {
                             } else {
                                 0
                             };
-                            send_vk_with_mods(vk, modifiers | shift_flag);
+                            let _ = tx.send(WinInputCmd::KeyVk {
+                                vk,
+                                modifiers: modifiers | shift_flag,
+                            });
                         } else {
-                            send_unicode(u);
+                            let _ = tx.send(WinInputCmd::KeyUnicode(u));
                         }
                     }
                 }
@@ -892,48 +1283,42 @@ impl CaptureHandle for WindowsCaptureHandle {
     }
 
     fn move_cursor_to_display(&self) -> Result<()> {
-        let mut pt = POINT { x: 0, y: 0 };
-        if unsafe { GetCursorPos(&mut pt) } != 0 {
-            let inside = pt.x >= self.src_rect.x
-                && pt.x < self.src_rect.x + self.src_rect.width as i32
-                && pt.y >= self.src_rect.y
-                && pt.y < self.src_rect.y + self.src_rect.height as i32;
-            if inside {
-                return Ok(());
-            }
-        }
-        let (nx, ny) = self.map_to_win32_abs(self.out_w as f64 * 0.5, self.out_h as f64 * 0.5);
-        send_mouse_input(
-            nx,
-            ny,
-            MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE,
-            0,
-        );
+        let (src_rect, vp, out_w, out_h) = {
+            let g = self.inner.lock().unwrap();
+            (g.src_rect, g.viewport, g.out_w, g.out_h)
+        };
+        let _ = input_actor_tx().send(WinInputCmd::MoveToCenterIfOutside {
+            src_rect,
+            vp,
+            out_w,
+            out_h,
+        });
         Ok(())
     }
 
     fn query_cursor(&self) -> Option<CursorState> {
-        let mut pt = POINT { x: 0, y: 0 };
-        let ok = unsafe { GetCursorPos(&mut pt) };
-        if ok == 0 {
-            return None;
-        }
-        let inside = pt.x >= self.src_rect.x
-            && pt.x < self.src_rect.x + self.src_rect.width as i32
-            && pt.y >= self.src_rect.y
-            && pt.y < self.src_rect.y + self.src_rect.height as i32;
+        let (src_rect, vp, out_w, out_h) = {
+            let g = self.inner.lock().unwrap();
+            (g.src_rect, g.viewport, g.out_w, g.out_h)
+        };
+        let (rtx, rrx) = mpsc::sync_channel(1);
+        input_actor_tx().send(WinInputCmd::QueryCursor(rtx)).ok()?;
+        let pt = rrx.recv_timeout(Duration::from_millis(80)).ok()??;
+        let inside = pt.x >= src_rect.x
+            && pt.x < src_rect.x + src_rect.width as i32
+            && pt.y >= src_rect.y
+            && pt.y < src_rect.y + src_rect.height as i32;
         if inside {
-            let vp = self.viewport;
-            let rel_x = (pt.x - self.src_rect.x) as f64
-                / self.src_rect.width.saturating_sub(1).max(1) as f64;
-            let rel_y = (pt.y - self.src_rect.y) as f64
-                / self.src_rect.height.saturating_sub(1).max(1) as f64;
+            let rel_x = (pt.x - src_rect.x) as f64
+                / src_rect.width.saturating_sub(1).max(1) as f64;
+            let rel_y = (pt.y - src_rect.y) as f64
+                / src_rect.height.saturating_sub(1).max(1) as f64;
             let lx = (vp.pad_x as f64 + rel_x * vp.content_w.saturating_sub(1) as f64)
                 .round()
-                .clamp(0.0, self.out_w.saturating_sub(1) as f64) as u32;
+                .clamp(0.0, out_w.saturating_sub(1) as f64) as u32;
             let ly = (vp.pad_y as f64 + rel_y * vp.content_h.saturating_sub(1) as f64)
                 .round()
-                .clamp(0.0, self.out_h.saturating_sub(1) as f64) as u32;
+                .clamp(0.0, out_h.saturating_sub(1) as f64) as u32;
             Some(CursorState {
                 x: lx,
                 y: ly,
@@ -949,50 +1334,76 @@ impl CaptureHandle for WindowsCaptureHandle {
     }
 
     fn stop(&mut self) {
-        self.paused = true;
-        if let Some(mut p) = self.proc.take() {
+        self.watcher_stop.store(true, Ordering::Release);
+        if let Some(t) = self.watcher_thread.take() {
+            let _ = t.join();
+        }
+        let mut g = self.inner.lock().unwrap();
+        g.paused = true;
+        if let Some(mut p) = g.proc.take() {
             p.stop();
         }
-        self.tx.close();
+        windows_service::set_keep_awake(false);
+        g.tx.close();
     }
 
     fn backend_label(&self) -> Option<String> {
-        let cap = match self.capture_source {
-            WindowsCaptureSource::Ddagrab { .. } => "DXGI ddagrab",
-            WindowsCaptureSource::Gdigrab => "GDI gdigrab",
-        };
-        Some(format!("{cap} / {}", self.encoder))
+        let g = self.inner.lock().unwrap();
+        Some(format!("{} / {}", g.source_label(), g.encoder))
     }
 
     fn last_runtime_error(&self) -> Option<String> {
-        self.proc.as_ref().and_then(|p| p.last_stderr())
+        self.inner
+            .lock()
+            .unwrap()
+            .proc
+            .as_ref()
+            .and_then(|p| p.last_stderr())
     }
 
     fn save_screenshot_png(&self, dest: &std::path::Path) -> Result<()> {
-        let mut cmd = std::process::Command::new(&self.ffmpeg_path);
+        let (ffmpeg_path, src_rect, service_mode, active_desk) = {
+            let g = self.inner.lock().unwrap();
+            (
+                g.ffmpeg_path.clone(),
+                g.src_rect,
+                g.service_mode,
+                g.active_desktop.clone(),
+            )
+        };
+        let args = vec![
+            "-y".to_string(),
+            "-loglevel".to_string(),
+            "error".to_string(),
+            "-f".to_string(),
+            "gdigrab".to_string(),
+            "-offset_x".to_string(),
+            src_rect.x.to_string(),
+            "-offset_y".to_string(),
+            src_rect.y.to_string(),
+            "-video_size".to_string(),
+            format!("{}x{}", src_rect.width, src_rect.height),
+            "-i".to_string(),
+            "desktop".to_string(),
+            "-frames:v".to_string(),
+            "1".to_string(),
+            dest.display().to_string(),
+        ];
+        if service_mode {
+            let mut child =
+                windows_service::spawn_process_on_desktop(&ffmpeg_path, &args, &active_desk)?;
+            child.wait();
+            if !dest.exists() {
+                return Err(anyhow!(
+                    "ffmpeg gdigrab 在桌面 {active_desk:?} 截屏失败（未生成 PNG）"
+                ));
+            }
+            return Ok(());
+        }
+        let mut cmd = std::process::Command::new(&ffmpeg_path);
         crate::proxy::strip_proxy_env_on_command(&mut cmd);
         cmd.creation_flags(CREATE_NO_WINDOW);
-        let status = cmd
-            .args([
-                "-y",
-                "-loglevel",
-                "error",
-                "-f",
-                "gdigrab",
-                "-offset_x",
-                &self.src_rect.x.to_string(),
-                "-offset_y",
-                &self.src_rect.y.to_string(),
-                "-video_size",
-                &format!("{}x{}", self.src_rect.width, self.src_rect.height),
-                "-i",
-                "desktop",
-                "-frames:v",
-                "1",
-            ])
-            .arg(dest)
-            .stdin(Stdio::null())
-            .status()?;
+        let status = cmd.args(&args).stdin(Stdio::null()).status()?;
         if !status.success() {
             return Err(anyhow::anyhow!("ffmpeg gdigrab 截屏失败: {status}"));
         }
@@ -1019,6 +1430,8 @@ fn read_windows_mem_bytes() -> u64 {
 
 impl DisplayBackend for WindowsBackend {
     fn capabilities(&self) -> crate::platform::PlatformCapabilities {
+        let svc = windows_service::is_service_worker_mode();
+        let non_interactive = !svc && windows_service::is_non_interactive_desktop();
         crate::platform::PlatformCapabilities {
             hidpi: false,
             virtual_display: false,
@@ -1027,9 +1440,33 @@ impl DisplayBackend for WindowsBackend {
             true_capture_pause: true,
             accessibility_permission_required: false,
             accessibility_granted: true,
-            screen_recording_permission_required: false,
-            screen_recording_granted: true,
+            screen_recording_permission_required: non_interactive,
+            screen_recording_granted: !non_interactive,
+            secure_desktop_capture: svc,
+            can_send_sas: svc,
         }
+    }
+
+    fn request_permission(&self, kind: &str) -> Result<String> {
+        if let Some(msg) = windows_service::non_interactive_desktop_warning() {
+            return Ok(msg);
+        }
+        if windows_service::is_service_worker_mode() {
+            return Ok(
+                "Windows 系统服务模式运行正常（LocalSystem 交互控制台会话，已支持锁屏 Winlogon 与 UAC 远程解锁）。".to_string()
+            );
+        }
+        let _ = kind;
+        Ok("Windows 本地可交互桌面检测通过。如需在锁屏界面或 UAC 弹窗下继续查看并远程解锁，请以管理员身份运行 `idis --install-service`。".to_string())
+    }
+
+    fn send_secure_attention_sequence(&self) -> Result<()> {
+        if !windows_service::is_service_worker_mode() {
+            anyhow::bail!(
+                "发送 Ctrl+Alt+Del (SAS) 需要 Windows 系统服务模式：请以管理员身份运行 `idis --install-service` 安装并启动服务"
+            );
+        }
+        windows_service::send_sas()
     }
 
     fn lock_host_screen(&self) -> Result<()> {
@@ -1108,6 +1545,9 @@ impl DisplayBackend for WindowsBackend {
         &self,
         params: &CaptureParams,
     ) -> Result<(Box<dyn CaptureHandle>, FrameReceiver)> {
+        if let Some(msg) = windows_service::non_interactive_desktop_warning() {
+            return Err(anyhow!(msg));
+        }
         let monitors = enumerate_monitors();
         let mon_idx = if params.mode == crate::config::CaptureMode::Main {
             0
@@ -1145,8 +1585,16 @@ impl DisplayBackend for WindowsBackend {
         let viewport = compute_letterbox_viewport(src_rect.width, src_rect.height, out_w, out_h);
         let encoder = resolve_windows_encoder(&params.ffmpeg_path, &params.encoder);
 
-        let start_paused = params.start_paused || is_screen_locked();
-        let capture_source = if !allow_ddagrab {
+        let service_mode = windows_service::is_service_worker_mode();
+        let active_desktop = if service_mode {
+            windows_service::active_input_desktop_name().unwrap_or_else(|| "Default".to_string())
+        } else {
+            "Default".to_string()
+        };
+        let on_secure_desktop =
+            service_mode && !active_desktop.eq_ignore_ascii_case("Default");
+        let start_paused = params.start_paused || (is_screen_locked() && !service_mode);
+        let capture_source = if !allow_ddagrab || on_secure_desktop {
             WindowsCaptureSource::Gdigrab
         } else if start_paused {
             // Defer DXGI probing until unlock/resume so a lock-screen reconnect never poisons
@@ -1173,7 +1621,7 @@ impl DisplayBackend for WindowsBackend {
         } else {
             bounded_frame_channel(4)
         };
-        let mut handle = WindowsCaptureHandle {
+        let mut inner_state = WindowsCaptureInner {
             os_display_id: chosen_mon.display_id,
             preferred_output_idx,
             allow_ddagrab,
@@ -1191,6 +1639,8 @@ impl DisplayBackend for WindowsBackend {
             all_intra: params.all_intra,
             show_cursor: params.show_cursor,
             paused: start_paused,
+            service_mode,
+            active_desktop,
             tx,
             proc: None,
         };
@@ -1209,7 +1659,7 @@ impl DisplayBackend for WindowsBackend {
         } else {
             info!(
                 "Windows capture source [{}]: monitor #{} (display_id={}) rect=({},{} {}x{}) -> output={}x{} (content={}x{} pad=({},{}))",
-                handle.source_label(),
+                inner_state.source_label(),
                 mon_idx,
                 chosen_mon.display_id,
                 src_rect.x,
@@ -1223,8 +1673,17 @@ impl DisplayBackend for WindowsBackend {
                 viewport.pad_x,
                 viewport.pad_y
             );
-            handle.proc = Some(handle.spawn_ffmpeg(out_w, out_h)?);
+            inner_state.proc = Some(inner_state.spawn_ffmpeg(out_w, out_h)?);
+            windows_service::set_keep_awake(true);
         }
+        let inner = Arc::new(Mutex::new(inner_state));
+        let watcher_stop = Arc::new(AtomicBool::new(false));
+        let watcher_thread = WindowsCaptureHandle::spawn_watcher(inner.clone(), watcher_stop.clone());
+        let handle = WindowsCaptureHandle {
+            inner,
+            watcher_stop,
+            watcher_thread,
+        };
         Ok((Box::new(handle), rx))
     }
 }

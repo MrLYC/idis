@@ -360,6 +360,7 @@ pub struct SessionRegistry {
     /// Tracks an in-progress left mouse drag from the active Web controller so disconnect, revoke,
     /// screen switch, or host lock always synthesizes a safety `MouseUp`.
     web_controller_mouse_down: WebControllerMouseSlot,
+    last_sas_sent: Mutex<Option<Instant>>,
     /// Monotonic epoch bumped on every Web screen mode change, standalone capture lifecycle change,
     /// FollowIpad owner handover, or Web lock pause so stale in-flight frames are never mislabeled
     /// or muxed onto a different source's H.264 DPB (P1-B1).
@@ -815,7 +816,7 @@ impl SessionRegistry {
             saved
                 .as_ref()
                 .map(|s| s.web_width)
-                .filter(|&w| w >= 320)
+                .filter(|&w| w == 0 || w >= 320)
                 .unwrap_or(config.web_width)
         };
         let raw_web_h = if has_cli_flag("--web-height") || config.web_height != 720 {
@@ -824,11 +825,14 @@ impl SessionRegistry {
             saved
                 .as_ref()
                 .map(|s| s.web_height)
-                .filter(|&h| h >= 240)
+                .filter(|&h| h == 0 || h >= 240)
                 .unwrap_or(config.web_height)
         };
-        let eff_web_w = raw_web_w.clamp(320, 3840) & !1;
-        let eff_web_h = raw_web_h.clamp(240, 2160) & !1;
+        let (eff_web_w, eff_web_h) = if raw_web_w >= 320 && raw_web_h >= 240 {
+            (raw_web_w.clamp(320, 3840) & !1, raw_web_h.clamp(240, 2160) & !1)
+        } else {
+            (0, 0)
+        };
         let eff_web_fps = if has_cli_flag("--web-fps") || config.web_fps != 30 {
             config.web_fps
         } else {
@@ -971,6 +975,7 @@ impl SessionRegistry {
             web_follow_ipad_session_id: Arc::new(AtomicU64::new(0)),
             web_controller_id: Arc::new(AtomicU64::new(0)),
             web_controller_mouse_down: Arc::new(Mutex::new(None)),
+            last_sas_sent: Mutex::new(None),
             web_source_epoch: Arc::new(AtomicU64::new(1)),
             lock_action_ipad: Mutex::new(eff_lock_ipad),
             lock_action_web: Mutex::new(eff_lock_web),

@@ -722,6 +722,7 @@ use std::time::Duration;
             move_cursor_on_hotkey: false,
             left_top_swipe_right: GestureAction::Hotkey {
                 keys: "ctrl+left".to_string(),
+                move_cursor_to_ipad: None,
             },
             left_bottom_swipe_right: GestureAction::RightClick,
             right_top_swipe_left: GestureAction::TogglePause,
@@ -771,6 +772,34 @@ use std::time::Duration;
             backend.move_cursor_to_display_calls.load(Ordering::Acquire),
             1,
             "move_cursor_on_hotkey=true must move host cursor onto this iPad display before hotkey"
+        );
+        // 1c) Per-slot override: move_cursor_to_ipad=Some(false) overrides global true,
+        //     and Some(true) overrides global false!
+        let mut slot_cfg = reg.gestures_config();
+        slot_cfg.move_cursor_on_hotkey = true;
+        slot_cfg.left_top_swipe_right = GestureAction::Hotkey {
+            keys: "ctrl+left".to_string(),
+            move_cursor_to_ipad: Some(false),
+        };
+        reg.set_gestures_config(slot_cfg).unwrap();
+        send_swipe(12.0, sh as f64 * 0.2, sw as f64 * 0.25, sh as f64 * 0.21);
+        assert_eq!(
+            backend.move_cursor_to_display_calls.load(Ordering::Acquire),
+            1,
+            "per-slot move_cursor_to_ipad=Some(false) must override global true"
+        );
+        let mut slot_cfg2 = reg.gestures_config();
+        slot_cfg2.move_cursor_on_hotkey = false;
+        slot_cfg2.left_top_swipe_right = GestureAction::Hotkey {
+            keys: "ctrl+left".to_string(),
+            move_cursor_to_ipad: Some(true),
+        };
+        reg.set_gestures_config(slot_cfg2).unwrap();
+        send_swipe(12.0, sh as f64 * 0.2, sw as f64 * 0.25, sh as f64 * 0.21);
+        assert_eq!(
+            backend.move_cursor_to_display_calls.load(Ordering::Acquire),
+            2,
+            "per-slot move_cursor_to_ipad=Some(true) must override global false"
         );
         backend.recorded_inputs.lock().unwrap().clear();
 
@@ -2906,4 +2935,103 @@ use std::time::Duration;
         assert!(!reg.has_standalone_virtual_displays());
         assert!(!reg.has_any_sessions_or_viewers());
         assert!(mock.live_virtual_display_ids().is_empty());
+    }
+
+    #[test]
+    fn web_auto_resolution_follows_host_main_display_and_virtual_display() {
+        use clap::Parser;
+        let mut cfg = AppConfig::try_parse_from(["idis"]).unwrap();
+        cfg.config_file = Some("none".to_string());
+        cfg.trusted_devices_file = Some("none".to_string());
+        let mock = Arc::new(crate::platform::mock::MockBackend::new());
+        let main_id = mock.main_display_id();
+        let (_, _, main_w, main_h) = mock.display_bounds(main_id).unwrap();
+        let reg = SessionRegistry::new(cfg, mock);
+
+        // Set web resolution to Auto (0x0) via update_video_settings
+        let updated = reg
+            .update_video_settings(VideoSettingsPatch {
+                web_width: Some(0),
+                web_height: Some(0),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!((updated.web_width, updated.web_height), (0, 0));
+        assert_eq!(
+            reg.resolve_web_dimensions(&updated),
+            (main_w & !1, main_h & !1),
+            "web Auto (0x0) must resolve to host main display dimensions"
+        );
+
+        // Standalone virtual display with (0, 0) also matches host main display dimensions!
+        let vd = reg
+            .create_standalone_virtual_display("AutoVD", 0, 0)
+            .unwrap();
+        assert_eq!((vd.width, vd.height), (main_w & !1, main_h & !1));
+        reg.close_all();
+    }
+
+    #[test]
+    fn windows_service_secure_desktop_and_sas_control_gating() {
+        use clap::Parser;
+        let mut cfg = AppConfig::try_parse_from([
+            "idis",
+            "--on-lock-web",
+            "keep",
+            "--on-lock-delay-secs",
+            "0",
+        ])
+        .unwrap();
+        cfg.config_file = Some("none".to_string());
+        cfg.trusted_devices_file = Some("none".to_string());
+        cfg.max_web_viewers = 2;
+        let mock = Arc::new(crate::platform::mock::MockBackend::new());
+        mock.secure_desktop_capture.store(true, Ordering::Release);
+        mock.can_send_sas.store(true, Ordering::Release);
+        let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+
+        let sub = reg
+            .subscribe_web_stream_with_identity(
+                "10.0.0.9:51234".to_string(),
+                None,
+                Some("fp:testviewer".to_string()),
+                Some("Chrome / macOS".to_string()),
+                false,
+            )
+            .unwrap();
+        let vid = sub.id;
+
+        // Read-only viewer MUST NOT trigger SAS.
+        assert!(!reg.send_host_sas(vid).unwrap());
+        assert_eq!(mock.sas_sent_calls.load(Ordering::Acquire), 0);
+
+        // Promote viewer to remote controller and lock the host screen (LockAction::Keep).
+        assert!(reg.set_web_viewer_control(vid, true).unwrap());
+        mock.screen_locked.store(true, Ordering::Release);
+        reg.on_host_screen_lock_changed_with_grace(true, false);
+        assert!(reg.is_host_screen_locked());
+        assert!(
+            !reg.is_host_lock_paused_web(),
+            "LockAction::Keep must keep Web stream active on secure desktop"
+        );
+        assert!(
+            reg.is_web_viewer_controller(vid),
+            "LockAction::Keep must preserve remote controller lease for remote unlock"
+        );
+
+        // Authorized controller can trigger Ctrl+Alt+Del (SAS) on the lock screen.
+        assert!(reg.send_host_sas(vid).unwrap());
+        assert_eq!(mock.sas_sent_calls.load(Ordering::Acquire), 1);
+
+        // Immediate repeat within 1.5s cooldown is rate-limited.
+        assert!(!reg.send_host_sas(vid).unwrap());
+        assert_eq!(mock.sas_sent_calls.load(Ordering::Acquire), 1);
+
+        // Switching policy to Pause revokes controller and blocks SAS.
+        reg.set_lock_action_web(LockAction::Pause);
+        assert!(!reg.is_web_viewer_controller(vid));
+        assert!(!reg.send_host_sas(vid).unwrap());
+
+        drop(sub);
+        reg.close_all();
     }

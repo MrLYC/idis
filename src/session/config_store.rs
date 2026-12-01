@@ -793,14 +793,22 @@ impl SessionRegistry {
                 v.web_quality = wq;
             }
             if let Some(ww) = patch.web_width {
-                if ww >= 320 {
-                    v.web_width = ww.clamp(320, 3840) & !1;
-                }
+                v.web_width = if ww >= 320 {
+                    ww.clamp(320, 3840) & !1
+                } else {
+                    0
+                };
             }
             if let Some(wh) = patch.web_height {
-                if wh >= 240 {
-                    v.web_height = wh.clamp(240, 2160) & !1;
-                }
+                v.web_height = if wh >= 240 {
+                    wh.clamp(240, 2160) & !1
+                } else {
+                    0
+                };
+            }
+            if v.web_width == 0 || v.web_height == 0 {
+                v.web_width = 0;
+                v.web_height = 0;
             }
             if let Some(wfps) = patch.web_fps {
                 v.web_fps = wfps.clamp(5, 120);
@@ -1115,14 +1123,28 @@ impl SessionRegistry {
         Ok(updated)
     }
 
-    pub(super) fn resolve_web_dimensions(&self, v: &VideoSettings) -> (u32, u32) {
-        let base_w = self.config.web_width.max(320) & !1;
-        let base_h = self.config.web_height.max(240) & !1;
-        if v.web_width >= 320 && v.web_height >= 240 {
-            (v.web_width & !1, v.web_height & !1)
-        } else {
-            (base_w, base_h)
+    pub(super) fn resolve_host_main_dimensions(&self) -> (u32, u32) {
+        let main_id = self.backend.main_display_id();
+        if let Some((_, _, mw, mh)) = self
+            .backend
+            .display_bounds(main_id)
+            .filter(|(_, _, w, h)| *w >= 320 && *h >= 240)
+        {
+            return (mw.clamp(320, 3840) & !1, mh.clamp(240, 2160) & !1);
         }
+        (1280, 720)
+    }
+
+    pub(super) fn resolve_web_dimensions(&self, v: &VideoSettings) -> (u32, u32) {
+        if v.web_width >= 320 && v.web_height >= 240 {
+            return (
+                v.web_width.clamp(320, 3840) & !1,
+                v.web_height.clamp(240, 2160) & !1,
+            );
+        }
+        // Auto (0x0): follow the host main display's resolution cleanly (used for Main screen,
+        // Independent virtual display, and FollowIpad fallback when no iPad is connected).
+        self.resolve_host_main_dimensions()
     }
 
 

@@ -87,7 +87,65 @@ fn main() -> Result<()> {
         }
     }
     platform::init_process_runtime();
+    let raw_cli_args: Vec<String> = std::env::args().skip(1).collect();
     let config = AppConfig::parse();
+    if config.windows_service {
+        #[cfg(target_os = "windows")]
+        {
+            return platform::windows_service::run_service_supervisor(raw_cli_args);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = raw_cli_args;
+            anyhow::bail!("`--windows-service` 仅支持 Windows 平台");
+        }
+    }
+    if config.install_service {
+        #[cfg(target_os = "windows")]
+        {
+            let default_cfg = idis::user_config::default_config_path()
+                .map(|p| p.display().to_string());
+            let yaml_ffmpeg = default_cfg
+                .as_deref()
+                .map(std::path::Path::new)
+                .and_then(|p| idis::user_config::load_yaml_file(p).ok())
+                .map(|u| u.ffmpeg_path)
+                .filter(|s| !s.trim().is_empty());
+            return platform::windows_service::install_service(
+                &raw_cli_args,
+                default_cfg,
+                yaml_ffmpeg,
+            );
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            anyhow::bail!("`--install-service` 仅支持 Windows 平台");
+        }
+    }
+    if config.uninstall_service {
+        #[cfg(target_os = "windows")]
+        {
+            return platform::windows_service::uninstall_service();
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            anyhow::bail!("`--uninstall-service` 仅支持 Windows 平台");
+        }
+    }
+    if config.service_status {
+        #[cfg(target_os = "windows")]
+        {
+            return platform::windows_service::query_service_status();
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            anyhow::bail!("`--service-status` 仅支持 Windows 平台");
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if config.windows_service_worker {
+        platform::windows_service::enable_service_worker_mode();
+    }
     // Apply proxy policy AND adopt OS-activated sockets BEFORE initializing Sentry or spawning any
     // threads so `std::env::remove_var` (proxy & systemd LISTEN_* vars) runs strictly single-threaded.
     let resolved_proxy =
@@ -174,6 +232,12 @@ fn main() -> Result<()> {
     }
 
     let backend = default_backend(config.mock);
+    if !config.mock {
+        if let Some(env_warn) = platform::startup_environment_warning() {
+            eprintln!("\n[警告] {env_warn}\n");
+            warn!("{env_warn}");
+        }
+    }
     let registry = Arc::new(SessionRegistry::new(config.clone(), backend.clone()));
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -200,6 +264,15 @@ fn main() -> Result<()> {
             stop_term.store(true, Ordering::SeqCst);
             reg_term.notify_lifecycle_wakeup();
         }));
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(ref ev_name) = config.windows_service_stop_event {
+        let reg_ev = registry.clone();
+        platform::windows_service::register_worker_stop_event(
+            ev_name,
+            stop.clone(),
+            Arc::new(move || reg_ev.notify_lifecycle_wakeup()),
+        );
     }
 
     if let Some(src) = activated.source {

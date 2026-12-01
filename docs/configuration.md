@@ -87,10 +87,23 @@ trusted_devices: []
 | `--max-web-viewers <N>` | `0` | 最大并发网页观众数（`>0` 且配置口令后自动开启 `0.0.0.0` 随机观看端口） |
 | `--web-screen-mode <MODE>` | `follow-ipad` | 网页画面来源：`independent` / `main` / `follow-ipad` |
 | `--web-require-approval` | `false` | 网页观众首次连接需管理员审批 |
-| `--web-width` / `--web-height` | `1280` / `720` | 独立网页副屏默认逻辑分辨率 |
+| `--web-width` / `--web-height` | `1280` / `720` | 网页副屏默认逻辑分辨率（设为 `0` / `0` 即「自动 · 跟随主屏」，动态匹配主机主屏或 iPad 分辨率） |
 | `--web-fps` / `--web-bitrate-mbps` | `30` / `16` | 独立网页副屏目标帧率与码率 |
 | `--web-hidpi <1\|2>` | `1` | 独立网页副屏 HiDPI 倍率 |
 | `--qr` | `false` | 启动时在终端打印观看链接二维码 |
+
+### 信任设备过期与清理
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--trust-ttl-hours <H>` | `72` | 全局信任设备滑动有效期（小时）；在线活跃或重新连接时自动续期，`0` 表示永不过期 |
+| `--trust-cleanup-mins <M>` | `120` | 定期续期活跃客户端并清理过期信任设备的检查间隔（分钟，`0` = 关闭定时器） |
+
+### Windows 系统服务管理（仅 Windows）
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `--install-service` | `false` | 以管理员权限安装/更新并启动 `idis` `LocalSystem` 服务（自动转发当前参数、固化 `--config` / `--ffmpeg-path`、默认 `--idle-exit-secs 0` 与 `--on-lock-web keep`，并启用 `Ctrl+Alt+Del` SAS 策略） |
+| `--uninstall-service` | `false` | 以管理员权限停止并卸载 `idis` 系统服务 |
+| `--service-status` | `false` | 只读查询系统服务状态、当前进程会话、活跃控制台桌面及 `SoftwareSASGeneration` 状态 |
 
 ### 端口空闲、待机与锁屏策略
 | 参数 | 默认值 | 说明 |

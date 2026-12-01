@@ -165,7 +165,9 @@ impl SessionRegistry {
 
         let initial_show_cursor = !self.is_client_cursor();
         let initial_start_paused = self.is_host_lock_paused_ipad()
-            || (cfg!(target_os = "windows") && self.is_host_screen_locked());
+            || (cfg!(target_os = "windows")
+                && self.is_host_screen_locked()
+                && !self.backend.capabilities().secure_desktop_capture);
         let (mut cap_handle, frame_rx) = match self.backend.start_capture(&CaptureParams {
             mode: eff_capture_mode,
             display_id: self.config.display_id,
@@ -283,13 +285,13 @@ impl SessionRegistry {
             let mut last_logged_size = (0u32, 0u32);
             // Bounded consecutive-frame pacing queue for iPad:
             // - All-intra mode keeps cap=1 (latest independent IDR only, zero lag).
-            // - IPPP mode buffers up to 4 consecutive P-frames (~66ms@60fps / ~133ms@30fps),
-            //   paired with the 4-frame upstream bounded FIFO channel, absorbing brief Wi-Fi
-            //   micro-stalls cleanly without exceeding 180ms stale latency (Invariant VID-1).
-            let pending_cap: usize = if all_intra_v { 1 } else { 4 };
-            const MAX_PENDING_AGE: Duration = Duration::from_millis(180);
+            // - IPPP mode starts at 4 consecutive P-frames / 180ms and elastically expands up to
+            //   8 frames / 300ms under fluctuating Wi-Fi RTT (`inflight_ctrl.suggested_pending_budget`)
+            //   to absorb brief jitter spikes without breaking the P-frame chain into IDR snowballs.
+            let mut pending_cap: usize = if all_intra_v { 1 } else { 4 };
+            let mut max_pending_age: Duration = Duration::from_millis(180);
             let mut pending_queue: VecDeque<(Instant, Arc<EncodedFrame>)> =
-                VecDeque::with_capacity(pending_cap);
+                VecDeque::with_capacity(8);
             let mut last_sent_idr: Option<Arc<EncodedFrame>> = None;
             // Separate upstream slot DPB gate (affects both iPad & shared Web) from iPad-local
             // DPB gate (StopStream / iPad lock-pause / iPad pending_queue overflow) so iPad congestion
@@ -727,7 +729,7 @@ impl SessionRegistry {
                 // from delivering 267-400ms stale frames).
                 if !skip_send_phase && !all_intra_v {
                     if let Some((enqueued_at, first_f)) = pending_queue.front() {
-                        if !first_f.is_keyframe && enqueued_at.elapsed() > MAX_PENDING_AGE {
+                        if !first_f.is_keyframe && enqueued_at.elapsed() > max_pending_age {
                             let stale_n = pending_queue.len() as u64;
                             flow_v.record_drops(stale_n);
                             stats_non_idr_drops += stale_n;
@@ -747,6 +749,7 @@ impl SessionRegistry {
                 // and shared-mode Web viewers never suffer `slot_overwritten > 0` during catch-up bursts.
                 let mut send_failed = false;
                 let mut drained_this_tick: usize = 0;
+                let mut prev_drained_bytes: usize = 0;
                 while !skip_send_phase && drained_this_tick < 2 {
                     let Some((_, frame)) = pending_queue.front().cloned() else {
                         break;
@@ -756,9 +759,15 @@ impl SessionRegistry {
                         abr_win_flow_blocked = abr_win_flow_blocked.saturating_add(1);
                         break;
                     }
+                    // Gentle Wi-Fi burst pacing: avoid slamming two large frames back-to-back into
+                    // a shallow AP TX queue right after a jitter recovery wakeup.
+                    if !is_usb_v && drained_this_tick > 0 && prev_drained_bytes >= 32 * 1024 {
+                        thread::sleep(Duration::from_millis(2));
+                    }
                     pending_queue.pop_front();
                     drained_this_tick += 1;
                     let frame_len = frame.annex_b.len();
+                    prev_drained_bytes = frame_len;
                     let (hdr, hdr_len) = build_video_header(
                         frame.width,
                         frame.height,
@@ -1036,6 +1045,11 @@ impl SessionRegistry {
                         }
                     } else {
                         inflight_ctrl.sync_manual(flow_v.max_in_flight(), now);
+                    }
+                    if !all_intra_v {
+                        let (next_cap, next_age) = inflight_ctrl.suggested_pending_budget();
+                        pending_cap = next_cap;
+                        max_pending_age = next_age;
                     }
 
                     if let Some((old_t, new_t)) = target_change {
@@ -2038,9 +2052,13 @@ impl SessionRegistry {
                     "网页分享当前未开启".to_string()
                 });
             }
-            GestureAction::Hotkey { keys } => match parse_hotkey_spec(keys) {
+            GestureAction::Hotkey {
+                keys,
+                move_cursor_to_ipad,
+            } => match parse_hotkey_spec(keys) {
                 Ok(parsed) => {
-                    let move_cursor = self.gestures_config().move_cursor_on_hotkey;
+                    let move_cursor = move_cursor_to_ipad
+                        .unwrap_or_else(|| self.gestures_config().move_cursor_on_hotkey);
                     if let Some(ref hdl) = handle_opt {
                         if let Ok(g) = hdl.lock() {
                             if move_cursor {

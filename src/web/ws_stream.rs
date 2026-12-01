@@ -411,6 +411,14 @@ pub(super) fn handle_ws_stream(
                                                     );
                                             }
                                         }
+                                        Some("send_sas") => {
+                                            if let Err(e) = reader_registry.send_host_sas(viewer_id)
+                                            {
+                                                tracing::debug!(
+                                                    "[web-control] viewer #{viewer_id} send_sas failed: {e:#}"
+                                                );
+                                            }
+                                        }
                                         _ => {}
                                     }
                                 }
@@ -689,6 +697,7 @@ pub(super) fn handle_ws_stream(
             let meta = serde_json::json!({
                 "type": "control_state",
                 "granted": cur_is_ctrl,
+                "can_send_sas": state.registry.capabilities().can_send_sas,
             })
             .to_string();
             let mut w = shared_writer.lock().unwrap();

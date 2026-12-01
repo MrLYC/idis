@@ -729,6 +729,8 @@ impl DisplayBackend for MacOsBackend {
             accessibility_granted: is_accessibility_trusted(),
             screen_recording_permission_required: true,
             screen_recording_granted: unsafe { id_macos_is_screen_capture_granted() } != 0,
+            secure_desktop_capture: false,
+            can_send_sas: false,
         }
     }
 

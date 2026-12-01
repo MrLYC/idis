@@ -1019,6 +1019,35 @@ impl SessionRegistry {
         Ok(true)
     }
 
+    /// Trigger the host OS Secure Attention Sequence (`Ctrl+Alt+Del`) from the active remote controller
+    /// (used on Windows `LocalSystem` service hosts to wake the Winlogon lock-screen password prompt).
+    pub fn send_host_sas(&self, viewer_id: u64) -> Result<bool> {
+        if !self.is_web_viewer_controller(viewer_id)
+            || self.is_low_power()
+            || self.is_host_lock_paused_web()
+            || self.is_web_lock_disconnect_blocking()
+        {
+            self.input_counters
+                .dropped_view_only
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        if !self.backend.capabilities().can_send_sas {
+            return Ok(false);
+        }
+        {
+            let mut last = self.last_sas_sent.lock().unwrap();
+            if last.is_some_and(|t| t.elapsed() < Duration::from_millis(1_500)) {
+                return Ok(false);
+            }
+            *last = Some(Instant::now());
+        }
+        self.backend.send_secure_attention_sequence()?;
+        info!("[web-control] Viewer #{viewer_id} triggered host Ctrl+Alt+Del (SAS)");
+        self.record_web_activity();
+        Ok(true)
+    }
+
     /// Reassign an active Web viewer to watch a specific screen (`None` = follow global default).
     pub fn set_web_viewer_target_screen(
         &self,

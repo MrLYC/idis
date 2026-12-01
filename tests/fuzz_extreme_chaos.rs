@@ -109,6 +109,12 @@ fn base_config() -> AppConfig {
         debug: false,
         debug_log: None,
         mock: true,
+        install_service: false,
+        uninstall_service: false,
+        service_status: false,
+        windows_service: false,
+        windows_service_worker: false,
+        windows_service_stop_event: None,
     }
 }
 

@@ -93,6 +93,12 @@ fn test_config() -> AppConfig {
         debug: false,
         debug_log: None,
         mock: true,
+        install_service: false,
+        uninstall_service: false,
+        service_status: false,
+        windows_service: false,
+        windows_service_worker: false,
+        windows_service_stop_event: None,
     }
 }
 
@@ -7023,4 +7029,128 @@ fn trusted_device_global_ttl_renew_and_cleanup_e2e() {
     reg.close_all();
     web.stop();
     let _ = std::fs::remove_file(&tmp_yaml);
+}
+
+#[test]
+fn web_viewer_idis_vid_samesite_lax_and_no_302_clobber_e2e() {
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+
+    fn raw_get(addr: SocketAddr, path: &str, cookie: Option<&str>) -> (u16, Vec<String>, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nUser-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/130.0.0.0 Safari/537.36\r\nConnection: close\r\n"
+        );
+        if let Some(c) = cookie {
+            req.push_str(&format!("Cookie: {c}\r\n"));
+        }
+        req.push_str("\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let set_cookies: Vec<String> = head
+            .lines()
+            .filter_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("set-cookie").then(|| v.trim().to_string())
+            })
+            .collect();
+        (code, set_cookies, body.to_string())
+    }
+
+    let mut cfg = test_config();
+    cfg.wifi = false;
+    cfg.max_web_viewers = 4;
+    cfg.web_screen_mode = Some(idis::config::WebScreenMode::Main);
+    cfg.web_require_approval = true;
+    cfg.port_idle_close_secs = 0;
+
+    let reg = Arc::new(SessionRegistry::new(cfg, Arc::new(MockBackend::new())));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        None,
+        Some("sharetok123".to_string()),
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .unwrap();
+    let raw_viewer_addr = web.viewer_addr().expect("viewer listener must be open");
+    let viewer_addr = SocketAddr::from(([127, 0, 0, 1], raw_viewer_addr.port()));
+
+    // 1) Cross-site GET /view?token= without cookies MUST return 302 with idis_view ONLY,
+    //    and MUST NOT emit `Set-Cookie: idis_vid=...` (which would clobber an existing trusted cookie).
+    let (st1, sc1, _) = raw_get(viewer_addr, "/view?token=sharetok123", None);
+    assert_eq!(st1, 302);
+    let view_cookie = sc1
+        .iter()
+        .find(|c| c.starts_with("idis_view="))
+        .expect("302 must set idis_view")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(
+        !sc1.iter().any(|c| c.starts_with("idis_vid=")),
+        "302 redirect on /view?token= must NOT mint/overwrite idis_vid: {sc1:?}"
+    );
+
+    // 2) Same-site follow-up GET /view mints `idis_vid` with `SameSite=Lax` when genuinely absent.
+    let (st2, sc2, _) = raw_get(viewer_addr, "/view", Some(&view_cookie));
+    assert_eq!(st2, 200);
+    let vid_hdr = sc2
+        .iter()
+        .find(|c| c.starts_with("idis_vid="))
+        .expect("same-site GET /view must mint idis_vid when absent");
+    assert!(
+        vid_hdr.contains("SameSite=Lax"),
+        "idis_vid must use SameSite=Lax so cross-site link opens keep device identity: {vid_hdr}"
+    );
+    let vid_cookie = vid_hdr.split(';').next().unwrap().to_string();
+    let combined_cookie = format!("{view_cookie}; {vid_cookie}");
+
+    // 3) Check fingerprint via /api/auth/status, trust it, then repeat cross-site /view?token= (no cookies)
+    //    followed by same-site /api/auth/status with preserved `idis_vid` -> still approved & identical fp!
+    let (st3, _, b3) = raw_get(viewer_addr, "/api/auth/status", Some(&combined_cookie));
+    assert_eq!(st3, 200);
+    let v3: serde_json::Value = serde_json::from_str(&b3).unwrap();
+    let fp1 = v3["viewer_fingerprint"].as_str().unwrap().to_string();
+    assert_eq!(v3["viewer_approved"], false);
+
+    reg.trust_device_and_save(&fp1, "", "Chrome / macOS", "Web Browser")
+        .unwrap();
+
+    // Simulate clicking share URL again from external app (even if cookies omitted on 302!):
+    let (st4, sc4, _) = raw_get(viewer_addr, "/view?token=sharetok123", None);
+    assert_eq!(st4, 302);
+    assert!(!sc4.iter().any(|c| c.starts_with("idis_vid=")));
+    let view_cookie2 = sc4
+        .iter()
+        .find(|c| c.starts_with("idis_view="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let combined_cookie2 = format!("{view_cookie2}; {vid_cookie}");
+    let (st5, _, b5) = raw_get(viewer_addr, "/api/auth/status", Some(&combined_cookie2));
+    assert_eq!(st5, 200);
+    let v5: serde_json::Value = serde_json::from_str(&b5).unwrap();
+    assert_eq!(v5["viewer_fingerprint"].as_str().unwrap(), fp1);
+    assert_eq!(v5["viewer_approved"], true);
+
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
 }

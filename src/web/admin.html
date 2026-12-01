@@ -323,6 +323,7 @@
   <div class="brand">
     <span>idis</span>
     <span class="badge info" id="hdrVersion">Web 控制端</span>
+    <span class="badge ok hidden" id="hdrServiceBadge" title="Windows LocalSystem 系统服务模式：支持锁屏 Winlogon / UAC 界面观看与远程解锁">系统服务 · 锁屏解锁</span>
     <span class="badge warn hidden" id="hdrDebugBadge" title="DEBUG 日志级别已开启">DEBUG 日志</span>
   </div>
   <div class="tabs">
@@ -360,13 +361,13 @@
     <div class="card hidden" id="screenRecordingWarnBanner" style="border-color:var(--danger);background:rgba(248,81,73,.1)">
       <div class="row" style="justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
         <div style="flex:1;min-width:260px">
-          <strong style="color:var(--danger)">需要授予 macOS「屏幕录制」权限才能投屏</strong>
+          <strong style="color:var(--danger)" id="screenRecordingWarnTitle">需要授予 macOS「屏幕录制」权限才能投屏</strong>
           <div style="color:var(--muted);font-size:12px;margin-top:4px;line-height:1.6" id="screenRecordingWarnDetail">
             请前往主机「系统设置 → 隐私与安全性 → 屏幕录制」，勾选启动 <code>idis</code> 的终端应用或 <code id="screenRecExePath">idis</code>（升级新版本后如已勾选，请先关闭再重新打开），完成后重启 <code>idis</code>。
           </div>
         </div>
         <div class="row" style="gap:8px;flex-wrap:wrap">
-          <button class="primary" onclick="requestOsPermission('screen_recording')">打开屏幕录制设置</button>
+          <button class="primary" id="btnOpenScreenRecSettings" onclick="requestOsPermission('screen_recording')">打开屏幕录制设置</button>
           <button onclick="requestOsPermission('recheck')">重新检测权限</button>
         </div>
       </div>
@@ -870,6 +871,7 @@
         <div class="row" style="margin-bottom:8px;flex-wrap:wrap">
           <input id="newVdName" type="text" placeholder="名称，如 隐藏屏" style="width:180px">
           <select id="newVdSize" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;font-size:13px">
+            <option value="0x0">自动 · 主屏分辨率</option>
             <option value="1280x720">1280×720</option>
             <option value="1024x768">1024×768</option>
             <option value="1440x900">1440×900</option>
@@ -1205,8 +1207,28 @@ function renderConnectionGuide(conn, maxWebViewers, lowPower = lastLowPower) {
     : '未检测到局域网 IPv4（仅本机/USB）';
 
   // Card 1: Web Viewer /view?token=xxx links + Viewer QR code (never displays Admin URL)
-  const viewerUrls = conn.web_viewer_urls || [];
-  const tokenUrls = conn.web_viewer_token_urls || [];
+  const viewerUrls = [...(conn.web_viewer_urls || [])];
+  const tokenUrls = [...(conn.web_viewer_token_urls || [])];
+  // If the admin console is opened via a custom domain / Tailscale / VPN hostname not already
+  // listed in physical LAN IPs, prepend a matching same-host viewer link so opening it stays
+  // reachable across Tailscale/VPN and preserves same-site `idis_vid` device identity cookies.
+  if (viewerListening && conn.web_viewer_port && typeof window !== 'undefined' && window.location && window.location.hostname) {
+    const curHost = window.location.hostname;
+    const isLoopbackHost = curHost === '127.0.0.1' || curHost === 'localhost' || curHost === '::1' || curHost === '[::1]';
+    if (!isLoopbackHost) {
+      const hostFmt = curHost.includes(':') && !curHost.startsWith('[') ? `[${curHost}]` : curHost;
+      const hostBase = `http://${hostFmt}:${conn.web_viewer_port}/view`;
+      if (!viewerUrls.includes(hostBase)) viewerUrls.unshift(hostBase);
+      if (tokenUrls.length > 0) {
+        const qIdx = tokenUrls[0].indexOf('?');
+        const suffix = qIdx >= 0 ? tokenUrls[0].slice(qIdx) : '';
+        if (suffix) {
+          const hostTokUrl = hostBase + suffix;
+          if (!tokenUrls.includes(hostTokUrl)) tokenUrls.unshift(hostTokUrl);
+        }
+      }
+    }
+  }
   const hasTokenUrls = viewerListening && tokenUrls.length > 0;
   const useTokenQr = hasTokenUrls && qrIncludeViewToken && !!conn.web_viewer_token_qr_svg;
   const activeQrSvg = useTokenQr ? conn.web_viewer_token_qr_svg : conn.web_viewer_qr_svg;
@@ -1670,7 +1692,8 @@ async function refreshAdmin() {
     const mTxt = lastWebScreenMode === 'main' ? '主屏幕' : (lastWebScreenMode === 'independent' ? '独立屏' : '跟随iPad');
     const apTxt = d.settings.web_require_approval ? ' · 需审批' : '';
     wmb.className = 'badge ' + (d.settings.max_web_viewers === 0 ? 'warn' : (lastWebScreenMode !== 'follow_ipad' ? 'ok' : 'info'));
-    wmb.textContent = `${mTxt} · ${vwTxt}${apTxt} · ${v.web_width}×${v.web_height} · ${v.web_fps}fps · ${v.web_bitrate_mbps}M · ${v.web_hidpi}x`;
+    const wResTxt = (v.web_width > 0 && v.web_height > 0) ? `${v.web_width}×${v.web_height}` : '自动分辨率';
+    wmb.textContent = `${mTxt} · ${vwTxt}${apTxt} · ${wResTxt} · ${v.web_fps}fps · ${v.web_bitrate_mbps}M · ${v.web_hidpi}x`;
   }
   if (wHint) {
     const wsInfo = d.web_screen || {};
@@ -1886,9 +1909,25 @@ async function refreshAdmin() {
   const screenRecBanner = document.getElementById('screenRecordingWarnBanner');
   if (screenRecBanner) {
     screenRecBanner.classList.toggle('hidden', !needScreenRec);
-    const exeEl = document.getElementById('screenRecExePath');
-    if (exeEl) exeEl.textContent = d.host.executable_path || 'idis';
+    const isWinHost = d.host.os === 'windows';
+    const titleEl = document.getElementById('screenRecordingWarnTitle');
+    const detailEl = document.getElementById('screenRecordingWarnDetail');
+    const openBtn = document.getElementById('btnOpenScreenRecSettings');
+    if (isWinHost && needScreenRec) {
+      if (titleEl) titleEl.textContent = 'Windows 未安装系统服务时，必须在本地可交互桌面运行';
+      if (detailEl) {
+        detailEl.innerHTML = '检测到 <code>idis</code> 当前处于非交互会话（Session 0 / 非 WinSta0，常见于 SSH 远程终端或后台任务），无法抓取用户桌面。请选择以下任一方式解决：<br>1. <strong>推荐（支持 SSH 安装与锁屏/UAC 远程解锁）</strong>：在管理员 PowerShell 运行 <code>idis --install-service --web --web-bind 0.0.0.0:8787</code>；<br>2. <strong>绿色运行</strong>：在本地已登录的 Windows 桌面终端中直接启动 <code>idis</code>。';
+      }
+      if (openBtn) openBtn.classList.add('hidden');
+    } else {
+      if (titleEl) titleEl.textContent = '需要授予 macOS「屏幕录制」权限才能投屏';
+      if (openBtn) openBtn.classList.remove('hidden');
+      const exeEl = document.getElementById('screenRecExePath');
+      if (exeEl) exeEl.textContent = d.host.executable_path || 'idis';
+    }
   }
+  const hdrSvcBadge = document.getElementById('hdrServiceBadge');
+  if (hdrSvcBadge) hdrSvcBadge.classList.toggle('hidden', !caps.secure_desktop_capture);
   const capErrBanner = document.getElementById('captureErrorBanner');
   if (capErrBanner) {
     const showOtherCapErr = !needScreenRec && !!lastCapErr;
@@ -2130,8 +2169,8 @@ function buildCliCommand(d) {
   if (tTtl !== undefined && (showAll || tTtl !== 72)) pushFlag('--trust-ttl-hours', tTtl);
   const tClean = s.trust_cleanup_mins !== undefined ? s.trust_cleanup_mins : c.trust_cleanup_mins;
   if (tClean !== undefined && (showAll || tClean !== 120)) pushFlag('--trust-cleanup-mins', tClean);
-  if (c.web_width && (showAll || c.web_width !== 1280)) pushFlag('--web-width', c.web_width);
-  if (c.web_height && (showAll || c.web_height !== 720)) pushFlag('--web-height', c.web_height);
+  if (c.web_width !== undefined && (showAll || c.web_width !== 1280)) pushFlag('--web-width', c.web_width);
+  if (c.web_height !== undefined && (showAll || c.web_height !== 720)) pushFlag('--web-height', c.web_height);
   if (c.web_fps && (showAll || c.web_fps !== 30)) pushFlag('--web-fps', c.web_fps);
   if (c.web_bitrate_mbps && (showAll || c.web_bitrate_mbps !== 16)) pushFlag('--web-bitrate-mbps', c.web_bitrate_mbps);
   if (c.web_hidpi >= 2 || (showAll && c.web_hidpi)) pushFlag('--web-hidpi', c.web_hidpi >= 2 ? 2 : 1);
@@ -2441,6 +2480,7 @@ const QUALITY_SKU_OPTS = [
 const IPAD_EDGE_OPTS = [0, 1280, 1600, 2048, 2732, 3840];
 const WEB_EDGE_OPTS = [0, 1280, 1920, 2560, 3840];
 const WEB_RES_OPTS = [
+  { key: '0x0', w: 0, h: 0, label: '自动 · 跟随主屏' },
   { key: '1280x720', w: 1280, h: 720, label: '1280×720 · 720p' },
   { key: '1600x900', w: 1600, h: 900, label: '1600×900 · 16:9' },
   { key: '1920x1080', w: 1920, h: 1080, label: '1920×1080 · 1080p' },
@@ -2947,8 +2987,9 @@ async function resetVideoSettings() {
 function syncWebDraftFromServer(d) {
   const v = d.video || {};
   const s = d.settings || {};
-  const ww = v.web_width || 1280;
-  const wh = v.web_height || 720;
+  const isAutoWebRes = (v.web_width === 0 || v.web_height === 0);
+  const ww = isAutoWebRes ? 0 : (v.web_width || 1280);
+  const wh = isAutoWebRes ? 0 : (v.web_height || 720);
   const wfps = v.web_fps || 30;
   const wbr = v.web_bitrate_mbps || 16;
   const wedge = v.web_max_pixel_edge || 0;
@@ -3074,7 +3115,13 @@ function renderWebSkuForm() {
       const k = b.dataset.r;
       webDraft.resMode = k;
       const opt = WEB_RES_OPTS.find(o => o.key === k);
-      if (opt && opt.w) { webDraft.width = opt.w; webDraft.height = opt.h; }
+      if (opt && opt.w !== undefined) {
+        webDraft.width = opt.w;
+        webDraft.height = opt.h;
+      } else if (k === 'custom' && (webDraft.width < 320 || webDraft.height < 240)) {
+        webDraft.width = 1920;
+        webDraft.height = 1080;
+      }
       setWebDirty(true);
       renderWebSkuForm();
     }));
@@ -3160,7 +3207,8 @@ function renderWebSkuForm() {
     const apStr = d.requireApproval ? '需审批' : '免审批';
     const limStr = d.maxWebViewers === 0 ? '禁止观看(0)' : `最多${d.maxWebViewers}人`;
     const edgeStr = d.maxEdge ? `推流≤${d.maxEdge}px` : '推流最高4K';
-    prev.textContent = `当前已选：${modeStr} · ${apStr} · ${limStr} · ${d.width}×${d.height} · ${d.hidpi}x HiDPI · ${d.fps}fps / ${d.bitrate}Mbps · ${edgeStr} · ${d.p2p ? 'P2P开' : 'P2P关'}`;
+    const resStr = (d.width > 0 && d.height > 0) ? `${d.width}×${d.height}` : '自动(主屏/iPad)';
+    prev.textContent = `当前已选：${modeStr} · ${apStr} · ${limStr} · ${resStr} · ${d.hidpi}x HiDPI · ${d.fps}fps / ${d.bitrate}Mbps · ${edgeStr} · ${d.p2p ? 'P2P开' : 'P2P关'}`;
   }
 }
 
@@ -3203,8 +3251,9 @@ function discardWebSkuEdits() {
 async function applyWebSkuSettings() {
   if (!webDraft) return;
   const d = webDraft;
-  if (d.width < 320 || d.height < 240) {
-    showToast('网页副屏分辨率至少为 320×240', 'err');
+  const isAutoRes = (d.width === 0 && d.height === 0);
+  if (!isAutoRes && (d.width < 320 || d.height < 240)) {
+    showToast('网页副屏分辨率至少为 320×240（或选择自动）', 'err');
     return;
   }
   if (d.edgeMode === 'custom' && (d.maxEdge < 640 || d.maxEdge > 3840)) {
@@ -3243,7 +3292,8 @@ async function applyWebSkuSettings() {
       renderWebSkuForm();
     }
     const v = r.data.video;
-    const txt = `网页副屏设置已生效：观看上限 ${r.data.max_web_viewers} 人 · ${v.web_width}×${v.web_height} · ${v.web_hidpi}x · ${v.web_fps}fps / ${v.web_bitrate_mbps}Mbps`;
+    const resLbl = (v.web_width > 0 && v.web_height > 0) ? `${v.web_width}×${v.web_height}` : '自动(主屏/iPad)';
+    const txt = `网页副屏设置已生效：观看上限 ${r.data.max_web_viewers} 人 · ${resLbl} · ${v.web_hidpi}x · ${v.web_fps}fps / ${v.web_bitrate_mbps}Mbps`;
     showToast(txt, 'ok');
     if (msg) { msg.className = 'msg ok'; msg.textContent = txt; }
     refreshAdmin();
@@ -3728,13 +3778,13 @@ async function createVirtualDisplay() {
   const nameEl = document.getElementById('newVdName');
   const sizeEl = document.getElementById('newVdSize');
   const msg = document.getElementById('vdActionMsg');
-  const [wStr, hStr] = String((sizeEl && sizeEl.value) || '1280x720').split('x');
+  const [wStr, hStr] = String((sizeEl && sizeEl.value) || '0x0').split('x');
   const r = await api('/api/admin/virtual-displays', {
     method: 'POST',
     body: JSON.stringify({
       name: (nameEl && nameEl.value.trim()) || '隐藏屏',
-      width: Number(wStr) || 1280,
-      height: Number(hStr) || 720,
+      width: Number(wStr) || 0,
+      height: Number(hStr) || 0,
     }),
   });
   if (r.ok) {
@@ -3852,7 +3902,11 @@ function cloneGesturesConfig(g) {
   if (!g || typeof g !== 'object') return base;
   const copyAction = (a, fallback) => {
     if (!a || typeof a !== 'object' || !a.kind) return { ...fallback };
-    if (a.kind === 'hotkey') return { kind: 'hotkey', keys: String(a.keys || '') };
+    if (a.kind === 'hotkey') {
+      const out = { kind: 'hotkey', keys: String(a.keys || '') };
+      if (typeof a.move_cursor_to_ipad === 'boolean') out.move_cursor_to_ipad = a.move_cursor_to_ipad;
+      return out;
+    }
     if (a.kind === 'apply_preset') return { kind: 'apply_preset', preset: String(a.preset || '') };
     if (a.kind === 'scroll') return { kind: 'scroll', delta: Number(a.delta || -120) };
     return { kind: String(a.kind) };
@@ -4044,6 +4098,9 @@ function renderGesturesForm() {
       let extraHtml = '';
       if (act.kind === 'hotkey') {
         const curKeys = String(act.keys || '').trim().toLowerCase();
+        const effMove = typeof act.move_cursor_to_ipad === 'boolean'
+          ? act.move_cursor_to_ipad
+          : Boolean(gestureDraft.move_cursor_on_hotkey);
         const chipsHtml = GESTURE_HOTKEY_PRESETS.map(hp =>
           `<button type="button" class="gesture-quick-chip${curKeys === hp.keys ? ' selected' : ''}" data-gesture-hk-chip="${esc(slot.key)}" data-keys="${esc(hp.keys)}">${esc(hp.label)}</button>`
         ).join('');
@@ -4052,6 +4109,11 @@ function renderGesturesForm() {
             <input type="text" class="gesture-hotkey-input" data-gesture-hk="${esc(slot.key)}" value="${esc(act.keys || '')}" placeholder="例如 ctrl+left、cmd+tab、space" style="flex:1;min-width:160px">
           </div>
           <div class="gesture-extra">${chipsHtml}</div>
+          <div class="gesture-extra" style="align-items:center;gap:6px;margin-top:2px">
+            <span style="font-size:11px;color:var(--muted)">触发前鼠标:</span>
+            <button type="button" class="gesture-quick-chip${!effMove ? ' selected' : ''}" data-gesture-hk-mc="${esc(slot.key)}" data-mc="0">保持原位</button>
+            <button type="button" class="gesture-quick-chip${effMove ? ' selected-ok' : ''}" data-gesture-hk-mc="${esc(slot.key)}" data-mc="1">移到 iPad 屏幕</button>
+          </div>
         `;
       } else if (act.kind === 'apply_preset') {
         const names = [...lastGesturePresetNames];
@@ -4100,7 +4162,10 @@ function renderGesturesForm() {
     grid.querySelectorAll('[data-gesture-hk]').forEach(inp => {
       inp.addEventListener('input', () => {
         const k = inp.dataset.gestureHk;
-        gestureDraft[k] = { kind: 'hotkey', keys: inp.value };
+        const prev = gestureDraft[k] || {};
+        const next = { kind: 'hotkey', keys: inp.value };
+        if (typeof prev.move_cursor_to_ipad === 'boolean') next.move_cursor_to_ipad = prev.move_cursor_to_ipad;
+        gestureDraft[k] = next;
         gestureFormDirty = true;
         updateGestureDirtyUI();
       });
@@ -4108,7 +4173,24 @@ function renderGesturesForm() {
     grid.querySelectorAll('[data-gesture-hk-chip]').forEach(btn => {
       btn.addEventListener('click', () => {
         const k = btn.dataset.gestureHkChip;
-        gestureDraft[k] = { kind: 'hotkey', keys: btn.dataset.keys };
+        const prev = gestureDraft[k] || {};
+        const next = { kind: 'hotkey', keys: btn.dataset.keys };
+        if (typeof prev.move_cursor_to_ipad === 'boolean') next.move_cursor_to_ipad = prev.move_cursor_to_ipad;
+        gestureDraft[k] = next;
+        gestureFormDirty = true;
+        updateGestureDirtyUI();
+        renderGesturesForm();
+      });
+    });
+    grid.querySelectorAll('[data-gesture-hk-mc]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const k = btn.dataset.gestureHkMc;
+        const prev = gestureDraft[k] || {};
+        gestureDraft[k] = {
+          kind: 'hotkey',
+          keys: String(prev.keys || ''),
+          move_cursor_to_ipad: btn.dataset.mc === '1',
+        };
         gestureFormDirty = true;
         updateGestureDirtyUI();
         renderGesturesForm();

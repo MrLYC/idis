@@ -17,6 +17,9 @@ pub mod mdns;
 pub mod mock;
 #[cfg(target_os = "windows")]
 pub mod windows;
+#[cfg(target_os = "windows")]
+pub mod windows_service;
+pub mod windows_service_args;
 
 /// Maximum encoded long-edge pixel dimension supported by legacy iPad Air (A7 / iOS 12).
 pub const IPAD_MAX_PIXEL_EDGE: u32 = 2048;
@@ -529,6 +532,8 @@ pub struct PlatformCapabilities {
     pub accessibility_granted: bool,
     pub screen_recording_permission_required: bool,
     pub screen_recording_granted: bool,
+    pub secure_desktop_capture: bool,
+    pub can_send_sas: bool,
 }
 
 /// Platform abstraction implemented natively on macOS, Linux, and Windows, plus Mock for tests.
@@ -555,7 +560,14 @@ pub trait DisplayBackend: Send + Sync {
             accessibility_granted: true,
             screen_recording_permission_required: false,
             screen_recording_granted: true,
+            secure_desktop_capture: false,
+            can_send_sas: false,
         }
+    }
+
+    /// Trigger Windows Secure Attention Sequence (`Ctrl+Alt+Del`) to wake/unlock the lock screen.
+    fn send_secure_attention_sequence(&self) -> Result<()> {
+        anyhow::bail!("当前平台或运行模式不支持发送 Ctrl+Alt+Del (SAS)")
     }
 
     /// Prompt the OS permission dialog / open System Settings for `"screen_recording"` or `"accessibility"`.
@@ -638,6 +650,19 @@ pub fn is_host_screen_locked() -> bool {
 pub fn init_process_runtime() {
     #[cfg(target_os = "windows")]
     windows::init_process_dpi_awareness();
+}
+
+/// Optional startup environment warning (e.g., Windows non-service process launched in Session 0 /
+/// non-interactive WindowStation via OpenSSH or background task scheduler).
+pub fn startup_environment_warning() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_service::non_interactive_desktop_warning()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
 }
 
 pub fn enable_platform_diagnostics() {

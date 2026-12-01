@@ -98,15 +98,10 @@ impl SessionRegistry {
         if !self.backend.supports_virtual_display() {
             return Err(anyhow!("当前平台不支持创建独立虚拟屏（仅 macOS 支持）"));
         }
-        let w = if width >= 320 {
-            width.clamp(320, 3840) & !1
+        let (w, h) = if width >= 320 && height >= 240 {
+            (width.clamp(320, 3840) & !1, height.clamp(240, 2160) & !1)
         } else {
-            1280
-        };
-        let h = if height >= 240 {
-            height.clamp(240, 2160) & !1
-        } else {
-            720
+            self.resolve_host_main_dimensions()
         };
         let shutdown_epoch = {
             let list = self.standalone_virtual_displays.lock().unwrap();

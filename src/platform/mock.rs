@@ -61,6 +61,9 @@ pub struct MockBackend {
     pub auto_grant_screen_recording_on_recheck: Arc<AtomicBool>,
     pub lock_host_screen_calls: Arc<AtomicUsize>,
     pub move_cursor_to_display_calls: Arc<AtomicUsize>,
+    pub secure_desktop_capture: Arc<AtomicBool>,
+    pub can_send_sas: Arc<AtomicBool>,
+    pub sas_sent_calls: Arc<AtomicUsize>,
 }
 
 impl Default for MockBackend {
@@ -98,6 +101,9 @@ impl Default for MockBackend {
             auto_grant_screen_recording_on_recheck: Arc::new(AtomicBool::new(false)),
             lock_host_screen_calls: Arc::new(AtomicUsize::new(0)),
             move_cursor_to_display_calls: Arc::new(AtomicUsize::new(0)),
+            secure_desktop_capture: Arc::new(AtomicBool::new(false)),
+            can_send_sas: Arc::new(AtomicBool::new(false)),
+            sas_sent_calls: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -364,7 +370,17 @@ impl DisplayBackend for MockBackend {
                 .screen_recording_permission_required
                 .load(Ordering::Acquire),
             screen_recording_granted: self.screen_recording_granted.load(Ordering::Acquire),
+            secure_desktop_capture: self.secure_desktop_capture.load(Ordering::Acquire),
+            can_send_sas: self.can_send_sas.load(Ordering::Acquire),
         }
+    }
+
+    fn send_secure_attention_sequence(&self) -> Result<()> {
+        if !self.can_send_sas.load(Ordering::Acquire) {
+            anyhow::bail!("当前模式不支持发送 Ctrl+Alt+Del (SAS)");
+        }
+        self.sas_sent_calls.fetch_add(1, Ordering::AcqRel);
+        Ok(())
     }
 
     fn request_permission(&self, kind: &str) -> Result<String> {

@@ -200,8 +200,12 @@ pub(super) fn handle_connection(
         Some(v) => (v.to_string(), None),
         None if scope == ListenerScope::Viewer => {
             let v = generate_random_hex(16);
+            // Use `SameSite=Lax` (not `Strict`) for the non-auth device identity cookie `idis_vid`
+            // so top-level navigations from external apps / cross-host share links keep sending
+            // the existing device identity instead of minting a new fingerprint on every visit.
+            // Auth cookies (`idis_view`, `idis_admin`, `idis_preview`) remain `SameSite=Strict`.
             let hdr = format!(
-                "Set-Cookie: idis_vid={v}; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000"
+                "Set-Cookie: idis_vid={v}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000"
             );
             (v, Some(hdr))
         }
@@ -321,16 +325,15 @@ pub(super) fn handle_connection(
                                     percent_encode_query_val(&bound_screen)
                                 )
                             };
-                            let mut hdrs = vec![
+                            let hdrs = vec![
                                 format!(
                                     "Set-Cookie: idis_preview={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
                                     SESSION_TTL.as_secs()
                                 ),
                                 redirect_loc,
                             ];
-                            if let Some(vc) = vid_set_cookie {
-                                hdrs.push(vc);
-                            }
+                            // Never mint/overwrite `idis_vid` on a cross-site 302 redirect; let the
+                            // subsequent same-site `GET /view` observe any existing `idis_vid` first.
                             return send_response(
                                 &mut stream,
                                 "302 Found",
@@ -359,16 +362,18 @@ pub(super) fn handle_connection(
                             state.registry.record_external_activity();
                             state.registry.record_web_activity();
                             info!("[web {peer}] Extended-screen viewer authenticated via URL ?token=");
-                            let mut hdrs = vec![
+                            let hdrs = vec![
                                 format!(
                                     "Set-Cookie: idis_view={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
                                     SESSION_TTL.as_secs()
                                 ),
                                 "Location: /view".to_string(),
                             ];
-                            if let Some(vc) = vid_set_cookie {
-                                hdrs.push(vc);
-                            }
+                            // Never mint/overwrite `idis_vid` on a `GET /view?token=` 302 redirect:
+                            // if the link was opened cross-site and a strict client omitted cookies,
+                            // setting a new `idis_vid` here would clobber the user's trusted identity.
+                            // The redirected same-site `GET /view` will preserve existing `idis_vid`
+                            // or mint one only if truly absent.
                             return send_response(
                                 &mut stream,
                                 "302 Found",

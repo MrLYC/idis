@@ -332,6 +332,7 @@
             <button type="button" onclick="sendQuickKeySpecial(0x30)" title="发送 Tab">Tab</button>
             <button type="button" onclick="sendQuickKeySpecial(0x33)" title="发送退格">⌫</button>
             <button type="button" onclick="sendQuickKeySpecial(0x24)" title="发送回车">⏎</button>
+            <button type="button" class="hidden" id="btnSendSas" onclick="sendHostSas()" title="发送 Windows 安全注意序列 (Ctrl+Alt+Del) 以唤醒锁屏密码框">Ctrl+Alt+Del</button>
             <input id="remoteTextInput" type="text" placeholder="输入中文/文本后回车发送" style="width:170px;padding:4px 8px;font-size:12px" onkeydown="if(event.key==='Enter'&&!event.isComposing){event.preventDefault();sendRemoteTextInput();}">
           </span>
           <button class="hidden" id="btnToggleWebIndepView" onclick="toggleWebIndependentScreen()">切换为独立网页副屏</button>
@@ -1669,6 +1670,9 @@ function startStream() {
         if (meta.type === 'control_state') {
           const prevGranted = remoteControlGranted;
           remoteControlGranted = !!meta.granted;
+          if (typeof meta.can_send_sas === 'boolean') {
+            hostCanSendSas = meta.can_send_sas;
+          }
           if (remoteControlGranted) {
             remoteControlActive = true;
             if (!prevGranted) {
@@ -1875,6 +1879,7 @@ let touchPrevY = 0;
 let pinchPrevDist = 0;
 let pinchPrevMidX = 0;
 let pinchPrevMidY = 0;
+let hostCanSendSas = false;
 
 function isRemoteControlActive() {
   return !!(remoteControlGranted && remoteControlActive && ws && ws.readyState === WebSocket.OPEN);
@@ -1884,6 +1889,7 @@ function updateControlUi() {
   const badge = document.getElementById('controlModeBadge');
   const btnPause = document.getElementById('btnToggleControlPause');
   const quick = document.getElementById('controlQuickKeys');
+  const btnSas = document.getElementById('btnSendSas');
   const stage = document.getElementById('viewerStage');
   if (remoteControlGranted) {
     if (btnPause) {
@@ -1891,6 +1897,7 @@ function updateControlUi() {
       btnPause.textContent = remoteControlActive ? '暂停控制(缩放)' : '继续主控';
     }
     if (quick) quick.classList.toggle('hidden', !remoteControlActive);
+    if (btnSas) btnSas.classList.toggle('hidden', !(remoteControlActive && hostCanSendSas));
     if (badge) {
       badge.className = remoteControlActive ? 'badge ok' : 'badge warn';
       badge.textContent = remoteControlActive ? '主控中 · 可操作键鼠' : '主控已暂停 · 缩放浏览';
@@ -1899,6 +1906,7 @@ function updateControlUi() {
   } else {
     if (btnPause) btnPause.classList.add('hidden');
     if (quick) quick.classList.add('hidden');
+    if (btnSas) btnSas.classList.add('hidden');
     if (badge) {
       badge.className = 'badge info';
       badge.textContent = '只读 · 滚轮/双指缩放 · 拖拽';
@@ -1922,6 +1930,12 @@ function toggleRemoteControlActive() {
 function sendQuickKeySpecial(keyCode) {
   if (!isRemoteControlActive()) return;
   sendWsJson({ type: 'input', kind: 'key_special', key_code: keyCode });
+}
+
+function sendHostSas() {
+  if (!isRemoteControlActive() || !hostCanSendSas) return;
+  sendWsJson({ type: 'send_sas' });
+  showToast('已向主机发送 Ctrl+Alt+Del (SAS)', 'info');
 }
 
 function sendRemoteTextInput() {

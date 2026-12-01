@@ -126,6 +126,7 @@ impl SessionRegistry {
         self.record_external_activity();
         self.record_wifi_activity();
         self.record_web_activity();
+        self.cancel_auto_lock_on_disconnect("system_wake");
         if let Ok(mut g) = self.wake_grace_until.lock() {
             *g = Some(now + Duration::from_secs(15));
         }
@@ -169,6 +170,107 @@ impl SessionRegistry {
             self.persist_config_patch(|c| c.lock_delay_secs = clamped);
         }
         self.tick_host_lock_policy();
+    }
+
+    pub fn auto_lock_on_disconnect_secs(&self) -> u64 {
+        self.auto_lock_on_disconnect_secs.load(Ordering::Acquire)
+    }
+
+    pub fn set_auto_lock_on_disconnect_secs(&self, secs: u64) {
+        let clamped = secs.min(3600);
+        let prev = self
+            .auto_lock_on_disconnect_secs
+            .swap(clamped, Ordering::AcqRel);
+        if prev != clamped {
+            info!("Disconnect auto-lock delay updated: {prev}s -> {clamped}s");
+            self.persist_config_patch(|c| c.auto_lock_on_disconnect_secs = clamped);
+        }
+        if clamped == 0 {
+            self.cancel_auto_lock_on_disconnect("disabled");
+        }
+        self.notify_lifecycle_wakeup();
+    }
+
+    /// Arm the disconnect auto-lock countdown when `auto_lock_on_disconnect_secs > 0` and
+    /// neither an authorized iPad session nor an active Web remote controller remains connected.
+    pub fn arm_auto_lock_on_disconnect_if_idle(&self, trigger_source: &str) {
+        let secs = self.auto_lock_on_disconnect_secs();
+        if secs == 0 || self.is_host_screen_locked() {
+            return;
+        }
+        let has_auth_ipad = self
+            .sessions
+            .lock()
+            .map(|m| m.values().any(|s| s.authorized))
+            .unwrap_or(false);
+        let has_web_ctrl = self.web_controller_id.load(Ordering::Acquire) != 0;
+        if has_auth_ipad || has_web_ctrl {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        if let Ok(mut g) = self.auto_lock_deadline.lock() {
+            *g = Some(deadline);
+        }
+        info!("Disconnect auto-lock armed ({secs}s after {trigger_source} disconnected)");
+        self.notify_lifecycle_wakeup();
+    }
+
+    /// Cancel any armed disconnect auto-lock countdown (e.g., iPad/controller reconnected, host
+    /// already locked, or user disabled the feature).
+    pub fn cancel_auto_lock_on_disconnect(&self, reason: &str) {
+        let had = self
+            .auto_lock_deadline
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .is_some();
+        if had {
+            info!("Cancelled pending disconnect auto-lock ({reason})");
+        }
+    }
+
+    /// Remaining duration before an armed disconnect auto-lock triggers (`None` if not armed).
+    pub fn pending_auto_lock_remaining(&self) -> Option<Duration> {
+        let deadline = self.auto_lock_deadline.lock().ok().and_then(|g| *g)?;
+        Some(deadline.saturating_duration_since(Instant::now()))
+    }
+
+    /// Execute the pending disconnect auto-lock if its deadline has elapsed and no iPad / Web
+    /// controller has reconnected in the meantime. Returns `true` if `lock_host_screen()` ran.
+    pub fn tick_auto_lock_on_disconnect(&self) -> bool {
+        let secs = self.auto_lock_on_disconnect_secs();
+        if secs == 0 {
+            self.cancel_auto_lock_on_disconnect("disabled");
+            return false;
+        }
+        let due = {
+            let mut g = self.auto_lock_deadline.lock().unwrap();
+            match *g {
+                Some(dl) if Instant::now() >= dl => {
+                    *g = None;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !due {
+            return false;
+        }
+        let has_auth_ipad = self
+            .sessions
+            .lock()
+            .map(|m| m.values().any(|s| s.authorized))
+            .unwrap_or(false);
+        let has_web_ctrl = self.web_controller_id.load(Ordering::Acquire) != 0;
+        if has_auth_ipad || has_web_ctrl || self.backend.is_host_screen_locked() {
+            return false;
+        }
+        info!("Disconnect auto-lock delay ({secs}s) elapsed — locking host screen");
+        if let Err(e) = self.backend.lock_host_screen() {
+            tracing::warn!("Disconnect auto-lock failed: {e:#}");
+            return false;
+        }
+        true
     }
 
     pub fn set_lock_action_ipad(&self, action: LockAction) {
@@ -398,6 +500,7 @@ impl SessionRegistry {
                 0
             };
             let apply_now = if locked {
+                self.cancel_auto_lock_on_disconnect("host_already_locked");
                 if let Ok(mut since) = self.host_locked_since.lock() {
                     *since = Some(Instant::now());
                 }

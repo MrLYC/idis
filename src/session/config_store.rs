@@ -152,6 +152,7 @@ impl SessionRegistry {
             lock_action_ipad: self.lock_action_ipad(),
             lock_action_web: self.lock_action_web(),
             lock_delay_secs: self.lock_delay_secs(),
+            auto_lock_on_disconnect_secs: self.auto_lock_on_disconnect_secs(),
             port_idle_close_secs: self.port_idle_close_secs(),
             web_independent_screen: self.is_web_independent_screen(),
             ipad_screen_mode: self.ipad_screen_mode(),
@@ -442,6 +443,12 @@ impl SessionRegistry {
         *self.lock_action_web.lock().unwrap() = eff_cfg.lock_action_web;
         self.lock_delay_secs
             .store(eff_cfg.lock_delay_secs.min(3600), Ordering::Release);
+        let auto_lock_secs = eff_cfg.auto_lock_on_disconnect_secs.min(3600);
+        self.auto_lock_on_disconnect_secs
+            .store(auto_lock_secs, Ordering::Release);
+        if auto_lock_secs == 0 {
+            self.cancel_auto_lock_on_disconnect("config_disabled");
+        }
         self.port_idle_close_secs
             .store(eff_cfg.port_idle_close_secs.min(86_400), Ordering::Release);
         self.trust_ttl_hours

@@ -419,6 +419,19 @@ pub(super) fn handle_ws_stream(
                                                 );
                                             }
                                         }
+                                        Some("set_control") => {
+                                            let enabled = val
+                                                .get("enabled")
+                                                .and_then(|v| v.as_bool())
+                                                .unwrap_or(false);
+                                            if let Err(e) = reader_registry
+                                                .viewer_set_self_control(viewer_id, enabled)
+                                            {
+                                                tracing::debug!(
+                                                    "[web-control] viewer #{viewer_id} set_control({enabled}) failed: {e:#}"
+                                                );
+                                            }
+                                        }
                                         _ => {}
                                     }
                                 }
@@ -491,6 +504,7 @@ pub(super) fn handle_ws_stream(
 
     let mut last_ping = Instant::now();
     let mut last_sent_control = false;
+    let mut last_sent_can_toggle = false;
     let mut last_sent_source: Option<(&'static str, bool)> = None;
     let mut last_sent_epoch: u64 = 0;
     let mut last_sent_init_gen: u64 = 0;
@@ -685,10 +699,11 @@ pub(super) fn handle_ws_stream(
             state.registry.request_active_keyframes();
         }
 
-        // 2c) Push remote-control grant/revoke state changes immediately & switch active
+        // 2c) Push remote-control grant/revoke/self-toggle state changes immediately & switch active
         //     controller off P2P relay to direct WS for lower interactive latency.
         let cur_is_ctrl = state.registry.is_web_viewer_controller(viewer_id);
-        if cur_is_ctrl != last_sent_control {
+        let cur_can_toggle = state.registry.is_web_viewer_auto_control_pinned(viewer_id);
+        if cur_is_ctrl != last_sent_control || cur_can_toggle != last_sent_can_toggle {
             if cur_is_ctrl && p2p_registered {
                 let _ = state.p2p.unregister_and_maybe_reset(viewer_id, || {});
                 ws_direct_paused.store(false, Ordering::Release);
@@ -697,6 +712,7 @@ pub(super) fn handle_ws_stream(
             let meta = serde_json::json!({
                 "type": "control_state",
                 "granted": cur_is_ctrl,
+                "can_self_toggle_control": cur_can_toggle,
                 "can_send_sas": state.registry.capabilities().can_send_sas,
             })
             .to_string();
@@ -723,6 +739,7 @@ pub(super) fn handle_ws_stream(
                 break;
             }
             last_sent_control = cur_is_ctrl;
+            last_sent_can_toggle = cur_can_toggle;
         }
 
         // 3) Seed a static cached IDR on initial connect or P2P->WS fallback for instant display,

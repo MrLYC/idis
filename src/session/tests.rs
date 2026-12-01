@@ -3035,3 +3035,116 @@ use std::time::Duration;
         drop(sub);
         reg.close_all();
     }
+
+    #[test]
+    fn pinned_trusted_web_controller_auto_grants_self_toggles_and_auto_locks_on_disconnect() {
+        use clap::Parser;
+        let mut cfg = AppConfig::try_parse_from(["idis"]).unwrap();
+        cfg.config_file = Some("none".to_string());
+        cfg.trusted_devices_file = Some("none".to_string());
+        cfg.max_web_viewers = 3;
+        let mock = Arc::new(crate::platform::mock::MockBackend::new());
+        let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+
+        let pinned_fp = "fp:aabb11223344556677889900";
+        let other_fp = "fp:00998877665544332211bbaa";
+        reg.trust_store()
+            .trust_device(pinned_fp, pinned_fp, "Chrome / macOS", "Web Browser")
+            .unwrap();
+        reg.trust_store()
+            .trust_device(other_fp, other_fp, "Safari / iOS", "Web Browser")
+            .unwrap();
+        assert!(reg.set_trusted_auto_web_control(pinned_fp, true).unwrap());
+        assert!(reg.trust_store().is_auto_web_control(pinned_fp));
+
+        // 1) Pinned trusted viewer automatically receives remote control on connect.
+        let sub1 = reg
+            .subscribe_web_stream_with_identity(
+                "10.0.0.10:50001".to_string(),
+                None,
+                Some(pinned_fp.to_string()),
+                Some("Chrome / macOS".to_string()),
+                false,
+            )
+            .unwrap();
+        let v1 = sub1.id;
+        assert!(reg.is_web_viewer_controller(v1));
+        assert!(reg.is_web_viewer_auto_control_pinned(v1));
+
+        // 2) Pinned controller can toggle control OFF and back ON from the viewer page.
+        reg.set_auto_lock_on_disconnect_secs(1);
+        assert!(!reg.viewer_set_self_control(v1, false).unwrap());
+        assert!(!reg.is_web_viewer_controller(v1));
+        assert!(
+            reg.pending_auto_lock_remaining().is_none(),
+            "toggling control off while still connected must not arm disconnect auto-lock"
+        );
+
+        // Unpinned viewer MUST NOT be able to self-grant control.
+        let sub2 = reg
+            .subscribe_web_stream_with_identity(
+                "10.0.0.11:50002".to_string(),
+                None,
+                Some(other_fp.to_string()),
+                Some("Safari / iOS".to_string()),
+                false,
+            )
+            .unwrap();
+        let v2 = sub2.id;
+        assert!(!reg.viewer_set_self_control(v2, true).unwrap());
+        assert!(!reg.is_web_viewer_controller(v2));
+
+        // Pinned viewer reclaims control from the viewer page.
+        assert!(reg.viewer_set_self_control(v1, true).unwrap());
+        assert!(reg.is_web_viewer_controller(v1));
+
+        // 3) Disconnecting the active Web controller arms disconnect auto-lock even if a read-only viewer remains.
+        drop(sub1);
+        assert!(
+            reg.pending_auto_lock_remaining().is_some(),
+            "disconnecting active Web controller must arm auto-lock countdown"
+        );
+
+        // 4) Reconnecting the pinned controller before deadline cancels pending auto-lock & auto-grants control.
+        let sub1_re = reg
+            .subscribe_web_stream_with_identity(
+                "10.0.0.10:50003".to_string(),
+                None,
+                Some(pinned_fp.to_string()),
+                Some("Chrome / macOS".to_string()),
+                false,
+            )
+            .unwrap();
+        assert!(reg.is_web_viewer_controller(sub1_re.id));
+        assert!(
+            reg.pending_auto_lock_remaining().is_none(),
+            "reconnecting pinned controller must cancel pending disconnect auto-lock"
+        );
+
+        // 5) Disconnect again and let the 1s delay elapse -> triggers lock_host_screen().
+        drop(sub1_re);
+        assert!(reg.pending_auto_lock_remaining().is_some());
+        std::thread::sleep(Duration::from_millis(1050));
+        assert!(reg.tick_auto_lock_on_disconnect());
+        assert_eq!(mock.lock_host_screen_calls.load(Ordering::Acquire), 1);
+        assert!(reg.pending_auto_lock_remaining().is_none());
+
+        // 6) Unpinning disables auto-grant and self-toggle on future connections.
+        assert!(reg.set_trusted_auto_web_control(pinned_fp, false).unwrap());
+        let sub1_after = reg
+            .subscribe_web_stream_with_identity(
+                "10.0.0.10:50004".to_string(),
+                None,
+                Some(pinned_fp.to_string()),
+                Some("Chrome / macOS".to_string()),
+                false,
+            )
+            .unwrap();
+        assert!(!reg.is_web_viewer_controller(sub1_after.id));
+        assert!(!reg.is_web_viewer_auto_control_pinned(sub1_after.id));
+        assert!(!reg.viewer_set_self_control(sub1_after.id, true).unwrap());
+
+        drop(sub1_after);
+        drop(sub2);
+        reg.close_all();
+    }

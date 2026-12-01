@@ -155,6 +155,7 @@ struct UpdateSettingsReq {
     lock_action_ipad: Option<LockAction>,
     lock_action_web: Option<LockAction>,
     lock_delay_secs: Option<u64>,
+    auto_lock_on_disconnect_secs: Option<u64>,
     port_idle_close_secs: Option<u64>,
     trust_ttl_hours: Option<u64>,
     trust_cleanup_mins: Option<u64>,
@@ -971,6 +972,40 @@ pub(super) fn handle_connection(
             )
         }
         // Admin-only APIs below
+        ("GET", "/api/admin/qr") => {
+            if !is_admin {
+                return send_json(
+                    &mut stream,
+                    "401 Unauthorized",
+                    &[],
+                    &serde_json::json!({ "error": "unauthorized" }),
+                );
+            }
+            let raw_text = parse_query_param(req.query.as_deref(), "text").unwrap_or_default();
+            let text = raw_text.trim();
+            if text.is_empty() || text.len() > 512 {
+                return send_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &[],
+                    &serde_json::json!({ "error": "二维码内容为空或超过 512 字节限制" }),
+                );
+            }
+            match state.cached_qr_svg(text) {
+                Some(svg) => send_json(
+                    &mut stream,
+                    "200 OK",
+                    &[],
+                    &serde_json::json!({ "ok": true, "svg": svg }),
+                ),
+                None => send_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &[],
+                    &serde_json::json!({ "error": "二维码生成失败" }),
+                ),
+            }
+        }
         ("GET", "/api/admin/state") => {
             if !is_admin {
                 return send_json(
@@ -1218,6 +1253,69 @@ pub(super) fn handle_connection(
                         &serde_json::json!({ "ok": removed }),
                     )
                 }
+                Err(e) => send_json(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    &[],
+                    &serde_json::json!({ "error": format!("{e:#}") }),
+                ),
+            }
+        }
+        ("POST", "/api/admin/trusted/auto-control") => {
+            if !is_admin {
+                return send_json(
+                    &mut stream,
+                    "401 Unauthorized",
+                    &[],
+                    &serde_json::json!({ "error": "unauthorized" }),
+                );
+            }
+            #[derive(Deserialize)]
+            struct AutoControlReq {
+                fingerprint: Option<String>,
+                enabled: bool,
+            }
+            let Ok(payload) = serde_json::from_slice::<AutoControlReq>(&req.body) else {
+                return send_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &[],
+                    &serde_json::json!({ "error": "invalid json" }),
+                );
+            };
+            let Some(fp_clean) = payload
+                .fingerprint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return send_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &[],
+                    &serde_json::json!({ "error": "缺少设备指纹" }),
+                );
+            };
+            match state
+                .registry
+                .set_trusted_auto_web_control(fp_clean, payload.enabled)
+            {
+                Ok(true) => send_json(
+                    &mut stream,
+                    "200 OK",
+                    &[],
+                    &serde_json::json!({
+                        "ok": true,
+                        "fingerprint": fp_clean,
+                        "auto_web_control": payload.enabled,
+                    }),
+                ),
+                Ok(false) => send_json(
+                    &mut stream,
+                    "404 Not Found",
+                    &[],
+                    &serde_json::json!({ "error": "未找到对应的受信设备" }),
+                ),
                 Err(e) => send_json(
                     &mut stream,
                     "500 Internal Server Error",
@@ -1623,6 +1721,11 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
         "lock_action_ipad": state.registry.lock_action_ipad(),
         "lock_action_web": state.registry.lock_action_web(),
         "lock_delay_secs": state.registry.lock_delay_secs(),
+        "auto_lock_on_disconnect_secs": state.registry.auto_lock_on_disconnect_secs(),
+        "auto_lock_remaining_secs": state
+            .registry
+            .pending_auto_lock_remaining()
+            .map(|d| d.as_secs().max(1)),
         "host_screen_locked": state.registry.is_host_screen_locked(),
         "host_lock_enforced": state.registry.is_host_lock_enforced(),
         "host_lock_paused_ipad": state.registry.is_host_lock_paused_ipad(),
@@ -1684,6 +1787,10 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
             let mut v = serde_json::to_value(&d).unwrap_or_default();
             if let Some(obj) = v.as_object_mut() {
                 obj.insert("expires_at".to_string(), serde_json::json!(expires_at));
+                obj.insert(
+                    "auto_web_control".to_string(),
+                    serde_json::json!(d.auto_web_control),
+                );
             }
             v
         })
@@ -1844,6 +1951,9 @@ fn handle_admin_settings(
     }
     if let Some(delay) = payload.lock_delay_secs {
         state.registry.set_lock_delay_secs(delay);
+    }
+    if let Some(auto_lock) = payload.auto_lock_on_disconnect_secs {
+        state.registry.set_auto_lock_on_disconnect_secs(auto_lock);
     }
     if let Some(lp) = payload.low_power {
         state.registry.set_low_power(lp);
@@ -2037,6 +2147,11 @@ fn handle_admin_settings(
             "lock_action_ipad": state.registry.lock_action_ipad(),
             "lock_action_web": state.registry.lock_action_web(),
             "lock_delay_secs": state.registry.lock_delay_secs(),
+            "auto_lock_on_disconnect_secs": state.registry.auto_lock_on_disconnect_secs(),
+            "auto_lock_remaining_secs": state
+                .registry
+                .pending_auto_lock_remaining()
+                .map(|d| d.as_secs().max(1)),
             "p2p_relay_enabled": state.p2p.is_enabled(),
             "low_power": state.registry.is_low_power(),
             "polling": state.registry.polling_config(),

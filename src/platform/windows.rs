@@ -1470,15 +1470,7 @@ impl DisplayBackend for WindowsBackend {
     }
 
     fn lock_host_screen(&self) -> Result<()> {
-        #[link(name = "user32")]
-        extern "system" {
-            fn LockWorkStation() -> i32;
-        }
-        if unsafe { LockWorkStation() } != 0 {
-            Ok(())
-        } else {
-            Err(anyhow!("Windows LockWorkStation 调用失败"))
-        }
+        windows_service::lock_console_workstation()
     }
 
     fn main_display_id(&self) -> u32 {

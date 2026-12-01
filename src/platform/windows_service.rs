@@ -464,6 +464,73 @@ pub fn spawn_process_on_desktop(
     })
 }
 
+/// Lock the active Windows console workstation.
+/// - In normal interactive user mode, calls `user32!LockWorkStation()` directly.
+/// - In `LocalSystem` service worker mode (`SYSTEM` token), falls back to launching
+///   `rundll32.exe user32.dll,LockWorkStation` under the logged-on console user's token
+///   (`WTSQueryUserToken` + `CreateProcessAsUserW`), because `LockWorkStation()` requires
+///   the interactive user's token/desktop.
+pub fn lock_console_workstation() -> Result<()> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn LockWorkStation() -> i32;
+    }
+    if unsafe { LockWorkStation() } != 0 {
+        return Ok(());
+    }
+    if !is_service_worker_mode() {
+        let err = unsafe { GetLastError() };
+        bail!("Windows LockWorkStation 调用失败（win32 error {err}）");
+    }
+    let Some(sid) = active_console_session_id() else {
+        bail!("当前无活跃控制台会话，无法锁屏");
+    };
+    #[link(name = "wtsapi32")]
+    extern "system" {
+        fn WTSQueryUserToken(session_id: u32, ph_token: *mut HANDLE) -> i32;
+    }
+    let mut user_token: HANDLE = null_mut();
+    if unsafe { WTSQueryUserToken(sid, &mut user_token) } == 0 {
+        let err = unsafe { GetLastError() };
+        bail!("WTSQueryUserToken(session={sid}) 失败（win32 error {err}）");
+    }
+    let mut cmdline_w = to_wide("rundll32.exe user32.dll,LockWorkStation");
+    let mut desktop_w = to_wide(r"winsta0\default");
+    let mut si: STARTUPINFOW = unsafe { zeroed() };
+    si.cb = size_of::<STARTUPINFOW>() as u32;
+    si.lpDesktop = desktop_w.as_mut_ptr();
+    let mut pi: PROCESS_INFORMATION = unsafe { zeroed() };
+    let ok = unsafe {
+        CreateProcessAsUserW(
+            user_token,
+            null(),
+            cmdline_w.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_NO_WINDOW,
+            null(),
+            null(),
+            &si,
+            &mut pi,
+        )
+    };
+    unsafe {
+        CloseHandle(user_token);
+    }
+    if ok == 0 {
+        let err = unsafe { GetLastError() };
+        bail!("系统服务触发锁屏失败（CreateProcessAsUserW err={err}）");
+    }
+    unsafe {
+        WaitForSingleObject(pi.hProcess, 3_000);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    info!("Locked active Windows console session {sid} from LocalSystem service worker");
+    Ok(())
+}
+
 /// Send the Windows Secure Attention Sequence (`Ctrl+Alt+Del`) via `sas.dll!SendSAS(FALSE)`.
 /// Requires running as `NT AUTHORITY\SYSTEM` service with `SoftwareSASGeneration` bit 0 set.
 pub fn send_sas() -> Result<()> {

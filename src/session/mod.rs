@@ -368,6 +368,8 @@ pub struct SessionRegistry {
     lock_action_ipad: Mutex<LockAction>,
     lock_action_web: Mutex<LockAction>,
     lock_delay_secs: AtomicU64,
+    auto_lock_on_disconnect_secs: Arc<AtomicU64>,
+    auto_lock_deadline: Arc<Mutex<Option<Instant>>>,
     port_idle_close_secs: AtomicU64,
     trust_ttl_hours: AtomicU64,
     trust_cleanup_mins: AtomicU64,
@@ -778,6 +780,17 @@ impl SessionRegistry {
                 .unwrap_or(config.on_lock_delay_secs)
         }
         .min(3600);
+        let eff_auto_lock_disconnect = if has_cli_flag("--auto-lock-on-disconnect-secs")
+            || config.auto_lock_on_disconnect_secs != 0
+        {
+            config.auto_lock_on_disconnect_secs
+        } else {
+            loaded_yaml
+                .as_ref()
+                .map(|y| y.auto_lock_on_disconnect_secs)
+                .unwrap_or(config.auto_lock_on_disconnect_secs)
+        }
+        .min(3600);
         let eff_port_idle_close =
             if has_cli_flag("--port-idle-close-secs") || config.port_idle_close_secs != 300 {
                 config.port_idle_close_secs
@@ -980,6 +993,8 @@ impl SessionRegistry {
             lock_action_ipad: Mutex::new(eff_lock_ipad),
             lock_action_web: Mutex::new(eff_lock_web),
             lock_delay_secs: AtomicU64::new(eff_lock_delay),
+            auto_lock_on_disconnect_secs: Arc::new(AtomicU64::new(eff_auto_lock_disconnect)),
+            auto_lock_deadline: Arc::new(Mutex::new(None)),
             port_idle_close_secs: AtomicU64::new(eff_port_idle_close),
             trust_ttl_hours: AtomicU64::new(eff_trust_ttl_hours),
             trust_cleanup_mins: AtomicU64::new(eff_trust_cleanup_mins),

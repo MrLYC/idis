@@ -97,8 +97,12 @@ impl DevicePreferences {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// A persisted trusted client device record bound to a deterministic SHA-256 handshake fingerprint.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustedDevice {
     /// Deterministic SHA-256 device fingerprint (`fp:<24-hex>`) computed from stable handshake
     /// attributes plus the device name.
@@ -123,6 +127,11 @@ pub struct TrustedDevice {
     /// (defaults to `trusted_at` when omitted in older YAML configs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen_at: Option<u64>,
+    /// When `true`, this trusted Web viewer is pinned as a fixed remote controller:
+    /// future connections auto-receive mouse/keyboard control and the viewer page can
+    /// toggle control on/off directly.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto_web_control: bool,
     /// Optional per-device display & streaming preferences (fall back to global iPad settings when omitted).
     #[serde(flatten, default)]
     pub prefs: DevicePreferences,
@@ -299,11 +308,11 @@ impl TrustStore {
 
         let _save_guard = self.save_lock.lock().unwrap();
         let prev = self.devices.lock().unwrap().clone();
-        let existing_prefs = prev
-            .iter()
-            .find(|d| d.fingerprint == norm_fp)
+        let existing_match = prev.iter().find(|d| d.fingerprint == norm_fp);
+        let existing_prefs = existing_match
             .map(|d| d.prefs.clone())
             .unwrap_or_default();
+        let existing_auto_ctrl = existing_match.is_some_and(|d| d.auto_web_control);
         let clean_model = sanitize_field(model);
         let record = TrustedDevice {
             fingerprint: norm_fp.clone(),
@@ -313,6 +322,7 @@ impl TrustStore {
             model: clean_model,
             trusted_at: now,
             last_seen_at: Some(now),
+            auto_web_control: existing_auto_ctrl,
             prefs: existing_prefs,
         };
         let mut next = prev.clone();
@@ -361,6 +371,41 @@ impl TrustStore {
             return Ok(false);
         }
         dev.prefs = merged;
+        *self.devices.lock().unwrap() = next.clone();
+        if let Err(e) = self.persist_devices(&next) {
+            *self.devices.lock().unwrap() = prev;
+            return Err(e);
+        }
+        Ok(true)
+    }
+
+    /// Returns `true` when `fingerprint` is a trusted device pinned with `auto_web_control = true`.
+    pub fn is_auto_web_control(&self, fingerprint: &str) -> bool {
+        let Some(norm_fp) = normalize_fingerprint(fingerprint) else {
+            return false;
+        };
+        self.devices
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|d| d.fingerprint == norm_fp && d.auto_web_control)
+    }
+
+    /// Pin or unpin a trusted device as a fixed Web remote controller (`auto_web_control`).
+    pub fn set_auto_web_control(&self, fingerprint: &str, enabled: bool) -> Result<bool> {
+        let Some(norm_fp) = normalize_fingerprint(fingerprint) else {
+            return Ok(false);
+        };
+        let _save_guard = self.save_lock.lock().unwrap();
+        let prev = self.devices.lock().unwrap().clone();
+        let mut next = prev.clone();
+        let Some(dev) = next.iter_mut().find(|d| d.fingerprint == norm_fp) else {
+            return Ok(false);
+        };
+        if dev.auto_web_control == enabled {
+            return Ok(true);
+        }
+        dev.auto_web_control = enabled;
         *self.devices.lock().unwrap() = next.clone();
         if let Err(e) = self.persist_devices(&next) {
             *self.devices.lock().unwrap() = prev;
@@ -687,6 +732,7 @@ fn parse_trusted_file(content: &str) -> Vec<TrustedDevice> {
             model,
             trusted_at,
             last_seen_at: None,
+            auto_web_control: false,
             prefs: DevicePreferences::default(),
         });
     }
@@ -1135,7 +1181,7 @@ mod tests {
                     model: "Web Browser".to_string(),
                     trusted_at: t0,
                     last_seen_at: Some(t0),
-                    prefs: DevicePreferences::default(),
+                    ..Default::default()
                 },
                 TrustedDevice {
                     fingerprint: web_stale_fp.to_string(),
@@ -1145,7 +1191,7 @@ mod tests {
                     model: "Web Browser".to_string(),
                     trusted_at: t0,
                     last_seen_at: None,
-                    prefs: DevicePreferences::default(),
+                    ..Default::default()
                 },
                 TrustedDevice {
                     fingerprint: ipad_fp.to_string(),
@@ -1155,7 +1201,7 @@ mod tests {
                     model: "iPad".to_string(),
                     trusted_at: t0,
                     last_seen_at: None,
-                    prefs: DevicePreferences::default(),
+                    ..Default::default()
                 },
             ],
         );

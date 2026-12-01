@@ -977,6 +977,7 @@ impl SessionRegistry {
         for (old_k, old_sess) in superseded {
             self.teardown_session(&old_k, Some(old_sess));
         }
+        self.cancel_auto_lock_on_disconnect("ipad_connected");
 
         let ac_pkt = build_access_confirmed_packet(
             &sys.user_name,
@@ -1260,6 +1261,9 @@ impl SessionRegistry {
             self.notify_lifecycle_wakeup();
         }
         self.teardown_session(key, removed);
+        if was_authorized {
+            self.arm_auto_lock_on_disconnect_if_idle("iPad");
+        }
         if was_authorized && self.web_screen_mode() == crate::config::WebScreenMode::FollowIpad {
             self.schedule_standalone_web_resume_after(Duration::from_secs(5));
         } else {
@@ -1285,6 +1289,9 @@ impl SessionRegistry {
             self.notify_lifecycle_wakeup();
         }
         self.teardown_session(key, removed);
+        if was_authorized {
+            self.arm_auto_lock_on_disconnect_if_idle("iPad");
+        }
         if was_authorized && self.web_screen_mode() == crate::config::WebScreenMode::FollowIpad {
             self.schedule_standalone_web_resume_after(Duration::from_secs(5));
         } else {

@@ -809,6 +809,126 @@ impl SessionRegistry {
                 "Web viewer #{viewer_id} granted control, but macOS Accessibility permission is NOT granted — remote clicks/keys will be ignored until granted in System Settings -> Privacy & Security -> Accessibility."
             );
         }
+        self.cancel_auto_lock_on_disconnect("web_controller_granted");
+        target_waker.wake();
+        Ok(true)
+    }
+
+    /// Returns `true` when `viewer_id` is a non-preview Web viewer whose trusted device fingerprint
+    /// is pinned with `auto_web_control = true`.
+    pub fn is_web_viewer_auto_control_pinned(&self, viewer_id: u64) -> bool {
+        let fp_opt = {
+            let subs = self.web_subscribers.lock().unwrap();
+            subs.iter()
+                .find(|s| s.id == viewer_id && !s.is_preview_only)
+                .and_then(|s| s.fingerprint.clone())
+        };
+        fp_opt.is_some_and(|fp| self.trust_store.is_auto_web_control(&fp))
+    }
+
+    /// Pin or unpin a trusted device as a fixed Web remote controller.
+    /// - When enabled: immediately grants remote control to any currently connected non-preview
+    ///   viewer with this fingerprint (if allowed) and wakes its WS stream so the page reflects
+    ///   self-toggle control immediately.
+    /// - When disabled: revokes active remote control if currently held by a viewer with this
+    ///   fingerprint and wakes matching viewers so the self-toggle button disappears immediately.
+    pub fn set_trusted_auto_web_control(&self, fingerprint: &str, enabled: bool) -> Result<bool> {
+        let updated = self.trust_store.set_auto_web_control(fingerprint, enabled)?;
+        if !updated {
+            return Ok(false);
+        }
+        let matching: Vec<(u64, crate::platform::FrameWaker)> = {
+            let subs = self.web_subscribers.lock().unwrap();
+            subs.iter()
+                .filter(|s| {
+                    !s.is_preview_only
+                        && s.fingerprint
+                            .as_deref()
+                            .is_some_and(|fp| fp.eq_ignore_ascii_case(fingerprint.trim()))
+                })
+                .map(|s| (s.id, s.tx.waker()))
+                .collect()
+        };
+        if enabled {
+            if let Some((first_id, _)) = matching.first() {
+                if !self.is_low_power()
+                    && !self.is_host_lock_paused_web()
+                    && !self.is_web_lock_disconnect_blocking()
+                {
+                    let _ = self.set_web_viewer_control(*first_id, true);
+                }
+            }
+        } else {
+            let cur_ctrl = self.web_controller_id.load(Ordering::Acquire);
+            if matching.iter().any(|(id, _)| *id == cur_ctrl) {
+                let _ = self.set_web_viewer_control(cur_ctrl, false);
+            }
+        }
+        for (_, waker) in matching {
+            waker.wake();
+        }
+        info!(
+            "Trusted device {} auto_web_control -> {}",
+            fingerprint.trim(),
+            enabled
+        );
+        Ok(true)
+    }
+
+    /// Allow a pinned trusted Web viewer (`auto_web_control = true`) to toggle its own remote
+    /// control lease ON/OFF directly from the `/view` page, or allow any active controller to
+    /// voluntarily release its own lease (`enabled = false`).
+    pub fn viewer_set_self_control(&self, viewer_id: u64, enabled: bool) -> Result<bool> {
+        if !enabled {
+            if self
+                .web_controller_id
+                .compare_exchange(viewer_id, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                self.release_web_controller_stuck_mouse();
+                let waker = self
+                    .web_subscribers
+                    .lock()
+                    .ok()
+                    .and_then(|subs| subs.iter().find(|s| s.id == viewer_id).map(|s| s.tx.waker()));
+                if let Some(w) = waker {
+                    w.wake();
+                }
+                info!("Web viewer #{viewer_id} turned OFF remote control from viewer page");
+            }
+            return Ok(false);
+        }
+
+        if !self.is_web_viewer_auto_control_pinned(viewer_id) {
+            return Ok(false);
+        }
+        if self.is_low_power()
+            || self.is_host_lock_paused_web()
+            || self.is_web_lock_disconnect_blocking()
+        {
+            return Ok(false);
+        }
+        let target_waker = {
+            let subs = self.web_subscribers.lock().unwrap();
+            let Some(entry) = subs.iter().find(|s| s.id == viewer_id && !s.is_preview_only) else {
+                return Ok(false);
+            };
+            entry.tx.waker()
+        };
+        let prev = self.web_controller_id.swap(viewer_id, Ordering::AcqRel);
+        if prev != 0 && prev != viewer_id {
+            self.release_web_controller_stuck_mouse();
+            let prev_waker = self
+                .web_subscribers
+                .lock()
+                .ok()
+                .and_then(|subs| subs.iter().find(|s| s.id == prev).map(|s| s.tx.waker()));
+            if let Some(w) = prev_waker {
+                w.wake();
+            }
+        }
+        info!("Web viewer #{viewer_id} turned ON remote control from viewer page (pinned trusted device)");
+        self.cancel_auto_lock_on_disconnect("web_controller_granted");
         target_waker.wake();
         Ok(true)
     }
@@ -2250,11 +2370,12 @@ impl SessionRegistry {
         } else {
             bounded_frame_channel(8)
         };
-        let use_standalone = {
+        let (use_standalone, replaced_id) = {
             // Consistent lock order: `standalone_web_capture` -> `sessions` -> `web_subscribers`.
             let standalone = self.standalone_web_capture.lock().unwrap();
             let map = self.sessions.lock().unwrap();
             let mut subs = self.web_subscribers.lock().unwrap();
+            let mut replaced_viewer_id: Option<u64> = None;
             // Re-check lock-disconnect, low_power, and live `max_web_viewers` INSIDE `web_subscribers`
             // lock so admission is totally ordered against `kick_all_web_viewers()` and `set_low_power(true)`!
             if self.is_web_lock_disconnect_admit_blocked() {
@@ -2313,6 +2434,7 @@ impl SessionRegistry {
                     };
                     if let Some(idx) = same_idx {
                         let old = subs.remove(idx);
+                        replaced_viewer_id = Some(old.id);
                         old.kick();
                     }
                 }
@@ -2341,6 +2463,7 @@ impl SessionRegistry {
             } else {
                 false
             };
+            let fp_for_auto_ctrl = fingerprint.clone();
             subs.push(WebSubscriberEntry {
                 id: sub_id,
                 peer,
@@ -2356,7 +2479,8 @@ impl SessionRegistry {
                 tx,
                 unblock_io: None,
             });
-            want_standalone
+            let _ = fp_for_auto_ctrl;
+            (want_standalone, replaced_viewer_id)
         };
         // Wake the idle main loop AFTER inserting into `web_subscribers` so `wait_idle()` never
         // misses the newly active viewer (prevents lost-wakeup race).
@@ -2382,6 +2506,25 @@ impl SessionRegistry {
             self.stop_standalone_web_capture_if_no_viewers();
             self.sync_capture_pause_states();
             return Err(e);
+        }
+        // Auto-grant remote control when a pinned trusted Web device (`auto_web_control = true`)
+        // connects and no other controller holds the lease (or it replaced its own stale session).
+        if !is_preview_only
+            && self.is_web_viewer_auto_control_pinned(sub_id)
+            && !self.is_low_power()
+            && !self.is_host_lock_paused_web()
+            && !self.is_web_lock_disconnect_blocking()
+        {
+            let cur_ctrl = self.web_controller_id.load(Ordering::Acquire);
+            if (cur_ctrl == 0 || replaced_id == Some(cur_ctrl))
+                && self
+                    .web_controller_id
+                    .compare_exchange(cur_ctrl, sub_id, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                self.cancel_auto_lock_on_disconnect("pinned_web_controller_connected");
+                info!("Auto-granted remote control to pinned trusted Web viewer #{sub_id}");
+            }
         }
         // Always sync capture pause states on viewer join (e.g. Viewer 2 joining while Viewer 1
         // had paused standalone capture in a background tab, or shared-mode iPad paused).
@@ -2409,6 +2552,9 @@ impl SessionRegistry {
             last_global_activity: self.last_global_activity.clone(),
             last_web_activity: self.last_web_activity.clone(),
             activity_signal: self.activity_signal.clone(),
+            auto_lock_on_disconnect_secs: self.auto_lock_on_disconnect_secs.clone(),
+            auto_lock_deadline: self.auto_lock_deadline.clone(),
+            host_screen_locked: self.host_screen_locked.clone(),
         })
     }
 

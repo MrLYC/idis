@@ -1670,6 +1670,9 @@ function startStream() {
         if (meta.type === 'control_state') {
           const prevGranted = remoteControlGranted;
           remoteControlGranted = !!meta.granted;
+          if (typeof meta.can_self_toggle_control === 'boolean') {
+            canSelfToggleControl = meta.can_self_toggle_control;
+          }
           if (typeof meta.can_send_sas === 'boolean') {
             hostCanSendSas = meta.can_send_sas;
           }
@@ -1677,13 +1680,23 @@ function startStream() {
             remoteControlActive = true;
             if (!prevGranted) {
               resetViewZoom();
-              showToast('管理员已授予临时主控权：现在可直接操作鼠标与键盘', 'ok');
+              showToast(
+                canSelfToggleControl
+                  ? '已开启主控权（固定主控设备，可随时在工具栏开关）'
+                  : '管理员已授予临时主控权：现在可直接操作鼠标与键盘',
+                'ok'
+              );
             }
           } else {
             remoteControlActive = false;
             ctrlPointerDown = false;
             if (prevGranted) {
-              showToast('主控权已收回，已切回只读观看模式', 'warn');
+              showToast(
+                canSelfToggleControl
+                  ? '已关闭控制权，切回只读观看（可随时重新开启）'
+                  : '主控权已收回，已切回只读观看模式',
+                'warn'
+              );
             }
           }
           updateControlUi();
@@ -1880,6 +1893,7 @@ let pinchPrevDist = 0;
 let pinchPrevMidX = 0;
 let pinchPrevMidY = 0;
 let hostCanSendSas = false;
+let canSelfToggleControl = false;
 
 function isRemoteControlActive() {
   return !!(remoteControlGranted && remoteControlActive && ws && ws.readyState === WebSocket.OPEN);
@@ -1894,28 +1908,55 @@ function updateControlUi() {
   if (remoteControlGranted) {
     if (btnPause) {
       btnPause.classList.remove('hidden');
-      btnPause.textContent = remoteControlActive ? '暂停控制(缩放)' : '继续主控';
+      if (canSelfToggleControl) {
+        btnPause.className = 'warn';
+        btnPause.textContent = '关闭控制权';
+      } else {
+        btnPause.className = '';
+        btnPause.textContent = remoteControlActive ? '暂停控制(缩放)' : '继续主控';
+      }
     }
     if (quick) quick.classList.toggle('hidden', !remoteControlActive);
     if (btnSas) btnSas.classList.toggle('hidden', !(remoteControlActive && hostCanSendSas));
     if (badge) {
       badge.className = remoteControlActive ? 'badge ok' : 'badge warn';
-      badge.textContent = remoteControlActive ? '主控中 · 可操作键鼠' : '主控已暂停 · 缩放浏览';
+      badge.textContent = remoteControlActive
+        ? (canSelfToggleControl ? '固定主控 · 可操作键鼠' : '主控中 · 可操作键鼠')
+        : '主控已暂停 · 缩放浏览';
     }
     if (stage) stage.style.cursor = remoteControlActive ? 'default' : '';
   } else {
-    if (btnPause) btnPause.classList.add('hidden');
+    if (btnPause) {
+      if (canSelfToggleControl) {
+        btnPause.classList.remove('hidden');
+        btnPause.className = 'ok';
+        btnPause.textContent = '开启控制权';
+      } else {
+        btnPause.classList.add('hidden');
+        btnPause.className = 'hidden';
+      }
+    }
     if (quick) quick.classList.add('hidden');
     if (btnSas) btnSas.classList.add('hidden');
     if (badge) {
       badge.className = 'badge info';
-      badge.textContent = '只读 · 滚轮/双指缩放 · 拖拽';
+      badge.textContent = canSelfToggleControl
+        ? '只读（固定主控 · 可随时开启）'
+        : '只读 · 滚轮/双指缩放 · 拖拽';
     }
     if (stage) stage.style.cursor = '';
   }
 }
 
 function toggleRemoteControlActive() {
+  if (canSelfToggleControl) {
+    if (remoteControlGranted && ctrlPointerDown) {
+      ctrlPointerDown = false;
+      sendWsJson({ type: 'input', kind: 'up', x: 0.5, y: 0.5 });
+    }
+    sendWsJson({ type: 'set_control', enabled: !remoteControlGranted });
+    return;
+  }
   if (!remoteControlGranted) return;
   remoteControlActive = !remoteControlActive;
   if (remoteControlActive) {

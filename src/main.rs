@@ -554,6 +554,9 @@ fn main() -> Result<()> {
     while !stop.load(Ordering::SeqCst) {
         if !registry.has_any_sessions_or_viewers() {
             was_idle = true;
+            // Fire any due disconnect auto-lock even while idle with 0 connections!
+            registry.tick_auto_lock_on_disconnect();
+            let auto_lock_wait = registry.pending_auto_lock_remaining();
             // Zero-wakeup idle standby: skip WindowServer lock-screen IPC and session reaping
             // while 0 iPads and 0 Web viewers are connected so the CPU/OS can enter full deep sleep.
             // In CLI-only mode (without --web watchdog), enforce iPad Wi-Fi port idle auto-close here too.
@@ -568,33 +571,29 @@ fn main() -> Result<()> {
             } else {
                 None
             };
-            let max_wait = match (
-                if config.idle_exit_secs > 0 {
-                    let limit = Duration::from_secs(config.idle_exit_secs);
-                    if let Some(idle) = registry.idle_duration() {
-                        if idle >= limit {
-                            info!(
-                                "No screen connection or web access for {}s (limit={}s) — auto-exiting.",
-                                idle.as_secs(),
-                                config.idle_exit_secs
-                            );
-                            stop.store(true, Ordering::SeqCst);
-                            break;
-                        }
-                        Some(limit.saturating_sub(idle))
-                    } else {
-                        Some(Duration::from_secs(1))
+            let idle_exit_wait = if config.idle_exit_secs > 0 {
+                let limit = Duration::from_secs(config.idle_exit_secs);
+                if let Some(idle) = registry.idle_duration() {
+                    if idle >= limit {
+                        info!(
+                            "No screen connection or web access for {}s (limit={}s) — auto-exiting.",
+                            idle.as_secs(),
+                            config.idle_exit_secs
+                        );
+                        stop.store(true, Ordering::SeqCst);
+                        break;
                     }
+                    Some(limit.saturating_sub(idle))
                 } else {
-                    None
-                },
-                wifi_port_wait,
-            ) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
+                    Some(Duration::from_secs(1))
+                }
+            } else {
+                None
             };
+            let max_wait = [idle_exit_wait, wifi_port_wait, auto_lock_wait]
+                .into_iter()
+                .flatten()
+                .min();
             let pre_mono = std::time::Instant::now();
             let pre_wall = std::time::SystemTime::now();
             registry.wait_idle(&stop, max_wait);
@@ -637,6 +636,7 @@ fn main() -> Result<()> {
         registry.wait_active_tick(&stop, loop_sleep);
         platform::pump_main_runloop();
         registry.tick_pending_standalone_web_resume();
+        registry.tick_auto_lock_on_disconnect();
         // Detect host sleep/wake via monotonic jump (Windows/Dark Wake) or wall-vs-monotonic jump
         // (macOS/Linux deep sleep) and grant a clean post-wake grace period before reaping/idle-exit.
         let mono_dt = last_tick_mono.elapsed();

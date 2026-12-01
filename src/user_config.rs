@@ -617,6 +617,8 @@ pub struct ConfigPreset {
     #[serde(default = "default_lock_delay_secs")]
     pub lock_delay_secs: u64,
     #[serde(default)]
+    pub auto_lock_on_disconnect_secs: u64,
+    #[serde(default)]
     pub web_independent_screen: bool,
     #[serde(default)]
     pub web_screen_mode: WebScreenMode,
@@ -662,6 +664,7 @@ impl ConfigPreset {
             lock_action_ipad: cfg.lock_action_ipad,
             lock_action_web: cfg.lock_action_web,
             lock_delay_secs: cfg.lock_delay_secs,
+            auto_lock_on_disconnect_secs: cfg.auto_lock_on_disconnect_secs,
             web_independent_screen: cfg.web_screen_mode == WebScreenMode::Independent,
             web_screen_mode: cfg.web_screen_mode,
             web_require_approval: cfg.web_require_approval,
@@ -683,6 +686,7 @@ impl ConfigPreset {
         target.lock_action_ipad = self.lock_action_ipad;
         target.lock_action_web = self.lock_action_web;
         target.lock_delay_secs = self.lock_delay_secs;
+        target.auto_lock_on_disconnect_secs = self.auto_lock_on_disconnect_secs;
         target.web_screen_mode = self.web_screen_mode;
         target.web_independent_screen = self.web_screen_mode == WebScreenMode::Independent;
         target.web_require_approval = self.web_require_approval;
@@ -699,6 +703,7 @@ impl ConfigPreset {
         self.max_web_viewers = self.max_web_viewers.min(128);
         self.max_in_flight = self.max_in_flight.min(12);
         self.lock_delay_secs = self.lock_delay_secs.min(3600);
+        self.auto_lock_on_disconnect_secs = self.auto_lock_on_disconnect_secs.min(3600);
         self.ipad.fps = self.ipad.fps.clamp(5, 120);
         self.ipad.bitrate_mbps = self.ipad.bitrate_mbps.clamp(2, 60);
         self.ipad.hidpi = if self.ipad.hidpi >= 2 { 2 } else { 1 };
@@ -895,6 +900,8 @@ pub struct UserConfigFile {
     pub lock_action_web: LockAction,
     #[serde(default = "default_lock_delay_secs")]
     pub lock_delay_secs: u64,
+    #[serde(default)]
+    pub auto_lock_on_disconnect_secs: u64,
     #[serde(default = "default_port_idle_close_secs")]
     pub port_idle_close_secs: u64,
     #[serde(default)]
@@ -945,6 +952,7 @@ impl Default for UserConfigFile {
             lock_action_ipad: LockAction::Pause,
             lock_action_web: LockAction::Pause,
             lock_delay_secs: default_lock_delay_secs(),
+            auto_lock_on_disconnect_secs: 0,
             port_idle_close_secs: default_port_idle_close_secs(),
             web_independent_screen: false,
             ipad_screen_mode: IpadScreenMode::Extend,
@@ -1054,6 +1062,7 @@ impl UserConfigFile {
         self.max_web_viewers = self.max_web_viewers.min(128);
         self.max_in_flight = self.max_in_flight.min(12);
         self.lock_delay_secs = self.lock_delay_secs.min(3600);
+        self.auto_lock_on_disconnect_secs = self.auto_lock_on_disconnect_secs.min(3600);
         self.port_idle_close_secs = self.port_idle_close_secs.min(86_400);
         self.trust_ttl_hours = self.trust_ttl_hours.min(8_760);
         self.trust_cleanup_mins = self.trust_cleanup_mins.min(10_080);
@@ -1332,6 +1341,7 @@ mod tests {
             model: "iPad".to_string(),
             trusted_at: 1700000000,
             last_seen_at: None,
+            auto_web_control: false,
             prefs: DevicePreferences {
                 width: Some(1024),
                 height: Some(768),

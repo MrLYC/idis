@@ -1145,7 +1145,7 @@ tr:last-child td {
     <a class="brand" href="#top">
       <span class="brand-mark">id</span>
       <span>idis</span>
-      <span class="brand-ver">v0.3.12</span>
+      <span class="brand-ver">v0.3.13</span>
     </a>
     <nav class="nav-links" aria-label="章节导航">
       <a href="#workflow" data-nav="workflow">使用流程</a>
@@ -1326,7 +1326,7 @@ tr:last-child td {
               <span class="step-badge">2</span>
               <div>
                 <div class="step-title">生成观看口令与二维码</div>
-                <div class="step-desc">点击随机生成口令，系统才动态打开临时局域网观看入口并生成二维码。</div>
+                <div class="step-desc">点击随机生成口令，按需挑选指定网卡地址并实时生成匹配二维码，同时打开临时局域网观看入口。</div>
               </div>
             </button>
             <button type="button" class="step-item" data-wf-step="2">
@@ -1682,10 +1682,10 @@ tr:last-child td {
             <td>多屏与置顶小窗自动归位</td>
           </tr>
           <tr>
-            <td><strong>锁屏保护与远程解锁</strong></td>
-            <td>系统锁屏事件实时联动，支持暂停、断开或保持</td>
-            <td>暂不支持系统锁屏自动检测</td>
-            <td>支持锁屏瞬时暂停，可选系统服务模式在锁屏与提权界面远程输入密码并一键发送安全解锁快捷键</td>
+            <td><strong>锁屏保护、离席锁屏与主控权限</strong></td>
+            <td>系统锁屏实时联动，支持全部退出后延迟自动锁屏，可固定受信任浏览器为主控并在页面一键开关控制权</td>
+            <td>支持全部退出后延迟自动锁屏与受信任浏览器固定主控</td>
+            <td>支持锁屏瞬时暂停与全部退出后延迟自动锁屏，可选系统服务模式在锁屏与提权界面远程输入密码并一键发送安全解锁快捷键</td>
           </tr>
         </tbody>
       </table>
@@ -2082,14 +2082,14 @@ tr:last-child td {
                 <text x="270" y="180" text-anchor="middle" font-size="13" font-weight="700" fill="#15803D">31 项异常乱码轰炸与极端断网演练</text>
               </g>
               <!-- Layer 1 Base -->
-              <g class="pyr-layer selected" data-pyr="0" role="button" tabindex="0" aria-pressed="true" aria-label="查看底座层：132 项核心与流程测试及 5 组界面校验" style="cursor:pointer;">
+              <g class="pyr-layer selected" data-pyr="0" role="button" tabindex="0" aria-pressed="true" aria-label="查看底座层：133 项核心与流程测试及 5 组界面校验" style="cursor:pointer;">
                 <polygon id="pyr-poly-0" points="56,210 484,210 520,260 20,260" fill="#FFFFFF" stroke="#1C1917" stroke-width="2"/>
-                <text x="270" y="240" text-anchor="middle" font-size="13" font-weight="700" fill="#1C1917">132 项核心与流程测试 + 5 组界面校验</text>
+                <text x="270" y="240" text-anchor="middle" font-size="13" font-weight="700" fill="#1C1917">133 项核心与流程测试 + 5 组界面校验</text>
               </g>
             </svg>
           </div>
           <div class="status-box" id="pyr-detail" aria-live="polite">
-            <strong>底座 · 基础功能与完整流程：</strong>涵盖 99 项核心逻辑体检、30 项完整连接流程检验、3 项模拟器验证与 5 组界面按钮核验，每次更新都在 macOS、Linux、Windows 三端自动全量跑通。
+            <strong>底座 · 基础功能与完整流程：</strong>涵盖 100 项核心逻辑体检、30 项完整连接流程检验、3 项模拟器验证与 5 组界面按钮核验，每次更新都在 macOS、Linux、Windows 三端自动全量跑通。
           </div>
         </div>
 
@@ -2199,7 +2199,7 @@ tr:last-child td {
 <footer class="site-footer">
   <div class="container footer-inner">
     <div>
-      <strong style="font-size: 15px;">idis v0.3.12</strong>
+      <strong style="font-size: 15px;">idis v0.3.13</strong>
       <div style="font-size: 13.5px; color: var(--ink-secondary); margin-top: 4px;">
         免费开源，不收集上传任何隐私数据，默认仅限本机访问。
       </div>
@@ -3800,7 +3800,7 @@ tr:last-child td {
   // 9. Chapter 6: Testing Pyramid & Chaos Fault Injector
   // =========================================================================
   var pyrDetails = [
-    "<strong>底座 · 基础功能与完整流程：</strong>涵盖 99 项核心逻辑体检、30 项完整连接流程检验、3 项模拟器验证与 5 组界面按钮核验，每次更新都在 macOS、Linux、Windows 三端自动全量跑通。",
+    "<strong>底座 · 基础功能与完整流程：</strong>涵盖 100 项核心逻辑体检、30 项完整连接流程检验、3 项模拟器验证与 5 组界面按钮核验，每次更新都在 macOS、Linux、Windows 三端自动全量跑通。",
     "<strong>中层 · 31 项异常乱码轰炸与极端断网演练：</strong>专门向系统投喂残缺乱码、模拟极端弱网并反复执行 19 种突然拔线与强退故障，每次代码更新几秒内全部重跑一遍。",
     "<strong>高层 · 仿真设备与真实画面播放检验：</strong>用仿真平板与浏览器批量检验横竖屏旋转、弱网波动、多人接力切换，并确认收到的视频画面每一帧都能清晰播出来。",
     "<strong>塔尖 · 数学全路径穷举与定期轰炸：</strong>用 3 套数学模型穷举所有极端并发组合，再配合每两周自动运行的 5 组高强度乱码轰炸测试，持续挖掘隐蔽边界隐患。"

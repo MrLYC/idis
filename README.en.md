@@ -11,7 +11,7 @@ Turn any browser on your local network (tablet, laptop, phone, secondary PC) int
 
 - **Zero-Install Web Secondary Screen**
   - Hardware-accelerated H.264 capture with MSE fMP4 streaming for Chrome, Safari, Edge, and iOS 17+ (`ManagedMediaSource`). Scan a QR code or enter a passcode to go fullscreen immediately.
-  - Flexible display sources: **Independent virtual secondary display** (macOS), **Primary display**, or **Follow** mode, plus **per-viewer target screen assignment** from the Admin Console, **Auto (match host main display)** and custom resolutions, Retina HiDPI, quality presets, flicker-free constant-resolution ABR, jitter-aware Wi-Fi flow control, and domain-aware viewer links (works seamlessly over LAN hostnames & Tailscale).
+  - Flexible display sources: **Independent virtual secondary display** (macOS), **Primary display**, or **Follow** mode, plus **per-viewer target screen assignment** from the Admin Console, **Auto (match host main display)** and custom resolutions, Retina HiDPI, quality presets, flicker-free constant-resolution ABR, jitter-aware Wi-Fi flow control, and per-interface IP / hostname selectors (works seamlessly over multi-NIC LAN & Tailscale) with dynamically generated matching QR codes.
   - Built-in **LAN WebRTC P2P Relay**: when multiple browsers watch simultaneously, viewers automatically form a shallow LAN relay tree to offload host bandwidth, with seamless WebSocket fallback.
 - **Strict Admin / Viewer Port Isolation & Idle Auto-Close**
   - The Web Admin Console defaults to loopback-only (`127.0.0.1:8787`, passwordless locally) and strictly rejects viewer/streaming endpoints.
@@ -22,10 +22,10 @@ Turn any browser on your local network (tablet, laptop, phone, secondary PC) int
   - Click **Browse** on any virtual display to open a floating popup preview powered by the Web Secondary Screen stream (captures on-demand and stops encoding immediately when closed).
 - **Deep-Sleep Friendly & Low-Power Ready**
   - Event-driven **zero-wakeup standby** when idle (never blocks OS deep sleep); pauses capture and encoding automatically when tabs are backgrounded or the host locks.
-  - Reversible **low-power mode**, configurable **lock-screen policies** (pause / disconnect / keep with grace delay), 4 built-in + custom YAML presets, and `launchd` / `systemd` Socket Activation templates.
+  - Reversible **low-power mode**, configurable **lock-screen policies** (pause / disconnect / keep with grace delay, plus **auto-lock on disconnect** `--auto-lock-on-disconnect-secs` after the last Web controller & iPad leave), 4 built-in + custom YAML presets, and `launchd` / `systemd` Socket Activation templates.
 - **Secure by Default & Lightweight Device Approval**
   - No external ports open by default, view-only by default (remote input opt-in), direct connections by default (no ambient proxy), and zero telemetry unless explicitly configured.
-  - Optional LAN viewer approval lets you allow once, trust, or revoke devices directly from the Admin Console or terminal.
+  - Optional LAN viewer approval lets you allow once, trust, pin a trusted Web device as a **fixed remote controller** (auto-grants control on reconnect with an in-toolbar ON/OFF toggle), or revoke devices directly from the Admin Console or terminal.
 - **Optional Legacy Display Client Compatibility**
   - Optionally interoperates with legacy USB (`usbmuxd`) and LAN Wi-Fi display clients. See [Legacy Client Compatibility](docs/legacy-clients.md).
 

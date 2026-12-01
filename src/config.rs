@@ -345,6 +345,10 @@ pub struct AppConfig {
     #[arg(long, default_value_t = 10, help_heading = "Security & Access")]
     pub on_lock_delay_secs: u64,
 
+    /// Automatically lock the host screen N seconds after the last Web remote controller or iPad disconnects (default: 0 = disabled)
+    #[arg(long = "auto-lock-on-disconnect-secs", default_value_t = 0, help_heading = "Security & Access")]
+    pub auto_lock_on_disconnect_secs: u64,
+
     /// Monitor index (Linux/Windows: 0=primary, 1=second...) or macOS CGDirectDisplayID
     #[arg(long, default_value_t = 0, help_heading = "Display & Capture")]
     pub display_id: u32,

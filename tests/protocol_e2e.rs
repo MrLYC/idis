@@ -35,6 +35,7 @@ fn test_config() -> AppConfig {
         on_lock_ipad: None,
         on_lock_web: None,
         on_lock_delay_secs: 10,
+        auto_lock_on_disconnect_secs: 0,
         display_id: 0,
         capture_rect: None,
         encoder: "libx264".to_string(),
@@ -6804,7 +6805,7 @@ fn web_viewer_remote_control_mvp_e2e() {
 
 #[test]
 fn trusted_device_global_ttl_renew_and_cleanup_e2e() {
-    use idis::trust::{DevicePreferences, TrustedDevice};
+    use idis::trust::TrustedDevice;
     use idis::user_config::UserConfigFile;
     use idis::web::{start_web_server, LogBuffer};
     use std::io::{Read, Write};
@@ -6865,7 +6866,7 @@ fn trusted_device_global_ttl_renew_and_cleanup_e2e() {
                 model: "iPad13,4".to_string(),
                 trusted_at: stale_ts,
                 last_seen_at: None,
-                prefs: DevicePreferences::default(),
+                ..Default::default()
             },
             TrustedDevice {
                 fingerprint: "fp:222222222222222222222222".to_string(),
@@ -6875,7 +6876,7 @@ fn trusted_device_global_ttl_renew_and_cleanup_e2e() {
                 model: "Web Browser".to_string(),
                 trusted_at: stale_ts,
                 last_seen_at: None,
-                prefs: DevicePreferences::default(),
+                ..Default::default()
             },
             TrustedDevice {
                 fingerprint: "fp:333333333333333333333333".to_string(),
@@ -6885,7 +6886,7 @@ fn trusted_device_global_ttl_renew_and_cleanup_e2e() {
                 model: "Web Browser".to_string(),
                 trusted_at: fresh_ts,
                 last_seen_at: None,
-                prefs: DevicePreferences::default(),
+                ..Default::default()
             },
             TrustedDevice {
                 fingerprint: "fp:666666666666666666666666".to_string(),
@@ -6895,7 +6896,7 @@ fn trusted_device_global_ttl_renew_and_cleanup_e2e() {
                 model: "iPad14,5".to_string(),
                 trusted_at: fresh_ts,
                 last_seen_at: None,
-                prefs: DevicePreferences::default(),
+                ..Default::default()
             },
         ],
         ..Default::default()
@@ -6988,7 +6989,7 @@ fn trusted_device_global_ttl_renew_and_cleanup_e2e() {
         model: "iPad".to_string(),
         trusted_at: now.saturating_sub(48 * 3600),
         last_seen_at: None,
-        prefs: DevicePreferences::default(),
+        ..Default::default()
     });
     next_devs.push(TrustedDevice {
         fingerprint: "fp:555555555555555555555555".to_string(),
@@ -6998,7 +6999,7 @@ fn trusted_device_global_ttl_renew_and_cleanup_e2e() {
         model: "Web Browser".to_string(),
         trusted_at: now.saturating_sub(48 * 3600),
         last_seen_at: None,
-        prefs: DevicePreferences::default(),
+        ..Default::default()
     });
     reg.trust_store().replace_all_in_memory(next_devs);
 

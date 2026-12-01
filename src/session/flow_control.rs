@@ -465,6 +465,9 @@ pub struct WebStreamSubscription {
     pub(super) last_global_activity: Arc<Mutex<Instant>>,
     pub(super) last_web_activity: Arc<Mutex<Instant>>,
     pub(super) activity_signal: Arc<(Mutex<u64>, Condvar)>,
+    pub(super) auto_lock_on_disconnect_secs: Arc<AtomicU64>,
+    pub(super) auto_lock_deadline: Arc<Mutex<Option<Instant>>>,
+    pub(super) host_screen_locked: Arc<AtomicBool>,
 }
 
 impl WebStreamSubscription {
@@ -664,6 +667,24 @@ impl Drop for WebStreamSubscription {
                 super::SessionRegistry::release_stuck_mouse_handle(&hdl, Some((x, y)));
             }
             info!("Web viewer #{} disconnected — remote control lease revoked", self.id);
+            let secs = self.auto_lock_on_disconnect_secs.load(Ordering::Acquire);
+            if secs > 0 && !self.host_screen_locked.load(Ordering::Acquire) {
+                let has_auth_ipad = self
+                    .sessions
+                    .lock()
+                    .map(|m| m.values().any(|s| s.authorized))
+                    .unwrap_or(false);
+                let has_web_ctrl = self.web_controller_id.load(Ordering::Acquire) != 0;
+                if !has_auth_ipad && !has_web_ctrl {
+                    if let Ok(mut dl) = self.auto_lock_deadline.lock() {
+                        *dl = Some(Instant::now() + std::time::Duration::from_secs(secs));
+                    }
+                    info!(
+                        "Disconnect auto-lock armed ({secs}s after Web controller #{} disconnected)",
+                        self.id
+                    );
+                }
+            }
         }
         {
             let (lock, cvar) = &*self.activity_signal;

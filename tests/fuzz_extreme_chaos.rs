@@ -51,6 +51,7 @@ fn base_config() -> AppConfig {
         on_lock_ipad: None,
         on_lock_web: None,
         on_lock_delay_secs: 0,
+        auto_lock_on_disconnect_secs: 0,
         display_id: 0,
         capture_rect: None,
         encoder: "libx264".to_string(),
@@ -1699,7 +1700,7 @@ fn chaos_subprocess_sigkill_mid_stream_and_config_write_clean_rebind() {
                 model: "iPad".to_string(),
                 trusted_at: 1_700_000_000,
                 last_seen_at: None,
-                prefs: Default::default(),
+                ..Default::default()
             });
             let yaml = ucfg.to_yaml_string().unwrap();
             let payload = serde_json::json!({ "yaml": yaml }).to_string();
@@ -2027,7 +2028,7 @@ fn chaos_subprocess_sigterm_graceful_shutdown_under_active_streams() {
 
 #[test]
 fn chaos_concurrent_atomic_persistence_and_truncation_recovery() {
-    use idis::trust::{DevicePreferences, TrustStore, TrustedDevice};
+    use idis::trust::{TrustStore, TrustedDevice};
     use idis::user_config::{load_yaml_file, save_yaml_file, UserConfigFile};
 
     let _wd = DeadlockWatchdog::arm(
@@ -2051,7 +2052,7 @@ fn chaos_concurrent_atomic_persistence_and_truncation_recovery() {
         model: "iPad".to_string(),
         trusted_at: 1_700_000_000,
         last_seen_at: None,
-        prefs: DevicePreferences::default(),
+        ..Default::default()
     });
     save_yaml_file(&yaml_path, &seed_cfg).unwrap();
 
@@ -2082,7 +2083,7 @@ fn chaos_concurrent_atomic_persistence_and_truncation_recovery() {
                     model: "iPad".to_string(),
                     trusted_at: 1_700_000_000,
                     last_seen_at: None,
-                    prefs: DevicePreferences::default(),
+                    ..Default::default()
                 });
                 if i % 2 == 0 {
                     c.trusted_devices.push(TrustedDevice {
@@ -2093,7 +2094,7 @@ fn chaos_concurrent_atomic_persistence_and_truncation_recovery() {
                         model: "iPad".to_string(),
                         trusted_at: 1_700_000_001,
                         last_seen_at: None,
-                        prefs: DevicePreferences::default(),
+                        ..Default::default()
                     });
                 }
                 match save_yaml_file(&yp, &c) {

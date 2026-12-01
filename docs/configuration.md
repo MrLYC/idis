@@ -114,6 +114,7 @@ trusted_devices: []
 | `--on-lock <ACTION>` | `pause` | 主机锁屏后统一策略：`pause` / `disconnect` / `keep` |
 | `--on-lock-web` / `--on-lock-ipad` | 跟随 `--on-lock` | 分别为网页端与传统客户端设置锁屏策略 |
 | `--on-lock-delay-secs <N>` | `10` | 锁屏后延迟执行策略的宽限秒数 |
+| `--auto-lock-on-disconnect-secs <N>` | `0` | 网页主控端与 iPad 全部退出后延迟自动锁屏的秒数（`0` = 关闭；重新连入时自动取消倒计时） |
 
 ### 画质、采集与诊断
 | 参数 | 默认值 | 说明 |

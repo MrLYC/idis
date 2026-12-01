@@ -3485,15 +3485,21 @@ use std::time::Duration;
 
         // 1) Legacy `gestures.screenshot_dir` automatically migrates to top-level `screenshot_dir`
         //    and clears the legacy field (no zombie resurrection); hostile paths are rejected.
-        let migrated = UserConfigFile::from_yaml_str(
-            "gestures:\n  enabled: true\n  screenshot_dir: /tmp/legacy-shots\n",
-        )
+        let legacy_abs = if cfg!(windows) {
+            "C:/legacy-shots"
+        } else {
+            "/tmp/legacy-shots"
+        };
+        let migrated = UserConfigFile::from_yaml_str(&format!(
+            "gestures:\n  enabled: true\n  screenshot_dir: {legacy_abs}\n"
+        ))
         .unwrap();
-        assert_eq!(migrated.screenshot_dir, "/tmp/legacy-shots");
+        assert_eq!(migrated.screenshot_dir, legacy_abs);
         assert!(migrated.gestures.screenshot_dir.is_empty());
         assert!(crate::user_config::normalize_screenshot_dir("-f").is_err());
         assert!(crate::user_config::normalize_screenshot_dir("http://evil.invalid/shot").is_err());
         assert!(crate::user_config::normalize_screenshot_dir("/tmp/../etc").is_err());
+        assert!(crate::user_config::normalize_screenshot_dir("C:/tmp/../etc").is_err());
         assert!(crate::user_config::normalize_screenshot_dir("~/../etc").is_err());
         assert!(crate::user_config::normalize_screenshot_dir(r"\\attacker\share").is_err());
         assert!(crate::user_config::normalize_screenshot_dir("//attacker/share").is_err());

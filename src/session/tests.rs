@@ -3148,3 +3148,514 @@ use std::time::Duration;
         drop(sub2);
         reg.close_all();
     }
+
+    #[test]
+    fn rename_virtual_display_preset_trusted_device_and_reject_ipad_auto_control() {
+        use clap::Parser;
+        let mut cfg = AppConfig::try_parse_from(["idis"]).unwrap();
+        cfg.config_file = Some("none".to_string());
+        cfg.trusted_devices_file = Some("none".to_string());
+        let mock = Arc::new(crate::platform::mock::MockBackend::new());
+        let reg = Arc::new(SessionRegistry::new(cfg, mock));
+
+        // 1) Standalone virtual display rename updates list + target screen descriptions.
+        let vd = reg
+            .create_standalone_virtual_display("初始虚拟屏", 1280, 720)
+            .unwrap();
+        let renamed_vd = reg
+            .rename_standalone_virtual_display(vd.id, "工作参考屏")
+            .unwrap();
+        assert_eq!(renamed_vd.name, "工作参考屏");
+        assert_eq!(
+            reg.describe_target_screen(Some(&format!("vd:{}", vd.id))),
+            "虚拟屏 · 工作参考屏"
+        );
+        assert!(reg
+            .list_target_screens()
+            .iter()
+            .any(|s| s.id == format!("vd:{}", vd.id) && s.name == "工作参考屏"));
+        assert!(reg.rename_standalone_virtual_display(vd.id, "   ").is_err());
+        assert!(reg
+            .rename_standalone_virtual_display(99999, "不存在")
+            .is_err());
+
+        // 2) Custom config preset rename updates active_preset & rejects collisions.
+        reg.save_current_as_preset("会议模式").unwrap();
+        let renamed_preset = reg.rename_preset("会议模式", "演示模式").unwrap();
+        assert_eq!(renamed_preset.name, "演示模式");
+        let (active, presets) = reg.list_presets();
+        assert_eq!(active.as_deref(), Some("演示模式"));
+        assert!(presets.iter().any(|p| p.name == "演示模式"));
+        assert!(!presets.iter().any(|p| p.name == "会议模式"));
+        assert!(reg.rename_preset("不存在的预设", "新名字").is_err());
+        assert!(reg.rename_preset("演示模式", "   ").is_err());
+
+        // 3) Trusted device rename keeps fingerprint intact; iPad rejects auto_web_control!
+        let ipad_fp = "fp:11223344556677889900aabb";
+        let web_fp = "fp:ffeeddccbbaa998877665544";
+        reg.trust_device_and_save(ipad_fp, "u-ipad", "Old iPad", "iPad")
+            .unwrap();
+        reg.trust_device_and_save(web_fp, "", "Chrome / iOS", "Web Browser")
+            .unwrap();
+
+        let renamed_ipad = reg
+            .rename_trusted_device_and_save(ipad_fp, "书房 iPad Pro")
+            .unwrap()
+            .expect("ipad trusted device must exist");
+        assert_eq!(renamed_ipad.fingerprint, ipad_fp);
+        assert_eq!(renamed_ipad.name, "书房 iPad Pro");
+        assert!(reg.trust_store().is_trusted(Some(ipad_fp)));
+        assert!(!renamed_ipad.is_web_browser());
+
+        assert!(
+            reg.set_trusted_auto_web_control(ipad_fp, true).is_err(),
+            "iPad trusted devices must reject fixed Web remote controller pinning"
+        );
+        assert!(!reg.trust_store().is_auto_web_control(ipad_fp));
+
+        let renamed_web = reg
+            .rename_trusted_device_and_save(web_fp, "我的手机")
+            .unwrap()
+            .expect("web trusted device must exist");
+        assert_eq!(renamed_web.name, "我的手机");
+        assert!(renamed_web.is_web_browser());
+        assert!(reg.set_trusted_auto_web_control(web_fp, true).unwrap());
+        assert!(reg.trust_store().is_auto_web_control(web_fp));
+
+        reg.close_all();
+    }
+
+    #[test]
+    fn ipad_live_mirror_any_screen_and_vd_removal_fallback() {
+        use crate::protocol::keyed_archive::ArchivedValue;
+        use crate::protocol::messages::MessagePacket;
+        use crate::transport::FrameWriter;
+        use clap::Parser;
+        use std::sync::atomic::AtomicUsize;
+
+        struct TrackingWriter {
+            closed: Arc<AtomicUsize>,
+        }
+        impl FrameWriter for TrackingWriter {
+            fn send_frame(&self, _payload: &[u8]) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn close(&self) {
+                self.closed.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let mut cfg = AppConfig::try_parse_from(["idis"]).unwrap();
+        cfg.config_file = Some("none".to_string());
+        cfg.trusted_devices_file = Some("none".to_string());
+        cfg.auto_accept = true;
+        cfg.allow_input = true;
+        cfg.max_extended_screens = 4;
+        let mock = Arc::new(crate::platform::mock::MockBackend::new());
+        mock.manual_frame_mode.store(true, Ordering::Release);
+        mock.additional_displays
+            .lock()
+            .unwrap()
+            .push((42, "外接 4K 显示器".to_string(), 1440, 0, 1920, 1080));
+        mock.mock_display_bounds
+            .lock()
+            .unwrap()
+            .insert(42, (1440, 0, 1920, 1080));
+
+        let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+        let vd = reg
+            .create_standalone_virtual_display("演示虚拟屏", 1280, 720)
+            .unwrap();
+        let vd_id = format!("vd:{}", vd.id);
+
+        let closed_count = Arc::new(AtomicUsize::new(0));
+        let dw: Arc<dyn FrameWriter> = Arc::new(TrackingWriter {
+            closed: closed_count.clone(),
+        });
+        let tel_w: Arc<dyn FrameWriter> = Arc::new(TrackingWriter {
+            closed: Arc::new(AtomicUsize::new(0)),
+        });
+        let make_hs = || {
+            let mut hs = std::collections::BTreeMap::new();
+            hs.insert("uid".into(), ArchivedValue::String("u-mirror-1".into()));
+            hs.insert("name".into(), ArchivedValue::String("Studio iPad".into()));
+            hs.insert("model".into(), ArchivedValue::String("iPad14,5".into()));
+            hs.insert("screenWidth".into(), ArchivedValue::Int(1024));
+            hs.insert("screenHeight".into(), ArchivedValue::Int(768));
+            hs.insert("clientDataProtocolVersionKey".into(), ArchivedValue::String("5".into()));
+            MessagePacket::new_send("Handshake", ArchivedValue::Dict(hs))
+                .encode()
+                .unwrap()
+        };
+
+        let key = "10.9.9.1";
+        let sid = reg.register_telemetry(key.into(), tel_w, 5027, false).unwrap();
+        reg.handle_telemetry_bytes_for_session(key, Some(sid), &make_hs())
+            .unwrap();
+        let (_attach_sid, orig_data_gen) = reg.attach_data_channel(key, dw).unwrap();
+
+        let screens = reg.list_target_screens();
+        assert!(screens.iter().any(|s| s.id == "main"));
+        assert!(screens.iter().any(|s| s.id == "display:42"));
+        assert!(screens.iter().any(|s| s.id == vd_id));
+        let self_fp = reg
+            .list_sessions()
+            .into_iter()
+            .find(|s| s.key == key)
+            .and_then(|s| s.fingerprint)
+            .expect("ipad fingerprint");
+        assert!(
+            reg.set_ipad_session_target_screen(key, Some(&format!("ipad:{self_fp}")))
+                .is_err(),
+            "iPad must reject mirroring itself by fingerprint"
+        );
+        assert!(
+            reg.set_ipad_session_target_screen(key, Some("ipad:Studio iPad"))
+                .is_err(),
+            "iPad must reject mirroring itself by name"
+        );
+        assert!(
+            reg.set_ipad_session_target_screen(key, Some(&format!("ipad:{key}")))
+                .is_err(),
+            "iPad must reject mirroring itself by session key"
+        );
+
+        // Live-switch iPad to main, external physical display:42, standalone vd:<id>, and back to extend
+        // without closing the live TCP/USB data socket OR breaking transport `data_generation`.
+        for (target, expected_mode, expected_did) in [
+            ("main", crate::config::CaptureMode::Mirror, 1u32),
+            ("display:42", crate::config::CaptureMode::Mirror, 42u32),
+            (vd_id.as_str(), crate::config::CaptureMode::Mirror, vd.display_id),
+            ("extend", crate::config::CaptureMode::Extend, 0u32),
+        ] {
+            let applied = reg
+                .set_ipad_session_target_screen(key, Some(target))
+                .unwrap();
+            assert_eq!(applied.as_deref(), Some(target));
+            assert_eq!(
+                closed_count.load(Ordering::Relaxed),
+                0,
+                "live screen switch to {target} must NOT close iPad data socket"
+            );
+            assert_eq!(
+                mock.recorded_capture_modes.lock().unwrap().last().copied(),
+                Some(expected_mode)
+            );
+            assert_eq!(
+                mock.recorded_capture_display_ids
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .copied(),
+                Some(expected_did)
+            );
+        }
+        // Transport `data_generation` must stay intact after live screen switches so Wi-Fi input works.
+        let touch_bytes = {
+            let mut touch_fields = std::collections::BTreeMap::new();
+            touch_fields.insert("_phase".to_string(), ArchivedValue::Int(0));
+            touch_fields.insert("_tapCount".to_string(), ArchivedValue::Int(1));
+            touch_fields.insert("_location.x".to_string(), ArchivedValue::Real(512.0));
+            touch_fields.insert("_location.y".to_string(), ArchivedValue::Real(384.0));
+            let touch = ArchivedValue::Object {
+                class_name: "MSMTouch".to_string(),
+                classes: vec!["MSMTouch".to_string(), "NSObject".to_string()],
+                fields: touch_fields,
+            };
+            let mut ev_fields = std::collections::BTreeMap::new();
+            ev_fields.insert("_subtype".to_string(), ArchivedValue::Int(0));
+            ev_fields.insert("_allTouches".to_string(), ArchivedValue::Set(vec![touch]));
+            crate::protocol::keyed_archive::archive(&ArchivedValue::Object {
+                class_name: "MSMTouchEvent".to_string(),
+                classes: vec![
+                    "MSMTouchEvent".to_string(),
+                    "MSMEvent".to_string(),
+                    "NSObject".to_string(),
+                ],
+                fields: ev_fields,
+            })
+            .unwrap()
+        };
+        reg.handle_data_bytes_for_session(key, Some(sid), Some(orig_data_gen), &touch_bytes)
+            .unwrap();
+        assert!(
+            !mock.recorded_inputs.lock().unwrap().is_empty(),
+            "Wi-Fi input under original transport data_generation must keep working after live mirror switch"
+        );
+
+        // Connect iPad B; iPad A mirrors iPad B -> list_sessions() MUST NOT self-deadlock!
+        // Disconnecting iPad B must automatically reset iPad A's target_screen to None.
+        let key_b = "10.9.9.2";
+        let tel_b: Arc<dyn FrameWriter> = Arc::new(TrackingWriter {
+            closed: Arc::new(AtomicUsize::new(0)),
+        });
+        let dw_b: Arc<dyn FrameWriter> = Arc::new(TrackingWriter {
+            closed: Arc::new(AtomicUsize::new(0)),
+        });
+        let make_hs_b = || {
+            let mut hs = std::collections::BTreeMap::new();
+            hs.insert("uid".into(), ArchivedValue::String("u-mirror-2".into()));
+            hs.insert("name".into(), ArchivedValue::String("Second iPad".into()));
+            hs.insert("model".into(), ArchivedValue::String("iPad13,1".into()));
+            hs.insert("screenWidth".into(), ArchivedValue::Int(1024));
+            hs.insert("screenHeight".into(), ArchivedValue::Int(768));
+            hs.insert("clientDataProtocolVersionKey".into(), ArchivedValue::String("5".into()));
+            MessagePacket::new_send("Handshake", ArchivedValue::Dict(hs))
+                .encode()
+                .unwrap()
+        };
+        let sid_b = reg.register_telemetry(key_b.into(), tel_b, 5027, false).unwrap();
+        reg.handle_telemetry_bytes_for_session(key_b, Some(sid_b), &make_hs_b())
+            .unwrap();
+        reg.attach_data_channel(key_b, dw_b).unwrap();
+        let fp_b = reg
+            .list_sessions()
+            .into_iter()
+            .find(|s| s.key == key_b)
+            .and_then(|s| s.fingerprint)
+            .expect("ipad B fingerprint");
+        reg.set_ipad_session_target_screen(key, Some(&format!("ipad:{fp_b}")))
+            .unwrap();
+        let snap_a = reg
+            .list_sessions()
+            .into_iter()
+            .find(|s| s.key == key)
+            .expect("list_sessions must not deadlock when iPad A mirrors iPad B");
+        assert_eq!(snap_a.screen_label, "iPad · Second iPad");
+        // Cycle guard: iPad B MUST NOT be allowed to mirror iPad A while A mirrors B!
+        assert!(
+            reg.set_ipad_session_target_screen(key_b, Some(&format!("ipad:{self_fp}")))
+                .is_err(),
+            "mirroring an iPad that is itself mirroring another screen must be rejected"
+        );
+        // Switching iPad B to main (tearing down B's virtual display) must cleanly reset iPad A to default.
+        reg.set_ipad_session_target_screen(key_b, Some("main"))
+            .unwrap();
+        let snap_a_reset = reg
+            .list_sessions()
+            .into_iter()
+            .find(|s| s.key == key)
+            .expect("iPad A stays connected after iPad B switches off extend");
+        assert_eq!(snap_a_reset.target_screen, None);
+        // Re-mirror B (after restoring B to extend) and verify disconnect also resets A.
+        reg.set_ipad_session_target_screen(key_b, Some("extend"))
+            .unwrap();
+        reg.set_ipad_session_target_screen(key, Some(&format!("ipad:{fp_b}")))
+            .unwrap();
+        reg.close_session(key_b);
+        let snap_a_after = reg
+            .list_sessions()
+            .into_iter()
+            .find(|s| s.key == key)
+            .expect("iPad A stays connected after iPad B disconnects");
+        assert_eq!(snap_a_after.target_screen, None);
+
+        // Failed live switch must roll back AND re-attach previous capture (not leave iPad frozen).
+        mock.fail_next_start_capture.store(true, Ordering::Release);
+        assert!(reg.set_ipad_session_target_screen(key, Some("main")).is_err());
+        let snap_after_fail = reg
+            .list_sessions()
+            .into_iter()
+            .find(|s| s.key == key)
+            .expect("session stays alive after failed switch rollback");
+        assert_eq!(snap_after_fail.target_screen, None);
+        assert!(
+            snap_after_fail.streaming,
+            "failed live switch rollback must restore previous active capture instead of freezing"
+        );
+
+        // Mirroring a standalone virtual display automatically resets to default when that VD is removed.
+        reg.set_ipad_session_target_screen(key, Some(&vd_id))
+            .unwrap();
+        assert!(reg.remove_standalone_virtual_display(vd.id));
+        let snap = reg
+            .list_sessions()
+            .into_iter()
+            .find(|s| s.key == key)
+            .expect("session remains alive");
+        assert_eq!(snap.target_screen, None);
+
+        reg.close_all();
+    }
+
+    #[test]
+    fn continuous_screenshot_on_change_dedup_stop_conditions_and_gesture_toggle() {
+        use crate::user_config::{AutoScreenshotConfig, AutoScreenshotMode, UserConfigFile};
+        use clap::Parser;
+
+        // 1) Legacy `gestures.screenshot_dir` automatically migrates to top-level `screenshot_dir`
+        //    and clears the legacy field (no zombie resurrection); hostile paths are rejected.
+        let migrated = UserConfigFile::from_yaml_str(
+            "gestures:\n  enabled: true\n  screenshot_dir: /tmp/legacy-shots\n",
+        )
+        .unwrap();
+        assert_eq!(migrated.screenshot_dir, "/tmp/legacy-shots");
+        assert!(migrated.gestures.screenshot_dir.is_empty());
+        assert!(crate::user_config::normalize_screenshot_dir("-f").is_err());
+        assert!(crate::user_config::normalize_screenshot_dir("http://evil.invalid/shot").is_err());
+        assert!(crate::user_config::normalize_screenshot_dir("/tmp/../etc").is_err());
+        assert!(crate::user_config::normalize_screenshot_dir("~/../etc").is_err());
+        assert!(crate::user_config::normalize_screenshot_dir(r"\\attacker\share").is_err());
+        assert!(crate::user_config::normalize_screenshot_dir("//attacker/share").is_err());
+        assert!(crate::user_config::normalize_screenshot_dir(r"\/attacker\share").is_err());
+        assert!(crate::user_config::normalize_screenshot_dir(r"/\attacker/share").is_err());
+        assert!(crate::user_config::normalize_screenshot_dir("~/C:foo").is_err());
+        assert!(crate::user_config::normalize_screenshot_dir("~//etc").is_err());
+        assert_eq!(
+            crate::user_config::normalize_screenshot_dir("~/Pictures/idis").unwrap(),
+            "~/Pictures/idis"
+        );
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "idis_auto_shot_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mut cfg = AppConfig::try_parse_from(["idis"]).unwrap();
+        cfg.config_file = Some("none".to_string());
+        cfg.trusted_devices_file = Some("none".to_string());
+        cfg.auto_accept = true;
+        cfg.allow_input = true;
+        cfg.max_extended_screens = 4;
+        cfg.screenshot_dir = Some(tmp_dir.to_string_lossy().to_string());
+        let mock = Arc::new(crate::platform::mock::MockBackend::new());
+        let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+
+        assert_eq!(reg.screenshot_dir(), tmp_dir.to_string_lossy());
+        let vd = reg
+            .create_standalone_virtual_display("截屏目标虚拟屏", 1024, 768)
+            .unwrap();
+        let vd_id = format!("vd:{}", vd.id);
+
+        // 2) On-change mode captures initial PNG, skips static screen, captures again when pixels change,
+        //    and stops immediately when the target virtual display is destroyed.
+        let st = reg
+            .start_auto_screenshot(AutoScreenshotConfig {
+                screen_id: vd_id.clone(),
+                mode: AutoScreenshotMode::OnChange,
+                interval_secs: 1,
+                duration_secs: 60,
+                max_count: 0,
+                stop_on_lock: true,
+                stop_on_screen_gone: true,
+            })
+            .unwrap();
+        assert!(st.running);
+
+        let wait_until = |cond: &dyn Fn() -> bool, max_ms: u64| -> bool {
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_millis(max_ms) {
+                if cond() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            cond()
+        };
+
+        assert!(
+            wait_until(&|| reg.auto_screenshot_status().captured_count >= 1, 2500),
+            "initial PNG should be captured promptly"
+        );
+        let first_path = reg
+            .auto_screenshot_status()
+            .last_saved_path
+            .expect("first saved path");
+        assert!(std::path::Path::new(&first_path).exists());
+
+        // Keep screenshot_version constant for >1.2s -> must skip static frame without saving duplicates.
+        assert!(
+            wait_until(
+                &|| reg.auto_screenshot_status().skipped_unchanged >= 1,
+                2500
+            ),
+            "unchanged screen must increment skipped_unchanged"
+        );
+        assert_eq!(
+            reg.auto_screenshot_status().captured_count,
+            1,
+            "unchanged screen must NOT save duplicate PNGs"
+        );
+
+        // Mutate screen content -> next interval captures a second distinct PNG.
+        mock.screenshot_version.fetch_add(1, Ordering::Release);
+        assert!(
+            wait_until(&|| reg.auto_screenshot_status().captured_count >= 2, 2500),
+            "changed screen must capture a new PNG"
+        );
+        let second_path = reg
+            .auto_screenshot_status()
+            .last_saved_path
+            .expect("second saved path");
+        assert_ne!(first_path, second_path);
+        assert!(std::path::Path::new(&second_path).exists());
+
+        // Destroy target virtual display -> must auto-stop with target_screen_removed.
+        assert!(reg.remove_standalone_virtual_display(vd.id));
+        assert!(
+            wait_until(&|| !reg.auto_screenshot_status().running, 2500),
+            "auto screenshot must stop when target virtual display is removed"
+        );
+        assert_eq!(
+            reg.auto_screenshot_status().stop_reason.as_deref(),
+            Some("target_screen_removed")
+        );
+
+        // 3) max_count stop condition.
+        reg.start_auto_screenshot(AutoScreenshotConfig {
+            screen_id: "main".to_string(),
+            mode: AutoScreenshotMode::Interval,
+            interval_secs: 1,
+            duration_secs: 0,
+            max_count: 1,
+            stop_on_lock: true,
+            stop_on_screen_gone: true,
+        })
+        .unwrap();
+        assert!(wait_until(&|| !reg.auto_screenshot_status().running, 2500));
+        let st_max = reg.auto_screenshot_status();
+        assert_eq!(st_max.captured_count, 1);
+        assert_eq!(st_max.stop_reason.as_deref(), Some("max_count_reached"));
+
+        // 4) Host screen lock stop condition.
+        reg.start_auto_screenshot(AutoScreenshotConfig {
+            screen_id: "main".to_string(),
+            mode: AutoScreenshotMode::OnChange,
+            interval_secs: 10,
+            duration_secs: 0,
+            max_count: 0,
+            stop_on_lock: true,
+            stop_on_screen_gone: true,
+        })
+        .unwrap();
+        assert!(wait_until(&|| reg.auto_screenshot_status().captured_count >= 1, 2500));
+        mock.screen_locked.store(true, Ordering::Release);
+        reg.on_host_screen_lock_changed(true);
+        assert!(wait_until(&|| !reg.auto_screenshot_status().running, 2500));
+        assert_eq!(
+            reg.auto_screenshot_status().stop_reason.as_deref(),
+            Some("host_screen_locked")
+        );
+        mock.screen_locked.store(false, Ordering::Release);
+        reg.on_host_screen_lock_changed(false);
+
+        // 5) iPad edge gesture toggle starts and stops continuous screenshot cleanly.
+        let (started, desc1) = reg.toggle_auto_screenshot("main").unwrap();
+        assert!(started, "gesture toggle should start continuous screenshot: {desc1}");
+        assert!(reg.auto_screenshot_status().running);
+        let (still_running, desc2) = reg.toggle_auto_screenshot("main").unwrap();
+        assert!(!still_running, "second gesture toggle should stop it: {desc2}");
+        assert!(!reg.auto_screenshot_status().running);
+        assert_eq!(
+            reg.auto_screenshot_status().stop_reason.as_deref(),
+            Some("gesture_toggle")
+        );
+
+        reg.close_all();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }

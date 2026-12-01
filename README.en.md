@@ -9,16 +9,21 @@ Turn any browser on your local network (tablet, laptop, phone, secondary PC) int
 
 ## Key Features
 
-- **Zero-Install Web Secondary Screen**
+- **Zero-Install Web Secondary Screen & Mirror Any Display (Web + iPad)**
   - Hardware-accelerated H.264 capture with MSE fMP4 streaming for Chrome, Safari, Edge, and iOS 17+ (`ManagedMediaSource`). Scan a QR code or enter a passcode to go fullscreen immediately.
-  - Flexible display sources: **Independent virtual secondary display** (macOS), **Primary display**, or **Follow** mode, plus **per-viewer target screen assignment** from the Admin Console, **Auto (match host main display)** and custom resolutions, Retina HiDPI, quality presets, flicker-free constant-resolution ABR, jitter-aware Wi-Fi flow control, and per-interface IP / hostname selectors (works seamlessly over multi-NIC LAN & Tailscale) with dynamically generated matching QR codes.
+  - **Mirror any screen on both Web & iPad**: beyond independent virtual displays (macOS), live-switch each connected Web viewer or iPad session to mirror any host screen — primary display, external physical monitors, standalone virtual displays, another iPad, or the independent Web display — without dropping the active iPad socket. Includes Auto resolution, Retina HiDPI, flicker-free constant-resolution ABR, jitter-aware flow control, and hostname-first multi-NIC address selectors with symmetric one-click QR generation.
+  - **Mobile remote control polish**: pixel-accurate touch coordinate mapping, tap/drag/long-press right-click/pinch-zoom gestures, and a floating soft-keyboard dock (`⌨️ Keyboard`) on phones and tablets.
   - Built-in **LAN WebRTC P2P Relay**: when multiple browsers watch simultaneously, viewers automatically form a shallow LAN relay tree to offload host bandwidth, with seamless WebSocket fallback.
+- **Scheduled & Change-Triggered Continuous Screenshots**
+  - Continuously capture any display (primary, external physical monitor, standalone virtual display, iPad screen, or independent Web screen) either on a **fixed interval** or in **on-change mode** (captures at the configured interval while changing, pauses automatically when static until pixel content or stream keyframes update — zero duplicate PNGs).
+  - Supports automatic stop conditions: manual stop, max duration, max frame count, target screen removed/disconnected, or host screen locked — plus one-swipe toggling via the iPad edge gesture **Toggle Continuous Screenshot**.
+  - Unified global screenshot save directory (`--screenshot-dir` / **Global Config** card in Admin Console) shared by gesture screenshots and continuous capture (`idis-YYYY-MM-DD/`).
 - **Strict Admin / Viewer Port Isolation & Idle Auto-Close**
   - The Web Admin Console defaults to loopback-only (`127.0.0.1:8787`, passwordless locally) and strictly rejects viewer/streaming endpoints.
   - Enabling Web viewing with a passcode dynamically opens an isolated random port on `0.0.0.0` strictly for viewer traffic; disabling viewing, entering low-power mode, or exceeding the idle timeout (`--port-idle-close-secs`, default `300s`) closes the external port immediately.
-  - Optional legacy Wi-Fi compatibility ports also support dynamic runtime toggling and idle auto-close from the Admin Console.
-- **Ephemeral Virtual Displays (macOS) & One-Click Popup Preview**
-  - On macOS, spin up to 4 **zero-encode** temporary virtual displays directly from the Admin Console without attaching any external monitor or viewer (automatically destroyed on exit).
+  - Optional legacy Wi-Fi compatibility ports also support dynamic runtime toggling, symmetric one-click QR generation, and idle auto-close from the Admin Console.
+- **Ephemeral Virtual Displays (macOS), Inline Renaming & Popup Preview**
+  - On macOS, spin up to 4 **zero-encode** temporary virtual displays directly from the Admin Console without attaching any external monitor or viewer (automatically destroyed on exit). Standalone virtual displays, custom presets, and trusted devices all support inline renaming.
   - Click **Browse** on any virtual display to open a floating popup preview powered by the Web Secondary Screen stream (captures on-demand and stops encoding immediately when closed).
 - **Deep-Sleep Friendly & Low-Power Ready**
   - Event-driven **zero-wakeup standby** when idle (never blocks OS deep sleep); pauses capture and encoding automatically when tabs are backgrounded or the host locks.

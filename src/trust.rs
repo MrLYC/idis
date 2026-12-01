@@ -160,6 +160,12 @@ impl TrustedDevice {
         let anchor = self.last_active_at();
         (anchor > 0).then_some(anchor.saturating_add(ttl_secs))
     }
+
+    /// Returns `true` when this trusted record represents a Web viewer browser (rather than a
+    /// legacy USB/Wi-Fi iPad client whose input is gated by global remote keyboard/mouse input).
+    pub fn is_web_browser(&self) -> bool {
+        self.model.eq_ignore_ascii_case("Web Browser")
+    }
 }
 
 type PersistHook = Arc<dyn Fn() -> Result<()> + Send + Sync>;
@@ -231,7 +237,12 @@ impl TrustStore {
 
     /// Construct a `TrustStore` backed by `~/.config/idis.yaml` with pre-loaded devices.
     /// Does NOT write legacy TSV files directly — persistence is coordinated by `SessionRegistry`.
-    pub fn from_devices(display_path: Option<PathBuf>, devices: Vec<TrustedDevice>) -> Self {
+    pub fn from_devices(display_path: Option<PathBuf>, mut devices: Vec<TrustedDevice>) -> Self {
+        for d in &mut devices {
+            if !d.is_web_browser() {
+                d.auto_web_control = false;
+            }
+        }
         Self {
             path: display_path,
             legacy_file_persist: false,
@@ -262,7 +273,12 @@ impl TrustStore {
     }
 
     /// Replace all trusted device records in memory (used when reloading/saving `~/.config/idis.yaml`).
-    pub fn replace_all_in_memory(&self, devices: Vec<TrustedDevice>) {
+    pub fn replace_all_in_memory(&self, mut devices: Vec<TrustedDevice>) {
+        for d in &mut devices {
+            if !d.is_web_browser() {
+                d.auto_web_control = false;
+            }
+        }
         *self.devices.lock().unwrap() = devices;
     }
 
@@ -312,8 +328,9 @@ impl TrustStore {
         let existing_prefs = existing_match
             .map(|d| d.prefs.clone())
             .unwrap_or_default();
-        let existing_auto_ctrl = existing_match.is_some_and(|d| d.auto_web_control);
         let clean_model = sanitize_field(model);
+        let is_web_device = clean_model.eq_ignore_ascii_case("Web Browser");
+        let existing_auto_ctrl = is_web_device && existing_match.is_some_and(|d| d.auto_web_control);
         let record = TrustedDevice {
             fingerprint: norm_fp.clone(),
             mac: String::new(),
@@ -379,7 +396,7 @@ impl TrustStore {
         Ok(true)
     }
 
-    /// Returns `true` when `fingerprint` is a trusted device pinned with `auto_web_control = true`.
+    /// Returns `true` when `fingerprint` is a trusted Web browser device pinned with `auto_web_control = true`.
     pub fn is_auto_web_control(&self, fingerprint: &str) -> bool {
         let Some(norm_fp) = normalize_fingerprint(fingerprint) else {
             return false;
@@ -388,10 +405,10 @@ impl TrustStore {
             .lock()
             .unwrap()
             .iter()
-            .any(|d| d.fingerprint == norm_fp && d.auto_web_control)
+            .any(|d| d.fingerprint == norm_fp && d.is_web_browser() && d.auto_web_control)
     }
 
-    /// Pin or unpin a trusted device as a fixed Web remote controller (`auto_web_control`).
+    /// Pin or unpin a trusted Web browser device as a fixed Web remote controller (`auto_web_control`).
     pub fn set_auto_web_control(&self, fingerprint: &str, enabled: bool) -> Result<bool> {
         let Some(norm_fp) = normalize_fingerprint(fingerprint) else {
             return Ok(false);
@@ -402,6 +419,11 @@ impl TrustStore {
         let Some(dev) = next.iter_mut().find(|d| d.fingerprint == norm_fp) else {
             return Ok(false);
         };
+        if enabled && !dev.is_web_browser() {
+            return Err(anyhow::anyhow!(
+                "仅网页端授信设备支持设为固定主控（iPad 通过「远程键鼠输入」开关控制）"
+            ));
+        }
         if dev.auto_web_control == enabled {
             return Ok(true);
         }
@@ -412,6 +434,31 @@ impl TrustStore {
             return Err(e);
         }
         Ok(true)
+    }
+
+    /// Rename a trusted device's display label in-place without changing its fingerprint.
+    pub fn rename_device(&self, fingerprint: &str, raw_name: &str) -> Result<Option<TrustedDevice>> {
+        let Some(norm_fp) = normalize_fingerprint(fingerprint) else {
+            return Ok(None);
+        };
+        let cleaned = crate::user_config::sanitize_single_line(raw_name, 64);
+        if cleaned.is_empty() {
+            return Err(anyhow::anyhow!("设备名称不能为空"));
+        }
+        let _save_guard = self.save_lock.lock().unwrap();
+        let prev = self.devices.lock().unwrap().clone();
+        let mut next = prev.clone();
+        let Some(dev) = next.iter_mut().find(|d| d.fingerprint == norm_fp) else {
+            return Ok(None);
+        };
+        dev.name = cleaned;
+        let updated = dev.clone();
+        *self.devices.lock().unwrap() = next.clone();
+        if let Err(e) = self.persist_devices(&next) {
+            *self.devices.lock().unwrap() = prev;
+            return Err(e);
+        }
+        Ok(Some(updated))
     }
 
     /// Clear all per-device preference overrides for a single trusted fingerprint so it inherits

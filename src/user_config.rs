@@ -360,6 +360,8 @@ pub enum GestureAction {
     RequestKeyframe,
     /// Capture a PNG screenshot of the iPad screen into `<screenshot_dir>/idis-YYYY-MM-DD/`.
     Screenshot,
+    /// Start or stop continuous scheduled/change-triggered screenshot capture.
+    ToggleAutoScreenshot,
     /// Immediately lock the host computer screen (no Accessibility permission required).
     LockHost,
     /// Disable Web extended-screen sharing (clears viewer passcode, kicks viewers, closes viewer port).
@@ -425,6 +427,7 @@ impl GestureAction {
             Self::ApplyPreset { preset } => format!("应用预设: {preset}"),
             Self::RequestKeyframe => "刷新关键帧".to_string(),
             Self::Screenshot => "截屏并保存".to_string(),
+            Self::ToggleAutoScreenshot => "开关持续截屏".to_string(),
             Self::LockHost => "锁定电脑屏幕".to_string(),
             Self::CloseWebSharing => "关闭网页分享".to_string(),
             Self::Hotkey {
@@ -447,6 +450,159 @@ impl GestureAction {
             }
         }
     }
+}
+
+/// Trigger mode for continuous scheduled screenshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoScreenshotMode {
+    /// Capture strictly every `interval_secs` regardless of whether content changed.
+    Interval,
+    /// Capture at most every `interval_secs` while the screen is changing; pause saving while static
+    /// until screen content or a keyframe refreshes.
+    #[default]
+    OnChange,
+}
+
+fn default_auto_screenshot_screen() -> String {
+    "main".to_string()
+}
+
+fn default_auto_screenshot_interval_secs() -> u64 {
+    5
+}
+
+/// Persistent default parameters for continuous / scheduled screenshots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutoScreenshotConfig {
+    /// Target screen ID (`"main"`, `"vd:<id>"`, `"display:<id>"`, `"ipad:<fp>"`, `"independent"`).
+    #[serde(default = "default_auto_screenshot_screen")]
+    pub screen_id: String,
+    #[serde(default)]
+    pub mode: AutoScreenshotMode,
+    /// Capture interval in seconds (`1..=3600`, default `5`).
+    #[serde(default = "default_auto_screenshot_interval_secs")]
+    pub interval_secs: u64,
+    /// Automatic stop delay in seconds (`0` = unlimited, up to `86400`).
+    #[serde(default)]
+    pub duration_secs: u64,
+    /// Maximum number of saved screenshots before auto-stopping (`0` = unlimited, up to `10000`).
+    #[serde(default)]
+    pub max_count: u32,
+    /// Stop automatically when the host computer locks its screen (default `true`).
+    #[serde(default = "default_true")]
+    pub stop_on_lock: bool,
+    /// Stop automatically when the target screen disappears / is destroyed (default `true`).
+    #[serde(default = "default_true")]
+    pub stop_on_screen_gone: bool,
+}
+
+impl Default for AutoScreenshotConfig {
+    fn default() -> Self {
+        Self {
+            screen_id: default_auto_screenshot_screen(),
+            mode: AutoScreenshotMode::OnChange,
+            interval_secs: default_auto_screenshot_interval_secs(),
+            duration_secs: 0,
+            max_count: 0,
+            stop_on_lock: true,
+            stop_on_screen_gone: true,
+        }
+    }
+}
+
+/// Strip control characters, trim surrounding whitespace, and cap length in Unicode scalar values.
+pub fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
+    let capped: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect();
+    capped.trim().to_string()
+}
+
+impl AutoScreenshotConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate_and_normalize(&mut self) {
+        let cleaned = sanitize_single_line(&self.screen_id, 96);
+        self.screen_id = if cleaned.is_empty() {
+            default_auto_screenshot_screen()
+        } else if cleaned.eq_ignore_ascii_case("web:independent")
+            || cleaned.eq_ignore_ascii_case("independent")
+        {
+            "independent".to_string()
+        } else {
+            cleaned
+        };
+        self.interval_secs = self.interval_secs.clamp(1, 3600);
+        self.duration_secs = self.duration_secs.min(86_400);
+        self.max_count = self.max_count.min(10_000);
+    }
+}
+
+/// Normalize and validate a user-configured screenshot base directory path.
+/// Rejects NUL bytes, leading `-` (CLI flag injection), `..` traversal components,
+/// and arbitrary relative paths (only empty, `~`, `~/...`, `~\...`, or absolute paths are allowed).
+pub fn normalize_screenshot_dir(raw: &str) -> Result<String> {
+    if raw.contains('\0') {
+        return Err(anyhow!("截屏保存路径不能包含空字符"));
+    }
+    let cleaned = sanitize_single_line(raw, 512);
+    if cleaned.is_empty() {
+        return Ok(cleaned);
+    }
+    if cleaned.starts_with('-') {
+        return Err(anyhow!("截屏保存路径不能以 '-' 开头"));
+    }
+    let bytes = cleaned.as_bytes();
+    if bytes.len() >= 2
+        && matches!(bytes[0], b'/' | b'\\')
+        && matches!(bytes[1], b'/' | b'\\')
+    {
+        return Err(anyhow!("截屏保存路径不支持网络共享（UNC）或设备路径"));
+    }
+    let is_tilde = cleaned == "~"
+        || cleaned.starts_with("~/")
+        || cleaned.starts_with("~\\");
+    let check_path = if let Some(rest) = cleaned
+        .strip_prefix("~/")
+        .or_else(|| cleaned.strip_prefix("~\\"))
+    {
+        if rest.starts_with('/')
+            || rest.starts_with('\\')
+            || rest.as_bytes().get(1) == Some(&b':')
+        {
+            return Err(anyhow!("截屏保存路径中 ~/ 后面不能包含根路径或盘符前缀"));
+        }
+        Path::new(rest)
+    } else {
+        Path::new(&cleaned)
+    };
+    if !is_tilde && !check_path.is_absolute() {
+        return Err(anyhow!(
+            "截屏保存路径必须为绝对路径或以 ~/ 开头（例如 ~/Pictures）"
+        ));
+    }
+    for comp in check_path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(anyhow!("截屏保存路径不能包含上级目录跳转（..）"));
+        }
+        if let std::path::Component::Prefix(p) = comp {
+            if is_tilde || !matches!(p.kind(), std::path::Prefix::Disk(_)) {
+                return Err(anyhow!("截屏保存路径不支持 UNC、设备或非标准盘符前缀"));
+            }
+        }
+        if is_tilde && matches!(comp, std::path::Component::RootDir) {
+            return Err(anyhow!("截屏保存路径中 ~/ 后面不能包含绝对路径前缀"));
+        }
+    }
+    Ok(cleaned)
 }
 
 /// Persistent iPad edge-swipe gesture mapping configuration saved in `~/.config/idis.yaml`.
@@ -530,15 +686,7 @@ impl EdgeGesturesConfig {
     pub fn validate_and_normalize(&mut self) -> Result<()> {
         self.edge_zone_pct = self.edge_zone_pct.clamp(3, 25);
         self.min_swipe_pct = self.min_swipe_pct.clamp(3, 30);
-        self.screenshot_dir = self
-            .screenshot_dir
-            .chars()
-            .filter(|c| !c.is_control())
-            .collect::<String>()
-            .trim()
-            .chars()
-            .take(512)
-            .collect();
+        self.screenshot_dir = normalize_screenshot_dir(&self.screenshot_dir)?;
         self.left_top_swipe_right
             .validate_and_normalize()
             .context("gestures.left_top_swipe_right 配置无效")?;
@@ -932,6 +1080,12 @@ pub struct UserConfigFile {
     pub presets: Vec<ConfigPreset>,
     #[serde(default, skip_serializing_if = "EdgeGesturesConfig::is_default")]
     pub gestures: EdgeGesturesConfig,
+    /// Global base directory for gesture and continuous screenshots (empty = `~/Pictures`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub screenshot_dir: String,
+    /// Default parameters for continuous scheduled / change-triggered screenshots.
+    #[serde(default, skip_serializing_if = "AutoScreenshotConfig::is_default")]
+    pub auto_screenshot: AutoScreenshotConfig,
     /// Optional custom FFmpeg executable path for Linux/Windows capture & encoding (empty = `"ffmpeg"` from `PATH`).
     #[serde(default, skip_serializing_if = "is_default_ffmpeg_path")]
     pub ffmpeg_path: String,
@@ -967,6 +1121,8 @@ impl Default for UserConfigFile {
             active_preset: None,
             presets: Vec::new(),
             gestures: EdgeGesturesConfig::default(),
+            screenshot_dir: String::new(),
+            auto_screenshot: AutoScreenshotConfig::default(),
             ffmpeg_path: String::new(),
             trusted_devices: Vec::new(),
         }
@@ -1120,6 +1276,13 @@ impl UserConfigFile {
         }
         self.presets = normalized_presets;
         self.gestures.validate_and_normalize()?;
+        self.screenshot_dir = normalize_screenshot_dir(&self.screenshot_dir)?;
+        if self.screenshot_dir.is_empty() && !self.gestures.screenshot_dir.is_empty() {
+            self.screenshot_dir = self.gestures.screenshot_dir.clone();
+        }
+        // Single source of truth: top-level `screenshot_dir` owns the path after legacy migration.
+        self.gestures.screenshot_dir.clear();
+        self.auto_screenshot.validate_and_normalize();
         self.ffmpeg_path = normalize_ffmpeg_path(&self.ffmpeg_path)?;
 
         let raw_devices = std::mem::take(&mut self.trusted_devices);
@@ -1155,6 +1318,9 @@ impl UserConfigFile {
             dev.name = clean_field(&dev.name);
             dev.model = clean_field(&dev.model);
             dev.uid = clean_field(&dev.uid);
+            if !dev.is_web_browser() {
+                dev.auto_web_control = false;
+            }
             if dev.trusted_at == 0 && dev.last_seen_at.is_none() {
                 dev.trusted_at = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -1453,7 +1619,8 @@ gestures:
         assert!(parsed.gestures.enabled);
         assert_eq!(parsed.gestures.edge_zone_pct, 25);
         assert_eq!(parsed.gestures.min_swipe_pct, 3);
-        assert_eq!(parsed.gestures.screenshot_dir, "~/Pictures/MyShots");
+        assert_eq!(parsed.screenshot_dir, "~/Pictures/MyShots");
+        assert!(parsed.gestures.screenshot_dir.is_empty());
         assert_eq!(
             parsed.gestures.left_top_swipe_right,
             GestureAction::Hotkey {

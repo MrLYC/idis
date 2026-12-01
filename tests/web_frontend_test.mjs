@@ -775,6 +775,54 @@ console.log('PASS [1/5]: Static DOM ID & inline handler integrity (admin.html + 
     wsQuota.sent.some((m) => typeof m === 'string' && m.includes('need_idr')),
     'QuotaExceededError must request fresh IDR'
   );
+
+  // Mobile touch remote-control coordinate accuracy + soft keyboard dock tests
+  wsQuota.onmessage({
+    data: JSON.stringify({ type: 'control_state', granted: true, can_self_toggle_control: true, can_send_sas: false }),
+  });
+  const stageEl = envQ.elements.get('viewerStage');
+  const videoEl = envQ.elements.get('screenVideo');
+  // Simulate video shifted inside stage (e.g. mobile portrait flexbox letterbox + scroll offset)
+  videoEl.videoWidth = 1920;
+  videoEl.videoHeight = 1080;
+  videoEl.getBoundingClientRect = () => ({ left: 20, top: 100, width: 320, height: 320 });
+  // Inside 320x320 box with 16:9 contain video: rw=320, rh=180, top=100+(320-180)/2=170.
+  // Tapping (180, 260) is exact center (0.5, 0.5)!
+  const ptCenter = envQ.ctx.clientToNormalizedVideo(180, 260, false);
+  assert.ok(ptCenter && Math.abs(ptCenter.x - 0.5) < 0.001 && Math.abs(ptCenter.y - 0.5) < 0.001,
+    `clientToNormalizedVideo must map video.getBoundingClientRect() + contain letterbox accurately; got ${JSON.stringify(ptCenter)}`);
+  wsQuota.sent.length = 0;
+  const tsListeners = stageEl._listeners.get('touchstart') || [];
+  const teListeners = stageEl._listeners.get('touchend') || [];
+  for (const fn of tsListeners) {
+    fn({ target: stageEl, touches: [{ clientX: 180, clientY: 260 }], preventDefault: () => {} });
+  }
+  for (const fn of teListeners) {
+    fn({ type: 'touchend', target: stageEl, touches: [], changedTouches: [{ clientX: 180, clientY: 260 }], preventDefault: () => {} });
+  }
+  assert.ok(
+    wsQuota.sent.some((m) => typeof m === 'string' && m.includes('"kind":"down"') && m.includes('"x":0.5'))
+      && wsQuota.sent.some((m) => typeof m === 'string' && m.includes('"kind":"up"') && m.includes('"x":0.5')),
+    `Mobile 1-finger tap while controlling must send accurate down+up at (0.5, 0.5); sent=${JSON.stringify(wsQuota.sent)}`
+  );
+  // Mobile keyboard dock summon + text send + empty Backspace -> remote key_special 0x33
+  envQ.ctx.toggleMobileKeyboard();
+  assert.equal(envQ.elements.get('mobileKbdDock').classList.contains('hidden'), false, 'toggleMobileKeyboard must open mobileKbdDock');
+  const kbdInp = envQ.elements.get('mobileKbdInput');
+  kbdInp.value = '你好';
+  wsQuota.sent.length = 0;
+  envQ.ctx.sendRemoteTextInput('mobileKbdInput', true);
+  assert.ok(
+    wsQuota.sent.some((m) => typeof m === 'string' && m.includes('"kind":"key_text"') && m.includes('你好')),
+    'sendRemoteTextInput must emit key_text from mobileKbdInput'
+  );
+  assert.equal(kbdInp.value, '', 'mobileKbdInput must clear after sending');
+  wsQuota.sent.length = 0;
+  envQ.ctx.onRemoteTextKeydown({ key: 'Backspace', isComposing: false, keyCode: 8, preventDefault: () => {} }, 'mobileKbdInput');
+  assert.ok(
+    wsQuota.sent.some((m) => typeof m === 'string' && m.includes('"kind":"key_special"') && m.includes('"key_code":51')),
+    'Backspace on empty mobileKbdInput must forward remote Backspace (0x33)'
+  );
 }
 console.log('PASS [2/5]: viewer.html approval, 4001 non-reconnect, QuotaExceededError, MSE IDR gate & keydown guard');
 
@@ -968,9 +1016,55 @@ console.log('PASS [2/5]: viewer.html approval, 4001 non-reconnect, QuotaExceeded
   await env.ctx.refreshAdmin();
   const wifiClosedHtml = env.elements.get('wifiConnCard').innerHTML;
   assert.ok(
-    wifiClosedHtml.includes('toggleWifiPort(true)') && wifiClosedHtml.includes('开启 Wi-Fi 端口'),
-    `Wi-Fi card must render dynamic enable switch when closed; got: ${wifiClosedHtml}`
+    wifiClosedHtml.includes('toggleWifiPort(true)')
+      && wifiClosedHtml.includes('开启 Wi-Fi 端口')
+      && wifiClosedHtml.includes('一键生成'),
+    `Wi-Fi card must render dynamic enable switch & symmetric QR quick-generate button when closed; got: ${wifiClosedHtml}`
   );
+
+  // Anti-flicker + domain-first selection regression:
+  // 1) Ticking idle countdowns must NOT rewrite viewerLinksBox/wifiConnCard innerHTML!
+  // 2) Non-IP domain in window.location.hostname must be prioritized FIRST for both Web & iPad Wi-Fi!
+  fakeAdminState.connection.wifi_enabled = true;
+  fakeAdminState.connection.wifi_endpoints = ['192.168.1.10:51234', '10.0.0.5:51234'];
+  fakeAdminState.connection.lan_ips = ['192.168.1.10', '10.0.0.5'];
+  fakeAdminState.connection.wifi_idle_remaining_secs = 120;
+  fakeAdminState.connection.web_viewer_idle_remaining_secs = 90;
+  env.ctx.window.location = { ...env.ctx.location, hostname: 'studio-host.example.lan' };
+  vm.runInContext('selectedWebHost = ""; selectedWifiHost = ""; lastConnSig = "";', env.ctx);
+  await env.ctx.refreshAdmin();
+  const domainWebHtml = env.elements.get('viewerLinksBox').innerHTML;
+  const domainWifiHtml = env.elements.get('wifiConnCard').innerHTML;
+  assert.ok(
+    domainWebHtml.includes('http://studio-host.example.lan:54321/view?token=abc12345')
+      && domainWifiHtml.includes('studio-host.example.lan:51234'),
+    `Domain hostname must be prioritized first for both Web & iPad Wi-Fi; web=${domainWebHtml} wifi=${domainWifiHtml}`
+  );
+  const linksEl = env.elements.get('viewerLinksBox');
+  const wifiEl = env.elements.get('wifiConnCard');
+  const sentinelLinks = linksEl.innerHTML;
+  const sentinelWifi = wifiEl.innerHTML;
+  fakeAdminState.connection.web_viewer_idle_remaining_secs = 88;
+  fakeAdminState.connection.wifi_idle_remaining_secs = 118;
+  await env.ctx.refreshAdmin();
+  assert.equal(linksEl.innerHTML, sentinelLinks, 'Ticking web idle countdown must NOT rebuild viewerLinksBox innerHTML');
+  assert.equal(wifiEl.innerHTML, sentinelWifi, 'Ticking wifi idle countdown must NOT rebuild wifiConnCard innerHTML');
+  env.ctx.window.location = env.ctx.location;
+
+  // Trusted devices UI: iPad must NOT show 设为固定主控, Web Browser MUST show it, and both show 改名!
+  fakeAdminState.trusted_devices = [
+    { fingerprint: 'fp:11223344556677889900aabb', name: 'My iPad', model: 'iPad', is_web: false, auto_web_control: false, trusted_at: 1000, last_seen_at: 1000 },
+    { fingerprint: 'fp:ffeeddccbbaa998877665544', name: 'Chrome / iOS', model: 'Web Browser', is_web: true, auto_web_control: true, trusted_at: 1000, last_seen_at: 1000 },
+  ];
+  await env.ctx.refreshAdmin();
+  const trustedHtml = env.elements.get('trustedBody').innerHTML;
+  const ipadRowMatch = trustedHtml.match(/<tr data-trusted-fp="fp:11223344556677889900aabb">[\s\S]*?<\/tr>/);
+  const webRowMatch = trustedHtml.match(/<tr data-trusted-fp="fp:ffeeddccbbaa998877665544">[\s\S]*?<\/tr>/);
+  assert.ok(ipadRowMatch && !ipadRowMatch[0].includes('btn-toggle-auto-ctrl') && ipadRowMatch[0].includes('btn-rename-trusted'),
+    `iPad trusted row must hide fixed-controller button and expose 改名; got: ${ipadRowMatch && ipadRowMatch[0]}`);
+  assert.ok(webRowMatch && webRowMatch[0].includes('btn-toggle-auto-ctrl') && webRowMatch[0].includes('btn-rename-trusted'),
+    `Web trusted row must show fixed-controller button and expose 改名; got: ${webRowMatch && webRowMatch[0]}`);
+  fakeAdminState.trusted_devices = [];
   // Dynamic Telemetry-TCP cursor warning regression: must react to streaming/udp_cursor transitions
   // even when ipadSig is unchanged or videoFormDirty === true.
   const savedSessionsForCursorTest = fakeAdminState.sessions;
@@ -1395,6 +1489,7 @@ console.log('PASS [3/5]: admin.html pendingByAddr isolation, XSS escaping, unfoc
       auto_max_in_flight: true, max_in_flight: 2, web_screen_mode: 'main', web_require_approval: true,
       lock_action_ipad: 'pause', lock_action_web: 'disconnect', lock_delay_secs: 10, low_power: false,
       ffmpeg_path: '/opt/custom/bin/ffmpeg',
+      screenshot_dir: '/tmp/idis-shots',
     },
   });
   assert.ok(cli.includes('--client-cursor'), `expected --client-cursor in: ${cli}`);
@@ -1403,7 +1498,59 @@ console.log('PASS [3/5]: admin.html pendingByAddr isolation, XSS escaping, unfoc
   assert.ok(cli.includes('--web-screen-mode main'), `expected --web-screen-mode main in: ${cli}`);
   assert.ok(cli.includes('--web-require-approval'), `expected --web-require-approval in: ${cli}`);
   assert.ok(cli.includes('--ffmpeg-path /opt/custom/bin/ffmpeg'), `expected --ffmpeg-path in: ${cli}`);
+  assert.ok(cli.includes('--screenshot-dir /tmp/idis-shots'), `expected --screenshot-dir in: ${cli}`);
   assert.ok(typeof env.ctx.saveFfmpegPath === 'function' && env.elements.has('ffmpegPathInput'), 'admin.html must expose ffmpegPathInput and saveFfmpegPath');
+  assert.ok(typeof env.ctx.saveScreenshotDir === 'function' && env.elements.has('globalScreenshotDirInput'), 'admin.html must expose globalScreenshotDirInput and saveScreenshotDir');
+  assert.ok(adminHtml.includes('<span>全局配置</span>'), 'admin.html must rename 安全与策略 to 全局配置');
+  assert.ok(!adminHtml.includes('<span>安全与策略</span>'), 'admin.html must not leave legacy 安全与策略 card title');
+  assert.ok(typeof env.ctx.buildIpadScreenOptions === 'function' && typeof env.ctx.setIpadSessionScreen === 'function', 'admin.html must expose iPad mirror screen selector helpers');
+  const ipadOpts = env.ctx.buildIpadScreenOptions([
+    { id: 'main', kind: 'main', name: '电脑主屏幕', display_id: 1, width: 1440, height: 900 },
+    { id: 'display:2', kind: 'display', name: '外接显示器', display_id: 2, width: 1920, height: 1080 },
+    { id: 'vd:1', kind: 'virtual', name: '工作屏', display_id: 101, width: 1280, height: 720 },
+    { id: 'ipad:self-fp', kind: 'ipad', name: 'My iPad', display_id: 102, width: 1024, height: 768 },
+    { id: 'ipad:other-fp', kind: 'ipad', name: 'Second iPad', display_id: 103, width: 1024, height: 768 },
+    { id: 'independent', kind: 'web', name: '独立网页副屏', display_id: 104, width: 1280, height: 720 },
+  ], { fingerprint: 'SELF-FP', name: 'My iPad', key: '10.0.0.9' }, true);
+  assert.ok(ipadOpts.some(o => o.value === 'extend'), 'iPad screen options must include extend');
+  assert.ok(ipadOpts.some(o => o.value === 'main'), 'iPad screen options must include main');
+  assert.ok(ipadOpts.some(o => o.value === 'display:2'), 'iPad screen options must include external display');
+  assert.ok(ipadOpts.some(o => o.value === 'vd:1'), 'iPad screen options must include standalone virtual display');
+  assert.ok(ipadOpts.some(o => o.value === 'ipad:other-fp'), 'iPad screen options must include other iPad');
+  assert.ok(!ipadOpts.some(o => o.value === 'ipad:self-fp'), 'iPad screen options must exclude self case-insensitively');
+  assert.ok(ipadOpts.some(o => o.value === 'independent'), 'iPad screen options must include active independent web screen');
+  assert.ok(!env.ctx.buildIpadScreenOptions([{ id: 'main', kind: 'main', name: '电脑主屏幕', display_id: 1 }], 'self-fp', true).some(o => o.value === 'independent'), 'iPad screen options must not offer inactive independent web screen');
+  assert.ok(typeof env.ctx.mountInlineRename === 'function', 'admin.html must centralize inline rename in mountInlineRename');
+  assert.ok(adminHtml.includes('id="autoShotMaxCountInput" type="number" min="0" max="10000"'), 'autoShotMaxCountInput max must match backend 10000 cap');
+  assert.ok(typeof env.ctx.startAutoScreenshot === 'function' && typeof env.ctx.stopAutoScreenshot === 'function' && env.elements.has('autoScreenshotCard'), 'admin.html must expose continuous screenshot card and controls');
+  assert.ok(adminHtml.includes("kind: 'toggle_auto_screenshot'"), 'GESTURE_ACTION_OPTIONS must include toggle_auto_screenshot');
+  // Verify renderAutoScreenshot updates badge & summary cleanly
+  env.ctx.renderAutoScreenshot({
+    host: { supports_independent_web_screen: true },
+    screens: [
+      { id: 'main', kind: 'main', name: '电脑主屏幕', display_id: 1, width: 1440, height: 900 },
+      { id: 'vd:1', kind: 'virtual', name: '工作屏', display_id: 101, width: 1280, height: 720 },
+    ],
+    auto_screenshot: {
+      running: true,
+      screen_id: 'vd:1',
+      screen_label: '虚拟屏 · 工作屏',
+      mode: 'on_change',
+      interval_secs: 5,
+      duration_secs: 300,
+      remaining_secs: 240,
+      max_count: 20,
+      stop_on_lock: true,
+      stop_on_screen_gone: true,
+      captured_count: 3,
+      skipped_unchanged: 7,
+      waiting_for_change: true,
+      last_saved_path: '/tmp/idis-shots/idis-2026-12-02/auto_vd_1_120000_000.png',
+    },
+  });
+  assert.equal(env.elements.get('autoShotStatusBadge').textContent, '等待画面变化');
+  assert.ok(env.elements.get('autoShotSummary').textContent.includes('已保存 3 张'));
+  assert.ok(env.elements.get('autoShotSummary').textContent.includes('跳过静止 7 次'));
 }
 console.log('PASS [4/5]: admin.html CLI builder emits all new feature flags cleanly');
 

@@ -161,6 +161,7 @@ impl SessionRegistry {
                 ClientSession {
                     id,
                     data_generation: 0,
+                    capture_generation: 0,
                     is_usb,
                     fingerprint: None,
                     data_port,
@@ -180,6 +181,7 @@ impl SessionRegistry {
                     mouse_left_down: None,
                     suppress_right_click_tail: false,
                     edge_gesture: super::gestures::EdgeGestureTracker::default(),
+                    target_screen: None,
                     capture: None,
                 },
             );
@@ -214,6 +216,7 @@ impl SessionRegistry {
                 ClientSession {
                     id,
                     data_generation: 0,
+                    capture_generation: 0,
                     is_usb: true,
                     fingerprint: None,
                     data_port,
@@ -233,6 +236,7 @@ impl SessionRegistry {
                     mouse_left_down: None,
                     suppress_right_click_tail: false,
                     edge_gesture: super::gestures::EdgeGestureTracker::default(),
+                    target_screen: None,
                     capture: None,
                 },
             );
@@ -1269,6 +1273,7 @@ impl SessionRegistry {
         } else {
             self.resume_standalone_web_capture_if_needed();
         }
+        self.notify_auto_screenshot_wake();
     }
 
     /// Close a session only if its unique registration `id` still matches, preventing a stale
@@ -1297,6 +1302,7 @@ impl SessionRegistry {
         } else {
             self.resume_standalone_web_capture_if_needed();
         }
+        self.notify_auto_screenshot_wake();
     }
 
     /// Schedule standalone Web virtual display fallback after a brief reconnect grace window so
@@ -1404,6 +1410,19 @@ impl SessionRegistry {
                 self.record_wifi_activity();
             }
             info!("[{key}] Closing session");
+            let mut mirror_aliases = vec![format!("ipad:{key}")];
+            if let Some(ref fp) = sess.fingerprint {
+                if !fp.is_empty() {
+                    mirror_aliases.push(format!("ipad:{fp}"));
+                }
+            }
+            if let Some(ref h) = sess.handshake {
+                let n = h.name.trim();
+                if !n.is_empty() {
+                    mirror_aliases.push(format!("ipad:{n}"));
+                }
+            }
+            self.reset_ipad_sessions_targeting(&mirror_aliases);
             self.notify_cancel_pending(Some(sid), Some(key));
             // Close sockets and join capture threads FIRST so any blocked writer unblocks and
             // the dying iPad stream thread can NEVER re-claim `web_follow_ipad_session_id` or
@@ -1455,28 +1474,42 @@ impl SessionRegistry {
     }
 
     pub fn close_wifi_sessions(&self) {
-        let keys: Vec<String> = self
-            .sessions
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(_, s)| !s.is_usb)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in keys {
-            self.close_session(&k);
+        // Drain all closing Wi-Fi sessions under one lock BEFORE calling teardown_session so
+        // `reset_ipad_sessions_targeting` never restarts a sibling Wi-Fi session about to be closed.
+        let closing: Vec<(String, ClientSession)> = {
+            let mut map = self.sessions.lock().unwrap();
+            let keys: Vec<String> = map
+                .iter()
+                .filter(|(_, s)| !s.is_usb)
+                .map(|(k, _)| k.clone())
+                .collect();
+            keys.into_iter()
+                .filter_map(|k| map.remove(&k).map(|s| (k, s)))
+                .collect()
+        };
+        for (k, sess) in closing {
+            self.teardown_session(&k, Some(sess));
         }
+        self.notify_auto_screenshot_wake();
     }
 
     pub fn close_all_ipad_sessions(&self) {
         self.notify_cancel_pending(None, None);
-        let keys: Vec<String> = self.sessions.lock().unwrap().keys().cloned().collect();
-        for k in keys {
-            self.close_session(&k);
+        // Drain ALL sessions under one lock BEFORE teardown so mirroring iPads are never
+        // briefly restarted mid-bulk-teardown (e.g. under `on_lock_ipad = Disconnect`).
+        let closing: Vec<(String, ClientSession)> = {
+            let mut map = self.sessions.lock().unwrap();
+            map.drain().collect()
+        };
+        for (k, sess) in closing {
+            self.teardown_session(&k, Some(sess));
         }
+        self.notify_auto_screenshot_wake();
     }
 
     pub fn close_all(&self) {
+        // Stop continuous screenshot worker cleanly before tearing down displays/sessions.
+        let _ = self.stop_auto_screenshot("shutdown");
         // Kick Web viewers FIRST so closing iPad sessions never spuriously spawns and immediately
         // tears down a standalone virtual display during Ctrl-C / "disconnect all".
         if let Ok(mut g) = self.standalone_web_resume_after.lock() {

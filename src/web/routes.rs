@@ -77,6 +77,12 @@ struct PresetNameReq {
 }
 
 #[derive(Deserialize)]
+struct RenamePresetReq {
+    old_name: String,
+    new_name: String,
+}
+
+#[derive(Deserialize)]
 struct CreateVirtualDisplayReq {
     #[serde(default)]
     name: String,
@@ -97,6 +103,12 @@ fn default_vd_height() -> u32 {
 #[derive(Deserialize)]
 struct RemoveVirtualDisplayReq {
     id: u64,
+}
+
+#[derive(Deserialize)]
+struct RenameVirtualDisplayReq {
+    id: u64,
+    name: String,
 }
 
 #[derive(Deserialize)]
@@ -168,6 +180,7 @@ struct UpdateSettingsReq {
     admin_poll_ms: Option<u64>,
     reset_polling: Option<bool>,
     gestures: Option<EdgeGesturesConfig>,
+    screenshot_dir: Option<String>,
     ffmpeg_path: Option<String>,
 }
 
@@ -1318,11 +1331,22 @@ pub(super) fn handle_connection(
                 ),
                 Err(e) => send_json(
                     &mut stream,
-                    "500 Internal Server Error",
+                    "400 Bad Request",
                     &[],
                     &serde_json::json!({ "error": format!("{e:#}") }),
                 ),
             }
+        }
+        ("POST", "/api/admin/trusted/rename") => {
+            if !is_admin {
+                return send_json(
+                    &mut stream,
+                    "401 Unauthorized",
+                    &[],
+                    &serde_json::json!({ "error": "unauthorized" }),
+                );
+            }
+            handle_admin_trusted_rename(&mut stream, peer, &state, &req.body)
         }
         ("POST", "/api/admin/trusted/clear-prefs") => {
             if !is_admin {
@@ -1503,6 +1527,17 @@ pub(super) fn handle_connection(
             }
             handle_admin_preset_delete(&mut stream, peer, &state, &req.body)
         }
+        ("POST", "/api/admin/presets/rename") => {
+            if !is_admin {
+                return send_json(
+                    &mut stream,
+                    "401 Unauthorized",
+                    &[],
+                    &serde_json::json!({ "error": "unauthorized" }),
+                );
+            }
+            handle_admin_preset_rename(&mut stream, peer, &state, &req.body)
+        }
         ("GET", "/api/admin/screens") => {
             if !is_admin {
                 return send_json(
@@ -1525,6 +1560,17 @@ pub(super) fn handle_connection(
             }
             handle_admin_virtual_display_create(&mut stream, peer, &state, &req.body)
         }
+        ("POST", "/api/admin/virtual-displays/rename") => {
+            if !is_admin {
+                return send_json(
+                    &mut stream,
+                    "401 Unauthorized",
+                    &[],
+                    &serde_json::json!({ "error": "unauthorized" }),
+                );
+            }
+            handle_admin_virtual_display_rename(&mut stream, peer, &state, &req.body)
+        }
         ("POST", "/api/admin/virtual-displays/remove") => {
             if !is_admin {
                 return send_json(
@@ -1535,6 +1581,39 @@ pub(super) fn handle_connection(
                 );
             }
             handle_admin_virtual_display_remove(&mut stream, peer, &state, &req.body)
+        }
+        ("POST", "/api/admin/sessions/screen") => {
+            if !is_admin {
+                return send_json(
+                    &mut stream,
+                    "401 Unauthorized",
+                    &[],
+                    &serde_json::json!({ "error": "unauthorized" }),
+                );
+            }
+            handle_admin_session_set_screen(&mut stream, peer, &state, &req.body)
+        }
+        ("POST", "/api/admin/auto-screenshot/start") => {
+            if !is_admin {
+                return send_json(
+                    &mut stream,
+                    "401 Unauthorized",
+                    &[],
+                    &serde_json::json!({ "error": "unauthorized" }),
+                );
+            }
+            handle_admin_auto_screenshot_start(&mut stream, peer, &state, &req.body)
+        }
+        ("POST", "/api/admin/auto-screenshot/stop") => {
+            if !is_admin {
+                return send_json(
+                    &mut stream,
+                    "401 Unauthorized",
+                    &[],
+                    &serde_json::json!({ "error": "unauthorized" }),
+                );
+            }
+            handle_admin_auto_screenshot_stop(&mut stream, peer, &state)
         }
         ("POST", "/api/admin/screens/browse") => {
             if !is_admin {
@@ -1696,6 +1775,7 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
         "client_cursor": state.registry.is_client_cursor(),
         "input_stats": state.registry.input_stats(),
         "gestures": state.registry.gestures_config(),
+        "screenshot_dir": state.registry.screenshot_dir(),
         "default_screenshot_dir": crate::user_config::default_screenshot_base_dir().to_string_lossy().into_owned(),
         "last_gesture": state.registry.last_gesture(),
         "wifi_enabled": wifi_addrs.is_some(),
@@ -1786,10 +1866,12 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
             let expires_at = d.expires_at(trust_ttl_secs);
             let mut v = serde_json::to_value(&d).unwrap_or_default();
             if let Some(obj) = v.as_object_mut() {
+                let is_web = d.is_web_browser();
                 obj.insert("expires_at".to_string(), serde_json::json!(expires_at));
+                obj.insert("is_web".to_string(), serde_json::json!(is_web));
                 obj.insert(
                     "auto_web_control".to_string(),
-                    serde_json::json!(d.auto_web_control),
+                    serde_json::json!(is_web && d.auto_web_control),
                 );
             }
             v
@@ -1817,6 +1899,7 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
             "builtin_presets": crate::user_config::ConfigPreset::builtin_presets(),
             "virtual_displays": state.registry.list_standalone_virtual_displays(),
             "screens": state.registry.list_target_screens(),
+            "auto_screenshot": state.registry.auto_screenshot_status(),
             "logs": state.logs.snapshot(),
         }),
     )
@@ -2023,6 +2106,16 @@ fn handle_admin_settings(
         }
     } else if let Some(indep) = payload.web_independent_screen {
         if let Err(e) = state.registry.set_web_independent_screen(indep) {
+            return send_json(
+                stream,
+                "400 Bad Request",
+                &[],
+                &serde_json::json!({ "error": format!("{e:#}") }),
+            );
+        }
+    }
+    if let Some(ref raw_dir) = payload.screenshot_dir {
+        if let Err(e) = state.registry.set_screenshot_dir(raw_dir) {
             return send_json(
                 stream,
                 "400 Bad Request",
@@ -2592,6 +2685,51 @@ fn handle_admin_preset_delete(
     }
 }
 
+fn handle_admin_preset_rename(
+    stream: &mut TcpStream,
+    peer: SocketAddr,
+    state: &WebState,
+    body: &[u8],
+) -> Result<()> {
+    let Ok(payload) = serde_json::from_slice::<RenamePresetReq>(body) else {
+        return send_json(
+            stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": "invalid json" }),
+        );
+    };
+    match state
+        .registry
+        .rename_preset(&payload.old_name, &payload.new_name)
+    {
+        Ok(preset) => {
+            let (active_preset, presets) = state.registry.list_presets();
+            info!(
+                "[web {peer}] Admin renamed config preset {:?} -> {:?}",
+                payload.old_name, preset.name
+            );
+            send_json(
+                stream,
+                "200 OK",
+                &[],
+                &serde_json::json!({
+                    "ok": true,
+                    "preset": preset,
+                    "active_preset": active_preset,
+                    "presets": presets,
+                }),
+            )
+        }
+        Err(e) => send_json(
+            stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": format!("{e:#}") }),
+        ),
+    }
+}
+
 fn handle_admin_screens(stream: &mut TcpStream, state: &WebState) -> Result<()> {
     send_json(
         stream,
@@ -2675,6 +2813,225 @@ fn handle_admin_virtual_display_remove(
             "ok": removed,
             "virtual_displays": state.registry.list_standalone_virtual_displays(),
             "screens": state.registry.list_target_screens(),
+        }),
+    )
+}
+
+fn handle_admin_virtual_display_rename(
+    stream: &mut TcpStream,
+    peer: SocketAddr,
+    state: &WebState,
+    body: &[u8],
+) -> Result<()> {
+    let Ok(payload) = serde_json::from_slice::<RenameVirtualDisplayReq>(body) else {
+        return send_json(
+            stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": "invalid json" }),
+        );
+    };
+    match state
+        .registry
+        .rename_standalone_virtual_display(payload.id, &payload.name)
+    {
+        Ok(vd) => {
+            info!(
+                "[web {peer}] Admin renamed standalone virtual display #{} -> {:?}",
+                vd.id, vd.name
+            );
+            send_json(
+                stream,
+                "200 OK",
+                &[],
+                &serde_json::json!({
+                    "ok": true,
+                    "virtual_display": vd,
+                    "virtual_displays": state.registry.list_standalone_virtual_displays(),
+                    "screens": state.registry.list_target_screens(),
+                }),
+            )
+        }
+        Err(e) => send_json(
+            stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": format!("{e:#}") }),
+        ),
+    }
+}
+
+fn handle_admin_session_set_screen(
+    stream: &mut TcpStream,
+    peer: SocketAddr,
+    state: &WebState,
+    body: &[u8],
+) -> Result<()> {
+    #[derive(Deserialize)]
+    struct SetSessionScreenReq {
+        key: String,
+        #[serde(default)]
+        screen_id: Option<String>,
+    }
+    let Ok(payload) = serde_json::from_slice::<SetSessionScreenReq>(body) else {
+        return send_json(
+            stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": "invalid json" }),
+        );
+    };
+    match state
+        .registry
+        .set_ipad_session_target_screen(payload.key.trim(), payload.screen_id.as_deref())
+    {
+        Ok(applied) => {
+            info!(
+                "[web {peer}] Admin set iPad session {:?} target screen -> {:?}",
+                payload.key, applied
+            );
+            send_json(
+                stream,
+                "200 OK",
+                &[],
+                &serde_json::json!({
+                    "ok": true,
+                    "target_screen": applied,
+                    "sessions": state.registry.list_sessions(),
+                }),
+            )
+        }
+        Err(e) => send_json(
+            stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": format!("{e:#}") }),
+        ),
+    }
+}
+
+fn handle_admin_trusted_rename(
+    stream: &mut TcpStream,
+    peer: SocketAddr,
+    state: &WebState,
+    body: &[u8],
+) -> Result<()> {
+    #[derive(Deserialize)]
+    struct TrustedRenameReq {
+        fingerprint: Option<String>,
+        name: String,
+    }
+    let Ok(payload) = serde_json::from_slice::<TrustedRenameReq>(body) else {
+        return send_json(
+            stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": "invalid json" }),
+        );
+    };
+    let Some(fp_clean) = payload
+        .fingerprint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return send_json(
+            stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": "缺少设备指纹" }),
+        );
+    };
+    match state
+        .registry
+        .rename_trusted_device_and_save(fp_clean, &payload.name)
+    {
+        Ok(Some(mut rec)) => {
+            if !rec.is_web_browser() {
+                rec.auto_web_control = false;
+            }
+            info!(
+                "[web {peer}] Admin renamed trusted device {} -> {:?}",
+                rec.fingerprint, rec.name
+            );
+            send_json(
+                stream,
+                "200 OK",
+                &[],
+                &serde_json::json!({
+                    "ok": true,
+                    "device": rec,
+                }),
+            )
+        }
+        Ok(None) => send_json(
+            stream,
+            "404 Not Found",
+            &[],
+            &serde_json::json!({ "error": "未找到对应的受信设备" }),
+        ),
+        Err(e) => send_json(
+            stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": format!("{e:#}") }),
+        ),
+    }
+}
+
+fn handle_admin_auto_screenshot_start(
+    stream: &mut TcpStream,
+    peer: SocketAddr,
+    state: &WebState,
+    body: &[u8],
+) -> Result<()> {
+    let Ok(cfg) = serde_json::from_slice::<crate::user_config::AutoScreenshotConfig>(body) else {
+        return send_json(
+            stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": "invalid json" }),
+        );
+    };
+    match state.registry.start_auto_screenshot(cfg) {
+        Ok(status) => {
+            info!(
+                "[web {peer}] Admin started continuous screenshot on {:?}",
+                status.screen_id
+            );
+            send_json(
+                stream,
+                "200 OK",
+                &[],
+                &serde_json::json!({
+                    "ok": true,
+                    "auto_screenshot": status,
+                }),
+            )
+        }
+        Err(e) => send_json(
+            stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": format!("{e:#}") }),
+        ),
+    }
+}
+
+fn handle_admin_auto_screenshot_stop(
+    stream: &mut TcpStream,
+    peer: SocketAddr,
+    state: &WebState,
+) -> Result<()> {
+    let status = state.registry.stop_auto_screenshot("manual");
+    info!("[web {peer}] Admin stopped continuous screenshot");
+    send_json(
+        stream,
+        "200 OK",
+        &[],
+        &serde_json::json!({
+            "ok": true,
+            "auto_screenshot": status,
         }),
     )
 }

@@ -36,6 +36,7 @@ fn test_config() -> AppConfig {
         on_lock_web: None,
         on_lock_delay_secs: 10,
         auto_lock_on_disconnect_secs: 0,
+        screenshot_dir: None,
         display_id: 0,
         capture_rect: None,
         encoder: "libx264".to_string(),
@@ -4040,7 +4041,9 @@ fn iter3_live_abr_and_non_abr_focus_fps_matrix_e2e() {
             }
             thread::sleep(Duration::from_millis(45));
             if let Some(s) = reg.list_sessions().first() {
-                if s.abr.as_ref().is_some_and(|a| a.tier >= 1) {
+                if s.abr.as_ref().is_some_and(|a| a.tier >= 1)
+                    && !mock.recorded_quality_updates.lock().unwrap().is_empty()
+                {
                     stepped_down = true;
                     break;
                 }

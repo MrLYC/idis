@@ -52,6 +52,7 @@ fn base_config() -> AppConfig {
         on_lock_web: None,
         on_lock_delay_secs: 0,
         auto_lock_on_disconnect_secs: 0,
+        screenshot_dir: None,
         display_id: 0,
         capture_rect: None,
         encoder: "libx264".to_string(),

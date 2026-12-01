@@ -60,6 +60,7 @@ impl Default for LinuxBackend {
 
 struct X11Handle {
     conn: RustConnection,
+    screen_num: usize,
     root: Window,
     key_min: u8,
     keysyms_per_keycode: u8,
@@ -82,6 +83,7 @@ impl X11Handle {
             .unwrap_or((0, Vec::new()));
         Some(Self {
             conn,
+            screen_num,
             root,
             key_min,
             keysyms_per_keycode,
@@ -89,31 +91,69 @@ impl X11Handle {
         })
     }
 
-    fn resolve_monitor_rect(&self, display_id: u32) -> CaptureRect {
+    fn list_monitors(&self) -> Vec<(u32, String, CaptureRect, bool)> {
         if let Ok(cookie) = self.conn.randr_get_monitors(self.root, true) {
             if let Ok(reply) = cookie.reply() {
-                let idx = display_id as usize;
-                let chosen = reply
-                    .monitors
-                    .get(idx)
-                    .or_else(|| reply.monitors.first());
-                if let Some(m) = chosen {
-                    return CaptureRect {
-                        x: m.x as i32,
-                        y: m.y as i32,
-                        width: (m.width as u32 & !1).max(320),
-                        height: (m.height as u32 & !1).max(240),
-                    };
+                if !reply.monitors.is_empty() {
+                    let has_primary = reply.monitors.iter().any(|m| m.primary);
+                    return reply
+                        .monitors
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, m)| {
+                            let id = (idx as u32) + 1;
+                            let name = format!("显示器 {}", idx + 1);
+                            let rect = CaptureRect {
+                                x: m.x as i32,
+                                y: m.y as i32,
+                                width: (m.width as u32 & !1).max(320),
+                                height: (m.height as u32 & !1).max(240),
+                            };
+                            let is_primary = if has_primary { m.primary } else { idx == 0 };
+                            (id, name, rect, is_primary)
+                        })
+                        .collect();
                 }
             }
         }
-        let s = &self.conn.setup().roots[0];
-        CaptureRect {
-            x: 0,
-            y: 0,
-            width: (s.width_in_pixels as u32 & !1).max(320),
-            height: (s.height_in_pixels as u32 & !1).max(240),
+        let s = self
+            .conn
+            .setup()
+            .roots
+            .get(self.screen_num)
+            .unwrap_or(&self.conn.setup().roots[0]);
+        vec![(
+            1,
+            "显示器 1".to_string(),
+            CaptureRect {
+                x: 0,
+                y: 0,
+                width: (s.width_in_pixels as u32 & !1).max(320),
+                height: (s.height_in_pixels as u32 & !1).max(240),
+            },
+            true,
+        )]
+    }
+
+    fn resolve_monitor_rect(&self, display_id: u32) -> CaptureRect {
+        let monitors = self.list_monitors();
+        if display_id == 0 {
+            if let Some((_, _, r, _)) = monitors.iter().find(|m| m.3).or_else(|| monitors.first()) {
+                return *r;
+            }
         }
+        if let Some((_, _, r, _)) = monitors.iter().find(|m| m.0 == display_id) {
+            return *r;
+        }
+        monitors
+            .first()
+            .map(|m| m.2)
+            .unwrap_or(CaptureRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            })
     }
 
     fn find_keycode_for_keysym(&self, target_sym: u32) -> Option<(u8, bool)> {
@@ -210,6 +250,7 @@ impl X11Handle {
 
 struct LinuxCaptureHandle {
     x11: Option<Mutex<X11Handle>>,
+    display_id: u32,
     src_rect: CaptureRect,
     out_w: u32,
     out_h: u32,
@@ -281,6 +322,10 @@ impl LinuxCaptureHandle {
 }
 
 impl CaptureHandle for LinuxCaptureHandle {
+    fn display_id(&self) -> Option<u32> {
+        Some(self.display_id)
+    }
+
     fn resize(&mut self, width: u32, height: u32) -> Result<()> {
         self.reconfigure(width, height, self.fps, self.bitrate_mbps, 1, self.max_pixel_edge)
     }
@@ -441,27 +486,7 @@ impl CaptureHandle for LinuxCaptureHandle {
     }
 
     fn save_screenshot_png(&self, dest: &std::path::Path) -> Result<()> {
-        let input = format!("{}+{},{}", self.display_env, self.src_rect.x, self.src_rect.y);
-        let status = std::process::Command::new(&self.ffmpeg_path)
-            .args([
-                "-y",
-                "-loglevel",
-                "error",
-                "-f",
-                "x11grab",
-                "-video_size",
-                &format!("{}x{}", self.src_rect.width, self.src_rect.height),
-                "-i",
-                &input,
-                "-frames:v",
-                "1",
-            ])
-            .arg(dest)
-            .status()?;
-        if !status.success() {
-            return Err(anyhow::anyhow!("ffmpeg x11grab 截屏失败: {status}"));
-        }
-        Ok(())
+        capture_x11_rect_png(&self.ffmpeg_path, &self.display_env, self.src_rect, dest)
     }
 
     fn stop(&mut self) {
@@ -484,6 +509,52 @@ impl Drop for LinuxCaptureHandle {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn capture_x11_rect_png(
+    ffmpeg_path: &str,
+    display_env: &str,
+    rect: CaptureRect,
+    dest: &std::path::Path,
+) -> Result<()> {
+    let input = format!("{display_env}+{},{}", rect.x, rect.y);
+    let bin = if ffmpeg_path.trim().is_empty() {
+        "ffmpeg"
+    } else {
+        ffmpeg_path.trim()
+    };
+    let abs_dest = if dest.is_absolute() {
+        dest.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(dest)
+    };
+    let status = std::process::Command::new(bin)
+        .stdin(std::process::Stdio::null())
+        .args([
+            "-nostdin",
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "x11grab",
+            "-video_size",
+            &format!("{}x{}", rect.width, rect.height),
+            "-i",
+            &input,
+            "-frames:v",
+            "1",
+        ])
+        .arg(&abs_dest)
+        .status()?;
+    if !status.success() {
+        let _ = std::fs::remove_file(&abs_dest);
+        return Err(anyhow::anyhow!("ffmpeg x11grab 截屏失败: {status}"));
+    }
+    if !std::fs::metadata(&abs_dest).is_ok_and(|m| m.len() > 0) {
+        let _ = std::fs::remove_file(&abs_dest);
+        return Err(anyhow::anyhow!("ffmpeg x11grab 未生成有效 PNG 文件"));
+    }
+    Ok(())
 }
 
 fn read_linux_hostname() -> String {
@@ -559,6 +630,83 @@ impl DisplayBackend for LinuxBackend {
         ))
     }
 
+    fn main_display_id(&self) -> u32 {
+        X11Handle::connect()
+            .and_then(|x| {
+                let mons = x.list_monitors();
+                mons.iter()
+                    .find(|m| m.3)
+                    .or_else(|| mons.first())
+                    .map(|m| m.0)
+            })
+            .unwrap_or(1)
+    }
+
+    fn display_bounds(&self, display_id: u32) -> Option<(i32, i32, u32, u32)> {
+        let x = X11Handle::connect()?;
+        let mons = x.list_monitors();
+        let target = if display_id == 0 {
+            mons.iter().find(|m| m.3).or_else(|| mons.first())
+        } else {
+            mons.iter().find(|m| m.0 == display_id)
+        }?;
+        Some((target.2.x, target.2.y, target.2.width, target.2.height))
+    }
+
+    fn list_additional_displays(&self) -> Vec<(u32, String, i32, i32, u32, u32)> {
+        let Some(x) = X11Handle::connect() else {
+            return Vec::new();
+        };
+        let mons = x.list_monitors();
+        let main_id = mons
+            .iter()
+            .find(|m| m.3)
+            .or_else(|| mons.first())
+            .map(|m| m.0)
+            .unwrap_or(1);
+        mons.into_iter()
+            .filter(|m| m.0 != main_id)
+            .map(|(id, name, r, _)| (id, name, r.x, r.y, r.width, r.height))
+            .collect()
+    }
+
+    fn save_display_screenshot_png(
+        &self,
+        display_id: u32,
+        ffmpeg_path: &str,
+        dest: &std::path::Path,
+    ) -> Result<()> {
+        let display_env = std::env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string());
+        let rect = if let Some(x) = X11Handle::connect() {
+            let mons = x.list_monitors();
+            let target = if display_id == 0 {
+                mons.iter().find(|m| m.3).or_else(|| mons.first())
+            } else {
+                mons.iter().find(|m| m.0 == display_id)
+            };
+            match target {
+                Some(m) => m.2,
+                None => {
+                    return Err(anyhow::anyhow!(
+                        "目标显示器（ID {display_id}）不存在或已断开"
+                    ));
+                }
+            }
+        } else if display_id == 0 || display_id == 1 {
+            CaptureRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }
+        } else {
+            return Err(anyhow::anyhow!(
+                "无法连接 X11 查询显示器（ID {display_id}）"
+            ));
+        };
+        capture_x11_rect_png(ffmpeg_path, &display_env, rect, dest)
+    }
+
     fn host_system_info(&self, override_host_name: &str) -> HostSystemInfo {
         let host_name = if override_host_name.is_empty() {
             read_linux_hostname()
@@ -625,8 +773,21 @@ impl DisplayBackend for LinuxBackend {
         } else {
             params.encoder.clone()
         };
+        let resolved_display_id = if params.display_id != 0 {
+            params.display_id
+        } else if let Some(ref x) = x11 {
+            let mons = x.list_monitors();
+            mons.iter()
+                .find(|m| m.3)
+                .or_else(|| mons.first())
+                .map(|m| m.0)
+                .unwrap_or(1)
+        } else {
+            1
+        };
         let mut handle = LinuxCaptureHandle {
             x11: x11.map(Mutex::new),
+            display_id: resolved_display_id,
             src_rect,
             out_w,
             out_h,

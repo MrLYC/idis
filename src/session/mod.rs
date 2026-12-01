@@ -1,3 +1,4 @@
+mod auto_screenshot;
 mod config_store;
 mod data_channel;
 mod flow_control;
@@ -9,6 +10,7 @@ mod window_routing;
 #[cfg(test)]
 mod tests;
 
+pub use auto_screenshot::AutoScreenshotStatus;
 pub use flow_control::{FlowControl, WebStreamSubscription};
 pub use gestures::LastGestureSnapshot;
 pub use window_routing::{
@@ -127,6 +129,8 @@ pub struct SessionSnapshot {
     pub capture_backend: Option<String>,
     pub udp_cursor: bool,
     pub abr: Option<AbrStatusSnapshot>,
+    pub target_screen: Option<String>,
+    pub screen_label: String,
 }
 
 /// Serializable snapshot of an active browser WebSocket viewer.
@@ -162,6 +166,9 @@ pub struct WebScreenSnapshot {
 struct ClientSession {
     id: u64,
     data_generation: u64,
+    /// Monotonic generation bumped on every capture/screen replacement (including live mirror
+    /// switching that preserves the underlying TCP/USB `data_generation`).
+    capture_generation: u64,
     is_usb: bool,
     fingerprint: Option<String>,
     data_port: u16,
@@ -184,6 +191,10 @@ struct ClientSession {
     /// Suppresses trailing micro-drags and `MouseUp` after a right-click tap across all OSes.
     suppress_right_click_tail: bool,
     edge_gesture: EdgeGestureTracker,
+    /// Optional per-session target screen override (`None` = follow global `ipad_screen_mode`;
+    /// `"extend"` = independent virtual screen; `"main"` / `"vd:<id>"` / `"display:<id>"` /
+    /// `"independent"` = mirror that specific display).
+    target_screen: Option<String>,
     capture: Option<ActiveCapture>,
 }
 
@@ -331,12 +342,15 @@ pub struct SessionRegistry {
     active_preset: Mutex<Option<String>>,
     presets: Mutex<Vec<ConfigPreset>>,
     gestures: Mutex<EdgeGesturesConfig>,
-    ffmpeg_path: Mutex<String>,
+    screenshot_dir: Arc<Mutex<String>>,
+    auto_screenshot: Arc<auto_screenshot::AutoScreenshotManager>,
+    ffmpeg_path: Arc<Mutex<String>>,
     last_gesture: Mutex<Option<LastGestureSnapshot>>,
     last_capture_error: Arc<Mutex<Option<CaptureErrorNotice>>>,
     next_virtual_display_id: AtomicU64,
     virtual_display_shutdown_epoch: AtomicU64,
-    standalone_virtual_displays: Mutex<Vec<StandaloneVirtualDisplayEntry>>,
+    screen_label_epoch: AtomicU64,
+    standalone_virtual_displays: Arc<Mutex<Vec<StandaloneVirtualDisplayEntry>>>,
     ipad_video_settings_gen: Arc<AtomicU64>,
     web_video_settings_gen: Arc<AtomicU64>,
     next_session_id: AtomicU64,
@@ -934,6 +948,30 @@ impl SessionRegistry {
                 .unwrap_or("ffmpeg")
                 .to_string()
         };
+        let init_screenshot_dir = if let Some(ref cli_dir) = config.screenshot_dir {
+            match crate::user_config::normalize_screenshot_dir(cli_dir) {
+                Ok(dir) => dir,
+                Err(e) => {
+                    warn!("Ignoring invalid --screenshot-dir {:?}: {e}", cli_dir);
+                    String::new()
+                }
+            }
+        } else {
+            loaded_yaml
+                .as_ref()
+                .map(|y| {
+                    if !y.screenshot_dir.is_empty() {
+                        y.screenshot_dir.clone()
+                    } else {
+                        y.gestures.screenshot_dir.clone()
+                    }
+                })
+                .unwrap_or_default()
+        };
+        let init_auto_screenshot = loaded_yaml
+            .as_ref()
+            .map(|y| y.auto_screenshot.clone())
+            .unwrap_or_default();
         let reg = Self {
             config,
             backend,
@@ -964,12 +1002,17 @@ impl SessionRegistry {
             active_preset: Mutex::new(init_active_preset),
             presets: Mutex::new(init_presets),
             gestures: Mutex::new(init_gestures),
-            ffmpeg_path: Mutex::new(init_ffmpeg_path),
+            screenshot_dir: Arc::new(Mutex::new(init_screenshot_dir)),
+            auto_screenshot: Arc::new(auto_screenshot::AutoScreenshotManager::new(
+                init_auto_screenshot,
+            )),
+            ffmpeg_path: Arc::new(Mutex::new(init_ffmpeg_path)),
             last_gesture: Mutex::new(None),
             last_capture_error: Arc::new(Mutex::new(None)),
             next_virtual_display_id: AtomicU64::new(1),
             virtual_display_shutdown_epoch: AtomicU64::new(1),
-            standalone_virtual_displays: Mutex::new(Vec::new()),
+            screen_label_epoch: AtomicU64::new(1),
+            standalone_virtual_displays: Arc::new(Mutex::new(Vec::new())),
             ipad_video_settings_gen: Arc::new(AtomicU64::new(1)),
             web_video_settings_gen: Arc::new(AtomicU64::new(1)),
             next_session_id: AtomicU64::new(1),
@@ -1394,10 +1437,25 @@ impl SessionRegistry {
         }
     }
 
+    pub fn screen_label_epoch(&self) -> u64 {
+        self.screen_label_epoch.load(Ordering::Acquire)
+    }
+
+    pub(super) fn bump_screen_label_epoch(&self) {
+        self.screen_label_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+pub(super) fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 impl Drop for SessionRegistry {
     fn drop(&mut self) {
+        let _ = self.stop_auto_screenshot("shutdown");
         self.shutdown_all_virtual_displays();
     }
 }

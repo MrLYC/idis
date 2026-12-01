@@ -567,6 +567,10 @@ pub struct AppConfig {
     #[arg(long, default_value_t = false, help_heading = "Web Console & P2P")]
     pub qr: bool,
 
+    /// Global base directory for gesture and scheduled screenshots (default: ~/Pictures, creates idis-YYYY-MM-DD subfolders)
+    #[arg(long, help_heading = "Diagnostics & Runtime")]
+    pub screenshot_dir: Option<String>,
+
     /// Set log level to debug in both terminal and Web console (for troubleshooting & remote agent debugging)
     #[arg(long, default_value_t = false, help_heading = "Diagnostics & Runtime")]
     pub debug: bool,

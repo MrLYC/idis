@@ -77,9 +77,9 @@ use windows_sys::Win32::System::StationsAndDesktops::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateProcessAsUserW, CreateProcessW, GetCurrentProcess, GetCurrentProcessId,
-    GetCurrentThreadId, OpenEventW, OpenProcessToken, ResetEvent, SetEvent, TerminateProcess,
-    WaitForMultipleObjects, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE, PROCESS_INFORMATION,
-    STARTF_USESTDHANDLES, STARTUPINFOW,
+    GetCurrentThreadId, GetExitCodeProcess, OpenEventW, OpenProcessToken, ResetEvent, SetEvent,
+    TerminateProcess, WaitForMultipleObjects, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE,
+    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
 };
 
 pub const SERVICE_NAME: &str = "idis";
@@ -335,6 +335,33 @@ impl WinDesktopChild {
                 WaitForSingleObject(self.process_handle, 5000);
             }
         }
+    }
+
+    /// Close stdio pipes, wait up to `timeout_ms` for exit (terminating on timeout), and return exit code.
+    pub fn wait_with_timeout(&mut self, timeout_ms: u32) -> Result<u32> {
+        // Drop pipe handles first so the child cannot block on a full 4KB pipe buffer.
+        self.stdout.take();
+        self.stderr.take();
+        if self.process_handle.is_null() || self.process_handle == INVALID_HANDLE_VALUE {
+            return Err(anyhow!("子进程句柄无效"));
+        }
+        let wait_res = unsafe { WaitForSingleObject(self.process_handle, timeout_ms) };
+        if wait_res != WAIT_OBJECT_0 {
+            self.kill();
+            unsafe {
+                WaitForSingleObject(self.process_handle, 2000);
+            }
+            if wait_res == WAIT_TIMEOUT {
+                return Err(anyhow!("子进程在 {timeout_ms}ms 内未退出（已终止）"));
+            }
+            return Err(anyhow!("等待子进程退出失败: wait_res={wait_res}"));
+        }
+        let mut exit_code: u32 = 1;
+        let ok = unsafe { GetExitCodeProcess(self.process_handle, &mut exit_code) };
+        if ok == 0 {
+            return Err(anyhow!("查询子进程退出码失败"));
+        }
+        Ok(exit_code)
     }
 }
 

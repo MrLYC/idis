@@ -140,26 +140,80 @@ pub fn local_date_time_now() -> LocalDateTimeParts {
     utc_parts_from_unix_secs(dur.as_secs() as i64, millis)
 }
 
+/// Build the dated screenshot directory (`<base_dir>/idis-YYYY-MM-DD`).
+pub fn dated_screenshot_dir(base_dir: &Path, parts: LocalDateTimeParts) -> PathBuf {
+    base_dir.join(format!(
+        "idis-{:04}-{:02}-{:02}",
+        parts.year, parts.month, parts.day
+    ))
+}
+
+/// Create `<dated_dir>` if needed (rejecting symlinks and applying `0o700` permissions on Unix).
+pub fn ensure_dated_screenshot_dir(dated_dir: &Path) -> std::io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(dated_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "拒绝向符号链接目录写入截屏",
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "截屏目录路径已存在且不是文件夹",
+            ));
+        }
+    } else {
+        std::fs::create_dir_all(dated_dir)?;
+    }
+    let meta = std::fs::symlink_metadata(dated_dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "截屏保存目录无效或为符号链接",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dated_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Pick the first non-existent `<stem>.png` (or `<stem>-<n>.png`) path inside `dated_dir`
+/// (uses `symlink_metadata` so dangling symlinks are never silently chosen).
+pub fn next_unique_png_path(dated_dir: &Path, stem: &str) -> PathBuf {
+    let mut seq = 0u64;
+    loop {
+        let candidate = if seq == 0 {
+            dated_dir.join(format!("{stem}.png"))
+        } else {
+            dated_dir.join(format!("{stem}-{seq}.png"))
+        };
+        if std::fs::symlink_metadata(&candidate).is_err() || seq >= 1000 {
+            return candidate;
+        }
+        seq += 1;
+    }
+}
+
 /// Build the dated screenshot directory (`<base_dir>/idis-YYYY-MM-DD`) and PNG file path.
+#[cfg(test)]
 pub fn build_screenshot_target_path(
     base_dir: &Path,
     parts: LocalDateTimeParts,
     seq: u64,
 ) -> (PathBuf, PathBuf) {
-    let dated_dir = base_dir.join(format!(
-        "idis-{:04}-{:02}-{:02}",
-        parts.year, parts.month, parts.day
-    ));
+    let dated_dir = dated_screenshot_dir(base_dir, parts);
+    let stem = format!(
+        "idis-{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}",
+        parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second, parts.millis
+    );
     let filename = if seq == 0 {
-        format!(
-            "idis-{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}.png",
-            parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second, parts.millis
-        )
+        format!("{stem}.png")
     } else {
-        format!(
-            "idis-{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}-{seq}.png",
-            parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second, parts.millis
-        )
+        format!("{stem}-{seq}.png")
     };
     let file_path = dated_dir.join(filename);
     (dated_dir, file_path)

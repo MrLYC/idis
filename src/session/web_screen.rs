@@ -330,6 +330,7 @@ impl SessionRegistry {
                 standalone.take()
             }
         };
+        let prev_was_independent = prev_cap.as_ref().is_some_and(|c| c.owns_virtual_display);
         let had_prev_cap = prev_cap.is_some();
         if let Some(mut cap) = prev_cap {
             cap.shutdown();
@@ -375,6 +376,10 @@ impl SessionRegistry {
                 }
                 self.sync_capture_pause_states();
                 self.request_active_keyframes();
+                drop(_mode_guard);
+                if prev_was_independent {
+                    self.on_independent_web_capture_stopped();
+                }
                 return Err(e);
             }
         }
@@ -385,6 +390,13 @@ impl SessionRegistry {
                 c.web_screen_mode = mode;
                 c.web_independent_screen = mode == WebScreenMode::Independent;
             });
+        }
+        drop(_mode_guard);
+        // Reset any iPads mirroring `"independent"` strictly OUTSIDE `web_mode_lock` whenever an
+        // independent virtual Web display was torn down (even if another custom capture exists,
+        // because they own distinct CGDirectDisplayIDs).
+        if prev_was_independent {
+            self.on_independent_web_capture_stopped();
         }
         Ok(mode)
     }
@@ -501,17 +513,36 @@ impl SessionRegistry {
                                 .capture
                                 .as_ref()
                                 .and_then(|c| c.abr_status.lock().ok().map(|g| *g)),
+                            target_screen: s.target_screen.clone(),
+                            screen_label: String::new(),
                         },
                         display_id,
                         handle_bounds,
+                        s.capture.as_ref().map(|c| c.owns_virtual_display),
                     )
                 })
                 .collect()
         };
-        // Reconcile reported logical dimensions against live OS display bounds outside the
-        // `sessions` lock so macOS WindowServer mode fallbacks (e.g. 1600x1200) are accurately
-        // reflected in both `logical_width/height` and `is_pixel_exact`.
-        for (snap, did_opt, handle_bounds) in &mut entries {
+        let default_ipad_label = if self.backend.supports_virtual_display()
+            && self.effective_ipad_capture_mode() == crate::config::CaptureMode::Extend
+        {
+            "独立扩展屏"
+        } else {
+            "电脑主屏幕"
+        };
+        // Reconcile reported logical dimensions and screen labels OUTSIDE `self.sessions` lock
+        // so `describe_target_screen` (which may inspect `sessions` / `standalone_virtual_displays`)
+        // can NEVER self-deadlock when iPad A mirrors iPad B.
+        for (snap, did_opt, handle_bounds, owns_vd) in &mut entries {
+            snap.screen_label = match snap.target_screen.as_deref() {
+                Some(t) if t.eq_ignore_ascii_case("extend") => "独立扩展屏".to_string(),
+                Some(t) => self.describe_target_screen(Some(t)),
+                None => match *owns_vd {
+                    Some(true) => "独立扩展屏".to_string(),
+                    Some(false) => "电脑主屏幕".to_string(),
+                    None => default_ipad_label.to_string(),
+                },
+            };
             let bounds_opt = did_opt
                 .and_then(|did| self.backend.display_bounds(did))
                 .or(*handle_bounds);
@@ -537,7 +568,7 @@ impl SessionRegistry {
                 }
             }
         }
-        let mut out: Vec<SessionSnapshot> = entries.into_iter().map(|(s, _, _)| s).collect();
+        let mut out: Vec<SessionSnapshot> = entries.into_iter().map(|(s, _, _, _)| s).collect();
         out.sort_by_key(|s| s.id);
         out
     }
@@ -550,10 +581,10 @@ impl SessionRegistry {
                 WebScreenMode::FollowIpad => "跟随默认（跟随 iPad）".to_string(),
             };
         };
-        if id == "main" {
+        if id.eq_ignore_ascii_case("main") {
             return "电脑主屏幕".to_string();
         }
-        if id == "independent" {
+        if id.eq_ignore_ascii_case("independent") || id.eq_ignore_ascii_case("web:independent") {
             return "独立网页副屏".to_string();
         }
         if let Some(rest) = id.strip_prefix("vd:") {
@@ -572,26 +603,37 @@ impl SessionRegistry {
         }
         if let Some(fp_lc) = id.strip_prefix("ipad:") {
             if let Ok(map) = self.sessions.lock() {
-                if let Some(sess) = map.values().find(|s| {
+                if let Some((k, sess)) = map.iter().find(|(k, s)| {
                     s.fingerprint
                         .as_deref()
                         .is_some_and(|fp| fp.eq_ignore_ascii_case(fp_lc))
                         || s.handshake
                             .as_ref()
                             .is_some_and(|h| h.name.trim().eq_ignore_ascii_case(fp_lc))
+                        || k.eq_ignore_ascii_case(fp_lc)
                 }) {
                     let name = sess
                         .handshake
                         .as_ref()
                         .map(|h| h.name.trim())
                         .filter(|n| !n.is_empty())
-                        .unwrap_or("iPad");
+                        .unwrap_or(k.as_str());
                     return format!("iPad · {name}");
                 }
             }
             return "iPad 扩展屏".to_string();
         }
         if let Some(did_str) = id.strip_prefix("display:") {
+            if let Ok(did) = did_str.parse::<u32>() {
+                if let Some((_, name, _, _, _, _)) = self
+                    .backend
+                    .list_additional_displays()
+                    .into_iter()
+                    .find(|(d, _, _, _, _, _)| *d == did)
+                {
+                    return name;
+                }
+            }
             return format!("显示器 #{did_str}");
         }
         id.to_string()
@@ -1468,12 +1510,27 @@ impl SessionRegistry {
             }
             (standalone_dead, dead_caps)
         };
+        let mut any_stopped = false;
+        let mut stopped_independent = false;
         if let Some(mut c) = cap_opt {
+            any_stopped = true;
+            if c.owns_virtual_display {
+                stopped_independent = true;
+            }
             c.shutdown();
         }
         for (screen_id, mut c) in unused_custom {
             info!("Stopping unused on-demand Web capture for screen '{screen_id}'");
+            any_stopped = true;
+            if screen_id == "independent" || c.owns_virtual_display {
+                stopped_independent = true;
+            }
             c.shutdown();
+        }
+        if stopped_independent {
+            self.on_independent_web_capture_stopped();
+        } else if any_stopped {
+            self.notify_auto_screenshot_wake();
         }
     }
 
@@ -1628,6 +1685,9 @@ impl SessionRegistry {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let init_pix = clamp_pixel_dimensions(w * hidpi.max(1), h * hidpi.max(1), web_edge);
         let actual_size = Arc::new(Mutex::new(init_pix));
+        let frame_seq = Arc::new(AtomicU64::new(0));
+        let frame_seq_v = frame_seq.clone();
+        let auto_shot_v = self.auto_screenshot.clone();
         let abr_status = Arc::new(Mutex::new(AbrStatusSnapshot {
             enabled: false,
             tier: 0,
@@ -1699,6 +1759,10 @@ impl SessionRegistry {
                             }
                             continue;
                         }
+                        frame_seq_v.fetch_add(1, Ordering::Release);
+                        if frame.is_keyframe {
+                            auto_shot_v.notify_frame_refresh();
+                        }
                         if (frame.width, frame.height) != last_logged_size {
                             last_logged_size = (frame.width, frame.height);
                             if let Ok(mut g) = size_v.lock() {
@@ -1761,6 +1825,7 @@ impl SessionRegistry {
                     lf.remove(&screen_id_v);
                 }
                 let sid_cleanup = screen_id_v.clone();
+                let auto_shot_cleanup = auto_shot_v.clone();
                 thread::spawn(move || {
                     let dead = {
                         let mut guard = custom_caps_v.lock().unwrap();
@@ -1772,6 +1837,7 @@ impl SessionRegistry {
                     };
                     if let Some(mut c) = dead {
                         c.shutdown();
+                        auto_shot_cleanup.notify_wake();
                     }
                 });
             }
@@ -1779,8 +1845,11 @@ impl SessionRegistry {
         let new_cap = ActiveCapture {
             id: cap_id,
             handle: shared_handle,
+            owns_virtual_display: capture_mode == CaptureMode::Extend
+                && self.backend.supports_virtual_display(),
             stop_flag,
             actual_size,
+            frame_seq,
             abr_status,
             telemetry: Arc::new(StreamTelemetry::default()),
             stream_thread: Some(stream_thread),
@@ -1933,6 +2002,9 @@ impl SessionRegistry {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let init_pix = clamp_pixel_dimensions(w * eff_hidpi.max(1), h * eff_hidpi.max(1), web_edge);
         let actual_size = Arc::new(Mutex::new(init_pix));
+        let frame_seq = Arc::new(AtomicU64::new(0));
+        let frame_seq_v = frame_seq.clone();
+        let auto_shot_v = self.auto_screenshot.clone();
         let supports_live_abr_v = self.backend.capabilities().live_abr_quality;
         let abr_status = Arc::new(Mutex::new(AbrStatusSnapshot {
             enabled: supports_live_abr_v && vs.adaptive_quality,
@@ -2023,6 +2095,10 @@ impl SessionRegistry {
                                 }
                             }
                             continue;
+                        }
+                        frame_seq_v.fetch_add(1, Ordering::Release);
+                        if frame.is_keyframe {
+                            auto_shot_v.notify_frame_refresh();
                         }
                         if (frame.width, frame.height) != last_logged_size {
                             last_logged_size = (frame.width, frame.height);
@@ -2208,6 +2284,7 @@ impl SessionRegistry {
                     *lf = None;
                 }
                 // Spawn cleanup on a separate thread so ActiveCapture::shutdown() never joins itself.
+                let auto_shot_cleanup = auto_shot_v.clone();
                 thread::spawn(move || {
                     let dead = {
                         let mut guard = standalone_arc.lock().unwrap();
@@ -2219,6 +2296,7 @@ impl SessionRegistry {
                     };
                     if let Some(mut c) = dead {
                         c.shutdown();
+                        auto_shot_cleanup.notify_wake();
                     }
                 });
             }
@@ -2226,8 +2304,11 @@ impl SessionRegistry {
         let new_cap = ActiveCapture {
             id: cap_id,
             handle: shared_handle,
+            owns_virtual_display: capture_mode == CaptureMode::Extend
+                && self.backend.supports_virtual_display(),
             stop_flag,
             actual_size,
+            frame_seq,
             abr_status,
             telemetry: Arc::new(StreamTelemetry::default()),
             stream_thread: Some(stream_thread),
@@ -2280,23 +2361,37 @@ impl SessionRegistry {
     }
 
     pub(super) fn stop_standalone_web_capture_if_following_ipad(&self) {
-        let _mode_guard = self.web_mode_lock.lock().unwrap();
-        let prev = {
-            let mut guard = self.standalone_web_capture.lock().unwrap();
-            if self.web_screen_mode() != WebScreenMode::FollowIpad {
-                None
+        let (stopped, stopped_independent) = {
+            let _mode_guard = self.web_mode_lock.lock().unwrap();
+            let prev = {
+                let mut guard = self.standalone_web_capture.lock().unwrap();
+                if self.web_screen_mode() != WebScreenMode::FollowIpad {
+                    None
+                } else {
+                    guard.take()
+                }
+            };
+            if let Some(mut cap) = prev {
+                let was_indep = cap.owns_virtual_display;
+                // Shut down the old standalone thread BEFORE bumping `web_source_epoch` so it can never
+                // observe the bumped epoch while exiting (Iter-6 P0-B1).
+                cap.shutdown();
+                self.bump_web_source_epoch();
+                if let Ok(mut lf) = self.last_standalone_web_frame.lock() {
+                    *lf = None;
+                }
+                (true, was_indep)
             } else {
-                guard.take()
+                (false, false)
             }
         };
-        if let Some(mut cap) = prev {
-            // Shut down the old standalone thread BEFORE bumping `web_source_epoch` so it can never
-            // observe the bumped epoch while exiting (Iter-6 P0-B1).
-            cap.shutdown();
-            self.bump_web_source_epoch();
-            if let Ok(mut lf) = self.last_standalone_web_frame.lock() {
-                *lf = None;
-            }
+        // Reset any iPads mirroring `"independent"` strictly OUTSIDE `web_mode_lock` to prevent
+        // same-thread re-entry deadlock (`reset_ipad_sessions_targeting` -> `attach_data_channel_inner`
+        // -> `stop_standalone_web_capture_if_following_ipad`).
+        if stopped_independent {
+            self.on_independent_web_capture_stopped();
+        } else if stopped {
+            self.notify_auto_screenshot_wake();
         }
     }
 
@@ -2555,6 +2650,8 @@ impl SessionRegistry {
             auto_lock_on_disconnect_secs: self.auto_lock_on_disconnect_secs.clone(),
             auto_lock_deadline: self.auto_lock_deadline.clone(),
             host_screen_locked: self.host_screen_locked.clone(),
+            auto_screenshot: self.auto_screenshot.clone(),
+            finished: false,
         })
     }
 

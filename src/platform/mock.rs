@@ -6,7 +6,7 @@ use crate::platform::{
 use crate::protocol::messages::InputEvent;
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -28,6 +28,8 @@ pub const SYNTHETIC_H264_P_FRAME: &[u8] = &[
 
 pub type ReconfigureRecord = (u32, u32, u32, u32, u32, u32);
 pub type DisplayBoundsMap = Arc<Mutex<HashMap<u32, (i32, i32, u32, u32)>>>;
+pub type AdditionalDisplayRecord = (u32, String, i32, i32, u32, u32);
+pub type AdditionalDisplayList = Arc<Mutex<Vec<AdditionalDisplayRecord>>>;
 
 /// Cross-platform mock backend for testing on Linux/CI without macOS frameworks.
 pub struct MockBackend {
@@ -64,6 +66,8 @@ pub struct MockBackend {
     pub secure_desktop_capture: Arc<AtomicBool>,
     pub can_send_sas: Arc<AtomicBool>,
     pub sas_sent_calls: Arc<AtomicUsize>,
+    pub additional_displays: AdditionalDisplayList,
+    pub screenshot_version: Arc<AtomicU64>,
 }
 
 impl Default for MockBackend {
@@ -104,6 +108,8 @@ impl Default for MockBackend {
             secure_desktop_capture: Arc::new(AtomicBool::new(false)),
             can_send_sas: Arc::new(AtomicBool::new(false)),
             sas_sent_calls: Arc::new(AtomicUsize::new(0)),
+            additional_displays: Arc::new(Mutex::new(Vec::new())),
+            screenshot_version: Arc::new(AtomicU64::new(1)),
         }
     }
 }
@@ -191,6 +197,7 @@ struct MockCapture {
     cursor_png: Arc<Mutex<Option<Vec<u8>>>>,
     fail_quality_updates: Arc<AtomicBool>,
     move_cursor_to_display_calls: Arc<AtomicUsize>,
+    screenshot_version: Arc<AtomicU64>,
     tx: FrameSender,
     join: Option<thread::JoinHandle<()>>,
 }
@@ -285,16 +292,8 @@ impl CaptureHandle for MockCapture {
     }
 
     fn save_screenshot_png(&self, dest: &std::path::Path) -> Result<()> {
-        // Valid minimal 1x1 transparent PNG bytes for deterministic offline/CI testing.
-        const MINIMAL_PNG: &[u8] = &[
-            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
-            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
-            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
-            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
-            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-        ];
-        std::fs::write(dest, MINIMAL_PNG)?;
-        Ok(())
+        let ver = self.screenshot_version.load(Ordering::Acquire);
+        write_mock_png(dest, self.display_id, ver)
     }
 
     fn stop(&mut self) {
@@ -315,6 +314,24 @@ impl Drop for MockCapture {
     }
 }
 
+fn write_mock_png(dest: &std::path::Path, display_id: u32, version: u64) -> Result<()> {
+    // Valid minimal 1x1 transparent PNG bytes plus deterministic trailing version marker
+    // so content-change detection tests can deterministically distinguish static vs changed frames.
+    const MINIMAL_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+        0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+        0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+        0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let mut out = Vec::with_capacity(MINIMAL_PNG.len() + 12);
+    out.extend_from_slice(MINIMAL_PNG);
+    out.extend_from_slice(&display_id.to_be_bytes());
+    out.extend_from_slice(&version.to_be_bytes());
+    std::fs::write(dest, &out)?;
+    Ok(())
+}
+
 impl DisplayBackend for MockBackend {
     fn supports_virtual_display(&self) -> bool {
         true
@@ -329,11 +346,39 @@ impl DisplayBackend for MockBackend {
     }
 
     fn display_bounds(&self, display_id: u32) -> Option<(i32, i32, u32, u32)> {
-        self.mock_display_bounds
+        if let Some(b) = self
+            .mock_display_bounds
             .lock()
             .unwrap()
             .get(&display_id)
             .copied()
+        {
+            return Some(b);
+        }
+        self.additional_displays
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(id, _, _, _, _, _)| *id == display_id)
+            .map(|(_, _, x, y, w, h)| (*x, *y, *w, *h))
+    }
+
+    fn list_additional_displays(&self) -> Vec<(u32, String, i32, i32, u32, u32)> {
+        self.additional_displays.lock().unwrap().clone()
+    }
+
+    fn save_display_screenshot_png(
+        &self,
+        display_id: u32,
+        _ffmpeg_path: &str,
+        dest: &std::path::Path,
+    ) -> Result<()> {
+        let target = if display_id == 0 { 1 } else { display_id };
+        if self.display_bounds(target).is_none() {
+            return Err(anyhow!("目标显示器（ID {target}）不存在或已断开"));
+        }
+        let ver = self.screenshot_version.load(Ordering::Acquire);
+        write_mock_png(dest, target, ver)
     }
 
     fn create_standalone_virtual_display(
@@ -538,6 +583,7 @@ impl DisplayBackend for MockBackend {
                 cursor_png: self.cursor_png.clone(),
                 fail_quality_updates: self.fail_quality_updates.clone(),
                 move_cursor_to_display_calls: self.move_cursor_to_display_calls.clone(),
+                screenshot_version: self.screenshot_version.clone(),
                 tx: tx_close,
                 join: Some(join),
             }),

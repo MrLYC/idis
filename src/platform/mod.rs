@@ -603,6 +603,17 @@ pub trait DisplayBackend: Send + Sync {
         Vec::new()
     }
 
+    /// Capture a lossless PNG screenshot of an arbitrary OS display (`display_id == 0` -> primary)
+    /// without requiring an active H.264 streaming session.
+    fn save_display_screenshot_png(
+        &self,
+        _display_id: u32,
+        _ffmpeg_path: &str,
+        _dest: &std::path::Path,
+    ) -> Result<()> {
+        anyhow::bail!("当前平台暂不支持指定屏幕截屏")
+    }
+
     /// Create a zero-encode standalone virtual display (without screen capture or H.264 encoding).
     fn create_standalone_virtual_display(
         &self,

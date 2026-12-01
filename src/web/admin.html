@@ -169,12 +169,23 @@
     background: var(--panel-alt); border: 1px solid var(--border); border-radius: 8px; padding: 14px;
     display: flex; gap: 14px; align-items: flex-start; justify-content: space-between;
   }
-  .conn-meta { flex: 1; min-width: 0; }
-  .conn-meta .label { color: var(--muted); font-size: 12px; margin-bottom: 6px; }
-  .conn-ep {
-    display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 6px 0;
+  .conn-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+  .conn-meta .label { color: var(--muted); font-size: 12px; margin-bottom: 0; }
+  .conn-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
   }
-  .conn-ep code { word-break: break-all; font-size: 13px; padding: 4px 8px; }
+  .conn-title { font-size: 14px; font-weight: 600; color: var(--text); }
+  .conn-subbox {
+    background: rgba(15, 23, 42, 0.35); border: 1px solid var(--border); border-radius: 7px;
+    padding: 8px 10px; display: flex; flex-direction: column; gap: 6px;
+  }
+  .conn-ep {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 2px 0;
+  }
+  .conn-ep code { word-break: break-all; font-size: 12.5px; padding: 4px 8px; user-select: all; }
+  .inline-rename-row { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .inline-rename-row input { padding: 3px 8px; font-size: 12px; min-width: 120px; max-width: 210px; }
+  .inline-rename-row button { padding: 3px 8px; font-size: 12px; }
   .qr-col {
     display: flex; flex-direction: column; align-items: center; gap: 6px; flex: 0 0 156px;
   }
@@ -492,18 +503,22 @@
       <div class="conn-grid">
         <div class="conn-card" id="viewerConnCard">
           <div class="conn-meta">
-            <div class="row" style="justify-content:space-between;margin-bottom:6px">
-              <div class="label" style="margin:0">网页观看口令</div>
-              <span id="viewTokenBadge" class="badge err">未配置</span>
+            <div class="conn-head">
+              <div class="row" style="gap:6px">
+                <span class="conn-title">网页观看口令</span>
+                <span id="viewTokenBadge" class="badge err">未配置</span>
+              </div>
             </div>
-            <div class="row" style="margin:8px 0">
-              <input id="newViewToken" type="text" placeholder="自定义观看口令，至少 4 位" style="min-width:160px;flex:1" onkeydown="if(event.key==='Enter')setViewToken()">
-              <button class="primary" onclick="setViewToken()">保存口令</button>
-              <button class="ok" onclick="rotateViewToken()">随机生成</button>
-              <button class="danger hidden" id="btnDisableViewToken" onclick="confirmDanger(this, '确认关闭观看？', disableViewToken)">关闭观看</button>
+            <div id="viewerLinksBox"></div>
+            <div class="conn-subbox">
+              <div class="row" style="gap:6px">
+                <input id="newViewToken" type="text" placeholder="自定义口令（至少 4 位）" style="min-width:130px;flex:1;padding:5px 8px;font-size:12px" onkeydown="if(event.key==='Enter')setViewToken()">
+                <button class="primary" style="padding:5px 9px;font-size:12px" onclick="setViewToken()">保存口令</button>
+                <button class="ok" style="padding:5px 9px;font-size:12px" onclick="rotateViewToken()">随机生成</button>
+                <button class="danger hidden" id="btnDisableViewToken" style="padding:5px 9px;font-size:12px" onclick="confirmDanger(this, '确认关闭观看？', disableViewToken)">关闭观看</button>
+              </div>
+              <div id="viewTokenMsg" class="msg" style="margin-top:0"></div>
             </div>
-            <div id="viewTokenMsg" class="msg" style="margin-top:4px"></div>
-            <div id="viewerLinksBox" style="margin-top:8px"></div>
           </div>
           <div id="viewerQrSlot" class="qr-col"></div>
         </div>
@@ -528,7 +543,7 @@
       <div class="table-wrap">
         <table>
           <thead>
-            <tr><th>设备</th><th>通道</th><th>地址 / 指纹</th><th>分辨率 / HiDPI</th><th>状态</th><th>在途/丢帧</th><th>空闲</th><th>操作</th></tr>
+            <tr><th>设备</th><th>通道</th><th>地址 / 指纹</th><th>显示屏幕</th><th>分辨率 / HiDPI</th><th>状态</th><th>在途/丢帧</th><th>空闲</th><th>操作</th></tr>
           </thead>
           <tbody id="sessionsBody"></tbody>
         </table>
@@ -557,14 +572,14 @@
       </div>
     </div>
 
-    <div class="card">
+    <div class="card" id="globalConfigCard">
       <h2>
-        <span>安全与策略</span>
+        <span>全局配置</span>
         <span id="hostLockBadge" class="badge warn hidden">主机已锁屏</span>
       </h2>
       <div class="grid">
         <div class="stat">
-          <div class="label">权限与运行模式</div>
+          <div class="label">权限、路径与运行模式</div>
           <div class="row" style="margin-top:10px">
             <span>远程键鼠输入：</span>
             <span id="inputBadge" class="badge ok">仅显示</span>
@@ -589,6 +604,12 @@
             <button onclick="saveFfmpegPath()">保存</button>
           </div>
           <div style="color:var(--muted);font-size:12px;margin-top:4px">Linux / Windows 采集与编码可执行文件路径（留空默认 ffmpeg，新建连接时生效）</div>
+          <div class="row" style="margin-top:10px">
+            <span>截屏保存路径：</span>
+            <input id="globalScreenshotDirInput" type="text" placeholder="留空使用系统默认图片目录" style="width:190px;min-width:120px;flex:1" oninput="onGlobalScreenshotDirInput()" onkeydown="if(event.key==='Enter')saveScreenshotDir()">
+            <button onclick="saveScreenshotDir()">保存</button>
+          </div>
+          <div id="globalScreenshotDirHint" style="color:var(--muted);font-size:12px;margin-top:4px">手势截屏与持续截屏共用此路径，自动按日期创建子目录 idis-YYYY-MM-DD</div>
         </div>
         <div class="stat" id="lockPolicyStat">
           <div class="label">锁屏后策略</div>
@@ -806,8 +827,7 @@
         <div class="sku-row">
           <div class="sku-label">截屏保存路径</div>
           <div class="sku-body">
-            <input id="gestureScreenshotDir" type="text" placeholder="留空使用默认路径，例如 ~/Pictures" style="width:100%;max-width:420px" oninput="onGestureScreenshotDirInput()">
-            <div id="gestureScreenshotDirHint" style="color:var(--muted);font-size:12px">自动按日期创建子目录 idis-YYYY-MM-DD</div>
+            <div id="gestureScreenshotDirHint" style="color:var(--muted);font-size:12px">已统一迁移至「全局配置 → 截屏保存路径」，手势截屏与持续截屏共用同一目录。</div>
           </div>
         </div>
 
@@ -951,6 +971,91 @@
         <div id="vdListBox" style="font-size:12px;color:var(--muted)">暂无临时虚拟屏</div>
         <div id="vdActionMsg" class="msg"></div>
       </div>
+    </div>
+
+    <div class="card" id="autoScreenshotCard">
+      <h2>
+        <span>定时 / 变化持续截屏</span>
+        <span id="autoShotStatusBadge" class="badge info">未运行</span>
+      </h2>
+      <div class="sku-form">
+        <div class="sku-row">
+          <div class="sku-label">目标屏幕</div>
+          <div class="sku-body">
+            <select id="autoShotScreenSel" onchange="onAutoShotFormEdit()" style="min-width:220px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;font-size:13px">
+              <option value="main">电脑主屏幕</option>
+            </select>
+            <div style="color:var(--muted);font-size:12px">支持主机主屏、外接物理显示器、独立虚拟屏、iPad 扩展屏与独立网页副屏；保存位置复用「全局配置 → 截屏保存路径」。</div>
+          </div>
+        </div>
+
+        <div class="sku-row">
+          <div class="sku-label">触发策略</div>
+          <div class="sku-body">
+            <select id="autoShotModeSel" onchange="onAutoShotFormEdit()" style="min-width:260px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;font-size:13px">
+              <option value="on_change">画面变化触发 · 静止即停，关键帧恢复</option>
+              <option value="interval">固定时间间隔 · 持续定时保存</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="sku-row">
+          <div class="sku-label">截屏间隔</div>
+          <div class="sku-body">
+            <div class="row" style="gap:6px;flex-wrap:wrap">
+              <input id="autoShotIntervalInput" type="number" min="1" max="3600" value="5" style="width:82px;min-width:74px" oninput="onAutoShotFormEdit()">
+              <span style="color:var(--muted);font-size:12px">秒</span>
+              <button type="button" class="sku-chip" onclick="setAutoShotInterval(2)">2 秒</button>
+              <button type="button" class="sku-chip" onclick="setAutoShotInterval(5)">5 秒</button>
+              <button type="button" class="sku-chip" onclick="setAutoShotInterval(10)">10 秒</button>
+              <button type="button" class="sku-chip" onclick="setAutoShotInterval(30)">30 秒</button>
+              <button type="button" class="sku-chip" onclick="setAutoShotInterval(60)">60 秒</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="sku-row">
+          <div class="sku-label">自动停止条件</div>
+          <div class="sku-body">
+            <div class="row" style="gap:8px;flex-wrap:wrap;margin-bottom:8px">
+              <span>最长持续：</span>
+              <input id="autoShotDurationInput" type="number" min="0" max="86400" value="0" style="width:86px;min-width:74px" oninput="onAutoShotFormEdit()">
+              <span style="color:var(--muted);font-size:12px">秒（0=不限）</span>
+              <button type="button" class="sku-chip" onclick="setAutoShotDuration(0)">不限</button>
+              <button type="button" class="sku-chip" onclick="setAutoShotDuration(300)">5 分钟</button>
+              <button type="button" class="sku-chip" onclick="setAutoShotDuration(1800)">30 分钟</button>
+              <button type="button" class="sku-chip" onclick="setAutoShotDuration(3600)">1 小时</button>
+            </div>
+            <div class="row" style="gap:12px;flex-wrap:wrap">
+              <span class="row" style="gap:6px">
+                <span>最多张数：</span>
+                <input id="autoShotMaxCountInput" type="number" min="0" max="10000" value="0" style="width:86px;min-width:74px" oninput="onAutoShotFormEdit()">
+                <span style="color:var(--muted);font-size:12px">张（0=不限，上限 10000）</span>
+              </span>
+              <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer">
+                <input id="autoShotStopOnLock" type="checkbox" checked onchange="onAutoShotFormEdit()">
+                <span>主机锁屏时停止</span>
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer">
+                <input id="autoShotStopOnGone" type="checkbox" checked onchange="onAutoShotFormEdit()">
+                <span>目标屏幕销毁/断开时停止</span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="sku-actions">
+          <div style="flex:1;min-width:220px">
+            <div id="autoShotSummary" class="sku-preview">尚未启动持续截屏 · 也可在「iPad 边缘手势」绑定「开关持续截屏」快捷启停</div>
+            <div id="autoShotLastFile" style="color:var(--muted);font-size:12px;margin-top:3px"></div>
+          </div>
+          <span class="row">
+            <button class="ok" id="btnAutoShotStart" onclick="startAutoScreenshot()">开始持续截屏</button>
+            <button class="danger hidden" id="btnAutoShotStop" onclick="stopAutoScreenshot()">停止截屏</button>
+          </span>
+        </div>
+      </div>
+      <div id="autoShotMsg" class="msg"></div>
     </div>
 
     <details class="card" open>
@@ -1246,7 +1351,15 @@ function formatHostForUrl(host) {
   return h.includes(':') && !h.startsWith('[') ? `[${h}]` : h;
 }
 
-function getHostCandidates(conn, preferCurrentHostFirst) {
+function isIpLiteral(host) {
+  const h = String(host || '').trim().replace(/^\[|\]$/g, '');
+  if (!h) return false;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return true;
+  if (h.includes(':')) return true;
+  return false;
+}
+
+function getHostCandidates(conn) {
   const lanIps = Array.isArray(conn && conn.lan_ips) ? conn.lan_ips.filter(Boolean) : [];
   const list = [];
   const seen = new Set();
@@ -1254,7 +1367,7 @@ function getHostCandidates(conn, preferCurrentHostFirst) {
     const clean = String(host || '').trim();
     if (!clean || seen.has(clean)) return;
     seen.add(clean);
-    list.push({ host: clean, label: label || clean });
+    list.push({ host: clean, label: label || clean, isDomain: !isIpLiteral(clean) });
   };
   let curHost = '';
   if (typeof window !== 'undefined' && window.location && window.location.hostname) {
@@ -1262,21 +1375,27 @@ function getHostCandidates(conn, preferCurrentHostFirst) {
     const isLoopback = h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
     if (!isLoopback) curHost = h;
   }
-  if (preferCurrentHostFirst && curHost) {
+  // 1) Always prioritize domain names (e.g., Tailscale MagicDNS / LAN domain) first for both Web & iPad Wi-Fi.
+  if (curHost && !isIpLiteral(curHost)) {
+    pushHost(curHost, `${curHost} · 当前域名`);
+  }
+  // 2) Next, current non-loopback IP (if accessed via IP).
+  if (curHost && isIpLiteral(curHost)) {
     pushHost(curHost, `${curHost} · 当前访问`);
+  }
+  // 3) Remaining detected LAN hosts (any domain entries first, then IPv4s).
+  for (const ip of lanIps) {
+    if (!isIpLiteral(ip)) pushHost(ip, `${ip} · 域名`);
   }
   for (const ip of lanIps) {
     pushHost(ip, ip === curHost ? `${ip} · 当前访问` : ip);
-  }
-  if (!preferCurrentHostFirst && curHost) {
-    pushHost(curHost, `${curHost} · 当前访问`);
   }
   return list;
 }
 
 function resolveSelectedWebViewerUrls(conn) {
   const viewerListening = !!(conn && conn.web_viewer_listening);
-  const candidates = getHostCandidates(conn, true);
+  const candidates = getHostCandidates(conn);
   const rawBaseUrls = [...((conn && conn.web_viewer_urls) || [])];
   const rawTokenUrls = [...((conn && conn.web_viewer_token_urls) || [])];
   let tokenSuffix = '';
@@ -1309,7 +1428,8 @@ async function ensureDynamicQr(text) {
         renderConnectionGuide(
           lastConnData,
           lastAdminState && lastAdminState.settings ? lastAdminState.settings.max_web_viewers : undefined,
-          lastLowPower
+          lastLowPower,
+          true
         );
       }
     }
@@ -1326,7 +1446,8 @@ function onSelectWebHost(host) {
     renderConnectionGuide(
       lastConnData,
       lastAdminState && lastAdminState.settings ? lastAdminState.settings.max_web_viewers : undefined,
-      lastLowPower
+      lastLowPower,
+      true
     );
   }
 }
@@ -1339,7 +1460,8 @@ function onSelectWifiHost(host) {
     renderConnectionGuide(
       lastConnData,
       lastAdminState && lastAdminState.settings ? lastAdminState.settings.max_web_viewers : undefined,
-      lastLowPower
+      lastLowPower,
+      true
     );
   }
 }
@@ -1351,7 +1473,8 @@ function toggleQrViewToken() {
     renderConnectionGuide(
       lastConnData,
       lastAdminState && lastAdminState.settings ? lastAdminState.settings.max_web_viewers : undefined,
-      lastLowPower
+      lastLowPower,
+      true
     );
   }
 }
@@ -1367,7 +1490,45 @@ function fmtIdleCountdown(secs) {
   return `${n}秒`;
 }
 
-function renderConnectionGuide(conn, maxWebViewers, lowPower = lastLowPower) {
+function isConnContainerBusy(container) {
+  if (!container) return false;
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  if (active && active.tagName === 'SELECT' && typeof container.contains === 'function' && container.contains(active)) {
+    return true;
+  }
+  if (typeof window !== 'undefined' && typeof window.getSelection === 'function') {
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed && sel.anchorNode && typeof container.contains === 'function' && container.contains(sel.anchorNode)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function patchConnectionIdleBadges(conn, viewerListening) {
+  const webBadge = typeof document !== 'undefined' && document.querySelector
+    ? document.querySelector('#viewerLinksBox [data-web-idle-badge]')
+    : null;
+  if (webBadge) {
+    const hasIdle = viewerListening && conn.web_viewer_idle_remaining_secs !== null && conn.web_viewer_idle_remaining_secs !== undefined;
+    webBadge.classList.toggle('hidden', !hasIdle);
+    if (hasIdle) {
+      webBadge.textContent = `空闲 ${fmtIdleCountdown(conn.web_viewer_idle_remaining_secs)} 后关闭`;
+    }
+  }
+  const wifiBadge = typeof document !== 'undefined' && document.querySelector
+    ? document.querySelector('#wifiConnCard [data-wifi-idle-badge]')
+    : null;
+  if (wifiBadge) {
+    const hasIdle = !!conn.wifi_enabled && conn.wifi_idle_remaining_secs !== null && conn.wifi_idle_remaining_secs !== undefined;
+    wifiBadge.classList.toggle('hidden', !hasIdle);
+    if (hasIdle) {
+      wifiBadge.textContent = `空闲 ${fmtIdleCountdown(conn.wifi_idle_remaining_secs)} 后关闭`;
+    }
+  }
+}
+
+function renderConnectionGuide(conn, maxWebViewers, lowPower = lastLowPower, force = false) {
   if (!conn) return;
   lastConnData = conn;
   const webViewDisabled = (maxWebViewers === 0);
@@ -1393,8 +1554,8 @@ function renderConnectionGuide(conn, maxWebViewers, lowPower = lastLowPower) {
     ensureDynamicQr(webQrTarget);
   }
 
-  // Resolve selected iPad Wi-Fi host & endpoint
-  const wifiCandidates = getHostCandidates(conn, false);
+  // Resolve selected iPad Wi-Fi host & endpoint (same domain-first priority as Web Viewer)
+  const wifiCandidates = getHostCandidates(conn);
   const rawWifiEps = conn.wifi_endpoints || [];
   let wifiTelPort = '';
   if (rawWifiEps.length > 0) {
@@ -1425,15 +1586,30 @@ function renderConnectionGuide(conn, maxWebViewers, lowPower = lastLowPower) {
     }
   }
 
+  // Exclude per-second ticking countdown values from `sig` so `<select>` dropdowns and selectable
+  // URLs are NEVER wiped on 2s polls — patch `[data-web-idle-badge]` / `[data-wifi-idle-badge]` in-place!
+  const hasWebIdle = viewerListening && conn.web_viewer_idle_remaining_secs !== null && conn.web_viewer_idle_remaining_secs !== undefined;
+  const hasWifiIdle = !!conn.wifi_enabled && conn.wifi_idle_remaining_secs !== null && conn.wifi_idle_remaining_secs !== undefined;
   const sig = JSON.stringify([
     conn.lan_ips, conn.wifi_enabled, conn.wifi_endpoints, conn.wifi_data_port,
     conn.web_bind, conn.web_localhost_only, conn.web_viewer_bind, conn.web_viewer_port,
     viewerListening, conn.web_viewer_urls, conn.web_viewer_token_urls,
-    conn.port_idle_close_secs, conn.wifi_idle_remaining_secs, conn.web_viewer_idle_remaining_secs,
+    conn.port_idle_close_secs, hasWifiIdle, hasWebIdle,
     qrIncludeViewToken, webViewDisabled, effLowPower,
     webSel.activeHost, !!activeWebQrSvg, activeWifiHost, !!activeWifiQrSvg,
   ]);
-  if (sig === lastConnSig) return;
+  if (!force && sig === lastConnSig) {
+    patchConnectionIdleBadges(conn, viewerListening);
+    return;
+  }
+
+  const linksBox = document.getElementById('viewerLinksBox');
+  const qrSlot = document.getElementById('viewerQrSlot');
+  const wifiCard = document.getElementById('wifiConnCard');
+  if (!force && (isConnContainerBusy(linksBox) || isConnContainerBusy(wifiCard))) {
+    patchConnectionIdleBadges(conn, viewerListening);
+    return;
+  }
   lastConnSig = sig;
 
   const ipSummary = document.getElementById('lanIpsSummary');
@@ -1441,36 +1617,36 @@ function renderConnectionGuide(conn, maxWebViewers, lowPower = lastLowPower) {
     ? ('本机局域网 IP：' + conn.lan_ips.join(' / '))
     : '未检测到局域网 IPv4（仅本机/USB）';
 
-  const linksBox = document.getElementById('viewerLinksBox');
-  const qrSlot = document.getElementById('viewerQrSlot');
   if (linksBox) {
-    const viewerIdleBadge = (viewerListening && conn.web_viewer_idle_remaining_secs !== null && conn.web_viewer_idle_remaining_secs !== undefined)
-      ? `<span class="badge info" title="当前无网页观众，超过设定空闲时间将自动关闭端口">空闲 ${esc(fmtIdleCountdown(conn.web_viewer_idle_remaining_secs))} 后关闭</span>`
-      : '';
+    const viewerIdleBadge = hasWebIdle
+      ? `<span class="badge info" data-web-idle-badge title="当前无网页观众，超过设定空闲时间将自动关闭端口">空闲 ${esc(fmtIdleCountdown(conn.web_viewer_idle_remaining_secs))} 后关闭</span>`
+      : '<span class="badge info hidden" data-web-idle-badge></span>';
+    const portBindTxt = conn.web_viewer_bind || ('0.0.0.0:' + (conn.web_viewer_port || ''));
     const portBanner = viewerListening
-      ? `<div class="row" style="margin-bottom:8px;font-size:12px;gap:6px;flex-wrap:wrap">
-           <span class="badge ok">扩展屏端口已开启</span>
-           <code style="font-size:12px">${esc(conn.web_viewer_bind || ('0.0.0.0:' + (conn.web_viewer_port || '')))}</code>
-           ${viewerIdleBadge}
+      ? `<div class="row" style="justify-content:space-between;margin-bottom:6px;font-size:12px;gap:6px;flex-wrap:wrap">
+           <div class="row" style="gap:6px;flex-wrap:wrap">
+             <span class="badge ok" title="与管理端 ${esc(conn.web_bind || '127.0.0.1:8787')} 严格端口隔离">扩展屏端口已开启</span>
+             <code style="font-size:12px" title="与管理端 ${esc(conn.web_bind || '127.0.0.1:8787')} 端口隔离">${esc(portBindTxt)}</code>
+             ${viewerIdleBadge}
+           </div>
            <button class="danger" style="padding:3px 9px;font-size:12px" onclick="closeWebViewerPort()">关闭端口</button>
-           <span style="color:var(--muted)">与管理端 <code>${esc(conn.web_bind || '127.0.0.1:8787')}</code> 端口隔离</span>
          </div>`
-      : `<div class="row" style="margin-bottom:8px;font-size:12px;gap:6px;flex-wrap:wrap">
-           <span class="badge warn">扩展屏端口已关闭</span>
-           <span style="color:var(--muted)">管理端仅监听 <code>${esc(conn.web_bind || '127.0.0.1:8787')}</code>；开启网页观看并配置口令后将自动开启 <code>0.0.0.0</code> 随机端口</span>
+      : `<div class="row" style="margin-bottom:6px;font-size:12px;gap:6px;flex-wrap:wrap">
+           <span class="badge warn" title="管理端仅监听 ${esc(conn.web_bind || '127.0.0.1:8787')}">扩展屏端口已关闭</span>
+           <span style="color:var(--muted)">设置口令或点击右侧「一键生成」后自动开启</span>
          </div>`;
     const webCapWarn = webViewDisabled
       ? (effLowPower
-        ? `<div style="background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.35);border-radius:8px;padding:8px 10px;margin-bottom:8px;font-size:12px;color:var(--warn)">
-             当前处于低电量模式，网页观看已自动暂停，独立观看端口已关闭（退出低电量模式后将自动恢复）。
+        ? `<div style="background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.35);border-radius:8px;padding:7px 10px;margin-bottom:6px;font-size:12px;color:var(--warn)">
+             当前处于低电量模式，网页观看已暂停（退出低电量模式后自动恢复）。
            </div>`
-        : `<div style="background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.35);border-radius:8px;padding:8px 10px;margin-bottom:8px;font-size:12px;color:var(--warn);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
-             <span>当前网页观看上限为 0（已关闭网页副屏及随机端口）。</span>
-             <button class="ok" style="padding:4px 10px;font-size:12px" onclick="enableWebViewingQuick()">一键允许观看（上限设为 1）</button>
+        : `<div style="background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.35);border-radius:8px;padding:7px 10px;margin-bottom:6px;font-size:12px;color:var(--warn);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+             <span>网页观看上限为 0（已暂停对外端口）。</span>
+             <button class="ok" style="padding:4px 10px;font-size:12px" onclick="enableWebViewingQuick()">一键允许观看</button>
            </div>`)
       : '';
     const webHostPicker = (viewerListening && webSel.candidates.length > 1)
-      ? `<div class="row" style="margin-bottom:6px;gap:6px;font-size:12px">
+      ? `<div class="row" style="margin-bottom:4px;gap:6px;font-size:12px">
            <span style="color:var(--muted)">显示地址：</span>
            <select id="webHostSelect" onchange="onSelectWebHost(this.value)" style="padding:4px 8px;font-size:12px">
              ${webSel.candidates.map(c => `<option value="${esc(c.host)}"${c.host === webSel.activeHost ? ' selected' : ''}>${esc(c.label)}</option>`).join('')}
@@ -1481,36 +1657,27 @@ function renderConnectionGuide(conn, maxWebViewers, lowPower = lastLowPower) {
       linksBox.innerHTML = `
         ${portBanner}
         ${webCapWarn}
-        <div class="label" style="margin-bottom:4px">直达观看链接（扫码或打开即免密观看）：</div>
         ${webHostPicker}
         <div class="conn-ep">
           <code>${esc(webSel.tokenUrl)}</code>
-          <button class="ok" data-copy="${esc(webSel.tokenUrl)}" onclick="copyText(this.dataset.copy)">复制链接</button>
-          <a class="btn-link" href="${esc(webSel.tokenUrl)}" target="_blank" rel="noopener">打开</a>
+          <button class="ok" style="padding:4px 9px;font-size:12px" data-copy="${esc(webSel.tokenUrl)}" onclick="copyText(this.dataset.copy)">复制链接</button>
+          <a class="btn-link" style="padding:4px 9px;font-size:12px" href="${esc(webSel.tokenUrl)}" target="_blank" rel="noopener">打开</a>
         </div>
       `;
     } else if (viewerListening && webSel.baseUrl) {
       linksBox.innerHTML = `
         ${portBanner}
         ${webCapWarn}
-        <div style="color:var(--muted);font-size:12px;margin-bottom:6px">
-          尚未配置观看口令。请在上方输入自定义口令或点击「随机生成」，自动生成 <code>/view?token=xxx</code> 直达链接与观看二维码。
-        </div>
         ${webHostPicker}
         <div class="conn-ep">
           <code style="color:var(--muted)">${esc(webSel.baseUrl)}</code>
-          <button data-copy="${esc(webSel.baseUrl)}" onclick="copyText(this.dataset.copy)">复制</button>
+          <button style="padding:4px 9px;font-size:12px" data-copy="${esc(webSel.baseUrl)}" onclick="copyText(this.dataset.copy)">复制</button>
         </div>
       `;
     } else {
       linksBox.innerHTML = `
         ${portBanner}
         ${webCapWarn}
-        <div style="color:var(--muted);font-size:12px;margin-bottom:6px">
-          ${webViewDisabled
-            ? '开启网页副屏并配置观看口令后，将自动在 <code>0.0.0.0</code> 上开启随机端口并生成局域网直达链接与二维码。'
-            : '尚未配置观看口令。请在上方输入自定义口令或点击「随机生成」，自动开启 <code>0.0.0.0</code> 随机观看端口并生成 <code>/view?token=xxx</code> 链接与二维码。'}
-        </div>
       `;
     }
   }
@@ -1541,15 +1708,14 @@ function renderConnectionGuide(conn, maxWebViewers, lowPower = lastLowPower) {
     }
   }
 
-  // Card 2: iPad Wi-Fi manual IP:port + selectable IP + matching QR + dynamic port switch
-  const wifiCard = document.getElementById('wifiConnCard');
+  // Card 2: iPad Wi-Fi manual IP:port + selectable domain/IP + matching QR (symmetric with Web card)
   if (wifiCard) {
     if (conn.wifi_enabled) {
-      const wifiIdleBadge = (conn.wifi_idle_remaining_secs !== null && conn.wifi_idle_remaining_secs !== undefined)
-        ? `<span class="badge info" title="当前无 Wi-Fi iPad 连接，超过设定空闲时间将自动关闭端口">空闲 ${esc(fmtIdleCountdown(conn.wifi_idle_remaining_secs))} 后关闭</span>`
-        : '';
+      const wifiIdleBadge = hasWifiIdle
+        ? `<span class="badge info" data-wifi-idle-badge title="当前无 Wi-Fi iPad 连接，超过设定空闲时间将自动关闭端口">空闲 ${esc(fmtIdleCountdown(conn.wifi_idle_remaining_secs))} 后关闭</span>`
+        : '<span class="badge info hidden" data-wifi-idle-badge></span>';
       const wifiHostPicker = wifiCandidates.length > 1
-        ? `<div class="row" style="margin-bottom:6px;gap:6px;font-size:12px">
+        ? `<div class="row" style="margin-bottom:4px;gap:6px;font-size:12px">
              <span style="color:var(--muted)">显示地址：</span>
              <select id="wifiHostSelect" onchange="onSelectWifiHost(this.value)" style="padding:4px 8px;font-size:12px">
                ${wifiCandidates.map(c => `<option value="${esc(c.host)}"${c.host === activeWifiHost ? ' selected' : ''}>${esc(c.label)}</option>`).join('')}
@@ -1558,12 +1724,12 @@ function renderConnectionGuide(conn, maxWebViewers, lowPower = lastLowPower) {
         : '';
       const wifiQrHtml = activeWifiQrSvg
         ? `<div class="qr-col"><div class="qr-box" title="iPad Wi-Fi 连接地址二维码">${activeWifiQrSvg}</div><div class="qr-caption">iPad Wi-Fi 连接码</div></div>`
-        : (selectedWifiEp ? `<div class="qr-col"><div class="qr-box empty"><span>生成二维码中...</span></div></div>` : '');
+        : (selectedWifiEp ? `<div class="qr-col"><div class="qr-box empty"><span>正在生成对应地址二维码...</span></div></div>` : '');
       wifiCard.innerHTML = `
         <div class="conn-meta">
-          <div class="row" style="justify-content:space-between;margin-bottom:6px;flex-wrap:wrap;gap:6px">
-            <div class="row" style="gap:6px">
-              <div class="label" style="margin:0">iPad Wi-Fi 接入端口</div>
+          <div class="conn-head">
+            <div class="row" style="gap:6px;flex-wrap:wrap">
+              <span class="conn-title">iPad Wi-Fi 接入端口</span>
               <span class="badge ok">端口已开启</span>
               ${wifiIdleBadge}
             </div>
@@ -1573,11 +1739,11 @@ function renderConnectionGuide(conn, maxWebViewers, lowPower = lastLowPower) {
           ${selectedWifiEp ? `
             <div class="conn-ep">
               <code>${esc(selectedWifiEp)}</code>
-              <button data-copy="${esc(selectedWifiEp)}" onclick="copyText(this.dataset.copy)">复制</button>
+              <button class="ok" style="padding:4px 9px;font-size:12px" data-copy="${esc(selectedWifiEp)}" onclick="copyText(this.dataset.copy)">复制地址</button>
             </div>
           ` : ''}
-          <div style="color:var(--muted);font-size:12px;margin-top:6px">
-            在兼容客户端中选择 Bonjour 主机，或手动填入上方 <code>IP:端口</code>（数据端口 <code>${conn.wifi_data_port || '-'}</code> 握手后自动下发）。
+          <div style="color:var(--muted);font-size:12px">
+            在兼容客户端中选择 Bonjour 主机或填入上方地址（数据端口 <code>${conn.wifi_data_port || '-'}</code> 自动下发）。
           </div>
         </div>
         ${wifiQrHtml}
@@ -1585,15 +1751,21 @@ function renderConnectionGuide(conn, maxWebViewers, lowPower = lastLowPower) {
     } else {
       wifiCard.innerHTML = `
         <div class="conn-meta">
-          <div class="row" style="justify-content:space-between;margin-bottom:6px;flex-wrap:wrap;gap:6px">
-            <div class="row" style="gap:6px">
-              <div class="label" style="margin:0">iPad Wi-Fi 接入端口</div>
+          <div class="conn-head">
+            <div class="row" style="gap:6px;flex-wrap:wrap">
+              <span class="conn-title">iPad Wi-Fi 接入端口</span>
               <span class="badge warn">端口已关闭</span>
             </div>
             <button class="ok" style="padding:4px 10px;font-size:12px" onclick="toggleWifiPort(true)">开启 Wi-Fi 端口</button>
           </div>
           <div style="color:var(--muted);font-size:12px">
-            当前仅使用 USB 数据线连接，局域网 Wi-Fi 端口未监听。点击「开启 Wi-Fi 端口」即可动态开启并生成二维码（超时空闲将自动关闭）。
+            当前仅使用 USB 数据线连接；开启后支持局域网 Wi-Fi 接入并自动生成连接二维码（超时空闲将自动关闭）。
+          </div>
+        </div>
+        <div class="qr-col">
+          <div class="qr-box empty">
+            <span>开启 Wi-Fi 端口后<br>生成局域网连接二维码</span>
+            <button class="ok" style="font-size:12px;padding:5px 10px" onclick="toggleWifiPort(true)">一键生成</button>
           </div>
         </div>
       `;
@@ -1702,17 +1874,28 @@ async function refreshAdmin() {
     pendingByAddr.set(p.addr, p);
   }
   lastSessions = d.sessions || [];
+  const ipadSupportsVd = !d.host.capabilities || d.host.capabilities.virtual_display !== false;
+  const ipadSupportsWebIndep = !!d.host.supports_independent_web_screen;
+  const allScreensForIpad = Array.isArray(d.screens) ? d.screens : [];
   const sb = document.getElementById('sessionsBody');
-  const sessionsSig = JSON.stringify((d.sessions || []).map(s => {
-    const p = !s.authorized ? pendingByAddr.get(s.key) : null;
-    return [s.id, s.key, s.name, s.model, s.transport, s.fingerprint, s.authorized, s.awaiting_confirm, s.streaming, s.stream_paused,
-      s.logical_width, s.logical_height, s.width, s.height, s.hidpi, s.is_pixel_exact,
-      s.in_flight, s.max_in_flight, s.dropped_frames, s.auto_max_in_flight,
-      s.frames_sent, s.actual_fps, s.actual_bitrate_kbps, s.capture_backend,
-      s.abr && s.abr.enabled, s.abr && s.abr.tier, s.abr && s.abr.scale_pct, s.abr && s.abr.target_bitrate_mbps, s.abr && s.abr.rtt_ms, s.abr && s.abr.unfocused_fps_halved, s.abr && s.abr.target_fps,
-      p && p.id, p && p.fingerprint];
-  }));
-  if (sessionsSig !== lastSessionsSig && !sb.querySelector('[data-armed="1"]')) {
+  const sessionsSig = JSON.stringify([
+    (d.sessions || []).map(s => {
+      const p = !s.authorized ? pendingByAddr.get(s.key) : null;
+      return [s.id, s.key, s.name, s.model, s.transport, s.fingerprint, s.authorized, s.awaiting_confirm, s.streaming, s.stream_paused,
+        s.target_screen || '', s.screen_label || '',
+        s.logical_width, s.logical_height, s.width, s.height, s.hidpi, s.is_pixel_exact,
+        s.in_flight, s.max_in_flight, s.dropped_frames, s.auto_max_in_flight,
+        s.frames_sent, s.actual_fps, s.actual_bitrate_kbps, s.capture_backend,
+        s.abr && s.abr.enabled, s.abr && s.abr.tier, s.abr && s.abr.scale_pct, s.abr && s.abr.target_bitrate_mbps, s.abr && s.abr.rtt_ms, s.abr && s.abr.unfocused_fps_halved, s.abr && s.abr.target_fps,
+        p && p.id, p && p.fingerprint];
+    }),
+    allScreensForIpad.map(sc => [sc.id, sc.kind, sc.name, sc.width, sc.height, sc.display_id]),
+    ipadSupportsVd,
+    ipadSupportsWebIndep,
+  ]);
+  const sessSelectFocused = sb && typeof sb.contains === 'function' && sb.contains(document.activeElement)
+    && document.activeElement && document.activeElement.tagName === 'SELECT';
+  if (sessionsSig !== lastSessionsSig && !sb.querySelector('[data-armed="1"]') && !sessSelectFocused) {
     lastSessionsSig = sessionsSig;
     sb.innerHTML = d.sessions.length ? d.sessions.map(s => {
       const p = !s.authorized ? pendingByAddr.get(s.key) : null;
@@ -1727,6 +1910,18 @@ async function refreshAdmin() {
             : (s.awaiting_confirm || p
                 ? '<span class="badge warn">待审批</span>'
                 : '<span class="badge warn">等待握手</span>'));
+      const screenCell = s.authorized
+        ? (() => {
+            const opts = buildIpadScreenOptions(allScreensForIpad, s, ipadSupportsVd);
+            const curVal = s.target_screen || '';
+            const hasCur = opts.some(o => o.value === curVal);
+            const fullOpts = hasCur ? opts : [...opts, { value: curVal, label: s.screen_label || curVal }];
+            const optsHtml = fullOpts.map(o =>
+              `<option value="${esc(o.value)}"${o.value === curVal ? ' selected' : ''}>${esc(o.label)}</option>`
+            ).join('');
+            return `<select class="session-screen-select" data-key="${esc(s.key)}" style="max-width:190px;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-size:12px">${optsHtml}</select>`;
+          })()
+        : '<span style="color:var(--muted);font-size:12px">-</span>';
       const actionBtns = p
         ? `<div class="row">
              <button class="ok btn-decide-pending" data-id="${p.id}" data-decision="allow_and_trust">允许并信任</button>
@@ -1738,6 +1933,7 @@ async function refreshAdmin() {
         <td><strong>${esc(dispName)}</strong><div style="color:var(--muted);font-size:11px">${esc(dispModel)}</div></td>
         <td><span class="badge info">${esc(s.transport.toUpperCase())}</span></td>
         <td><code>${esc(s.key)}</code><div style="color:var(--muted);font-size:11px">${esc(s.fingerprint || (p && p.fingerprint) || '-')}</div></td>
+        <td>${screenCell}</td>
         <td>
           ${s.logical_width ? `${s.logical_width}×${s.logical_height}` : (s.width ? `${s.width}×${s.height}` : '-')}
           ${s.logical_width ? `<span class="badge ${s.hidpi >= 2 ? 'ok' : 'info'}" style="margin-left:4px">${s.hidpi >= 2 ? '2x HiDPI' : '1x'}</span>` : ''}
@@ -1765,7 +1961,13 @@ async function refreshAdmin() {
         <td>${actionBtns}</td>
       </tr>
     `;
-    }).join('') : '<tr><td colspan="8" style="color:var(--muted)">暂无活跃远程设备</td></tr>';
+    }).join('') : '<tr><td colspan="9" style="color:var(--muted)">暂无活跃远程设备</td></tr>';
+    sb.querySelectorAll('.session-screen-select').forEach(sel => {
+      sel.addEventListener('change', () => {
+        try { sel.blur(); } catch (_) {}
+        setIpadSessionScreen(sel.dataset.key, sel.value);
+      });
+    });
     sb.querySelectorAll('.btn-disconnect-session').forEach(btn => {
       btn.addEventListener('click', () => disconnectSession(btn.dataset.key));
     });
@@ -1869,6 +2071,15 @@ async function refreshAdmin() {
   if (ffmpegInp && document.activeElement !== ffmpegInp && d.settings.ffmpeg_path !== undefined) {
     ffmpegInp.value = d.settings.ffmpeg_path === 'ffmpeg' ? '' : d.settings.ffmpeg_path;
   }
+  const shotDirInp = document.getElementById('globalScreenshotDirInput');
+  lastDefaultScreenshotDir = (d.settings && d.settings.default_screenshot_dir) || '';
+  if (d.settings.screenshot_dir !== undefined) {
+    lastSavedScreenshotDir = String(d.settings.screenshot_dir || '').trim();
+    if (shotDirInp && !globalScreenshotDirDirty && document.activeElement !== shotDirInp) {
+      shotDirInp.value = d.settings.screenshot_dir || '';
+    }
+  }
+  updateGlobalScreenshotDirHint();
   const lockIpadSel = document.getElementById('lockActionIpadSel');
   if (lockIpadSel && d.settings.lock_action_ipad && document.activeElement !== lockIpadSel) {
     lockIpadSel.value = d.settings.lock_action_ipad;
@@ -1988,6 +2199,7 @@ async function refreshAdmin() {
   // Viewers & LAN P2P relay summary
   syncGesturesFromServer(d);
   renderVirtualDisplays(d);
+  renderAutoScreenshot(d);
   const p2pInfo = d.web_p2p || {};
   const p2pBadge = document.getElementById('p2pSummaryBadge');
   if (p2pBadge) {
@@ -2094,7 +2306,7 @@ async function refreshAdmin() {
       ...(d.builtin_presets || []).filter(p => !customNames.has(p.name)).map(p => ({ ...p, _custom: false })),
     ];
     const presetsSig = JSON.stringify([d.active_preset || '', mergedPresets]);
-    if (presetsSig !== lastPresetsSig && !pGrid.querySelector('[data-armed="1"]')) {
+    if (presetsSig !== lastPresetsSig && !pGrid.querySelector('[data-armed="1"]') && !pGrid.querySelector('[data-preset-rename-input="1"]')) {
       lastPresetsSig = presetsSig;
       pGrid.innerHTML = mergedPresets.map(p => {
         const isActive = d.active_preset === p.name;
@@ -2108,10 +2320,10 @@ async function refreshAdmin() {
           isActive ? '<span class="badge ok">已生效</span>' : '',
         ].filter(Boolean).join(' ');
         return `
-          <div class="stat" style="display:flex;flex-direction:column;justify-content:space-between;gap:8px;${isActive ? 'border-color:var(--ok)' : ''}">
+          <div class="stat" data-preset-card="${esc(p.name)}" style="display:flex;flex-direction:column;justify-content:space-between;gap:8px;${isActive ? 'border-color:var(--ok)' : ''}">
             <div>
               <div class="row" style="justify-content:space-between;gap:6px">
-                <strong>${esc(p.name)}</strong>
+                <strong class="preset-name-slot">${esc(p.name)}</strong>
                 <span class="row" style="gap:4px">${tags}</span>
               </div>
               <div style="color:var(--muted);font-size:12px;margin-top:6px;line-height:1.5">
@@ -2120,6 +2332,7 @@ async function refreshAdmin() {
             </div>
             <div class="row" style="justify-content:flex-end;gap:6px">
               <button class="${isActive ? 'ok' : 'primary'} btn-apply-preset" data-name="${esc(p.name)}">应用</button>
+              ${p._custom ? `<button class="btn-rename-preset" data-name="${esc(p.name)}">改名</button>` : ''}
               ${p._custom ? `<button class="btn-update-preset" data-name="${esc(p.name)}">覆盖更新</button>` : ''}
               ${p._custom ? `<button class="danger btn-delete-preset" data-name="${esc(p.name)}">删除</button>` : ''}
             </div>
@@ -2128,6 +2341,9 @@ async function refreshAdmin() {
       }).join('');
       pGrid.querySelectorAll('.btn-apply-preset').forEach(btn => {
         btn.addEventListener('click', () => applyConfigPreset(btn.dataset.name));
+      });
+      pGrid.querySelectorAll('.btn-rename-preset').forEach(btn => {
+        btn.addEventListener('click', () => startRenamePreset(btn));
       });
       pGrid.querySelectorAll('.btn-update-preset').forEach(btn => {
         btn.addEventListener('click', () => savePresetByName(btn.dataset.name, true));
@@ -2240,38 +2456,47 @@ async function refreshAdmin() {
     Math.floor(nowSec / 60),
     d.settings.trust_ttl_hours,
     d.trusted_devices.map(t => [
-      t.fingerprint, t.name, t.model, t.expires_at, t.last_seen_at, !!t.auto_web_control,
+      t.fingerprint, t.name, t.model, t.expires_at, t.last_seen_at,
+      !!(t.is_web ?? (String(t.model || '').toLowerCase() === 'web browser')),
+      !!t.auto_web_control,
       t.width, t.height, t.fps, t.bitrate_mbps, t.hidpi, t.max_pixel_edge, t.adaptive_quality,
     ]),
   ]);
-  if (trustedSig !== lastTrustedSig && !tb.querySelector('[data-armed="1"]')) {
+  if (trustedSig !== lastTrustedSig && !tb.querySelector('[data-armed="1"]') && !tb.querySelector('[data-trusted-rename-input="1"]')) {
     lastTrustedSig = trustedSig;
     tb.innerHTML = d.trusted_devices.length ? d.trusted_devices.map(t => {
       const prefTxt = formatDevPrefs(t);
-      const isAutoCtrl = !!t.auto_web_control;
+      const isWeb = t.is_web === true || String(t.model || '').toLowerCase() === 'web browser';
+      const isAutoCtrl = isWeb && !!t.auto_web_control;
       const autoCtrlBadge = isAutoCtrl
         ? '<span class="badge ok" title="网页连接时自动授予主控权，且可在观看页自由开关控制权">固定主控</span> '
         : '';
       const prefCell = prefTxt
         ? `${autoCtrlBadge}<span class="badge warn" title="连接时会优先套用该设备的独立偏好">${esc(prefTxt)}</span>`
         : (autoCtrlBadge || '<span style="color:var(--muted);font-size:12px">跟随全局</span>');
-      const autoCtrlBtn = `<button class="${isAutoCtrl ? 'ok' : ''} btn-toggle-auto-ctrl" data-fp="${esc(t.fingerprint)}" data-enable="${isAutoCtrl ? '0' : '1'}" title="开启后该授信网页设备连接即自动获得主控，并可在观看页面开关控制权">${isAutoCtrl ? '固定主控: 开' : '设为固定主控'}</button> `;
+      const autoCtrlBtn = isWeb
+        ? `<button class="${isAutoCtrl ? 'ok' : ''} btn-toggle-auto-ctrl" data-fp="${esc(t.fingerprint)}" data-enable="${isAutoCtrl ? '0' : '1'}" title="开启后该授信网页设备连接即自动获得主控，并可在观看页面开关控制权">${isAutoCtrl ? '固定主控: 开' : '设为固定主控'}</button> `
+        : '';
       const clearBtn = prefTxt
         ? `<button class="btn-clear-dev-prefs" data-fp="${esc(t.fingerprint)}">清除偏好</button> `
         : '';
+      const renameBtn = `<button class="btn-rename-trusted" data-fp="${esc(t.fingerprint)}" data-name="${esc(t.name)}">改名</button> `;
       return `
-      <tr>
+      <tr data-trusted-fp="${esc(t.fingerprint)}">
         <td><code>${esc(t.fingerprint)}</code></td>
-        <td>${esc(t.name)}</td>
+        <td class="trusted-name-cell">${esc(t.name)}</td>
         <td>${esc(t.model)}</td>
         <td>${formatTrustExpiry(t)}</td>
         <td>${prefCell}</td>
-        <td>${autoCtrlBtn}${clearBtn}<button class="danger btn-revoke-trusted" data-fp="${esc(t.fingerprint)}">撤销</button></td>
+        <td>${autoCtrlBtn}${renameBtn}${clearBtn}<button class="danger btn-revoke-trusted" data-fp="${esc(t.fingerprint)}">撤销</button></td>
       </tr>
     `;
     }).join('') : '<tr><td colspan="6" style="color:var(--muted)">暂无受信设备</td></tr>';
     tb.querySelectorAll('.btn-toggle-auto-ctrl').forEach(btn => {
       btn.addEventListener('click', () => toggleTrustedAutoControl(btn.dataset.fp || null, btn.dataset.enable === '1'));
+    });
+    tb.querySelectorAll('.btn-rename-trusted').forEach(btn => {
+      btn.addEventListener('click', () => startRenameTrustedDevice(btn));
     });
     tb.querySelectorAll('.btn-clear-dev-prefs').forEach(btn => {
       btn.addEventListener('click', () => clearTrustedPrefs(btn.dataset.fp || null));
@@ -2428,7 +2653,9 @@ function buildCliCommand(d) {
   if (c.web_hidpi >= 2 || (showAll && c.web_hidpi)) pushFlag('--web-hidpi', c.web_hidpi >= 2 ? 2 : 1);
   if (c.web_max_pixel_edge > 0) pushFlag('--web-max-pixel-edge', c.web_max_pixel_edge);
 
-  if (c.ffmpeg_path && (showAll || c.ffmpeg_path !== 'ffmpeg')) pushFlag('--ffmpeg-path', c.ffmpeg_path);
+  const effFfmpeg = (s.ffmpeg_path && s.ffmpeg_path !== 'ffmpeg') ? s.ffmpeg_path : c.ffmpeg_path;
+  if (effFfmpeg && (showAll || effFfmpeg !== 'ffmpeg')) pushFlag('--ffmpeg-path', effFfmpeg);
+  if (s.screenshot_dir) pushFlag('--screenshot-dir', s.screenshot_dir);
   if (c.use_system_proxy) pushFlag('--use-system-proxy');
   if (c.all_intra) pushFlag('--all-intra');
   if (c.qr) pushFlag('--qr');
@@ -2618,6 +2845,52 @@ async function saveFfmpegPath() {
   refreshAdmin();
 }
 
+let globalScreenshotDirDirty = false;
+let lastSavedScreenshotDir = '';
+
+function onGlobalScreenshotDirInput() {
+  const inp = document.getElementById('globalScreenshotDirInput');
+  globalScreenshotDirDirty = inp ? (inp.value.trim() !== lastSavedScreenshotDir) : false;
+  updateGlobalScreenshotDirHint();
+}
+
+function formatDatedScreenshotPath(rawBase) {
+  const base = (rawBase || '').trim() || lastDefaultScreenshotDir || '~/Pictures';
+  const cleanBase = base.replace(/[\\/]+$/, '');
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const day = String(now.getDate()).padStart(2, '0');
+  return `${cleanBase}/idis-${y}-${m}-${day}/`;
+}
+
+function updateGlobalScreenshotDirHint() {
+  const inp = document.getElementById('globalScreenshotDirInput');
+  const hint = document.getElementById('globalScreenshotDirHint');
+  if (inp && lastDefaultScreenshotDir) {
+    inp.placeholder = `留空默认：${lastDefaultScreenshotDir}`;
+  }
+  const dated = formatDatedScreenshotPath(inp ? inp.value : '');
+  if (hint) {
+    hint.textContent = `手势截屏与持续截屏共用此目录，将按日期保存至：${dated}`;
+  }
+  const gHint = document.getElementById('gestureScreenshotDirHint');
+  if (gHint) {
+    gHint.textContent = `已统一迁移至「全局配置 → 截屏保存路径」（当前：${dated}）`;
+  }
+}
+
+async function saveScreenshotDir() {
+  const inp = document.getElementById('globalScreenshotDirInput');
+  if (!inp) return;
+  const val = inp.value.trim();
+  const r = await api('/api/admin/settings', { method: 'POST', body: JSON.stringify({ screenshot_dir: val }) });
+  if (!r.ok) { showToast((r.data && r.data.error) || '保存截屏路径失败', 'err'); return; }
+  globalScreenshotDirDirty = false;
+  showToast(val ? `全局截屏路径已保存：${val}` : '全局截屏路径已恢复系统默认目录', 'ok');
+  refreshAdmin();
+}
+
 async function saveLockActions() {
   const ipadSel = document.getElementById('lockActionIpadSel');
   const webSel = document.getElementById('lockActionWebSel');
@@ -2732,6 +3005,106 @@ async function deleteConfigPreset(name) {
   if (!configDirty) configLoadedOnce = false;
   showToast(`已删除预设「${name}」`, 'ok');
   refreshAdmin();
+}
+
+function mountInlineRename(slot, { oldName, inputAttr, maxLen = 64, onCancel, onSubmit }) {
+  if (!slot) return;
+  if (slot.querySelector && slot.querySelector(`[${inputAttr}="1"]`)) return;
+  // Close any other open inline editor of the same type so saving one row never leaves another
+  // row's polling guard blocking the table refresh.
+  if (typeof document !== 'undefined' && document.querySelectorAll) {
+    document.querySelectorAll(`[${inputAttr}="1"]`).forEach(otherInp => {
+      const otherSlot = otherInp && otherInp.closest ? otherInp.closest('[data-inline-rename-host="1"]') : null;
+      if (otherSlot && otherSlot !== slot && typeof otherSlot.__closeInlineRename === 'function') {
+        otherSlot.__closeInlineRename();
+      }
+    });
+  }
+  const prevHtml = slot.innerHTML;
+  let closed = false;
+  let submitting = false;
+  const closeEditor = () => {
+    if (closed) return;
+    closed = true;
+    delete slot.__closeInlineRename;
+    if (slot.removeAttribute) slot.removeAttribute('data-inline-rename-host');
+    slot.innerHTML = prevHtml;
+  };
+  if (slot.setAttribute) slot.setAttribute('data-inline-rename-host', '1');
+  slot.__closeInlineRename = closeEditor;
+  slot.innerHTML = `<span class="inline-rename-row"><input type="text" ${inputAttr}="1" maxlength="${maxLen}" value="${esc(oldName)}"><button class="primary" type="button">保存</button><button type="button">取消</button></span>`;
+  const inp = slot.querySelector('input');
+  const btns = slot.querySelectorAll('button');
+  const saveBtn = btns[0], cancelBtn = btns[1];
+  const setDisabled = (flag) => {
+    if (inp) inp.disabled = flag;
+    if (saveBtn) saveBtn.disabled = flag;
+    if (cancelBtn) cancelBtn.disabled = flag;
+  };
+  const cancel = () => {
+    if (submitting) return;
+    closeEditor();
+    if (onCancel) onCancel();
+  };
+  const submit = async () => {
+    if (submitting || closed) return;
+    submitting = true;
+    setDisabled(true);
+    try {
+      const val = inp ? inp.value : '';
+      const done = await onSubmit(val, closeEditor);
+      if (done) closeEditor();
+    } finally {
+      submitting = false;
+      if (!closed) setDisabled(false);
+    }
+  };
+  if (saveBtn) saveBtn.addEventListener('click', submit);
+  if (cancelBtn) cancelBtn.addEventListener('click', cancel);
+  if (inp) {
+    inp.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Enter') { e.preventDefault(); submit(); }
+      else if (e.key === 'Escape') { e.preventDefault(); cancel(); }
+    });
+    try { inp.focus(); inp.select(); } catch (_) {}
+  }
+}
+
+function startRenamePreset(btn) {
+  const oldName = btn && btn.dataset ? btn.dataset.name : '';
+  const card = btn && btn.closest ? btn.closest('[data-preset-card]') : null;
+  const slot = card && card.querySelector ? card.querySelector('.preset-name-slot') : null;
+  if (!oldName || !slot) return;
+  mountInlineRename(slot, {
+    oldName,
+    inputAttr: 'data-preset-rename-input',
+    maxLen: 64,
+    onCancel: () => { lastPresetsSig = ''; refreshAdmin(); },
+    onSubmit: (val, closeEditor) => renameConfigPreset(oldName, val, closeEditor),
+  });
+}
+
+async function renameConfigPreset(oldName, newName, closeEditor) {
+  const trimmed = String(newName || '').trim();
+  if (!oldName || !trimmed) { showToast('预设名称不能为空', 'warn'); return false; }
+  if (trimmed === oldName) {
+    if (closeEditor) closeEditor();
+    lastPresetsSig = '';
+    refreshAdmin();
+    return true;
+  }
+  const r = await api('/api/admin/presets/rename', {
+    method: 'POST',
+    body: JSON.stringify({ old_name: oldName, new_name: trimmed }),
+  });
+  if (!r.ok) { showToast((r.data && r.data.error) || '预设改名失败', 'err'); return false; }
+  if (closeEditor) closeEditor();
+  if (!configDirty) configLoadedOnce = false;
+  lastPresetsSig = '';
+  showToast(`预设已改名为「${trimmed}」`, 'ok');
+  await refreshAdmin();
+  return true;
 }
 
 // ==================== SKU INTERACTIVE FORMS (iPad & Web Extended Screen) ====================
@@ -3702,6 +4075,43 @@ async function toggleTrustedAutoControl(fingerprint, enabled) {
   refreshAdmin();
 }
 
+function startRenameTrustedDevice(btn) {
+  const fp = btn && btn.dataset ? btn.dataset.fp : '';
+  const curName = btn && btn.dataset ? (btn.dataset.name || '') : '';
+  const row = btn && btn.closest ? btn.closest('tr') : null;
+  const cell = row && row.querySelector ? row.querySelector('.trusted-name-cell') : null;
+  if (!fp || !cell) return;
+  mountInlineRename(cell, {
+    oldName: curName,
+    inputAttr: 'data-trusted-rename-input',
+    maxLen: 64,
+    onCancel: () => { lastTrustedSig = ''; refreshAdmin(); },
+    onSubmit: (val, closeEditor) => renameTrustedDevice(fp, val, closeEditor, curName),
+  });
+}
+
+async function renameTrustedDevice(fingerprint, newName, closeEditor, oldName) {
+  const trimmed = String(newName || '').trim();
+  if (!fingerprint || !trimmed) { showToast('设备名称不能为空', 'warn'); return false; }
+  if (oldName !== undefined && trimmed === String(oldName).trim()) {
+    if (closeEditor) closeEditor();
+    lastTrustedSig = '';
+    refreshAdmin();
+    return true;
+  }
+  const r = await api('/api/admin/trusted/rename', {
+    method: 'POST',
+    body: JSON.stringify({ fingerprint, name: trimmed }),
+  });
+  if (!r.ok) { showToast((r.data && r.data.error) || '受信设备改名失败', 'err'); return false; }
+  if (closeEditor) closeEditor();
+  if (!configDirty) configLoadedOnce = false;
+  lastTrustedSig = '';
+  showToast(`已将受信设备改名为「${trimmed}」`, 'ok');
+  await refreshAdmin();
+  return true;
+}
+
 const revokeInFlight = new Set();
 async function revokeTrusted(fingerprint) {
   if (revokeInFlight.has(fingerprint)) return;
@@ -3840,6 +4250,8 @@ async function loadConfigYaml(reloadDisk, forceReplace = false) {
     } else if (reloadDisk) {
       setVideoDirty(false);
       setWebDirty(false);
+      globalScreenshotDirDirty = false;
+      autoShotDirty = false;
       showToast('已从磁盘重新加载配置文件并应用', 'ok');
       if (msg) { msg.className = 'msg ok'; msg.textContent = '已从磁盘重载并热生效。'; }
       refreshAdmin();
@@ -3867,6 +4279,8 @@ async function saveConfigYaml() {
     setConfigDirty(false);
     setVideoDirty(false);
     setWebDirty(false);
+    globalScreenshotDirDirty = false;
+    autoShotDirty = false;
     showToast('配置文件已保存并热生效', 'ok');
     if (msg) { msg.className = 'msg ok'; msg.textContent = '已写入 ' + (r.data.path || '内存') + ' 并实时生效。'; }
     refreshAdmin();
@@ -3929,6 +4343,8 @@ async function resetConfigYaml() {
     setConfigDirty(false);
     setVideoDirty(false);
     setWebDirty(false);
+    globalScreenshotDirDirty = false;
+    autoShotDirty = false;
     showToast('已重置偏好配置，保留受信设备列表', 'ok');
     if (msg) { msg.className = 'msg ok'; msg.textContent = '偏好配置已重置为默认，已保留受信设备。'; }
     refreshAdmin();
@@ -3941,29 +4357,82 @@ async function resetConfigYaml() {
 
 let lastVdSig = '';
 
-function buildViewerScreenOptions(screens, supportsIndep) {
-  const opts = [
-    { value: '', label: '跟随默认' },
-    { value: 'main', label: '电脑主屏幕' },
-  ];
-  const seen = new Set(['', 'main']);
+function buildScreenOptions(screens, {
+  prefix = '',
+  includeDefault = false,
+  includeExtend = false,
+  includeAlwaysIndep = false,
+  excludeIds = null,
+} = {}) {
+  const opts = [];
+  const seen = new Set();
+  const add = (value, label) => {
+    if (seen.has(value)) return;
+    seen.add(value);
+    opts.push({ value, label });
+  };
+  if (includeDefault) add('', '跟随默认');
+  if (includeExtend) add('extend', '独立扩展屏');
+  add('main', `${prefix}电脑主屏幕`);
   for (const s of screens || []) {
-    if (!s || !s.id || seen.has(s.id)) continue;
+    if (!s || !s.id) continue;
+    const canonId = s.id === 'web:independent' ? 'independent' : s.id;
+    const lcId = canonId.toLowerCase();
+    if (seen.has(canonId) || (excludeIds && excludeIds.has(lcId))) continue;
     if (s.kind === 'virtual') {
-      seen.add(s.id);
-      opts.push({ value: s.id, label: `虚拟屏 · ${s.name} (${s.width}×${s.height})` });
-    } else if (s.kind === 'ipad') {
-      seen.add(s.id);
-      opts.push({ value: s.id, label: `iPad · ${s.name}` });
+      add(canonId, `${prefix}虚拟屏 · ${s.name} (${s.width}×${s.height})`);
     } else if (s.kind === 'display') {
-      seen.add(s.id);
-      opts.push({ value: s.id, label: s.name || `显示器 ${s.display_id}` });
+      add(canonId, `${prefix}${s.name || ('显示器 ' + s.display_id)}`);
+    } else if (s.kind === 'ipad') {
+      add(canonId, `${prefix}iPad · ${s.name}`);
+    } else if (s.kind === 'web' || canonId === 'independent') {
+      add('independent', `${prefix}独立网页副屏`);
     }
   }
-  if (supportsIndep && !seen.has('independent')) {
-    opts.push({ value: 'independent', label: '独立网页副屏' });
-  }
+  if (includeAlwaysIndep) add('independent', `${prefix}独立网页副屏`);
   return opts;
+}
+
+function buildIpadScreenOptions(screens, sessionOrFp, supportsVd) {
+  const excludeIds = new Set();
+  if (typeof sessionOrFp === 'string') {
+    if (sessionOrFp) excludeIds.add(`ipad:${sessionOrFp.toLowerCase()}`);
+  } else if (sessionOrFp && typeof sessionOrFp === 'object') {
+    if (sessionOrFp.fingerprint) excludeIds.add(`ipad:${String(sessionOrFp.fingerprint).toLowerCase()}`);
+    if (sessionOrFp.name) excludeIds.add(`ipad:${String(sessionOrFp.name).trim().toLowerCase()}`);
+    if (sessionOrFp.key) excludeIds.add(`ipad:${String(sessionOrFp.key).toLowerCase()}`);
+  }
+  return buildScreenOptions(screens, {
+    prefix: '镜像 · ',
+    includeDefault: true,
+    includeExtend: !!supportsVd,
+    includeAlwaysIndep: false,
+    excludeIds,
+  });
+}
+
+async function setIpadSessionScreen(key, screenId) {
+  if (!key) return;
+  const r = await api('/api/admin/sessions/screen', {
+    method: 'POST',
+    body: JSON.stringify({ key, screen_id: screenId || null }),
+  });
+  if (r.ok) {
+    showToast(screenId ? '已实时切换 iPad 显示屏幕' : '已恢复 iPad 默认显示模式', 'ok');
+    lastSessionsSig = '';
+    refreshAdmin();
+  } else {
+    showToast((r.data && r.data.error) || '切换 iPad 显示屏幕失败', 'err');
+    lastSessionsSig = '';
+    refreshAdmin();
+  }
+}
+
+function buildViewerScreenOptions(screens, supportsIndep) {
+  return buildScreenOptions(screens, {
+    includeDefault: true,
+    includeAlwaysIndep: !!supportsIndep,
+  });
 }
 
 async function assignViewerScreen(viewerId, screenId) {
@@ -4027,8 +4496,9 @@ function renderVirtualDisplays(d) {
   if (newVdSize) newVdSize.disabled = !supportsVd;
 
   const vds = Array.isArray(d.virtual_displays) ? d.virtual_displays : [];
+  const vdBox = document.getElementById('vdListBox');
   const sig = JSON.stringify([supportsVd, vds]);
-  if (sig === lastVdSig) return;
+  if (sig === lastVdSig || (vdBox && vdBox.querySelector && vdBox.querySelector('[data-vd-rename-input="1"]'))) return;
   lastVdSig = sig;
 
   const vdBadge = document.getElementById('vdCountBadge');
@@ -4036,7 +4506,6 @@ function renderVirtualDisplays(d) {
     vdBadge.textContent = `${vds.length} 块虚拟屏`;
     vdBadge.className = 'badge ' + (vds.length > 0 ? 'ok' : 'info');
   }
-  const vdBox = document.getElementById('vdListBox');
   if (vdBox) {
     if (!vds.length) {
       vdBox.innerHTML = supportsVd
@@ -4044,15 +4513,60 @@ function renderVirtualDisplays(d) {
         : '<span style="color:var(--muted)">当前平台不支持原生虚拟屏创建（如需扩展屏可外接显示器或安装系统级虚拟显示驱动）。</span>';
     } else {
       vdBox.innerHTML = vds.map(v => `
-        <div class="row" style="justify-content:space-between;padding:6px 8px;border:1px solid var(--border);border-radius:6px;margin-bottom:6px">
-          <span><strong>${esc(v.name)}</strong> <span class="badge info">${v.width}×${v.height}</span> <span style="color:var(--muted)">ID ${v.display_id}</span></span>
+        <div class="row" data-vd-row="${v.id}" style="justify-content:space-between;padding:6px 8px;border:1px solid var(--border);border-radius:6px;margin-bottom:6px">
+          <span><strong class="vd-name-slot">${esc(v.name)}</strong> <span class="badge info">${v.width}×${v.height}</span> <span style="color:var(--muted)">ID ${v.display_id}</span></span>
           <span class="row">
             <button class="primary" data-vd-id="${v.id}" data-vd-w="${v.width}" data-vd-h="${v.height}" onclick="browseVirtualDisplay(Number(this.dataset.vdId), Number(this.dataset.vdW), Number(this.dataset.vdH))">浏览</button>
+            <button class="btn-rename-vd" data-vd-id="${v.id}" data-vd-name="${esc(v.name)}" onclick="startRenameVirtualDisplay(this)">改名</button>
             <button class="danger" data-vd-id="${v.id}" onclick="removeVirtualDisplay(Number(this.dataset.vdId))">销毁</button>
           </span>
         </div>
       `).join('');
     }
+  }
+}
+
+function startRenameVirtualDisplay(btn) {
+  const id = Number(btn && btn.dataset ? btn.dataset.vdId : 0);
+  const curName = btn && btn.dataset ? (btn.dataset.vdName || '') : '';
+  const row = btn && btn.closest ? btn.closest('[data-vd-row]') : null;
+  const slot = row && row.querySelector ? row.querySelector('.vd-name-slot') : null;
+  if (!id || !slot) return;
+  mountInlineRename(slot, {
+    oldName: curName,
+    inputAttr: 'data-vd-rename-input',
+    maxLen: 48,
+    onCancel: () => { lastVdSig = ''; refreshAdmin(); },
+    onSubmit: (val, closeEditor) => renameVirtualDisplay(id, val, closeEditor, curName),
+  });
+}
+
+async function renameVirtualDisplay(id, newName, closeEditor, oldName) {
+  const msg = document.getElementById('vdActionMsg');
+  const trimmed = String(newName || '').trim();
+  if (!id || !trimmed) { showToast('虚拟屏名称不能为空', 'warn'); return false; }
+  if (oldName !== undefined && trimmed === String(oldName).trim()) {
+    if (closeEditor) closeEditor();
+    lastVdSig = '';
+    refreshAdmin();
+    return true;
+  }
+  const r = await api('/api/admin/virtual-displays/rename', {
+    method: 'POST',
+    body: JSON.stringify({ id, name: trimmed }),
+  });
+  if (r.ok) {
+    if (closeEditor) closeEditor();
+    lastVdSig = '';
+    if (msg) { msg.className = 'msg ok'; msg.textContent = `临时虚拟屏已改名为「${trimmed}」。`; }
+    showToast(`虚拟屏已改名为「${trimmed}」`, 'ok');
+    await refreshAdmin();
+    return true;
+  } else {
+    const err = (r.data && r.data.error) || '虚拟屏改名失败';
+    if (msg) { msg.className = 'msg err'; msg.textContent = err; }
+    showToast(err, 'err');
+    return false;
   }
 }
 
@@ -4130,6 +4644,183 @@ async function removeVirtualDisplay(id) {
   }
 }
 
+// ==================== CONTINUOUS / AUTO SCREENSHOT ====================
+let autoShotDirty = false;
+let lastAutoShotScreenSig = '';
+let lastAutoShotRunning = false;
+
+const AUTO_SHOT_STOP_REASON_MAP = {
+  manual: '已手动停止',
+  gesture_toggle: '已通过 iPad 边缘手势停止',
+  duration_elapsed: '已达到预设持续时长自动停止',
+  max_count_reached: '已达到预设最大截屏张数自动停止',
+  safety_limit_reached: '已达到单次 10000 张防撑爆磁盘安全上限，已自动停止',
+  host_screen_locked: '检测到主机锁屏，已自动停止',
+  target_screen_removed: '目标屏幕已销毁或断开，已自动停止',
+  shutdown: '服务退出，已自动停止',
+};
+
+function onAutoShotFormEdit() {
+  autoShotDirty = true;
+}
+
+function setAutoShotInterval(secs) {
+  if (lastAutoShotRunning) return;
+  const inp = document.getElementById('autoShotIntervalInput');
+  if (inp) inp.value = String(secs);
+  autoShotDirty = true;
+}
+
+function setAutoShotDuration(secs) {
+  if (lastAutoShotRunning) return;
+  const inp = document.getElementById('autoShotDurationInput');
+  if (inp) inp.value = String(secs);
+  autoShotDirty = true;
+}
+
+function buildAutoShotScreenOptions(screens) {
+  return buildScreenOptions(screens, { includeAlwaysIndep: false });
+}
+
+function renderAutoScreenshot(d) {
+  const st = d.auto_screenshot || null;
+  const card = document.getElementById('autoScreenshotCard');
+  const screenSel = document.getElementById('autoShotScreenSel');
+  const modeSel = document.getElementById('autoShotModeSel');
+  const intInp = document.getElementById('autoShotIntervalInput');
+  const durInp = document.getElementById('autoShotDurationInput');
+  const maxInp = document.getElementById('autoShotMaxCountInput');
+  const lockChk = document.getElementById('autoShotStopOnLock');
+  const goneChk = document.getElementById('autoShotStopOnGone');
+  const badge = document.getElementById('autoShotStatusBadge');
+  const sumEl = document.getElementById('autoShotSummary');
+  const lastFileEl = document.getElementById('autoShotLastFile');
+  const startBtn = document.getElementById('btnAutoShotStart');
+  const stopBtn = document.getElementById('btnAutoShotStop');
+  if (!screenSel || !badge) return;
+
+  const opts = buildAutoShotScreenOptions(d.screens || []);
+  const targetId = (st && st.screen_id) || screenSel.value || 'main';
+  if (targetId && !opts.some(o => o.value === targetId)) {
+    opts.push({ value: targetId, label: (st && st.screen_label) || targetId });
+  }
+  const optSig = JSON.stringify(opts);
+  if (optSig !== lastAutoShotScreenSig && document.activeElement !== screenSel) {
+    const prevVal = screenSel.value || targetId;
+    lastAutoShotScreenSig = optSig;
+    screenSel.innerHTML = opts.map(o => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join('');
+    screenSel.value = opts.some(o => o.value === prevVal) ? prevVal : 'main';
+  }
+
+  if (!st) return;
+  const running = !!st.running;
+  // Reset local draft lock whenever server transitions between running/stopped
+  if (running !== lastAutoShotRunning) {
+    autoShotDirty = false;
+    lastAutoShotRunning = running;
+  }
+  for (const ctrl of [screenSel, modeSel, intInp, durInp, maxInp, lockChk, goneChk]) {
+    if (ctrl) ctrl.disabled = running;
+  }
+  if (card && card.querySelectorAll) {
+    card.querySelectorAll('.sku-chip').forEach(btn => { btn.disabled = running; });
+  }
+  if (!autoShotDirty || running) {
+    if (document.activeElement !== screenSel && st.screen_id) screenSel.value = st.screen_id;
+    if (modeSel && document.activeElement !== modeSel && st.mode) modeSel.value = st.mode;
+    if (intInp && document.activeElement !== intInp && st.interval_secs) intInp.value = String(st.interval_secs);
+    if (durInp && document.activeElement !== durInp && st.duration_secs !== undefined) durInp.value = String(st.duration_secs);
+    if (maxInp && document.activeElement !== maxInp && st.max_count !== undefined) maxInp.value = String(st.max_count);
+    if (lockChk && document.activeElement !== lockChk) lockChk.checked = st.stop_on_lock !== false;
+    if (goneChk && document.activeElement !== goneChk) goneChk.checked = st.stop_on_screen_gone !== false;
+  }
+
+  if (running) {
+    badge.className = 'badge ' + (st.waiting_for_change ? 'warn' : 'ok');
+    badge.textContent = st.waiting_for_change ? '等待画面变化' : '持续截屏中';
+  } else {
+    badge.className = 'badge info';
+    badge.textContent = '未运行';
+  }
+  if (startBtn) startBtn.classList.toggle('hidden', running);
+  if (stopBtn) stopBtn.classList.toggle('hidden', !running);
+
+  if (sumEl) {
+    if (running) {
+      const modeTxt = st.mode === 'interval' ? `固定每 ${st.interval_secs}s` : `变化触发 · ${st.interval_secs}s`;
+      const parts = [
+        `目标：${st.screen_label || st.screen_id}`,
+        modeTxt,
+        `已保存 ${st.captured_count || 0} 张`,
+      ];
+      if (st.mode === 'on_change' && (st.skipped_unchanged || 0) > 0) {
+        parts.push(`跳过静止 ${st.skipped_unchanged} 次`);
+      }
+      if (st.remaining_secs !== null && st.remaining_secs !== undefined) {
+        parts.push(`剩余 ${fmtIdleCountdown(st.remaining_secs)}`);
+      }
+      if (st.max_count > 0) {
+        parts.push(`上限 ${st.max_count} 张`);
+      }
+      sumEl.textContent = parts.join(' · ');
+    } else if (st.stop_reason) {
+      const reasonTxt = AUTO_SHOT_STOP_REASON_MAP[st.stop_reason] || `已停止（${st.stop_reason}）`;
+      sumEl.textContent = `${reasonTxt} · 上次共保存 ${st.captured_count || 0} 张（跳过静止 ${st.skipped_unchanged || 0} 次）`;
+    } else {
+      sumEl.textContent = '尚未启动持续截屏 · 也可在「iPad 边缘手势」绑定「开关持续截屏」快捷启停';
+    }
+  }
+  if (lastFileEl) {
+    const bits = [];
+    if (st.last_saved_path) bits.push(`最近保存：${st.last_saved_path}`);
+    if (st.last_error) bits.push(`最近异常：${st.last_error}`);
+    lastFileEl.textContent = bits.join(' · ');
+    lastFileEl.style.color = st.last_error ? 'var(--warn)' : 'var(--muted)';
+  }
+}
+
+async function startAutoScreenshot() {
+  const msg = document.getElementById('autoShotMsg');
+  const payload = {
+    screen_id: document.getElementById('autoShotScreenSel')?.value || 'main',
+    mode: document.getElementById('autoShotModeSel')?.value || 'on_change',
+    interval_secs: Math.max(1, parseInt(document.getElementById('autoShotIntervalInput')?.value || '5', 10) || 5),
+    duration_secs: Math.max(0, parseInt(document.getElementById('autoShotDurationInput')?.value || '0', 10) || 0),
+    max_count: Math.max(0, parseInt(document.getElementById('autoShotMaxCountInput')?.value || '0', 10) || 0),
+    stop_on_lock: !!document.getElementById('autoShotStopOnLock')?.checked,
+    stop_on_screen_gone: !!document.getElementById('autoShotStopOnGone')?.checked,
+  };
+  const r = await api('/api/admin/auto-screenshot/start', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  if (r.ok) {
+    autoShotDirty = false;
+    if (msg) { msg.className = 'msg ok'; msg.textContent = '持续截屏已启动。'; }
+    showToast('持续截屏已启动', 'ok');
+    await refreshAdmin();
+  } else {
+    const err = (r.data && r.data.error) || '启动持续截屏失败';
+    if (msg) { msg.className = 'msg err'; msg.textContent = err; }
+    showToast(err, 'err');
+  }
+}
+
+async function stopAutoScreenshot() {
+  const msg = document.getElementById('autoShotMsg');
+  const r = await api('/api/admin/auto-screenshot/stop', { method: 'POST', body: '{}' });
+  if (r.ok) {
+    autoShotDirty = false;
+    if (msg) { msg.className = 'msg ok'; msg.textContent = '持续截屏已停止。'; }
+    showToast('持续截屏已停止', 'ok');
+    await refreshAdmin();
+  } else {
+    const err = (r.data && r.data.error) || '停止持续截屏失败';
+    if (msg) { msg.className = 'msg err'; msg.textContent = err; }
+    showToast(err, 'err');
+  }
+}
+
 // ==================== IPAD EDGE GESTURES ====================
 const GESTURE_SLOTS = [
   { key: 'left_top_swipe_right', side: 'left', pos: '左上', title: '左边缘上半', dir: '向右短滑 →' },
@@ -4148,6 +4839,7 @@ const GESTURE_ACTION_OPTIONS = [
   { kind: 'apply_preset', label: '应用指定预设' },
   { kind: 'request_keyframe', label: '刷新清晰关键帧' },
   { kind: 'screenshot', label: '截屏并保存' },
+  { kind: 'toggle_auto_screenshot', label: '开关持续截屏' },
   { kind: 'lock_host', label: '锁定电脑屏幕' },
   { kind: 'close_web_sharing', label: '关闭网页分享' },
   { kind: 'hotkey', label: '触发自定义快捷键' },
@@ -4212,30 +4904,6 @@ let gestureFormDirty = false;
 let lastGesturesSig = '';
 let lastGesturePresetNames = [];
 let lastDefaultScreenshotDir = '';
-
-function updateGestureScreenshotHint() {
-  const hint = document.getElementById('gestureScreenshotDirHint');
-  const inp = document.getElementById('gestureScreenshotDir');
-  if (inp && lastDefaultScreenshotDir) {
-    inp.placeholder = `留空默认：${lastDefaultScreenshotDir}`;
-  }
-  if (!hint) return;
-  const rawBase = (gestureDraft.screenshot_dir || '').trim() || lastDefaultScreenshotDir || '~/Pictures';
-  const cleanBase = rawBase.replace(/[\\/]+$/, '');
-  const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
-  const day = String(now.getDate()).padStart(2, '0');
-  hint.textContent = `截屏将按日期保存在：${cleanBase}/idis-${y}-${m}-${day}/`;
-}
-
-function onGestureScreenshotDirInput() {
-  const inp = document.getElementById('gestureScreenshotDir');
-  gestureDraft.screenshot_dir = inp ? inp.value : '';
-  gestureFormDirty = true;
-  updateGestureDirtyUI();
-  updateGestureScreenshotHint();
-}
 
 function updateGestureDirtyUI() {
   const dirtyBadge = document.getElementById('gestureDirtyBadge');
@@ -4363,11 +5031,7 @@ function renderGesturesForm() {
     });
   }
 
-  const dirInp = document.getElementById('gestureScreenshotDir');
-  if (dirInp && document.activeElement !== dirInp) {
-    dirInp.value = gestureDraft.screenshot_dir || '';
-  }
-  updateGestureScreenshotHint();
+  updateGlobalScreenshotDirHint();
 
   const grid = document.getElementById('gestureSlotsGrid');
   if (grid) {
@@ -4509,9 +5173,10 @@ function renderGesturesForm() {
 
 async function applyGestureSettings() {
   const msg = document.getElementById('gestureMsg');
+  const payload = { ...gestureDraft, screenshot_dir: '' };
   const r = await api('/api/admin/settings', {
     method: 'POST',
-    body: JSON.stringify({ gestures: gestureDraft }),
+    body: JSON.stringify({ gestures: payload }),
   });
   if (r.ok) {
     gestureFormDirty = false;

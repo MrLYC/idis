@@ -270,6 +270,7 @@ impl SessionRegistry {
             tracing::warn!("Disconnect auto-lock failed: {e:#}");
             return false;
         }
+        self.stop_auto_screenshot_if_stop_on_lock();
         true
     }
 
@@ -538,6 +539,9 @@ impl SessionRegistry {
         );
         if let Some((enforced, ep)) = apply_now {
             self.apply_host_lock_state(enforced, ep);
+        }
+        if locked {
+            self.notify_auto_screenshot_wake();
         }
     }
 

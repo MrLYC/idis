@@ -92,7 +92,29 @@ pub(super) fn handle_ws_stream(
             );
         }
     };
-    // Post-subscribe auth/approval/token-gen re-check BEFORE sending HTTP 101 so a concurrent
+    struct SubFinishGuard<'a> {
+        sub: Option<crate::session::WebStreamSubscription>,
+        registry: &'a crate::session::SessionRegistry,
+    }
+    impl std::ops::Deref for SubFinishGuard<'_> {
+        type Target = crate::session::WebStreamSubscription;
+        fn deref(&self) -> &Self::Target {
+            self.sub.as_ref().unwrap()
+        }
+    }
+    impl Drop for SubFinishGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(sub) = self.sub.take() {
+                if sub.finish() {
+                    self.registry.on_independent_web_capture_stopped();
+                }
+            }
+        }
+    }
+    let sub = SubFinishGuard {
+        sub: Some(sub),
+        registry: &state.registry,
+    };
     // `set_view_token` rotation/disable or `web_require_approval` flip can never slip past `kick_all_web_viewers`.
     let post_sub_auth_ok = match &ws_auth {
         WsAuth::AdminCookie(tok) => state.verify_admin_cookie(Some(tok)),
@@ -511,6 +533,8 @@ pub(super) fn handle_ws_stream(
     let mut last_sent_lock_paused = false;
     let mut last_lock_epoch = state.registry.lock_state_epoch();
     let mut last_screen_epoch = sub.screen_epoch();
+    let mut last_sent_screen_label: Option<String> = None;
+    let mut last_screen_label_epoch: u64 = state.registry.screen_label_epoch();
     let mut local_muxer = crate::fmp4::Fmp4Muxer::new(30);
     let mut local_init_ws_frame: Option<Vec<u8>> = None;
     let mut local_mux_epoch: u64 = 1;
@@ -643,10 +667,15 @@ pub(super) fn handle_ws_stream(
             last_sent_lock_paused = cur_lock_paused;
         }
 
-        // 2b) Detect live per-viewer target screen reassignments from Web Admin.
+        // 2b) Detect live per-viewer target screen reassignments or standalone VD renames (lock-free epoch check).
         let cur_screen_epoch = sub.screen_epoch();
         let cur_target_screen = sub.target_screen();
-        if cur_screen_epoch != last_screen_epoch {
+        let cur_label_epoch = state.registry.screen_label_epoch();
+        let screen_switched = cur_screen_epoch != last_screen_epoch;
+        let label_maybe_changed = !screen_switched
+            && cur_target_screen.is_some()
+            && cur_label_epoch != last_screen_label_epoch;
+        if screen_switched {
             last_screen_epoch = cur_screen_epoch;
             viewer_awaiting_idr = true;
             initial_seed_done = false;
@@ -662,41 +691,49 @@ pub(super) fn handle_ws_stream(
                 ws_direct_paused.store(false, Ordering::Release);
                 p2p_registered = false;
             }
+        }
+        if screen_switched || label_maybe_changed {
+            last_screen_label_epoch = cur_label_epoch;
             let screen_label = state
                 .registry
                 .describe_target_screen(cur_target_screen.as_deref());
-            let meta = serde_json::json!({
-                "type": "source",
-                "source": cur_target_screen.as_deref().unwrap_or_else(|| state.registry.current_web_stream_source()),
-                "target_screen": cur_target_screen,
-                "screen_label": screen_label,
-                "independent": cur_target_screen.as_deref() == Some("independent")
-                    || (cur_target_screen.is_none() && state.registry.is_web_independent_screen()),
-            })
-            .to_string();
-            let mut w = shared_writer.lock().unwrap();
-            if kicked_io.load(Ordering::Acquire) {
-                if state.registry.is_web_lock_disconnect_blocking() {
-                    kicked_by_lock = true;
-                } else {
-                    kicked_by_admin = true;
+            if screen_switched || last_sent_screen_label.as_deref() != Some(screen_label.as_str()) {
+                last_sent_screen_label = Some(screen_label.clone());
+                let meta = serde_json::json!({
+                    "type": "source",
+                    "source": cur_target_screen.as_deref().unwrap_or_else(|| state.registry.current_web_stream_source()),
+                    "target_screen": cur_target_screen,
+                    "screen_label": screen_label,
+                    "independent": cur_target_screen.as_deref() == Some("independent")
+                        || (cur_target_screen.is_none() && state.registry.is_web_independent_screen()),
+                })
+                .to_string();
+                let mut w = shared_writer.lock().unwrap();
+                if kicked_io.load(Ordering::Acquire) {
+                    if state.registry.is_web_lock_disconnect_blocking() {
+                        kicked_by_lock = true;
+                    } else {
+                        kicked_by_admin = true;
+                    }
+                    break;
                 }
-                break;
+                if main_write_failed.load(Ordering::Acquire)
+                    || write_ws_frame_tcp_deadline(
+                        &mut w,
+                        0x1,
+                        meta.as_bytes(),
+                        Instant::now() + Duration::from_secs(5),
+                    )
+                    .is_err()
+                {
+                    write_failed = true;
+                    main_write_failed.store(true, Ordering::Release);
+                    break;
+                }
             }
-            if main_write_failed.load(Ordering::Acquire)
-                || write_ws_frame_tcp_deadline(
-                    &mut w,
-                    0x1,
-                    meta.as_bytes(),
-                    Instant::now() + Duration::from_secs(5),
-                )
-                .is_err()
-            {
-                write_failed = true;
-                main_write_failed.store(true, Ordering::Release);
-                break;
+            if screen_switched {
+                state.registry.request_active_keyframes();
             }
-            state.registry.request_active_keyframes();
         }
 
         // 2c) Push remote-control grant/revoke/self-toggle state changes immediately & switch active

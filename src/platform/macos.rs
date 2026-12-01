@@ -175,6 +175,7 @@ extern "C" {
         out_h: *mut u32,
     ) -> i32;
     fn id_macos_main_display_id() -> u32;
+    fn id_macos_list_online_displays(out_ids: *mut u32, max_count: u32) -> u32;
     fn id_macos_display_bounds(
         display_id: u32,
         out_x: *mut i32,
@@ -610,27 +611,7 @@ impl CaptureHandle for MacCaptureHandle {
         // Fallback when lastPixelBuffer is empty (e.g. stream currently paused): capture target
         // display bounds silently via macOS built-in `screencapture`.
         let did = unsafe { id_macos_capture_display_id(self.ptr) };
-        let target_did = if did != 0 {
-            did
-        } else {
-            unsafe { id_macos_main_display_id() }
-        };
-        let (mut x, mut y, mut w, mut h) = (0i32, 0i32, 0u32, 0u32);
-        let has_bounds =
-            unsafe { id_macos_display_bounds(target_did, &mut x, &mut y, &mut w, &mut h) } != 0
-                && w > 0
-                && h > 0;
-        let mut cmd = std::process::Command::new("/usr/sbin/screencapture");
-        cmd.arg("-x").arg("-t").arg("png");
-        if has_bounds {
-            cmd.arg("-R").arg(format!("{x},{y},{w},{h}"));
-        }
-        cmd.arg(dest);
-        let status = cmd.status()?;
-        if !status.success() {
-            return Err(anyhow!("screencapture 退出状态异常: {status}"));
-        }
-        Ok(())
+        capture_macos_display_bounds_png(did, dest)
     }
 
     fn cursor_image_png_if_changed(&self, last_hash: &mut u64) -> Option<Vec<u8>> {
@@ -675,6 +656,43 @@ impl Drop for MacCaptureHandle {
     }
 }
 
+fn capture_macos_display_bounds_png(display_id: u32, dest: &std::path::Path) -> Result<()> {
+    let target_did = if display_id != 0 {
+        display_id
+    } else {
+        unsafe { id_macos_main_display_id() }
+    };
+    let (mut x, mut y, mut w, mut h) = (0i32, 0i32, 0u32, 0u32);
+    let has_bounds =
+        unsafe { id_macos_display_bounds(target_did, &mut x, &mut y, &mut w, &mut h) } != 0
+            && w > 0
+            && h > 0;
+    if display_id != 0 && !has_bounds {
+        return Err(anyhow!("目标显示器（ID {display_id}）不存在或已断开"));
+    }
+    let mut cmd = std::process::Command::new("/usr/sbin/screencapture");
+    cmd.stdin(std::process::Stdio::null())
+        .arg("-x")
+        .arg("-t")
+        .arg("png");
+    if has_bounds {
+        cmd.arg("-R").arg(format!("{x},{y},{w},{h}"));
+    }
+    cmd.arg("--").arg(dest);
+    let status = cmd.status()?;
+    if !status.success() {
+        let _ = std::fs::remove_file(dest);
+        return Err(anyhow!("screencapture 退出状态异常: {status}"));
+    }
+    if std::fs::metadata(dest).is_err_and(|_| true)
+        || std::fs::metadata(dest).is_ok_and(|m| m.len() == 0)
+    {
+        let _ = std::fs::remove_file(dest);
+        return Err(anyhow!("screencapture 未生成有效 PNG 文件"));
+    }
+    Ok(())
+}
+
 impl DisplayBackend for MacOsBackend {
     fn supports_hidpi(&self) -> bool {
         true
@@ -696,6 +714,34 @@ impl DisplayBackend for MacOsBackend {
         } else {
             None
         }
+    }
+
+    fn list_additional_displays(&self) -> Vec<(u32, String, i32, i32, u32, u32)> {
+        let main_id = self.main_display_id();
+        let mut ids = [0u32; 32];
+        let count = unsafe { id_macos_list_online_displays(ids.as_mut_ptr(), ids.len() as u32) }
+            as usize;
+        let mut out = Vec::new();
+        let mut ext_idx = 0usize;
+        for &did in &ids[..count.min(ids.len())] {
+            if did == 0 || did == main_id {
+                continue;
+            }
+            if let Some((x, y, w, h)) = self.display_bounds(did) {
+                ext_idx += 1;
+                out.push((did, format!("外接显示器 {ext_idx}"), x, y, w, h));
+            }
+        }
+        out
+    }
+
+    fn save_display_screenshot_png(
+        &self,
+        display_id: u32,
+        _ffmpeg_path: &str,
+        dest: &std::path::Path,
+    ) -> Result<()> {
+        capture_macos_display_bounds_png(display_id, dest)
     }
 
     fn create_standalone_virtual_display(

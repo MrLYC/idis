@@ -371,8 +371,12 @@ pub(super) struct StreamTelemetry {
 pub(super) struct ActiveCapture {
     pub(super) id: u64,
     pub(super) handle: SharedCaptureHandle,
+    /// True ONLY when this capture actually created/owns a virtual extended display
+    /// (`CaptureMode::Extend && backend.supports_virtual_display()`).
+    pub(super) owns_virtual_display: bool,
     pub(super) stop_flag: Arc<AtomicBool>,
     pub(super) actual_size: Arc<Mutex<(u32, u32)>>,
+    pub(super) frame_seq: Arc<AtomicU64>,
     pub(super) abr_status: Arc<Mutex<AbrStatusSnapshot>>,
     pub(super) telemetry: Arc<StreamTelemetry>,
     pub(super) stream_thread: Option<thread::JoinHandle<()>>,
@@ -468,6 +472,8 @@ pub struct WebStreamSubscription {
     pub(super) auto_lock_on_disconnect_secs: Arc<AtomicU64>,
     pub(super) auto_lock_deadline: Arc<Mutex<Option<Instant>>>,
     pub(super) host_screen_locked: Arc<AtomicBool>,
+    pub(super) auto_screenshot: Arc<super::auto_screenshot::AutoScreenshotManager>,
+    pub(super) finished: bool,
 }
 
 impl WebStreamSubscription {
@@ -638,8 +644,18 @@ pub(super) fn sync_capture_pause_states_inner(
     }
 }
 
-impl Drop for WebStreamSubscription {
-    fn drop(&mut self) {
+impl WebStreamSubscription {
+    /// Explicitly tear down this Web viewer subscription and return `true` if teardown destroyed
+    /// an independent virtual Web display (so callers can reset any iPads mirroring `"independent"`).
+    pub fn finish(mut self) -> bool {
+        self.teardown_inner()
+    }
+
+    fn teardown_inner(&mut self) -> bool {
+        if self.finished {
+            return false;
+        }
+        self.finished = true;
         let now = Instant::now();
         if let Ok(mut ts) = self.last_global_activity.lock() {
             *ts = now;
@@ -725,13 +741,26 @@ impl Drop for WebStreamSubscription {
             }
             (standalone_dead, dead_caps)
         };
+        let mut stopped_independent = false;
+        let mut any_stopped = false;
         if let Some(mut cap) = cap_opt {
+            any_stopped = true;
+            if cap.owns_virtual_display {
+                stopped_independent = true;
+            }
             info!("Last default Web viewer disconnected — releasing standalone extended virtual display");
             cap.shutdown();
         }
         for (screen_id, mut cap) in unused_custom {
+            any_stopped = true;
+            if screen_id == "independent" || cap.owns_virtual_display {
+                stopped_independent = true;
+            }
             info!("Last Web viewer for screen '{screen_id}' disconnected — stopping on-demand capture");
             cap.shutdown();
+        }
+        if any_stopped {
+            self.auto_screenshot.notify_wake();
         }
         // In shared (follow-iPad) mode, if the last Web viewer disconnected while the iPad was
         // paused (StopStream / lock-pause), immediately pause the iPad capture & release IOPMAssertion.
@@ -748,6 +777,13 @@ impl Drop for WebStreamSubscription {
             &self.host_lock_paused_web,
             self.web_lock_disconnecting.load(Ordering::Acquire),
         );
+        stopped_independent
+    }
+}
+
+impl Drop for WebStreamSubscription {
+    fn drop(&mut self) {
+        let _ = self.teardown_inner();
     }
 }
 

@@ -185,6 +185,8 @@ impl SessionRegistry {
             active_preset: self.active_preset.lock().unwrap().clone(),
             presets: self.presets.lock().unwrap().clone(),
             gestures: self.gestures_config(),
+            screenshot_dir: self.screenshot_dir(),
+            auto_screenshot: self.auto_screenshot.config(),
             ffmpeg_path: crate::user_config::normalize_ffmpeg_path(&self.ffmpeg_path())
                 .unwrap_or_default(),
             trusted_devices: self.trust_store.list(),
@@ -276,8 +278,46 @@ impl SessionRegistry {
                 self.trust_store.replace_all_in_memory(prev_devices);
                 return Err(e);
             }
+            *self.persisted_baseline.lock().unwrap() = snapshot;
+        } else {
+            self.persisted_baseline.lock().unwrap().trusted_devices = self.trust_store.list();
         }
         Ok(rec)
+    }
+
+    /// Rename a trusted device's display label without changing its fingerprint, and persist `~/.config/idis.yaml`.
+    pub fn rename_trusted_device_and_save(
+        &self,
+        fingerprint: &str,
+        raw_name: &str,
+    ) -> Result<Option<TrustedDevice>> {
+        let _tx = self.config_tx_lock.lock().unwrap();
+        let _save = self.settings_save_lock.lock().unwrap();
+        if let Some(ref path) = self.config_path {
+            if self.config_read_only_corrupt.load(Ordering::Acquire) {
+                return Err(anyhow!(
+                    "配置文件 {} 存在语法错误，当前处于只读保护模式；请先在「配置文件」修复并保存有效 YAML 后再修改受信设备",
+                    path.display()
+                ));
+            }
+        }
+        let prev_devices = self.trust_store.list();
+        let Some(rec) = self.trust_store.rename_device(fingerprint, raw_name)? else {
+            return Ok(None);
+        };
+        if let Some(ref path) = self.config_path {
+            let mut snapshot = self.persisted_baseline.lock().unwrap().clone();
+            snapshot.trusted_devices = self.trust_store.list();
+            if let Err(e) = save_yaml_file(path, &snapshot) {
+                self.trust_store.replace_all_in_memory(prev_devices);
+                return Err(e);
+            }
+            *self.persisted_baseline.lock().unwrap() = snapshot;
+        } else {
+            let mut base = self.persisted_baseline.lock().unwrap();
+            base.trusted_devices = self.trust_store.list();
+        }
+        Ok(Some(rec))
     }
 
     /// Revoke a trusted device by fingerprint, disconnect active sessions for it, and persist `~/.config/idis.yaml`.
@@ -303,6 +343,10 @@ impl SessionRegistry {
                         self.trust_store.replace_all_in_memory(prev_devices);
                         return Err(e);
                     }
+                    *self.persisted_baseline.lock().unwrap() = snapshot;
+                } else {
+                    self.persisted_baseline.lock().unwrap().trusted_devices =
+                        self.trust_store.list();
                 }
             }
             removed
@@ -418,6 +462,9 @@ impl SessionRegistry {
         self.ipad_screen_mode
             .store(eff_cfg.ipad_screen_mode.as_u8(), Ordering::Release);
         *self.gestures.lock().unwrap() = eff_cfg.gestures.clone();
+        *self.screenshot_dir.lock().unwrap() = eff_cfg.screenshot_dir.clone();
+        self.auto_screenshot
+            .set_default_config(eff_cfg.auto_screenshot.clone());
         *self.ffmpeg_path.lock().unwrap() = if eff_cfg.ffmpeg_path.is_empty() {
             "ffmpeg".to_string()
         } else {
@@ -1406,6 +1453,62 @@ impl SessionRegistry {
         Ok(true)
     }
 
+    /// Rename a custom preset in `~/.config/idis.yaml` (updating `active_preset` when applicable).
+    pub fn rename_preset(&self, raw_old_name: &str, raw_new_name: &str) -> Result<ConfigPreset> {
+        if self.is_config_corrupt() {
+            return Err(anyhow!(
+                "当前配置文件格式有误，请先在「配置文件」卡片中修复并保存后再管理预设"
+            ));
+        }
+        let old_name = ConfigPreset::sanitize_name(raw_old_name)?;
+        let new_name = ConfigPreset::sanitize_name(raw_new_name)?;
+        let _tx = self.config_tx_lock.lock().unwrap();
+        let mut next_presets = self.presets.lock().unwrap().clone();
+        let Some(pos) = next_presets.iter().position(|p| p.name == old_name) else {
+            return Err(anyhow!("未找到名为 {:?} 的自定义预设（内置预设不可改名）", old_name));
+        };
+        if old_name != new_name && next_presets.iter().any(|p| p.name == new_name) {
+            return Err(anyhow!("已存在名为 {:?} 的自定义预设，请换一个名称", new_name));
+        }
+        if old_name != new_name
+            && ConfigPreset::builtin_presets()
+                .iter()
+                .any(|p| p.name == new_name)
+        {
+            return Err(anyhow!("名称 {:?} 与内置预设冲突，请换一个名称", new_name));
+        }
+        next_presets[pos].name = new_name.clone();
+        let updated = next_presets[pos].clone();
+        let next_active = {
+            let cur = self.active_preset.lock().unwrap().clone();
+            if cur.as_deref() == Some(old_name.as_str()) {
+                Some(new_name.clone())
+            } else {
+                cur
+            }
+        };
+        if let Some(ref path) = self.config_path {
+            let _guard = self.settings_save_lock.lock().unwrap();
+            let mut to_write = self.persisted_baseline.lock().unwrap().clone();
+            to_write.trusted_devices = self.trust_store.list();
+            to_write.presets = next_presets.clone();
+            to_write.active_preset = next_active.clone();
+            save_yaml_file(path, &to_write)?;
+            *self.persisted_baseline.lock().unwrap() = to_write;
+        } else {
+            let mut base = self.persisted_baseline.lock().unwrap();
+            base.presets = next_presets.clone();
+            base.active_preset = next_active.clone();
+        }
+        *self.presets.lock().unwrap() = next_presets;
+        *self.active_preset.lock().unwrap() = next_active;
+        info!(
+            "Renamed custom configuration preset {:?} -> {:?}",
+            old_name, new_name
+        );
+        Ok(updated)
+    }
+
     pub fn is_low_power(&self) -> bool {
         self.low_power.load(Ordering::Acquire)
     }
@@ -1554,6 +1657,15 @@ impl SessionRegistry {
         mut cfg: crate::user_config::EdgeGesturesConfig,
     ) -> Result<crate::user_config::EdgeGesturesConfig> {
         cfg.validate_and_normalize()?;
+        // Single source of truth: promote any legacy `gestures.screenshot_dir` to top-level `screenshot_dir`
+        // and clear the legacy field so YAML never bloats or resurrects cleared paths.
+        let promoted_dir = if !cfg.screenshot_dir.is_empty() {
+            let d = std::mem::take(&mut cfg.screenshot_dir);
+            *self.screenshot_dir.lock().unwrap() = d.clone();
+            Some(d)
+        } else {
+            None
+        };
         *self.gestures.lock().unwrap() = cfg.clone();
         if let Ok(mut map) = self.sessions.lock() {
             for sess in map.values_mut() {
@@ -1561,12 +1673,36 @@ impl SessionRegistry {
             }
         }
         let persisted = cfg.clone();
-        self.persist_config_patch(|c| c.gestures = persisted);
+        self.persist_config_patch(|c| {
+            c.gestures = persisted;
+            if let Some(d) = promoted_dir {
+                c.screenshot_dir = d;
+            }
+        });
         info!(
             "Runtime setting updated: gestures.enabled={} edge_zone={}% min_swipe={}% move_cursor_on_hotkey={}",
             cfg.enabled, cfg.edge_zone_pct, cfg.min_swipe_pct, cfg.move_cursor_on_hotkey
         );
         Ok(cfg)
+    }
+
+    pub fn screenshot_dir(&self) -> String {
+        self.screenshot_dir.lock().unwrap().clone()
+    }
+
+    pub fn set_screenshot_dir(&self, raw: &str) -> Result<String> {
+        let normalized = crate::user_config::normalize_screenshot_dir(raw)?;
+        *self.screenshot_dir.lock().unwrap() = normalized.clone();
+        if let Ok(mut g) = self.gestures.lock() {
+            g.screenshot_dir.clear();
+        }
+        let persisted = normalized.clone();
+        self.persist_config_patch(|c| {
+            c.screenshot_dir = persisted;
+            c.gestures.screenshot_dir.clear();
+        });
+        info!("Runtime setting updated: screenshot_dir={normalized:?}");
+        Ok(normalized)
     }
 
     pub fn ffmpeg_path(&self) -> String {

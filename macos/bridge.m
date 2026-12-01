@@ -4459,6 +4459,30 @@ uint32_t id_macos_main_display_id(void) {
     return (uint32_t)CGMainDisplayID();
 }
 
+uint32_t id_macos_list_online_displays(uint32_t *out_ids, uint32_t max_count) {
+    if (!out_ids || max_count == 0) return 0;
+    uint32_t cap = max_count > 32 ? 32 : max_count;
+    CGDirectDisplayID displays[32];
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(cap, displays, &count) != kCGErrorSuccess) {
+        return 0;
+    }
+    if (count > cap) count = cap;
+    uint32_t written = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        CGDirectDisplayID did = displays[i];
+        if (CGDisplayIsAsleep(did)) continue;
+        if (CGDisplayMirrorsDisplay(did) != kCGNullDirectDisplay) continue;
+        // Skip idis's own virtual displays (vendor 0x1E6D, product 0x5B11/0x5B12)
+        // so physical external monitors keep stable numbering.
+        uint32_t vendor = CGDisplayVendorNumber(did);
+        uint32_t model = CGDisplayModelNumber(did);
+        if (vendor == 0x1E6Du && (model == 0x5B11u || model == 0x5B12u)) continue;
+        out_ids[written++] = (uint32_t)did;
+    }
+    return written;
+}
+
 int32_t id_macos_display_bounds(
     uint32_t display_id,
     int32_t *out_x,

@@ -20,7 +20,7 @@ use anyhow::{anyhow, Result};
 use std::collections::VecDeque;
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -39,11 +39,201 @@ impl SessionRegistry {
         expected_session_id: Option<u64>,
         data_writer: SharedFrameWriter,
     ) -> Result<(u64, u64)> {
-        let data_gen = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        self.attach_data_channel_inner(key, expected_session_id, data_writer, true)
+    }
+
+    /// Assign (or clear) a live target screen for a connected iPad session:
+    /// - `None` / `"default"`: follow global `ipad_screen_mode`
+    /// - `"extend"`: force independent virtual extended display (macOS)
+    /// - `"main"` / `"vd:<id>"` / `"display:<id>"` / `"independent"` / `"ipad:<fp>"`: mirror that display live
+    pub fn set_ipad_session_target_screen(
+        &self,
+        key: &str,
+        raw_screen: Option<&str>,
+    ) -> Result<Option<String>> {
+        let normalized = raw_screen
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+            .map(|s| {
+                if s.eq_ignore_ascii_case("extend") {
+                    "extend".to_string()
+                } else if let Some(canon) = super::web_screen::normalize_target_screen_id(Some(s)) {
+                    canon
+                } else {
+                    s.to_string()
+                }
+            });
+        let own_extend_display_id = {
+            let hdl_opt = self.sessions.lock().ok().and_then(|map| {
+                map.get(key).and_then(|s| {
+                    s.capture
+                        .as_ref()
+                        .filter(|c| c.owns_virtual_display)
+                        .map(|c| c.handle.clone())
+                })
+            });
+            hdl_opt.and_then(|hdl| hdl.lock().ok().and_then(|g| g.display_id()))
+        };
+        if let Some(ref sid) = normalized {
+            if let Some(target_ipad) = sid.strip_prefix("ipad:") {
+                let target_clean = target_ipad.trim();
+                if let Ok(map) = self.sessions.lock() {
+                    if let Some(sess) = map.get(key) {
+                        let is_self = sess
+                            .fingerprint
+                            .as_deref()
+                            .is_some_and(|fp| !fp.is_empty() && fp.eq_ignore_ascii_case(target_clean))
+                            || sess
+                                .handshake
+                                .as_ref()
+                                .is_some_and(|h| !h.name.trim().is_empty() && h.name.trim().eq_ignore_ascii_case(target_clean))
+                            || key.eq_ignore_ascii_case(target_clean);
+                        if is_self {
+                            return Err(anyhow!("不能将 iPad 镜像到它自身的屏幕"));
+                        }
+                    }
+                    // Reject mirroring another iPad that does not own an independent virtual display
+                    // (prevents cycles and mirror-of-mirror chains across all platforms).
+                    if let Some((_, target_sess)) = map.iter().find(|(k, s)| {
+                        s.capture.is_some()
+                            && (s
+                                .fingerprint
+                                .as_deref()
+                                .is_some_and(|f| f.eq_ignore_ascii_case(target_clean))
+                                || s.handshake
+                                    .as_ref()
+                                    .is_some_and(|h| h.name.trim().eq_ignore_ascii_case(target_clean))
+                                || k.eq_ignore_ascii_case(target_clean))
+                    }) {
+                        if target_sess
+                            .capture
+                            .as_ref()
+                            .is_some_and(|c| !c.owns_virtual_display)
+                        {
+                            return Err(anyhow!("目标 iPad 当前处于镜像模式，无法被二次镜像"));
+                        }
+                    }
+                }
+            }
+            if sid.eq_ignore_ascii_case("extend") {
+                if !self.backend.supports_virtual_display() {
+                    return Err(anyhow!("当前平台不支持独立虚拟扩展屏，仅支持镜像屏幕"));
+                }
+            } else {
+                let Some(resolved) = super::window_routing::resolve_screen_target_from_parts(
+                    sid,
+                    &self.backend,
+                    &self.sessions,
+                    &self.standalone_virtual_displays,
+                    &self.standalone_web_capture,
+                    &self.custom_web_captures,
+                ) else {
+                    return Err(anyhow!("目标屏幕「{sid}」不存在或未处于活跃状态"));
+                };
+                if own_extend_display_id.is_some_and(|own_did| own_did != 0 && own_did == resolved.display_id) {
+                    return Err(anyhow!("不能将 iPad 镜像到它自身的屏幕"));
+                }
+            }
+        }
+        let (prev_target_screen, restart_info) = {
+            let mut map = self.sessions.lock().unwrap();
+            let sess = map
+                .get_mut(key)
+                .ok_or_else(|| anyhow!("未找到对应的远程设备会话（{key}）"))?;
+            if sess.target_screen == normalized
+                && (sess.capture.is_some() || sess.data_writer.is_none())
+            {
+                return Ok(normalized);
+            }
+            let prev_target = sess.target_screen.clone();
+            sess.target_screen = normalized.clone();
+            let restart = if sess.authorized {
+                sess.data_writer.clone().map(|dw| (sess.id, dw))
+            } else {
+                None
+            };
+            (prev_target, restart)
+        };
+        if let Some((sid, dw)) = restart_info {
+            if let Err(e) = self.attach_data_channel_inner(key, Some(sid), dw.clone(), false) {
+                let should_restore = {
+                    let mut map = self.sessions.lock().unwrap();
+                    if let Some(sess) = map.get_mut(key).filter(|s| s.id == sid) {
+                        if sess.target_screen == normalized {
+                            sess.target_screen = prev_target_screen;
+                            sess.capture.is_none()
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                // Re-attach previous capture so the iPad is never left frozen on an open socket;
+                // if fallback capture also fails, close the socket so the iPad cleanly reconnects.
+                if should_restore
+                    && self
+                        .attach_data_channel_inner(key, Some(sid), dw, false)
+                        .is_err()
+                {
+                    let failed_dw = {
+                        let mut map = self.sessions.lock().unwrap();
+                        map.get_mut(key)
+                            .filter(|s| s.id == sid && s.capture.is_none())
+                            .and_then(|s| {
+                                s.data_detached_at = Some(Instant::now());
+                                s.data_writer.take()
+                            })
+                    };
+                    if let Some(close_dw) = failed_dw {
+                        close_dw.close();
+                    }
+                }
+                return Err(e);
+            }
+        }
+        info!("iPad session [{key}] target screen updated -> {:?}", normalized);
+        self.notify_auto_screenshot_wake();
+        self.record_external_activity();
+        Ok(normalized)
+    }
+
+    fn resolve_ipad_capture_target(
+        &self,
+        target_screen: Option<&str>,
+    ) -> (crate::config::CaptureMode, u32) {
+        if let Some(sid) = target_screen {
+            if sid.eq_ignore_ascii_case("extend") {
+                return (crate::config::CaptureMode::Extend, self.config.display_id);
+            }
+            if let Some(resolved) = super::window_routing::resolve_screen_target_from_parts(
+                sid,
+                &self.backend,
+                &self.sessions,
+                &self.standalone_virtual_displays,
+                &self.standalone_web_capture,
+                &self.custom_web_captures,
+            ) {
+                return (crate::config::CaptureMode::Mirror, resolved.display_id);
+            }
+        }
+        (self.effective_ipad_capture_mode(), self.config.display_id)
+    }
+
+    fn attach_data_channel_inner(
+        &self,
+        key: &str,
+        expected_session_id: Option<u64>,
+        data_writer: SharedFrameWriter,
+        close_prev_writer: bool,
+    ) -> Result<(u64, u64)> {
+        let capture_gen = self.next_session_id.fetch_add(1, Ordering::Relaxed);
         let (
             session_id,
+            transport_data_gen,
             hs,
             fingerprint,
+            target_screen,
             tel_writer,
             flow,
             is_usb,
@@ -73,18 +263,25 @@ impl SessionRegistry {
                 .clone()
                 .ok_or_else(|| anyhow!("data channel arrived before Handshake for {key}"))?;
             let prev_capture = sess.capture.take();
-            let prev_dw = sess.data_writer.replace(data_writer.clone());
+            let prev_dw = if close_prev_writer {
+                sess.data_generation = capture_gen;
+                sess.data_writer.replace(data_writer.clone())
+            } else {
+                None
+            };
             let prev_stuck_mouse = sess.mouse_left_down.take();
             sess.suppress_right_click_tail = false;
-            sess.data_generation = data_gen;
+            sess.capture_generation = capture_gen;
             sess.flow.reset_in_flight();
             sess.stream_paused.store(false, Ordering::Release);
             sess.data_detached_at = None;
             sess.last_activity = Instant::now();
             (
                 sess.id,
+                sess.data_generation,
                 hs,
                 sess.fingerprint.clone(),
+                sess.target_screen.clone(),
                 sess.telemetry_writer.clone(),
                 sess.flow.clone(),
                 sess.is_usb,
@@ -101,6 +298,17 @@ impl SessionRegistry {
             old_dw.close();
         }
         if let Some(mut prev) = prev_capture {
+            // Reset any OTHER iPads mirroring this iPad BEFORE destroying its virtual display.
+            let mut self_aliases = vec![format!("ipad:{key}")];
+            if let Some(ref fp) = fingerprint {
+                if !fp.is_empty() {
+                    self_aliases.push(format!("ipad:{fp}"));
+                }
+            }
+            if !hs.name.trim().is_empty() {
+                self_aliases.push(format!("ipad:{}", hs.name.trim()));
+            }
+            self.reset_ipad_sessions_targeting(&self_aliases);
             Self::release_stuck_mouse_handle(&prev.handle, prev_stuck_mouse);
             prev.shutdown();
             if self
@@ -148,9 +356,10 @@ impl SessionRegistry {
         let (w, h) = Self::resolve_dimensions_for_settings(&hs, &vs, self.backend.supports_hidpi());
         let eff_edge = Self::effective_ipad_max_pixel_edge(&hs, &vs);
         let fps = vs.fps.max(1);
-        let eff_capture_mode = self.effective_ipad_capture_mode();
+        let (eff_capture_mode, eff_display_id) =
+            self.resolve_ipad_capture_target(target_screen.as_deref());
         info!(
-            "[{key}] Starting capture ({:?}) at {w}x{h} @ {fps}fps, {}Mbps H.264 (hidpi={}x, integer_scale={}, max_edge={eff_edge}px, proto v{}, max_in_flight={})",
+            "[{key}] Starting capture ({:?}, display_id={eff_display_id}) at {w}x{h} @ {fps}fps, {}Mbps H.264 (hidpi={}x, integer_scale={}, max_edge={eff_edge}px, proto v{}, max_in_flight={})",
             eff_capture_mode,
             vs.bitrate_mbps,
             eff_hidpi,
@@ -170,7 +379,7 @@ impl SessionRegistry {
                 && !self.backend.capabilities().secure_desktop_capture);
         let (mut cap_handle, frame_rx) = match self.backend.start_capture(&CaptureParams {
             mode: eff_capture_mode,
-            display_id: self.config.display_id,
+            display_id: eff_display_id,
             capture_rect: self.config.capture_rect,
             width: w,
             height: h,
@@ -198,19 +407,21 @@ impl SessionRegistry {
                 self.record_capture_error("ipad", &e);
                 error!("[{key}] failed to start display capture/encoder: {e:#}");
                 sentry::integrations::anyhow::capture_anyhow(&e);
-                // Clear & close the stored data_writer so client isn't hung on an open dead socket,
-                // and restore standalone Web capture if follow-iPad mode had just stopped it.
-                let failed_dw = {
-                    let mut map = self.sessions.lock().unwrap();
-                    map.get_mut(key)
-                        .filter(|s| s.id == session_id && s.data_generation == data_gen)
-                        .and_then(|s| {
-                            s.data_detached_at = Some(Instant::now());
-                            s.data_writer.take()
-                        })
-                };
-                if let Some(dw) = failed_dw {
-                    dw.close();
+                // Clear & close the stored data_writer ONLY for new socket attachments (not live screen switches)
+                // so a failed live screen switch never kills the healthy iPad TCP/USB socket.
+                if close_prev_writer {
+                    let failed_dw = {
+                        let mut map = self.sessions.lock().unwrap();
+                        map.get_mut(key)
+                            .filter(|s| s.id == session_id && s.capture_generation == capture_gen)
+                            .and_then(|s| {
+                                s.data_detached_at = Some(Instant::now());
+                                s.data_writer.take()
+                            })
+                    };
+                    if let Some(dw) = failed_dw {
+                        dw.close();
+                    }
                 }
                 self.resume_standalone_web_capture_if_needed();
                 self.sync_capture_pause_states();
@@ -228,6 +439,9 @@ impl SessionRegistry {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let init_pix = clamp_pixel_dimensions(w * eff_hidpi.max(1), h * eff_hidpi.max(1), eff_edge);
         let actual_size = Arc::new(Mutex::new(init_pix));
+        let frame_seq = Arc::new(AtomicU64::new(0));
+        let frame_seq_v = frame_seq.clone();
+        let auto_shot_v = self.auto_screenshot.clone();
         let telemetry = Arc::new(StreamTelemetry::default());
         if let Ok(mut b) = telemetry.backend_label.lock() {
             *b = initial_backend_label;
@@ -413,6 +627,10 @@ impl SessionRegistry {
                             }
 
                             if accept_frame {
+                                frame_seq_v.fetch_add(1, Ordering::Release);
+                                if frame.is_keyframe {
+                                    auto_shot_v.notify_frame_refresh();
+                                }
                                 if (frame.width, frame.height) != last_logged_size {
                                     last_logged_size = (frame.width, frame.height);
                                     if let Ok(mut g) = size_v.lock() {
@@ -1159,7 +1377,7 @@ impl SessionRegistry {
                     stats_non_idr_drops = 0;
                 }
             }
-            flow_v.clear_waker_if_gen(data_gen);
+            flow_v.clear_waker_if_gen(capture_gen);
             debug!(
                 "[{key_v}] video streaming loop stopped (sent={sent_frames}, backpressure_drops={})",
                 flow_v.dropped_frames()
@@ -1423,8 +1641,11 @@ impl SessionRegistry {
         let mut active = Some(ActiveCapture {
             id: cap_id,
             handle: shared_handle,
+            owns_virtual_display: eff_capture_mode == crate::config::CaptureMode::Extend
+                && self.backend.supports_virtual_display(),
             stop_flag,
             actual_size,
+            frame_seq,
             abr_status,
             telemetry,
             stream_thread: Some(stream_thread),
@@ -1433,8 +1654,8 @@ impl SessionRegistry {
         let displaced = {
             let mut map = self.sessions.lock().unwrap();
             if let Some(sess) = map.get_mut(key) {
-                if sess.id == session_id && sess.data_generation == data_gen {
-                    sess.flow.set_waker_for_gen(data_gen, frame_waker);
+                if sess.id == session_id && sess.capture_generation == capture_gen {
+                    sess.flow.set_waker_for_gen(capture_gen, frame_waker);
                     std::mem::replace(&mut sess.capture, active.take())
                 } else {
                     None
@@ -1448,7 +1669,9 @@ impl SessionRegistry {
             prev.shutdown();
         }
         if let Some(mut orphan) = active {
-            data_writer.close();
+            if close_prev_writer {
+                data_writer.close();
+            }
             orphan.shutdown();
             self.schedule_standalone_web_resume_after(Duration::from_secs(6));
             return Err(anyhow!(
@@ -1463,7 +1686,7 @@ impl SessionRegistry {
                     .lock()
                     .unwrap()
                     .get(key)
-                    .filter(|s| s.id == session_id && s.data_generation == data_gen)
+                    .filter(|s| s.id == session_id && s.capture_generation == capture_gen)
                     .and_then(|s| s.capture.as_ref().map(|c| c.handle.clone()));
                 if let Some(hdl) = hdl_opt {
                     if let Ok(mut g) = hdl.lock() {
@@ -1478,7 +1701,7 @@ impl SessionRegistry {
             // Wake main thread so macOS immediately pumps CoreGraphics display reconfiguration notifications.
             self.notify_lifecycle_wakeup();
         }
-        Ok((session_id, data_gen))
+        Ok((session_id, transport_data_gen))
     }
 
     /// Synthesize a safety `MouseUp` outside `self.sessions` lock so an abrupt disconnect,
@@ -1523,7 +1746,7 @@ impl SessionRegistry {
     /// Detach a session's Data channel & capture only if both `session_id` and `data_generation`
     /// still match (preserves healthy Telemetry so legacy iDisplay can reopen Data on resume/blip).
     pub fn close_data_attachment_if_match(&self, key: &str, session_id: u64, data_gen: u64) {
-        let (cap_opt, dw_opt, stuck_mouse) = {
+        let (cap_opt, dw_opt, stuck_mouse, mirror_aliases) = {
             let mut map = self.sessions.lock().unwrap();
             if let Some(sess) = map
                 .get_mut(key)
@@ -1532,18 +1755,32 @@ impl SessionRegistry {
                 sess.data_detached_at = Some(Instant::now());
                 sess.suppress_right_click_tail = false;
                 sess.edge_gesture.reset();
+                let mut aliases = vec![format!("ipad:{key}")];
+                if let Some(ref fp) = sess.fingerprint {
+                    if !fp.is_empty() {
+                        aliases.push(format!("ipad:{fp}"));
+                    }
+                }
+                if let Some(ref h) = sess.handshake {
+                    let n = h.name.trim();
+                    if !n.is_empty() {
+                        aliases.push(format!("ipad:{n}"));
+                    }
+                }
                 (
                     sess.capture.take(),
                     sess.data_writer.take(),
                     sess.mouse_left_down.take(),
+                    aliases,
                 )
             } else {
-                (None, None, None)
+                (None, None, None, Vec::new())
             }
         };
         let detached = cap_opt.is_some() || dw_opt.is_some();
         if detached {
             self.record_external_activity();
+            self.reset_ipad_sessions_targeting(&mirror_aliases);
         }
         // Close socket and release any stuck mouse button + join capture/writer threads BEFORE
         // releasing `web_follow_ipad_session_id`, bumping `web_source_epoch`, and clearing
@@ -1979,21 +2216,20 @@ impl SessionRegistry {
                 }
             }
             GestureAction::Screenshot => {
-                let base_dir = crate::user_config::resolve_screenshot_base_dir(
-                    &self.gestures_config().screenshot_dir,
-                );
+                let dir_raw = self.screenshot_dir();
+                let base_dir = crate::user_config::resolve_screenshot_base_dir(&dir_raw);
                 let parts = super::gestures::local_date_time_now();
-                let mut seq = 0u64;
-                let (dated_dir, mut dest_path) =
-                    super::gestures::build_screenshot_target_path(&base_dir, parts, seq);
-                while dest_path.exists() && seq < 1000 {
-                    seq += 1;
-                    dest_path =
-                        super::gestures::build_screenshot_target_path(&base_dir, parts, seq).1;
-                }
-                match std::fs::create_dir_all(&dated_dir) {
+                let dated_dir = super::gestures::dated_screenshot_dir(&base_dir, parts);
+                let stem = format!(
+                    "idis-{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}",
+                    parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second, parts.millis
+                );
+                let dest_path = super::gestures::next_unique_png_path(&dated_dir, &stem);
+                match super::gestures::ensure_dated_screenshot_dir(&dated_dir) {
                     Ok(()) => {
-                        if let Some(ref hdl) = handle_opt {
+                        if std::fs::symlink_metadata(&dest_path).is_ok() {
+                            blocked_reason = Some("目标截屏路径已存在或为符号链接".to_string());
+                        } else if let Some(ref hdl) = handle_opt {
                             match hdl.lock() {
                                 Ok(g) => match g.save_screenshot_png(&dest_path) {
                                     Ok(()) => {
@@ -2023,12 +2259,31 @@ impl SessionRegistry {
                     }
                 }
             }
+            GestureAction::ToggleAutoScreenshot => {
+                let fallback_sid = {
+                    let map = self.sessions.lock().unwrap();
+                    map.get(key)
+                        .and_then(|s| s.fingerprint.clone())
+                        .map(|fp| format!("ipad:{}", fp.to_ascii_lowercase()))
+                        .unwrap_or_else(|| "main".to_string())
+                };
+                match self.toggle_auto_screenshot(&fallback_sid) {
+                    Ok((_running, msg)) => {
+                        detail = Some(msg);
+                    }
+                    Err(e) => {
+                        warn!("[{key}] Gesture ToggleAutoScreenshot failed: {e:#}");
+                        blocked_reason = Some(format!("开启持续截屏失败: {e}"));
+                    }
+                }
+            }
             GestureAction::LockHost => {
                 self.release_all_stuck_mouse_buttons();
                 match self.backend.lock_host_screen() {
                     Ok(()) => {
                         info!("[{key}] Gesture LockHost -> locked host screen");
                         self.refresh_host_lock_state_now(true);
+                        self.stop_auto_screenshot_if_stop_on_lock();
                         detail = Some("已锁定主机屏幕".to_string());
                     }
                     Err(e) => {

@@ -1145,7 +1145,7 @@ tr:last-child td {
     <a class="brand" href="#top">
       <span class="brand-mark">id</span>
       <span>idis</span>
-      <span class="brand-ver">v0.3.13</span>
+      <span class="brand-ver">v0.4.0</span>
     </a>
     <nav class="nav-links" aria-label="章节导航">
       <a href="#workflow" data-nav="workflow">使用流程</a>
@@ -1175,7 +1175,7 @@ tr:last-child td {
         </div>
         <h1>打开浏览器，让手边的平板或电脑秒变第二块高清副屏</h1>
         <p class="hero-lead">
-          idis 运行在你的主机电脑上，观看端无需安装任何软件。扫描二维码或输入口令即可全屏使用，也支持老款 iPad 插线直连、四区边缘滑动手势与本地按日期截图、独立虚拟屏、悬浮窗自动收纳、弱网不黑屏自适应与多人局域网接力。
+          idis 运行在你的主机电脑上，观看端无需安装任何软件。扫描二维码或输入口令即可全屏使用，支持网页与 iPad 实时镜像主机任意屏幕、移动端精准触控与软键盘输入、定时与画面变化持续截屏、四区边缘滑动手势、独立虚拟屏、弱网不黑屏自适应与多人局域网接力。
         </p>
         <div class="hero-actions">
           <a class="btn btn-primary" href="#workflow">开始交互导览</a>
@@ -1546,9 +1546,9 @@ tr:last-child td {
       <div class="split-grid">
         <div>
           <div class="control-group">
-            <div class="panel-label">v0.3.8 新特性 · iPad 四区边缘滑动手势</div>
+            <div class="panel-label">v0.4 升级 · iPad 四区边缘手势与定时变化持续截屏</div>
             <p style="margin: 0 0 12px; font-size: 14px; color: var(--ink-secondary);">
-              将平板左右两侧划分为上下四块边缘热区，从边缘向内轻滑即可触发专属动作。点击右侧任意热区或下方按钮即可体验；屏幕中间点击、写字与上下滚动始终零延迟透传，绝不误触。
+              将平板左右两侧按真实屏幕位置划分为上下四块边缘热区，从边缘向内轻滑即可触发专属动作。除单次本地截图外，现已支持一键开关持续截屏：对任意主机屏幕或虚拟屏按固定间隔或画面变化自动保存，画面静止时自动暂停，直到画面更新再恢复，并可在锁屏、定时到达或屏幕销毁时自动停止。
             </p>
             <div class="chip-row" id="gest-zone-chips">
               <button type="button" class="chip active" data-gest-zone="lt" aria-pressed="true">左上边缘向右滑</button>
@@ -1562,6 +1562,7 @@ tr:last-child td {
             <div class="panel-label">为当前边缘热区自定义动作</div>
             <div class="chip-row" id="gest-action-chips">
               <button type="button" class="chip active" data-gest-act="screenshot" aria-pressed="true">本地按日期截图</button>
+              <button type="button" class="chip" data-gest-act="autoshot" aria-pressed="false">开关持续截屏</button>
               <button type="button" class="chip" data-gest-act="pause" aria-pressed="false">暂停或恢复画面</button>
               <button type="button" class="chip" data-gest-act="input" aria-pressed="false">切换触控与只读</button>
               <button type="button" class="chip" data-gest-act="preset" aria-pressed="false">切换场景预设</button>
@@ -1573,11 +1574,11 @@ tr:last-child td {
           </div>
 
           <div class="control-group" style="margin-bottom: 0;">
-            <div class="panel-label">手势与画质亮点</div>
+            <div class="panel-label">持续截屏、多屏镜像与操控亮点</div>
             <div style="font-size: 13.5px; color: var(--ink-secondary); line-height: 1.75;">
-              <div>• <strong>本地按日期自动归档截图：</strong>直接保存高清 PNG 至本机图片目录的每日子文件夹，默认路径示例 <code style="font-size: 12.5px; background: var(--surface-muted); padding: 1px 6px; border-radius: 5px;">idis-2026-11-28/idis-20261128-021800-128.png</code>，不抢焦点。</div>
-              <div>• <strong>自动贴合平板物理分辨率：</strong>默认自动档精准匹配 iPad 面板比例与清晰度上限，彻底告别右侧与下方黑边。</div>
-              <div>• <strong>镜像主屏观看更跟手：</strong>网页端升级多帧有序队列、主屏加速完整底图刷新并支持多档平滑追帧，滚动阅读不卡顿。</div>
+              <div>• <strong>定时与画面变化持续截屏：</strong>可在全局配置中统一设定保存路径，指定任意物理屏或虚拟屏按固定间隔或画面变化触发持续截图，静止不落重复文件，锁屏、定时到期或屏幕销毁自动收尾。</div>
+              <div>• <strong>网页与 iPad 任意屏幕实时镜像：</strong>除了独立扩展屏外，网页观众与在线 iPad 均可直接热切换镜像主机主屏、外接物理显示器、独立虚拟屏或独立网页副屏，切换过程不断开现有连接。</div>
+              <div>• <strong>移动端精准远控与软键盘：</strong>手机和平板浏览器获得主控权后支持精准触摸坐标、长按右键、双指缩放与悬浮软键盘输入条，管理页也支持虚拟屏、预设与受信设备直接改名。</div>
             </div>
           </div>
         </div>
@@ -1664,16 +1665,16 @@ tr:last-child td {
             <td>原生高速桌面抓取，适配主流显卡加速</td>
           </tr>
           <tr>
-            <td><strong>独立虚拟屏与免耗电临时屏</strong></td>
-            <td>苹果芯片与 Intel 机型均支持，自动贴合平板比例无黑边，最多 4 块临时屏</td>
-            <td>主屏与区域采集</td>
-            <td>主屏与多屏采集</td>
+            <td><strong>任意屏幕实时镜像与独立虚拟屏</strong></td>
+            <td>苹果芯片与 Intel 机型均支持独立虚拟屏与任意物理屏或虚拟屏实时镜像，网页与 iPad 均可热切换</td>
+            <td>主屏与外接多屏实时镜像</td>
+            <td>主屏与外接多屏实时镜像</td>
           </tr>
           <tr>
-            <td><strong>iPad 四区边缘手势与按日期截图</strong></td>
-            <td>支持四区自定义手势，原生显存帧直出 PNG 按日归档</td>
-            <td>支持四区自定义手势与本地按日归档截图</td>
-            <td>支持四区自定义手势与本地按日归档截图</td>
+            <td><strong>定时变化持续截屏与四区边缘手势</strong></td>
+            <td>支持全局路径按日归档、静止停拍与变化恢复、锁屏或删屏自动停止，以及 iPad 边缘手势一键开关</td>
+            <td>支持全屏与多屏持续截屏、静止去重及 iPad 边缘手势开关</td>
+            <td>支持全屏与多屏持续截屏、静止去重及 iPad 边缘手势开关</td>
           </tr>
           <tr>
             <td><strong>置顶悬浮窗识别与自动收纳</strong></td>
@@ -2082,14 +2083,14 @@ tr:last-child td {
                 <text x="270" y="180" text-anchor="middle" font-size="13" font-weight="700" fill="#15803D">31 项异常乱码轰炸与极端断网演练</text>
               </g>
               <!-- Layer 1 Base -->
-              <g class="pyr-layer selected" data-pyr="0" role="button" tabindex="0" aria-pressed="true" aria-label="查看底座层：133 项核心与流程测试及 5 组界面校验" style="cursor:pointer;">
+              <g class="pyr-layer selected" data-pyr="0" role="button" tabindex="0" aria-pressed="true" aria-label="查看底座层：136 项核心与流程测试及 5 组界面校验" style="cursor:pointer;">
                 <polygon id="pyr-poly-0" points="56,210 484,210 520,260 20,260" fill="#FFFFFF" stroke="#1C1917" stroke-width="2"/>
-                <text x="270" y="240" text-anchor="middle" font-size="13" font-weight="700" fill="#1C1917">133 项核心与流程测试 + 5 组界面校验</text>
+                <text x="270" y="240" text-anchor="middle" font-size="13" font-weight="700" fill="#1C1917">136 项核心与流程测试 + 5 组界面校验</text>
               </g>
             </svg>
           </div>
           <div class="status-box" id="pyr-detail" aria-live="polite">
-            <strong>底座 · 基础功能与完整流程：</strong>涵盖 100 项核心逻辑体检、30 项完整连接流程检验、3 项模拟器验证与 5 组界面按钮核验，每次更新都在 macOS、Linux、Windows 三端自动全量跑通。
+            <strong>底座 · 基础功能与完整流程：</strong>涵盖 103 项核心逻辑体检、30 项完整连接流程检验、3 项模拟器验证与 5 组界面按钮核验，每次更新都在 macOS、Linux、Windows 三端自动全量跑通。
           </div>
         </div>
 
@@ -2199,7 +2200,7 @@ tr:last-child td {
 <footer class="site-footer">
   <div class="container footer-inner">
     <div>
-      <strong style="font-size: 15px;">idis v0.3.13</strong>
+      <strong style="font-size: 15px;">idis v0.4.0</strong>
       <div style="font-size: 13.5px; color: var(--ink-secondary); margin-top: 4px;">
         免费开源，不收集上传任何隐私数据，默认仅限本机访问。
       </div>
@@ -3800,7 +3801,7 @@ tr:last-child td {
   // 9. Chapter 6: Testing Pyramid & Chaos Fault Injector
   // =========================================================================
   var pyrDetails = [
-    "<strong>底座 · 基础功能与完整流程：</strong>涵盖 100 项核心逻辑体检、30 项完整连接流程检验、3 项模拟器验证与 5 组界面按钮核验，每次更新都在 macOS、Linux、Windows 三端自动全量跑通。",
+    "<strong>底座 · 基础功能与完整流程：</strong>涵盖 103 项核心逻辑体检、30 项完整连接流程检验、3 项模拟器验证与 5 组界面按钮核验，每次更新都在 macOS、Linux、Windows 三端自动全量跑通。",
     "<strong>中层 · 31 项异常乱码轰炸与极端断网演练：</strong>专门向系统投喂残缺乱码、模拟极端弱网并反复执行 19 种突然拔线与强退故障，每次代码更新几秒内全部重跑一遍。",
     "<strong>高层 · 仿真设备与真实画面播放检验：</strong>用仿真平板与浏览器批量检验横竖屏旋转、弱网波动、多人接力切换，并确认收到的视频画面每一帧都能清晰播出来。",
     "<strong>塔尖 · 数学全路径穷举与定期轰炸：</strong>用 3 套数学模型穷举所有极端并发组合，再配合每两周自动运行的 5 组高强度乱码轰炸测试，持续挖掘隐蔽边界隐患。"
@@ -4320,7 +4321,14 @@ tr:last-child td {
       label: "本地按日期截图",
       tone: "ok",
       title: "已保存本地高清截图",
-      desc: "已直接抓取当前画面并保存至本机图片目录的 idis-2026-11-28/idis-20261128-021800-128.png，不打断电脑正在输入的工作窗口。"
+      desc: "已直接抓取当前画面并保存至全局截屏目录的每日子文件夹，不打断电脑正在输入的工作窗口。"
+    },
+    autoshot: {
+      short: "连拍",
+      label: "开关持续截屏",
+      tone: "ok",
+      title: "已切换定时与变化持续截屏",
+      desc: "一键开启或停止目标屏幕持续截屏：画面持续变动时按设定间隔自动归档，画面静止则自动停拍省空间，锁屏、超时或删屏时自动安全收尾。"
     },
     pause: {
       short: "暂停",

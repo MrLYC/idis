@@ -51,6 +51,15 @@ polling:
 
 presets: []
 # ffmpeg_path: /usr/bin/ffmpeg   # Linux / Windows 可选自定义 ffmpeg 路径（留空默认从 PATH 查找）
+# screenshot_dir: ~/Pictures     # 全局截屏保存目录（手势单次截屏与持续截屏共用，自动按日建目录 idis-YYYY-MM-DD/）
+auto_screenshot:
+  screen_id: main                # 目标屏幕：main / display:<id> / vd:<id> / ipad:<fp> / independent
+  mode: on_change                # on_change（画面变化按间隔截屏，静止即停，关键帧恢复）| interval（固定时间间隔）
+  interval_secs: 5               # 截屏间隔（秒，1..=3600）
+  duration_secs: 0               # 最长持续时长（秒，0..=86400，0 = 不限）
+  max_count: 0                   # 最多保存张数（0..=10000，0 = 不限，内置 10000 张防撑爆磁盘安全上限）
+  stop_on_lock: true             # 主机锁屏时自动停止（依赖系统锁屏检测：macOS / Windows 支持；Linux 仅通过 idis 锁屏时触发）
+  stop_on_screen_gone: true      # 目标屏幕销毁或断开时自动停止
 trusted_devices: []
 ```
 
@@ -71,7 +80,7 @@ trusted_devices: []
 | **极简省电** | 电池续航优先 | 开启低电量模式、15 FPS / 4 Mbps、暂停网页观看与 P2P、降低轮询频率 |
 | **网页共享** | 多人浏览器同屏观看 | 独立/网页优先配置、网页观看上限 6、开启局域网 P2P 中继 |
 
-你也可以在管理端保存自定义命名预设并随时切换。
+你也可以在管理端保存自定义命名预设、随时**行内改名**或覆盖更新，并对独立虚拟屏与受信设备进行行内改名。全局权限、FFmpeg 路径、全局截屏保存路径与锁屏策略均统一收口在管理端「全局配置」卡片中。
 
 ---
 
@@ -125,7 +134,8 @@ trusted_devices: []
 | `--hidpi <1\|2>` / `--integer-scale` | `1` / `false` | Retina HiDPI 与整数缩放 |
 | `--abr-sensitivity <LVL>` | `balanced` | 自适应码率灵敏度：`conservative` / `balanced` / `aggressive` |
 | `--no-adaptive-quality` | `false` | 禁用自适应码率 |
-| `--ffmpeg-path <PATH>` | `ffmpeg` | 自定义 Linux / Windows 采集编码使用的 `ffmpeg` 可执行文件路径（也可在管理页或 `idis.yaml` 中配置） |
+| `--ffmpeg-path <PATH>` | `ffmpeg` | 自定义 Linux / Windows 采集编码使用的 `ffmpeg` 可执行文件路径（也可在管理页「全局配置」或 `idis.yaml` 中配置） |
+| `--screenshot-dir <DIR>` | 系统图片目录 | 全局截屏保存根目录（手势单次截屏与定时/变化持续截屏共用，自动创建按日目录 `idis-YYYY-MM-DD/`；旧版 `gestures.screenshot_dir` 会自动迁移） |
 | `--debug` / `--debug-log <PATH>` | `false` | 开启结构化 JSONL 诊断日志（管理端可一键导出已脱敏诊断包） |
 | `--config <PATH>` | `~/.config/idis.yaml` | 配置文件路径（`none` = 不读写磁盘） |
 

@@ -1371,43 +1371,7 @@ impl CaptureHandle for WindowsCaptureHandle {
                 g.active_desktop.clone(),
             )
         };
-        let args = vec![
-            "-y".to_string(),
-            "-loglevel".to_string(),
-            "error".to_string(),
-            "-f".to_string(),
-            "gdigrab".to_string(),
-            "-offset_x".to_string(),
-            src_rect.x.to_string(),
-            "-offset_y".to_string(),
-            src_rect.y.to_string(),
-            "-video_size".to_string(),
-            format!("{}x{}", src_rect.width, src_rect.height),
-            "-i".to_string(),
-            "desktop".to_string(),
-            "-frames:v".to_string(),
-            "1".to_string(),
-            dest.display().to_string(),
-        ];
-        if service_mode {
-            let mut child =
-                windows_service::spawn_process_on_desktop(&ffmpeg_path, &args, &active_desk)?;
-            child.wait();
-            if !dest.exists() {
-                return Err(anyhow!(
-                    "ffmpeg gdigrab 在桌面 {active_desk:?} 截屏失败（未生成 PNG）"
-                ));
-            }
-            return Ok(());
-        }
-        let mut cmd = std::process::Command::new(&ffmpeg_path);
-        crate::proxy::strip_proxy_env_on_command(&mut cmd);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let status = cmd.args(&args).stdin(Stdio::null()).status()?;
-        if !status.success() {
-            return Err(anyhow::anyhow!("ffmpeg gdigrab 截屏失败: {status}"));
-        }
-        Ok(())
+        capture_windows_rect_png(&ffmpeg_path, src_rect, service_mode, &active_desk, dest)
     }
 }
 
@@ -1415,6 +1379,74 @@ impl Drop for WindowsCaptureHandle {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn capture_windows_rect_png(
+    ffmpeg_path: &str,
+    src_rect: CaptureRect,
+    service_mode: bool,
+    active_desk: &str,
+    dest: &std::path::Path,
+) -> Result<()> {
+    let bin = if ffmpeg_path.trim().is_empty() {
+        "ffmpeg"
+    } else {
+        ffmpeg_path.trim()
+    };
+    let abs_dest = if dest.is_absolute() {
+        dest.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(dest)
+    };
+    let args = vec![
+        "-y".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-f".to_string(),
+        "gdigrab".to_string(),
+        "-offset_x".to_string(),
+        src_rect.x.to_string(),
+        "-offset_y".to_string(),
+        src_rect.y.to_string(),
+        "-video_size".to_string(),
+        format!("{}x{}", src_rect.width, src_rect.height),
+        "-i".to_string(),
+        "desktop".to_string(),
+        "-frames:v".to_string(),
+        "1".to_string(),
+        abs_dest.display().to_string(),
+    ];
+    if service_mode {
+        let mut child = windows_service::spawn_process_on_desktop(bin, &args, active_desk)?;
+        let code = child.wait_with_timeout(10_000)?;
+        if code != 0 {
+            let _ = std::fs::remove_file(&abs_dest);
+            return Err(anyhow!(
+                "ffmpeg gdigrab 在桌面 {active_desk:?} 截屏失败（退出码 {code}）"
+            ));
+        }
+        let non_empty = std::fs::metadata(&abs_dest).is_ok_and(|m| m.len() > 0);
+        if !non_empty {
+            let _ = std::fs::remove_file(&abs_dest);
+            return Err(anyhow!(
+                "ffmpeg gdigrab 在桌面 {active_desk:?} 截屏失败（未生成有效 PNG）"
+            ));
+        }
+        return Ok(());
+    }
+    let mut cmd = std::process::Command::new(bin);
+    crate::proxy::strip_proxy_env_on_command(&mut cmd);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let status = cmd.args(&args).stdin(Stdio::null()).status()?;
+    if !status.success() {
+        let _ = std::fs::remove_file(&abs_dest);
+        return Err(anyhow::anyhow!("ffmpeg gdigrab 截屏失败: {status}"));
+    }
+    if !std::fs::metadata(&abs_dest).is_ok_and(|m| m.len() > 0) {
+        let _ = std::fs::remove_file(&abs_dest);
+        return Err(anyhow::anyhow!("ffmpeg gdigrab 未生成有效 PNG 文件"));
+    }
+    Ok(())
 }
 
 fn read_windows_mem_bytes() -> u64 {
@@ -1482,10 +1514,13 @@ impl DisplayBackend for WindowsBackend {
     }
 
     fn display_bounds(&self, display_id: u32) -> Option<(i32, i32, u32, u32)> {
-        enumerate_monitors()
-            .into_iter()
-            .find(|m| m.display_id == display_id)
-            .map(|m| (m.rect.x, m.rect.y, m.rect.width, m.rect.height))
+        let mons = enumerate_monitors();
+        let target = if display_id == 0 {
+            mons.into_iter().find(|m| m.is_primary)
+        } else {
+            mons.into_iter().find(|m| m.display_id == display_id)
+        }?;
+        Some((target.rect.x, target.rect.y, target.rect.width, target.rect.height))
     }
 
     fn list_additional_displays(&self) -> Vec<(u32, String, i32, i32, u32, u32)> {
@@ -1503,6 +1538,33 @@ impl DisplayBackend for WindowsBackend {
                 )
             })
             .collect()
+    }
+
+    fn save_display_screenshot_png(
+        &self,
+        display_id: u32,
+        ffmpeg_path: &str,
+        dest: &std::path::Path,
+    ) -> Result<()> {
+        let mons = enumerate_monitors();
+        let rect = if display_id == 0 {
+            mons.iter()
+                .find(|m| m.is_primary)
+                .or_else(|| mons.first())
+                .map(|m| m.rect)
+        } else {
+            mons.iter()
+                .find(|m| m.display_id == display_id)
+                .map(|m| m.rect)
+        }
+        .ok_or_else(|| anyhow!("目标显示器（ID {display_id}）不存在或已断开"))?;
+        let svc = windows_service::is_service_worker_mode();
+        let desk = if svc {
+            windows_service::active_input_desktop_name().unwrap_or_else(|| "Default".to_string())
+        } else {
+            "Default".to_string()
+        };
+        capture_windows_rect_png(ffmpeg_path, rect, svc, &desk, dest)
     }
 
     fn host_system_info(&self, override_host_name: &str) -> HostSystemInfo {

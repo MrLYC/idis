@@ -1,13 +1,201 @@
-use super::SessionRegistry;
-use crate::platform::StandaloneVirtualDisplayHandle;
+use super::flow_control::{ActiveCapture, SharedCaptureHandle};
+use super::{unix_now_secs, ClientSession, SessionRegistry};
+use crate::platform::{DisplayBackend, StandaloneVirtualDisplayHandle};
 use anyhow::{anyhow, Result};
 use serde::Serialize;
-use std::collections::HashSet;
-use std::sync::atomic::Ordering;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use tracing::info;
 
 pub const MAX_STANDALONE_VIRTUAL_DISPLAYS: usize = 4;
+
+pub(super) struct ResolvedScreenTarget {
+    pub handle: Option<SharedCaptureHandle>,
+    pub frame_seq: Option<Arc<AtomicU64>>,
+    pub display_id: u32,
+    pub label: String,
+}
+
+/// Shared screen-target resolver used by iPad live mirroring, continuous screenshots, and target listing.
+/// Canonicalizes `"web:independent"` to `"independent"` and checks both `standalone_web_capture` and
+/// `custom_web_captures["independent"]`.
+pub(super) fn resolve_screen_target_from_parts(
+    screen_id: &str,
+    backend: &Arc<dyn DisplayBackend>,
+    sessions: &Arc<Mutex<HashMap<String, ClientSession>>>,
+    standalone_virtual_displays: &Arc<Mutex<Vec<StandaloneVirtualDisplayEntry>>>,
+    standalone_web_capture: &Arc<Mutex<Option<ActiveCapture>>>,
+    custom_web_captures: &Arc<Mutex<HashMap<String, ActiveCapture>>>,
+) -> Option<ResolvedScreenTarget> {
+    let raw = screen_id.trim();
+    let id = if raw.is_empty() || raw.eq_ignore_ascii_case("main") {
+        "main"
+    } else if raw.eq_ignore_ascii_case("web:independent")
+        || raw.eq_ignore_ascii_case("independent")
+    {
+        "independent"
+    } else {
+        raw
+    };
+
+    if id == "main" {
+        let main_did = backend.main_display_id();
+        let (handle, frame_seq) = custom_web_captures
+            .lock()
+            .ok()
+            .and_then(|m| {
+                m.get("main")
+                    .map(|c| (Some(c.handle.clone()), Some(c.frame_seq.clone())))
+            })
+            .unwrap_or((None, None));
+        return Some(ResolvedScreenTarget {
+            handle,
+            frame_seq,
+            display_id: main_did,
+            label: "电脑主屏幕".to_string(),
+        });
+    }
+
+    if let Some(rest) = id.strip_prefix("vd:") {
+        let vd_id = rest.parse::<u64>().ok()?;
+        let (display_id, name) = standalone_virtual_displays
+            .lock()
+            .ok()?
+            .iter()
+            .find(|v| v.id == vd_id)
+            .map(|v| (v.display_id, v.name.clone()))?;
+        if display_id == 0 {
+            return None;
+        }
+        let key = format!("vd:{vd_id}");
+        let (handle, frame_seq) = custom_web_captures
+            .lock()
+            .ok()
+            .and_then(|m| {
+                m.get(&key)
+                    .map(|c| (Some(c.handle.clone()), Some(c.frame_seq.clone())))
+            })
+            .unwrap_or((None, None));
+        return Some(ResolvedScreenTarget {
+            handle,
+            frame_seq,
+            display_id,
+            label: format!("虚拟屏 · {name}"),
+        });
+    }
+
+    if let Some(rest) = id.strip_prefix("display:") {
+        let did = rest.parse::<u32>().ok()?;
+        if did == 0 {
+            return None;
+        }
+        let extra_name = backend
+            .list_additional_displays()
+            .into_iter()
+            .find(|(d, _, _, _, _, _)| *d == did)
+            .map(|(_, n, _, _, _, _)| n);
+        if extra_name.is_none() && backend.display_bounds(did).is_none() {
+            return None;
+        }
+        let key = format!("display:{did}");
+        let (handle, frame_seq) = custom_web_captures
+            .lock()
+            .ok()
+            .and_then(|m| {
+                m.get(&key)
+                    .map(|c| (Some(c.handle.clone()), Some(c.frame_seq.clone())))
+            })
+            .unwrap_or((None, None));
+        return Some(ResolvedScreenTarget {
+            handle,
+            frame_seq,
+            display_id: did,
+            label: extra_name.unwrap_or_else(|| format!("显示器 #{did}")),
+        });
+    }
+
+    if let Some(fp_or_name) = id.strip_prefix("ipad:") {
+        let fp_clean = fp_or_name.trim();
+        if fp_clean.is_empty() {
+            return None;
+        }
+        let (handle, frame_seq, label) = {
+            let map = sessions.lock().ok()?;
+            let (k, sess) = map.iter().find(|(k, s)| {
+                s.capture.is_some()
+                    && (s
+                        .fingerprint
+                        .as_deref()
+                        .is_some_and(|f| f.eq_ignore_ascii_case(fp_clean))
+                        || s.handshake
+                            .as_ref()
+                            .is_some_and(|h| h.name.trim().eq_ignore_ascii_case(fp_clean))
+                        || k.eq_ignore_ascii_case(fp_clean))
+            })?;
+            let cap = sess.capture.as_ref()?;
+            let name = sess
+                .handshake
+                .as_ref()
+                .map(|h| h.name.trim())
+                .filter(|n| !n.is_empty())
+                .unwrap_or(k.as_str());
+            (
+                cap.handle.clone(),
+                cap.frame_seq.clone(),
+                format!("iPad · {name}"),
+            )
+        };
+        let display_id = handle
+            .lock()
+            .ok()
+            .and_then(|g| g.display_id())
+            .unwrap_or(0);
+        return Some(ResolvedScreenTarget {
+            handle: Some(handle),
+            frame_seq: Some(frame_seq),
+            display_id,
+            label,
+        });
+    }
+
+    if id == "independent" {
+        // Only treat a Web capture as `"independent"` when it actually owns a virtual display
+        // (never a physical fallback monitor on Linux/Windows or macOS Mirror/Main).
+        let cap_info = standalone_web_capture
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .filter(|c| c.owns_virtual_display)
+                    .map(|c| (c.handle.clone(), c.frame_seq.clone()))
+            })
+            .or_else(|| {
+                custom_web_captures.lock().ok().and_then(|m| {
+                    m.get("independent")
+                        .filter(|c| c.owns_virtual_display)
+                        .map(|c| (c.handle.clone(), c.frame_seq.clone()))
+                })
+            });
+        let (handle, frame_seq) = cap_info?;
+        let display_id = handle
+            .lock()
+            .ok()
+            .and_then(|g| g.display_id())
+            .unwrap_or(0);
+        if display_id == 0 {
+            return None;
+        }
+        return Some(ResolvedScreenTarget {
+            handle: Some(handle),
+            frame_seq: Some(frame_seq),
+            display_id,
+            label: "独立网页副屏".to_string(),
+        });
+    }
+
+    None
+}
 
 pub(super) struct StandaloneVirtualDisplayEntry {
     pub id: u64,
@@ -44,22 +232,8 @@ pub struct ScreenTargetInfo {
     pub device_fingerprint: Option<String>,
 }
 
-fn unix_now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 fn sanitize_virtual_display_name(raw: &str, seq: u64) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect::<String>()
-        .trim()
-        .chars()
-        .take(48)
-        .collect();
+    let cleaned = crate::user_config::sanitize_single_line(raw, 48);
     if cleaned.is_empty() {
         format!("虚拟屏 {seq}")
     } else {
@@ -160,6 +334,83 @@ impl SessionRegistry {
         Ok(info_out)
     }
 
+    /// Rename an existing ephemeral standalone virtual display's label in-place without
+    /// destroying the underlying OS display or interrupting active viewers.
+    pub fn rename_standalone_virtual_display(
+        &self,
+        id: u64,
+        raw_name: &str,
+    ) -> Result<StandaloneVirtualDisplayInfo> {
+        let cleaned = crate::user_config::sanitize_single_line(raw_name, 48);
+        if cleaned.is_empty() {
+            return Err(anyhow!("虚拟屏名称不能为空"));
+        }
+        let updated = {
+            let mut list = self.standalone_virtual_displays.lock().unwrap();
+            let Some(entry) = list.iter_mut().find(|e| e.id == id) else {
+                return Err(anyhow!("未找到对应的临时虚拟屏（ID #{id}）"));
+            };
+            entry.name = cleaned.clone();
+            StandaloneVirtualDisplayInfo {
+                id: entry.id,
+                name: entry.name.clone(),
+                width: entry.width,
+                height: entry.height,
+                display_id: entry.display_id,
+                created_at_unix: entry.created_at_unix,
+            }
+        };
+        self.bump_screen_label_epoch();
+        let target_key = format!("vd:{id}");
+        let wakers: Vec<crate::platform::FrameWaker> = {
+            let subs = self.web_subscribers.lock().unwrap();
+            subs.iter()
+                .filter(|s| s.target_screen.as_deref() == Some(target_key.as_str()))
+                .map(|s| s.tx.waker())
+                .collect()
+        };
+        for w in wakers {
+            w.wake();
+        }
+        info!(
+            "Renamed ephemeral standalone virtual display #{} -> '{}' (display_id={})",
+            updated.id, updated.name, updated.display_id
+        );
+        self.notify_auto_screenshot_wake();
+        self.record_external_activity();
+        Ok(updated)
+    }
+
+    /// Called strictly OUTSIDE `web_mode_lock` whenever any independent virtual Web capture is
+    /// torn down (including normal viewer disconnect, mode switch/rollback, or FollowIpad handover),
+    /// so iPads mirroring `"independent"` are never stranded on a destroyed `CGDirectDisplayID`.
+    pub fn on_independent_web_capture_stopped(&self) {
+        self.reset_ipad_sessions_targeting(&["independent".to_string()]);
+        self.notify_auto_screenshot_wake();
+    }
+
+    /// Reset any connected iPad sessions currently mirroring one of `target_ids` back to default mode.
+    /// MUST NOT be called while holding `self.web_mode_lock` or `self.sessions`.
+    pub(super) fn reset_ipad_sessions_targeting(&self, target_ids: &[String]) {
+        if target_ids.is_empty() {
+            return;
+        }
+        let affected_ipads: Vec<String> = {
+            let map = self.sessions.lock().unwrap();
+            map.iter()
+                .filter(|(_, s)| {
+                    s.target_screen.as_deref().is_some_and(|cur| {
+                        target_ids.iter().any(|tid| cur.eq_ignore_ascii_case(tid))
+                    })
+                })
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        for ipad_key in affected_ipads {
+            let _ = self.set_ipad_session_target_screen(&ipad_key, None);
+        }
+    }
+
     /// Destroy an ephemeral standalone virtual display by its runtime ID.
     pub fn remove_standalone_virtual_display(&self, id: u64) -> bool {
         let removed = {
@@ -171,11 +422,13 @@ impl SessionRegistry {
                 "Destroying ephemeral standalone virtual display #{} '{}' (display_id={})",
                 entry.id, entry.name, entry.display_id
             );
-            // Tear down any on-demand Web viewer capture targeting this virtual display BEFORE
-            // destroying the underlying CGVirtualDisplay handle.
+            // Tear down any on-demand Web viewer capture and reset any iPad session mirroring this
+            // virtual display BEFORE destroying the underlying CGVirtualDisplay handle.
             self.on_standalone_virtual_display_removed(entry.id);
+            self.reset_ipad_sessions_targeting(&[format!("vd:{}", entry.id)]);
             entry.handle.stop();
             drop(entry);
+            self.notify_auto_screenshot_wake();
             self.record_external_activity();
             true
         } else {
@@ -246,11 +499,13 @@ impl SessionRegistry {
             });
         }
 
-        let ipad_caps: Vec<(String, Option<String>, super::flow_control::SharedCaptureHandle)> = {
+        let mut ipad_caps: Vec<(u64, String, Option<String>, super::flow_control::SharedCaptureHandle)> = {
             let map = self.sessions.lock().unwrap();
             map.iter()
                 .filter_map(|(k, s)| {
-                    let cap = s.capture.as_ref()?;
+                    // Only list iPads that actually own a virtual extended display; mirroring
+                    // iPads (or Linux/Windows physical-monitor captures) never shadow real displays.
+                    let cap = s.capture.as_ref().filter(|c| c.owns_virtual_display)?;
                     let name = s
                         .handshake
                         .as_ref()
@@ -258,11 +513,12 @@ impl SessionRegistry {
                         .filter(|n| !n.is_empty())
                         .map(|n| n.to_string())
                         .unwrap_or_else(|| k.clone());
-                    Some((name, s.fingerprint.clone(), cap.handle.clone()))
+                    Some((s.id, name, s.fingerprint.clone(), cap.handle.clone()))
                 })
                 .collect()
         };
-        for (name, fp, hdl) in ipad_caps {
+        ipad_caps.sort_by_key(|(id, _, _, _)| *id);
+        for (_, name, fp, hdl) in ipad_caps {
             let (did, handle_bounds) = hdl
                 .lock()
                 .ok()
@@ -299,7 +555,18 @@ impl SessionRegistry {
             .standalone_web_capture
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().map(|c| c.handle.clone()));
+            .and_then(|g| {
+                g.as_ref()
+                    .filter(|c| c.owns_virtual_display)
+                    .map(|c| c.handle.clone())
+            })
+            .or_else(|| {
+                self.custom_web_captures.lock().ok().and_then(|m| {
+                    m.get("independent")
+                        .filter(|c| c.owns_virtual_display)
+                        .map(|c| c.handle.clone())
+                })
+            });
         if let Some(hdl) = web_hdl {
             let (did, handle_bounds) = hdl
                 .lock()
@@ -313,7 +580,7 @@ impl SessionRegistry {
                     .or(handle_bounds)
                     .unwrap_or((0, 0, 0, 0));
                 out.push(ScreenTargetInfo {
-                    id: "web:independent".to_string(),
+                    id: "independent".to_string(),
                     kind: "web".to_string(),
                     name: "独立网页副屏".to_string(),
                     display_id: did,

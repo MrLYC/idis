@@ -203,6 +203,30 @@
     padding: 8px 10px; gap: 8px; align-items: center; flex-wrap: wrap;
     transition: opacity 0.25s ease;
   }
+  .tap-ripple {
+    position: absolute; width: 26px; height: 26px; margin: -13px 0 0 -13px;
+    border-radius: 50%; border: 2px solid var(--accent); background: rgba(88,166,255,0.22);
+    pointer-events: none; z-index: 18; opacity: 0; transform: scale(0.4);
+  }
+  .tap-ripple.right { border-color: var(--warn); background: rgba(210,153,34,0.25); }
+  .tap-ripple.show { animation: tapRippleAnim .26s ease-out forwards; }
+  @keyframes tapRippleAnim {
+    0% { opacity: 0.95; transform: scale(0.45); }
+    100% { opacity: 0; transform: scale(1.35); }
+  }
+  .mobile-kbd-dock {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 10002;
+    background: rgba(22, 27, 34, 0.96); backdrop-filter: blur(10px);
+    border-top: 1px solid var(--border); padding: 8px 10px calc(8px + env(safe-area-inset-bottom, 0px));
+    display: flex; flex-direction: column; gap: 6px;
+    box-shadow: 0 -6px 24px rgba(0, 0, 0, 0.5);
+  }
+  .mobile-kbd-row { display: flex; align-items: center; gap: 6px; }
+  .mobile-kbd-keys {
+    display: flex; align-items: center; gap: 5px; overflow-x: auto; padding-bottom: 2px;
+    -webkit-overflow-scrolling: touch;
+  }
+  .mobile-kbd-keys button { padding: 5px 9px; font-size: 12px; white-space: nowrap; flex: 0 0 auto; }
   body.page-fullscreen { overflow: hidden; background: #000; }
   body.page-fullscreen header { display: none !important; }
   body.page-fullscreen main { max-width: none; margin: 0; padding: 0; }
@@ -328,12 +352,14 @@
         <div class="row">
           <button class="hidden" id="btnToggleControlPause" onclick="toggleRemoteControlActive()">暂停控制</button>
           <span class="row hidden" id="controlQuickKeys" style="gap:4px">
+            <button type="button" class="primary" id="btnMobileKeyboard" onclick="toggleMobileKeyboard()" title="呼出移动端软键盘与常用功能键">⌨️ 键盘</button>
             <button type="button" onclick="sendQuickKeySpecial(0x35)" title="发送 Esc">Esc</button>
             <button type="button" onclick="sendQuickKeySpecial(0x30)" title="发送 Tab">Tab</button>
             <button type="button" onclick="sendQuickKeySpecial(0x33)" title="发送退格">⌫</button>
             <button type="button" onclick="sendQuickKeySpecial(0x24)" title="发送回车">⏎</button>
             <button type="button" class="hidden" id="btnSendSas" onclick="sendHostSas()" title="发送 Windows 安全注意序列 (Ctrl+Alt+Del) 以唤醒锁屏密码框">Ctrl+Alt+Del</button>
-            <input id="remoteTextInput" type="text" placeholder="输入中文/文本后回车发送" style="width:170px;padding:4px 8px;font-size:12px" onkeydown="if(event.key==='Enter'&&!event.isComposing){event.preventDefault();sendRemoteTextInput();}">
+            <input id="remoteTextInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" placeholder="输入文本后回车发送" style="width:160px;padding:4px 8px;font-size:12px" onkeydown="onRemoteTextKeydown(event, 'remoteTextInput')" onbeforeinput="onRemoteTextBeforeInput(event, 'remoteTextInput')">
+            <button type="button" onclick="sendRemoteTextInput('remoteTextInput')" title="发送输入框文本">发送</button>
           </span>
           <button class="hidden" id="btnToggleWebIndepView" onclick="toggleWebIndependentScreen()">切换为独立网页副屏</button>
           <span class="zoom-group" title="缩放画面（支持鼠标滚轮、触控板/双指捏合，放大后可拖拽，按 0 重置）">
@@ -349,6 +375,7 @@
       </div>
       <div class="viewer-stage" id="viewerStage" onmousemove="wakeFsHud()" ontouchstart="wakeFsHud()">
         <video id="screenVideo" autoplay muted playsinline></video>
+        <div class="tap-ripple" id="tapRipple"></div>
         <div class="stage-overlay hidden" id="stageOverlay" onclick="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()">
           <div class="ov-title" id="stageOverlayTitle">连接中...</div>
           <div class="ov-sub" id="stageOverlaySub"></div>
@@ -359,6 +386,8 @@
           <span class="badge info hidden" id="fsStreamSourceBadge"></span>
           <span class="badge ok hidden" id="fsStreamP2pBadge"></span>
           <span id="fsStreamMeta" style="color:var(--muted);font-size:12px"></span>
+          <button class="hidden" id="fsBtnToggleControl" onclick="toggleRemoteControlActive()">控制权</button>
+          <button class="primary hidden" id="fsBtnMobileKeyboard" onclick="toggleMobileKeyboard()" title="呼出软键盘">⌨️ 键盘</button>
           <span class="zoom-group">
             <button onclick="stepViewZoom(-0.25)">−</button>
             <button id="fsBtnZoomReset" onclick="resetViewZoom()">100%</button>
@@ -367,6 +396,25 @@
           <button onclick="toggleFit()">适应/铺满</button>
           <button onclick="reconnectStream()">重连</button>
           <button class="primary" onclick="exitPageFullscreen()">退出全屏 (Esc)</button>
+        </div>
+        <div class="mobile-kbd-dock hidden" id="mobileKbdDock" onclick="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()">
+          <form class="mobile-kbd-row" onsubmit="event.preventDefault(); submitRemoteTextInputDedup('mobileKbdInput', true)">
+            <input id="mobileKbdInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" placeholder="输入文字发送；空框按退格/回车直达主机" style="flex:1;min-width:120px" onkeydown="onRemoteTextKeydown(event, 'mobileKbdInput')" onbeforeinput="onRemoteTextBeforeInput(event, 'mobileKbdInput')">
+            <button type="submit" class="primary" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()">发送</button>
+            <button type="button" onclick="closeMobileKeyboard()">收起</button>
+          </form>
+          <div class="mobile-kbd-keys">
+            <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x35)">Esc</button>
+            <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x30)">Tab</button>
+            <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x33)">⌫ 退格</button>
+            <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x24)">⏎ 回车</button>
+            <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeyText(' ')">空格</button>
+            <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x7B)">←</button>
+            <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x7E)">↑</button>
+            <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x7D)">↓</button>
+            <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x7C)">→</button>
+            <button type="button" class="hidden" id="mobileBtnSendSas" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendHostSas()">Ctrl+Alt+Del</button>
+          </div>
         </div>
       </div>
     </div>
@@ -386,6 +434,9 @@ let remoteControlGranted = false;
 let remoteControlActive = false;
 let ctrlPointerDown = false;
 let ctrlLastMoveSentAt = 0;
+let lastTouchControlAt = 0;
+let lastEmptyBackspaceAt = 0;
+let mobileKeyboardOpen = false;
 let viewerApprovalDenied = false;
 let viewerApprovalAbort = null;
 let ws = null;
@@ -1904,6 +1955,9 @@ function updateControlUi() {
   const btnPause = document.getElementById('btnToggleControlPause');
   const quick = document.getElementById('controlQuickKeys');
   const btnSas = document.getElementById('btnSendSas');
+  const mobileBtnSas = document.getElementById('mobileBtnSendSas');
+  const fsBtnCtrl = document.getElementById('fsBtnToggleControl');
+  const fsBtnKbd = document.getElementById('fsBtnMobileKeyboard');
   const stage = document.getElementById('viewerStage');
   if (remoteControlGranted) {
     if (btnPause) {
@@ -1916,12 +1970,22 @@ function updateControlUi() {
         btnPause.textContent = remoteControlActive ? '暂停控制(缩放)' : '继续主控';
       }
     }
+    if (fsBtnCtrl) {
+      fsBtnCtrl.classList.remove('hidden');
+      fsBtnCtrl.className = canSelfToggleControl ? 'warn' : '';
+      fsBtnCtrl.textContent = canSelfToggleControl
+        ? '关闭控制'
+        : (remoteControlActive ? '暂停控制' : '继续主控');
+    }
+    if (fsBtnKbd) fsBtnKbd.classList.toggle('hidden', !remoteControlActive);
     if (quick) quick.classList.toggle('hidden', !remoteControlActive);
     if (btnSas) btnSas.classList.toggle('hidden', !(remoteControlActive && hostCanSendSas));
+    if (mobileBtnSas) mobileBtnSas.classList.toggle('hidden', !(remoteControlActive && hostCanSendSas));
+    if (!remoteControlActive && mobileKeyboardOpen) closeMobileKeyboard();
     if (badge) {
       badge.className = remoteControlActive ? 'badge ok' : 'badge warn';
       badge.textContent = remoteControlActive
-        ? (canSelfToggleControl ? '固定主控 · 可操作键鼠' : '主控中 · 可操作键鼠')
+        ? (canSelfToggleControl ? '固定主控 · 单指点拖 / 长按右键 / 双指缩放' : '主控中 · 单指点拖 / 长按右键 / 双指缩放')
         : '主控已暂停 · 缩放浏览';
     }
     if (stage) stage.style.cursor = remoteControlActive ? 'default' : '';
@@ -1936,8 +2000,21 @@ function updateControlUi() {
         btnPause.className = 'hidden';
       }
     }
+    if (fsBtnCtrl) {
+      if (canSelfToggleControl) {
+        fsBtnCtrl.classList.remove('hidden');
+        fsBtnCtrl.className = 'ok';
+        fsBtnCtrl.textContent = '开启控制';
+      } else {
+        fsBtnCtrl.classList.add('hidden');
+        fsBtnCtrl.className = 'hidden';
+      }
+    }
+    if (fsBtnKbd) fsBtnKbd.classList.add('hidden');
     if (quick) quick.classList.add('hidden');
     if (btnSas) btnSas.classList.add('hidden');
+    if (mobileBtnSas) mobileBtnSas.classList.add('hidden');
+    if (mobileKeyboardOpen) closeMobileKeyboard();
     if (badge) {
       badge.className = 'badge info';
       badge.textContent = canSelfToggleControl
@@ -1946,6 +2023,60 @@ function updateControlUi() {
     }
     if (stage) stage.style.cursor = '';
   }
+}
+
+function positionMobileKeyboardDock() {
+  const dock = document.getElementById('mobileKbdDock');
+  if (!dock || dock.classList.contains('hidden')) return;
+  if (typeof window !== 'undefined' && window.visualViewport) {
+    const vv = window.visualViewport;
+    const offsetBottom = Math.max(0, window.innerHeight - vv.height - vv.offsetTop);
+    dock.style.bottom = `${Math.round(offsetBottom)}px`;
+  } else {
+    dock.style.bottom = '0px';
+  }
+}
+
+function openMobileKeyboard() {
+  if (!isRemoteControlActive()) return;
+  const dock = document.getElementById('mobileKbdDock');
+  const inp = document.getElementById('mobileKbdInput');
+  if (!dock || !inp) return;
+  mobileKeyboardOpen = true;
+  dock.classList.remove('hidden');
+  positionMobileKeyboardDock();
+  try {
+    inp.focus({ preventScroll: true });
+  } catch (_) {
+    try { inp.focus(); } catch (_) {}
+  }
+  wakeFsHud();
+}
+
+function closeMobileKeyboard() {
+  mobileKeyboardOpen = false;
+  const dock = document.getElementById('mobileKbdDock');
+  const inp = document.getElementById('mobileKbdInput');
+  if (inp && document.activeElement === inp) {
+    try { inp.blur(); } catch (_) {}
+  }
+  if (dock) {
+    dock.classList.add('hidden');
+    dock.style.bottom = '0px';
+  }
+}
+
+function toggleMobileKeyboard() {
+  if (mobileKeyboardOpen) {
+    closeMobileKeyboard();
+  } else {
+    openMobileKeyboard();
+  }
+}
+
+if (typeof window !== 'undefined' && window.visualViewport) {
+  window.visualViewport.addEventListener('resize', positionMobileKeyboardDock);
+  window.visualViewport.addEventListener('scroll', positionMobileKeyboardDock);
 }
 
 function toggleRemoteControlActive() {
@@ -1968,9 +2099,24 @@ function toggleRemoteControlActive() {
   updateControlUi();
 }
 
+function keepMobileKbdFocus() {
+  if (!mobileKeyboardOpen) return;
+  const el = document.getElementById('mobileKbdInput');
+  if (el && document.activeElement !== el) {
+    try { el.focus({ preventScroll: true }); } catch (_) {}
+  }
+}
+
 function sendQuickKeySpecial(keyCode) {
   if (!isRemoteControlActive()) return;
   sendWsJson({ type: 'input', kind: 'key_special', key_code: keyCode });
+  keepMobileKbdFocus();
+}
+
+function sendQuickKeyText(text) {
+  if (!isRemoteControlActive() || !text) return;
+  sendWsJson({ type: 'input', kind: 'key_text', text: String(text).slice(0, 64) });
+  keepMobileKbdFocus();
 }
 
 function sendHostSas() {
@@ -1979,27 +2125,126 @@ function sendHostSas() {
   showToast('已向主机发送 Ctrl+Alt+Del (SAS)', 'info');
 }
 
-function sendRemoteTextInput() {
+function sendRemoteTextInput(inputId = 'remoteTextInput', keepFocus = false) {
   if (!isRemoteControlActive()) return;
-  const el = document.getElementById('remoteTextInput');
+  const el = document.getElementById(inputId);
   if (!el) return;
   const txt = el.value;
-  if (!txt) return;
-  sendWsJson({ type: 'input', kind: 'key_text', text: txt.slice(0, 64) });
+  if (!txt) {
+    if (keepFocus) {
+      sendQuickKeySpecial(0x24);
+      try { el.focus({ preventScroll: true }); } catch (_) {}
+    }
+    return;
+  }
+  const chars = Array.from(txt);
+  const maxTotal = 1024;
+  const capped = chars.length > maxTotal ? chars.slice(0, maxTotal) : chars;
+  for (let i = 0; i < capped.length; i += 64) {
+    sendWsJson({ type: 'input', kind: 'key_text', text: capped.slice(i, i + 64).join('') });
+  }
+  if (chars.length > maxTotal) {
+    showToast(`单次最多发送 ${maxTotal} 个字符，已截断超出部分`, 'warn');
+  }
   el.value = '';
+  if (keepFocus) {
+    try { el.focus({ preventScroll: true }); } catch (_) {}
+  }
+}
+
+let lastMobileSubmitAt = 0;
+
+function submitRemoteTextInputDedup(inputId, keepFocus) {
+  const now = Date.now();
+  if (now - lastMobileSubmitAt < 80) return;
+  lastMobileSubmitAt = now;
+  sendRemoteTextInput(inputId, keepFocus);
+}
+
+function onRemoteTextKeydown(e, inputId) {
+  if (!isRemoteControlActive()) return;
+  const el = document.getElementById(inputId);
+  if (e.isComposing || e.keyCode === 229) return;
+  if (e.key === 'Enter') {
+    e.preventDefault();
+    if (el && el.value) {
+      submitRemoteTextInputDedup(inputId, inputId === 'mobileKbdInput');
+    } else {
+      lastMobileSubmitAt = Date.now();
+      sendQuickKeySpecial(0x24);
+    }
+    return;
+  }
+  if (e.key === 'Backspace' && el && !el.value) {
+    e.preventDefault();
+    lastEmptyBackspaceAt = Date.now();
+    sendQuickKeySpecial(0x33);
+    return;
+  }
+  if (e.key === 'Tab') {
+    e.preventDefault();
+    sendQuickKeySpecial(0x30);
+    return;
+  }
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    sendQuickKeySpecial(0x35);
+  }
+}
+
+function onRemoteTextBeforeInput(e, inputId) {
+  if (!isRemoteControlActive()) return;
+  const el = document.getElementById(inputId);
+  if (e.inputType === 'deleteContentBackward' && el && !el.value) {
+    const now = Date.now();
+    if (now - lastEmptyBackspaceAt > 40) {
+      lastEmptyBackspaceAt = now;
+      sendQuickKeySpecial(0x33);
+    }
+  } else if (e.inputType === 'insertLineBreak' || e.inputType === 'insertParagraph') {
+    e.preventDefault();
+    submitRemoteTextInputDedup(inputId, inputId === 'mobileKbdInput');
+  }
+}
+
+function showTapRipple(clientX, clientY, isRightClick = false) {
+  const stage = document.getElementById('viewerStage');
+  const ripple = document.getElementById('tapRipple');
+  if (!stage || !ripple) return;
+  const sRect = stage.getBoundingClientRect();
+  ripple.style.left = `${(clientX - sRect.left).toFixed(1)}px`;
+  ripple.style.top = `${(clientY - sRect.top).toFixed(1)}px`;
+  ripple.classList.toggle('right', !!isRightClick);
+  ripple.classList.remove('show');
+  void ripple.offsetWidth;
+  ripple.classList.add('show');
 }
 
 function clientToNormalizedVideo(clientX, clientY, clampOutside) {
   const stage = document.getElementById('viewerStage');
   const video = document.getElementById('screenVideo');
   if (!stage || !video) return null;
-  const rect = stage.getBoundingClientRect();
-  const rendered = getRenderedVideoSize(stage, video);
-  const rw = rendered.w * viewScale;
-  const rh = rendered.h * viewScale;
+  const vRect = video.getBoundingClientRect();
+  if (!vRect || vRect.width <= 1 || vRect.height <= 1) return null;
+  const vw = video.videoWidth || 0;
+  const vh = video.videoHeight || 0;
+  let rw = vRect.width;
+  let rh = vRect.height;
+  if (vw > 0 && vh > 0) {
+    const videoRatio = vw / vh;
+    const boxRatio = vRect.width / vRect.height;
+    const isCover = stage.classList.contains('fill');
+    if (isCover ? (videoRatio > boxRatio) : (videoRatio < boxRatio)) {
+      rw = vRect.height * videoRatio;
+      rh = vRect.height;
+    } else {
+      rw = vRect.width;
+      rh = vRect.width / videoRatio;
+    }
+  }
   if (rw <= 1 || rh <= 1) return null;
-  const left = rect.left + rect.width / 2 + viewTx - rw / 2;
-  const top = rect.top + rect.height / 2 + viewTy - rh / 2;
+  const left = vRect.left + (vRect.width - rw) / 2;
+  const top = vRect.top + (vRect.height - rh) / 2;
   const nx = (clientX - left) / rw;
   const ny = (clientY - top) / rh;
   if (!clampOutside && (nx < 0 || nx > 1 || ny < 0 || ny > 1)) return null;
@@ -2128,15 +2373,18 @@ function initViewerPanZoom() {
     video.addEventListener('resize', () => applyViewTransform());
   }
 
+  const isStageOverlayTarget = (target) => !!(target && target.closest && target.closest('#fsHud, #mobileKbdDock, #stageOverlay'));
+
   // Mouse wheel & trackpad pinch zoom (centered on cursor)
   stage.addEventListener('contextmenu', (e) => {
+    if (isStageOverlayTarget(e.target)) return;
     if (isRemoteControlActive()) {
       e.preventDefault();
     }
   });
 
   stage.addEventListener('wheel', (e) => {
-    if (e.target && e.target.closest('#fsHud')) return;
+    if (isStageOverlayTarget(e.target)) return;
     e.preventDefault();
     wakeFsHud();
     if (isRemoteControlActive()) {
@@ -2165,7 +2413,7 @@ function initViewerPanZoom() {
 
   // Prevent Safari native page pinch-zoom on viewer stage
   const blockGesture = (e) => {
-    if (e.target && e.target.closest('#fsHud')) return;
+    if (isStageOverlayTarget(e.target)) return;
     e.preventDefault();
   };
   stage.addEventListener('gesturestart', blockGesture, { passive: false });
@@ -2173,13 +2421,16 @@ function initViewerPanZoom() {
 
   // Mouse remote-control (when controller) or click-and-drag pan (when zoomed in read-only)
   stage.addEventListener('mousedown', (e) => {
-    if (e.target && e.target.closest('#fsHud')) return;
+    if (isStageOverlayTarget(e.target)) return;
+    if (Date.now() - lastTouchControlAt < 650) return;
     if (isRemoteControlActive() && (e.button === 0 || e.button === 2)) {
       const pt = clientToNormalizedVideo(e.clientX, e.clientY, false);
       if (!pt) return;
       e.preventDefault();
-      const txtEl = document.getElementById('remoteTextInput');
-      if (txtEl && document.activeElement === txtEl) txtEl.blur();
+      for (const tid of ['remoteTextInput', 'mobileKbdInput']) {
+        const txtEl = document.getElementById(tid);
+        if (txtEl && document.activeElement === txtEl) txtEl.blur();
+      }
       if (e.button === 0) ctrlPointerDown = true;
       sendWsJson({
         type: 'input',
@@ -2203,8 +2454,9 @@ function initViewerPanZoom() {
   });
 
   stage.addEventListener('mousemove', (e) => {
+    if (Date.now() - lastTouchControlAt < 650) return;
     if (!isRemoteControlActive() || ctrlPointerDown) return;
-    if (e.target && e.target.closest('#fsHud')) return;
+    if (isStageOverlayTarget(e.target)) return;
     const now = Date.now();
     if (now - ctrlLastMoveSentAt < 25) return;
     const pt = clientToNormalizedVideo(e.clientX, e.clientY, false);
@@ -2214,6 +2466,7 @@ function initViewerPanZoom() {
   });
 
   window.addEventListener('mousemove', (e) => {
+    if (Date.now() - lastTouchControlAt < 650) return;
     if (ctrlPointerDown && isRemoteControlActive()) {
       const now = Date.now();
       if (now - ctrlLastMoveSentAt < 16) return;
@@ -2233,7 +2486,7 @@ function initViewerPanZoom() {
   });
 
   const endMouseDrag = (e) => {
-    if (ctrlPointerDown) {
+    if (ctrlPointerDown && (Date.now() - lastTouchControlAt >= 650 || (e && e.type === 'blur'))) {
       ctrlPointerDown = false;
       if (isRemoteControlActive()) {
         const pt = (e && typeof e.clientX === 'number')
@@ -2255,7 +2508,7 @@ function initViewerPanZoom() {
   window.addEventListener('blur', endMouseDrag);
 
   stage.addEventListener('click', (e) => {
-    if (e.target && e.target.closest('#fsHud')) return;
+    if (isStageOverlayTarget(e.target)) return;
     if (mouseDragMoved) {
       mouseDragMoved = false;
       return;
@@ -2265,7 +2518,7 @@ function initViewerPanZoom() {
 
   // Double-click: skip fullscreen/zoom toggle while controlling so remote double-clicks work normally
   stage.addEventListener('dblclick', (e) => {
-    if (e.target && e.target.closest('#fsHud')) return;
+    if (isStageOverlayTarget(e.target)) return;
     if (isRemoteControlActive()) {
       e.preventDefault();
       return;
@@ -2277,18 +2530,87 @@ function initViewerPanZoom() {
     }
   });
 
-  // Touch: 2-finger pinch-to-zoom + pan, and 1-finger drag when zoomed
+  // Touch: when controlling, 1-finger tap/drag/long-press-right-click maps accurately to video
+  // coordinates even while zoomed; 2-finger pinch always zooms & pans cleanly without stray clicks.
+  let touchCtrlStartX = 0;
+  let touchCtrlStartY = 0;
+  let touchCtrlStartPt = null;
+  let touchCtrlLastPt = null;
+  let touchCtrlDragging = false;
+  let touchCtrlRightClicked = false;
+  let touchLongPressTimer = null;
+  const clearTouchLongPress = () => {
+    if (touchLongPressTimer) {
+      clearTimeout(touchLongPressTimer);
+      touchLongPressTimer = null;
+    }
+  };
+  const cancelTouchCtrlDrag = () => {
+    clearTouchLongPress();
+    if (touchCtrlDragging) {
+      touchCtrlDragging = false;
+      ctrlPointerDown = false;
+      if (isRemoteControlActive() && touchCtrlLastPt) {
+        sendWsJson({ type: 'input', kind: 'up', x: touchCtrlLastPt.x, y: touchCtrlLastPt.y });
+      }
+    }
+    touchCtrlStartPt = null;
+    touchCtrlLastPt = null;
+    touchCtrlRightClicked = false;
+  };
+
   stage.addEventListener('touchstart', (e) => {
-    if (e.target && e.target.closest('#fsHud')) return;
+    if (isStageOverlayTarget(e.target)) return;
     wakeFsHud();
     if (e.touches.length === 2) {
       e.preventDefault();
+      cancelTouchCtrlDrag();
       const t0 = e.touches[0], t1 = e.touches[1];
       touchMode = 'pinch';
       pinchPrevDist = Math.max(1, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
       pinchPrevMidX = (t0.clientX + t1.clientX) / 2;
       pinchPrevMidY = (t0.clientY + t1.clientY) / 2;
-    } else if (e.touches.length === 1 && viewScale > 1.001) {
+      return;
+    }
+    if (e.touches.length === 1 && isRemoteControlActive()) {
+      const t = e.touches[0];
+      const pt = clientToNormalizedVideo(t.clientX, t.clientY, false);
+      lastTouchControlAt = Date.now();
+      if (!pt) {
+        touchMode = 'none';
+        return;
+      }
+      e.preventDefault();
+      touchMode = 'ctrl';
+      touchCtrlStartX = t.clientX;
+      touchCtrlStartY = t.clientY;
+      touchCtrlStartPt = pt;
+      touchCtrlLastPt = pt;
+      touchCtrlDragging = false;
+      touchCtrlRightClicked = false;
+      sendWsJson({ type: 'input', kind: 'move', x: pt.x, y: pt.y });
+      clearTouchLongPress();
+      const lpX = t.clientX, lpY = t.clientY;
+      touchLongPressTimer = setTimeout(() => {
+        touchLongPressTimer = null;
+        if (touchMode !== 'ctrl' || touchCtrlDragging || !touchCtrlStartPt || !isRemoteControlActive()) return;
+        touchCtrlRightClicked = true;
+        lastTouchControlAt = Date.now();
+        sendWsJson({
+          type: 'input',
+          kind: 'down',
+          x: touchCtrlStartPt.x,
+          y: touchCtrlStartPt.y,
+          right_click: true,
+        });
+        showTapRipple(lpX, lpY, true);
+        if (navigator && typeof navigator.vibrate === 'function') {
+          try { navigator.vibrate(15); } catch (_) {}
+        }
+      }, 520);
+      return;
+    }
+    if (e.touches.length === 1 && viewScale > 1.001) {
       e.preventDefault();
       touchMode = 'pan';
       touchPrevX = e.touches[0].clientX;
@@ -2299,9 +2621,10 @@ function initViewerPanZoom() {
   }, { passive: false });
 
   stage.addEventListener('touchmove', (e) => {
-    if (e.target && e.target.closest('#fsHud')) return;
+    if (isStageOverlayTarget(e.target)) return;
     if (e.touches.length === 2) {
       e.preventDefault();
+      if (touchMode === 'ctrl') cancelTouchCtrlDrag();
       const t0 = e.touches[0], t1 = e.touches[1];
       const dist = Math.max(1, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
       const midX = (t0.clientX + t1.clientX) / 2;
@@ -2319,6 +2642,25 @@ function initViewerPanZoom() {
       pinchPrevDist = dist;
       pinchPrevMidX = midX;
       pinchPrevMidY = midY;
+    } else if (e.touches.length === 1 && touchMode === 'ctrl' && isRemoteControlActive()) {
+      e.preventDefault();
+      lastTouchControlAt = Date.now();
+      const t = e.touches[0];
+      const pt = clientToNormalizedVideo(t.clientX, t.clientY, true);
+      if (!pt || touchCtrlRightClicked) return;
+      touchCtrlLastPt = pt;
+      if (!touchCtrlDragging) {
+        if (Math.hypot(t.clientX - touchCtrlStartX, t.clientY - touchCtrlStartY) <= 8) return;
+        clearTouchLongPress();
+        touchCtrlDragging = true;
+        ctrlPointerDown = true;
+        const downPt = touchCtrlStartPt || pt;
+        sendWsJson({ type: 'input', kind: 'down', x: downPt.x, y: downPt.y, right_click: false });
+      }
+      const now = Date.now();
+      if (now - ctrlLastMoveSentAt < 16) return;
+      ctrlLastMoveSentAt = now;
+      sendWsJson({ type: 'input', kind: 'drag', x: pt.x, y: pt.y });
     } else if (e.touches.length === 1 && touchMode === 'pan' && viewScale > 1.001) {
       e.preventDefault();
       const x = e.touches[0].clientX;
@@ -2332,18 +2674,47 @@ function initViewerPanZoom() {
   }, { passive: false });
 
   const onTouchEndOrCancel = (e) => {
+    clearTouchLongPress();
+    if (touchMode === 'ctrl') {
+      if (e.touches.length === 0) {
+        lastTouchControlAt = Date.now();
+        if (touchCtrlRightClicked) {
+          // Right-click already emitted on long-press
+        } else if (touchCtrlDragging) {
+          ctrlPointerDown = false;
+          if (isRemoteControlActive() && touchCtrlLastPt) {
+            sendWsJson({ type: 'input', kind: 'up', x: touchCtrlLastPt.x, y: touchCtrlLastPt.y });
+          }
+        } else if (e.type === 'touchend' && isRemoteControlActive() && touchCtrlStartPt) {
+          const ct = (e.changedTouches && e.changedTouches[0]) ? e.changedTouches[0] : null;
+          const tapPt = (ct ? clientToNormalizedVideo(ct.clientX, ct.clientY, false) : null) || touchCtrlStartPt;
+          sendWsJson({ type: 'input', kind: 'down', x: tapPt.x, y: tapPt.y, right_click: false });
+          sendWsJson({ type: 'input', kind: 'up', x: tapPt.x, y: tapPt.y });
+          if (ct) showTapRipple(ct.clientX, ct.clientY, false);
+        }
+        touchCtrlStartPt = null;
+        touchCtrlLastPt = null;
+        touchCtrlDragging = false;
+        touchCtrlRightClicked = false;
+        touchMode = 'none';
+      }
+      return;
+    }
     if (e.touches.length === 2) {
       const t0 = e.touches[0], t1 = e.touches[1];
       touchMode = 'pinch';
       pinchPrevDist = Math.max(1, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
       pinchPrevMidX = (t0.clientX + t1.clientX) / 2;
       pinchPrevMidY = (t0.clientY + t1.clientY) / 2;
-    } else if (e.touches.length === 1 && viewScale > 1.001) {
+    } else if (e.touches.length === 1 && touchMode === 'pinch' && isRemoteControlActive()) {
+      // Wait for all fingers to lift after 2-finger zoom while controlling so no stray tap fires
+      touchMode = 'pinch_cooldown';
+    } else if (e.touches.length === 1 && viewScale > 1.001 && !isRemoteControlActive()) {
       // Smooth handoff from 2-finger pinch to 1-finger drag without jump
       touchMode = 'pan';
       touchPrevX = e.touches[0].clientX;
       touchPrevY = e.touches[0].clientY;
-    } else {
+    } else if (e.touches.length === 0) {
       touchMode = 'none';
     }
   };

@@ -375,11 +375,42 @@ pub struct HostSystemInfo {
     pub cpu_count: u64,
 }
 
+/// A shareable desktop application window (macOS ScreenCaptureKit single-window sharing).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ShareableWindowInfo {
+    pub id: u32,
+    pub app: String,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    pub on_screen: bool,
+}
+
+impl ShareableWindowInfo {
+    pub fn display_label(&self) -> String {
+        let app = self.app.trim();
+        let title = self.title.trim();
+        if title.is_empty() || title.eq_ignore_ascii_case(app) {
+            if app.is_empty() {
+                format!("窗口 #{}", self.id)
+            } else {
+                format!("窗口 · {app}")
+            }
+        } else {
+            let short_title: String = title.chars().take(48).collect();
+            let suffix = if title.chars().count() > 48 { "…" } else { "" };
+            format!("窗口 · {app} - {short_title}{suffix}")
+        }
+    }
+}
+
 /// Parameters for starting display capture and H.264 encoding.
 #[derive(Debug, Clone)]
 pub struct CaptureParams {
     pub mode: CaptureMode,
     pub display_id: u32,
+    /// Optional OS window ID (`0` = display capture, `> 0` = macOS single-window view-only capture).
+    pub window_id: u32,
     pub capture_rect: Option<CaptureRect>,
     pub width: u32,
     pub height: u32,
@@ -600,6 +631,16 @@ pub trait DisplayBackend: Send + Sync {
 
     /// Additional non-primary OS displays `(display_id, name, x, y, width, height)` available for window routing.
     fn list_additional_displays(&self) -> Vec<(u32, String, i32, i32, u32, u32)> {
+        Vec::new()
+    }
+
+    /// Whether this platform supports sharing a single desktop application window (`window:<wid>`, view-only).
+    fn supports_window_capture(&self) -> bool {
+        false
+    }
+
+    /// Enumerate currently shareable desktop windows (macOS only; empty on other platforms).
+    fn list_shareable_windows(&self) -> Vec<ShareableWindowInfo> {
         Vec::new()
     }
 

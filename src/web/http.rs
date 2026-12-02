@@ -399,12 +399,18 @@ pub(super) fn send_viewer_html_response(
     stream: &mut TcpStream,
     extra_headers: &[String],
     body: &[u8],
+    frame_ancestors: Option<&str>,
 ) -> Result<()> {
-    send_response_with_csp(
+    let ancestors = frame_ancestors.unwrap_or("'none'");
+    let csp = format!(
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self' ws: wss:; frame-ancestors {ancestors}; base-uri 'none'"
+    );
+    send_response_with_csp_and_framing(
         stream,
         "200 OK",
         "text/html; charset=utf-8",
-        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'",
+        &csp,
+        frame_ancestors.is_none(),
         extra_headers,
         body,
     )
@@ -418,6 +424,23 @@ fn send_response_with_csp(
     extra_headers: &[String],
     body: &[u8],
 ) -> Result<()> {
+    send_response_with_csp_and_framing(stream, status, content_type, csp, true, extra_headers, body)
+}
+
+fn send_response_with_csp_and_framing(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    csp: &str,
+    deny_framing: bool,
+    extra_headers: &[String],
+    body: &[u8],
+) -> Result<()> {
+    let xfo = if deny_framing {
+        "X-Frame-Options: DENY\r\n"
+    } else {
+        ""
+    };
     let mut hdr = format!(
         "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
@@ -425,7 +448,7 @@ fn send_response_with_csp(
          Connection: close\r\n\
          Cache-Control: no-store\r\n\
          X-Content-Type-Options: nosniff\r\n\
-         X-Frame-Options: DENY\r\n\
+         {xfo}\
          Referrer-Policy: no-referrer\r\n\
          Content-Security-Policy: {csp}\r\n",
         body.len()

@@ -40,6 +40,8 @@ pub struct MockBackend {
     pub recorded_quality_updates: Arc<Mutex<Vec<(u32, u32, u32)>>>,
     pub recorded_capture_modes: Arc<Mutex<Vec<crate::config::CaptureMode>>>,
     pub recorded_capture_display_ids: Arc<Mutex<Vec<u32>>>,
+    pub recorded_capture_window_ids: Arc<Mutex<Vec<u32>>>,
+    pub shareable_windows: Arc<Mutex<Vec<crate::platform::ShareableWindowInfo>>>,
     pub recorded_pauses: Arc<Mutex<Vec<bool>>>,
     pub keyframe_requests: Arc<AtomicUsize>,
     pub query_cursor_calls: Arc<AtomicUsize>,
@@ -82,6 +84,8 @@ impl Default for MockBackend {
             recorded_quality_updates: Arc::new(Mutex::new(Vec::new())),
             recorded_capture_modes: Arc::new(Mutex::new(Vec::new())),
             recorded_capture_display_ids: Arc::new(Mutex::new(Vec::new())),
+            recorded_capture_window_ids: Arc::new(Mutex::new(Vec::new())),
+            shareable_windows: Arc::new(Mutex::new(Vec::new())),
             recorded_pauses: Arc::new(Mutex::new(Vec::new())),
             keyframe_requests: Arc::new(AtomicUsize::new(0)),
             query_cursor_calls: Arc::new(AtomicUsize::new(0)),
@@ -367,6 +371,14 @@ impl DisplayBackend for MockBackend {
         self.additional_displays.lock().unwrap().clone()
     }
 
+    fn supports_window_capture(&self) -> bool {
+        true
+    }
+
+    fn list_shareable_windows(&self) -> Vec<crate::platform::ShareableWindowInfo> {
+        self.shareable_windows.lock().unwrap().clone()
+    }
+
     fn save_display_screenshot_png(
         &self,
         display_id: u32,
@@ -509,6 +521,12 @@ impl DisplayBackend for MockBackend {
             .lock()
             .unwrap()
             .push(params.display_id);
+        if params.window_id != 0 {
+            self.recorded_capture_window_ids
+                .lock()
+                .unwrap()
+                .push(params.window_id);
+        }
         let (tx, rx) = if params.all_intra {
             latest_frame_channel()
         } else {

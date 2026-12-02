@@ -220,11 +220,12 @@
     border-top: 1px solid var(--border); padding: 6px 10px calc(8px + env(safe-area-inset-bottom, 0px));
     display: flex; flex-direction: column; gap: 6px;
     box-shadow: 0 -6px 24px rgba(0, 0, 0, 0.5);
+    touch-action: none; overscroll-behavior: contain;
   }
   .mobile-kbd-dock.dock-top {
     top: 0; bottom: auto;
     border-top: none; border-bottom: 1px solid var(--border);
-    padding: calc(6px + env(safe-area-inset-top, 0px)) 10px 8px;
+    padding: calc(8px + env(safe-area-inset-top, 0px)) 10px 8px;
     box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
   }
   .mobile-kbd-dock.dock-floating {
@@ -243,7 +244,8 @@
   .mobile-kbd-drag {
     flex: 1; display: inline-flex; align-items: center; gap: 6px;
     padding: 3px 6px; border-radius: 6px; color: var(--muted); font-size: 12px;
-    cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none;
+    cursor: grab; touch-action: none; overscroll-behavior: contain;
+    user-select: none; -webkit-user-select: none;
   }
   .mobile-kbd-drag:active { cursor: grabbing; color: var(--text); background: rgba(255, 255, 255, 0.06); }
   .mobile-kbd-head-actions { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; }
@@ -251,31 +253,36 @@
   .mobile-kbd-row { display: flex; align-items: center; gap: 6px; }
   .mobile-kbd-keys {
     display: flex; align-items: center; gap: 5px; overflow-x: auto; padding-bottom: 2px;
+    touch-action: pan-x; overscroll-behavior-x: contain;
     -webkit-overflow-scrolling: touch;
   }
   .mobile-kbd-keys button { padding: 5px 9px; font-size: 12px; white-space: nowrap; flex: 0 0 auto; }
-  body.page-fullscreen { overflow: hidden; background: #000; }
-  body.page-fullscreen header { display: none !important; }
-  body.page-fullscreen main { max-width: none; margin: 0; padding: 0; }
-  body.page-fullscreen #secViewStage .card {
+  body.page-fullscreen, body.popup-mode { overflow: hidden; overscroll-behavior: none; background: #000; }
+  body.page-fullscreen header, body.popup-mode header { display: none !important; }
+  body.page-fullscreen main, body.popup-mode main { max-width: none; margin: 0; padding: 0; }
+  body.page-fullscreen #secViewStage .card, body.popup-mode #secViewStage .card {
     border: none; border-radius: 0; padding: 0; margin: 0; background: #000;
   }
-  body.page-fullscreen .viewer-toolbar { display: none !important; }
-  body.page-fullscreen .viewer-stage {
+  body.page-fullscreen .viewer-toolbar, body.popup-mode .viewer-toolbar { display: none !important; }
+  body.page-fullscreen .viewer-stage, body.popup-mode .viewer-stage {
     position: fixed; inset: 0; width: 100vw; height: 100vh; height: 100dvh;
     min-height: 0; border: none; border-radius: 0; z-index: 9999; background: #000;
+    touch-action: none;
   }
-  body.page-fullscreen .viewer-stage video {
-    width: 100%; height: 100%; max-height: none;
+  body.page-fullscreen .viewer-stage video, body.popup-mode .viewer-stage video {
+    width: 100%; height: 100%; max-height: none; touch-action: none;
   }
-  body.page-fullscreen .fs-hud { display: flex; }
-  body.page-fullscreen .fs-hud.idle { opacity: 0; pointer-events: none; }
-  body.popup-mode header { display: none !important; }
-  body.popup-mode main { max-width: none; margin: 0; padding: 6px; }
-  body.popup-mode #secViewStage .card { padding: 8px 10px; margin: 0; border-radius: 8px; }
-  body.popup-mode .viewer-toolbar { margin-bottom: 6px; gap: 6px; }
-  body.popup-mode .viewer-stage { min-height: calc(100vh - 68px); min-height: calc(100dvh - 68px); }
-  body.popup-mode .viewer-stage video { max-height: calc(100vh - 68px); max-height: calc(100dvh - 68px); }
+  body.page-fullscreen .fs-hud, body.popup-mode .fs-hud { display: flex; }
+  body.page-fullscreen .fs-hud.idle, body.popup-mode .fs-hud.idle { opacity: 0; pointer-events: none; }
+  .fs-hud-pull {
+    display: none; position: fixed; top: 4px; left: 50%; transform: translateX(-50%); z-index: 10000;
+    padding: 3px 12px; border-radius: 999px; font-size: 11px; line-height: 1.2;
+    background: rgba(13, 17, 23, 0.55); color: rgba(230, 237, 243, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.14); backdrop-filter: blur(6px);
+    cursor: pointer; user-select: none; -webkit-user-select: none;
+  }
+  body.page-fullscreen .fs-hud.idle ~ .fs-hud-pull,
+  body.popup-mode .fs-hud.idle ~ .fs-hud-pull { display: inline-flex; align-items: center; gap: 4px; }
   code { background: var(--panel-alt); padding: 2px 6px; border-radius: 4px; font-size: 12px; }
   .sku-form { display: flex; flex-direction: column; gap: 11px; }
   .sku-row { display: flex; align-items: flex-start; gap: 10px; flex-wrap: wrap; }
@@ -389,18 +396,19 @@
             <button type="button" onclick="sendRemoteTextInput('remoteTextInput')" title="发送输入框文本">发送</button>
           </span>
           <button class="hidden" id="btnToggleWebIndepView" onclick="toggleWebIndependentScreen()">切换为独立网页副屏</button>
-          <span class="zoom-group" title="缩放画面（支持鼠标滚轮、触控板/双指捏合，放大后可拖拽，按 0 重置）">
+          <span class="zoom-group" id="viewerZoomGroup" title="缩放画面（仅只读/退出主控时可用：支持鼠标滚轮、触控板/双指捏合，放大后可拖拽，按 0 重置）">
             <button onclick="stepViewZoom(-0.25)">−</button>
             <button id="btnZoomReset" onclick="resetViewZoom()">100%</button>
             <button onclick="stepViewZoom(0.25)">+</button>
           </span>
           <button onclick="reconnectStream()">重连画面</button>
-          <button onclick="toggleFit()">适应/铺满</button>
+          <button id="btnToggleFit" onclick="toggleFit()">适应/铺满</button>
+          <button id="btnVideoPip" onclick="toggleVideoPip()" title="弹出无边框置顶视频画中画小窗（纯观看）">画中画</button>
           <button class="primary" id="btnFullscreen" onclick="togglePageFullscreen()">网页全屏 (F)</button>
           <button onclick="viewerLogout()">退出观看</button>
         </div>
       </div>
-      <div class="viewer-stage" id="viewerStage" onmousemove="wakeFsHud()" ontouchstart="wakeFsHud()">
+      <div class="viewer-stage" id="viewerStage" onmousemove="wakeFsHud(event)" ontouchstart="wakeFsHud(event)">
         <video id="screenVideo" autoplay muted playsinline></video>
         <div class="tap-ripple" id="tapRipple"></div>
         <div class="stage-overlay hidden" id="stageOverlay" onclick="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()">
@@ -408,23 +416,25 @@
           <div class="ov-sub" id="stageOverlaySub"></div>
           <button class="primary hidden" id="stageOverlayBtn" onclick="reconnectStream()">重连画面</button>
         </div>
-        <div class="fs-hud" id="fsHud" onclick="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()">
+        <div class="fs-hud" id="fsHud" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()">
           <span class="badge info" id="fsStreamStatus">未连接</span>
           <span class="badge info hidden" id="fsStreamSourceBadge"></span>
           <span class="badge ok hidden" id="fsStreamP2pBadge"></span>
           <span id="fsStreamMeta" style="color:var(--muted);font-size:12px"></span>
           <button class="hidden" id="fsBtnToggleControl" onclick="toggleRemoteControlActive()">控制权</button>
           <button class="primary hidden" id="fsBtnMobileKeyboard" onclick="toggleMobileKeyboard()" title="呼出软键盘">⌨️ 键盘</button>
-          <span class="zoom-group">
+          <span class="zoom-group" id="fsZoomGroup">
             <button onclick="stepViewZoom(-0.25)">−</button>
             <button id="fsBtnZoomReset" onclick="resetViewZoom()">100%</button>
             <button onclick="stepViewZoom(0.25)">+</button>
           </span>
-          <button onclick="toggleFit()">适应/铺满</button>
+          <button id="fsBtnToggleFit" onclick="toggleFit()">适应/铺满</button>
+          <button id="fsBtnVideoPip" onclick="toggleVideoPip()" title="弹出无边框置顶画中画小窗">画中画</button>
           <button onclick="reconnectStream()">重连</button>
-          <button class="primary" onclick="exitPageFullscreen()">退出全屏 (Esc)</button>
+          <button class="primary" id="fsBtnFullscreen" onclick="togglePageFullscreen()">退出全屏 (Esc)</button>
         </div>
-        <div class="mobile-kbd-dock hidden" id="mobileKbdDock" onclick="event.stopPropagation()" onpointerdown="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()">
+        <button type="button" class="fs-hud-pull" id="fsHudPull" onclick="event.stopPropagation(); wakeFsHud(true)" onpointerdown="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation(); wakeFsHud(true)" title="展开顶部控制条">⋯ 控制栏</button>
+        <div class="mobile-kbd-dock hidden" id="mobileKbdDock" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()" onpointerdown="event.stopPropagation()" onpointermove="event.stopPropagation()" onpointerup="event.stopPropagation()" onpointercancel="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()" ontouchmove="event.stopPropagation()" ontouchend="event.stopPropagation()" ontouchcancel="event.stopPropagation()">
           <div class="mobile-kbd-head">
             <div class="mobile-kbd-drag" id="mobileKbdDragHandle" title="上下拖动软键盘位置">⋮⋮ 拖动移动软键盘</div>
             <div class="mobile-kbd-head-actions">
@@ -1548,6 +1558,13 @@ function handleStreamMeta(meta, rawJson, fromP2p) {
     if (meta.source || meta.screen_label) {
       setStreamSourceBadge(meta.source, meta.independent, meta.screen_label);
     }
+    if ('target_screen' in meta) {
+      const nextTarget = meta.target_screen || '';
+      if (nextTarget !== currentTargetScreen) {
+        currentTargetScreen = nextTarget;
+        updateControlUi();
+      }
+    }
     if (!p2pHostLocked) setStreamStatus('实时画面中', 'ok');
     lastStreamMetaJson = rawJson;
     relayToP2pChildren(3, new TextEncoder().encode(rawJson));
@@ -1576,6 +1593,7 @@ function handleStreamMeta(meta, rawJson, fromP2p) {
       const nextTarget = meta.target_screen || '';
       if (nextTarget !== currentTargetScreen) {
         currentTargetScreen = nextTarget;
+        updateControlUi();
         activeStreamNeedsFreshMs = true;
         mseAwaitingIdr = true;
         if (nextTarget) {
@@ -1954,6 +1972,7 @@ function reconnectStream(preserveMseCounter = false) {
 }
 
 function toggleFit() {
+  if (isRemoteControlActive()) return;
   document.getElementById('viewerStage').classList.toggle('fill');
   resetViewZoom();
 }
@@ -1992,6 +2011,14 @@ function updateControlUi() {
   const fsBtnCtrl = document.getElementById('fsBtnToggleControl');
   const fsBtnKbd = document.getElementById('fsBtnMobileKeyboard');
   const stage = document.getElementById('viewerStage');
+  const activeCtrl = isRemoteControlActive();
+  if (activeCtrl && viewScale > 1.001) {
+    resetViewZoom();
+  }
+  for (const zid of ['viewerZoomGroup', 'fsZoomGroup', 'btnToggleFit', 'fsBtnToggleFit']) {
+    const zg = document.getElementById(zid);
+    if (zg) zg.classList.toggle('hidden', activeCtrl);
+  }
   if (remoteControlGranted) {
     if (btnPause) {
       btnPause.classList.remove('hidden');
@@ -2018,8 +2045,8 @@ function updateControlUi() {
     if (badge) {
       badge.className = remoteControlActive ? 'badge ok' : 'badge warn';
       badge.textContent = remoteControlActive
-        ? (canSelfToggleControl ? '固定主控 · 单指点拖 / 长按右键 / 双指缩放' : '主控中 · 单指点拖 / 长按右键 / 双指缩放')
-        : '主控已暂停 · 缩放浏览';
+        ? (canSelfToggleControl ? '固定主控 · 单指点拖 / 长按右键（退出主控可用页面缩放）' : '主控中 · 单指点拖 / 长按右键（暂停控制可用页面缩放）')
+        : '主控已暂停 · 页面缩放/拖拽可用';
     }
     if (stage) stage.style.cursor = remoteControlActive ? 'default' : '';
   } else {
@@ -2049,10 +2076,13 @@ function updateControlUi() {
     if (mobileBtnSas) mobileBtnSas.classList.add('hidden');
     if (mobileKeyboardOpen) closeMobileKeyboard();
     if (badge) {
+      const isSingleWin = String(currentTargetScreen || '').startsWith('window:');
       badge.className = 'badge info';
-      badge.textContent = canSelfToggleControl
-        ? '只读（固定主控 · 可随时开启）'
-        : '只读 · 滚轮/双指缩放 · 拖拽';
+      badge.textContent = isSingleWin
+        ? '单窗口共享 · 仅观看（支持缩放/拖拽）'
+        : (canSelfToggleControl
+          ? '只读（固定主控 · 可随时开启）'
+          : '只读 · 滚轮/双指缩放 · 拖拽');
     }
     if (stage) stage.style.cursor = '';
   }
@@ -2062,6 +2092,11 @@ const MOBILE_KBD_POS_STORAGE_KEY = 'idis_mobile_kbd_pos_v1';
 let mobileKbdMode = 'bottom'; // 'bottom' | 'top' | 'custom'
 let mobileKbdCustomRatio = 0.5;
 let mobileKbdDragState = null;
+let lastMobileKbdInteractAt = 0;
+
+function markMobileKeyboardInteraction() {
+  lastMobileKbdInteractAt = Date.now();
+}
 
 function loadMobileKeyboardPosition() {
   try {
@@ -2143,6 +2178,7 @@ function setMobileKeyboardMode(mode, customRatio) {
 }
 
 function toggleMobileKeyboardPosition() {
+  markMobileKeyboardInteraction();
   const inUpperHalf = mobileKbdMode === 'top' || (mobileKbdMode === 'custom' && mobileKbdCustomRatio < 0.5);
   setMobileKeyboardMode(inUpperHalf ? 'bottom' : 'top');
   keepMobileKbdFocus();
@@ -2177,27 +2213,33 @@ function bindMobileKeyboardDrag() {
   if (!handle || !dock || !handle.addEventListener) return;
 
   const startDrag = (clientY, pointerId) => {
+    markMobileKeyboardInteraction();
     const rect = dock.getBoundingClientRect ? dock.getBoundingClientRect() : { top: 0, height: 112 };
+    const inp = document.getElementById('mobileKbdInput');
     mobileKbdDragState = {
       pointerId,
       offsetY: clientY - (Number(rect.top) || 0),
       lastTop: Number(rect.top) || 0,
+      wasInputFocused: !!(inp && document.activeElement === inp),
     };
     dock.classList.add('dragging');
   };
   const moveDrag = (clientY) => {
     if (!mobileKbdDragState) return;
+    markMobileKeyboardInteraction();
     const nextTop = clientY - mobileKbdDragState.offsetY;
     mobileKbdDragState.lastTop = nextTop;
     setMobileKeyboardCustomTop(nextTop, false);
   };
   const endDrag = () => {
     if (!mobileKbdDragState) return;
+    markMobileKeyboardInteraction();
     const finalTop = mobileKbdDragState.lastTop;
+    const restoreFocus = mobileKbdDragState.wasInputFocused;
     mobileKbdDragState = null;
     dock.classList.remove('dragging');
     setMobileKeyboardCustomTop(finalTop, true);
-    keepMobileKbdFocus();
+    if (restoreFocus) keepMobileKbdFocus();
   };
 
   handle.addEventListener('pointerdown', (e) => {
@@ -2212,13 +2254,19 @@ function bindMobileKeyboardDrag() {
   handle.addEventListener('pointermove', (e) => {
     if (!mobileKbdDragState || (mobileKbdDragState.pointerId !== undefined && e.pointerId !== mobileKbdDragState.pointerId)) return;
     if (e.preventDefault) e.preventDefault();
+    if (e.stopPropagation) e.stopPropagation();
     moveDrag(e.clientY);
   });
   handle.addEventListener('pointerup', (e) => {
     if (!mobileKbdDragState || (mobileKbdDragState.pointerId !== undefined && e.pointerId !== mobileKbdDragState.pointerId)) return;
+    if (e.preventDefault) e.preventDefault();
+    if (e.stopPropagation) e.stopPropagation();
     endDrag();
   });
-  handle.addEventListener('pointercancel', () => endDrag());
+  handle.addEventListener('pointercancel', (e) => {
+    if (e && e.stopPropagation) e.stopPropagation();
+    endDrag();
+  });
 
   // Fallback for browsers where touch events fire without pointer capture
   handle.addEventListener('touchstart', (e) => {
@@ -2230,13 +2278,21 @@ function bindMobileKeyboardDrag() {
   handle.addEventListener('touchmove', (e) => {
     if (!mobileKbdDragState || mobileKbdDragState.pointerId !== 'touch' || !e.touches || !e.touches.length) return;
     if (e.preventDefault) e.preventDefault();
+    if (e.stopPropagation) e.stopPropagation();
     moveDrag(e.touches[0].clientY);
   }, { passive: false });
-  handle.addEventListener('touchend', () => {
-    if (mobileKbdDragState && mobileKbdDragState.pointerId === 'touch') endDrag();
-  });
-  handle.addEventListener('touchcancel', () => {
-    if (mobileKbdDragState && mobileKbdDragState.pointerId === 'touch') endDrag();
+  handle.addEventListener('touchend', (e) => {
+    if (mobileKbdDragState && mobileKbdDragState.pointerId === 'touch') {
+      if (e && e.preventDefault) e.preventDefault();
+      if (e && e.stopPropagation) e.stopPropagation();
+      endDrag();
+    }
+  }, { passive: false });
+  handle.addEventListener('touchcancel', (e) => {
+    if (mobileKbdDragState && mobileKbdDragState.pointerId === 'touch') {
+      if (e && e.stopPropagation) e.stopPropagation();
+      endDrag();
+    }
   });
 }
 
@@ -2248,6 +2304,7 @@ function openMobileKeyboard() {
   const dock = document.getElementById('mobileKbdDock');
   const inp = document.getElementById('mobileKbdInput');
   if (!dock || !inp) return;
+  markMobileKeyboardInteraction();
   mobileKeyboardOpen = true;
   dock.classList.remove('hidden');
   positionMobileKeyboardDock();
@@ -2256,10 +2313,11 @@ function openMobileKeyboard() {
   } catch (_) {
     try { inp.focus(); } catch (_) {}
   }
-  wakeFsHud();
+  wakeFsHud(true);
 }
 
 function closeMobileKeyboard() {
+  markMobileKeyboardInteraction();
   mobileKeyboardOpen = false;
   mobileKbdDragState = null;
   const dock = document.getElementById('mobileKbdDock');
@@ -2551,6 +2609,7 @@ function resetViewZoom() {
 }
 
 function zoomViewAt(nextScale, clientX, clientY) {
+  if (isRemoteControlActive()) return;
   const stage = document.getElementById('viewerStage');
   const clamped = Math.max(VIEW_MIN_SCALE, Math.min(VIEW_MAX_SCALE, nextScale));
   if (stage && clientX != null && clientY != null && viewScale > 0) {
@@ -2566,6 +2625,7 @@ function zoomViewAt(nextScale, clientX, clientY) {
 }
 
 function stepViewZoom(delta) {
+  if (isRemoteControlActive()) return;
   const stage = document.getElementById('viewerStage');
   if (!stage) return;
   const rect = stage.getBoundingClientRect();
@@ -2583,7 +2643,7 @@ function initViewerPanZoom() {
     video.addEventListener('resize', () => applyViewTransform());
   }
 
-  const isStageOverlayTarget = (target) => !!(target && target.closest && target.closest('#fsHud, #mobileKbdDock, #stageOverlay'));
+  const isStageOverlayTarget = (target) => !!(target && target.closest && target.closest('#fsHud, #fsHudPull, #mobileKbdDock, #stageOverlay'));
 
   // Mouse wheel & trackpad pinch zoom (centered on cursor)
   stage.addEventListener('contextmenu', (e) => {
@@ -2596,7 +2656,7 @@ function initViewerPanZoom() {
   stage.addEventListener('wheel', (e) => {
     if (isStageOverlayTarget(e.target)) return;
     e.preventDefault();
-    wakeFsHud();
+    wakeFsHud(e);
     if (isRemoteControlActive()) {
       const pt = clientToNormalizedVideo(e.clientX, e.clientY, true);
       let dx = e.deltaX || 0;
@@ -2628,27 +2688,30 @@ function initViewerPanZoom() {
   };
   stage.addEventListener('gesturestart', blockGesture, { passive: false });
   stage.addEventListener('gesturechange', blockGesture, { passive: false });
+  stage.addEventListener('gestureend', blockGesture, { passive: false });
 
   // Mouse remote-control (when controller) or click-and-drag pan (when zoomed in read-only)
   stage.addEventListener('mousedown', (e) => {
     if (isStageOverlayTarget(e.target)) return;
     if (Date.now() - lastTouchControlAt < 650) return;
-    if (isRemoteControlActive() && (e.button === 0 || e.button === 2)) {
-      const pt = clientToNormalizedVideo(e.clientX, e.clientY, false);
-      if (!pt) return;
-      e.preventDefault();
-      for (const tid of ['remoteTextInput', 'mobileKbdInput']) {
-        const txtEl = document.getElementById(tid);
-        if (txtEl && document.activeElement === txtEl) txtEl.blur();
+    if (isRemoteControlActive()) {
+      if (e.button === 0 || e.button === 2) {
+        const pt = clientToNormalizedVideo(e.clientX, e.clientY, false);
+        if (!pt) return;
+        e.preventDefault();
+        for (const tid of ['remoteTextInput', 'mobileKbdInput']) {
+          const txtEl = document.getElementById(tid);
+          if (txtEl && document.activeElement === txtEl) txtEl.blur();
+        }
+        if (e.button === 0) ctrlPointerDown = true;
+        sendWsJson({
+          type: 'input',
+          kind: 'down',
+          x: pt.x,
+          y: pt.y,
+          right_click: e.button === 2,
+        });
       }
-      if (e.button === 0) ctrlPointerDown = true;
-      sendWsJson({
-        type: 'input',
-        kind: 'down',
-        x: pt.x,
-        y: pt.y,
-        right_click: e.button === 2,
-      });
       return;
     }
     if (e.button !== 0) return;
@@ -2723,7 +2786,7 @@ function initViewerPanZoom() {
       mouseDragMoved = false;
       return;
     }
-    wakeFsHud();
+    wakeFsHud(e);
   });
 
   // Double-click: skip fullscreen/zoom toggle while controlling so remote double-clicks work normally
@@ -2740,8 +2803,9 @@ function initViewerPanZoom() {
     }
   });
 
-  // Touch: when controlling, 1-finger tap/drag/long-press-right-click maps accurately to video
-  // coordinates even while zoomed; 2-finger pinch always zooms & pans cleanly without stray clicks.
+  // Touch: remote-control mode and page zoom/pan gestures are strictly mutually exclusive.
+  // When controlling, 1-finger tap/drag/long-press-right-click controls the host and multi-touch
+  // page zoom is blocked; page pinch-zoom & pan are only active after exiting/pausing control.
   let touchCtrlStartX = 0;
   let touchCtrlStartY = 0;
   let touchCtrlStartPt = null;
@@ -2771,7 +2835,60 @@ function initViewerPanZoom() {
 
   stage.addEventListener('touchstart', (e) => {
     if (isStageOverlayTarget(e.target)) return;
-    wakeFsHud();
+    wakeFsHud(e);
+    if (isRemoteControlActive()) {
+      if (e.touches.length >= 2) {
+        // Strictly mutually exclusive: never trigger page pinch-zoom while controlling
+        e.preventDefault();
+        cancelTouchCtrlDrag();
+        touchMode = 'ctrl_multi_blocked';
+        return;
+      }
+      if (touchMode === 'ctrl_multi_blocked') {
+        e.preventDefault();
+        return;
+      }
+      if (e.touches.length === 1) {
+        const t = e.touches[0];
+        const pt = clientToNormalizedVideo(t.clientX, t.clientY, false);
+        lastTouchControlAt = Date.now();
+        if (!pt) {
+          touchMode = 'none';
+          return;
+        }
+        e.preventDefault();
+        touchMode = 'ctrl';
+        touchCtrlStartX = t.clientX;
+        touchCtrlStartY = t.clientY;
+        touchCtrlStartPt = pt;
+        touchCtrlLastPt = pt;
+        touchCtrlDragging = false;
+        touchCtrlRightClicked = false;
+        sendWsJson({ type: 'input', kind: 'move', x: pt.x, y: pt.y });
+        clearTouchLongPress();
+        const lpX = t.clientX, lpY = t.clientY;
+        touchLongPressTimer = setTimeout(() => {
+          touchLongPressTimer = null;
+          if (touchMode !== 'ctrl' || touchCtrlDragging || !touchCtrlStartPt || !isRemoteControlActive()) return;
+          touchCtrlRightClicked = true;
+          lastTouchControlAt = Date.now();
+          sendWsJson({
+            type: 'input',
+            kind: 'down',
+            x: touchCtrlStartPt.x,
+            y: touchCtrlStartPt.y,
+            right_click: true,
+          });
+          showTapRipple(lpX, lpY, true);
+          if (navigator && typeof navigator.vibrate === 'function') {
+            try { navigator.vibrate(15); } catch (_) {}
+          }
+        }, 520);
+        return;
+      }
+      touchMode = 'none';
+      return;
+    }
     if (e.touches.length === 2) {
       e.preventDefault();
       cancelTouchCtrlDrag();
@@ -2780,44 +2897,6 @@ function initViewerPanZoom() {
       pinchPrevDist = Math.max(1, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
       pinchPrevMidX = (t0.clientX + t1.clientX) / 2;
       pinchPrevMidY = (t0.clientY + t1.clientY) / 2;
-      return;
-    }
-    if (e.touches.length === 1 && isRemoteControlActive()) {
-      const t = e.touches[0];
-      const pt = clientToNormalizedVideo(t.clientX, t.clientY, false);
-      lastTouchControlAt = Date.now();
-      if (!pt) {
-        touchMode = 'none';
-        return;
-      }
-      e.preventDefault();
-      touchMode = 'ctrl';
-      touchCtrlStartX = t.clientX;
-      touchCtrlStartY = t.clientY;
-      touchCtrlStartPt = pt;
-      touchCtrlLastPt = pt;
-      touchCtrlDragging = false;
-      touchCtrlRightClicked = false;
-      sendWsJson({ type: 'input', kind: 'move', x: pt.x, y: pt.y });
-      clearTouchLongPress();
-      const lpX = t.clientX, lpY = t.clientY;
-      touchLongPressTimer = setTimeout(() => {
-        touchLongPressTimer = null;
-        if (touchMode !== 'ctrl' || touchCtrlDragging || !touchCtrlStartPt || !isRemoteControlActive()) return;
-        touchCtrlRightClicked = true;
-        lastTouchControlAt = Date.now();
-        sendWsJson({
-          type: 'input',
-          kind: 'down',
-          x: touchCtrlStartPt.x,
-          y: touchCtrlStartPt.y,
-          right_click: true,
-        });
-        showTapRipple(lpX, lpY, true);
-        if (navigator && typeof navigator.vibrate === 'function') {
-          try { navigator.vibrate(15); } catch (_) {}
-        }
-      }, 520);
       return;
     }
     if (e.touches.length === 1 && viewScale > 1.001) {
@@ -2832,6 +2911,35 @@ function initViewerPanZoom() {
 
   stage.addEventListener('touchmove', (e) => {
     if (isStageOverlayTarget(e.target)) return;
+    if (isRemoteControlActive()) {
+      if (e.touches.length >= 2 || touchMode === 'ctrl_multi_blocked') {
+        e.preventDefault();
+        if (touchMode === 'ctrl') cancelTouchCtrlDrag();
+        touchMode = 'ctrl_multi_blocked';
+        return;
+      }
+      if (e.touches.length === 1 && touchMode === 'ctrl') {
+        e.preventDefault();
+        lastTouchControlAt = Date.now();
+        const t = e.touches[0];
+        const pt = clientToNormalizedVideo(t.clientX, t.clientY, true);
+        if (!pt || touchCtrlRightClicked) return;
+        touchCtrlLastPt = pt;
+        if (!touchCtrlDragging) {
+          if (Math.hypot(t.clientX - touchCtrlStartX, t.clientY - touchCtrlStartY) <= 8) return;
+          clearTouchLongPress();
+          touchCtrlDragging = true;
+          ctrlPointerDown = true;
+          const downPt = touchCtrlStartPt || pt;
+          sendWsJson({ type: 'input', kind: 'down', x: downPt.x, y: downPt.y, right_click: false });
+        }
+        const now = Date.now();
+        if (now - ctrlLastMoveSentAt < 16) return;
+        ctrlLastMoveSentAt = now;
+        sendWsJson({ type: 'input', kind: 'drag', x: pt.x, y: pt.y });
+      }
+      return;
+    }
     if (e.touches.length === 2) {
       e.preventDefault();
       if (touchMode === 'ctrl') cancelTouchCtrlDrag();
@@ -2852,25 +2960,6 @@ function initViewerPanZoom() {
       pinchPrevDist = dist;
       pinchPrevMidX = midX;
       pinchPrevMidY = midY;
-    } else if (e.touches.length === 1 && touchMode === 'ctrl' && isRemoteControlActive()) {
-      e.preventDefault();
-      lastTouchControlAt = Date.now();
-      const t = e.touches[0];
-      const pt = clientToNormalizedVideo(t.clientX, t.clientY, true);
-      if (!pt || touchCtrlRightClicked) return;
-      touchCtrlLastPt = pt;
-      if (!touchCtrlDragging) {
-        if (Math.hypot(t.clientX - touchCtrlStartX, t.clientY - touchCtrlStartY) <= 8) return;
-        clearTouchLongPress();
-        touchCtrlDragging = true;
-        ctrlPointerDown = true;
-        const downPt = touchCtrlStartPt || pt;
-        sendWsJson({ type: 'input', kind: 'down', x: downPt.x, y: downPt.y, right_click: false });
-      }
-      const now = Date.now();
-      if (now - ctrlLastMoveSentAt < 16) return;
-      ctrlLastMoveSentAt = now;
-      sendWsJson({ type: 'input', kind: 'drag', x: pt.x, y: pt.y });
     } else if (e.touches.length === 1 && touchMode === 'pan' && viewScale > 1.001) {
       e.preventDefault();
       const x = e.touches[0].clientX;
@@ -2885,6 +2974,10 @@ function initViewerPanZoom() {
 
   const onTouchEndOrCancel = (e) => {
     clearTouchLongPress();
+    if (touchMode === 'ctrl_multi_blocked') {
+      if (e.touches.length === 0) touchMode = 'none';
+      return;
+    }
     if (touchMode === 'ctrl') {
       if (e.touches.length === 0) {
         lastTouchControlAt = Date.now();
@@ -2910,16 +3003,17 @@ function initViewerPanZoom() {
       }
       return;
     }
+    if (isRemoteControlActive()) {
+      if (e.touches.length === 0) touchMode = 'none';
+      return;
+    }
     if (e.touches.length === 2) {
       const t0 = e.touches[0], t1 = e.touches[1];
       touchMode = 'pinch';
       pinchPrevDist = Math.max(1, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
       pinchPrevMidX = (t0.clientX + t1.clientX) / 2;
       pinchPrevMidY = (t0.clientY + t1.clientY) / 2;
-    } else if (e.touches.length === 1 && touchMode === 'pinch' && isRemoteControlActive()) {
-      // Wait for all fingers to lift after 2-finger zoom while controlling so no stray tap fires
-      touchMode = 'pinch_cooldown';
-    } else if (e.touches.length === 1 && viewScale > 1.001 && !isRemoteControlActive()) {
+    } else if (e.touches.length === 1 && viewScale > 1.001) {
       // Smooth handoff from 2-finger pinch to 1-finger drag without jump
       touchMode = 'pan';
       touchPrevX = e.touches[0].clientX;
@@ -2934,34 +3028,103 @@ function initViewerPanZoom() {
 }
 initViewerPanZoom();
 
+function isFloatingHudMode() {
+  return document.body.classList.contains('page-fullscreen')
+    || document.body.classList.contains('popup-mode');
+}
+
 function isPageFullscreen() {
   return document.body.classList.contains('page-fullscreen')
     || !!(document.fullscreenElement || document.webkitFullscreenElement);
 }
 
-function wakeFsHud() {
-  if (!document.body.classList.contains('page-fullscreen')) return;
+function wakeFsHud(evOrForce) {
+  if (!isFloatingHudMode()) return;
   const hud = document.getElementById('fsHud');
   if (!hud) return;
+  // While remote control is active, normal pointer/touch events on the remote desktop must NOT
+  // pop up the floating HUD over the top-right screen area (only top-edge hover <= 44px or explicit
+  // pull-tab / force wakes it), eliminating accidental clicks on fullscreen/screen controls.
+  if (evOrForce !== true && isRemoteControlActive()) {
+    let cy = null;
+    if (evOrForce && typeof evOrForce.clientY === 'number') {
+      cy = evOrForce.clientY;
+    } else if (evOrForce && evOrForce.touches && evOrForce.touches[0] && typeof evOrForce.touches[0].clientY === 'number') {
+      cy = evOrForce.touches[0].clientY;
+    }
+    if (cy === null || cy > 44) return;
+  }
   hud.classList.remove('idle');
   if (fsHudTimer) clearTimeout(fsHudTimer);
   fsHudTimer = setTimeout(() => {
-    if (document.body.classList.contains('page-fullscreen')) {
+    if (isFloatingHudMode()) {
       hud.classList.add('idle');
     }
   }, 2500);
 }
 
 function updateFullscreenButton() {
+  const fs = isPageFullscreen();
   const btn = document.getElementById('btnFullscreen');
-  if (btn) btn.textContent = isPageFullscreen() ? '退出全屏 (Esc)' : '网页全屏 (F)';
+  if (btn) btn.textContent = fs ? '退出全屏 (Esc)' : '网页全屏 (F)';
+  const fsBtn = document.getElementById('fsBtnFullscreen');
+  if (fsBtn) fsBtn.textContent = fs ? '退出全屏 (Esc)' : '网页全屏 (F)';
 }
+
+function updateVideoPipButtons(active) {
+  const label = active ? '退出画中画' : '画中画';
+  for (const id of ['btnVideoPip', 'fsBtnVideoPip']) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = label;
+  }
+}
+
+async function toggleVideoPip() {
+  const video = document.getElementById('screenVideo');
+  if (!video) return;
+  try {
+    if (document.pictureInPictureElement) {
+      await document.exitPictureInPicture();
+      updateVideoPipButtons(false);
+      return;
+    }
+    if (typeof video.requestPictureInPicture === 'function' && document.pictureInPictureEnabled !== false) {
+      await video.requestPictureInPicture();
+      updateVideoPipButtons(true);
+      return;
+    }
+    if (typeof video.webkitSupportsPresentationMode === 'function' && video.webkitSupportsPresentationMode('picture-in-picture')) {
+      const next = video.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture';
+      video.webkitSetPresentationMode(next);
+      updateVideoPipButtons(next === 'picture-in-picture');
+      return;
+    }
+    showToast('当前浏览器暂不支持视频画中画，请等待画面加载完成或使用 Chrome / Edge / Safari', 'warn');
+  } catch (e) {
+    showToast('打开画中画失败（请先等待画面出现后再试）', 'warn');
+  }
+}
+
+(() => {
+  const video = document.getElementById('screenVideo');
+  if (video && video.addEventListener) {
+    video.addEventListener('enterpictureinpicture', () => updateVideoPipButtons(true));
+    video.addEventListener('leavepictureinpicture', () => updateVideoPipButtons(false));
+    video.addEventListener('webkitpresentationmodechanged', () => {
+      updateVideoPipButtons(video.webkitPresentationMode === 'picture-in-picture');
+    });
+  }
+  if (document.body.classList.contains('popup-mode')) {
+    updateFullscreenButton();
+    wakeFsHud(true);
+  }
+})();
 
 function enterPageFullscreen() {
   debugTrace('fullscreen_enter', {});
   document.body.classList.add('page-fullscreen');
   updateFullscreenButton();
-  wakeFsHud();
+  wakeFsHud(true);
   setTimeout(applyViewTransform, 60);
   const root = document.documentElement;
   if (root.requestFullscreen) {
@@ -2977,6 +3140,7 @@ function exitPageFullscreen() {
   const hud = document.getElementById('fsHud');
   if (hud) hud.classList.remove('idle');
   updateFullscreenButton();
+  if (document.body.classList.contains('popup-mode')) wakeFsHud(true);
   setTimeout(applyViewTransform, 60);
   if (document.fullscreenElement && document.exitFullscreen) {
     document.exitFullscreen().catch(() => {});
@@ -2996,13 +3160,23 @@ function togglePageFullscreen() {
 function onNativeFullscreenChange() {
   const nativeFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
   if (!nativeFs && document.body.classList.contains('page-fullscreen')) {
-    document.body.classList.remove('page-fullscreen');
-    if (fsHudTimer) { clearTimeout(fsHudTimer); fsHudTimer = null; }
-    const hud = document.getElementById('fsHud');
-    if (hud) hud.classList.remove('idle');
+    // On mobile browsers (Android Chrome / Safari / iPadOS), dragging the soft keyboard dock
+    // or focusing its input often forces the browser to drop native Fullscreen API. Keep CSS
+    // page-fullscreen intact while the soft keyboard dock is open or was just interacted with.
+    const preserveMobileFs = mobileKeyboardOpen
+      || mobileKbdDragState !== null
+      || (Date.now() - lastMobileKbdInteractAt < 1800);
+    if (!preserveMobileFs) {
+      document.body.classList.remove('page-fullscreen');
+      if (fsHudTimer) { clearTimeout(fsHudTimer); fsHudTimer = null; }
+      const hud = document.getElementById('fsHud');
+      if (hud) hud.classList.remove('idle');
+    } else {
+      positionMobileKeyboardDock();
+    }
   } else if (nativeFs && currentTab === 'view' && authStatus.viewer_logged_in) {
     document.body.classList.add('page-fullscreen');
-    wakeFsHud();
+    wakeFsHud(true);
   }
   updateFullscreenButton();
   setTimeout(applyViewTransform, 60);

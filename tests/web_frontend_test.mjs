@@ -816,7 +816,9 @@ console.log('PASS [1/6]: Static DOM ID & inline handler integrity (admin.html + 
       && wsQuota.sent.some((m) => typeof m === 'string' && m.includes('"kind":"up"') && m.includes('"x":0.5')),
     `Mobile 1-finger tap while controlling must send accurate down+up at (0.5, 0.5); sent=${JSON.stringify(wsQuota.sent)}`
   );
-  // Mobile keyboard dock summon + movable/top-bottom toggle + text send + empty Backspace -> remote key_special 0x33
+  // Mobile keyboard dock summon + movable/top-bottom toggle + fullscreen preservation on drag + text send + empty Backspace
+  envQ.ctx.enterPageFullscreen();
+  assert.equal(envQ.ctx.document.body.classList.contains('page-fullscreen'), true, 'enterPageFullscreen must set body.page-fullscreen');
   envQ.ctx.toggleMobileKeyboard();
   const kbdDock = envQ.elements.get('mobileKbdDock');
   assert.equal(kbdDock.classList.contains('hidden'), false, 'toggleMobileKeyboard must open mobileKbdDock');
@@ -826,16 +828,75 @@ console.log('PASS [1/6]: Static DOM ID & inline handler integrity (admin.html + 
   assert.equal(kbdDock.classList.contains('dock-top'), true, 'toggleMobileKeyboardPosition must switch mobileKbdDock to top');
   assert.equal(kbdDock.style.bottom, 'auto', 'top-docked mobileKbdDock must release bottom anchor');
   assert.equal(envQ.elements.get('btnMobileKbdPos').textContent, '⬇ 移至底部', 'top-docked keyboard must offer ⬇ 移至底部');
-  // Custom mid-screen drag must switch to floating mode and clamp safely inside viewport
+  // Custom mid-screen drag must switch to floating mode, clamp safely, and preserve page-fullscreen even if native fullscreen drops
   envQ.ctx.setMobileKeyboardCustomTop(320, false);
   assert.equal(kbdDock.classList.contains('dock-floating'), true, 'dragging mid-screen must place mobileKbdDock in floating mode');
   assert.equal(kbdDock.classList.contains('dock-top'), false, 'floating mobileKbdDock must not have dock-top class');
+  envQ.ctx.onNativeFullscreenChange();
+  assert.equal(
+    envQ.ctx.document.body.classList.contains('page-fullscreen'),
+    true,
+    'browser native fullscreen drop while mobileKbdDock is open/dragged MUST preserve body.page-fullscreen'
+  );
   // Edge snap near top snaps cleanly back to top dock; toggling again returns to bottom
   envQ.ctx.setMobileKeyboardCustomTop(4, true);
   assert.equal(kbdDock.classList.contains('dock-top'), true, 'dragging near top edge must snap to dock-top');
   envQ.ctx.toggleMobileKeyboardPosition();
   assert.equal(kbdDock.classList.contains('dock-top'), false, 'toggling from dock-top must return to bottom dock');
   assert.equal(kbdDock.classList.contains('dock-floating'), false, 'bottom dock must clear dock-floating');
+  // Mutual exclusion: while remote control is active, zoom & fit controls are hidden, pinch/step/dblclick/fit are blocked,
+  // and mid-screen pointer events do NOT pop up #fsHud over the remote desktop.
+  assert.equal(envQ.elements.get('viewerZoomGroup').classList.contains('hidden'), true, 'viewerZoomGroup must hide while controlling');
+  assert.equal(envQ.elements.get('fsZoomGroup').classList.contains('hidden'), true, 'fsZoomGroup must hide while controlling');
+  assert.equal(envQ.elements.get('btnToggleFit').classList.contains('hidden'), true, 'btnToggleFit must hide while controlling');
+  assert.equal(envQ.elements.get('fsBtnToggleFit').classList.contains('hidden'), true, 'fsBtnToggleFit must hide while controlling');
+  envQ.ctx.stepViewZoom(0.5);
+  assert.equal(envQ.elements.get('btnZoomReset').textContent, '100%', 'stepViewZoom must be blocked while controlling');
+  envQ.ctx.toggleFit();
+  assert.equal(stageEl.classList.contains('fill'), false, 'toggleFit must be blocked while controlling');
+  const fsHudEl = envQ.elements.get('fsHud');
+  fsHudEl.classList.add('idle');
+  envQ.ctx.wakeFsHud({ clientY: 220 });
+  assert.equal(fsHudEl.classList.contains('idle'), true, 'mid-screen pointer move while controlling must NOT wake fsHud');
+  envQ.ctx.wakeFsHud({ clientY: 18 });
+  assert.equal(fsHudEl.classList.contains('idle'), false, 'top-edge hover (clientY <= 44) must wake fsHud');
+  const dblListeners = stageEl._listeners.get('dblclick') || [];
+  for (const fn of dblListeners) {
+    fn({ target: stageEl, preventDefault: () => {} });
+  }
+  assert.equal(envQ.ctx.document.body.classList.contains('page-fullscreen'), true, 'dblclick while controlling must NOT exit fullscreen');
+  assert.equal(typeof envQ.ctx.toggleVideoPip, 'function', 'viewer.html must expose toggleVideoPip for native PiP mini window');
+  assert.ok(envQ.elements.has('btnVideoPip') && envQ.elements.has('fsBtnVideoPip'), 'viewer.html must include video PiP buttons');
+  const tmListeners = stageEl._listeners.get('touchmove') || [];
+  for (const fn of tsListeners) {
+    fn({ target: stageEl, touches: [{ clientX: 100, clientY: 200 }, { clientX: 200, clientY: 200 }], preventDefault: () => {} });
+  }
+  for (const fn of tmListeners) {
+    fn({ target: stageEl, touches: [{ clientX: 50, clientY: 200 }, { clientX: 250, clientY: 200 }], preventDefault: () => {} });
+  }
+  for (const fn of teListeners) {
+    fn({ type: 'touchend', target: stageEl, touches: [], changedTouches: [{ clientX: 250, clientY: 200 }], preventDefault: () => {} });
+  }
+  assert.equal(envQ.elements.get('btnZoomReset').textContent, '100%', '2-finger pinch zoom must be mutually exclusive with remote control');
+  // Pause/exit remote control -> page zoom/fit controls & 2-finger pinch immediately become available
+  wsQuota.onmessage({ data: JSON.stringify({ type: 'control_state', granted: false, can_self_toggle: true }) });
+  assert.equal(envQ.elements.get('viewerZoomGroup').classList.contains('hidden'), false, 'viewerZoomGroup must reappear when control is exited');
+  assert.equal(envQ.elements.get('btnToggleFit').classList.contains('hidden'), false, 'btnToggleFit must reappear when control is exited');
+  for (const fn of tsListeners) {
+    fn({ target: stageEl, touches: [{ clientX: 100, clientY: 200 }, { clientX: 200, clientY: 200 }], preventDefault: () => {} });
+  }
+  for (const fn of tmListeners) {
+    fn({ target: stageEl, touches: [{ clientX: 50, clientY: 200 }, { clientX: 250, clientY: 200 }], preventDefault: () => {} });
+  }
+  for (const fn of teListeners) {
+    fn({ type: 'touchend', target: stageEl, touches: [], changedTouches: [{ clientX: 250, clientY: 200 }], preventDefault: () => {} });
+  }
+  assert.notEqual(envQ.elements.get('btnZoomReset').textContent, '100%', '2-finger pinch zoom must work after exiting/pausing remote control');
+  // Re-entering remote control auto-resets zoom back to 100% and hides zoom controls cleanly
+  wsQuota.onmessage({ data: JSON.stringify({ type: 'control_state', granted: true, can_self_toggle: true }) });
+  assert.equal(envQ.elements.get('btnZoomReset').textContent, '100%', 're-entering remote control must reset page zoom to 100%');
+  assert.equal(envQ.elements.get('viewerZoomGroup').classList.contains('hidden'), true, 'viewerZoomGroup must hide again when re-entering control');
+  envQ.ctx.toggleMobileKeyboard();
   const kbdInp = envQ.elements.get('mobileKbdInput');
   kbdInp.value = '你好';
   wsQuota.sent.length = 0;
@@ -850,6 +911,18 @@ console.log('PASS [1/6]: Static DOM ID & inline handler integrity (admin.html + 
   assert.ok(
     wsQuota.sent.some((m) => typeof m === 'string' && m.includes('"kind":"key_special"') && m.includes('"key_code":51')),
     'Backspace on empty mobileKbdInput must forward remote Backspace (0x33)'
+  );
+  // Single-window share (macOS view-only) must render explicit read-only badge & leave zoom/pan active
+  wsQuota.onmessage({
+    data: JSON.stringify({ type: 'init', codec: 'avc1.42c01e', width: 800, height: 600, source: 'custom', target_screen: 'window:777', reset: true }),
+  });
+  wsQuota.onmessage({
+    data: JSON.stringify({ type: 'control_state', granted: false, can_self_toggle: false }),
+  });
+  assert.equal(
+    envQ.elements.get('controlModeBadge').textContent,
+    '单窗口共享 · 仅观看（支持缩放/拖拽）',
+    'viewer.html must display single-window view-only badge when target_screen is window:<id>'
   );
 }
 console.log('PASS [2/6]: viewer.html approval, 4001 non-reconnect, QuotaExceededError, MSE IDR gate, movable kbd & keydown guard');
@@ -1479,6 +1552,24 @@ console.log('PASS [2/6]: viewer.html approval, 4001 non-reconnect, QuotaExceeded
       && envPerm.elements.get('vdListBox').innerHTML.includes('浏览'),
     'vdListBox must render a 浏览 button calling browseVirtualDisplay for each virtual display'
   );
+  // Guard: small virtual display resolutions, chromeless Document PiP / minimal popup sizing, and trusted device online + last_connected_at display
+  assert.ok(
+    adminHtml.includes('value="480x320"')
+      && adminHtml.includes('value="640x360"')
+      && adminHtml.includes('value="custom"')
+      && adminHtml.includes('id="newVdWidth"')
+      && adminHtml.includes('id="newVdHeight"')
+      && adminHtml.includes('documentPictureInPicture')
+      && adminHtml.includes('menubar=no,toolbar=no,location=no,status=no'),
+    'admin.html must support small virtual display presets/custom dimensions and Document PiP / minimal chromeless popup'
+  );
+  const smallPopupDims = envPerm.ctx.computeVdPopupDims(480, 320);
+  assert.equal(smallPopupDims.popupW, 480, 'small 480x320 virtual display must open at crisp 480 width');
+  assert.equal(smallPopupDims.popupH, 320, 'small 480x320 virtual display must open at crisp 320 height');
+  assert.ok(
+    adminHtml.includes('<th>状态</th>') && adminHtml.includes('<th>最后接入</th>'),
+    'trusted devices table must display 状态 and 最后接入 columns'
+  );
   assert.ok(
     envPerm.elements.get('viewersBody').innerHTML.includes('viewer-screen-select')
       && envPerm.elements.get('viewersBody').innerHTML.includes('data-id="42"')
@@ -1541,6 +1632,48 @@ console.log('PASS [2/6]: viewer.html approval, 4001 non-reconnect, QuotaExceeded
     envPerm.elements.get('gestureSlotsGrid').innerHTML.includes('data-gesture-autoshot-ipad="left_bottom_swipe_right"')
       && !envPerm.elements.get('gestureSlotsGrid').innerHTML.includes('data-gesture-autoshot-ipad="left_bottom_swipe_right" checked'),
     'toggle_auto_screenshot slot must reflect unchecked use_ipad_screen=false'
+  );
+
+  // macOS single-window share UI: .win-chip.selected highlight + aria-pressed + poll preservation + view-only viewer badge
+  permStatePayload.host.supports_window_capture = true;
+  permStatePayload.windows = [
+    { id: 777, app: 'Safari', title: 'Docs', width: 800, height: 600, on_screen: true },
+    { id: 778, app: 'Notes', title: 'Memo', width: 420, height: 320, on_screen: true },
+  ];
+  permStatePayload.web_viewers = [
+    { id: 42, peer: '192.168.1.50:55123', label: 'Safari', connected_secs: 15, target_screen: 'window:777', screen_label: '窗口 · Safari - Docs' },
+  ];
+  await envPerm.ctx.refreshAdmin();
+  assert.equal(
+    envPerm.elements.get('windowShareCard').classList.contains('hidden'),
+    false,
+    'windowShareCard must be visible when host.supports_window_capture is true'
+  );
+  const winChipsInitial = envPerm.elements.get('shareWindowChips').innerHTML;
+  assert.ok(
+    winChipsInitial.includes('class="win-chip selected" aria-pressed="true" data-win-id="777"')
+      && winChipsInitial.includes('class="win-chip " aria-pressed="false" data-win-id="778"'),
+    `shareWindowChips must highlight default first window with .selected + aria-pressed (got: ${winChipsInitial})`
+  );
+  envPerm.ctx.selectShareWindow(778);
+  const winChipsAfterClick = envPerm.elements.get('shareWindowChips').innerHTML;
+  assert.ok(
+    winChipsAfterClick.includes('class="win-chip selected" aria-pressed="true" data-win-id="778"')
+      && !winChipsAfterClick.includes('class="win-chip selected" aria-pressed="true" data-win-id="777"'),
+    `selectShareWindow(778) must move .selected + aria-pressed highlight to window 778 (got: ${winChipsAfterClick})`
+  );
+  await envPerm.ctx.refreshAdmin();
+  const winChipsAfterPoll = envPerm.elements.get('shareWindowChips').innerHTML;
+  assert.ok(
+    winChipsAfterPoll.includes('class="win-chip selected" aria-pressed="true" data-win-id="778"'),
+    'background refreshAdmin poll must preserve selected .win-chip highlight on window 778'
+  );
+  const viewersWindowHtml = envPerm.elements.get('viewersBody').innerHTML;
+  assert.ok(
+    viewersWindowHtml.includes('单窗仅观看')
+      && !viewersWindowHtml.includes('设为主控')
+      && viewersWindowHtml.includes('value="window:777" selected'),
+    `viewersBody must show 单窗仅观看 badge and omit 设为主控 for window:777 viewers (got: ${viewersWindowHtml})`
   );
 }
 console.log('PASS [3/6]: admin.html pendingByAddr isolation, XSS escaping, exhaustive .sku-chips highlights & gestures');
@@ -1911,6 +2044,18 @@ console.log('PASS [4/6]: admin.html CLI builder & continuous screenshot chip syn
       && /if !registry\.has_any_sessions_or_viewers\(\)[\s\S]*?platform::pump_main_runloop\(\);[\s\S]*?registry\.wait_idle\(&stop, max_wait\);\s*platform::pump_main_runloop\(\);/.test(mainRsSrc),
     'src/main.rs must pump platform::pump_main_runloop() during idle standby with a bounded macOS wait interval'
   );
+
+  // 8) macOS single-window capture (ScreenCaptureKit desktop-independent window + 200ms resize freeze/reconfigure)
+  for (const sym of [
+    'initWithDesktopIndependentWindow:',
+    'id_macos_list_shareable_windows',
+    'id_macos_capture_start_window',
+    'id_query_window_bounds',
+    'windowResizeTimer',
+    '_windowResizePending',
+  ]) {
+    assert.ok(bridgeSrc.includes(sym), `macos/bridge.m missing required single-window capture symbol: ${sym}`);
+  }
 }
 console.log('PASS [5/6]: macos/bridge.m static Objective-C selector & main RunLoop anti-freeze guardrails verified');
 
@@ -1948,6 +2093,23 @@ console.log('PASS [5/6]: macos/bridge.m static Objective-C selector & main RunLo
         && /\.sku-chip\.selected-ok\s*\{[^}]*background:[^}]*border-color:[^}]*color:/s.test(html),
       `${name} CSS must define distinct background, border-color, and color for .sku-chip.selected and .sku-chip.selected-ok`
     );
+    // Rule 3b: Dynamic .win-chip options (single-window picker) must obey the same zero-orphan + .selected highlight contract
+    const orphanWinChips = [...markupOnly.matchAll(/<button[^>]*class="[^"]*\bwin-chip\b[^"]*"[^>]*>/gi)];
+    assert.equal(orphanWinChips.length, 0, `${name} must NOT contain static orphan .win-chip buttons in HTML`);
+    const jsWinChipTemplates = [...scriptsOnly.matchAll(/<button[^>]*class="[^"]*\bwin-chip\b[^"]*"[^>]*>/gi)];
+    for (const m of jsWinChipTemplates) {
+      const tag = m[0];
+      assert.ok(
+        tag.includes('selected') && tag.includes('aria-pressed'),
+        `${name} JS-rendered .win-chip template MUST bind .selected highlight and aria-pressed: ${tag}`
+      );
+    }
+    if (name === 'admin.html') {
+      assert.ok(
+        /\.win-chip\.selected\s*\{[^}]*background:[^}]*border-color:[^}]*color:/s.test(html),
+        'admin.html CSS must define distinct background, border-color, and color for .win-chip.selected'
+      );
+    }
   }
   // Rule 4: AGENTS.md must exist at repository root to codify hard constraints
   const agentsMd = fs.readFileSync(path.join(repoRoot, 'AGENTS.md'), 'utf8');

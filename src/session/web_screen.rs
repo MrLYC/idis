@@ -53,12 +53,36 @@ pub fn normalize_target_screen_id(raw: Option<&str>) -> Option<String> {
         }
         return None;
     }
+    if let Some(rest) = s.strip_prefix("window:") {
+        if let Ok(wid) = rest.trim().parse::<u32>() {
+            if wid > 0 {
+                return Some(format!("window:{wid}"));
+            }
+        }
+        return None;
+    }
     None
+}
+
+/// Returns `true` if `target` refers to a macOS single-window share (`window:<wid>`), which is strictly view-only.
+pub fn is_window_target_screen(target: Option<&str>) -> bool {
+    target.is_some_and(|s| s.starts_with("window:"))
 }
 
 impl SessionRegistry {
     pub fn supports_hidpi(&self) -> bool {
         self.backend.supports_hidpi()
+    }
+
+    pub fn supports_window_capture(&self) -> bool {
+        self.backend.supports_window_capture()
+    }
+
+    pub fn list_shareable_windows(&self) -> Vec<crate::platform::ShareableWindowInfo> {
+        if !self.backend.supports_window_capture() {
+            return Vec::new();
+        }
+        self.backend.list_shareable_windows()
     }
 
     pub fn supports_independent_web_screen(&self) -> bool {
@@ -636,6 +660,19 @@ impl SessionRegistry {
             }
             return format!("显示器 #{did_str}");
         }
+        if let Some(wid_str) = id.strip_prefix("window:") {
+            if let Ok(wid) = wid_str.parse::<u32>() {
+                if let Some(win) = self
+                    .backend
+                    .list_shareable_windows()
+                    .into_iter()
+                    .find(|w| w.id == wid)
+                {
+                    return win.display_label();
+                }
+            }
+            return format!("窗口 #{wid_str}");
+        }
         id.to_string()
     }
 
@@ -709,6 +746,26 @@ impl SessionRegistry {
                 .display_bounds(did)
                 .ok_or_else(|| anyhow!("显示器 #{did} 不存在"))?;
             return Ok((canonical, format!("显示器 #{did}"), w, h));
+        }
+        if let Some(rest) = canonical.strip_prefix("window:") {
+            if !self.backend.supports_window_capture() {
+                return Err(anyhow!("当前平台不支持单窗口共享（仅 macOS 支持）"));
+            }
+            let wid: u32 = rest
+                .parse()
+                .map_err(|_| anyhow!("无效的窗口 ID: {raw:?}"))?;
+            let win = self
+                .backend
+                .list_shareable_windows()
+                .into_iter()
+                .find(|w| w.id == wid)
+                .ok_or_else(|| anyhow!("窗口 #{wid} 不存在或已关闭"))?;
+            return Ok((
+                canonical,
+                win.display_label(),
+                win.width.max(128),
+                win.height.max(96),
+            ));
         }
         Err(anyhow!("不支持的屏幕标识: {raw:?}"))
     }
@@ -827,6 +884,9 @@ impl SessionRegistry {
             if entry.is_preview_only {
                 return Err(anyhow!("预览窗口不支持授予主控权"));
             }
+            if is_window_target_screen(entry.target_screen.as_deref()) {
+                return Err(anyhow!("单窗口共享仅支持观看，不支持授予主控权"));
+            }
             entry.tx.waker()
         };
 
@@ -862,7 +922,11 @@ impl SessionRegistry {
         let fp_opt = {
             let subs = self.web_subscribers.lock().unwrap();
             subs.iter()
-                .find(|s| s.id == viewer_id && !s.is_preview_only)
+                .find(|s| {
+                    s.id == viewer_id
+                        && !s.is_preview_only
+                        && !is_window_target_screen(s.target_screen.as_deref())
+                })
                 .and_then(|s| s.fingerprint.clone())
         };
         fp_opt.is_some_and(|fp| self.trust_store.is_auto_web_control(&fp))
@@ -952,7 +1016,11 @@ impl SessionRegistry {
         }
         let target_waker = {
             let subs = self.web_subscribers.lock().unwrap();
-            let Some(entry) = subs.iter().find(|s| s.id == viewer_id && !s.is_preview_only) else {
+            let Some(entry) = subs.iter().find(|s| {
+                s.id == viewer_id
+                    && !s.is_preview_only
+                    && !is_window_target_screen(s.target_screen.as_deref())
+            }) else {
                 return Ok(false);
             };
             entry.tx.waker()
@@ -1053,7 +1121,17 @@ impl SessionRegistry {
         text: Option<&str>,
         modifiers: u8,
     ) -> Result<bool> {
-        if !self.is_web_viewer_controller(viewer_id)
+        let watching_single_window = self
+            .web_subscribers
+            .lock()
+            .ok()
+            .is_some_and(|subs| {
+                subs.iter()
+                    .find(|s| s.id == viewer_id)
+                    .is_some_and(|s| is_window_target_screen(s.target_screen.as_deref()))
+            });
+        if watching_single_window
+            || !self.is_web_viewer_controller(viewer_id)
             || self.is_low_power()
             || self.is_host_lock_paused_web()
             || self.is_web_lock_disconnect_blocking()
@@ -1184,7 +1262,17 @@ impl SessionRegistry {
     /// Trigger the host OS Secure Attention Sequence (`Ctrl+Alt+Del`) from the active remote controller
     /// (used on Windows `LocalSystem` service hosts to wake the Winlogon lock-screen password prompt).
     pub fn send_host_sas(&self, viewer_id: u64) -> Result<bool> {
-        if !self.is_web_viewer_controller(viewer_id)
+        let watching_single_window = self
+            .web_subscribers
+            .lock()
+            .ok()
+            .is_some_and(|subs| {
+                subs.iter()
+                    .find(|s| s.id == viewer_id)
+                    .is_some_and(|s| is_window_target_screen(s.target_screen.as_deref()))
+            });
+        if watching_single_window
+            || !self.is_web_viewer_controller(viewer_id)
             || self.is_low_power()
             || self.is_host_lock_paused_web()
             || self.is_web_lock_disconnect_blocking()
@@ -1559,11 +1647,12 @@ impl SessionRegistry {
         let vs = self.video_settings();
         let fps = vs.web_fps.max(1);
         let web_edge = Self::effective_web_max_pixel_edge(&vs);
-        let (capture_mode, display_id, w, h, hidpi, client_name, display_serial) =
+        let (capture_mode, display_id, window_id, w, h, hidpi, client_name, display_serial) =
             if screen_id == "main" {
                 let (rw, rh) = self.resolve_web_dimensions(&vs);
                 (
                     CaptureMode::Main,
+                    0u32,
                     0u32,
                     rw,
                     rh,
@@ -1597,6 +1686,7 @@ impl SessionRegistry {
                 (
                     CaptureMode::Extend,
                     self.config.display_id,
+                    0u32,
                     rw,
                     rh,
                     eff_hidpi,
@@ -1618,6 +1708,7 @@ impl SessionRegistry {
                 (
                     CaptureMode::Mirror,
                     did,
+                    0u32,
                     vw,
                     vh,
                     1u32,
@@ -1635,10 +1726,39 @@ impl SessionRegistry {
                 (
                     CaptureMode::Mirror,
                     did,
+                    0u32,
                     dw.max(320),
                     dh.max(240),
                     1u32,
                     format!("Web Display #{did}"),
+                    0u32,
+                )
+            } else if let Some(rest) = screen_id.strip_prefix("window:") {
+                if !self.backend.supports_window_capture() {
+                    return Err(anyhow!("当前平台不支持单窗口共享（仅 macOS 支持）"));
+                }
+                let wid: u32 = rest
+                    .parse()
+                    .map_err(|_| anyhow!("无效的窗口标识: {screen_id}"))?;
+                let win = self
+                    .backend
+                    .list_shareable_windows()
+                    .into_iter()
+                    .find(|w| w.id == wid)
+                    .ok_or_else(|| anyhow!("窗口 #{wid} 不存在或已关闭"))?;
+                let eff_hidpi = if self.backend.supports_hidpi() {
+                    vs.web_hidpi.max(1)
+                } else {
+                    1
+                };
+                (
+                    CaptureMode::Mirror,
+                    0u32,
+                    wid,
+                    win.width.max(128),
+                    win.height.max(96),
+                    eff_hidpi,
+                    win.display_label(),
                     0u32,
                 )
             } else {
@@ -1646,12 +1766,13 @@ impl SessionRegistry {
             };
 
         info!(
-            "Starting on-demand Web capture for screen '{screen_id}' (mode={capture_mode:?}, display_id={display_id}, {w}x{h} @ {fps}fps, {}Mbps)",
+            "Starting on-demand Web capture for screen '{screen_id}' (mode={capture_mode:?}, display_id={display_id}, window_id={window_id}, {w}x{h} @ {fps}fps, {}Mbps)",
             vs.web_bitrate_mbps
         );
         let (mut cap_handle, frame_rx) = match self.backend.start_capture(&CaptureParams {
             mode: capture_mode,
             display_id,
+            window_id,
             capture_rect: None,
             width: w,
             height: h,
@@ -1957,6 +2078,7 @@ impl SessionRegistry {
         let (mut cap_handle, frame_rx) = match self.backend.start_capture(&CaptureParams {
             mode: capture_mode,
             display_id: if watch_main { 0 } else { self.config.display_id },
+            window_id: 0,
             capture_rect: if watch_main {
                 None
             } else {

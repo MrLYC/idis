@@ -103,6 +103,21 @@ extern "C" {
     fn id_macos_capture_stop(handle: *mut c_void);
     fn id_macos_capture_size(handle: *mut c_void, out_w: *mut u32, out_h: *mut u32);
 
+    fn id_macos_capture_start_window(
+        window_id: u32,
+        width: u32,
+        height: u32,
+        hidpi: u32,
+        max_pixel_edge: u32,
+        fps: u32,
+        bitrate_mbps: u32,
+        show_cursor: i32,
+        all_intra: i32,
+        window_name: *const c_char,
+        cb: FrameCallback,
+        ctx: *mut c_void,
+    ) -> *mut c_void;
+    fn id_macos_list_shareable_windows() -> *mut c_char;
     fn id_macos_move_cursor_to_display(handle: *mut c_void);
     fn id_macos_inject_mouse(
         handle: *mut c_void,
@@ -856,6 +871,23 @@ impl DisplayBackend for MacOsBackend {
         Ok(Box::new(MacBonjourHandle { ptr }))
     }
 
+    fn supports_window_capture(&self) -> bool {
+        true
+    }
+
+    fn list_shareable_windows(&self) -> Vec<crate::platform::ShareableWindowInfo> {
+        let raw = unsafe { id_macos_list_shareable_windows() };
+        if raw.is_null() {
+            return Vec::new();
+        }
+        let parsed = unsafe {
+            let s = std::ffi::CStr::from_ptr(raw).to_string_lossy();
+            serde_json::from_str::<Vec<crate::platform::ShareableWindowInfo>>(&s).unwrap_or_default()
+        };
+        unsafe { id_macos_free_bytes(raw as *mut u8) };
+        parsed
+    }
+
     fn start_capture(
         &self,
         params: &CaptureParams,
@@ -868,23 +900,42 @@ impl DisplayBackend for MacOsBackend {
         let tx_box = Box::into_raw(Box::new(tx));
         let c_name = CString::new(format!("idis ({})", params.client_name))?;
         let use_virtual = if params.mode == CaptureMode::Extend { 1 } else { 0 };
-        let ptr = unsafe {
-            id_macos_capture_start(
-                use_virtual,
-                params.display_id,
-                params.width,
-                params.height,
-                params.hidpi,
-                params.max_pixel_edge,
-                params.fps,
-                params.bitrate_mbps,
-                if params.show_cursor { 1 } else { 0 },
-                if params.all_intra { 1 } else { 0 },
-                params.display_serial,
-                c_name.as_ptr(),
-                frame_trampoline,
-                tx_box as *mut c_void,
-            )
+        let ptr = if params.window_id != 0 {
+            unsafe {
+                id_macos_capture_start_window(
+                    params.window_id,
+                    params.width,
+                    params.height,
+                    params.hidpi,
+                    params.max_pixel_edge,
+                    params.fps,
+                    params.bitrate_mbps,
+                    if params.show_cursor { 1 } else { 0 },
+                    if params.all_intra { 1 } else { 0 },
+                    c_name.as_ptr(),
+                    frame_trampoline,
+                    tx_box as *mut c_void,
+                )
+            }
+        } else {
+            unsafe {
+                id_macos_capture_start(
+                    use_virtual,
+                    params.display_id,
+                    params.width,
+                    params.height,
+                    params.hidpi,
+                    params.max_pixel_edge,
+                    params.fps,
+                    params.bitrate_mbps,
+                    if params.show_cursor { 1 } else { 0 },
+                    if params.all_intra { 1 } else { 0 },
+                    params.display_serial,
+                    c_name.as_ptr(),
+                    frame_trampoline,
+                    tx_box as *mut c_void,
+                )
+            }
         };
         if ptr.is_null() {
             unsafe { drop(Box::from_raw(tx_box)) };

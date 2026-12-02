@@ -251,6 +251,18 @@
     background: rgba(46, 160, 67, 0.18); border-color: var(--ok); color: #7ee787; font-weight: 600;
   }
   .sku-chip:disabled { opacity: 0.45; cursor: not-allowed; }
+  .win-chips { display: flex; flex-wrap: wrap; gap: 6px; max-height: 220px; overflow-y: auto; }
+  .win-chip {
+    background: var(--panel-alt); color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 10px; font-size: 12px; cursor: pointer;
+    text-align: left; max-width: 100%;
+    transition: border-color .14s, background .14s, color .14s;
+  }
+  .win-chip:hover:not(:disabled) { border-color: #6e7681; background: #262c36; }
+  .win-chip.selected {
+    background: rgba(88, 166, 255, 0.16); border-color: var(--accent); color: #b8dcff; font-weight: 600;
+  }
+  .win-chip:disabled { opacity: 0.45; cursor: not-allowed; }
   .sku-custom { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-top: 2px; }
   .sku-note { color: var(--warn); font-size: 12px; line-height: 1.45; margin-top: 2px; }
   .sku-actions {
@@ -952,19 +964,49 @@
 
       <div style="border-top:1px solid var(--border);padding-top:10px">
         <div class="row" style="margin-bottom:8px;flex-wrap:wrap">
-          <input id="newVdName" type="text" placeholder="名称，如 隐藏屏" style="width:180px">
-          <select id="newVdSize" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;font-size:13px">
+          <input id="newVdName" type="text" placeholder="名称，如 隐藏屏" style="width:160px">
+          <select id="newVdSize" onchange="onNewVdSizeChange()" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;font-size:13px">
             <option value="0x0">自动 · 主屏分辨率</option>
-            <option value="1280x720">1280×720</option>
+            <option value="480x320">480×320（超小窗）</option>
+            <option value="640x360">640×360（小窗 16:9）</option>
+            <option value="640x480">640×480（小窗 4:3）</option>
+            <option value="800x480">800×480（紧凑宽屏）</option>
+            <option value="800x600">800×600（紧凑 4:3）</option>
             <option value="1024x768">1024×768</option>
+            <option value="1280x720">1280×720</option>
             <option value="1440x900">1440×900</option>
             <option value="1920x1080">1920×1080</option>
+            <option value="custom">自定义分辨率（320×240 起）</option>
           </select>
+          <span id="newVdCustomDims" class="row hidden" style="gap:4px">
+            <input id="newVdWidth" type="number" min="320" max="3840" step="2" value="640" style="width:76px;min-width:70px" placeholder="宽">
+            <span style="color:var(--muted)">×</span>
+            <input id="newVdHeight" type="number" min="240" max="2160" step="2" value="360" style="width:76px;min-width:70px" placeholder="高">
+          </span>
           <button class="ok" id="btnCreateVd" onclick="createVirtualDisplay()">新建虚拟屏</button>
         </div>
         <div id="vdListBox" style="font-size:12px;color:var(--muted)">暂无临时虚拟屏</div>
         <div id="vdActionMsg" class="msg"></div>
       </div>
+    </div>
+
+    <div class="card hidden" id="windowShareCard">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px;flex-wrap:wrap">
+        <h3 style="margin:0">单窗口共享 <span class="badge info">仅 macOS · 仅观看</span> <span id="shareWindowCountBadge" class="badge info">0 个窗口</span></h3>
+        <button type="button" onclick="refreshShareableWindows()">刷新窗口列表</button>
+      </div>
+      <div style="color:var(--muted);font-size:12px;margin-bottom:10px">
+        直接采集单个应用窗口（即使被其他窗口遮挡），仅支持观看、不支持远程键鼠主控；拖动缩放窗口时画面短暂冻结，停手约 200ms 后自动重配分辨率。
+      </div>
+      <div class="win-chips" id="shareWindowChips"></div>
+      <div class="sku-actions" style="margin-top:10px">
+        <span class="sku-preview" id="selectedWindowPreview">请点选上方窗口</span>
+        <span class="row">
+          <button type="button" class="primary" id="btnBrowseWindow" onclick="browseSelectedWindow()" disabled>小窗浏览</button>
+          <button type="button" class="ok" id="btnPushWindowToViewers" onclick="assignSelectedWindowToViewers()" disabled>推送给在线网页观众</button>
+        </span>
+      </div>
+      <div id="windowShareMsg" class="msg"></div>
     </div>
 
     <div class="card" id="autoScreenshotCard">
@@ -1115,7 +1157,7 @@
       <div id="trustMsg" class="msg"></div>
       <div class="table-wrap">
         <table>
-          <thead><tr><th>设备指纹</th><th>名称</th><th>型号</th><th>有效期</th><th>独立偏好</th><th>操作</th></tr></thead>
+          <thead><tr><th>状态</th><th>设备指纹</th><th>名称</th><th>型号</th><th>最后接入</th><th>有效期</th><th>独立偏好</th><th>操作</th></tr></thead>
           <tbody id="trustedBody"></tbody>
         </table>
       </div>
@@ -2187,6 +2229,7 @@ async function refreshAdmin() {
   // Viewers & LAN P2P relay summary
   syncGesturesFromServer(d);
   renderVirtualDisplays(d);
+  renderShareableWindows(d);
   renderAutoScreenshot(d);
   const p2pInfo = d.web_p2p || {};
   const p2pBadge = document.getElementById('p2pSummaryBadge');
@@ -2209,7 +2252,8 @@ async function refreshAdmin() {
   }
   const vbody = document.getElementById('viewersBody');
   const screenList = Array.isArray(d.screens) ? d.screens : [];
-  const screenOpts = buildViewerScreenOptions(screenList, !!(d.host && d.host.supports_independent_web_screen));
+  const windowList = Array.isArray(d.windows) ? d.windows : [];
+  const screenOpts = buildViewerScreenOptions(screenList, !!(d.host && d.host.supports_independent_web_screen), windowList);
   const viewersSig = JSON.stringify([
     (d.web_viewers || []).map(v => [
       v.id, v.peer, v.fingerprint, v.label, v.target_screen || '', v.screen_label || '',
@@ -2243,11 +2287,18 @@ async function refreshAdmin() {
         p2pTag = '<span class="badge info">WS 直连 (后台/仅接收)</span>';
       }
       const curTarget = v.target_screen || '';
-      const optsHtml = screenOpts.map(o =>
+      const isSingleWindow = curTarget.startsWith('window:');
+      const rowOpts = [...screenOpts];
+      if (curTarget && !rowOpts.some(o => o.value === curTarget)) {
+        rowOpts.push({ value: curTarget, label: v.screen_label || curTarget });
+      }
+      const optsHtml = rowOpts.map(o =>
         `<option value="${esc(o.value)}"${o.value === curTarget ? ' selected' : ''}>${esc(o.label)}</option>`
       ).join('');
-      const ctrlBadge = v.can_control ? ' <span class="badge ok">主控中</span>' : (v.is_preview_only ? ' <span class="badge">预览</span>' : '');
-      const ctrlBtn = v.is_preview_only ? '' : `<button class="${v.can_control ? 'warn' : 'primary'} btn-toggle-control" data-id="${v.id}" data-grant="${v.can_control ? '0' : '1'}">${v.can_control ? '收回主控' : '设为主控'}</button>`;
+      const ctrlBadge = v.can_control
+        ? ' <span class="badge ok">主控中</span>'
+        : (v.is_preview_only ? ' <span class="badge">预览</span>' : (isSingleWindow ? ' <span class="badge info">单窗仅观看</span>' : ''));
+      const ctrlBtn = (v.is_preview_only || isSingleWindow) ? '' : `<button class="${v.can_control ? 'warn' : 'primary'} btn-toggle-control" data-id="${v.id}" data-grant="${v.can_control ? '0' : '1'}">${v.can_control ? '收回主控' : '设为主控'}</button>`;
       return `
       <tr>
         <td>#${v.id}${ctrlBadge}</td>
@@ -2416,8 +2467,14 @@ async function refreshAdmin() {
   if (tCleanInp && d.settings.trust_cleanup_mins !== undefined && document.activeElement !== tCleanInp) {
     tCleanInp.value = d.settings.trust_cleanup_mins;
   }
+  const onlineTrustedCount = d.trusted_devices.filter(t => !!t.connected).length;
   const tCount = document.getElementById('trustedCountBadge');
-  if (tCount) tCount.textContent = String(d.trusted_devices.length);
+  if (tCount) {
+    tCount.textContent = onlineTrustedCount > 0
+      ? `${d.trusted_devices.length}（${onlineTrustedCount} 接入中）`
+      : String(d.trusted_devices.length);
+    tCount.className = onlineTrustedCount > 0 ? 'badge ok' : 'badge info';
+  }
   const tb = document.getElementById('trustedBody');
   const formatDevPrefs = (t) => {
     const parts = [];
@@ -2430,6 +2487,37 @@ async function refreshAdmin() {
     return parts.join(' · ');
   };
   const nowSec = Math.floor(Date.now() / 1000);
+  const formatLocalDateTime = (unixSec) => {
+    const ts = Number(unixSec || 0);
+    if (!Number.isFinite(ts) || ts <= 0) return '';
+    const dt = new Date(ts * 1000);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())} ${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`;
+  };
+  const formatTrustedStatus = (t) => {
+    if (t.connected) {
+      const cnt = Number(t.active_connections || 1);
+      return `<span class="badge ok">${cnt > 1 ? `接入中 ×${cnt}` : '接入中'}</span>`;
+    }
+    return '<span class="badge" style="background:rgba(139,148,158,.16);color:var(--muted)">离线</span>';
+  };
+  const formatLastConnected = (t) => {
+    const ts = Number(t.last_connected_at || t.last_seen_at || t.trusted_at || 0);
+    const exact = formatLocalDateTime(ts);
+    if (t.connected) {
+      return `<span style="color:var(--ok);font-weight:600;font-size:12px">当前在线</span>${exact ? `<div style="color:var(--muted);font-size:11px" title="${esc(exact)}">${esc(exact)}</div>` : ''}`;
+    }
+    if (!ts || !exact) return '<span style="color:var(--muted);font-size:12px">暂无记录</span>';
+    const diff = Math.max(0, nowSec - ts);
+    const rel = diff < 60
+      ? '刚刚'
+      : (diff < 3600
+        ? `${Math.floor(diff / 60)} 分钟前`
+        : (diff < 86400
+          ? `${Math.floor(diff / 3600)} 小时前`
+          : `${Math.floor(diff / 86400)} 天前`));
+    return `<span style="font-size:12px" title="${esc(exact)}">${esc(rel)}</span><div style="color:var(--muted);font-size:11px">${esc(exact)}</div>`;
+  };
   const formatTrustExpiry = (t) => {
     if (!t.expires_at) return '<span class="badge ok">永不过期</span>';
     const rem = Math.max(0, Number(t.expires_at) - nowSec);
@@ -2444,7 +2532,9 @@ async function refreshAdmin() {
     Math.floor(nowSec / 60),
     d.settings.trust_ttl_hours,
     d.trusted_devices.map(t => [
-      t.fingerprint, t.name, t.model, t.expires_at, t.last_seen_at,
+      t.fingerprint, t.name, t.model, !!t.connected, Number(t.active_connections || 0),
+      Number(t.last_connected_at || t.last_seen_at || t.trusted_at || 0),
+      t.expires_at, t.last_seen_at,
       !!(t.is_web ?? (String(t.model || '').toLowerCase() === 'web browser')),
       !!t.auto_web_control,
       t.width, t.height, t.fps, t.bitrate_mbps, t.hidpi, t.max_pixel_edge, t.adaptive_quality,
@@ -2471,15 +2561,17 @@ async function refreshAdmin() {
       const renameBtn = `<button class="btn-rename-trusted" data-fp="${esc(t.fingerprint)}" data-name="${esc(t.name)}">改名</button> `;
       return `
       <tr data-trusted-fp="${esc(t.fingerprint)}">
+        <td>${formatTrustedStatus(t)}</td>
         <td><code>${esc(t.fingerprint)}</code></td>
         <td class="trusted-name-cell">${esc(t.name)}</td>
         <td>${esc(t.model)}</td>
+        <td>${formatLastConnected(t)}</td>
         <td>${formatTrustExpiry(t)}</td>
         <td>${prefCell}</td>
         <td>${autoCtrlBtn}${renameBtn}${clearBtn}<button class="danger btn-revoke-trusted" data-fp="${esc(t.fingerprint)}">撤销</button></td>
       </tr>
     `;
-    }).join('') : '<tr><td colspan="6" style="color:var(--muted)">暂无受信设备</td></tr>';
+    }).join('') : '<tr><td colspan="8" style="color:var(--muted)">暂无受信设备</td></tr>';
     tb.querySelectorAll('.btn-toggle-auto-ctrl').forEach(btn => {
       btn.addEventListener('click', () => toggleTrustedAutoControl(btn.dataset.fp || null, btn.dataset.enable === '1'));
     });
@@ -4438,11 +4530,30 @@ async function setIpadSessionScreen(key, screenId) {
   }
 }
 
-function buildViewerScreenOptions(screens, supportsIndep) {
-  return buildScreenOptions(screens, {
+function formatWindowOptionLabel(w) {
+  const app = String((w && w.app) || '').trim();
+  const rawTitle = String((w && w.title) || '').trim();
+  const shortTitle = rawTitle.length > 32 ? `${rawTitle.slice(0, 32)}…` : rawTitle;
+  const name = shortTitle && shortTitle.toLowerCase() !== app.toLowerCase()
+    ? `${app} - ${shortTitle}`
+    : (app || `窗口 #${w.id}`);
+  const dim = (w && w.width && w.height) ? ` (${w.width}×${w.height})` : '';
+  return `窗口 · ${name}${dim}`;
+}
+
+function buildViewerScreenOptions(screens, supportsIndep, windows) {
+  const opts = buildScreenOptions(screens, {
     includeDefault: true,
     includeAlwaysIndep: !!supportsIndep,
   });
+  for (const w of windows || []) {
+    if (!w || !w.id) continue;
+    opts.push({
+      value: `window:${w.id}`,
+      label: formatWindowOptionLabel(w),
+    });
+  }
+  return opts;
 }
 
 async function assignViewerScreen(viewerId, screenId) {
@@ -4580,17 +4691,42 @@ async function renameVirtualDisplay(id, newName, closeEditor, oldName) {
   }
 }
 
+function onNewVdSizeChange() {
+  const sizeEl = document.getElementById('newVdSize');
+  const customWrap = document.getElementById('newVdCustomDims');
+  if (customWrap) {
+    customWrap.classList.toggle('hidden', !sizeEl || sizeEl.value !== 'custom');
+  }
+}
+
 async function createVirtualDisplay() {
   const nameEl = document.getElementById('newVdName');
   const sizeEl = document.getElementById('newVdSize');
   const msg = document.getElementById('vdActionMsg');
-  const [wStr, hStr] = String((sizeEl && sizeEl.value) || '0x0').split('x');
+  let reqW = 0;
+  let reqH = 0;
+  if (sizeEl && sizeEl.value === 'custom') {
+    const rawW = parseInt(document.getElementById('newVdWidth')?.value || '0', 10);
+    const rawH = parseInt(document.getElementById('newVdHeight')?.value || '0', 10);
+    if (!Number.isFinite(rawW) || !Number.isFinite(rawH) || rawW < 320 || rawH < 240 || rawW > 3840 || rawH > 2160) {
+      const err = '自定义分辨率需在 320×240 至 3840×2160 之间。';
+      if (msg) { msg.className = 'msg err'; msg.textContent = err; }
+      showToast(err, 'err');
+      return;
+    }
+    reqW = rawW - (rawW % 2);
+    reqH = rawH - (rawH % 2);
+  } else {
+    const [wStr, hStr] = String((sizeEl && sizeEl.value) || '0x0').split('x');
+    reqW = Number(wStr) || 0;
+    reqH = Number(hStr) || 0;
+  }
   const r = await api('/api/admin/virtual-displays', {
     method: 'POST',
     body: JSON.stringify({
       name: (nameEl && nameEl.value.trim()) || '隐藏屏',
-      width: Number(wStr) || 0,
-      height: Number(hStr) || 0,
+      width: reqW,
+      height: reqH,
     }),
   });
   if (r.ok) {
@@ -4605,35 +4741,238 @@ async function createVirtualDisplay() {
   }
 }
 
-async function browseVirtualDisplay(id, width, height) {
-  const msg = document.getElementById('vdActionMsg');
-  const popupW = Math.min(Math.max(Math.round((width || 1280) * 0.72), 640), 1120);
-  const popupH = Math.min(Math.max(Math.round((height || 720) * 0.72) + 74, 420), 760);
-  const popup = window.open(
-    'about:blank',
-    `idis_vd_preview_${id}`,
-    `popup=yes,width=${popupW},height=${popupH},resizable=yes,scrollbars=no`
-  );
+function computeVdPopupDims(width, height) {
+  const rawW = Math.max(320, Number(width) || 1280);
+  const rawH = Math.max(240, Number(height) || 720);
+  // Keep small virtual displays crisp at 1:1, and scale large ones down into a compact mini window
+  const maxW = 920;
+  const maxH = 600;
+  const scale = Math.min(1, maxW / rawW, maxH / rawH, rawW >= 1200 ? 0.65 : 1);
+  const popupW = Math.min(Math.max(Math.round(rawW * scale), 360), maxW);
+  const popupH = Math.min(Math.max(Math.round(rawH * scale), 240), maxH);
+  return { popupW, popupH };
+}
+
+async function openScreenPreviewPopup(screenId, width, height, msgEl, titleFallback) {
+  const { popupW, popupH } = computeVdPopupDims(width, height);
+  // 1) Prefer true chromeless always-on-top Document Picture-in-Picture when available (Chrome/Edge in secure context)
+  let pipWin = null;
+  let pipIframe = null;
+  if (typeof window !== 'undefined' && window.documentPictureInPicture && typeof window.documentPictureInPicture.requestWindow === 'function') {
+    try {
+      pipWin = await window.documentPictureInPicture.requestWindow({ width: popupW, height: popupH });
+      if (pipWin && pipWin.document) {
+        pipWin.document.title = `idis · ${titleFallback}`;
+        pipWin.document.body.style.cssText = 'margin:0;padding:0;background:#000;overflow:hidden;width:100vw;height:100vh;';
+        pipIframe = pipWin.document.createElement('iframe');
+        pipIframe.style.cssText = 'border:0;width:100vw;height:100vh;display:block;background:#000;';
+        pipIframe.setAttribute('allow', 'fullscreen; picture-in-picture');
+        pipWin.document.body.appendChild(pipIframe);
+      }
+    } catch (_) {
+      pipWin = null;
+      pipIframe = null;
+    }
+  }
+  // 2) Fallback: minimal chromeless-style popup window (works across all browsers & plain LAN HTTP)
+  let popup = null;
+  if (!pipWin) {
+    const scrW = (typeof screen !== 'undefined' && screen.availWidth) ? screen.availWidth : 1280;
+    const scrH = (typeof screen !== 'undefined' && screen.availHeight) ? screen.availHeight : 800;
+    const left = Math.max(0, Math.round((scrW - popupW) / 2));
+    const top = Math.max(0, Math.round((scrH - popupH) / 2));
+    popup = window.open(
+      'about:blank',
+      `idis_preview_${String(screenId).replace(/[^a-zA-Z0-9_]/g, '_')}`,
+      `popup=yes,width=${popupW},height=${popupH},left=${left},top=${top},menubar=no,toolbar=no,location=no,status=no,personalbar=no,directories=no,scrollbars=no,resizable=yes`
+    );
+  }
   const r = await api('/api/admin/screens/browse', {
     method: 'POST',
-    body: JSON.stringify({ screen_id: `vd:${id}` }),
+    body: JSON.stringify({ screen_id: screenId }),
   });
   if (!r.ok || !r.data || !r.data.viewer_port || !r.data.path) {
+    if (pipWin && !pipWin.closed) pipWin.close();
     if (popup && !popup.closed) popup.close();
-    const err = (r.data && r.data.error) || '打开虚拟屏浏览窗口失败';
-    if (msg) { msg.className = 'msg err'; msg.textContent = err; }
+    const err = (r.data && r.data.error) || '打开浏览小窗失败';
+    if (msgEl) { msgEl.className = 'msg err'; msgEl.textContent = err; }
     showToast(err, 'err');
     return;
   }
   const url = `${location.protocol}//${location.hostname}:${r.data.viewer_port}${r.data.path}`;
-  if (popup && !popup.closed) {
+  const label = r.data.screen_label || titleFallback;
+  if (pipWin && !pipWin.closed && pipIframe) {
+    pipWin.document.title = `idis · ${label}`;
+    pipIframe.src = url;
+    if (msgEl) { msgEl.className = 'msg ok'; msgEl.textContent = `已打开「${label}」无工具栏置顶小窗（Document PiP）。`; }
+    showToast(`已弹出「${label}」无工具栏小窗`, 'ok');
+  } else if (popup && !popup.closed) {
     popup.location.href = url;
     popup.focus();
+    if (msgEl) { msgEl.className = 'msg ok'; msgEl.textContent = `已打开「${label}」极简预览小窗（也可在窗口内点击「画中画」弹出无边框置顶小窗）。`; }
+    showToast(`已弹出「${label}」极简小窗`, 'ok');
   } else {
     window.open(url, '_blank');
+    if (msgEl) { msgEl.className = 'msg ok'; msgEl.textContent = `已打开「${label}」预览页。`; }
+    showToast(`已打开「${label}」预览页`, 'ok');
   }
-  if (msg) { msg.className = 'msg ok'; msg.textContent = `已打开虚拟屏「${r.data.screen_label || id}」网页副屏小窗。`; }
-  showToast(`已弹出「${r.data.screen_label || id}」预览小窗`, 'ok');
+  refreshAdmin();
+}
+
+async function browseVirtualDisplay(id, width, height) {
+  const msg = document.getElementById('vdActionMsg');
+  await openScreenPreviewPopup(`vd:${id}`, width, height, msg, `虚拟屏 #${id}`);
+}
+
+// ==================== MACOS SINGLE-WINDOW SHARING (VIEW-ONLY) ====================
+let selectedShareWindowId = 0;
+let lastShareWindows = [];
+let lastShareWindowsSig = '';
+let lastOnlineNonPreviewViewerIds = [];
+
+function renderShareableWindows(d) {
+  const card = document.getElementById('windowShareCard');
+  const chipsEl = document.getElementById('shareWindowChips');
+  const badgeEl = document.getElementById('shareWindowCountBadge');
+  const previewEl = document.getElementById('selectedWindowPreview');
+  const browseBtn = document.getElementById('btnBrowseWindow');
+  const pushBtn = document.getElementById('btnPushWindowToViewers');
+  if (!card || !chipsEl) return;
+
+  const supported = !!(d && d.host && d.host.supports_window_capture);
+  card.classList.toggle('hidden', !supported);
+  if (!supported) return;
+
+  lastOnlineNonPreviewViewerIds = (d.web_viewers || [])
+    .filter(v => !v.is_preview_only)
+    .map(v => Number(v.id))
+    .filter(id => id > 0);
+
+  const list = Array.isArray(d.windows) ? d.windows : [];
+  lastShareWindows = list;
+  if (badgeEl) badgeEl.textContent = `${list.length} 个窗口`;
+
+  if (selectedShareWindowId && !list.some(w => Number(w.id) === selectedShareWindowId)) {
+    selectedShareWindowId = 0;
+  }
+  if (!selectedShareWindowId && list.length > 0) {
+    selectedShareWindowId = Number(list[0].id);
+  }
+
+  const sig = JSON.stringify([
+    selectedShareWindowId,
+    list.map(w => [w.id, w.app, w.title, w.width, w.height, !!w.on_screen]),
+  ]);
+  if (sig !== lastShareWindowsSig) {
+    lastShareWindowsSig = sig;
+    if (!list.length) {
+      chipsEl.innerHTML = '<span style="color:var(--muted);font-size:12px">当前未检测到可共享的应用窗口，请点击「刷新窗口列表」</span>';
+    } else {
+      chipsEl.innerHTML = list.map(w => {
+        const wid = Number(w.id);
+        const sel = wid === selectedShareWindowId;
+        const app = String(w.app || '').trim();
+        const rawTitle = String(w.title || '').trim();
+        const shortTitle = rawTitle.length > 28 ? `${rawTitle.slice(0, 28)}…` : rawTitle;
+        const label = shortTitle && shortTitle.toLowerCase() !== app.toLowerCase()
+          ? `${app} · ${shortTitle}`
+          : (app || `窗口 #${wid}`);
+        return `<button type="button" class="win-chip ${sel ? 'selected' : ''}" aria-pressed="${sel}" data-win-id="${wid}" onclick="selectShareWindow(${wid})" title="${esc(`${app}${rawTitle ? ' - ' + rawTitle : ''} (${w.width}×${w.height})`)}">${esc(label)} <span style="color:var(--muted);font-size:11px">${w.width}×${w.height}</span></button>`;
+      }).join('');
+    }
+  }
+
+  const selWin = list.find(w => Number(w.id) === selectedShareWindowId) || null;
+  if (previewEl) {
+    previewEl.textContent = selWin
+      ? `已选：${formatWindowOptionLabel(selWin)} · 仅观看`
+      : '请点选上方窗口';
+  }
+  if (browseBtn) browseBtn.disabled = !selWin;
+  if (pushBtn) {
+    pushBtn.disabled = !selWin || lastOnlineNonPreviewViewerIds.length === 0;
+    pushBtn.textContent = lastOnlineNonPreviewViewerIds.length > 0
+      ? `推送给在线网页观众 (${lastOnlineNonPreviewViewerIds.length})`
+      : '推送给在线网页观众';
+  }
+}
+
+function selectShareWindow(winId) {
+  selectedShareWindowId = Number(winId) || 0;
+  lastShareWindowsSig = '';
+  renderShareableWindows({
+    host: { supports_window_capture: true },
+    windows: lastShareWindows,
+    web_viewers: lastOnlineNonPreviewViewerIds.map(id => ({ id, is_preview_only: false })),
+  });
+}
+
+async function refreshShareableWindows() {
+  const msg = document.getElementById('windowShareMsg');
+  const r = await api('/api/admin/windows');
+  if (r.ok && r.data) {
+    lastShareWindowsSig = '';
+    renderShareableWindows({
+      host: { supports_window_capture: !!r.data.supported },
+      windows: r.data.windows || [],
+      web_viewers: lastOnlineNonPreviewViewerIds.map(id => ({ id, is_preview_only: false })),
+    });
+    if (msg) { msg.className = 'msg ok'; msg.textContent = `已刷新窗口列表（共 ${(r.data.windows || []).length} 个可共享窗口）。`; }
+    showToast('窗口列表已刷新', 'ok');
+  } else {
+    const err = (r.data && r.data.error) || '刷新窗口列表失败';
+    if (msg) { msg.className = 'msg err'; msg.textContent = err; }
+    showToast(err, 'err');
+  }
+}
+
+async function browseSelectedWindow() {
+  const msg = document.getElementById('windowShareMsg');
+  const selWin = lastShareWindows.find(w => Number(w.id) === selectedShareWindowId);
+  if (!selWin) {
+    showToast('请先选择一个窗口', 'warn');
+    return;
+  }
+  await openScreenPreviewPopup(
+    `window:${selWin.id}`,
+    selWin.width,
+    selWin.height,
+    msg,
+    formatWindowOptionLabel(selWin)
+  );
+}
+
+async function assignSelectedWindowToViewers() {
+  const msg = document.getElementById('windowShareMsg');
+  const selWin = lastShareWindows.find(w => Number(w.id) === selectedShareWindowId);
+  if (!selWin) {
+    showToast('请先选择一个窗口', 'warn');
+    return;
+  }
+  if (!lastOnlineNonPreviewViewerIds.length) {
+    showToast('当前没有在线网页观众', 'warn');
+    return;
+  }
+  const sid = `window:${selWin.id}`;
+  let okCount = 0;
+  let lastErr = '';
+  for (const vid of lastOnlineNonPreviewViewerIds) {
+    const r = await api('/api/admin/viewers/screen', {
+      method: 'POST',
+      body: JSON.stringify({ id: vid, screen_id: sid }),
+    });
+    if (r.ok) okCount++;
+    else lastErr = (r.data && r.data.error) || '切换失败';
+  }
+  if (okCount > 0) {
+    const txt = `已将 ${okCount} 位在线网页观众切换至「${formatWindowOptionLabel(selWin)}」（仅观看模式）。`;
+    if (msg) { msg.className = 'msg ok'; msg.textContent = txt; }
+    showToast(txt, 'ok');
+  } else {
+    const err = lastErr || '推送单窗口失败';
+    if (msg) { msg.className = 'msg err'; msg.textContent = err; }
+    showToast(err, 'err');
+  }
   refreshAdmin();
 }
 

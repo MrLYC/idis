@@ -380,6 +380,7 @@ impl SessionRegistry {
         let (mut cap_handle, frame_rx) = match self.backend.start_capture(&CaptureParams {
             mode: eff_capture_mode,
             display_id: eff_display_id,
+            window_id: 0,
             capture_rect: self.config.capture_rect,
             width: w,
             height: h,

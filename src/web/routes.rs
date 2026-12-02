@@ -309,12 +309,26 @@ pub(super) fn handle_connection(
                 .get("sec-fetch-mode")
                 .map(|v| v.trim().eq_ignore_ascii_case("navigate"))
                 .unwrap_or(true);
-            let sfd_ok = req
+            let sfd_doc_ok = req
                 .headers
                 .get("sec-fetch-dest")
                 .map(|v| v.trim().eq_ignore_ascii_case("document"))
                 .unwrap_or(true);
-            if sfm_ok && sfd_ok {
+            let sfd_same_site_iframe_ok = req
+                .headers
+                .get("sec-fetch-dest")
+                .map(|v| v.trim().eq_ignore_ascii_case("iframe"))
+                .unwrap_or(false)
+                && req
+                    .headers
+                    .get("sec-fetch-site")
+                    .map(|v| {
+                        let s = v.trim();
+                        s.eq_ignore_ascii_case("same-site")
+                            || s.eq_ignore_ascii_case("same-origin")
+                    })
+                    .unwrap_or(false);
+            if sfm_ok && (sfd_doc_ok || sfd_same_site_iframe_ok) {
                 if let Some(raw_ticket) = parse_query_param(req.query.as_deref(), "ticket") {
                     let candidate = raw_ticket.trim();
                     if !candidate.is_empty() {
@@ -358,6 +372,8 @@ pub(super) fn handle_connection(
                         }
                     }
                 }
+            }
+            if sfm_ok && sfd_doc_ok {
                 if let Some(raw_tok) = parse_query_param(req.query.as_deref(), "token") {
                     let candidate = raw_tok.trim();
                     if !candidate.is_empty() {
@@ -406,7 +422,51 @@ pub(super) fn handle_connection(
             } else {
                 Vec::new()
             };
-            send_viewer_html_response(&mut stream, &extra, VIEWER_HTML.as_bytes())
+            let is_popup_preview = is_preview
+                && parse_query_param(req.query.as_deref(), "popup").as_deref() == Some("1");
+            let popup_frame_ancestors = if is_popup_preview {
+                let admin_port = state.web_addr.port();
+                let mut origins = vec![
+                    "'self'".to_string(),
+                    format!("http://localhost:{admin_port}"),
+                    format!("http://127.0.0.1:{admin_port}"),
+                    format!("http://[::1]:{admin_port}"),
+                    format!("https://localhost:{admin_port}"),
+                    format!("https://127.0.0.1:{admin_port}"),
+                ];
+                if let Some(raw_host) = req.headers.get("host") {
+                    let host_only = raw_host
+                        .trim()
+                        .split(':')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    if !host_only.is_empty()
+                        && host_only.len() <= 128
+                        && host_only
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+                    {
+                        let http_origin = format!("http://{host_only}:{admin_port}");
+                        let https_origin = format!("https://{host_only}:{admin_port}");
+                        if !origins.contains(&http_origin) {
+                            origins.push(http_origin);
+                        }
+                        if !origins.contains(&https_origin) {
+                            origins.push(https_origin);
+                        }
+                    }
+                }
+                Some(origins.join(" "))
+            } else {
+                None
+            };
+            send_viewer_html_response(
+                &mut stream,
+                &extra,
+                VIEWER_HTML.as_bytes(),
+                popup_frame_ancestors.as_deref(),
+            )
         }
         ("GET", "/") if scope == ListenerScope::Viewer => {
             let loc = match req.query.as_deref().filter(|q| !q.is_empty()) {
@@ -1615,6 +1675,25 @@ pub(super) fn handle_connection(
             }
             handle_admin_auto_screenshot_stop(&mut stream, peer, &state)
         }
+        ("GET", "/api/admin/windows") => {
+            if !is_admin {
+                return send_json(
+                    &mut stream,
+                    "401 Unauthorized",
+                    &[],
+                    &serde_json::json!({ "error": "unauthorized" }),
+                );
+            }
+            send_json(
+                &mut stream,
+                "200 OK",
+                &[],
+                &serde_json::json!({
+                    "supported": state.registry.supports_window_capture(),
+                    "windows": state.registry.list_shareable_windows(),
+                }),
+            )
+        }
         ("POST", "/api/admin/screens/browse") => {
             if !is_admin {
                 return send_json(
@@ -1684,10 +1763,10 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
     };
     let (mux_hits, mux_misses) = state.mux_cache.stats();
     let web_p2p = state.p2p.summary(mux_hits, mux_misses);
-    let web_viewers: Vec<serde_json::Value> = state
-        .registry
-        .list_web_viewers()
-        .into_iter()
+    let raw_web_viewers = state.registry.list_web_viewers();
+    let sessions = state.registry.list_sessions();
+    let web_viewers: Vec<serde_json::Value> = raw_web_viewers
+        .iter()
         .map(|v| {
             let p2p_snap = state.p2p.viewer_snapshot(v.id);
             serde_json::json!({
@@ -1720,6 +1799,7 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
         "arch": std::env::consts::ARCH,
         "supports_hidpi": state.registry.supports_hidpi(),
         "supports_independent_web_screen": state.registry.supports_independent_web_screen(),
+        "supports_window_capture": state.registry.supports_window_capture(),
         "capabilities": state.registry.capabilities(),
         "executable_path": std::env::current_exe().ok().map(|p| p.display().to_string()),
         "last_capture_error": state.registry.last_capture_error(),
@@ -1857,13 +1937,45 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
         "has_explicit_admin_token": state.admin_token_explicit,
     });
     let trust_ttl_secs = state.registry.trust_ttl_secs();
-    let trusted_devices_json: Vec<serde_json::Value> = state
+    let mut connected_fp_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    for s in &sessions {
+        if let Some(ref fp) = s.fingerprint {
+            let norm = fp.trim().to_ascii_lowercase();
+            if !norm.is_empty() {
+                *connected_fp_counts.entry(norm).or_insert(0) += 1;
+            }
+        }
+    }
+    for v in &raw_web_viewers {
+        if !v.is_preview_only {
+            if let Some(ref fp) = v.fingerprint {
+                let norm = fp.trim().to_ascii_lowercase();
+                if !norm.is_empty() {
+                    *connected_fp_counts.entry(norm).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut trusted_devices_items: Vec<(bool, u64, serde_json::Value)> = state
         .registry
         .trust_store()
         .list()
         .into_iter()
         .map(|d| {
             let expires_at = d.expires_at(trust_ttl_secs);
+            let fp_key = d.fingerprint.trim().to_ascii_lowercase();
+            let active_connections = connected_fp_counts.get(&fp_key).copied().unwrap_or(0);
+            let connected = active_connections > 0;
+            let last_connected_at = if connected {
+                now_unix.max(d.last_active_at())
+            } else {
+                d.last_active_at()
+            };
             let mut v = serde_json::to_value(&d).unwrap_or_default();
             if let Some(obj) = v.as_object_mut() {
                 let is_web = d.is_web_browser();
@@ -1873,9 +1985,23 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
                     "auto_web_control".to_string(),
                     serde_json::json!(is_web && d.auto_web_control),
                 );
+                obj.insert("connected".to_string(), serde_json::json!(connected));
+                obj.insert(
+                    "active_connections".to_string(),
+                    serde_json::json!(active_connections),
+                );
+                obj.insert(
+                    "last_connected_at".to_string(),
+                    serde_json::json!(last_connected_at),
+                );
             }
-            v
+            (connected, last_connected_at, v)
         })
+        .collect();
+    trusted_devices_items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let trusted_devices_json: Vec<serde_json::Value> = trusted_devices_items
+        .into_iter()
+        .map(|(_, _, v)| v)
         .collect();
     send_json(
         stream,
@@ -1890,7 +2016,7 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
             "web_screen": state.registry.web_screen_info(),
             "web_p2p": web_p2p,
             "cli_config": cli_config_json,
-            "sessions": state.registry.list_sessions(),
+            "sessions": sessions,
             "web_viewers": web_viewers,
             "pending_approvals": state.list_pending_approvals(),
             "trusted_devices": trusted_devices_json,
@@ -1899,6 +2025,7 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
             "builtin_presets": crate::user_config::ConfigPreset::builtin_presets(),
             "virtual_displays": state.registry.list_standalone_virtual_displays(),
             "screens": state.registry.list_target_screens(),
+            "windows": state.registry.list_shareable_windows(),
             "auto_screenshot": state.registry.auto_screenshot_status(),
             "logs": state.logs.snapshot(),
         }),

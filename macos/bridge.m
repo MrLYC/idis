@@ -890,9 +890,15 @@ static CVPixelBufferRef id_pixel_buffer_from_cgimage(CGImageRef image, uint32_t 
     // Active SCStream capture FPS; focus/ABR FPS drops below this pace raw frames before
     // VTCompressionSession instead of blocking on `[SCStream updateConfiguration:]`.
     _Atomic uint32_t _scConfiguredFps;
+    // Set while user is actively resizing a shared single window; freezes frames until 200ms settle.
+    _Atomic BOOL _windowResizePending;
 }
 @property (nonatomic, strong) IDVirtualDisplayWrapper *virtualDisplay;
 @property (nonatomic, assign) BOOL useVirtualDisplay;
+@property (nonatomic, assign) uint32_t windowID;
+@property (nonatomic, assign) uint32_t lastWindowLogW;
+@property (nonatomic, assign) uint32_t lastWindowLogH;
+@property (nonatomic, strong) dispatch_source_t windowResizeTimer;
 @property (nonatomic, assign) uint32_t requestedLogicalW;
 @property (nonatomic, assign) uint32_t requestedLogicalH;
 @property (nonatomic, assign) uint32_t displaySerial;
@@ -1135,10 +1141,47 @@ static inline CMTime id_sc_min_frame_interval(uint32_t fps) {
     if (outPixH) *outPixH = ph & ~1u;
 }
 
+static BOOL id_query_window_bounds(uint32_t windowID, CGRect *outBounds) {
+    if (windowID == 0 || !outBounds) return NO;
+    CFArrayRef arr = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, (CGWindowID)windowID);
+    if (!arr) return NO;
+    BOOL ok = NO;
+    if (CFArrayGetCount(arr) > 0) {
+        NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(arr, 0);
+        CFDictionaryRef bDict = (__bridge CFDictionaryRef)info[(id)kCGWindowBounds];
+        if (bDict && CGRectMakeWithDictionaryRepresentation(bDict, outBounds)) {
+            ok = (outBounds->size.width >= 64.0 && outBounds->size.height >= 64.0);
+        }
+    }
+    CFRelease(arr);
+    return ok;
+}
+
 - (void)computeCapturePixelWidth:(uint32_t *)outW
                           height:(uint32_t *)outH
                     logicalWidth:(uint32_t)logicalW
                    logicalHeight:(uint32_t)logicalH {
+    if (self.windowID != 0) {
+        CGRect winBounds = CGRectZero;
+        uint32_t lw = logicalW >= 64 ? logicalW : 640;
+        uint32_t lh = logicalH >= 64 ? logicalH : 480;
+        if (id_query_window_bounds(self.windowID, &winBounds)) {
+            uint32_t bw = ((uint32_t)llround(winBounds.size.width)) & ~1u;
+            uint32_t bh = ((uint32_t)llround(winBounds.size.height)) & ~1u;
+            if (bw >= 64 && bh >= 64) {
+                lw = bw;
+                lh = bh;
+            }
+        }
+        uint32_t scale = self.hiDPI >= 2 ? 2 : 1;
+        uint32_t targetW = MAX(128u, (lw * scale) & ~1u);
+        uint32_t targetH = MAX(96u, (lh * scale) & ~1u);
+        clamp_encoded_dimensions(&targetW, &targetH, self.maxPixelEdge);
+        if (outW) *outW = targetW;
+        if (outH) *outH = targetH;
+        return;
+    }
+
     uint32_t modeLogW = 0, modeLogH = 0, modeW = 0, modeH = 0;
     [self queryDisplayLogicalWidth:&modeLogW logicalHeight:&modeLogH pixelWidth:&modeW pixelHeight:&modeH];
 
@@ -1347,7 +1390,9 @@ static inline CMTime id_sc_min_frame_interval(uint32_t fps) {
 - (BOOL)createEncoderWidth:(uint32_t)w height:(uint32_t)h {
     w = (w & ~1u);
     h = (h & ~1u);
-    if (w < 320 || h < 240) return NO;
+    uint32_t minW = self.windowID != 0 ? 128u : 320u;
+    uint32_t minH = self.windowID != 0 ? 96u : 240u;
+    if (w < minW || h < minH) return NO;
 
     [self destroyEncoders];
 
@@ -1832,8 +1877,10 @@ static inline CMTime id_sc_min_frame_interval(uint32_t fps) {
             __block BOOL fallbackCursor = atomic_load_explicit(&_atomicShowCursor, memory_order_acquire);
             __block _Atomic BOOL timedOut = NO;
 
-            [SCShareableContent getShareableContentExcludingDesktopWindows:NO
-                                                       onScreenWindowsOnly:YES
+            BOOL isSingleWindow = (self.windowID != 0);
+            uint32_t targetWinID = self.windowID;
+            [SCShareableContent getShareableContentExcludingDesktopWindows:isSingleWindow
+                                                       onScreenWindowsOnly:!isSingleWindow
                                                          completionHandler:^(SCShareableContent *content, NSError *error) {
                 @autoreleasepool {
                     if (atomic_load_explicit(&timedOut, memory_order_acquire)
@@ -1854,47 +1901,76 @@ static inline CMTime id_sc_min_frame_interval(uint32_t fps) {
                         return;
                     }
                     atomic_store_explicit(&gLastScreenCaptureDenied, NO, memory_order_release);
-                    SCDisplay *found = nil;
-                    for (SCDisplay *d in content.displays) {
-                        if (d.displayID == targetID) {
-                            found = d;
-                            break;
+                    SCContentFilter *filter = nil;
+                    CGRect scFrame = CGRectZero;
+                    if (isSingleWindow) {
+                        SCWindow *foundWin = nil;
+                        for (SCWindow *win in content.windows) {
+                            if (win.windowID == targetWinID) {
+                                foundWin = win;
+                                break;
+                            }
                         }
-                    }
-                    if (!found) {
-                        if (hasVirtual || (targetID != kCGNullDirectDisplay && targetID != CGMainDisplayID())) {
-                            // NEVER fall back to content.displays.firstObject (Mac built-in screen)
-                            // when capturing a virtual display or explicit non-main displayID!
+                        if (!foundWin || foundWin.frame.size.width < 64.0 || foundWin.frame.size.height < 64.0) {
                             displayMissing = YES;
-                            id_diag_log("sc_virtual_display_missing", @"attempt=%d targetID=%u count=%lu", attempt, targetID, (unsigned long)content.displays.count);
+                            id_diag_log("sc_window_missing", @"attempt=%d windowID=%u count=%lu", attempt, targetWinID, (unsigned long)content.windows.count);
                             dispatch_semaphore_signal(sem);
                             return;
                         }
-                        found = content.displays.firstObject;
-                    }
-                    if (!found) {
-                        dispatch_semaphore_signal(sem);
-                        return;
-                    }
-                    CGRect scFrame = found.frame;
-                    if (hasVirtual && (scFrame.size.width < 320.0 || scFrame.size.height < 240.0)) {
-                        // Intel macOS (x86_64) briefly exposes newly created CGVirtualDisplays in
-                        // SCShareableContent with a 1x1 placeholder frame before WindowServer commits
-                        // the real mode; starting SCStream against a 1x1 SCDisplay yields 0 frames
-                        // forever. Treat <320x240 as not-yet-ready and retry until the real mode lands.
-                        displayMissing = YES;
-                        id_diag_log(
-                            "sc_virtual_display_placeholder",
-                            @"attempt=%d targetID=%u scFrame=(%.0f,%.0f %.0fx%.0f)",
-                            attempt,
-                            targetID,
-                            scFrame.origin.x,
-                            scFrame.origin.y,
-                            scFrame.size.width,
-                            scFrame.size.height
-                        );
-                        dispatch_semaphore_signal(sem);
-                        return;
+                        scFrame = foundWin.frame;
+                        uint32_t lw = ((uint32_t)llround(scFrame.size.width)) & ~1u;
+                        uint32_t lh = ((uint32_t)llround(scFrame.size.height)) & ~1u;
+                        if (lw >= 64 && lh >= 64) {
+                            self.lastWindowLogW = lw;
+                            self.lastWindowLogH = lh;
+                            self.requestedLogicalW = lw;
+                            self.requestedLogicalH = lh;
+                        }
+                        filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:foundWin];
+                    } else {
+                        SCDisplay *found = nil;
+                        for (SCDisplay *d in content.displays) {
+                            if (d.displayID == targetID) {
+                                found = d;
+                                break;
+                            }
+                        }
+                        if (!found) {
+                            if (hasVirtual || (targetID != kCGNullDirectDisplay && targetID != CGMainDisplayID())) {
+                                // NEVER fall back to content.displays.firstObject (Mac built-in screen)
+                                // when capturing a virtual display or explicit non-main displayID!
+                                displayMissing = YES;
+                                id_diag_log("sc_virtual_display_missing", @"attempt=%d targetID=%u count=%lu", attempt, targetID, (unsigned long)content.displays.count);
+                                dispatch_semaphore_signal(sem);
+                                return;
+                            }
+                            found = content.displays.firstObject;
+                        }
+                        if (!found) {
+                            dispatch_semaphore_signal(sem);
+                            return;
+                        }
+                        scFrame = found.frame;
+                        if (hasVirtual && (scFrame.size.width < 320.0 || scFrame.size.height < 240.0)) {
+                            // Intel macOS (x86_64) briefly exposes newly created CGVirtualDisplays in
+                            // SCShareableContent with a 1x1 placeholder frame before WindowServer commits
+                            // the real mode; starting SCStream against a 1x1 SCDisplay yields 0 frames
+                            // forever. Treat <320x240 as not-yet-ready and retry until the real mode lands.
+                            displayMissing = YES;
+                            id_diag_log(
+                                "sc_virtual_display_placeholder",
+                                @"attempt=%d targetID=%u scFrame=(%.0f,%.0f %.0fx%.0f)",
+                                attempt,
+                                targetID,
+                                scFrame.origin.x,
+                                scFrame.origin.y,
+                                scFrame.size.width,
+                                scFrame.size.height
+                            );
+                            dispatch_semaphore_signal(sem);
+                            return;
+                        }
+                        filter = [[SCContentFilter alloc] initWithDisplay:found excludingWindows:@[]];
                     }
                     if (scFrame.size.width > 0.0 && scFrame.size.height > 0.0) {
                         os_unfair_lock_lock(&self->_boundsLock);
@@ -1906,7 +1982,6 @@ static inline CMTime id_sc_min_frame_interval(uint32_t fps) {
                     uint32_t cfgH = h;
                     fit_capture_to_sc_frame(&cfgW, &cfgH, scFrame, self.hiDPI, self.maxPixelEdge);
 
-                    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:found excludingWindows:@[]];
                     SCStreamConfiguration *cfg = [SCStreamConfiguration new];
                     cfg.width = cfgW;
                     cfg.height = cfgH;
@@ -1929,7 +2004,7 @@ static inline CMTime id_sc_min_frame_interval(uint32_t fps) {
                     atomic_store_explicit(&self->_scConfiguredFps, fps > 0 ? fps : 30, memory_order_release);
                     cfg.queueDepth = 4;
 
-                    if (tier >= 2) {
+                    if (tier >= 2 && !isSingleWindow) {
                         wantCgFallback = YES;
                         fallbackFilter = filter;
                         fallbackCfg = cfg;
@@ -1956,6 +2031,7 @@ static inline CMTime id_sc_min_frame_interval(uint32_t fps) {
                                 self.scStream = stream;
                                 atomic_store_explicit(&self->_loggedFirstPb, NO, memory_order_release);
                                 atomic_store_explicit(&self->_nullPbLogCount, 0, memory_order_release);
+                                atomic_store_explicit(&self->_windowResizePending, NO, memory_order_release);
                                 ok = YES;
                             } else if (!startErr) {
                                 // Controller stopped, timed out, or superseded mid-start: tear down orphan immediately.
@@ -2194,9 +2270,11 @@ static inline CMTime id_sc_min_frame_interval(uint32_t fps) {
                         vdOk = [strongSelf ensureVirtualDisplayOnlineForceRecreate:(attempt >= 2)];
                         if (!vdOk) return;
                     }
-                    if (w < 320 || h < 240) {
-                        uint32_t logW = strongSelf.requestedLogicalW >= 320 ? strongSelf.requestedLogicalW : 1024;
-                        uint32_t logH = strongSelf.requestedLogicalH >= 240 ? strongSelf.requestedLogicalH : 768;
+                    uint32_t minW = strongSelf.windowID != 0 ? 128u : 320u;
+                    uint32_t minH = strongSelf.windowID != 0 ? 96u : 240u;
+                    if (w < minW || h < minH) {
+                        uint32_t logW = strongSelf.requestedLogicalW >= minW ? strongSelf.requestedLogicalW : (strongSelf.windowID != 0 ? 640u : 1024u);
+                        uint32_t logH = strongSelf.requestedLogicalH >= minH ? strongSelf.requestedLogicalH : (strongSelf.windowID != 0 ? 480u : 768u);
                         [strongSelf computeCapturePixelWidth:&w height:&h logicalWidth:logW logicalHeight:logH];
                     }
                     encOk = [strongSelf createEncoderWidth:w height:h];
@@ -2463,8 +2541,70 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
         return;
     }
 
-    // Periodically check if the user changed the virtual display's resolution in macOS System Settings.
+    // Single-window capture: detect live window resize and freeze frames until 200ms after drag settles.
     self.modeCheckCounter++;
+    if (self.windowID != 0) {
+        if (self.modeCheckCounter % 3 == 0 || atomic_load_explicit(&_windowResizePending, memory_order_acquire)) {
+            CGRect liveWinBounds = CGRectZero;
+            if (id_query_window_bounds(self.windowID, &liveWinBounds)) {
+                uint32_t liveW = ((uint32_t)llround(liveWinBounds.size.width)) & ~1u;
+                uint32_t liveH = ((uint32_t)llround(liveWinBounds.size.height)) & ~1u;
+                if (liveW >= 64 && liveH >= 64) {
+                    int32_t dw = (int32_t)liveW - (int32_t)self.lastWindowLogW;
+                    int32_t dh = (int32_t)liveH - (int32_t)self.lastWindowLogH;
+                    if (dw < 0) dw = -dw;
+                    if (dh < 0) dh = -dh;
+                    if (dw >= 2 || dh >= 2) {
+                        self.lastWindowLogW = liveW;
+                        self.lastWindowLogH = liveH;
+                        self.requestedLogicalW = liveW;
+                        self.requestedLogicalH = liveH;
+                        atomic_store_explicit(&_windowResizePending, YES, memory_order_release);
+                        if (self.windowResizeTimer) {
+                            dispatch_source_cancel(self.windowResizeTimer);
+                            self.windowResizeTimer = nil;
+                        }
+                        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.queue);
+                        dispatch_source_set_timer(
+                            timer,
+                            dispatch_time(DISPATCH_TIME_NOW, 200LL * NSEC_PER_MSEC),
+                            DISPATCH_TIME_FOREVER,
+                            20LL * NSEC_PER_MSEC
+                        );
+                        __weak typeof(self) weakSelf = self;
+                        dispatch_source_set_event_handler(timer, ^{
+                            IDCaptureController *strongSelf = weakSelf;
+                            if (!strongSelf) return;
+                            if (strongSelf.windowResizeTimer) {
+                                dispatch_source_cancel(strongSelf.windowResizeTimer);
+                                strongSelf.windowResizeTimer = nil;
+                            }
+                            if (atomic_load_explicit(&strongSelf->_stopped, memory_order_acquire)
+                                || atomic_load_explicit(&strongSelf->_sleeping, memory_order_acquire)
+                                || atomic_load_explicit(&strongSelf->_paused, memory_order_acquire)) {
+                                return;
+                            }
+                            uint32_t nextW = 0, nextH = 0;
+                            [strongSelf computeCapturePixelWidth:&nextW
+                                                          height:&nextH
+                                                    logicalWidth:strongSelf.lastWindowLogW
+                                                   logicalHeight:strongSelf.lastWindowLogH];
+                            id_diag_log("sc_window_resize_settle", @"windowID=%u log=%ux%u -> pix=%ux%u", strongSelf.windowID, strongSelf.lastWindowLogW, strongSelf.lastWindowLogH, nextW, nextH);
+                            [strongSelf scheduleCaptureRestartAfterMs:0 targetW:nextW targetH:nextH attempt:0];
+                        });
+                        dispatch_resume(timer);
+                        self.windowResizeTimer = timer;
+                        return;
+                    }
+                }
+            }
+        }
+        if (atomic_load_explicit(&_windowResizePending, memory_order_acquire)) {
+            return;
+        }
+    }
+
+    // Periodically check if the user changed the virtual display's resolution in macOS System Settings.
     if (self.virtualDisplay && (self.modeCheckCounter % 15 == 0)) {
         uint32_t modeLogW = 0, modeLogH = 0, modeW = 0, modeH = 0;
         [self queryDisplayLogicalWidth:&modeLogW logicalHeight:&modeLogH pixelWidth:&modeW pixelHeight:&modeH];
@@ -2579,7 +2719,7 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
         uint32_t effLogH = bounds.size.height >= 240.0
             ? (uint32_t)llround(bounds.size.height)
             : (uint32_t)llround(scFrame.size.height);
-        if (firstPb && effLogW >= 320 && effLogH >= 240 && scScaleFactor >= 0.5) {
+        if (self.windowID == 0 && firstPb && effLogW >= 320 && effLogH >= 240 && scScaleFactor >= 0.5) {
             uint32_t realPixW = ((uint32_t)llround((double)effLogW * scScaleFactor)) & ~1u;
             uint32_t realPixH = ((uint32_t)llround((double)effLogH * scScaleFactor)) & ~1u;
             if (realPixW >= 320 && realPixH >= 240 && (pbW > realPixW + 8 || pbH > realPixH + 8)) {
@@ -3044,6 +3184,10 @@ static void id_unregister_active_virtual_controller(IDCaptureController *ctrl);
         dispatch_source_cancel(self.refineTimer);
         self.refineTimer = nil;
     }
+    if (self.windowResizeTimer) {
+        dispatch_source_cancel(self.windowResizeTimer);
+        self.windowResizeTimer = nil;
+    }
 
     // Serialize teardown on lifecycleQueue BEFORE closing _powerPort so any in-flight power
     // callback completes cleanly and calls IOAllowPowerChange on a valid port.
@@ -3214,9 +3358,10 @@ static void capture_power_callback(void *refCon, io_service_t service, natural_t
     }
 }
 
-void *id_macos_capture_start(
+static void *id_macos_capture_start_internal(
     int32_t use_virtual_display,
     uint32_t display_id,
+    uint32_t window_id,
     uint32_t width,
     uint32_t height,
     uint32_t hidpi,
@@ -3231,10 +3376,25 @@ void *id_macos_capture_start(
     void *ctx
 ) {
     @autoreleasepool {
-        width = (width & ~1u);
-        height = (height & ~1u);
-        if (width < 320) width = 1024;
-        if (height < 240) height = 768;
+        if (window_id != 0) {
+            use_virtual_display = 0;
+            CGRect wb = CGRectZero;
+            if (id_query_window_bounds(window_id, &wb)) {
+                uint32_t bw = ((uint32_t)llround(wb.size.width)) & ~1u;
+                uint32_t bh = ((uint32_t)llround(wb.size.height)) & ~1u;
+                if (bw >= 64 && bh >= 64) {
+                    width = bw;
+                    height = bh;
+                }
+            }
+            width = MAX(64u, width & ~1u);
+            height = MAX(64u, height & ~1u);
+        } else {
+            width = (width & ~1u);
+            height = (height & ~1u);
+            if (width < 320) width = 1024;
+            if (height < 240) height = 768;
+        }
 
         IDCaptureController *ctrl = [IDCaptureController new];
         ctrl->_boundsLock = OS_UNFAIR_LOCK_INIT;
@@ -3252,9 +3412,13 @@ void *id_macos_capture_start(
         atomic_store_explicit(&ctrl->_captureTier, 0, memory_order_release);
         atomic_store_explicit(&ctrl->_nullPbLogCount, 0, memory_order_release);
         atomic_store_explicit(&ctrl->_fallbackBusy, NO, memory_order_release);
+        atomic_store_explicit(&ctrl->_windowResizePending, NO, memory_order_release);
         // Must start at 0 so `createEncoderWidth:height:` seeds the true encoded pixel dimensions (e.g. 2x HiDPI).
         atomic_store_explicit(&ctrl->_atomicSize, 0, memory_order_release);
         ctrl.useVirtualDisplay = (use_virtual_display != 0);
+        ctrl.windowID = window_id;
+        ctrl.lastWindowLogW = width;
+        ctrl.lastWindowLogH = height;
         ctrl.requestedLogicalW = width;
         ctrl.requestedLogicalH = height;
         ctrl.displaySerial = display_serial;
@@ -3379,6 +3543,149 @@ void *id_macos_capture_start(
             ctrl.sleepAssertionID = assertionID;
         }
         return (__bridge_retained void *)ctrl;
+    }
+}
+
+void *id_macos_capture_start(
+    int32_t use_virtual_display,
+    uint32_t display_id,
+    uint32_t width,
+    uint32_t height,
+    uint32_t hidpi,
+    uint32_t max_pixel_edge,
+    uint32_t fps,
+    uint32_t bitrate_mbps,
+    int32_t show_cursor,
+    int32_t all_intra,
+    uint32_t display_serial,
+    const char *display_name,
+    IDFrameCallback cb,
+    void *ctx
+) {
+    return id_macos_capture_start_internal(
+        use_virtual_display,
+        display_id,
+        0,
+        width,
+        height,
+        hidpi,
+        max_pixel_edge,
+        fps,
+        bitrate_mbps,
+        show_cursor,
+        all_intra,
+        display_serial,
+        display_name,
+        cb,
+        ctx
+    );
+}
+
+void *id_macos_capture_start_window(
+    uint32_t window_id,
+    uint32_t width,
+    uint32_t height,
+    uint32_t hidpi,
+    uint32_t max_pixel_edge,
+    uint32_t fps,
+    uint32_t bitrate_mbps,
+    int32_t show_cursor,
+    int32_t all_intra,
+    const char *window_name,
+    IDFrameCallback cb,
+    void *ctx
+) {
+    if (window_id == 0) return NULL;
+    return id_macos_capture_start_internal(
+        0,
+        0,
+        window_id,
+        width,
+        height,
+        hidpi,
+        max_pixel_edge,
+        fps,
+        bitrate_mbps,
+        show_cursor,
+        all_intra,
+        0,
+        window_name,
+        cb,
+        ctx
+    );
+}
+
+char *id_macos_list_shareable_windows(void) {
+    @autoreleasepool {
+        CFArrayRef arr = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements,
+            kCGNullWindowID
+        );
+        if (!arr) return strdup("[]");
+        pid_t selfPid = getpid();
+        NSSet<NSString *> *skipOwners = [NSSet setWithArray:@[
+            @"Window Server",
+            @"Dock",
+            @"SystemUIServer",
+            @"Control Center",
+            @"Spotlight",
+            @"Notification Center",
+            @"loginwindow",
+            @"Wallpaper",
+            @"ScreenSaverEngine"
+        ]];
+        NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
+        CFIndex count = CFArrayGetCount(arr);
+        for (CFIndex i = 0; i < count; i++) {
+            NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(arr, i);
+            NSNumber *layerNum = info[(id)kCGWindowLayer];
+            if (!layerNum || layerNum.intValue != 0) continue;
+            NSNumber *pidNum = info[(id)kCGWindowOwnerPID];
+            if (pidNum && pidNum.intValue == (int)selfPid) continue;
+            NSNumber *widNum = info[(id)kCGWindowNumber];
+            uint32_t wid = widNum ? widNum.unsignedIntValue : 0;
+            if (wid == 0) continue;
+            NSString *owner = info[(id)kCGWindowOwnerName];
+            if (![owner isKindOfClass:[NSString class]] || owner.length == 0) continue;
+            if ([skipOwners containsObject:owner]) continue;
+            CGRect bounds = CGRectZero;
+            CFDictionaryRef bDict = (__bridge CFDictionaryRef)info[(id)kCGWindowBounds];
+            if (!bDict || !CGRectMakeWithDictionaryRepresentation(bDict, &bounds)) continue;
+            uint32_t w = (uint32_t)llround(bounds.size.width);
+            uint32_t h = (uint32_t)llround(bounds.size.height);
+            if (w < 120 || h < 80) continue;
+            NSString *title = info[(id)kCGWindowName];
+            if (![title isKindOfClass:[NSString class]]) title = @"";
+            title = [title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            BOOL onScreen = [info[(id)kCGWindowIsOnscreen] boolValue];
+            if (!onScreen && title.length == 0) continue;
+            [items addObject:@{
+                @"id": @(wid),
+                @"app": owner,
+                @"title": title,
+                @"width": @(w),
+                @"height": @(h),
+                @"on_screen": @(onScreen),
+            }];
+            if (items.count >= 80) break;
+        }
+        CFRelease(arr);
+        [items sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            BOOL oa = [a[@"on_screen"] boolValue];
+            BOOL ob = [b[@"on_screen"] boolValue];
+            if (oa != ob) return oa ? NSOrderedAscending : NSOrderedDescending;
+            NSComparisonResult appCmp = [a[@"app"] localizedCaseInsensitiveCompare:b[@"app"]];
+            if (appCmp != NSOrderedSame) return appCmp;
+            return [a[@"id"] compare:b[@"id"]];
+        }];
+        NSError *jsonErr = nil;
+        NSData *data = [NSJSONSerialization dataWithJSONObject:items options:0 error:&jsonErr];
+        if (!data || jsonErr) return strdup("[]");
+        char *buf = (char *)malloc(data.length + 1);
+        if (!buf) return NULL;
+        memcpy(buf, data.bytes, data.length);
+        buf[data.length] = '\0';
+        return buf;
     }
 }
 

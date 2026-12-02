@@ -12,7 +12,9 @@ These non-negotiable engineering constraints apply to all code changes in this r
 - **UI copy & layout discipline**:
   - Use 「网页副屏」（not「网页扩展屏」）,「全局配置」（not「安全与策略」）, and「持续截屏」（not「定时 / 变化持续截屏」）.
   - In the iPad edge-gesture 4-corner grid, keep directional swipe hints (`向右短滑 →` / `← 向左短滑`) ONLY in the parent `.gesture-screen-bar` header — never repeat them inside individual corner slots.
-- **Mobile Viewer Soft Keyboard (`#mobileKbdDock`)**: Must NEVER be permanently locked to the bottom edge; it must remain movable (vertical drag + one-tap top/bottom dock toggle) and stay clamped within `window.visualViewport`.
+- **Mobile Viewer Soft Keyboard (`#mobileKbdDock`) & Control/Page-Gesture Mutual Exclusion**:
+  - `#mobileKbdDock` MUST NOT be permanently locked to the bottom edge; it must remain movable (vertical drag + one-tap top/bottom dock toggle), stay clamped within `window.visualViewport`, stop all pointer/touch/click/dblclick propagation, and MUST preserve `body.page-fullscreen` if mobile browsers drop native Fullscreen API during keyboard focus or drag.
+  - Remote control mode (`isRemoteControlActive() === true`) and page zoom/pan gestures (2-finger pinch, 1-finger pan, wheel zoom, zoom buttons) MUST be strictly mutually exclusive: entering control resets zoom to 100% and disables all page zoom/pan gestures until control is paused/exited.
 
 ## 2. macOS Main Thread & WindowServer Responsiveness (`macos/bridge.m`, `src/main.rs`)
 

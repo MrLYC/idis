@@ -3650,16 +3650,62 @@ use std::time::Duration;
         mock.screen_locked.store(false, Ordering::Release);
         reg.on_host_screen_lock_changed(false);
 
-        // 5) iPad edge gesture toggle starts and stops continuous screenshot cleanly.
-        let (started, desc1) = reg.toggle_auto_screenshot("main").unwrap();
+        // 5) iPad edge gesture toggle respects `prefer_ipad_screen` (default true) vs configured screen.
+        let vd_gesture = reg
+            .create_standalone_virtual_display("手势目标虚拟屏", 1024, 768)
+            .unwrap();
+        let vd_gesture_id = format!("vd:{}", vd_gesture.id);
+        // Saved continuous-screenshot config is currently `"main"`; with `prefer_ipad_screen = true`,
+        // gesture toggle targets the passed iPad screen (`vd_gesture_id`).
+        let (started, desc1) = reg.toggle_auto_screenshot(&vd_gesture_id, true).unwrap();
         assert!(started, "gesture toggle should start continuous screenshot: {desc1}");
         assert!(reg.auto_screenshot_status().running);
-        let (still_running, desc2) = reg.toggle_auto_screenshot("main").unwrap();
+        assert_eq!(reg.auto_screenshot_status().screen_id, vd_gesture_id);
+        let (still_running, desc2) = reg.toggle_auto_screenshot(&vd_gesture_id, true).unwrap();
         assert!(!still_running, "second gesture toggle should stop it: {desc2}");
         assert!(!reg.auto_screenshot_status().running);
         assert_eq!(
             reg.auto_screenshot_status().stop_reason.as_deref(),
             Some("gesture_toggle")
+        );
+
+        // Reset saved target back to `"main"` and verify `prefer_ipad_screen = false` keeps `"main"`.
+        reg.start_auto_screenshot(AutoScreenshotConfig {
+            screen_id: "main".to_string(),
+            mode: AutoScreenshotMode::OnChange,
+            interval_secs: 10,
+            duration_secs: 0,
+            max_count: 0,
+            stop_on_lock: true,
+            stop_on_screen_gone: true,
+        })
+        .unwrap();
+        reg.stop_auto_screenshot("manual");
+        let (started_cfg, _) = reg.toggle_auto_screenshot(&vd_gesture_id, false).unwrap();
+        assert!(started_cfg);
+        assert_eq!(
+            reg.auto_screenshot_status().screen_id,
+            "main",
+            "prefer_ipad_screen=false must preserve the continuous screenshot card's configured screen"
+        );
+        let _ = reg.toggle_auto_screenshot(&vd_gesture_id, false).unwrap();
+
+        // Legacy YAML without `use_ipad_screen` must default to `true`.
+        let legacy_gesture = UserConfigFile::from_yaml_str(
+            "gestures:\n  enabled: true\n  left_top_swipe_right:\n    kind: toggle_auto_screenshot\n",
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_gesture.gestures.left_top_swipe_right,
+            crate::user_config::GestureAction::ToggleAutoScreenshot { use_ipad_screen: true }
+        );
+        let explicit_false_gesture = UserConfigFile::from_yaml_str(
+            "gestures:\n  enabled: true\n  left_top_swipe_right:\n    kind: toggle_auto_screenshot\n    use_ipad_screen: false\n",
+        )
+        .unwrap();
+        assert_eq!(
+            explicit_false_gesture.gestures.left_top_swipe_right,
+            crate::user_config::GestureAction::ToggleAutoScreenshot { use_ipad_screen: false }
         );
 
         reg.close_all();

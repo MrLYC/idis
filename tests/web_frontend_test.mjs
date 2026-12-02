@@ -90,6 +90,17 @@ function createDomEnv(html, { fetchImpl, wsHook } = {}) {
   for (const id of htmlIds) {
     elements.set(id, makeMockElement(id));
   }
+  const htmlMarkup = html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
+  for (const m of htmlMarkup.matchAll(/<input\b([^>]*)>/gi)) {
+    const attrs = m[1];
+    const idm = attrs.match(/\bid="([^"]+)"/);
+    if (!idm) continue;
+    const el = elements.get(idm[1]);
+    if (!el) continue;
+    const vm = attrs.match(/\bvalue="([^"]*)"/);
+    if (vm) el.value = vm[1];
+    if (/\bchecked\b/.test(attrs)) el.checked = true;
+  }
   const docListeners = new Map();
   const winListeners = new Map();
   const timers = [];
@@ -306,7 +317,7 @@ for (const [name, html] of [
   }
   assert.deepEqual(missingFns, [], `${name} inline handlers reference undefined fns: ${missingFns.join(', ')}`);
 }
-console.log('PASS [1/5]: Static DOM ID & inline handler integrity (admin.html + viewer.html)');
+console.log('PASS [1/6]: Static DOM ID & inline handler integrity (admin.html + viewer.html)');
 
 // =========================================================================
 // 2. viewer.html Behavioral Tests (BUG-C5, MSE DPB gate, visibility, keydown)
@@ -805,9 +816,26 @@ console.log('PASS [1/5]: Static DOM ID & inline handler integrity (admin.html + 
       && wsQuota.sent.some((m) => typeof m === 'string' && m.includes('"kind":"up"') && m.includes('"x":0.5')),
     `Mobile 1-finger tap while controlling must send accurate down+up at (0.5, 0.5); sent=${JSON.stringify(wsQuota.sent)}`
   );
-  // Mobile keyboard dock summon + text send + empty Backspace -> remote key_special 0x33
+  // Mobile keyboard dock summon + movable/top-bottom toggle + text send + empty Backspace -> remote key_special 0x33
   envQ.ctx.toggleMobileKeyboard();
-  assert.equal(envQ.elements.get('mobileKbdDock').classList.contains('hidden'), false, 'toggleMobileKeyboard must open mobileKbdDock');
+  const kbdDock = envQ.elements.get('mobileKbdDock');
+  assert.equal(kbdDock.classList.contains('hidden'), false, 'toggleMobileKeyboard must open mobileKbdDock');
+  assert.equal(kbdDock.classList.contains('dock-top'), false, 'mobileKbdDock starts docked at bottom by default');
+  assert.equal(envQ.elements.get('btnMobileKbdPos').textContent, '⬆ 移至顶部', 'bottom-docked keyboard must offer ⬆ 移至顶部');
+  envQ.ctx.toggleMobileKeyboardPosition();
+  assert.equal(kbdDock.classList.contains('dock-top'), true, 'toggleMobileKeyboardPosition must switch mobileKbdDock to top');
+  assert.equal(kbdDock.style.bottom, 'auto', 'top-docked mobileKbdDock must release bottom anchor');
+  assert.equal(envQ.elements.get('btnMobileKbdPos').textContent, '⬇ 移至底部', 'top-docked keyboard must offer ⬇ 移至底部');
+  // Custom mid-screen drag must switch to floating mode and clamp safely inside viewport
+  envQ.ctx.setMobileKeyboardCustomTop(320, false);
+  assert.equal(kbdDock.classList.contains('dock-floating'), true, 'dragging mid-screen must place mobileKbdDock in floating mode');
+  assert.equal(kbdDock.classList.contains('dock-top'), false, 'floating mobileKbdDock must not have dock-top class');
+  // Edge snap near top snaps cleanly back to top dock; toggling again returns to bottom
+  envQ.ctx.setMobileKeyboardCustomTop(4, true);
+  assert.equal(kbdDock.classList.contains('dock-top'), true, 'dragging near top edge must snap to dock-top');
+  envQ.ctx.toggleMobileKeyboardPosition();
+  assert.equal(kbdDock.classList.contains('dock-top'), false, 'toggling from dock-top must return to bottom dock');
+  assert.equal(kbdDock.classList.contains('dock-floating'), false, 'bottom dock must clear dock-floating');
   const kbdInp = envQ.elements.get('mobileKbdInput');
   kbdInp.value = '你好';
   wsQuota.sent.length = 0;
@@ -824,7 +852,7 @@ console.log('PASS [1/5]: Static DOM ID & inline handler integrity (admin.html + 
     'Backspace on empty mobileKbdInput must forward remote Backspace (0x33)'
   );
 }
-console.log('PASS [2/5]: viewer.html approval, 4001 non-reconnect, QuotaExceededError, MSE IDR gate & keydown guard');
+console.log('PASS [2/6]: viewer.html approval, 4001 non-reconnect, QuotaExceededError, MSE IDR gate, movable kbd & keydown guard');
 
 // =========================================================================
 // 3. admin.html Behavioral Tests (BUG-C7 pendingByAddr, XSS esc, low_power toast)
@@ -1459,8 +1487,63 @@ console.log('PASS [2/5]: viewer.html approval, 4001 non-reconnect, QuotaExceeded
       && typeof envPerm.ctx.assignViewerScreen === 'function',
     'viewersBody must render per-viewer screen selector wired to assignViewerScreen'
   );
+  // Guard: iPad edge gesture 4-corner slots must NOT repeat directional swipe hints (parent header only),
+  // and toggle_auto_screenshot must expose the configurable `use_ipad_screen` checkbox defaulting to checked (true).
+  assert.ok(
+    adminHtml.includes('左侧边缘（向右短滑 →）') && adminHtml.includes('（← 向左短滑）右侧边缘'),
+    'admin.html parent .gesture-screen-bar must retain directional swipe hints'
+  );
+  assert.ok(
+    !envPerm.elements.get('gestureSlotsGrid').innerHTML.includes('向右短滑')
+      && !envPerm.elements.get('gestureSlotsGrid').innerHTML.includes('向左短滑')
+      && !envPerm.elements.get('gestureSlotsGrid').innerHTML.includes('gesture-slot-dir'),
+    'individual edge gesture corner slots must NOT repeat 向右短滑/向左短滑 directional hints'
+  );
+  // Universal Hard Constraint: EVERY <div class="sku-chips" id="..."> container in admin.html
+  // MUST be rendered by JS with >=2 .sku-chip buttons and >=1 highlighted (.selected / .selected-ok) chip!
+  const allChipContainerIds = [...adminHtml.matchAll(/<div[^>]*class="[^"]*\bsku-chips\b[^"]*"[^>]*id="([^"]+)"/g)].map(m => m[1]);
+  assert.ok(allChipContainerIds.length >= 22, `expected >=22 .sku-chips containers in admin.html, found ${allChipContainerIds.length}`);
+  for (const cid of allChipContainerIds) {
+    const el = envPerm.elements.get(cid);
+    assert.ok(el, `missing DOM container #${cid}`);
+    const html = el.innerHTML || '';
+    const chipCount = (html.match(/class="sku-chip\b/g) || []).length;
+    assert.ok(chipCount >= 2, `#${cid} must render >=2 .sku-chip options, got ${chipCount}`);
+    assert.ok(
+      /class="sku-chip\s+(?:selected|selected-ok)\b/.test(html),
+      `#${cid} MUST highlight its selected option with .selected or .selected-ok (html=${html.slice(0, 200)})`
+    );
+  }
+  // Verify toggle_auto_screenshot default checked checkbox renders cleanly when selected in a gesture slot
+  const autoShotActDefault = envPerm.ctx.defaultActionForKind('toggle_auto_screenshot');
+  assert.equal(autoShotActDefault.kind, 'toggle_auto_screenshot');
+  assert.equal(
+    autoShotActDefault.use_ipad_screen,
+    true,
+    'defaultActionForKind(toggle_auto_screenshot) must default use_ipad_screen to true'
+  );
+  envPerm.ctx.syncGesturesFromServer({
+    presets: [],
+    builtin_presets: [],
+    settings: {
+      gestures: {
+        enabled: true,
+        left_top_swipe_right: { kind: 'toggle_auto_screenshot' },
+        left_bottom_swipe_right: { kind: 'toggle_auto_screenshot', use_ipad_screen: false },
+      },
+    },
+  });
+  assert.ok(
+    envPerm.elements.get('gestureSlotsGrid').innerHTML.includes('data-gesture-autoshot-ipad="left_top_swipe_right" checked'),
+    'toggle_auto_screenshot slot must render checked use_ipad_screen checkbox by default'
+  );
+  assert.ok(
+    envPerm.elements.get('gestureSlotsGrid').innerHTML.includes('data-gesture-autoshot-ipad="left_bottom_swipe_right"')
+      && !envPerm.elements.get('gestureSlotsGrid').innerHTML.includes('data-gesture-autoshot-ipad="left_bottom_swipe_right" checked'),
+    'toggle_auto_screenshot slot must reflect unchecked use_ipad_screen=false'
+  );
 }
-console.log('PASS [3/5]: admin.html pendingByAddr isolation, XSS escaping, unfocused badge & low_power toast');
+console.log('PASS [3/6]: admin.html pendingByAddr isolation, XSS escaping, exhaustive .sku-chips highlights & gestures');
 
 // =========================================================================
 // 4. Verify CLI command builder flags match Rust AppConfig CLI grammar
@@ -1522,9 +1605,44 @@ console.log('PASS [3/5]: admin.html pendingByAddr isolation, XSS escaping, unfoc
   assert.ok(!env.ctx.buildIpadScreenOptions([{ id: 'main', kind: 'main', name: '电脑主屏幕', display_id: 1 }], 'self-fp', true).some(o => o.value === 'independent'), 'iPad screen options must not offer inactive independent web screen');
   assert.ok(typeof env.ctx.mountInlineRename === 'function', 'admin.html must centralize inline rename in mountInlineRename');
   assert.ok(adminHtml.includes('id="autoShotMaxCountInput" type="number" min="0" max="10000"'), 'autoShotMaxCountInput max must match backend 10000 cap');
+  assert.ok(adminHtml.includes('<span>持续截屏</span>'), 'admin.html must title the card 持续截屏');
+  assert.ok(!adminHtml.includes('定时 / 变化持续截屏'), 'admin.html must not contain legacy title 定时 / 变化持续截屏');
   assert.ok(typeof env.ctx.startAutoScreenshot === 'function' && typeof env.ctx.stopAutoScreenshot === 'function' && env.elements.has('autoScreenshotCard'), 'admin.html must expose continuous screenshot card and controls');
   assert.ok(adminHtml.includes("kind: 'toggle_auto_screenshot'"), 'GESTURE_ACTION_OPTIONS must include toggle_auto_screenshot');
-  // Verify renderAutoScreenshot updates badge & summary cleanly
+  // Verify autoShotIntervalChips & autoShotDurationChips highlight on default load, chip click, manual edit & poll
+  assert.ok(
+    env.elements.get('autoShotIntervalChips').innerHTML.includes('class="sku-chip selected" aria-pressed="true" data-auto-interval="5"'),
+    'autoShotIntervalChips must highlight default 5 秒 on load'
+  );
+  assert.ok(
+    env.elements.get('autoShotDurationChips').innerHTML.includes('class="sku-chip selected" aria-pressed="true" data-auto-duration="0"'),
+    'autoShotDurationChips must highlight default 不限 on load'
+  );
+  env.ctx.setAutoShotInterval(30);
+  assert.ok(
+    env.elements.get('autoShotIntervalChips').innerHTML.includes('class="sku-chip selected" aria-pressed="true" data-auto-interval="30"')
+      && !env.elements.get('autoShotIntervalChips').innerHTML.includes('class="sku-chip selected" aria-pressed="true" data-auto-interval="5"'),
+    'setAutoShotInterval(30) must move .selected highlight to 30 秒'
+  );
+  env.ctx.setAutoShotDuration(1800);
+  assert.ok(
+    env.elements.get('autoShotDurationChips').innerHTML.includes('class="sku-chip selected" aria-pressed="true" data-auto-duration="1800"'),
+    'setAutoShotDuration(1800) must move .selected highlight to 30 分钟'
+  );
+  // Manual custom input (not matching preset) clears preset highlight; matching preset restores it
+  env.elements.get('autoShotIntervalInput').value = '17';
+  env.ctx.onAutoShotFormEdit();
+  assert.ok(
+    !env.elements.get('autoShotIntervalChips').innerHTML.includes('sku-chip selected'),
+    'non-preset manual interval must clear .selected from preset chips'
+  );
+  env.elements.get('autoShotIntervalInput').value = '10';
+  env.ctx.onAutoShotFormEdit();
+  assert.ok(
+    env.elements.get('autoShotIntervalChips').innerHTML.includes('class="sku-chip selected" aria-pressed="true" data-auto-interval="10"'),
+    'matching manual interval (10) must highlight 10 秒 chip'
+  );
+  // Verify renderAutoScreenshot updates badge, summary & synced chip highlights cleanly
   env.ctx.renderAutoScreenshot({
     host: { supports_independent_web_screen: true },
     screens: [
@@ -1551,8 +1669,16 @@ console.log('PASS [3/5]: admin.html pendingByAddr isolation, XSS escaping, unfoc
   assert.equal(env.elements.get('autoShotStatusBadge').textContent, '等待画面变化');
   assert.ok(env.elements.get('autoShotSummary').textContent.includes('已保存 3 张'));
   assert.ok(env.elements.get('autoShotSummary').textContent.includes('跳过静止 7 次'));
+  assert.ok(
+    env.elements.get('autoShotIntervalChips').innerHTML.includes('class="sku-chip selected" aria-pressed="true" data-auto-interval="5"'),
+    'renderAutoScreenshot must keep 5 秒 chip highlighted for running task'
+  );
+  assert.ok(
+    env.elements.get('autoShotDurationChips').innerHTML.includes('class="sku-chip selected" aria-pressed="true" data-auto-duration="300"'),
+    'renderAutoScreenshot must keep 5 分钟 chip highlighted for running task'
+  );
 }
-console.log('PASS [4/5]: admin.html CLI builder emits all new feature flags cleanly');
+console.log('PASS [4/6]: admin.html CLI builder & continuous screenshot chip sync verified');
 
 // =========================================================================
 // 5. Static Objective-C Selector Integrity Check on macos/bridge.m (BUG-B2-1 Guard)
@@ -1768,5 +1894,66 @@ console.log('PASS [4/5]: admin.html CLI builder emits all new feature flags clea
     /#\[cfg\(not\(windows\)\)\]\s*\nuse crate::protocol::framing::\{write_canal_block, write_canal_parts\};/.test(wifiSrc),
     'src/transport/wifi.rs must gate write_canal_block/write_canal_parts under #[cfg(not(windows))] to keep Windows clippy clean'
   );
+
+  // 7) macOS main RunLoop & WindowServer anti-freeze guardrail (prevents Activity Monitor "Not Responding")
+  assert.ok(
+    bridgeSrc.includes('NSApplicationActivationPolicyProhibited')
+      && bridgeSrc.includes('finishLaunching')
+      && bridgeSrc.includes('nextEventMatchingMask:NSEventMaskAny')
+      && bridgeSrc.includes('CGSessionCopyCurrentDictionary')
+      && bridgeSrc.includes('[NSThread isMainThread]')
+      && bridgeSrc.includes('CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, true)'),
+    'macos/bridge.m id_macos_pump_main_runloop must register faceless Prohibited policy and drain AppKit + CFRunLoop events safely'
+  );
+  const mainRsSrc = fs.readFileSync(path.join(repoRoot, 'src/main.rs'), 'utf8');
+  assert.ok(
+    mainRsSrc.includes('macos_runloop_wait')
+      && /if !registry\.has_any_sessions_or_viewers\(\)[\s\S]*?platform::pump_main_runloop\(\);[\s\S]*?registry\.wait_idle\(&stop, max_wait\);\s*platform::pump_main_runloop\(\);/.test(mainRsSrc),
+    'src/main.rs must pump platform::pump_main_runloop() during idle standby with a bounded macOS wait interval'
+  );
 }
-console.log('PASS [5/5]: macos/bridge.m static Objective-C selector & regression guardrails verified');
+console.log('PASS [5/6]: macos/bridge.m static Objective-C selector & main RunLoop anti-freeze guardrails verified');
+
+// =========================================================================
+// 6. Repository Hard Constraints: Zero Static Orphan .sku-chip & Highlight Contract
+// =========================================================================
+{
+  const stripScripts = (html) => html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '');
+  for (const [name, html] of [['admin.html', adminHtml], ['viewer.html', viewerHtml]]) {
+    const markupOnly = stripScripts(html);
+    // Rule 1: ZERO hand-written static <button class="...sku-chip..."> in HTML markup!
+    const orphanChips = [...markupOnly.matchAll(/<button[^>]*class="[^"]*\bsku-chip\b[^"]*"[^>]*>/gi)];
+    assert.equal(
+      orphanChips.length,
+      0,
+      `${name} must NOT contain static orphan .sku-chip buttons in HTML (mount inside <div class="sku-chips" id="...Chips"></div> and render via JS with .selected/.selected-ok): found ${orphanChips.map(m => m[0]).join(', ')}`
+    );
+    // Rule 2: Every JS-rendered .sku-chip button MUST conditionally bind .selected or .selected-ok (and NEVER .active)
+    const scriptsOnly = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map(m => m[1]).join('\n');
+    const jsChipTemplates = [...scriptsOnly.matchAll(/<button[^>]*class="[^"]*\bsku-chip\b[^"]*"[^>]*>/gi)];
+    for (const m of jsChipTemplates) {
+      const tag = m[0];
+      assert.ok(
+        tag.includes('selected'),
+        `${name} JS-rendered .sku-chip template MUST bind .selected / .selected-ok highlight class: ${tag}`
+      );
+      assert.ok(
+        !/['"\s]active['"\s]/.test(tag),
+        `${name} .sku-chip must NEVER use undefined .active class: ${tag}`
+      );
+    }
+    // Rule 3: CSS MUST define distinct .sku-chip.selected and .sku-chip.selected-ok highlight rules
+    assert.ok(
+      /\.sku-chip\.selected\s*\{[^}]*background:[^}]*border-color:[^}]*color:/s.test(html)
+        && /\.sku-chip\.selected-ok\s*\{[^}]*background:[^}]*border-color:[^}]*color:/s.test(html),
+      `${name} CSS must define distinct background, border-color, and color for .sku-chip.selected and .sku-chip.selected-ok`
+    );
+  }
+  // Rule 4: AGENTS.md must exist at repository root to codify hard constraints
+  const agentsMd = fs.readFileSync(path.join(repoRoot, 'AGENTS.md'), 'utf8');
+  assert.ok(
+    agentsMd.includes('No static orphan `.sku-chip`') && agentsMd.includes('id_macos_pump_main_runloop'),
+    'AGENTS.md must document both Web UI .sku-chip and macOS RunLoop hard constraints'
+  );
+}
+console.log('PASS [6/6]: Repository hard constraints (.sku-chip zero-orphan, highlight CSS/JS & AGENTS.md) verified');

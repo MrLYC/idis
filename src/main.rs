@@ -238,6 +238,9 @@ fn main() -> Result<()> {
             warn!("{env_warn}");
         }
     }
+    // Initialize macOS faceless AppKit/RunLoop state on the main thread before worker threads
+    // touch CoreGraphics / ScreenCaptureKit / NSCursor so Activity Monitor never flags "Not Responding".
+    platform::pump_main_runloop();
     let registry = Arc::new(SessionRegistry::new(config.clone(), backend.clone()));
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -554,11 +557,12 @@ fn main() -> Result<()> {
     while !stop.load(Ordering::SeqCst) {
         if !registry.has_any_sessions_or_viewers() {
             was_idle = true;
+            platform::pump_main_runloop();
             // Fire any due disconnect auto-lock even while idle with 0 connections!
             registry.tick_auto_lock_on_disconnect();
             let auto_lock_wait = registry.pending_auto_lock_remaining();
-            // Zero-wakeup idle standby: skip WindowServer lock-screen IPC and session reaping
-            // while 0 iPads and 0 Web viewers are connected so the CPU/OS can enter full deep sleep.
+            // Zero-wakeup idle standby on Linux/Windows; on macOS keep a lightweight 1s main-thread
+            // RunLoop/AppKit heartbeat so WindowServer never marks the process as "Not Responding".
             // In CLI-only mode (without --web watchdog), enforce iPad Wi-Fi port idle auto-close here too.
             let wifi_port_wait = if web_handle.is_none() {
                 let port_limit = registry.port_idle_close_secs();
@@ -590,13 +594,19 @@ fn main() -> Result<()> {
             } else {
                 None
             };
-            let max_wait = [idle_exit_wait, wifi_port_wait, auto_lock_wait]
+            let macos_runloop_wait = if cfg!(target_os = "macos") {
+                Some(Duration::from_secs(1))
+            } else {
+                None
+            };
+            let max_wait = [idle_exit_wait, wifi_port_wait, auto_lock_wait, macos_runloop_wait]
                 .into_iter()
                 .flatten()
                 .min();
             let pre_mono = std::time::Instant::now();
             let pre_wall = std::time::SystemTime::now();
             registry.wait_idle(&stop, max_wait);
+            platform::pump_main_runloop();
             let idle_mono_dt = pre_mono.elapsed();
             let idle_wall_dt = std::time::SystemTime::now()
                 .duration_since(pre_wall)
@@ -633,7 +643,12 @@ fn main() -> Result<()> {
 
         platform::pump_main_runloop();
         let loop_sleep = Duration::from_millis(registry.polling_config().main_loop_ms);
-        registry.wait_active_tick(&stop, loop_sleep);
+        let tick_wait = if cfg!(target_os = "macos") {
+            loop_sleep.min(Duration::from_secs(1))
+        } else {
+            loop_sleep
+        };
+        registry.wait_active_tick(&stop, tick_wait);
         platform::pump_main_runloop();
         registry.tick_pending_standalone_web_resume();
         registry.tick_auto_lock_on_disconnect();

@@ -3689,8 +3689,43 @@ int32_t id_macos_lock_screen(void) {
     }
 }
 
+static void id_macos_ensure_background_app_on_main_thread(void) {
+    if (![NSThread isMainThread]) return;
+    static dispatch_once_t once;
+    static BOOL initialized = NO;
+    if (initialized) return;
+    // Skip AppKit registration in headless SSH / LaunchDaemon / CI environments with no WindowServer GUI session.
+    CFDictionaryRef session = CGSessionCopyCurrentDictionary();
+    if (!session) return;
+    CFRelease(session);
+    dispatch_once(&once, ^{
+        NSApplication *app = [NSApplication sharedApplication];
+        if (app) {
+            [app setActivationPolicy:NSApplicationActivationPolicyProhibited];
+            [app finishLaunching];
+            initialized = YES;
+        }
+    });
+}
+
 void id_macos_pump_main_runloop(void) {
     @autoreleasepool {
+        // Register as a faceless background process (NSApplicationActivationPolicyProhibited) and
+        // drain AppKit's WindowServer event queue on the main thread so Activity Monitor /
+        // CGSEventIsAppUnresponsive never marks this headless CLI daemon as "Not Responding".
+        id_macos_ensure_background_app_on_main_thread();
+        if ([NSThread isMainThread] && NSApp != nil) {
+            for (int i = 0; i < 32; i++) {
+                NSEvent *ev = [NSApp nextEventMatchingMask:NSEventMaskAny
+                                                 untilDate:nil
+                                                    inMode:NSDefaultRunLoopMode
+                                                   dequeue:YES];
+                if (!ev) {
+                    break;
+                }
+                [NSApp sendEvent:ev];
+            }
+        }
         // Non-blocking drain (0.0s timeout) of pending CoreGraphics / SkyLight display
         // reconfiguration Mach messages on the main CFRunLoop so `CGDisplayBounds` and
         // `CGDisplayCopyDisplayMode` stay fresh across virtual display reconnects/recreates.

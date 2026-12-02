@@ -2259,15 +2259,22 @@ impl SessionRegistry {
                     }
                 }
             }
-            GestureAction::ToggleAutoScreenshot => {
-                let fallback_sid = {
+            GestureAction::ToggleAutoScreenshot { use_ipad_screen } => {
+                let ipad_sid = {
                     let map = self.sessions.lock().unwrap();
                     map.get(key)
-                        .and_then(|s| s.fingerprint.clone())
-                        .map(|fp| format!("ipad:{}", fp.to_ascii_lowercase()))
+                        .map(|s| {
+                            if let Some(ref ts) = s.target_screen {
+                                ts.clone()
+                            } else if let Some(ref fp) = s.fingerprint {
+                                format!("ipad:{}", fp.to_ascii_lowercase())
+                            } else {
+                                format!("ipad:{key}")
+                            }
+                        })
                         .unwrap_or_else(|| "main".to_string())
                 };
-                match self.toggle_auto_screenshot(&fallback_sid) {
+                match self.toggle_auto_screenshot(&ipad_sid, *use_ipad_screen) {
                     Ok((_running, msg)) => {
                         detail = Some(msg);
                     }

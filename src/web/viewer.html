@@ -215,12 +215,39 @@
     100% { opacity: 0; transform: scale(1.35); }
   }
   .mobile-kbd-dock {
-    position: fixed; left: 0; right: 0; bottom: 0; z-index: 10002;
+    position: fixed; left: 0; right: 0; bottom: 0; top: auto; z-index: 10002;
     background: rgba(22, 27, 34, 0.96); backdrop-filter: blur(10px);
-    border-top: 1px solid var(--border); padding: 8px 10px calc(8px + env(safe-area-inset-bottom, 0px));
+    border-top: 1px solid var(--border); padding: 6px 10px calc(8px + env(safe-area-inset-bottom, 0px));
     display: flex; flex-direction: column; gap: 6px;
     box-shadow: 0 -6px 24px rgba(0, 0, 0, 0.5);
   }
+  .mobile-kbd-dock.dock-top {
+    top: 0; bottom: auto;
+    border-top: none; border-bottom: 1px solid var(--border);
+    padding: calc(6px + env(safe-area-inset-top, 0px)) 10px 8px;
+    box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
+  }
+  .mobile-kbd-dock.dock-floating {
+    left: 8px; right: 8px; bottom: auto;
+    border: 1px solid var(--border); border-radius: 12px;
+    padding: 6px 10px 8px;
+    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.58);
+  }
+  .mobile-kbd-dock.dragging {
+    border-color: var(--accent);
+    user-select: none; -webkit-user-select: none;
+  }
+  .mobile-kbd-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  }
+  .mobile-kbd-drag {
+    flex: 1; display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 6px; border-radius: 6px; color: var(--muted); font-size: 12px;
+    cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  .mobile-kbd-drag:active { cursor: grabbing; color: var(--text); background: rgba(255, 255, 255, 0.06); }
+  .mobile-kbd-head-actions { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+  .mobile-kbd-head-actions button { padding: 3px 8px; font-size: 12px; white-space: nowrap; }
   .mobile-kbd-row { display: flex; align-items: center; gap: 6px; }
   .mobile-kbd-keys {
     display: flex; align-items: center; gap: 5px; overflow-x: auto; padding-bottom: 2px;
@@ -397,11 +424,17 @@
           <button onclick="reconnectStream()">重连</button>
           <button class="primary" onclick="exitPageFullscreen()">退出全屏 (Esc)</button>
         </div>
-        <div class="mobile-kbd-dock hidden" id="mobileKbdDock" onclick="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()">
+        <div class="mobile-kbd-dock hidden" id="mobileKbdDock" onclick="event.stopPropagation()" onpointerdown="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()">
+          <div class="mobile-kbd-head">
+            <div class="mobile-kbd-drag" id="mobileKbdDragHandle" title="上下拖动软键盘位置">⋮⋮ 拖动移动软键盘</div>
+            <div class="mobile-kbd-head-actions">
+              <button type="button" id="btnMobileKbdPos" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="toggleMobileKeyboardPosition()" title="一键切换软键盘到顶部或底部">⬆ 移至顶部</button>
+              <button type="button" onclick="closeMobileKeyboard()">收起</button>
+            </div>
+          </div>
           <form class="mobile-kbd-row" onsubmit="event.preventDefault(); submitRemoteTextInputDedup('mobileKbdInput', true)">
             <input id="mobileKbdInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" placeholder="输入文字发送；空框按退格/回车直达主机" style="flex:1;min-width:120px" onkeydown="onRemoteTextKeydown(event, 'mobileKbdInput')" onbeforeinput="onRemoteTextBeforeInput(event, 'mobileKbdInput')">
             <button type="submit" class="primary" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()">发送</button>
-            <button type="button" onclick="closeMobileKeyboard()">收起</button>
           </form>
           <div class="mobile-kbd-keys">
             <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x35)">Esc</button>
@@ -2025,17 +2058,190 @@ function updateControlUi() {
   }
 }
 
+const MOBILE_KBD_POS_STORAGE_KEY = 'idis_mobile_kbd_pos_v1';
+let mobileKbdMode = 'bottom'; // 'bottom' | 'top' | 'custom'
+let mobileKbdCustomRatio = 0.5;
+let mobileKbdDragState = null;
+
+function loadMobileKeyboardPosition() {
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(MOBILE_KBD_POS_STORAGE_KEY) : null;
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (parsed && (parsed.mode === 'top' || parsed.mode === 'bottom' || parsed.mode === 'custom')) {
+      mobileKbdMode = parsed.mode;
+    }
+    if (parsed && typeof parsed.ratio === 'number' && Number.isFinite(parsed.ratio)) {
+      mobileKbdCustomRatio = Math.max(0, Math.min(1, parsed.ratio));
+    }
+  } catch (_) {}
+}
+
+function saveMobileKeyboardPosition() {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(
+        MOBILE_KBD_POS_STORAGE_KEY,
+        JSON.stringify({ mode: mobileKbdMode, ratio: Number(mobileKbdCustomRatio.toFixed(4)) })
+      );
+    }
+  } catch (_) {}
+}
+
+function getMobileKeyboardViewportMetrics() {
+  const winH = (typeof window !== 'undefined' && window.innerHeight) ? window.innerHeight : 800;
+  if (typeof window !== 'undefined' && window.visualViewport) {
+    const vv = window.visualViewport;
+    const top = Math.max(0, Number(vv.offsetTop) || 0);
+    const height = Math.max(120, Number(vv.height) || winH);
+    const bottomOffset = Math.max(0, winH - height - top);
+    return { top, height, bottomOffset };
+  }
+  return { top: 0, height: winH, bottomOffset: 0 };
+}
+
+function updateMobileKeyboardPosButton() {
+  const btn = document.getElementById('btnMobileKbdPos');
+  if (!btn) return;
+  const inUpperHalf = mobileKbdMode === 'top' || (mobileKbdMode === 'custom' && mobileKbdCustomRatio < 0.5);
+  btn.textContent = inUpperHalf ? '⬇ 移至底部' : '⬆ 移至顶部';
+}
+
 function positionMobileKeyboardDock() {
   const dock = document.getElementById('mobileKbdDock');
   if (!dock || dock.classList.contains('hidden')) return;
-  if (typeof window !== 'undefined' && window.visualViewport) {
-    const vv = window.visualViewport;
-    const offsetBottom = Math.max(0, window.innerHeight - vv.height - vv.offsetTop);
-    dock.style.bottom = `${Math.round(offsetBottom)}px`;
+  const vp = getMobileKeyboardViewportMetrics();
+  dock.classList.toggle('dock-top', mobileKbdMode === 'top');
+  dock.classList.toggle('dock-floating', mobileKbdMode === 'custom');
+  if (mobileKbdMode === 'top') {
+    dock.style.top = `${Math.round(vp.top)}px`;
+    dock.style.bottom = 'auto';
+  } else if (mobileKbdMode === 'custom') {
+    const rect = dock.getBoundingClientRect ? dock.getBoundingClientRect() : { height: 112 };
+    const dockH = Math.max(72, Math.min(rect.height || 112, vp.height - 12));
+    const minTop = vp.top + 6;
+    const maxTop = Math.max(minTop, vp.top + vp.height - dockH - 6);
+    const targetTop = minTop + (maxTop - minTop) * mobileKbdCustomRatio;
+    dock.style.top = `${Math.round(Math.max(minTop, Math.min(maxTop, targetTop)))}px`;
+    dock.style.bottom = 'auto';
   } else {
-    dock.style.bottom = '0px';
+    dock.style.top = 'auto';
+    dock.style.bottom = `${Math.round(vp.bottomOffset)}px`;
   }
+  updateMobileKeyboardPosButton();
 }
+
+function setMobileKeyboardMode(mode, customRatio) {
+  if (mode === 'top' || mode === 'bottom' || mode === 'custom') {
+    mobileKbdMode = mode;
+  }
+  if (typeof customRatio === 'number' && Number.isFinite(customRatio)) {
+    mobileKbdCustomRatio = Math.max(0, Math.min(1, customRatio));
+  }
+  saveMobileKeyboardPosition();
+  positionMobileKeyboardDock();
+}
+
+function toggleMobileKeyboardPosition() {
+  const inUpperHalf = mobileKbdMode === 'top' || (mobileKbdMode === 'custom' && mobileKbdCustomRatio < 0.5);
+  setMobileKeyboardMode(inUpperHalf ? 'bottom' : 'top');
+  keepMobileKbdFocus();
+}
+
+function setMobileKeyboardCustomTop(desiredTopPx, snapEdges = false) {
+  const dock = document.getElementById('mobileKbdDock');
+  if (!dock) return;
+  const vp = getMobileKeyboardViewportMetrics();
+  const rect = dock.getBoundingClientRect ? dock.getBoundingClientRect() : { height: 112 };
+  const dockH = Math.max(72, Math.min(rect.height || 112, vp.height - 12));
+  const minTop = vp.top + 6;
+  const maxTop = Math.max(minTop, vp.top + vp.height - dockH - 6);
+  const clamped = Math.max(minTop, Math.min(maxTop, desiredTopPx));
+  if (snapEdges && maxTop > minTop + 48) {
+    if (clamped <= minTop + 20) {
+      setMobileKeyboardMode('top');
+      return;
+    }
+    if (clamped >= maxTop - 20) {
+      setMobileKeyboardMode('bottom');
+      return;
+    }
+  }
+  const ratio = maxTop > minTop ? (clamped - minTop) / (maxTop - minTop) : 0.5;
+  setMobileKeyboardMode('custom', ratio);
+}
+
+function bindMobileKeyboardDrag() {
+  const handle = document.getElementById('mobileKbdDragHandle');
+  const dock = document.getElementById('mobileKbdDock');
+  if (!handle || !dock || !handle.addEventListener) return;
+
+  const startDrag = (clientY, pointerId) => {
+    const rect = dock.getBoundingClientRect ? dock.getBoundingClientRect() : { top: 0, height: 112 };
+    mobileKbdDragState = {
+      pointerId,
+      offsetY: clientY - (Number(rect.top) || 0),
+      lastTop: Number(rect.top) || 0,
+    };
+    dock.classList.add('dragging');
+  };
+  const moveDrag = (clientY) => {
+    if (!mobileKbdDragState) return;
+    const nextTop = clientY - mobileKbdDragState.offsetY;
+    mobileKbdDragState.lastTop = nextTop;
+    setMobileKeyboardCustomTop(nextTop, false);
+  };
+  const endDrag = () => {
+    if (!mobileKbdDragState) return;
+    const finalTop = mobileKbdDragState.lastTop;
+    mobileKbdDragState = null;
+    dock.classList.remove('dragging');
+    setMobileKeyboardCustomTop(finalTop, true);
+    keepMobileKbdFocus();
+  };
+
+  handle.addEventListener('pointerdown', (e) => {
+    if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
+    if (e.preventDefault) e.preventDefault();
+    if (e.stopPropagation) e.stopPropagation();
+    if (handle.setPointerCapture && e.pointerId !== undefined) {
+      try { handle.setPointerCapture(e.pointerId); } catch (_) {}
+    }
+    startDrag(e.clientY, e.pointerId);
+  });
+  handle.addEventListener('pointermove', (e) => {
+    if (!mobileKbdDragState || (mobileKbdDragState.pointerId !== undefined && e.pointerId !== mobileKbdDragState.pointerId)) return;
+    if (e.preventDefault) e.preventDefault();
+    moveDrag(e.clientY);
+  });
+  handle.addEventListener('pointerup', (e) => {
+    if (!mobileKbdDragState || (mobileKbdDragState.pointerId !== undefined && e.pointerId !== mobileKbdDragState.pointerId)) return;
+    endDrag();
+  });
+  handle.addEventListener('pointercancel', () => endDrag());
+
+  // Fallback for browsers where touch events fire without pointer capture
+  handle.addEventListener('touchstart', (e) => {
+    if (mobileKbdDragState || !e.touches || !e.touches.length) return;
+    if (e.preventDefault) e.preventDefault();
+    if (e.stopPropagation) e.stopPropagation();
+    startDrag(e.touches[0].clientY, 'touch');
+  }, { passive: false });
+  handle.addEventListener('touchmove', (e) => {
+    if (!mobileKbdDragState || mobileKbdDragState.pointerId !== 'touch' || !e.touches || !e.touches.length) return;
+    if (e.preventDefault) e.preventDefault();
+    moveDrag(e.touches[0].clientY);
+  }, { passive: false });
+  handle.addEventListener('touchend', () => {
+    if (mobileKbdDragState && mobileKbdDragState.pointerId === 'touch') endDrag();
+  });
+  handle.addEventListener('touchcancel', () => {
+    if (mobileKbdDragState && mobileKbdDragState.pointerId === 'touch') endDrag();
+  });
+}
+
+loadMobileKeyboardPosition();
+bindMobileKeyboardDrag();
 
 function openMobileKeyboard() {
   if (!isRemoteControlActive()) return;
@@ -2055,14 +2261,15 @@ function openMobileKeyboard() {
 
 function closeMobileKeyboard() {
   mobileKeyboardOpen = false;
+  mobileKbdDragState = null;
   const dock = document.getElementById('mobileKbdDock');
   const inp = document.getElementById('mobileKbdInput');
   if (inp && document.activeElement === inp) {
     try { inp.blur(); } catch (_) {}
   }
   if (dock) {
+    dock.classList.remove('dragging');
     dock.classList.add('hidden');
-    dock.style.bottom = '0px';
   }
 }
 
@@ -2077,6 +2284,9 @@ function toggleMobileKeyboard() {
 if (typeof window !== 'undefined' && window.visualViewport) {
   window.visualViewport.addEventListener('resize', positionMobileKeyboardDock);
   window.visualViewport.addEventListener('scroll', positionMobileKeyboardDock);
+}
+if (typeof window !== 'undefined' && window.addEventListener) {
+  window.addEventListener('resize', positionMobileKeyboardDock);
 }
 
 function toggleRemoteControlActive() {

@@ -360,8 +360,13 @@ pub enum GestureAction {
     RequestKeyframe,
     /// Capture a PNG screenshot of the iPad screen into `<screenshot_dir>/idis-YYYY-MM-DD/`.
     Screenshot,
-    /// Start or stop continuous scheduled/change-triggered screenshot capture.
-    ToggleAutoScreenshot,
+    /// Start or stop continuous screenshot capture.
+    /// When `use_ipad_screen` is `true` (default), targets the triggering iPad's screen;
+    /// when `false`, uses the target screen configured in the "持续截屏" card.
+    ToggleAutoScreenshot {
+        #[serde(default = "default_true")]
+        use_ipad_screen: bool,
+    },
     /// Immediately lock the host computer screen (no Accessibility permission required).
     LockHost,
     /// Disable Web extended-screen sharing (clears viewer passcode, kicks viewers, closes viewer port).
@@ -427,7 +432,13 @@ impl GestureAction {
             Self::ApplyPreset { preset } => format!("应用预设: {preset}"),
             Self::RequestKeyframe => "刷新关键帧".to_string(),
             Self::Screenshot => "截屏并保存".to_string(),
-            Self::ToggleAutoScreenshot => "开关持续截屏".to_string(),
+            Self::ToggleAutoScreenshot { use_ipad_screen } => {
+                if *use_ipad_screen {
+                    "开关持续截屏 (iPad 屏幕)".to_string()
+                } else {
+                    "开关持续截屏 (按持续截屏配置)".to_string()
+                }
+            }
             Self::LockHost => "锁定电脑屏幕".to_string(),
             Self::CloseWebSharing => "关闭网页分享".to_string(),
             Self::Hotkey {

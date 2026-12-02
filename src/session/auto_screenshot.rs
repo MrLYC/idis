@@ -406,8 +406,15 @@ impl SessionRegistry {
     }
 
     /// Toggle continuous screenshot on/off (used by iPad edge gesture `toggle_auto_screenshot`).
+    /// When `prefer_ipad_screen` is `true`, targets `ipad_screen_id` (falling back to the saved
+    /// config screen / `"main"` only if unavailable). When `false`, preserves the screen configured
+    /// in the "持续截屏" card (falling back to `ipad_screen_id` / `"main"` only if gone).
     /// Returns `(is_now_running, human_detail)`.
-    pub fn toggle_auto_screenshot(&self, fallback_screen: &str) -> Result<(bool, String)> {
+    pub fn toggle_auto_screenshot(
+        &self,
+        ipad_screen_id: &str,
+        prefer_ipad_screen: bool,
+    ) -> Result<(bool, String)> {
         if self.is_auto_screenshot_running() {
             let st = self.stop_auto_screenshot("gesture_toggle");
             return Ok((
@@ -416,6 +423,17 @@ impl SessionRegistry {
             ));
         }
         let mut cfg = self.auto_screenshot.config();
+        let ipad_clean = ipad_screen_id.trim();
+        let ipad_ok = !ipad_clean.is_empty()
+            && resolve_screen_target_from_parts(
+                ipad_clean,
+                &self.backend,
+                &self.sessions,
+                &self.standalone_virtual_displays,
+                &self.standalone_web_capture,
+                &self.custom_web_captures,
+            )
+            .is_some();
         let saved_ok = resolve_screen_target_from_parts(
             &cfg.screen_id,
             &self.backend,
@@ -425,12 +443,17 @@ impl SessionRegistry {
             &self.custom_web_captures,
         )
         .is_some();
-        if !saved_ok {
-            let fb = fallback_screen.trim();
-            cfg.screen_id = if fb.is_empty() {
-                "main".to_string()
+        if prefer_ipad_screen {
+            if ipad_ok {
+                cfg.screen_id = ipad_clean.to_string();
+            } else if !saved_ok {
+                cfg.screen_id = "main".to_string();
+            }
+        } else if !saved_ok {
+            cfg.screen_id = if ipad_ok {
+                ipad_clean.to_string()
             } else {
-                fb.to_string()
+                "main".to_string()
             };
         }
         let st = self.start_auto_screenshot(cfg)?;

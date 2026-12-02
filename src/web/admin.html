@@ -327,11 +327,6 @@
     background: rgba(63, 185, 80, 0.2);
     color: #7ee787;
   }
-  .gesture-slot-dir {
-    font-size: 11px;
-    color: var(--muted);
-    font-weight: 500;
-  }
   .gesture-extra {
     display: flex;
     flex-wrap: wrap;
@@ -650,8 +645,7 @@
         <div class="stat">
           <div class="label">活跃轮询策略</div>
           <div class="row" style="margin-top:8px">
-            <button onclick="applyPollingPreset('normal')">标准预设</button>
-            <button onclick="applyPollingPreset('eco')">省电预设</button>
+            <div class="sku-chips" id="pollingPresetChips"></div>
             <button onclick="resetPollingSettings()">重置默认</button>
           </div>
           <div class="row" style="margin-top:8px">
@@ -975,7 +969,7 @@
 
     <div class="card" id="autoScreenshotCard">
       <h2>
-        <span>定时 / 变化持续截屏</span>
+        <span>持续截屏</span>
         <span id="autoShotStatusBadge" class="badge info">未运行</span>
       </h2>
       <div class="sku-form">
@@ -1005,11 +999,7 @@
             <div class="row" style="gap:6px;flex-wrap:wrap">
               <input id="autoShotIntervalInput" type="number" min="1" max="3600" value="5" style="width:82px;min-width:74px" oninput="onAutoShotFormEdit()">
               <span style="color:var(--muted);font-size:12px">秒</span>
-              <button type="button" class="sku-chip" onclick="setAutoShotInterval(2)">2 秒</button>
-              <button type="button" class="sku-chip" onclick="setAutoShotInterval(5)">5 秒</button>
-              <button type="button" class="sku-chip" onclick="setAutoShotInterval(10)">10 秒</button>
-              <button type="button" class="sku-chip" onclick="setAutoShotInterval(30)">30 秒</button>
-              <button type="button" class="sku-chip" onclick="setAutoShotInterval(60)">60 秒</button>
+              <div class="sku-chips" id="autoShotIntervalChips"></div>
             </div>
           </div>
         </div>
@@ -1021,10 +1011,7 @@
               <span>最长持续：</span>
               <input id="autoShotDurationInput" type="number" min="0" max="86400" value="0" style="width:86px;min-width:74px" oninput="onAutoShotFormEdit()">
               <span style="color:var(--muted);font-size:12px">秒（0=不限）</span>
-              <button type="button" class="sku-chip" onclick="setAutoShotDuration(0)">不限</button>
-              <button type="button" class="sku-chip" onclick="setAutoShotDuration(300)">5 分钟</button>
-              <button type="button" class="sku-chip" onclick="setAutoShotDuration(1800)">30 分钟</button>
-              <button type="button" class="sku-chip" onclick="setAutoShotDuration(3600)">1 小时</button>
+              <div class="sku-chips" id="autoShotDurationChips"></div>
             </div>
             <div class="row" style="gap:12px;flex-wrap:wrap">
               <span class="row" style="gap:6px">
@@ -2058,6 +2045,7 @@ async function refreshAdmin() {
     syncPollInput('pollUsbRetryInput', pol.usb_retry_ms);
     syncPollInput('pollAdminInput', pol.admin_poll_ms);
   }
+  renderPollingPresetChips(pol);
   const lpb = document.getElementById('lowPowerBadge');
   if (lpb) {
     lpb.className = 'badge ' + (lastLowPower ? 'ok' : 'info');
@@ -2950,6 +2938,28 @@ async function savePollingSettings() {
   if (!r.ok) { showToast((r.data && r.data.error) || '保存轮询策略失败', 'err'); return; }
   showToast('活跃轮询策略已保存并生效', 'ok');
   refreshAdmin();
+}
+
+const POLLING_PRESET_SPECS = [
+  { key: 'normal', label: '标准预设', main_loop_ms: 250, cursor_poll_ms: 8, usb_retry_ms: 1000, admin_poll_ms: 2000 },
+  { key: 'eco', label: '省电预设', main_loop_ms: 500, cursor_poll_ms: 50, usb_retry_ms: 3000, admin_poll_ms: 5000 },
+];
+
+function renderPollingPresetChips(pol) {
+  const el = document.getElementById('pollingPresetChips');
+  if (!el) return;
+  const ml = pol && pol.main_loop_ms !== undefined ? Number(pol.main_loop_ms) : Number(document.getElementById('pollMainLoopInput')?.value || 250);
+  const cp = pol && pol.cursor_poll_ms !== undefined ? Number(pol.cursor_poll_ms) : Number(document.getElementById('pollCursorInput')?.value || 8);
+  const ur = pol && pol.usb_retry_ms !== undefined ? Number(pol.usb_retry_ms) : Number(document.getElementById('pollUsbRetryInput')?.value || 1000);
+  const ap = pol && pol.admin_poll_ms !== undefined ? Number(pol.admin_poll_ms) : Number(document.getElementById('pollAdminInput')?.value || 2000);
+  const matched = POLLING_PRESET_SPECS.find(
+    p => p.main_loop_ms === ml && p.cursor_poll_ms === cp && p.usb_retry_ms === ur && p.admin_poll_ms === ap
+  );
+  const activeKey = matched ? matched.key : '';
+  el.innerHTML = POLLING_PRESET_SPECS.map(p => {
+    const sel = activeKey === p.key;
+    return `<button type="button" class="sku-chip ${sel ? 'selected' : ''}" aria-pressed="${sel}" data-poll-preset="${p.key}" onclick="applyPollingPreset('${p.key}')">${esc(p.label)}</button>`;
+  }).join('');
 }
 
 async function applyPollingPreset(kind) {
@@ -4660,8 +4670,49 @@ const AUTO_SHOT_STOP_REASON_MAP = {
   shutdown: '服务退出，已自动停止',
 };
 
+const AUTO_SHOT_INTERVAL_OPTIONS = [
+  { v: 2, label: '2 秒' },
+  { v: 5, label: '5 秒' },
+  { v: 10, label: '10 秒' },
+  { v: 30, label: '30 秒' },
+  { v: 60, label: '60 秒' },
+];
+
+const AUTO_SHOT_DURATION_OPTIONS = [
+  { v: 0, label: '不限' },
+  { v: 300, label: '5 分钟' },
+  { v: 1800, label: '30 分钟' },
+  { v: 3600, label: '1 小时' },
+];
+
+function renderAutoShotChips() {
+  const intEl = document.getElementById('autoShotIntervalChips');
+  const durEl = document.getElementById('autoShotDurationChips');
+  const intInp = document.getElementById('autoShotIntervalInput');
+  const durInp = document.getElementById('autoShotDurationInput');
+  const intRaw = String(intInp?.value ?? '').trim();
+  const durRaw = String(durInp?.value ?? '').trim();
+  const curInt = intRaw === '' ? (autoShotDirty ? NaN : 5) : Number(intRaw);
+  const curDur = durRaw === '' ? (autoShotDirty ? NaN : 0) : Number(durRaw);
+  const dis = lastAutoShotRunning ? ' disabled' : '';
+
+  if (intEl) {
+    intEl.innerHTML = AUTO_SHOT_INTERVAL_OPTIONS.map(o => {
+      const sel = Number.isFinite(curInt) && curInt === o.v;
+      return `<button type="button" class="sku-chip ${sel ? 'selected' : ''}" aria-pressed="${sel}" data-auto-interval="${o.v}" onclick="setAutoShotInterval(${o.v})"${dis}>${esc(o.label)}</button>`;
+    }).join('');
+  }
+  if (durEl) {
+    durEl.innerHTML = AUTO_SHOT_DURATION_OPTIONS.map(o => {
+      const sel = Number.isFinite(curDur) && curDur === o.v;
+      return `<button type="button" class="sku-chip ${sel ? 'selected' : ''}" aria-pressed="${sel}" data-auto-duration="${o.v}" onclick="setAutoShotDuration(${o.v})"${dis}>${esc(o.label)}</button>`;
+    }).join('');
+  }
+}
+
 function onAutoShotFormEdit() {
   autoShotDirty = true;
+  renderAutoShotChips();
 }
 
 function setAutoShotInterval(secs) {
@@ -4669,6 +4720,7 @@ function setAutoShotInterval(secs) {
   const inp = document.getElementById('autoShotIntervalInput');
   if (inp) inp.value = String(secs);
   autoShotDirty = true;
+  renderAutoShotChips();
 }
 
 function setAutoShotDuration(secs) {
@@ -4676,6 +4728,7 @@ function setAutoShotDuration(secs) {
   const inp = document.getElementById('autoShotDurationInput');
   if (inp) inp.value = String(secs);
   autoShotDirty = true;
+  renderAutoShotChips();
 }
 
 function buildAutoShotScreenOptions(screens) {
@@ -4712,7 +4765,10 @@ function renderAutoScreenshot(d) {
     screenSel.value = opts.some(o => o.value === prevVal) ? prevVal : 'main';
   }
 
-  if (!st) return;
+  if (!st) {
+    renderAutoShotChips();
+    return;
+  }
   const running = !!st.running;
   // Reset local draft lock whenever server transitions between running/stopped
   if (running !== lastAutoShotRunning) {
@@ -4721,9 +4777,6 @@ function renderAutoScreenshot(d) {
   }
   for (const ctrl of [screenSel, modeSel, intInp, durInp, maxInp, lockChk, goneChk]) {
     if (ctrl) ctrl.disabled = running;
-  }
-  if (card && card.querySelectorAll) {
-    card.querySelectorAll('.sku-chip').forEach(btn => { btn.disabled = running; });
   }
   if (!autoShotDirty || running) {
     if (document.activeElement !== screenSel && st.screen_id) screenSel.value = st.screen_id;
@@ -4734,6 +4787,7 @@ function renderAutoScreenshot(d) {
     if (lockChk && document.activeElement !== lockChk) lockChk.checked = st.stop_on_lock !== false;
     if (goneChk && document.activeElement !== goneChk) goneChk.checked = st.stop_on_screen_gone !== false;
   }
+  renderAutoShotChips();
 
   if (running) {
     badge.className = 'badge ' + (st.waiting_for_change ? 'warn' : 'ok');
@@ -4823,10 +4877,10 @@ async function stopAutoScreenshot() {
 
 // ==================== IPAD EDGE GESTURES ====================
 const GESTURE_SLOTS = [
-  { key: 'left_top_swipe_right', side: 'left', pos: '左上', title: '左边缘上半', dir: '向右短滑 →' },
-  { key: 'right_top_swipe_left', side: 'right', pos: '右上', title: '右边缘上半', dir: '← 向左短滑' },
-  { key: 'left_bottom_swipe_right', side: 'left', pos: '左下', title: '左边缘下半', dir: '向右短滑 →' },
-  { key: 'right_bottom_swipe_left', side: 'right', pos: '右下', title: '右边缘下半', dir: '← 向左短滑' },
+  { key: 'left_top_swipe_right', side: 'left', pos: '左上', title: '左边缘上半' },
+  { key: 'right_top_swipe_left', side: 'right', pos: '右上', title: '右边缘上半' },
+  { key: 'left_bottom_swipe_right', side: 'left', pos: '左下', title: '左边缘下半' },
+  { key: 'right_bottom_swipe_left', side: 'right', pos: '右下', title: '右边缘下半' },
 ];
 
 const GESTURE_ACTION_OPTIONS = [
@@ -4883,6 +4937,9 @@ function cloneGesturesConfig(g) {
     }
     if (a.kind === 'apply_preset') return { kind: 'apply_preset', preset: String(a.preset || '') };
     if (a.kind === 'scroll') return { kind: 'scroll', delta: Number(a.delta || -120) };
+    if (a.kind === 'toggle_auto_screenshot') {
+      return { kind: 'toggle_auto_screenshot', use_ipad_screen: a.use_ipad_screen !== false };
+    }
     return { kind: String(a.kind) };
   };
   return {
@@ -4918,6 +4975,7 @@ function defaultActionForKind(kind) {
     return { kind: 'apply_preset', preset: lastGesturePresetNames[0] || '日常均衡' };
   }
   if (kind === 'scroll') return { kind: 'scroll', delta: -180 };
+  if (kind === 'toggle_auto_screenshot') return { kind: 'toggle_auto_screenshot', use_ipad_screen: true };
   return { kind };
 }
 
@@ -5082,13 +5140,22 @@ function renderGesturesForm() {
             <button type="button" class="gesture-quick-chip${val < 0 ? ' selected' : ''}" data-gesture-sc-chip="${esc(slot.key)}" data-delta="-180">向下滚</button>
           </div>
         `;
+      } else if (act.kind === 'toggle_auto_screenshot') {
+        const useIpad = act.use_ipad_screen !== false;
+        extraHtml = `
+          <div class="gesture-extra" style="align-items:center;gap:6px;margin-top:2px">
+            <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;color:var(--text)">
+              <input type="checkbox" data-gesture-autoshot-ipad="${esc(slot.key)}"${useIpad ? ' checked' : ''}>
+              <span>选择当前 iPad 屏幕（取消则使用持续截屏配置目标）</span>
+            </label>
+          </div>
+        `;
       }
 
       return `
         <div class="gesture-slot edge-${slot.side}">
           <div class="gesture-slot-head">
             <span><span class="gesture-pos-tag ${slot.side}">${esc(slot.pos)}</span>${esc(slot.title)}</span>
-            <span class="gesture-slot-dir">${esc(slot.dir)}</span>
           </div>
           <select class="gesture-kind-select" data-gesture-slot="${esc(slot.key)}" style="width:100%;background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;font-size:13px">${optionsHtml}</select>
           ${extraHtml}
@@ -5167,6 +5234,14 @@ function renderGesturesForm() {
         renderGesturesForm();
       });
     });
+    grid.querySelectorAll('[data-gesture-autoshot-ipad]').forEach(chk => {
+      chk.addEventListener('change', () => {
+        const k = chk.dataset.gestureAutoshotIpad;
+        gestureDraft[k] = { kind: 'toggle_auto_screenshot', use_ipad_screen: Boolean(chk.checked) };
+        gestureFormDirty = true;
+        updateGestureDirtyUI();
+      });
+    });
   }
   updateGestureDirtyUI();
 }
@@ -5207,6 +5282,8 @@ async function resetGestureSettings() {
   await applyGestureSettings();
 }
 
+renderPollingPresetChips(null);
+renderAutoShotChips();
 checkAuth();
 </script>
 </body>

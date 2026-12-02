@@ -135,7 +135,7 @@ trusted_devices: []
 | `--abr-sensitivity <LVL>` | `balanced` | 自适应码率灵敏度：`conservative` / `balanced` / `aggressive` |
 | `--no-adaptive-quality` | `false` | 禁用自适应码率 |
 | `--ffmpeg-path <PATH>` | `ffmpeg` | 自定义 Linux / Windows 采集编码使用的 `ffmpeg` 可执行文件路径（也可在管理页「全局配置」或 `idis.yaml` 中配置） |
-| `--screenshot-dir <DIR>` | 系统图片目录 | 全局截屏保存根目录（手势单次截屏与定时/变化持续截屏共用，自动创建按日目录 `idis-YYYY-MM-DD/`；旧版 `gestures.screenshot_dir` 会自动迁移） |
+| `--screenshot-dir <DIR>` | 系统图片目录 | 全局截屏保存根目录（手势单次截屏与持续截屏共用，自动创建按日目录 `idis-YYYY-MM-DD/`；旧版 `gestures.screenshot_dir` 会自动迁移） |
 | `--debug` / `--debug-log <PATH>` | `false` | 开启结构化 JSONL 诊断日志（管理端可一键导出已脱敏诊断包） |
 | `--config <PATH>` | `~/.config/idis.yaml` | 配置文件路径（`none` = 不读写磁盘） |
 

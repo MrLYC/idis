@@ -299,15 +299,11 @@ impl SessionRegistry {
         }
         if let Some(mut prev) = prev_capture {
             // Reset any OTHER iPads mirroring this iPad BEFORE destroying its virtual display.
-            let mut self_aliases = vec![format!("ipad:{key}")];
-            if let Some(ref fp) = fingerprint {
-                if !fp.is_empty() {
-                    self_aliases.push(format!("ipad:{fp}"));
-                }
-            }
-            if !hs.name.trim().is_empty() {
-                self_aliases.push(format!("ipad:{}", hs.name.trim()));
-            }
+            let self_aliases = super::ClientSession::build_ipad_aliases(
+                key,
+                fingerprint.as_deref(),
+                Some(hs.name.as_str()),
+            );
             self.reset_ipad_sessions_targeting(&self_aliases);
             Self::release_stuck_mouse_handle(&prev.handle, prev_stuck_mouse);
             prev.shutdown();
@@ -1756,18 +1752,7 @@ impl SessionRegistry {
                 sess.data_detached_at = Some(Instant::now());
                 sess.suppress_right_click_tail = false;
                 sess.edge_gesture.reset();
-                let mut aliases = vec![format!("ipad:{key}")];
-                if let Some(ref fp) = sess.fingerprint {
-                    if !fp.is_empty() {
-                        aliases.push(format!("ipad:{fp}"));
-                    }
-                }
-                if let Some(ref h) = sess.handshake {
-                    let n = h.name.trim();
-                    if !n.is_empty() {
-                        aliases.push(format!("ipad:{n}"));
-                    }
-                }
+                let aliases = sess.ipad_aliases(key);
                 (
                     sess.capture.take(),
                     sess.data_writer.take(),

@@ -184,6 +184,98 @@ struct UpdateSettingsReq {
     ffmpeg_path: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteScope {
+    Both,
+    AdminOnly,
+    ViewerOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RoutePolicy {
+    scope: RouteScope,
+    require_admin: bool,
+}
+
+impl RoutePolicy {
+    const fn allows_scope(self, scope: ListenerScope) -> bool {
+        matches!(
+            (self.scope, scope),
+            (RouteScope::Both, _)
+                | (RouteScope::AdminOnly, ListenerScope::Admin)
+                | (RouteScope::ViewerOnly, ListenerScope::Viewer)
+        )
+    }
+}
+
+/// Declarative allowlist of every HTTP route, its listener scope, and whether Admin auth is required.
+/// Unknown routes or scope mismatches return 404; Admin-only routes without valid admin auth return 401.
+fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
+    const ADMIN_AUTH: RoutePolicy = RoutePolicy {
+        scope: RouteScope::AdminOnly,
+        require_admin: true,
+    };
+    const ADMIN_PUBLIC: RoutePolicy = RoutePolicy {
+        scope: RouteScope::AdminOnly,
+        require_admin: false,
+    };
+    const VIEWER_PUBLIC: RoutePolicy = RoutePolicy {
+        scope: RouteScope::ViewerOnly,
+        require_admin: false,
+    };
+    const BOTH_PUBLIC: RoutePolicy = RoutePolicy {
+        scope: RouteScope::Both,
+        require_admin: false,
+    };
+    match (method, path) {
+        ("GET", "/") | ("GET", "/api/auth/status") | ("POST", "/api/debug/event") => {
+            Some(BOTH_PUBLIC)
+        }
+        ("GET", "/admin") | ("POST", "/api/admin/login") | ("POST", "/api/admin/logout") => {
+            Some(ADMIN_PUBLIC)
+        }
+        ("GET", "/view")
+        | ("GET", "/ws/stream")
+        | ("POST", "/api/view/login")
+        | ("POST", "/api/view/request-approval")
+        | ("POST", "/api/view/logout") => Some(VIEWER_PUBLIC),
+        ("GET", "/api/admin/qr")
+        | ("GET", "/api/admin/state")
+        | ("POST", "/api/admin/sessions/disconnect")
+        | ("POST", "/api/admin/viewers/disconnect")
+        | ("POST", "/api/admin/viewers/screen")
+        | ("POST", "/api/admin/viewers/control")
+        | ("POST", "/api/admin/pending/decide")
+        | ("POST", "/api/admin/trusted/add")
+        | ("POST", "/api/admin/trusted/revoke")
+        | ("POST", "/api/admin/trusted/auto-control")
+        | ("POST", "/api/admin/trusted/rename")
+        | ("POST", "/api/admin/trusted/clear-prefs")
+        | ("POST", "/api/admin/settings")
+        | ("GET", "/api/admin/config")
+        | ("POST", "/api/admin/debug")
+        | ("GET", "/api/admin/debug/bundle")
+        | ("POST", "/api/admin/config")
+        | ("POST", "/api/admin/config/reload")
+        | ("POST", "/api/admin/config/reset")
+        | ("POST", "/api/admin/presets/apply")
+        | ("POST", "/api/admin/presets/save")
+        | ("POST", "/api/admin/presets/delete")
+        | ("POST", "/api/admin/presets/rename")
+        | ("GET", "/api/admin/screens")
+        | ("POST", "/api/admin/virtual-displays")
+        | ("POST", "/api/admin/virtual-displays/rename")
+        | ("POST", "/api/admin/virtual-displays/remove")
+        | ("POST", "/api/admin/sessions/screen")
+        | ("POST", "/api/admin/auto-screenshot/start")
+        | ("POST", "/api/admin/auto-screenshot/stop")
+        | ("GET", "/api/admin/windows")
+        | ("POST", "/api/admin/screens/browse")
+        | ("POST", "/api/admin/permissions/request") => Some(ADMIN_AUTH),
+        _ => None,
+    }
+}
+
 pub(super) fn handle_connection(
     mut stream: TcpStream,
     peer: SocketAddr,
@@ -277,20 +369,28 @@ pub(super) fn handle_connection(
     }
 
     let path = req.path.as_str();
-    let route_allowed_on_scope = match scope {
-        ListenerScope::Admin => {
-            !matches!(path, "/view" | "/ws/stream") && !path.starts_with("/api/view/")
-        }
-        ListenerScope::Viewer => {
-            path != "/admin" && !path.starts_with("/api/admin/")
-        }
-    };
-    if !route_allowed_on_scope {
+    let Some(policy) = route_policy(req.method.as_str(), path) else {
         return send_json(
             &mut stream,
             "404 Not Found",
             &[],
             &serde_json::json!({ "error": "not found" }),
+        );
+    };
+    if !policy.allows_scope(scope) {
+        return send_json(
+            &mut stream,
+            "404 Not Found",
+            &[],
+            &serde_json::json!({ "error": "not found" }),
+        );
+    }
+    if policy.require_admin && !is_admin {
+        return send_json(
+            &mut stream,
+            "401 Unauthorized",
+            &[],
+            &serde_json::json!({ "error": "unauthorized" }),
         );
     }
 
@@ -1059,14 +1159,6 @@ pub(super) fn handle_connection(
         }
         // Admin-only APIs below
         ("GET", "/api/admin/qr") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             let raw_text = parse_query_param(req.query.as_deref(), "text").unwrap_or_default();
             let text = raw_text.trim();
             if text.is_empty() || text.len() > 512 {
@@ -1093,25 +1185,9 @@ pub(super) fn handle_connection(
             }
         }
         ("GET", "/api/admin/state") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             handle_admin_state(&mut stream, &state)
         }
         ("POST", "/api/admin/sessions/disconnect") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             let Ok(payload) = serde_json::from_slice::<DisconnectReq>(&req.body) else {
                 return send_json(
                     &mut stream,
@@ -1130,14 +1206,6 @@ pub(super) fn handle_connection(
             send_json(&mut stream, "200 OK", &[], &serde_json::json!({ "ok": true }))
         }
         ("POST", "/api/admin/viewers/disconnect") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             let payload = if req.body.is_empty() {
                 KickViewerReq { id: None }
             } else {
@@ -1168,36 +1236,12 @@ pub(super) fn handle_connection(
             send_json(&mut stream, "200 OK", &[], &serde_json::json!({ "ok": true }))
         }
         ("POST", "/api/admin/viewers/screen") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             handle_admin_viewer_set_screen(&mut stream, peer, &state, &req.body)
         }
         ("POST", "/api/admin/viewers/control") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             handle_admin_viewer_set_control(&mut stream, peer, &state, &req.body)
         }
         ("POST", "/api/admin/pending/decide") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             let Ok(payload) = serde_json::from_slice::<DecidePendingReq>(&req.body) else {
                 return send_json(
                     &mut stream,
@@ -1241,14 +1285,6 @@ pub(super) fn handle_connection(
             }
         }
         ("POST", "/api/admin/trusted/add") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             let Ok(payload) = serde_json::from_slice::<TrustedAddReq>(&req.body) else {
                 return send_json(
                     &mut stream,
@@ -1299,14 +1335,6 @@ pub(super) fn handle_connection(
             }
         }
         ("POST", "/api/admin/trusted/revoke") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             let Ok(payload) = serde_json::from_slice::<TrustedRevokeReq>(&req.body) else {
                 return send_json(
                     &mut stream,
@@ -1348,14 +1376,6 @@ pub(super) fn handle_connection(
             }
         }
         ("POST", "/api/admin/trusted/auto-control") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             #[derive(Deserialize)]
             struct AutoControlReq {
                 fingerprint: Option<String>,
@@ -1411,25 +1431,9 @@ pub(super) fn handle_connection(
             }
         }
         ("POST", "/api/admin/trusted/rename") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             handle_admin_trusted_rename(&mut stream, peer, &state, &req.body)
         }
         ("POST", "/api/admin/trusted/clear-prefs") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             let Ok(payload) = serde_json::from_slice::<TrustedRevokeReq>(&req.body) else {
                 return send_json(
                     &mut stream,
@@ -1467,36 +1471,12 @@ pub(super) fn handle_connection(
             }
         }
         ("POST", "/api/admin/settings") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             handle_admin_settings(&mut stream, peer, &state, &req.body)
         }
         ("GET", "/api/admin/config") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             handle_admin_config_get(&mut stream, &state)
         }
         ("POST", "/api/admin/debug") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             #[derive(Deserialize)]
             struct DebugToggleReq {
                 enabled: bool,
@@ -1524,179 +1504,51 @@ pub(super) fn handle_connection(
             )
         }
         ("GET", "/api/admin/debug/bundle") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             handle_admin_debug_bundle(&mut stream, &state)
         }
         ("POST", "/api/admin/config") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             handle_admin_config_save(&mut stream, peer, &state, &req.body)
         }
         ("POST", "/api/admin/config/reload") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             handle_admin_config_reload(&mut stream, peer, &state)
         }
         ("POST", "/api/admin/config/reset") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             handle_admin_config_reset(&mut stream, peer, &state, &req.body)
         }
         ("POST", "/api/admin/presets/apply") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             handle_admin_preset_apply(&mut stream, peer, &state, &req.body)
         }
         ("POST", "/api/admin/presets/save") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             handle_admin_preset_save(&mut stream, peer, &state, &req.body)
         }
         ("POST", "/api/admin/presets/delete") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             handle_admin_preset_delete(&mut stream, peer, &state, &req.body)
         }
         ("POST", "/api/admin/presets/rename") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             handle_admin_preset_rename(&mut stream, peer, &state, &req.body)
         }
         ("GET", "/api/admin/screens") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             handle_admin_screens(&mut stream, &state)
         }
         ("POST", "/api/admin/virtual-displays") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             handle_admin_virtual_display_create(&mut stream, peer, &state, &req.body)
         }
         ("POST", "/api/admin/virtual-displays/rename") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             handle_admin_virtual_display_rename(&mut stream, peer, &state, &req.body)
         }
         ("POST", "/api/admin/virtual-displays/remove") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             handle_admin_virtual_display_remove(&mut stream, peer, &state, &req.body)
         }
         ("POST", "/api/admin/sessions/screen") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             handle_admin_session_set_screen(&mut stream, peer, &state, &req.body)
         }
         ("POST", "/api/admin/auto-screenshot/start") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             handle_admin_auto_screenshot_start(&mut stream, peer, &state, &req.body)
         }
         ("POST", "/api/admin/auto-screenshot/stop") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             handle_admin_auto_screenshot_stop(&mut stream, peer, &state)
         }
         ("GET", "/api/admin/windows") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             send_json(
                 &mut stream,
                 "200 OK",
@@ -1708,25 +1560,9 @@ pub(super) fn handle_connection(
             )
         }
         ("POST", "/api/admin/screens/browse") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             handle_admin_screens_browse(&mut stream, peer, &state, &req.body)
         }
         ("POST", "/api/admin/permissions/request") => {
-            if !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
             handle_admin_permissions_request(&mut stream, peer, &state, &req.body)
         }
         _ => send_json(
@@ -3394,5 +3230,36 @@ fn handle_admin_permissions_request(
             &[],
             &serde_json::json!({ "error": format!("{e:#}") }),
         ),
+    }
+}
+
+#[cfg(test)]
+mod route_policy_tests {
+    use super::*;
+
+    #[test]
+    fn route_policy_enforces_explicit_allowlist_scope_and_admin_auth() {
+        let p_state = route_policy("GET", "/api/admin/state").unwrap();
+        assert!(p_state.allows_scope(ListenerScope::Admin));
+        assert!(!p_state.allows_scope(ListenerScope::Viewer));
+        assert!(p_state.require_admin);
+
+        let p_login = route_policy("POST", "/api/admin/login").unwrap();
+        assert!(p_login.allows_scope(ListenerScope::Admin));
+        assert!(!p_login.allows_scope(ListenerScope::Viewer));
+        assert!(!p_login.require_admin);
+
+        let p_view = route_policy("GET", "/view").unwrap();
+        assert!(!p_view.allows_scope(ListenerScope::Admin));
+        assert!(p_view.allows_scope(ListenerScope::Viewer));
+        assert!(!p_view.require_admin);
+
+        let p_auth = route_policy("GET", "/api/auth/status").unwrap();
+        assert!(p_auth.allows_scope(ListenerScope::Admin));
+        assert!(p_auth.allows_scope(ListenerScope::Viewer));
+        assert!(!p_auth.require_admin);
+
+        assert!(route_policy("POST", "/api/admin/window-rules/upsert").is_none());
+        assert!(route_policy("DELETE", "/api/admin/state").is_none());
     }
 }

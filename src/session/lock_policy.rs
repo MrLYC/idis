@@ -771,8 +771,7 @@ impl SessionRegistry {
     /// other pinned window/virtual-display streams.
     pub fn request_keyframe_for_target(&self, target_screen: Option<&str>) {
         let handle: Option<SharedCaptureHandle> = if let Some(tid) = target_screen {
-            if let Some(ipad_key) = tid.strip_prefix("ipad:") {
-                let target_lower = ipad_key.to_ascii_lowercase();
+            if let Some(super::ScreenTarget::Ipad(target_lower)) = super::ScreenTarget::parse(tid) {
                 self.sessions.lock().ok().and_then(|sessions| {
                     sessions.values().find_map(|sess| {
                         let cap = sess.capture.as_ref()?;

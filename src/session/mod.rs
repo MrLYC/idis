@@ -13,6 +13,7 @@ mod tests;
 pub use auto_screenshot::AutoScreenshotStatus;
 pub use flow_control::{FlowControl, WebStreamSubscription};
 pub use gestures::LastGestureSnapshot;
+pub use web_screen::{is_window_target_screen, normalize_target_screen_id, ScreenTarget};
 pub use window_routing::{
     ScreenTargetInfo, StandaloneVirtualDisplayInfo, MAX_STANDALONE_VIRTUAL_DISPLAYS,
 };
@@ -199,6 +200,43 @@ struct ClientSession {
     /// `"independent"` = mirror that specific display).
     target_screen: Option<String>,
     capture: Option<ActiveCapture>,
+}
+
+impl ClientSession {
+    /// Build canonical lowercased `ipad:<alias>` identifiers (key, fingerprint, device name)
+    /// used to reset other iPad sessions mirroring this device when its capture stops or resets.
+    pub(super) fn build_ipad_aliases(
+        key: &str,
+        fingerprint: Option<&str>,
+        name: Option<&str>,
+    ) -> Vec<String> {
+        let mut aliases = Vec::with_capacity(3);
+        let mut push_alias = |raw: &str| {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let canonical = ScreenTarget::Ipad(trimmed.to_ascii_lowercase()).to_string();
+                if !aliases.contains(&canonical) {
+                    aliases.push(canonical);
+                }
+            }
+        };
+        push_alias(key);
+        if let Some(fp) = fingerprint {
+            push_alias(fp);
+        }
+        if let Some(n) = name {
+            push_alias(n);
+        }
+        aliases
+    }
+
+    pub(super) fn ipad_aliases(&self, key: &str) -> Vec<String> {
+        Self::build_ipad_aliases(
+            key,
+            self.fingerprint.as_deref(),
+            self.handshake.as_ref().map(|h| h.name.as_str()),
+        )
+    }
 }
 
 /// Runtime video quality & resolution configuration (hot-updatable via Web Admin Console).

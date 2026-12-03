@@ -18,55 +18,79 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
+/// Canonical typed representation of a target screen identifier (`main`, `independent`,
+/// `vd:<id>`, `display:<id>`, `window:<wid>`, `ipad:<key>`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ScreenTarget {
+    Main,
+    Independent,
+    VirtualDisplay(u64),
+    Display(u32),
+    Window(u32),
+    /// Lowercased non-empty key, device fingerprint, or device name.
+    Ipad(String),
+}
+
+impl ScreenTarget {
+    /// Parse a user/API target screen identifier into its canonical typed form (`None` = default/invalid).
+    pub fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s.is_empty() || s.eq_ignore_ascii_case("default") || s.eq_ignore_ascii_case("auto") {
+            return None;
+        }
+        if s.eq_ignore_ascii_case("main") {
+            return Some(Self::Main);
+        }
+        if s.eq_ignore_ascii_case("independent") || s.eq_ignore_ascii_case("web:independent") {
+            return Some(Self::Independent);
+        }
+        if let Some(rest) = s.strip_prefix("vd:").or_else(|| s.strip_prefix("virtual:")) {
+            let id = rest.trim().parse::<u64>().ok()?;
+            return (id > 0).then_some(Self::VirtualDisplay(id));
+        }
+        if let Some(rest) = s.strip_prefix("ipad:") {
+            let trimmed = rest.trim();
+            return (!trimmed.is_empty()).then(|| Self::Ipad(trimmed.to_ascii_lowercase()));
+        }
+        if let Some(rest) = s.strip_prefix("display:") {
+            let did = rest.trim().parse::<u32>().ok()?;
+            return (did > 0).then_some(Self::Display(did));
+        }
+        if let Some(rest) = s.strip_prefix("window:") {
+            let wid = rest.trim().parse::<u32>().ok()?;
+            return (wid > 0).then_some(Self::Window(wid));
+        }
+        None
+    }
+
+    pub fn is_window(&self) -> bool {
+        matches!(self, Self::Window(_))
+    }
+}
+
+impl std::fmt::Display for ScreenTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Main => f.write_str("main"),
+            Self::Independent => f.write_str("independent"),
+            Self::VirtualDisplay(id) => write!(f, "vd:{id}"),
+            Self::Display(did) => write!(f, "display:{did}"),
+            Self::Window(wid) => write!(f, "window:{wid}"),
+            Self::Ipad(key) => write!(f, "ipad:{key}"),
+        }
+    }
+}
+
 /// Normalize a user/API target screen identifier into its canonical form (`None` = follow global default).
 pub fn normalize_target_screen_id(raw: Option<&str>) -> Option<String> {
-    let s = raw?.trim();
-    if s.is_empty() || s.eq_ignore_ascii_case("default") || s.eq_ignore_ascii_case("auto") {
-        return None;
-    }
-    if s.eq_ignore_ascii_case("main") {
-        return Some("main".to_string());
-    }
-    if s.eq_ignore_ascii_case("independent") || s.eq_ignore_ascii_case("web:independent") {
-        return Some("independent".to_string());
-    }
-    if let Some(rest) = s.strip_prefix("vd:").or_else(|| s.strip_prefix("virtual:")) {
-        if let Ok(id) = rest.trim().parse::<u64>() {
-            if id > 0 {
-                return Some(format!("vd:{id}"));
-            }
-        }
-        return None;
-    }
-    if let Some(rest) = s.strip_prefix("ipad:") {
-        let trimmed = rest.trim();
-        if !trimmed.is_empty() {
-            return Some(format!("ipad:{}", trimmed.to_ascii_lowercase()));
-        }
-        return None;
-    }
-    if let Some(rest) = s.strip_prefix("display:") {
-        if let Ok(did) = rest.trim().parse::<u32>() {
-            if did > 0 {
-                return Some(format!("display:{did}"));
-            }
-        }
-        return None;
-    }
-    if let Some(rest) = s.strip_prefix("window:") {
-        if let Ok(wid) = rest.trim().parse::<u32>() {
-            if wid > 0 {
-                return Some(format!("window:{wid}"));
-            }
-        }
-        return None;
-    }
-    None
+    raw.and_then(ScreenTarget::parse).map(|t| t.to_string())
 }
 
 /// Returns `true` if `target` refers to a macOS single-window share (`window:<wid>`), which is strictly view-only.
 pub fn is_window_target_screen(target: Option<&str>) -> bool {
-    target.is_some_and(|s| s.starts_with("window:"))
+    target
+        .and_then(ScreenTarget::parse)
+        .is_some_and(|t| t.is_window())
 }
 
 impl SessionRegistry {
@@ -635,14 +659,13 @@ impl SessionRegistry {
                 WebScreenMode::FollowIpad => "跟随默认（跟随 iPad）".to_string(),
             };
         };
-        if id.eq_ignore_ascii_case("main") {
-            return "电脑主屏幕".to_string();
-        }
-        if id.eq_ignore_ascii_case("independent") || id.eq_ignore_ascii_case("web:independent") {
-            return "独立网页副屏".to_string();
-        }
-        if let Some(rest) = id.strip_prefix("vd:") {
-            if let Ok(vd_id) = rest.parse::<u64>() {
+        let Some(parsed) = ScreenTarget::parse(id) else {
+            return id.to_string();
+        };
+        match parsed {
+            ScreenTarget::Main => "电脑主屏幕".to_string(),
+            ScreenTarget::Independent => "独立网页副屏".to_string(),
+            ScreenTarget::VirtualDisplay(vd_id) => {
                 if let Some(vd) = self
                     .standalone_virtual_displays
                     .lock()
@@ -652,33 +675,31 @@ impl SessionRegistry {
                 {
                     return format!("虚拟屏 · {}", vd.name);
                 }
+                format!("虚拟屏 #{vd_id}")
             }
-            return format!("虚拟屏 #{rest}");
-        }
-        if let Some(fp_lc) = id.strip_prefix("ipad:") {
-            if let Ok(map) = self.sessions.lock() {
-                if let Some((k, sess)) = map.iter().find(|(k, s)| {
-                    s.fingerprint
-                        .as_deref()
-                        .is_some_and(|fp| fp.eq_ignore_ascii_case(fp_lc))
-                        || s.handshake
+            ScreenTarget::Ipad(ref fp_lc) => {
+                if let Ok(map) = self.sessions.lock() {
+                    if let Some((k, sess)) = map.iter().find(|(k, s)| {
+                        s.fingerprint
+                            .as_deref()
+                            .is_some_and(|fp| fp.eq_ignore_ascii_case(fp_lc))
+                            || s.handshake
+                                .as_ref()
+                                .is_some_and(|h| h.name.trim().eq_ignore_ascii_case(fp_lc))
+                            || k.eq_ignore_ascii_case(fp_lc)
+                    }) {
+                        let name = sess
+                            .handshake
                             .as_ref()
-                            .is_some_and(|h| h.name.trim().eq_ignore_ascii_case(fp_lc))
-                        || k.eq_ignore_ascii_case(fp_lc)
-                }) {
-                    let name = sess
-                        .handshake
-                        .as_ref()
-                        .map(|h| h.name.trim())
-                        .filter(|n| !n.is_empty())
-                        .unwrap_or(k.as_str());
-                    return format!("iPad · {name}");
+                            .map(|h| h.name.trim())
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or(k.as_str());
+                        return format!("iPad · {name}");
+                    }
                 }
+                "iPad 扩展屏".to_string()
             }
-            return "iPad 扩展屏".to_string();
-        }
-        if let Some(did_str) = id.strip_prefix("display:") {
-            if let Ok(did) = did_str.parse::<u32>() {
+            ScreenTarget::Display(did) => {
                 if let Some((_, name, _, _, _, _)) = self
                     .backend
                     .list_additional_displays()
@@ -687,113 +708,103 @@ impl SessionRegistry {
                 {
                     return name;
                 }
+                format!("显示器 #{did}")
             }
-            return format!("显示器 #{did_str}");
-        }
-        if let Some(wid_str) = id.strip_prefix("window:") {
-            if let Ok(wid) = wid_str.parse::<u32>() {
+            ScreenTarget::Window(wid) => {
                 if let Some(win) = windows.and_then(|list| list.iter().find(|w| w.id == wid)) {
                     return win.display_label();
                 }
                 if let Some(win) = self.backend.find_shareable_window(wid) {
                     return win.display_label();
                 }
+                format!("窗口 #{wid}")
             }
-            return format!("窗口 #{wid_str}");
         }
-        id.to_string()
     }
 
     /// Validate a target screen ID for admin "浏览" popup creation and return `(canonical_id, label, width, height)`.
     pub fn resolve_browse_screen(&self, raw: &str) -> Result<(String, String, u32, u32)> {
-        let canonical = normalize_target_screen_id(Some(raw))
+        let parsed = ScreenTarget::parse(raw)
             .ok_or_else(|| anyhow!("无效的目标屏幕标识: {raw:?}"))?;
+        let canonical = parsed.to_string();
         let vs = self.video_settings();
-        if canonical == "main" {
-            let main_id = self.backend.main_display_id();
-            let (_, _, w, h) = self
-                .backend
-                .display_bounds(main_id)
-                .filter(|(_, _, w, h)| *w >= 320 && *h >= 240)
-                .unwrap_or((0, 0, vs.web_width.max(1280), vs.web_height.max(720)));
-            return Ok((canonical, "电脑主屏幕".to_string(), w, h));
-        }
-        if canonical == "independent" {
-            if !self.supports_independent_web_screen() {
-                return Err(anyhow!("当前平台或模式不支持独立网页副屏"));
+        match parsed {
+            ScreenTarget::Main => {
+                let main_id = self.backend.main_display_id();
+                let (_, _, w, h) = self
+                    .backend
+                    .display_bounds(main_id)
+                    .filter(|(_, _, w, h)| *w >= 320 && *h >= 240)
+                    .unwrap_or((0, 0, vs.web_width.max(1280), vs.web_height.max(720)));
+                Ok((canonical, "电脑主屏幕".to_string(), w, h))
             }
-            let (w, h) = self.resolve_web_dimensions(&vs);
-            return Ok((canonical, "独立网页副屏".to_string(), w, h));
-        }
-        if let Some(rest) = canonical.strip_prefix("vd:") {
-            let vd_id: u64 = rest
-                .parse()
-                .map_err(|_| anyhow!("无效的虚拟屏 ID: {raw:?}"))?;
-            let list = self.standalone_virtual_displays.lock().unwrap();
-            let vd = list
-                .iter()
-                .find(|v| v.id == vd_id)
-                .ok_or_else(|| anyhow!("虚拟屏 #{vd_id} 不存在或已销毁"))?;
-            return Ok((canonical, vd.name.clone(), vd.width, vd.height));
-        }
-        if let Some(fp_lc) = canonical.strip_prefix("ipad:") {
-            let map = self.sessions.lock().unwrap();
-            let sess = map
-                .values()
-                .find(|s| {
-                    s.capture.is_some()
-                        && (s
-                            .fingerprint
-                            .as_deref()
-                            .is_some_and(|fp| fp.eq_ignore_ascii_case(fp_lc))
-                            || s.handshake
-                                .as_ref()
-                                .is_some_and(|h| h.name.trim().eq_ignore_ascii_case(fp_lc)))
-                })
-                .ok_or_else(|| anyhow!("指定的 iPad 屏幕未在线"))?;
-            let name = sess
-                .handshake
-                .as_ref()
-                .map(|h| h.name.trim().to_string())
-                .filter(|n| !n.is_empty())
-                .unwrap_or_else(|| "iPad".to_string());
-            let (w, h) = sess
-                .capture
-                .as_ref()
-                .and_then(|c| c.actual_size.lock().ok().map(|g| *g))
-                .filter(|&(w, h)| w >= 320 && h >= 240)
-                .unwrap_or((1280, 960));
-            return Ok((canonical, name, w, h));
-        }
-        if let Some(rest) = canonical.strip_prefix("display:") {
-            let did: u32 = rest
-                .parse()
-                .map_err(|_| anyhow!("无效的显示器 ID: {raw:?}"))?;
-            let (_, _, w, h) = self
-                .backend
-                .display_bounds(did)
-                .ok_or_else(|| anyhow!("显示器 #{did} 不存在"))?;
-            return Ok((canonical, format!("显示器 #{did}"), w, h));
-        }
-        if let Some(rest) = canonical.strip_prefix("window:") {
-            if !self.backend.supports_window_capture() {
-                return Err(anyhow!("当前平台不支持单窗口共享（仅 macOS 支持）"));
+            ScreenTarget::Independent => {
+                if !self.supports_independent_web_screen() {
+                    return Err(anyhow!("当前平台或模式不支持独立网页副屏"));
+                }
+                let (w, h) = self.resolve_web_dimensions(&vs);
+                Ok((canonical, "独立网页副屏".to_string(), w, h))
             }
-            let wid: u32 = rest
-                .parse()
-                .map_err(|_| anyhow!("无效的窗口 ID: {raw:?}"))?;
-            let win = self
-                .backend
-                .find_shareable_window(wid)
-                .ok_or_else(|| anyhow!("窗口 #{wid} 不存在或已关闭"))?;
-            return Ok((
-                canonical,
-                win.display_label(),
-                win.width.max(128),
-                win.height.max(96),
-            ));
+            ScreenTarget::VirtualDisplay(vd_id) => {
+                let list = self.standalone_virtual_displays.lock().unwrap();
+                let vd = list
+                    .iter()
+                    .find(|v| v.id == vd_id)
+                    .ok_or_else(|| anyhow!("虚拟屏 #{vd_id} 不存在或已销毁"))?;
+                Ok((canonical, vd.name.clone(), vd.width, vd.height))
+            }
+            ScreenTarget::Ipad(ref fp_lc) => {
+                let map = self.sessions.lock().unwrap();
+                let sess = map
+                    .values()
+                    .find(|s| {
+                        s.capture.is_some()
+                            && (s
+                                .fingerprint
+                                .as_deref()
+                                .is_some_and(|fp| fp.eq_ignore_ascii_case(fp_lc))
+                                || s.handshake
+                                    .as_ref()
+                                    .is_some_and(|h| h.name.trim().eq_ignore_ascii_case(fp_lc)))
+                    })
+                    .ok_or_else(|| anyhow!("指定的 iPad 屏幕未在线"))?;
+                let name = sess
+                    .handshake
+                    .as_ref()
+                    .map(|h| h.name.trim().to_string())
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| "iPad".to_string());
+                let (w, h) = sess
+                    .capture
+                    .as_ref()
+                    .and_then(|c| c.actual_size.lock().ok().map(|g| *g))
+                    .filter(|&(w, h)| w >= 320 && h >= 240)
+                    .unwrap_or((1280, 960));
+                Ok((canonical, name, w, h))
+            }
+            ScreenTarget::Display(did) => {
+                let (_, _, w, h) = self
+                    .backend
+                    .display_bounds(did)
+                    .ok_or_else(|| anyhow!("显示器 #{did} 不存在"))?;
+                Ok((canonical, format!("显示器 #{did}"), w, h))
+            }
+            ScreenTarget::Window(wid) => {
+                if !self.backend.supports_window_capture() {
+                    return Err(anyhow!("当前平台不支持单窗口共享（仅 macOS 支持）"));
+                }
+                let win = self
+                    .backend
+                    .find_shareable_window(wid)
+                    .ok_or_else(|| anyhow!("窗口 #{wid} 不存在或已关闭"))?;
+                Ok((
+                    canonical,
+                    win.display_label(),
+                    win.width.max(128),
+                    win.height.max(96),
+                ))
+            }
         }
-        Err(anyhow!("不支持的屏幕标识: {raw:?}"))
     }
 
     pub fn list_web_viewers(&self) -> Vec<WebViewerSnapshot> {
@@ -1712,120 +1723,120 @@ impl SessionRegistry {
         let vs = self.video_settings();
         let fps = vs.web_fps.max(1);
         let web_edge = Self::effective_web_max_pixel_edge(&vs);
+        let parsed_target = ScreenTarget::parse(screen_id)
+            .ok_or_else(|| anyhow!("不支持自定义采集的目标屏幕: {screen_id}"))?;
         let (capture_mode, display_id, window_id, w, h, hidpi, client_name, display_serial) =
-            if screen_id == "main" {
-                let (rw, rh) = self.resolve_web_dimensions(&vs);
-                (
-                    CaptureMode::Main,
-                    0u32,
-                    0u32,
-                    rw,
-                    rh,
-                    1u32,
-                    "Web Main Display".to_string(),
-                    0u32,
-                )
-            } else if screen_id == "independent" {
-                if !self.supports_independent_web_screen() {
-                    return Err(anyhow!("当前平台或模式不支持独立网页副屏"));
+            match parsed_target {
+                ScreenTarget::Main => {
+                    let (rw, rh) = self.resolve_web_dimensions(&vs);
+                    (
+                        CaptureMode::Main,
+                        0u32,
+                        0u32,
+                        rw,
+                        rh,
+                        1u32,
+                        "Web Main Display".to_string(),
+                        0u32,
+                    )
                 }
-                let max_ext = self.max_extended_screens();
-                let auth_sessions = self
-                    .sessions
-                    .lock()
-                    .unwrap()
-                    .values()
-                    .filter(|s| s.authorized)
-                    .count();
-                if max_ext > 0 && (auth_sessions + 1) > max_ext {
-                    return Err(anyhow!(
-                        "扩展屏数量已达上限（{max_ext}，当前已有 {auth_sessions} 块设备扩展屏）"
-                    ));
+                ScreenTarget::Independent => {
+                    if !self.supports_independent_web_screen() {
+                        return Err(anyhow!("当前平台或模式不支持独立网页副屏"));
+                    }
+                    let max_ext = self.max_extended_screens();
+                    let auth_sessions = self
+                        .sessions
+                        .lock()
+                        .unwrap()
+                        .values()
+                        .filter(|s| s.authorized)
+                        .count();
+                    if max_ext > 0 && (auth_sessions + 1) > max_ext {
+                        return Err(anyhow!(
+                            "扩展屏数量已达上限（{max_ext}，当前已有 {auth_sessions} 块设备扩展屏）"
+                        ));
+                    }
+                    let (rw, rh) = self.resolve_web_dimensions(&vs);
+                    let eff_hidpi = if self.backend.supports_hidpi() {
+                        vs.web_hidpi.max(1)
+                    } else {
+                        1
+                    };
+                    (
+                        CaptureMode::Extend,
+                        self.config.display_id,
+                        0u32,
+                        rw,
+                        rh,
+                        eff_hidpi,
+                        "Web Viewer Independent".to_string(),
+                        stable_display_serial("idis-web-custom-independent"),
+                    )
                 }
-                let (rw, rh) = self.resolve_web_dimensions(&vs);
-                let eff_hidpi = if self.backend.supports_hidpi() {
-                    vs.web_hidpi.max(1)
-                } else {
-                    1
-                };
-                (
-                    CaptureMode::Extend,
-                    self.config.display_id,
-                    0u32,
-                    rw,
-                    rh,
-                    eff_hidpi,
-                    "Web Viewer Independent".to_string(),
-                    stable_display_serial("idis-web-custom-independent"),
-                )
-            } else if let Some(rest) = screen_id.strip_prefix("vd:") {
-                let vd_id: u64 = rest
-                    .parse()
-                    .map_err(|_| anyhow!("无效的虚拟屏标识: {screen_id}"))?;
-                let (did, vw, vh, vname) = {
-                    let list = self.standalone_virtual_displays.lock().unwrap();
-                    let vd = list
-                        .iter()
-                        .find(|v| v.id == vd_id)
-                        .ok_or_else(|| anyhow!("虚拟屏 #{vd_id} 不存在或已销毁"))?;
-                    (vd.display_id, vd.width, vd.height, vd.name.clone())
-                };
-                (
-                    CaptureMode::Mirror,
-                    did,
-                    0u32,
-                    vw,
-                    vh,
-                    1u32,
-                    format!("Web Virtual ({vname})"),
-                    0u32,
-                )
-            } else if let Some(rest) = screen_id.strip_prefix("display:") {
-                let did: u32 = rest
-                    .parse()
-                    .map_err(|_| anyhow!("无效的显示器标识: {screen_id}"))?;
-                let (_, _, dw, dh) = self
-                    .backend
-                    .display_bounds(did)
-                    .ok_or_else(|| anyhow!("显示器 #{did} 不存在"))?;
-                (
-                    CaptureMode::Mirror,
-                    did,
-                    0u32,
-                    dw.max(320),
-                    dh.max(240),
-                    1u32,
-                    format!("Web Display #{did}"),
-                    0u32,
-                )
-            } else if let Some(rest) = screen_id.strip_prefix("window:") {
-                if !self.backend.supports_window_capture() {
-                    return Err(anyhow!("当前平台不支持单窗口共享（仅 macOS 支持）"));
+                ScreenTarget::VirtualDisplay(vd_id) => {
+                    let (did, vw, vh, vname) = {
+                        let list = self.standalone_virtual_displays.lock().unwrap();
+                        let vd = list
+                            .iter()
+                            .find(|v| v.id == vd_id)
+                            .ok_or_else(|| anyhow!("虚拟屏 #{vd_id} 不存在或已销毁"))?;
+                        (vd.display_id, vd.width, vd.height, vd.name.clone())
+                    };
+                    (
+                        CaptureMode::Mirror,
+                        did,
+                        0u32,
+                        vw,
+                        vh,
+                        1u32,
+                        format!("Web Virtual ({vname})"),
+                        0u32,
+                    )
                 }
-                let wid: u32 = rest
-                    .parse()
-                    .map_err(|_| anyhow!("无效的窗口标识: {screen_id}"))?;
-                let win = self
-                    .backend
-                    .find_shareable_window(wid)
-                    .ok_or_else(|| anyhow!("窗口 #{wid} 不存在或已关闭"))?;
-                let eff_hidpi = if self.backend.supports_hidpi() {
-                    vs.web_hidpi.max(1)
-                } else {
-                    1
-                };
-                (
-                    CaptureMode::Mirror,
-                    0u32,
-                    wid,
-                    win.width.max(128),
-                    win.height.max(96),
-                    eff_hidpi,
-                    win.display_label(),
-                    0u32,
-                )
-            } else {
-                return Err(anyhow!("不支持自定义采集的目标屏幕: {screen_id}"));
+                ScreenTarget::Display(did) => {
+                    let (_, _, dw, dh) = self
+                        .backend
+                        .display_bounds(did)
+                        .ok_or_else(|| anyhow!("显示器 #{did} 不存在"))?;
+                    (
+                        CaptureMode::Mirror,
+                        did,
+                        0u32,
+                        dw.max(320),
+                        dh.max(240),
+                        1u32,
+                        format!("Web Display #{did}"),
+                        0u32,
+                    )
+                }
+                ScreenTarget::Window(wid) => {
+                    if !self.backend.supports_window_capture() {
+                        return Err(anyhow!("当前平台不支持单窗口共享（仅 macOS 支持）"));
+                    }
+                    let win = self
+                        .backend
+                        .find_shareable_window(wid)
+                        .ok_or_else(|| anyhow!("窗口 #{wid} 不存在或已关闭"))?;
+                    let eff_hidpi = if self.backend.supports_hidpi() {
+                        vs.web_hidpi.max(1)
+                    } else {
+                        1
+                    };
+                    (
+                        CaptureMode::Mirror,
+                        0u32,
+                        wid,
+                        win.width.max(128),
+                        win.height.max(96),
+                        eff_hidpi,
+                        win.display_label(),
+                        0u32,
+                    )
+                }
+                ScreenTarget::Ipad(_) => {
+                    return Err(anyhow!("不支持自定义采集的目标屏幕: {screen_id}"));
+                }
             };
 
         info!(

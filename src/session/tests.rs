@@ -3711,3 +3711,49 @@ use std::time::Duration;
         reg.close_all();
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn screen_target_roundtrip_and_ipad_aliases_are_canonical_lowercase() {
+        assert_eq!(ScreenTarget::parse(""), None);
+        assert_eq!(ScreenTarget::parse("default"), None);
+        assert_eq!(ScreenTarget::parse("AUTO"), None);
+        assert_eq!(ScreenTarget::parse("MAIN"), Some(ScreenTarget::Main));
+        assert_eq!(
+            ScreenTarget::parse("web:independent"),
+            Some(ScreenTarget::Independent)
+        );
+        assert_eq!(
+            ScreenTarget::parse("virtual:42"),
+            Some(ScreenTarget::VirtualDisplay(42))
+        );
+        assert_eq!(ScreenTarget::parse("vd:0"), None);
+        assert_eq!(
+            ScreenTarget::parse("display:3"),
+            Some(ScreenTarget::Display(3))
+        );
+        let win = ScreenTarget::parse("window:777").unwrap();
+        assert_eq!(win, ScreenTarget::Window(777));
+        assert!(win.is_window());
+        assert_eq!(win.to_string(), "window:777");
+        assert_eq!(ScreenTarget::parse("window:0"), None);
+
+        let ipad = ScreenTarget::parse("ipad:My-iPad-PRO").unwrap();
+        assert_eq!(ipad, ScreenTarget::Ipad("my-ipad-pro".to_string()));
+        assert_eq!(ipad.to_string(), "ipad:my-ipad-pro");
+
+        let aliases = ClientSession::build_ipad_aliases(
+            "USB:12",
+            Some("FP:ABCD"),
+            Some("  My iPad  "),
+        );
+        assert_eq!(
+            aliases,
+            vec![
+                "ipad:usb:12".to_string(),
+                "ipad:fp:abcd".to_string(),
+                "ipad:my ipad".to_string(),
+            ]
+        );
+        let dedup = ClientSession::build_ipad_aliases("My iPad", None, Some("my ipad"));
+        assert_eq!(dedup, vec!["ipad:my ipad".to_string()]);
+    }

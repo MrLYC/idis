@@ -1412,18 +1412,7 @@ impl SessionRegistry {
                 self.record_wifi_activity();
             }
             info!("[{key}] Closing session");
-            let mut mirror_aliases = vec![format!("ipad:{key}")];
-            if let Some(ref fp) = sess.fingerprint {
-                if !fp.is_empty() {
-                    mirror_aliases.push(format!("ipad:{fp}"));
-                }
-            }
-            if let Some(ref h) = sess.handshake {
-                let n = h.name.trim();
-                if !n.is_empty() {
-                    mirror_aliases.push(format!("ipad:{n}"));
-                }
-            }
+            let mirror_aliases = sess.ipad_aliases(key);
             self.reset_ipad_sessions_targeting(&mirror_aliases);
             self.notify_cancel_pending(Some(sid), Some(key));
             // Close sockets and join capture threads FIRST so any blocked writer unblocks and

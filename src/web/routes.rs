@@ -1939,11 +1939,22 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
     let trust_ttl_secs = state.registry.trust_ttl_secs();
     let mut connected_fp_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
+    let mut connected_fp_started: std::collections::HashMap<String, u64> =
+        std::collections::HashMap::new();
     for s in &sessions {
+        if !s.authorized {
+            continue;
+        }
         if let Some(ref fp) = s.fingerprint {
             let norm = fp.trim().to_ascii_lowercase();
             if !norm.is_empty() {
-                *connected_fp_counts.entry(norm).or_insert(0) += 1;
+                *connected_fp_counts.entry(norm.clone()).or_insert(0) += 1;
+                if s.connected_at_unix > 0 {
+                    connected_fp_started
+                        .entry(norm)
+                        .and_modify(|t| *t = (*t).max(s.connected_at_unix))
+                        .or_insert(s.connected_at_unix);
+                }
             }
         }
     }
@@ -1952,15 +1963,17 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
             if let Some(ref fp) = v.fingerprint {
                 let norm = fp.trim().to_ascii_lowercase();
                 if !norm.is_empty() {
-                    *connected_fp_counts.entry(norm).or_insert(0) += 1;
+                    *connected_fp_counts.entry(norm.clone()).or_insert(0) += 1;
+                    if v.connected_at_unix > 0 {
+                        connected_fp_started
+                            .entry(norm)
+                            .and_modify(|t| *t = (*t).max(v.connected_at_unix))
+                            .or_insert(v.connected_at_unix);
+                    }
                 }
             }
         }
     }
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
     let mut trusted_devices_items: Vec<(bool, u64, serde_json::Value)> = state
         .registry
         .trust_store()
@@ -1972,7 +1985,10 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
             let active_connections = connected_fp_counts.get(&fp_key).copied().unwrap_or(0);
             let connected = active_connections > 0;
             let last_connected_at = if connected {
-                now_unix.max(d.last_active_at())
+                connected_fp_started
+                    .get(&fp_key)
+                    .copied()
+                    .unwrap_or_else(|| d.last_active_at())
             } else {
                 d.last_active_at()
             };

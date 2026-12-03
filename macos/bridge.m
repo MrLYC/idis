@@ -3184,10 +3184,6 @@ static void id_unregister_active_virtual_controller(IDCaptureController *ctrl);
         dispatch_source_cancel(self.refineTimer);
         self.refineTimer = nil;
     }
-    if (self.windowResizeTimer) {
-        dispatch_source_cancel(self.windowResizeTimer);
-        self.windowResizeTimer = nil;
-    }
 
     // Serialize teardown on lifecycleQueue BEFORE closing _powerPort so any in-flight power
     // callback completes cleanly and calls IOAllowPowerChange on a valid port.
@@ -3204,13 +3200,22 @@ static void id_unregister_active_virtual_controller(IDCaptureController *ctrl);
         _powerPort = 0;
     }
 
-    // Drain self.queue and invalidate both VideoToolbox sessions BEFORE clearing callbackCtx
-    // so Rust can safely free `tx_box` with zero UAF risk.
+    // Drain self.queue, cancel windowResizeTimer strictly on self.queue (where sample/timer
+    // handlers mutate it), and invalidate both VideoToolbox sessions BEFORE clearing callbackCtx
+    // so Rust can safely free `tx_box` with zero UAF or timer over-release risk.
     if (self.queue) {
         dispatch_sync(self.queue, ^{
+            if (self.windowResizeTimer) {
+                dispatch_source_cancel(self.windowResizeTimer);
+                self.windowResizeTimer = nil;
+            }
             [self destroyEncoders];
         });
     } else {
+        if (self.windowResizeTimer) {
+            dispatch_source_cancel(self.windowResizeTimer);
+            self.windowResizeTimer = nil;
+        }
         [self destroyEncoders];
     }
 

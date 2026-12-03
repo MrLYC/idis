@@ -433,6 +433,7 @@ pub(super) struct WebSubscriberEntry {
     pub(super) target_screen: Option<String>,
     pub(super) screen_epoch: Arc<AtomicU64>,
     pub(super) connected_at: Instant,
+    pub(super) connected_at_unix: u64,
     pub(super) visible: Arc<AtomicBool>,
     pub(super) tx: FrameSender,
     pub(super) unblock_io: Option<Arc<dyn Fn() + Send + Sync>>,

@@ -1470,6 +1470,7 @@ console.log('PASS [2/6]: viewer.html approval, 4001 non-reconnect, QuotaExceeded
     builtin_presets: [],
     logs: [],
   };
+  const pushWindowRequests = [];
   const envPerm = createDomEnv(adminHtml, {
     fetchImpl: async (url, opts) => {
       if (url === '/api/auth/status') {
@@ -1481,6 +1482,10 @@ console.log('PASS [2/6]: viewer.html approval, 4001 non-reconnect, QuotaExceeded
       if (url === '/api/admin/permissions/request') {
         permRequests.push(JSON.parse(opts.body));
         return { ok: true, status: 200, json: async () => ({ ok: true, message: '已在主机上打开系统设置' }) };
+      }
+      if (url === '/api/admin/viewers/screen') {
+        pushWindowRequests.push(JSON.parse(opts.body));
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
       }
       return { ok: true, status: 200, json: async () => ({ ok: true }) };
     },
@@ -1634,7 +1639,8 @@ console.log('PASS [2/6]: viewer.html approval, 4001 non-reconnect, QuotaExceeded
     'toggle_auto_screenshot slot must reflect unchecked use_ipad_screen=false'
   );
 
-  // macOS single-window share UI: .win-chip.selected highlight + aria-pressed + poll preservation + view-only viewer badge
+  // macOS single-window share UI: NEVER auto-select list[0], .win-chip.selected highlight + aria-pressed,
+  // poll preservation, closed-window clear (privacy guard), push confirmation dialog & view-only viewer badge
   permStatePayload.host.supports_window_capture = true;
   permStatePayload.windows = [
     { id: 777, app: 'Safari', title: 'Docs', width: 800, height: 600, on_screen: true },
@@ -1651,10 +1657,14 @@ console.log('PASS [2/6]: viewer.html approval, 4001 non-reconnect, QuotaExceeded
   );
   const winChipsInitial = envPerm.elements.get('shareWindowChips').innerHTML;
   assert.ok(
-    winChipsInitial.includes('class="win-chip selected" aria-pressed="true" data-win-id="777"')
+    !winChipsInitial.includes('class="win-chip selected"')
+      && winChipsInitial.includes('class="win-chip " aria-pressed="false" data-win-id="777"')
       && winChipsInitial.includes('class="win-chip " aria-pressed="false" data-win-id="778"'),
-    `shareWindowChips must highlight default first window with .selected + aria-pressed (got: ${winChipsInitial})`
+    `shareWindowChips must NOT silently auto-select list[0] before user clicks (got: ${winChipsInitial})`
   );
+  assert.equal(envPerm.elements.get('btnBrowseWindow').disabled, true, 'browse button must stay disabled until user selects a window');
+  assert.equal(envPerm.elements.get('btnPushWindowToViewers').disabled, true, 'push button must stay disabled until user selects a window');
+
   envPerm.ctx.selectShareWindow(778);
   const winChipsAfterClick = envPerm.elements.get('shareWindowChips').innerHTML;
   assert.ok(
@@ -1662,12 +1672,82 @@ console.log('PASS [2/6]: viewer.html approval, 4001 non-reconnect, QuotaExceeded
       && !winChipsAfterClick.includes('class="win-chip selected" aria-pressed="true" data-win-id="777"'),
     `selectShareWindow(778) must move .selected + aria-pressed highlight to window 778 (got: ${winChipsAfterClick})`
   );
+  assert.equal(envPerm.elements.get('btnBrowseWindow').disabled, false, 'browse button must enable once a window is selected');
+  assert.equal(envPerm.elements.get('btnPushWindowToViewers').disabled, false, 'push button must enable once a window is selected');
+
   await envPerm.ctx.refreshAdmin();
   const winChipsAfterPoll = envPerm.elements.get('shareWindowChips').innerHTML;
   assert.ok(
     winChipsAfterPoll.includes('class="win-chip selected" aria-pressed="true" data-win-id="778"'),
     'background refreshAdmin poll must preserve selected .win-chip highlight on window 778'
   );
+
+  // Privacy regression (A1): if the selected window closes between polls, NEVER auto-switch to list[0]
+  permStatePayload.windows = [
+    { id: 999, app: '1Password', title: 'Vault', width: 640, height: 480, on_screen: true },
+    { id: 777, app: 'Safari', title: 'Docs', width: 800, height: 600, on_screen: true },
+  ];
+  await envPerm.ctx.refreshAdmin();
+  const winChipsAfterClose = envPerm.elements.get('shareWindowChips').innerHTML;
+  assert.ok(
+    !winChipsAfterClose.includes('class="win-chip selected"'),
+    `closing selected window 778 MUST clear selection and NEVER auto-select 1Password (999): ${winChipsAfterClose}`
+  );
+  assert.ok(
+    envPerm.elements.get('selectedWindowPreview').textContent.includes('所选窗口已关闭'),
+    'closing selected window must inform user in selectedWindowPreview'
+  );
+  assert.equal(envPerm.elements.get('btnPushWindowToViewers').disabled, true, 'push button must disable when selected window closes');
+
+  // Push confirmation dialog (A1): cancel must send 0 requests; confirm must name the window and POST
+  envPerm.ctx.selectShareWindow(777);
+  const confirmPrompts = [];
+  envPerm.ctx.window.confirm = (msg) => { confirmPrompts.push(msg); return false; };
+  pushWindowRequests.length = 0;
+  await envPerm.ctx.assignSelectedWindowToViewers();
+  assert.equal(confirmPrompts.length, 1, 'assignSelectedWindowToViewers must prompt confirmation');
+  assert.ok(confirmPrompts[0].includes('Safari'), `confirm dialog must name target window (got: ${confirmPrompts[0]})`);
+  assert.equal(pushWindowRequests.length, 0, 'cancelling confirm dialog must NOT push window to viewers');
+  envPerm.ctx.window.confirm = (msg) => { confirmPrompts.push(msg); return true; };
+  await envPerm.ctx.assignSelectedWindowToViewers();
+  assert.equal(pushWindowRequests.length, 1, 'confirming dialog must POST /api/admin/viewers/screen');
+  assert.deepEqual(pushWindowRequests[0], { id: 42, screen_id: 'window:777' });
+
+  // Trusted-devices polling anti-flicker regression (A3): online device timestamp ticks must NOT rebuild #trustedBody every 2s
+  permStatePayload.trusted_devices = [
+    {
+      fingerprint: 'fp-online-1',
+      name: 'My Mac Browser',
+      model: 'Web Browser',
+      connected: true,
+      active_connections: 1,
+      last_connected_at: 1700000100,
+      last_seen_at: 1700000100,
+      trusted_at: 1699990000,
+      expires_at: 1700086500,
+      is_web: true,
+      auto_web_control: false,
+    },
+  ];
+  await envPerm.ctx.refreshAdmin();
+  const trustedBodyEl = envPerm.elements.get('trustedBody');
+  const trustedHtmlBefore = trustedBodyEl.innerHTML;
+  let trustedHtmlWrites = 0;
+  let trustedHtmlBacking = trustedHtmlBefore;
+  Object.defineProperty(trustedBodyEl, 'innerHTML', {
+    configurable: true,
+    get() { return trustedHtmlBacking; },
+    set(v) { trustedHtmlWrites += 1; trustedHtmlBacking = String(v); },
+  });
+  permStatePayload.trusted_devices[0].last_connected_at = 1700000102;
+  permStatePayload.trusted_devices[0].last_seen_at = 1700000102;
+  await envPerm.ctx.refreshAdmin();
+  assert.equal(
+    trustedHtmlWrites,
+    0,
+    'A3 regression: polling while a trusted device is online must NOT rebuild #trustedBody every 2s'
+  );
+
   const viewersWindowHtml = envPerm.elements.get('viewersBody').innerHTML;
   assert.ok(
     viewersWindowHtml.includes('单窗仅观看')
@@ -2056,6 +2136,16 @@ console.log('PASS [4/6]: admin.html CLI builder & continuous screenshot chip syn
   ]) {
     assert.ok(bridgeSrc.includes(sym), `macos/bridge.m missing required single-window capture symbol: ${sym}`);
   }
+  // A2 guardrail: windowResizeTimer MUST be cancelled inside dispatch_sync(self.queue, ...) in -stop
+  // (never unlocked on the caller thread before self.queue is drained).
+  const captureStopMatch = bridgeSrc.match(/id_unregister_active_virtual_controller\(IDCaptureController \*ctrl\);\s*- \(void\)stop \{[\s\S]*?dispatch_sync\(self\.queue, \^\{[\s\S]*?\[self destroyEncoders\];[\s\S]*?\}\);/);
+  assert.ok(captureStopMatch, 'IDCaptureController -stop with dispatch_sync(self.queue) teardown must exist');
+  const captureStopCode = captureStopMatch[0].replace(/\/\/[^\n]*/g, '');
+  const [beforeQueueDrain, queueDrainBlock] = captureStopCode.split('dispatch_sync(self.queue, ^{');
+  assert.ok(
+    !beforeQueueDrain.includes('windowResizeTimer') && queueDrainBlock.includes('dispatch_source_cancel(self.windowResizeTimer)'),
+    'A2 regression: windowResizeTimer must ONLY be cancelled inside dispatch_sync(self.queue) in -stop to prevent cross-thread over-release'
+  );
 }
 console.log('PASS [5/6]: macos/bridge.m static Objective-C selector & main RunLoop anti-freeze guardrails verified');
 

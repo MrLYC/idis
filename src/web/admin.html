@@ -2533,8 +2533,8 @@ async function refreshAdmin() {
     d.settings.trust_ttl_hours,
     d.trusted_devices.map(t => [
       t.fingerprint, t.name, t.model, !!t.connected, Number(t.active_connections || 0),
-      Number(t.last_connected_at || t.last_seen_at || t.trusted_at || 0),
-      t.expires_at, t.last_seen_at,
+      t.connected ? 0 : Number(t.last_connected_at || t.last_seen_at || t.trusted_at || 0),
+      t.expires_at, t.connected ? 0 : t.last_seen_at,
       !!(t.is_web ?? (String(t.model || '').toLowerCase() === 'web browser')),
       !!t.auto_web_control,
       t.width, t.height, t.fps, t.bitrate_mbps, t.hidpi, t.max_pixel_edge, t.adaptive_quality,
@@ -4829,6 +4829,7 @@ let selectedShareWindowId = 0;
 let lastShareWindows = [];
 let lastShareWindowsSig = '';
 let lastOnlineNonPreviewViewerIds = [];
+let shareWindowClosedNotice = false;
 
 function renderShareableWindows(d) {
   const card = document.getElementById('windowShareCard');
@@ -4837,6 +4838,7 @@ function renderShareableWindows(d) {
   const previewEl = document.getElementById('selectedWindowPreview');
   const browseBtn = document.getElementById('btnBrowseWindow');
   const pushBtn = document.getElementById('btnPushWindowToViewers');
+  const msgEl = document.getElementById('windowShareMsg');
   if (!card || !chipsEl) return;
 
   const supported = !!(d && d.host && d.host.supports_window_capture);
@@ -4852,11 +4854,16 @@ function renderShareableWindows(d) {
   lastShareWindows = list;
   if (badgeEl) badgeEl.textContent = `${list.length} 个窗口`;
 
+  // Never auto-select list[0] when nothing is selected or when the selected window disappears:
+  // auto-switching could silently target a sensitive window (e.g. password manager / chat)
+  // right before the admin clicks "推送给在线网页观众".
   if (selectedShareWindowId && !list.some(w => Number(w.id) === selectedShareWindowId)) {
     selectedShareWindowId = 0;
-  }
-  if (!selectedShareWindowId && list.length > 0) {
-    selectedShareWindowId = Number(list[0].id);
+    shareWindowClosedNotice = true;
+    if (msgEl) {
+      msgEl.className = 'msg warn';
+      msgEl.textContent = '所选窗口已关闭，已取消选中，请重新点选要共享的窗口。';
+    }
   }
 
   const sig = JSON.stringify([
@@ -4886,7 +4893,7 @@ function renderShareableWindows(d) {
   if (previewEl) {
     previewEl.textContent = selWin
       ? `已选：${formatWindowOptionLabel(selWin)} · 仅观看`
-      : '请点选上方窗口';
+      : (shareWindowClosedNotice ? '所选窗口已关闭，请重新点选上方窗口' : '请点选上方窗口');
   }
   if (browseBtn) browseBtn.disabled = !selWin;
   if (pushBtn) {
@@ -4899,6 +4906,7 @@ function renderShareableWindows(d) {
 
 function selectShareWindow(winId) {
   selectedShareWindowId = Number(winId) || 0;
+  shareWindowClosedNotice = false;
   lastShareWindowsSig = '';
   renderShareableWindows({
     host: { supports_window_capture: true },
@@ -4952,6 +4960,12 @@ async function assignSelectedWindowToViewers() {
   if (!lastOnlineNonPreviewViewerIds.length) {
     showToast('当前没有在线网页观众', 'warn');
     return;
+  }
+  const winLabel = formatWindowOptionLabel(selWin);
+  const viewerCount = lastOnlineNonPreviewViewerIds.length;
+  if (typeof window.confirm === 'function') {
+    const ok = window.confirm(`确认将窗口「${winLabel}」推送给当前 ${viewerCount} 位在线网页观众（仅观看模式）吗？`);
+    if (!ok) return;
   }
   const sid = `window:${selWin.id}`;
   let okCount = 0;

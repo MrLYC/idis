@@ -333,6 +333,7 @@ impl Drop for MacBonjourHandle {
 struct MacCaptureHandle {
     ptr: *mut c_void,
     tx_box: *mut FrameSender,
+    is_window_capture: bool,
 }
 
 unsafe impl Send for MacCaptureHandle {}
@@ -489,7 +490,7 @@ impl CaptureHandle for MacCaptureHandle {
     }
 
     fn inject_input(&self, event: &InputEvent) -> Result<()> {
-        if self.ptr.is_null() {
+        if self.ptr.is_null() || self.is_window_capture {
             return Ok(());
         }
         static WARNED_NO_AX: std::sync::atomic::AtomicBool =
@@ -564,7 +565,7 @@ impl CaptureHandle for MacCaptureHandle {
     }
 
     fn move_cursor_to_display(&self) -> Result<()> {
-        if self.ptr.is_null() || !is_accessibility_trusted() {
+        if self.ptr.is_null() || self.is_window_capture || !is_accessibility_trusted() {
             return Ok(());
         }
         unsafe { id_macos_move_cursor_to_display(self.ptr) };
@@ -949,6 +950,13 @@ impl DisplayBackend for MacOsBackend {
                 "启动 macOS 屏幕采集失败（虚拟屏或 ScreenCaptureKit 尚未就绪，请稍后重试或重新连接）"
             ));
         }
-        Ok((Box::new(MacCaptureHandle { ptr, tx_box }), rx))
+        Ok((
+            Box::new(MacCaptureHandle {
+                ptr,
+                tx_box,
+                is_window_capture: params.window_id != 0,
+            }),
+            rx,
+        ))
     }
 }

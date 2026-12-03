@@ -7317,6 +7317,7 @@ fn macos_single_window_share_view_only_and_browse_e2e() {
 
     let mut cfg = test_config();
     cfg.wifi = false;
+    cfg.auto_accept = false;
     cfg.max_web_viewers = 2;
     cfg.web_screen_mode = Some(idis::config::WebScreenMode::Main);
     cfg.web_require_approval = false;
@@ -7518,6 +7519,102 @@ fn macos_single_window_share_view_only_and_browse_e2e() {
     assert_eq!(v_after["can_control"], false);
     assert!(!reg.is_web_viewer_controller(regular_id));
     assert!(!reg.is_web_viewer_auto_control_pinned(regular_id));
+
+    // 4) A3 + A9 regression:
+    //    - Trusted connected viewer must expose a stable session-start `last_connected_at` across polls (not ticking `now_unix`).
+    //    - Unapproved pending iPad session presenting a trusted fingerprint must NOT count as `connected: true`.
+    if let Some(viewer_fp) = v_after["fingerprint"].as_str() {
+        reg.trust_device_and_save(viewer_fp, "", "Chrome / macOS", "Web Browser")
+            .unwrap();
+        let (_, _, poll1) = http_call_full(addr, "GET", "/api/admin/state", None, None);
+        let p1: serde_json::Value = serde_json::from_str(&poll1).unwrap();
+        let td1 = p1["trusted_devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["fingerprint"] == viewer_fp)
+            .expect("trusted web viewer missing");
+        assert_eq!(td1["connected"], true);
+        assert_eq!(td1["active_connections"], 1);
+        let ts1 = td1["last_connected_at"].as_u64().unwrap();
+        assert!(ts1 > 0);
+        std::thread::sleep(Duration::from_millis(1100));
+        let (_, _, poll2) = http_call_full(addr, "GET", "/api/admin/state", None, None);
+        let p2: serde_json::Value = serde_json::from_str(&poll2).unwrap();
+        let td2 = p2["trusted_devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["fingerprint"] == viewer_fp)
+            .expect("trusted web viewer missing on second poll");
+        assert_eq!(
+            td2["last_connected_at"].as_u64().unwrap(),
+            ts1,
+            "A3 regression: online trusted device last_connected_at must remain stable (session start time) across polls"
+        );
+    }
+
+    // Register an unapproved pending iPad session BEFORE trusting its fingerprint -> stays unauthorized (`authorized == false`).
+    use idis::transport::FrameWriter;
+    struct PendingDummyWriter;
+    impl FrameWriter for PendingDummyWriter {
+        fn send_frame(&self, _payload: &[u8]) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn close(&self) {}
+    }
+    let (unblock_tx, unblock_rx) = std::sync::mpsc::channel::<()>();
+    let rx_lock = std::sync::Mutex::new(Some(unblock_rx));
+    reg.set_confirm_handler(Arc::new(move |_| {
+        if let Some(rx) = rx_lock.lock().unwrap().take() {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+        ConfirmDecision::Deny
+    }));
+    let pending_writer: Arc<dyn FrameWriter> = Arc::new(PendingDummyWriter);
+    let pending_sid = reg
+        .register_telemetry("192.168.9.77".to_string(), pending_writer, 5027, false)
+        .expect("pending iPad telemetry should register");
+    let reg_pending = reg.clone();
+    let pending_handle = std::thread::spawn(move || {
+        let _ = reg_pending.handle_telemetry_bytes_for_session(
+            "192.168.9.77",
+            Some(pending_sid),
+            &make_handshake_packet_custom("unapproved-uid-99", "Pending iPad", 1024, 768, "5"),
+        );
+    });
+    let mut pending_fp = None;
+    for _ in 0..50 {
+        if let Some(fp) = reg
+            .list_sessions()
+            .into_iter()
+            .find(|s| s.id == pending_sid)
+            .and_then(|s| s.fingerprint)
+        {
+            pending_fp = Some(fp);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let pending_fp = pending_fp.expect("pending session fingerprint");
+    assert!(!reg.is_authorized("192.168.9.77"));
+    reg.trust_device_and_save(&pending_fp, "unapproved-uid-99", "Pending iPad", "iPad")
+        .unwrap();
+    let (_, _, st3_body) = http_call_full(addr, "GET", "/api/admin/state", None, None);
+    let st3: serde_json::Value = serde_json::from_str(&st3_body).unwrap();
+    let pending_td = st3["trusted_devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["fingerprint"] == pending_fp)
+        .expect("trusted entry for pending iPad");
+    assert_eq!(
+        pending_td["connected"], false,
+        "A9 regression: unapproved pending iPad session must NOT mark trusted device as connected"
+    );
+    assert_eq!(pending_td["active_connections"], 0);
+    let _ = unblock_tx.send(());
+    let _ = pending_handle.join();
 
     drop(preview_ws);
     drop(viewer_ws);

@@ -521,6 +521,7 @@ impl SessionRegistry {
                             integer_scale: vs.integer_scale,
                             is_pixel_exact,
                             connected_secs: s.connected_at.elapsed().as_secs(),
+                            connected_at_unix: s.connected_at_unix,
                             idle_secs: s.last_activity.elapsed().as_secs(),
                             in_flight: s.flow.in_flight(),
                             max_in_flight: s.flow.max_in_flight(),
@@ -782,6 +783,7 @@ impl SessionRegistry {
                         s.fingerprint.clone(),
                         s.label.clone(),
                         s.connected_at.elapsed().as_secs(),
+                        s.connected_at_unix,
                         s.target_screen.clone(),
                         s.is_preview_only,
                     )
@@ -790,7 +792,16 @@ impl SessionRegistry {
         };
         raw.into_iter()
             .map(
-                |(id, peer, fingerprint, label, connected_secs, target_screen, is_preview_only)| {
+                |(
+                    id,
+                    peer,
+                    fingerprint,
+                    label,
+                    connected_secs,
+                    connected_at_unix,
+                    target_screen,
+                    is_preview_only,
+                )| {
                     let screen_label = self.describe_target_screen(target_screen.as_deref());
                     WebViewerSnapshot {
                         id,
@@ -798,6 +809,7 @@ impl SessionRegistry {
                         fingerprint,
                         label,
                         connected_secs,
+                        connected_at_unix,
                         target_screen,
                         screen_label,
                         can_control: ctrl_id != 0 && ctrl_id == id && !is_preview_only,
@@ -876,7 +888,7 @@ impl SessionRegistry {
         if self.is_host_lock_paused_web() || self.is_web_lock_disconnect_blocking() {
             return Err(anyhow!("主机已锁屏，无法授予网页主控权"));
         }
-        let target_waker = {
+        let (prev, target_waker, prev_waker) = {
             let subs = self.web_subscribers.lock().unwrap();
             let Some(entry) = subs.iter().find(|s| s.id == viewer_id) else {
                 return Err(anyhow!("网页观众 #{viewer_id} 不存在或已断开"));
@@ -887,17 +899,19 @@ impl SessionRegistry {
             if is_window_target_screen(entry.target_screen.as_deref()) {
                 return Err(anyhow!("单窗口共享仅支持观看，不支持授予主控权"));
             }
-            entry.tx.waker()
+            // Swap controller lease while holding `web_subscribers` lock so this cannot race
+            // with `set_web_viewer_target_screen` switching the viewer to a view-only `window:` target.
+            let prev = self.web_controller_id.swap(viewer_id, Ordering::AcqRel);
+            let prev_waker = if prev != 0 && prev != viewer_id {
+                subs.iter().find(|s| s.id == prev).map(|s| s.tx.waker())
+            } else {
+                None
+            };
+            (prev, entry.tx.waker(), prev_waker)
         };
 
-        let prev = self.web_controller_id.swap(viewer_id, Ordering::AcqRel);
         if prev != 0 && prev != viewer_id {
             self.release_web_controller_stuck_mouse();
-            let prev_waker = self
-                .web_subscribers
-                .lock()
-                .ok()
-                .and_then(|subs| subs.iter().find(|s| s.id == prev).map(|s| s.tx.waker()));
             if let Some(w) = prev_waker {
                 w.wake();
             }
@@ -1014,7 +1028,7 @@ impl SessionRegistry {
         {
             return Ok(false);
         }
-        let target_waker = {
+        let (prev, target_waker, prev_waker) = {
             let subs = self.web_subscribers.lock().unwrap();
             let Some(entry) = subs.iter().find(|s| {
                 s.id == viewer_id
@@ -1023,16 +1037,18 @@ impl SessionRegistry {
             }) else {
                 return Ok(false);
             };
-            entry.tx.waker()
+            // Swap controller lease while holding `web_subscribers` lock so this cannot race
+            // with `set_web_viewer_target_screen` switching the viewer to a view-only `window:` target.
+            let prev = self.web_controller_id.swap(viewer_id, Ordering::AcqRel);
+            let prev_waker = if prev != 0 && prev != viewer_id {
+                subs.iter().find(|s| s.id == prev).map(|s| s.tx.waker())
+            } else {
+                None
+            };
+            (prev, entry.tx.waker(), prev_waker)
         };
-        let prev = self.web_controller_id.swap(viewer_id, Ordering::AcqRel);
         if prev != 0 && prev != viewer_id {
             self.release_web_controller_stuck_mouse();
-            let prev_waker = self
-                .web_subscribers
-                .lock()
-                .ok()
-                .and_then(|subs| subs.iter().find(|s| s.id == prev).map(|s| s.tx.waker()));
             if let Some(w) = prev_waker {
                 w.wake();
             }
@@ -1054,7 +1070,10 @@ impl SessionRegistry {
         let sessions = self.sessions.lock().unwrap();
         let subs = self.web_subscribers.lock().unwrap();
         let entry = subs.iter().find(|s| s.id == viewer_id)?;
-        if entry.is_preview_only {
+        if entry.is_preview_only
+            || is_window_target_screen(entry.target_screen.as_deref())
+            || !self.is_web_viewer_controller(viewer_id)
+        {
             return None;
         }
         let pick_cap = |cap: &ActiveCapture| {
@@ -1308,28 +1327,34 @@ impl SessionRegistry {
         if let Some(ref tid) = target {
             let _ = self.resolve_browse_screen(tid)?;
         }
-        let (found, prev_target, waker) = {
+        let (found, prev_target, waker, revoked_ctrl) = {
             let mut subs = self.web_subscribers.lock().unwrap();
             if let Some(entry) = subs.iter_mut().find(|s| s.id == viewer_id) {
                 let prev = entry.target_screen.clone();
                 if prev == target {
                     return Ok(target);
                 }
+                // Atomically revoke remote control BEFORE updating `target_screen` (while holding
+                // `web_subscribers` lock) so there is zero TOCTOU window where control carries over
+                // onto a view-only `window:<wid>` or different screen.
+                let revoked_ctrl = self
+                    .web_controller_id
+                    .compare_exchange(viewer_id, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok();
                 entry.target_screen = target.clone();
                 entry.screen_epoch.fetch_add(1, Ordering::AcqRel);
                 entry.tx.clear_pending();
-                (true, prev, Some(entry.tx.waker()))
+                (true, prev, Some(entry.tx.waker()), revoked_ctrl)
             } else {
-                (false, None, None)
+                (false, None, None, false)
             }
         };
         if !found {
             return Err(anyhow!("网页观众 #{viewer_id} 不存在或已断开"));
         }
-        // Automatically revoke remote control whenever a viewer is reassigned to a different screen
-        // so control granted for Screen A never silently carries over to Screen B (e.g. main screen).
-        if self.is_web_viewer_controller(viewer_id) {
-            self.revoke_web_controller("target_screen_changed");
+        if revoked_ctrl {
+            self.release_web_controller_stuck_mouse();
+            info!("Web viewer #{viewer_id} remote control revoked (target_screen_changed)");
         }
         let start_res = if let Some(ref tid) = target {
             if !tid.starts_with("ipad:") {
@@ -2692,6 +2717,7 @@ impl SessionRegistry {
                 target_screen: target_screen.clone(),
                 screen_epoch: screen_epoch.clone(),
                 connected_at: Instant::now(),
+                connected_at_unix: super::unix_now_secs(),
                 visible: Arc::new(AtomicBool::new(true)),
                 tx,
                 unblock_io: None,

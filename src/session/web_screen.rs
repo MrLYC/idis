@@ -1368,6 +1368,14 @@ impl SessionRegistry {
         Ok(true)
     }
 
+    /// Returns the backing preview cookie token if `viewer_id` is an active preview-only viewer.
+    pub fn web_viewer_preview_session_tag(&self, viewer_id: u64) -> Option<String> {
+        let subs = self.web_subscribers.lock().unwrap();
+        subs.iter()
+            .find(|s| s.id == viewer_id && s.is_preview_only)
+            .and_then(|s| s.session_tag.clone())
+    }
+
     /// Reassign an active Web viewer to watch a specific screen (`None` = follow global default).
     pub fn set_web_viewer_target_screen(
         &self,
@@ -2129,7 +2137,6 @@ impl SessionRegistry {
             || self.web_lock_disconnecting.load(Ordering::Acquire)
             || self.is_host_lock_paused_web()
             || self.is_low_power()
-            || self.max_web_viewers() == 0
         {
             return Ok(());
         }
@@ -2141,7 +2148,10 @@ impl SessionRegistry {
             }
             let map = self.sessions.lock().unwrap();
             let subs = self.web_subscribers.lock().unwrap();
-            let has_default_subs = subs.iter().any(|s| s.target_screen.is_none());
+            let max_web = self.max_web_viewers();
+            let has_default_subs = subs
+                .iter()
+                .any(|s| s.target_screen.is_none() && (s.is_preview_only || max_web > 0));
             if !has_default_subs
                 || (screen_mode == WebScreenMode::FollowIpad
                     && map.values().any(|s| s.capture.is_some()))
@@ -2557,10 +2567,12 @@ impl SessionRegistry {
                 let auth_sessions = map.values().filter(|s| s.authorized).count();
                 max_ext == 0 || (auth_sessions + 1) <= max_ext
             };
+            let max_web = self.max_web_viewers();
             let still_needed = standalone_guard.is_none()
-                && subs.iter().any(|s| s.target_screen.is_none())
+                && subs
+                    .iter()
+                    .any(|s| s.target_screen.is_none() && (s.is_preview_only || max_web > 0))
                 && within_quota
-                && self.max_web_viewers() > 0
                 && !self.is_low_power()
                 && !self.is_web_lock_disconnect_blocking()
                 && !self.web_lock_disconnecting.load(Ordering::Acquire)

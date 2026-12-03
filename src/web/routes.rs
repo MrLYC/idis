@@ -120,7 +120,8 @@ struct SetViewerScreenReq {
 
 #[derive(Deserialize)]
 struct BrowseScreenReq {
-    screen_id: String,
+    #[serde(default)]
+    screen_id: Option<String>,
 }
 
 fn default_true_opt() -> bool {
@@ -338,12 +339,13 @@ pub(super) fn handle_connection(
         && is_safe_loopback_host(&req.headers, state.web_addr.port());
     let is_admin =
         scope == ListenerScope::Admin && (loopback_auto_admin || state.verify_admin_cookie(admin_cookie));
-    let preview_screen = if scope == ListenerScope::Viewer {
+    let preview_session = if scope == ListenerScope::Viewer {
         state.verify_preview_cookie(preview_cookie)
     } else {
         None
     };
-    let is_preview = preview_screen.is_some();
+    let is_preview = preview_session.is_some();
+    let preview_screen = preview_session.flatten();
     let is_viewer_cookie =
         scope == ListenerScope::Viewer && state.verify_viewer_cookie(viewer_cookie);
     let is_viewer = is_viewer_cookie || is_preview;
@@ -442,16 +444,17 @@ pub(super) fn handle_connection(
                             let is_popup = parse_query_param(req.query.as_deref(), "popup")
                                 .as_deref()
                                 == Some("1");
-                            let redirect_loc = if is_popup {
-                                format!(
+                            let redirect_loc = match (is_popup, bound_screen.as_deref()) {
+                                (true, Some(scr)) => format!(
                                     "Location: /view?popup=1&screen={}",
-                                    percent_encode_query_val(&bound_screen)
-                                )
-                            } else {
-                                format!(
+                                    percent_encode_query_val(scr)
+                                ),
+                                (true, None) => "Location: /view?popup=1".to_string(),
+                                (false, Some(scr)) => format!(
                                     "Location: /view?screen={}",
-                                    percent_encode_query_val(&bound_screen)
-                                )
+                                    percent_encode_query_val(scr)
+                                ),
+                                (false, None) => "Location: /view".to_string(),
                             };
                             let hdrs = vec![
                                 format!(
@@ -645,9 +648,9 @@ pub(super) fn handle_connection(
                 );
                 body["viewer_fingerprint"] = serde_json::json!(viewer_fp);
                 body["viewer_label"] = serde_json::json!(viewer_label);
-                if let Some(ref scr) = preview_screen {
+                if is_preview {
                     body["viewer_screen_label"] =
-                        serde_json::json!(state.registry.describe_target_screen(Some(scr)));
+                        serde_json::json!(state.registry.describe_target_screen(preview_screen.as_deref()));
                 }
                 body["supports_independent_web_screen"] =
                     serde_json::json!(state.registry.supports_independent_web_screen());
@@ -3045,11 +3048,15 @@ fn handle_admin_viewer_set_screen(
             &serde_json::json!({ "error": "invalid json" }),
         );
     };
+    let preview_tag = state.registry.web_viewer_preview_session_tag(payload.id);
     match state
         .registry
         .set_web_viewer_target_screen(payload.id, payload.screen_id.as_deref())
     {
         Ok(applied) => {
+            if let Some(ref tag) = preview_tag {
+                state.update_preview_session_screen(tag, applied.clone());
+            }
             info!(
                 "[web {peer}] Admin assigned viewer #{} target screen -> {:?}",
                 payload.id, applied
@@ -3141,19 +3148,35 @@ fn handle_admin_screens_browse(
             &serde_json::json!({ "error": "当前处于极简省电模式，无法开启网页副屏弹窗预览" }),
         );
     }
-    let (screen_id, screen_label, width, height) =
-        match state.registry.resolve_browse_screen(&payload.screen_id) {
-            Ok(v) => v,
-            Err(e) => {
-                return send_json(
-                    stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": format!("{e:#}") }),
-                );
+    let raw_screen = payload.screen_id.as_deref().map(str::trim).unwrap_or("");
+    let (screen_id_opt, screen_label, width, height) =
+        if raw_screen.is_empty() || raw_screen.eq_ignore_ascii_case("default") {
+            let snap = state.registry.web_screen_info();
+            let w = if snap.logical_width >= 320 {
+                snap.logical_width
+            } else {
+                snap.width.max(1280)
+            };
+            let h = if snap.logical_height >= 240 {
+                snap.logical_height
+            } else {
+                snap.height.max(720)
+            };
+            (None, state.registry.describe_target_screen(None), w, h)
+        } else {
+            match state.registry.resolve_browse_screen(raw_screen) {
+                Ok((sid, label, w, h)) => (Some(sid), label, w, h),
+                Err(e) => {
+                    return send_json(
+                        stream,
+                        "400 Bad Request",
+                        &[],
+                        &serde_json::json!({ "error": format!("{e:#}") }),
+                    );
+                }
             }
         };
-    let ticket = state.create_preview_ticket(&screen_id);
+    let ticket = state.create_preview_ticket(screen_id_opt.clone());
     state.sync_viewer_listener();
     let Some(vaddr) = state.viewer_addr() else {
         return send_json(
@@ -3163,13 +3186,17 @@ fn handle_admin_screens_browse(
             &serde_json::json!({ "error": "网页副屏监听端口启动失败" }),
         );
     };
-    let path = format!(
-        "/view?popup=1&screen={}&ticket={}",
-        percent_encode_query_val(&screen_id),
-        percent_encode_query_val(&ticket)
-    );
+    let path = match screen_id_opt.as_deref() {
+        Some(sid) => format!(
+            "/view?popup=1&screen={}&ticket={}",
+            percent_encode_query_val(sid),
+            percent_encode_query_val(&ticket)
+        ),
+        None => format!("/view?popup=1&ticket={}", percent_encode_query_val(&ticket)),
+    };
     info!(
-        "[web {peer}] Admin opened popup preview for screen {screen_id:?} ({screen_label}, {width}x{height}) on viewer port {}",
+        "[web {peer}] Admin opened popup preview for screen {:?} ({screen_label}, {width}x{height}) on viewer port {}",
+        screen_id_opt.as_deref().unwrap_or("default"),
         vaddr.port()
     );
     send_json(
@@ -3179,7 +3206,7 @@ fn handle_admin_screens_browse(
         &serde_json::json!({
             "ok": true,
             "viewer_port": vaddr.port(),
-            "screen_id": screen_id,
+            "screen_id": screen_id_opt,
             "screen_label": screen_label,
             "width": width,
             "height": height,

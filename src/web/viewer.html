@@ -569,6 +569,18 @@ async function api(url, opts = {}) {
   }
 }
 
+function syncViewerUrlTargetScreen(nextTarget) {
+  try {
+    if (typeof history === 'undefined' || typeof history.replaceState !== 'function') return;
+    const params = new URLSearchParams(location.search || '');
+    if (nextTarget) params.set('screen', nextTarget);
+    else params.delete('screen');
+    const qs = params.toString();
+    const basePath = location.pathname || '/view';
+    history.replaceState(null, '', qs ? `${basePath}?${qs}` : basePath);
+  } catch (_) {}
+}
+
 async function checkAuth() {
   const r = await api('/api/auth/status');
   if (r.networkError) {
@@ -587,7 +599,10 @@ async function checkAuth() {
     if (typeof authStatus.supports_independent_web_screen === 'boolean') {
       supportsWebIndependent = authStatus.supports_independent_web_screen;
     }
-    if (authStatus.viewer_target_screen && !currentTargetScreen) {
+    if (authStatus.viewer_is_preview && 'viewer_target_screen' in authStatus) {
+      currentTargetScreen = authStatus.viewer_target_screen || '';
+      syncViewerUrlTargetScreen(currentTargetScreen);
+    } else if (authStatus.viewer_target_screen && !currentTargetScreen) {
       currentTargetScreen = authStatus.viewer_target_screen;
     }
     if (authStatus.viewer_screen_label) {
@@ -1575,6 +1590,7 @@ function handleStreamMeta(meta, rawJson, fromP2p) {
       const nextTarget = meta.target_screen || '';
       if (nextTarget !== currentTargetScreen) {
         currentTargetScreen = nextTarget;
+        syncViewerUrlTargetScreen(nextTarget);
         updateControlUi();
       }
     }
@@ -1606,6 +1622,7 @@ function handleStreamMeta(meta, rawJson, fromP2p) {
       const nextTarget = meta.target_screen || '';
       if (nextTarget !== currentTargetScreen) {
         currentTargetScreen = nextTarget;
+        syncViewerUrlTargetScreen(nextTarget);
         updateControlUi();
         activeStreamNeedsFreshMs = true;
         mseAwaitingIdr = true;

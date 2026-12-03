@@ -7707,3 +7707,282 @@ fn macos_single_window_share_view_only_and_browse_e2e() {
     reg.close_all();
     web.stop();
 }
+
+#[test]
+fn preview_viewer_persists_default_screen_switch_when_max_viewers_zero_e2e() {
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+
+    fn http_call_full(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let body_str = body.unwrap_or("");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nConnection: close\r\n",
+            addr.port(),
+            addr.port()
+        );
+        if let Some(c) = cookie {
+            req.push_str(&format!("Cookie: {c}\r\n"));
+        }
+        if !body_str.is_empty() {
+            req.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                body_str.len()
+            ));
+        }
+        req.push_str("\r\n");
+        req.push_str(body_str);
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let (hdr, b) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let code = hdr
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        (code, hdr.to_string(), b.to_string())
+    }
+
+    fn extract_cookie(hdr: &str, name: &str) -> Option<String> {
+        let prefix = format!("{name}=");
+        for line in hdr.lines() {
+            if line.to_ascii_lowercase().starts_with("set-cookie:") {
+                let val = line.split_once(':')?.1.trim();
+                let first = val.split(';').next()?.trim();
+                if first.starts_with(&prefix) {
+                    return Some(first.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn ws_open_path(addr: SocketAddr, path: &str, cookie: &str) -> TcpStream {
+        let mut ws = TcpStream::connect(addr).unwrap();
+        ws.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nCookie: {cookie}\r\n\r\n",
+            addr.port(),
+            addr.port()
+        );
+        ws.write_all(req.as_bytes()).unwrap();
+        let mut hdr = Vec::new();
+        let mut b = [0u8; 1];
+        while !hdr.ends_with(b"\r\n\r\n") {
+            ws.read_exact(&mut b).unwrap();
+            hdr.push(b[0]);
+        }
+        let hs = String::from_utf8_lossy(&hdr);
+        assert!(hs.contains("101 Switching Protocols"), "WS upgrade failed: {hs}");
+        ws
+    }
+
+    fn ws_read(ws: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+        let mut h = [0u8; 2];
+        if ws.read_exact(&mut h).is_err() {
+            return None;
+        }
+        let op = h[0] & 0x0f;
+        let len7 = (h[1] & 0x7f) as usize;
+        let len = if len7 < 126 {
+            len7
+        } else if len7 == 126 {
+            let mut ext = [0u8; 2];
+            ws.read_exact(&mut ext).ok()?;
+            u16::from_be_bytes(ext) as usize
+        } else {
+            let mut ext = [0u8; 8];
+            ws.read_exact(&mut ext).ok()?;
+            u64::from_be_bytes(ext) as usize
+        };
+        let mut payload = vec![0u8; len];
+        ws.read_exact(&mut payload).ok()?;
+        Some((op, payload))
+    }
+
+    let mut cfg = test_config();
+    cfg.wifi = false;
+    cfg.auto_accept = false;
+    cfg.max_web_viewers = 0; // Secure default: external viewers disabled, admin preview still allowed!
+    cfg.web_screen_mode = Some(idis::config::WebScreenMode::Main);
+    cfg.web_require_approval = false;
+    cfg.port_idle_close_secs = 0;
+
+    let mock = Arc::new(MockBackend::new());
+    mock.shareable_windows
+        .lock()
+        .unwrap()
+        .push(idis::platform::ShareableWindowInfo {
+            id: 901,
+            app: "Terminal".to_string(),
+            title: "Shell".to_string(),
+            width: 800,
+            height: 600,
+            on_screen: true,
+        });
+    let reg = Arc::new(SessionRegistry::new(cfg, mock));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        None,
+        None,
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .unwrap();
+    let addr = SocketAddr::from(([127, 0, 0, 1], web.addr.port()));
+
+    // 1) Browse window:901 while max_web_viewers == 0 -> mints preview cookie bound to window:901
+    let (bc, _, bbody) = http_call_full(
+        addr,
+        "POST",
+        "/api/admin/screens/browse",
+        None,
+        Some(r#"{"screen_id":"window:901"}"#),
+    );
+    assert_eq!(bc, 200, "browse window:901 failed: {bbody}");
+    let bjson: serde_json::Value = serde_json::from_str(&bbody).unwrap();
+    let vport = bjson["viewer_port"].as_u64().unwrap() as u16;
+    let vpath = bjson["path"].as_str().unwrap();
+    let vaddr = SocketAddr::from(([127, 0, 0, 1], vport));
+    let (rc, rhdr, _) = http_call_full(vaddr, "GET", vpath, None, None);
+    assert_eq!(rc, 302);
+    let preview_cookie =
+        extract_cookie(&rhdr, "idis_preview").expect("preview cookie missing");
+
+    let mut preview_ws = ws_open_path(vaddr, "/ws/stream?screen=window%3A901", &preview_cookie);
+    let mut saw_win_init = false;
+    for _ in 0..20 {
+        if let Some((0x1, payload)) = ws_read(&mut preview_ws) {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                if v["type"] == "init" && v["target_screen"] == "window:901" {
+                    saw_win_init = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(saw_win_init, "preview viewer must initialize on window:901");
+
+    let (_, _, st_body) = http_call_full(addr, "GET", "/api/admin/state", None, None);
+    let st_json: serde_json::Value = serde_json::from_str(&st_body).unwrap();
+    let preview_id = st_json["web_viewers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["is_preview_only"] == true)
+        .expect("preview viewer missing")["id"]
+        .as_u64()
+        .unwrap();
+
+    // 2) Switch preview viewer to default screen (`screen_id: null`) even when max_web_viewers == 0.
+    //    Must succeed, start standalone default capture, and persist onto the backing preview cookie.
+    let (sc, _, sb) = http_call_full(
+        addr,
+        "POST",
+        "/api/admin/viewers/screen",
+        None,
+        Some(&format!(r#"{{"id":{preview_id},"screen_id":null}}"#)),
+    );
+    assert_eq!(sc, 200, "switching preview viewer to default failed: {sb}");
+    let sjson: serde_json::Value = serde_json::from_str(&sb).unwrap();
+    assert!(sjson["target_screen"].is_null());
+
+    // Auth status with the same preview cookie must now report `viewer_target_screen == null` (not window:901!)
+    let (ac, _, abody) = http_call_full(vaddr, "GET", "/api/auth/status", Some(&preview_cookie), None);
+    assert_eq!(ac, 200);
+    let ajson: serde_json::Value = serde_json::from_str(&abody).unwrap();
+    assert_eq!(ajson["viewer_is_preview"], true);
+    assert!(
+        ajson["viewer_target_screen"].is_null(),
+        "preview cookie must persist reassigned default screen across reloads: {abody}"
+    );
+
+    // Reconnecting WebSocket with the same preview cookie must stay on default (`target_screen: null`)
+    // and stream frames even though `max_web_viewers == 0`, NEVER snapping back to window:901!
+    drop(preview_ws);
+    std::thread::sleep(Duration::from_millis(60));
+    let mut preview_ws2 = ws_open_path(vaddr, "/ws/stream", &preview_cookie);
+    let mut got_default_init = false;
+    let mut got_default_bin = false;
+    for _ in 0..30 {
+        if let Some((op, payload)) = ws_read(&mut preview_ws2) {
+            if op == 0x1 {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                    if v["type"] == "init" {
+                        assert!(
+                            v["target_screen"].is_null(),
+                            "reconnected preview viewer must stay on default screen, not snap back: {v}"
+                        );
+                        got_default_init = true;
+                    }
+                }
+            } else if op == 0x2 && !payload.is_empty() {
+                got_default_bin = true;
+            }
+            if got_default_init && got_default_bin {
+                break;
+            }
+        }
+    }
+    assert!(
+        got_default_init && got_default_bin,
+        "reconnected preview viewer on default screen must receive init + frames even when max_web_viewers == 0"
+    );
+
+    // 3) Direct 1-click default screen browse (`screen_id: null`) works even when max_web_viewers == 0,
+    //    allowing Admin to preview what remote viewers see by default without first browsing another screen.
+    let (dc, _, dbody) = http_call_full(
+        addr,
+        "POST",
+        "/api/admin/screens/browse",
+        None,
+        Some(r#"{"screen_id":null}"#),
+    );
+    assert_eq!(dc, 200, "direct default screen browse failed: {dbody}");
+    let djson: serde_json::Value = serde_json::from_str(&dbody).unwrap();
+    assert!(djson["screen_id"].is_null());
+    let dpath = djson["path"].as_str().unwrap();
+    assert!(
+        dpath.starts_with("/view?popup=1&ticket="),
+        "default screen browse path should omit screen=: {dpath}"
+    );
+    let (drc, drhdr, _) = http_call_full(vaddr, "GET", dpath, None, None);
+    assert_eq!(drc, 302);
+    let default_preview_cookie =
+        extract_cookie(&drhdr, "idis_preview").expect("default preview cookie missing");
+    let mut default_ws = ws_open_path(vaddr, "/ws/stream", &default_preview_cookie);
+    let mut got_direct_default_init = false;
+    for _ in 0..20 {
+        if let Some((0x1, payload)) = ws_read(&mut default_ws) {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                if v["type"] == "init" && v["target_screen"].is_null() {
+                    got_direct_default_init = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(
+        got_direct_default_init,
+        "direct default-screen preview popup must initialize on default screen"
+    );
+
+    drop(default_ws);
+    drop(preview_ws2);
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+}

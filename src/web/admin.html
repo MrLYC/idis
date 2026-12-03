@@ -186,6 +186,15 @@
   .inline-rename-row { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .inline-rename-row input { padding: 3px 8px; font-size: 12px; min-width: 120px; max-width: 210px; }
   .inline-rename-row button { padding: 3px 8px; font-size: 12px; }
+  .editable-name {
+    cursor: text;
+    border-bottom: 1px dashed rgba(139, 148, 158, 0.45);
+    padding-bottom: 1px;
+    transition: color .15s, border-color .15s;
+  }
+  .editable-name:hover { color: var(--accent); border-bottom-color: var(--accent); }
+  .preset-actions { display: flex; justify-content: flex-end; align-items: center; gap: 6px; flex-wrap: nowrap; }
+  .preset-actions button { padding: 4px 10px; font-size: 12px; white-space: nowrap; }
   .qr-col {
     display: flex; flex-direction: column; align-items: center; gap: 6px; flex: 0 0 156px;
   }
@@ -864,6 +873,7 @@
         <span class="row">
           <span class="badge warn hidden" id="webDirtyBadge">待应用</span>
           <span class="badge info" id="webScreenModeBadge">-</span>
+          <button type="button" class="primary" id="btnPreviewDefaultWebScreen" onclick="browseDefaultWebScreen()" style="padding:4px 10px;font-size:12px" title="打开本地预览小窗，实时确认远程网页观众默认看到的画面">本地预览</button>
         </span>
       </h2>
       <div class="sku-form">
@@ -1002,6 +1012,7 @@
       <div class="sku-actions" style="margin-top:10px">
         <span class="sku-preview" id="selectedWindowPreview">请点选上方窗口</span>
         <span class="row">
+          <label id="pushIncludePreviewWrap" class="hidden" style="display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--muted);cursor:pointer;user-select:none" title="推送给远程网页观众时，同步切换已打开的本地预览窗，方便核对观众实际看到的画面"><input type="checkbox" id="chkPushIncludePreview" checked> 同步本地预览窗</label>
           <button type="button" class="primary" id="btnBrowseWindow" onclick="browseSelectedWindow()" disabled>小窗浏览</button>
           <button type="button" class="ok" id="btnPushWindowToViewers" onclick="assignSelectedWindowToViewers()" disabled>推送给在线网页观众</button>
         </span>
@@ -2299,6 +2310,7 @@ async function refreshAdmin() {
         ? ' <span class="badge ok">主控中</span>'
         : (v.is_preview_only ? ' <span class="badge">预览</span>' : (isSingleWindow ? ' <span class="badge info">单窗仅观看</span>' : ''));
       const ctrlBtn = (v.is_preview_only || isSingleWindow) ? '' : `<button class="${v.can_control ? 'warn' : 'primary'} btn-toggle-control" data-id="${v.id}" data-grant="${v.can_control ? '0' : '1'}">${v.can_control ? '收回主控' : '设为主控'}</button>`;
+      const previewBtn = v.is_preview_only ? '' : `<button type="button" class="btn-preview-viewer" data-screen="${esc(curTarget)}" data-label="${esc(v.screen_label || '默认屏幕')}" title="在本地小窗预览这位远程观众当前看到的画面">预览</button>`;
       return `
       <tr>
         <td>#${v.id}${ctrlBadge}</td>
@@ -2310,12 +2322,15 @@ async function refreshAdmin() {
         </td>
         <td>${p2pTag}</td>
         <td data-viewer-conn="${v.id}">${v.connected_secs}s</td>
-        <td><div class="row">${ctrlBtn}<button class="danger btn-kick-viewer" data-id="${v.id}">踢出</button></div></td>
+        <td><div class="row">${previewBtn}${ctrlBtn}<button class="danger btn-kick-viewer" data-id="${v.id}">踢出</button></div></td>
       </tr>
     `;
     }).join('') : '<tr><td colspan="6" style="color:var(--muted)">暂无在线网页观众</td></tr>';
     vbody.querySelectorAll('.btn-kick-viewer').forEach(btn => {
       btn.addEventListener('click', () => kickViewer(Number(btn.dataset.id)));
+    });
+    vbody.querySelectorAll('.btn-preview-viewer').forEach(btn => {
+      btn.addEventListener('click', () => browseRemoteViewerScreen(btn.dataset.screen || '', btn.dataset.label || '默认屏幕'));
     });
     vbody.querySelectorAll('.btn-toggle-control').forEach(btn => {
       btn.addEventListener('click', () => toggleViewerControl(Number(btn.dataset.id), btn.dataset.grant === '1'));
@@ -2361,18 +2376,17 @@ async function refreshAdmin() {
         return `
           <div class="stat" data-preset-card="${esc(p.name)}" style="display:flex;flex-direction:column;justify-content:space-between;gap:8px;${isActive ? 'border-color:var(--ok)' : ''}">
             <div>
-              <div class="row" style="justify-content:space-between;gap:6px">
-                <strong class="preset-name-slot">${esc(p.name)}</strong>
+              <div class="row" style="justify-content:space-between;gap:6px;align-items:flex-start">
+                <strong class="preset-name-slot${p._custom ? ' editable-name' : ''}"${p._custom ? ` data-name="${esc(p.name)}" title="双击改名"` : ''}>${esc(p.name)}</strong>
                 <span class="row" style="gap:4px">${tags}</span>
               </div>
               <div style="color:var(--muted);font-size:12px;margin-top:6px;line-height:1.5">
                 iPad ${esc(ipadTxt)} · ${esc(webTxt)}<br>${esc(pollTxt)}
               </div>
             </div>
-            <div class="row" style="justify-content:flex-end;gap:6px">
+            <div class="preset-actions">
               <button class="${isActive ? 'ok' : 'primary'} btn-apply-preset" data-name="${esc(p.name)}">应用</button>
-              ${p._custom ? `<button class="btn-rename-preset" data-name="${esc(p.name)}">改名</button>` : ''}
-              ${p._custom ? `<button class="btn-update-preset" data-name="${esc(p.name)}">覆盖更新</button>` : ''}
+              ${p._custom ? `<button class="btn-update-preset" data-name="${esc(p.name)}" title="用当前配置覆盖更新此预设">更新</button>` : ''}
               ${p._custom ? `<button class="danger btn-delete-preset" data-name="${esc(p.name)}">删除</button>` : ''}
             </div>
           </div>
@@ -2381,8 +2395,8 @@ async function refreshAdmin() {
       pGrid.querySelectorAll('.btn-apply-preset').forEach(btn => {
         btn.addEventListener('click', () => applyConfigPreset(btn.dataset.name));
       });
-      pGrid.querySelectorAll('.btn-rename-preset').forEach(btn => {
-        btn.addEventListener('click', () => startRenamePreset(btn));
+      pGrid.querySelectorAll('.preset-name-slot.editable-name').forEach(el => {
+        el.addEventListener('dblclick', () => startRenamePreset(el));
       });
       pGrid.querySelectorAll('.btn-update-preset').forEach(btn => {
         btn.addEventListener('click', () => savePresetByName(btn.dataset.name, true));
@@ -2558,25 +2572,24 @@ async function refreshAdmin() {
       const clearBtn = prefTxt
         ? `<button class="btn-clear-dev-prefs" data-fp="${esc(t.fingerprint)}">清除偏好</button> `
         : '';
-      const renameBtn = `<button class="btn-rename-trusted" data-fp="${esc(t.fingerprint)}" data-name="${esc(t.name)}">改名</button> `;
       return `
       <tr data-trusted-fp="${esc(t.fingerprint)}">
         <td>${formatTrustedStatus(t)}</td>
         <td><code>${esc(t.fingerprint)}</code></td>
-        <td class="trusted-name-cell">${esc(t.name)}</td>
+        <td class="trusted-name-cell" data-fp="${esc(t.fingerprint)}" data-name="${esc(t.name)}" title="双击改名"><span class="editable-name trusted-name-trigger">${esc(t.name)}</span></td>
         <td>${esc(t.model)}</td>
         <td>${formatLastConnected(t)}</td>
         <td>${formatTrustExpiry(t)}</td>
         <td>${prefCell}</td>
-        <td>${autoCtrlBtn}${renameBtn}${clearBtn}<button class="danger btn-revoke-trusted" data-fp="${esc(t.fingerprint)}">撤销</button></td>
+        <td>${autoCtrlBtn}${clearBtn}<button class="danger btn-revoke-trusted" data-fp="${esc(t.fingerprint)}">撤销</button></td>
       </tr>
     `;
     }).join('') : '<tr><td colspan="8" style="color:var(--muted)">暂无受信设备</td></tr>';
     tb.querySelectorAll('.btn-toggle-auto-ctrl').forEach(btn => {
       btn.addEventListener('click', () => toggleTrustedAutoControl(btn.dataset.fp || null, btn.dataset.enable === '1'));
     });
-    tb.querySelectorAll('.btn-rename-trusted').forEach(btn => {
-      btn.addEventListener('click', () => startRenameTrustedDevice(btn));
+    tb.querySelectorAll('.trusted-name-cell').forEach(cell => {
+      cell.addEventListener('dblclick', () => startRenameTrustedDevice(cell));
     });
     tb.querySelectorAll('.btn-clear-dev-prefs').forEach(btn => {
       btn.addEventListener('click', () => clearTrustedPrefs(btn.dataset.fp || null));
@@ -3111,7 +3124,14 @@ async function deleteConfigPreset(name) {
 
 function mountInlineRename(slot, { oldName, inputAttr, maxLen = 64, onCancel, onSubmit }) {
   if (!slot) return;
+  if (slot.getAttribute && slot.getAttribute('data-inline-rename-host') === '1') return;
   if (slot.querySelector && slot.querySelector(`[${inputAttr}="1"]`)) return;
+  try {
+    if (typeof window !== 'undefined' && typeof window.getSelection === 'function') {
+      const sel = window.getSelection();
+      if (sel && typeof sel.removeAllRanges === 'function') sel.removeAllRanges();
+    }
+  } catch (_) {}
   // Close any other open inline editor of the same type so saving one row never leaves another
   // row's polling guard blocking the table refresh.
   if (typeof document !== 'undefined' && document.querySelectorAll) {
@@ -3173,10 +3193,12 @@ function mountInlineRename(slot, { oldName, inputAttr, maxLen = 64, onCancel, on
   }
 }
 
-function startRenamePreset(btn) {
-  const oldName = btn && btn.dataset ? btn.dataset.name : '';
-  const card = btn && btn.closest ? btn.closest('[data-preset-card]') : null;
-  const slot = card && card.querySelector ? card.querySelector('.preset-name-slot') : null;
+function startRenamePreset(el) {
+  const oldName = el && el.dataset ? el.dataset.name : '';
+  const card = el && el.closest ? el.closest('[data-preset-card]') : null;
+  const slot = (el && el.classList && el.classList.contains('preset-name-slot'))
+    ? el
+    : (card && card.querySelector ? card.querySelector('.preset-name-slot') : null);
   if (!oldName || !slot) return;
   mountInlineRename(slot, {
     oldName,
@@ -4177,11 +4199,13 @@ async function toggleTrustedAutoControl(fingerprint, enabled) {
   refreshAdmin();
 }
 
-function startRenameTrustedDevice(btn) {
-  const fp = btn && btn.dataset ? btn.dataset.fp : '';
-  const curName = btn && btn.dataset ? (btn.dataset.name || '') : '';
-  const row = btn && btn.closest ? btn.closest('tr') : null;
-  const cell = row && row.querySelector ? row.querySelector('.trusted-name-cell') : null;
+function startRenameTrustedDevice(el) {
+  const fp = el && el.dataset ? el.dataset.fp : '';
+  const curName = el && el.dataset ? (el.dataset.name || '') : '';
+  const row = el && el.closest ? el.closest('tr') : null;
+  const cell = (el && el.classList && el.classList.contains('trusted-name-cell'))
+    ? el
+    : (row && row.querySelector ? row.querySelector('.trusted-name-cell') : null);
   if (!fp || !cell) return;
   mountInlineRename(cell, {
     oldName: curName,
@@ -4640,23 +4664,27 @@ function renderVirtualDisplays(d) {
     } else {
       vdBox.innerHTML = vds.map(v => `
         <div class="row" data-vd-row="${v.id}" style="justify-content:space-between;padding:6px 8px;border:1px solid var(--border);border-radius:6px;margin-bottom:6px">
-          <span><strong class="vd-name-slot">${esc(v.name)}</strong> <span class="badge info">${v.width}×${v.height}</span> <span style="color:var(--muted)">ID ${v.display_id}</span></span>
+          <span><strong class="vd-name-slot editable-name" data-vd-id="${v.id}" data-vd-name="${esc(v.name)}" title="双击改名">${esc(v.name)}</strong> <span class="badge info">${v.width}×${v.height}</span> <span style="color:var(--muted)">ID ${v.display_id}</span></span>
           <span class="row">
             <button class="primary" data-vd-id="${v.id}" data-vd-w="${v.width}" data-vd-h="${v.height}" onclick="browseVirtualDisplay(Number(this.dataset.vdId), Number(this.dataset.vdW), Number(this.dataset.vdH))">浏览</button>
-            <button class="btn-rename-vd" data-vd-id="${v.id}" data-vd-name="${esc(v.name)}" onclick="startRenameVirtualDisplay(this)">改名</button>
             <button class="danger" data-vd-id="${v.id}" onclick="removeVirtualDisplay(Number(this.dataset.vdId))">销毁</button>
           </span>
         </div>
       `).join('');
+      vdBox.querySelectorAll('.vd-name-slot.editable-name').forEach(el => {
+        el.addEventListener('dblclick', () => startRenameVirtualDisplay(el));
+      });
     }
   }
 }
 
-function startRenameVirtualDisplay(btn) {
-  const id = Number(btn && btn.dataset ? btn.dataset.vdId : 0);
-  const curName = btn && btn.dataset ? (btn.dataset.vdName || '') : '';
-  const row = btn && btn.closest ? btn.closest('[data-vd-row]') : null;
-  const slot = row && row.querySelector ? row.querySelector('.vd-name-slot') : null;
+function startRenameVirtualDisplay(el) {
+  const id = Number(el && el.dataset ? el.dataset.vdId : 0);
+  const curName = el && el.dataset ? (el.dataset.vdName || '') : '';
+  const row = el && el.closest ? el.closest('[data-vd-row]') : null;
+  const slot = (el && el.classList && el.classList.contains('vd-name-slot'))
+    ? el
+    : (row && row.querySelector ? row.querySelector('.vd-name-slot') : null);
   if (!id || !slot) return;
   mountInlineRename(slot, {
     oldName: curName,
@@ -4793,16 +4821,17 @@ async function openScreenPreviewPopup(screenId, width, height, msgEl, titleFallb
     const scrH = (typeof screen !== 'undefined' && screen.availHeight) ? screen.availHeight : 800;
     const left = Math.max(0, Math.round((scrW - popupW) / 2));
     const top = Math.max(0, Math.round((scrH - popupH) / 2));
+    const popupKey = screenId ? String(screenId).replace(/[^a-zA-Z0-9_]/g, '_') : 'default';
     popup = window.open(
       'about:blank',
-      `idis_preview_${String(screenId).replace(/[^a-zA-Z0-9_]/g, '_')}`,
+      `idis_preview_${popupKey}`,
       `popup=yes,width=${popupW},height=${popupH},left=${left},top=${top},menubar=no,toolbar=no,location=no,status=no,personalbar=no,directories=no,scrollbars=no,resizable=yes`
     );
     popupRequested = !!popup;
   }
   const r = await api('/api/admin/screens/browse', {
     method: 'POST',
-    body: JSON.stringify({ screen_id: screenId }),
+    body: JSON.stringify({ screen_id: screenId || null }),
   });
   if (!r.ok || !r.data || !r.data.viewer_port || !r.data.path) {
     if (pipWin && !pipWin.closed) pipWin.close();
@@ -4852,11 +4881,37 @@ async function browseVirtualDisplay(id, width, height) {
   await openScreenPreviewPopup(`vd:${id}`, width, height, msg, `虚拟屏 #${id}`);
 }
 
+async function browseDefaultWebScreen() {
+  const msg = document.getElementById('webScreenModeMsg');
+  const ws = (lastAdminState && lastAdminState.web_screen) || {};
+  const w = Number(ws.logical_width || ws.width) || 1280;
+  const h = Number(ws.logical_height || ws.height) || 720;
+  await openScreenPreviewPopup(null, w, h, msg, '网页副屏默认画面');
+}
+
+async function browseRemoteViewerScreen(screenId, label) {
+  const sid = String(screenId || '').trim();
+  const ws = (lastAdminState && lastAdminState.web_screen) || {};
+  let w = Number(ws.logical_width || ws.width) || 1280;
+  let h = Number(ws.logical_height || ws.height) || 720;
+  if (sid.startsWith('window:')) {
+    const wid = Number(sid.slice('window:'.length));
+    const found = (lastShareWindows || []).find(win => Number(win.id) === wid);
+    if (found) {
+      w = Number(found.width) || w;
+      h = Number(found.height) || h;
+    }
+  }
+  await openScreenPreviewPopup(sid || null, w, h, null, label || '远程观众画面');
+}
+
 // ==================== MACOS SINGLE-WINDOW SHARING (VIEW-ONLY) ====================
 let selectedShareWindowId = 0;
 let lastShareWindows = [];
 let lastShareWindowsSig = '';
 let lastOnlineNonPreviewViewerIds = [];
+let lastOnlinePreviewViewerIds = [];
+let lastMaxWebViewers = 0;
 let shareWindowClosedNotice = false;
 let forceShareWindowRender = false;
 
@@ -4874,8 +4929,16 @@ function renderShareableWindows(d) {
   card.classList.toggle('hidden', !supported);
   if (!supported) return;
 
-  lastOnlineNonPreviewViewerIds = (d.web_viewers || [])
+  if (d && d.settings && typeof d.settings.max_web_viewers === 'number') {
+    lastMaxWebViewers = d.settings.max_web_viewers;
+  }
+  const allViewers = Array.isArray(d.web_viewers) ? d.web_viewers : [];
+  lastOnlineNonPreviewViewerIds = allViewers
     .filter(v => !v.is_preview_only)
+    .map(v => Number(v.id))
+    .filter(id => id > 0);
+  lastOnlinePreviewViewerIds = allViewers
+    .filter(v => !!v.is_preview_only)
     .map(v => Number(v.id))
     .filter(id => id > 0);
 
@@ -4922,17 +4985,44 @@ function renderShareableWindows(d) {
   }
 
   const selWin = list.find(w => Number(w.id) === selectedShareWindowId) || null;
+  const pushTargetIds = lastOnlineNonPreviewViewerIds.length > 0
+    ? lastOnlineNonPreviewViewerIds
+    : lastOnlinePreviewViewerIds;
+  const pushToPreviewOnly = lastOnlineNonPreviewViewerIds.length === 0 && lastOnlinePreviewViewerIds.length > 0;
   if (previewEl) {
-    previewEl.textContent = selWin
-      ? `已选：${formatWindowOptionLabel(selWin)} · 仅观看`
-      : (shareWindowClosedNotice ? '所选窗口已关闭，请重新点选上方窗口' : '请点选上方窗口');
+    if (selWin) {
+      const noViewerHint = pushTargetIds.length === 0
+        ? (lastMaxWebViewers === 0
+          ? '（暂无在线观众，当前观看上限为 0，可点「小窗浏览」或调大上限）'
+          : '（暂无在线网页观众，可先点「小窗浏览」或让浏览器连入）')
+        : '';
+      previewEl.textContent = `已选：${formatWindowOptionLabel(selWin)} · 仅观看${noViewerHint}`;
+    } else {
+      previewEl.textContent = shareWindowClosedNotice ? '所选窗口已关闭，请重新点选上方窗口' : '请点选上方窗口';
+    }
   }
   if (browseBtn) browseBtn.disabled = !selWin;
+  const includePreviewWrap = document.getElementById('pushIncludePreviewWrap');
+  const hasBothRemoteAndPreview = lastOnlineNonPreviewViewerIds.length > 0 && lastOnlinePreviewViewerIds.length > 0;
+  if (includePreviewWrap) {
+    includePreviewWrap.classList.toggle('hidden', !hasBothRemoteAndPreview);
+  }
   if (pushBtn) {
-    pushBtn.disabled = !selWin || lastOnlineNonPreviewViewerIds.length === 0;
-    pushBtn.textContent = lastOnlineNonPreviewViewerIds.length > 0
-      ? `推送给在线网页观众 (${lastOnlineNonPreviewViewerIds.length})`
-      : '推送给在线网页观众';
+    pushBtn.disabled = !selWin || pushTargetIds.length === 0;
+    if (lastOnlineNonPreviewViewerIds.length > 0) {
+      pushBtn.textContent = `推送给在线网页观众 (${lastOnlineNonPreviewViewerIds.length})`;
+      pushBtn.title = hasBothRemoteAndPreview
+        ? '将所选窗口推送给当前在线网页观众（勾选「同步本地预览窗」可同时核对预览画面）'
+        : '将所选窗口推送给当前所有在线网页观众（仅观看模式）';
+    } else if (pushToPreviewOnly) {
+      pushBtn.textContent = `推送给在线预览窗 (${lastOnlinePreviewViewerIds.length})`;
+      pushBtn.title = '当前无外部网页观众，点击可将所选窗口直接切换至已打开的预览窗';
+    } else {
+      pushBtn.textContent = '推送给在线网页观众';
+      pushBtn.title = lastMaxWebViewers === 0
+        ? '当前无在线观众（网页观看上限为 0，可先点「小窗浏览」或在上方调大观看上限）'
+        : '当前暂无在线网页观众（可先点「小窗浏览」或让浏览器连入）';
+    }
   }
 }
 
@@ -4944,8 +5034,12 @@ function selectShareWindow(winId) {
   try {
     renderShareableWindows({
       host: { supports_window_capture: true },
+      settings: { max_web_viewers: lastMaxWebViewers },
       windows: lastShareWindows,
-      web_viewers: lastOnlineNonPreviewViewerIds.map(id => ({ id, is_preview_only: false })),
+      web_viewers: [
+        ...lastOnlineNonPreviewViewerIds.map(id => ({ id, is_preview_only: false })),
+        ...lastOnlinePreviewViewerIds.map(id => ({ id, is_preview_only: true })),
+      ],
     });
   } finally {
     forceShareWindowRender = false;
@@ -4959,8 +5053,12 @@ async function refreshShareableWindows() {
     lastShareWindowsSig = '';
     renderShareableWindows({
       host: { supports_window_capture: !!r.data.supported },
+      settings: { max_web_viewers: lastMaxWebViewers },
       windows: r.data.windows || [],
-      web_viewers: lastOnlineNonPreviewViewerIds.map(id => ({ id, is_preview_only: false })),
+      web_viewers: [
+        ...lastOnlineNonPreviewViewerIds.map(id => ({ id, is_preview_only: false })),
+        ...lastOnlinePreviewViewerIds.map(id => ({ id, is_preview_only: true })),
+      ],
     });
     if (msg) { msg.className = 'msg ok'; msg.textContent = `已刷新窗口列表（共 ${(r.data.windows || []).length} 个可共享窗口）。`; }
     showToast('窗口列表已刷新', 'ok');
@@ -4994,20 +5092,31 @@ async function assignSelectedWindowToViewers() {
     showToast('请先选择一个窗口', 'warn');
     return;
   }
-  if (!lastOnlineNonPreviewViewerIds.length) {
+  const hasRemote = lastOnlineNonPreviewViewerIds.length > 0;
+  const hasPreview = lastOnlinePreviewViewerIds.length > 0;
+  const chkSyncPreview = document.getElementById('chkPushIncludePreview');
+  const syncPreviewToo = hasRemote && hasPreview && (!chkSyncPreview || chkSyncPreview.checked);
+  const targetIds = hasRemote
+    ? (syncPreviewToo ? [...lastOnlineNonPreviewViewerIds, ...lastOnlinePreviewViewerIds] : [...lastOnlineNonPreviewViewerIds])
+    : [...lastOnlinePreviewViewerIds];
+  if (!targetIds.length) {
     showToast('当前没有在线网页观众', 'warn');
     return;
   }
   const winLabel = formatWindowOptionLabel(selWin);
-  const viewerCount = lastOnlineNonPreviewViewerIds.length;
+  const targetDesc = hasRemote
+    ? (syncPreviewToo
+      ? `${lastOnlineNonPreviewViewerIds.length} 位在线网页观众及 ${lastOnlinePreviewViewerIds.length} 个本地预览窗`
+      : `${lastOnlineNonPreviewViewerIds.length} 位在线网页观众`)
+    : `${lastOnlinePreviewViewerIds.length} 个在线预览窗`;
   if (typeof window.confirm === 'function') {
-    const ok = window.confirm(`确认将窗口「${winLabel}」推送给当前 ${viewerCount} 位在线网页观众（仅观看模式）吗？`);
+    const ok = window.confirm(`确认将窗口「${winLabel}」推送给当前 ${targetDesc}（仅观看模式）吗？`);
     if (!ok) return;
   }
   const sid = `window:${selWin.id}`;
   let okCount = 0;
   let lastErr = '';
-  for (const vid of lastOnlineNonPreviewViewerIds) {
+  for (const vid of targetIds) {
     const r = await api('/api/admin/viewers/screen', {
       method: 'POST',
       body: JSON.stringify({ id: vid, screen_id: sid }),
@@ -5016,7 +5125,7 @@ async function assignSelectedWindowToViewers() {
     else lastErr = (r.data && r.data.error) || '切换失败';
   }
   if (okCount > 0) {
-    const txt = `已将 ${okCount} 位在线网页观众切换至「${formatWindowOptionLabel(selWin)}」（仅观看模式）。`;
+    const txt = `已推送至 ${targetDesc}：「${formatWindowOptionLabel(selWin)}」（仅观看模式）。`;
     if (msg) { msg.className = 'msg ok'; msg.textContent = txt; }
     showToast(txt, 'ok');
   } else {

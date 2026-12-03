@@ -157,12 +157,12 @@ struct ViewerListenerRuntime {
 }
 
 struct PreviewTicket {
-    screen_id: String,
+    screen_id: Option<String>,
     created_at: Instant,
 }
 
 struct PreviewSession {
-    screen_id: String,
+    screen_id: Option<String>,
     created_at: u64,
 }
 
@@ -397,7 +397,7 @@ impl WebState {
         });
     }
 
-    pub(super) fn create_preview_ticket(&self, screen_id: &str) -> String {
+    pub(super) fn create_preview_ticket(&self, screen_id: Option<String>) -> String {
         let ticket = generate_random_hex(24);
         let mut map = self.preview_tickets.lock().unwrap();
         map.retain(|_, v| v.created_at.elapsed() < Duration::from_secs(60));
@@ -415,14 +415,14 @@ impl WebState {
         map.insert(
             ticket.clone(),
             PreviewTicket {
-                screen_id: screen_id.to_string(),
+                screen_id,
                 created_at: Instant::now(),
             },
         );
         ticket
     }
 
-    pub(super) fn consume_preview_ticket(&self, ticket: &str) -> Option<(String, String)> {
+    pub(super) fn consume_preview_ticket(&self, ticket: &str) -> Option<(String, Option<String>)> {
         let entry = {
             let mut map = self.preview_tickets.lock().unwrap();
             map.retain(|_, v| v.created_at.elapsed() < Duration::from_secs(60));
@@ -454,13 +454,24 @@ impl WebState {
         Some((sid, entry.screen_id))
     }
 
-    pub(super) fn verify_preview_cookie(&self, token: Option<&str>) -> Option<String> {
+    /// Returns `Some(screen_id)` if the preview cookie is valid (`None` inner value means the
+    /// preview viewer was reassigned to the global default screen), or `None` if invalid/expired.
+    pub(super) fn verify_preview_cookie(&self, token: Option<&str>) -> Option<Option<String>> {
         let tok = token?;
         let now = unix_now_secs();
         let ttl = SESSION_TTL.as_secs();
         let mut map = self.preview_sessions.lock().unwrap();
         map.retain(|_, s| now.saturating_sub(s.created_at) < ttl);
         map.get(tok).map(|s| s.screen_id.clone())
+    }
+
+    /// Persist an admin screen reassignment onto the backing preview cookie so browser reloads or
+    /// transient WebSocket reconnects never snap the preview window back to its original screen.
+    pub(super) fn update_preview_session_screen(&self, token: &str, screen_id: Option<String>) {
+        let mut map = self.preview_sessions.lock().unwrap();
+        if let Some(sess) = map.get_mut(token) {
+            sess.screen_id = screen_id;
+        }
     }
 
     pub(super) fn revoke_preview_cookie(&self, token: Option<&str>) {

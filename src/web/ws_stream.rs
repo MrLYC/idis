@@ -1275,10 +1275,11 @@ pub(super) fn handle_ws_stream(
                 WsAuth::AdminCookie(_) | WsAuth::PreviewCookie(_) | WsAuth::LoopbackAdmin
             ) || state.is_web_viewer_approved(false, viewer_fingerprint.as_deref());
             let viewers_enabled =
-                state.registry.max_web_viewers() > 0 && !state.registry.is_low_power();
+                (is_preview_only || state.registry.max_web_viewers() > 0)
+                    && !state.registry.is_low_power();
             if !ttl_valid || !approval_valid || !viewers_enabled {
                 info!(
-                    "[web {peer}] Closing WebSocket: session expired or approval/trust revoked (ttl_valid={ttl_valid}, approval_valid={approval_valid})"
+                    "[web {peer}] Closing WebSocket: session expired or approval/trust revoked (ttl_valid={ttl_valid}, approval_valid={approval_valid}, viewers_enabled={viewers_enabled}, preview={is_preview_only})"
                 );
                 if !approval_valid {
                     kicked_by_admin = true;

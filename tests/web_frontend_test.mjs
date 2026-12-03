@@ -1170,7 +1170,7 @@ console.log('PASS [2/6]: viewer.html approval, 4001 non-reconnect, QuotaExceeded
   assert.equal(wifiEl.innerHTML, sentinelWifi, 'Ticking wifi idle countdown must NOT rebuild wifiConnCard innerHTML');
   env.ctx.window.location = env.ctx.location;
 
-  // Trusted devices UI: iPad must NOT show 设为固定主控, Web Browser MUST show it, and both show 改名!
+  // Trusted devices UI: iPad must NOT show 设为固定主控, Web Browser MUST show it, and BOTH use double-click rename (NO standalone 改名 button)!
   fakeAdminState.trusted_devices = [
     { fingerprint: 'fp:11223344556677889900aabb', name: 'My iPad', model: 'iPad', is_web: false, auto_web_control: false, trusted_at: 1000, last_seen_at: 1000 },
     { fingerprint: 'fp:ffeeddccbbaa998877665544', name: 'Chrome / iOS', model: 'Web Browser', is_web: true, auto_web_control: true, trusted_at: 1000, last_seen_at: 1000 },
@@ -1179,10 +1179,39 @@ console.log('PASS [2/6]: viewer.html approval, 4001 non-reconnect, QuotaExceeded
   const trustedHtml = env.elements.get('trustedBody').innerHTML;
   const ipadRowMatch = trustedHtml.match(/<tr data-trusted-fp="fp:11223344556677889900aabb">[\s\S]*?<\/tr>/);
   const webRowMatch = trustedHtml.match(/<tr data-trusted-fp="fp:ffeeddccbbaa998877665544">[\s\S]*?<\/tr>/);
-  assert.ok(ipadRowMatch && !ipadRowMatch[0].includes('btn-toggle-auto-ctrl') && ipadRowMatch[0].includes('btn-rename-trusted'),
-    `iPad trusted row must hide fixed-controller button and expose 改名; got: ${ipadRowMatch && ipadRowMatch[0]}`);
-  assert.ok(webRowMatch && webRowMatch[0].includes('btn-toggle-auto-ctrl') && webRowMatch[0].includes('btn-rename-trusted'),
-    `Web trusted row must show fixed-controller button and expose 改名; got: ${webRowMatch && webRowMatch[0]}`);
+  assert.ok(ipadRowMatch && !ipadRowMatch[0].includes('btn-toggle-auto-ctrl') && !ipadRowMatch[0].includes('btn-rename-trusted') && ipadRowMatch[0].includes('trusted-name-trigger') && ipadRowMatch[0].includes('title="双击改名"'),
+    `iPad trusted row must hide fixed-controller button and use double-click rename without 改名 button; got: ${ipadRowMatch && ipadRowMatch[0]}`);
+  assert.ok(webRowMatch && webRowMatch[0].includes('btn-toggle-auto-ctrl') && !webRowMatch[0].includes('btn-rename-trusted') && webRowMatch[0].includes('trusted-name-trigger') && webRowMatch[0].includes('title="双击改名"'),
+    `Web trusted row must show fixed-controller button and use double-click rename without 改名 button; got: ${webRowMatch && webRowMatch[0]}`);
+  // Double-click inline rename invariant across ALL 3 renameable panels (trusted, presets, virtual displays):
+  // zero standalone `btn-rename-*` buttons anywhere in admin.html!
+  assert.ok(!adminHtml.includes('btn-rename-preset') && !adminHtml.includes('btn-rename-trusted') && !adminHtml.includes('btn-rename-vd'),
+    'admin.html must not render standalone 改名 buttons — all rename triggers must be double-click on the name');
+  assert.ok(adminHtml.includes('.preset-actions') && adminHtml.includes('flex-wrap: nowrap'),
+    'preset card action row must use non-wrapping .preset-actions layout');
+  fakeAdminState.presets = [
+    { name: 'My Custom', ipad: { fps: 60, bitrate_mbps: 16, hidpi: 2 }, max_web_viewers: 2, polling: { main_loop_ms: 100, cursor_poll_ms: 20, usb_retry_ms: 1000, admin_poll_ms: 2000 }, low_power: false, allow_input: true },
+  ];
+  fakeAdminState.builtin_presets = [
+    { name: 'BuiltIn Default', ipad: { fps: 30, bitrate_mbps: 8, hidpi: 1 }, max_web_viewers: 0, polling: { main_loop_ms: 100, cursor_poll_ms: 20, usb_retry_ms: 1000, admin_poll_ms: 2000 }, low_power: false, allow_input: false },
+  ];
+  fakeAdminState.virtual_displays = [
+    { id: 5, name: '隐藏屏A', width: 800, height: 600, display_id: 501 },
+  ];
+  await env.ctx.refreshAdmin();
+  const presetsHtml = env.elements.get('presetsGrid').innerHTML;
+  assert.ok(presetsHtml.includes('class="preset-name-slot editable-name" data-name="My Custom" title="双击改名"'),
+    `custom preset name must be double-click editable: ${presetsHtml}`);
+  assert.ok(presetsHtml.includes('class="preset-name-slot">BuiltIn Default</strong>'),
+    `built-in preset name must remain non-editable: ${presetsHtml}`);
+  assert.ok(presetsHtml.includes('class="preset-actions"') && !presetsHtml.includes('btn-rename-preset'),
+    `preset card must use compact .preset-actions without standalone 改名 button: ${presetsHtml}`);
+  const vdHtml = env.elements.get('vdListBox').innerHTML;
+  assert.ok(vdHtml.includes('class="vd-name-slot editable-name" data-vd-id="5" data-vd-name="隐藏屏A" title="双击改名"') && !vdHtml.includes('btn-rename-vd'),
+    `virtual display row must use double-click rename without standalone 改名 button: ${vdHtml}`);
+  fakeAdminState.presets = [];
+  fakeAdminState.builtin_presets = [];
+  fakeAdminState.virtual_displays = [];
   fakeAdminState.trusted_devices = [];
   // Dynamic Telemetry-TCP cursor warning regression: must react to streaming/udp_cursor transitions
   // even when ipadSig is unchanged or videoFormDirty === true.
@@ -1730,6 +1759,58 @@ console.log('PASS [2/6]: viewer.html approval, 4001 non-reconnect, QuotaExceeded
   await envPerm.ctx.assignSelectedWindowToViewers();
   assert.equal(pushWindowRequests.length, 1, 'confirming dialog must POST /api/admin/viewers/screen');
   assert.deepEqual(pushWindowRequests[0], { id: 42, screen_id: 'window:777' });
+
+  // Preview-only fallback for push button: when max_web_viewers == 0 and only preview viewers are online,
+  // push button must stay ENABLED targeting those preview windows (and explain why when 0 viewers are online).
+  permStatePayload.settings.max_web_viewers = 0;
+  permStatePayload.web_viewers = [
+    { id: 88, peer: '192.168.1.50:55199', label: 'Preview', connected_secs: 8, is_preview_only: true, target_screen: 'window:777', screen_label: '窗口 · Safari - Docs' },
+  ];
+  await envPerm.ctx.refreshAdmin();
+  assert.equal(envPerm.elements.get('btnPushWindowToViewers').disabled, false, 'push button must enable when only preview viewer is online');
+  assert.ok(envPerm.elements.get('btnPushWindowToViewers').textContent.includes('推送给在线预览窗 (1)'),
+    `push button should indicate preview window target: ${envPerm.elements.get('btnPushWindowToViewers').textContent}`);
+  pushWindowRequests.length = 0;
+  await envPerm.ctx.assignSelectedWindowToViewers();
+  assert.deepEqual(pushWindowRequests, [{ id: 88, screen_id: 'window:777' }]);
+
+  permStatePayload.web_viewers = [];
+  await envPerm.ctx.refreshAdmin();
+  assert.equal(envPerm.elements.get('btnPushWindowToViewers').disabled, true, 'push button must disable when 0 viewers are online');
+  assert.ok(envPerm.elements.get('selectedWindowPreview').textContent.includes('观看上限为 0'),
+    `selectedWindowPreview must explain why push button is disabled when max_web_viewers == 0: ${envPerm.elements.get('selectedWindowPreview').textContent}`);
+  permStatePayload.settings.max_web_viewers = 4;
+  permStatePayload.web_viewers = [
+    { id: 42, peer: '192.168.1.50:55123', label: 'Safari', connected_secs: 15, target_screen: 'window:777', screen_label: '窗口 · Safari - Docs' },
+    { id: 88, peer: '192.168.1.50:55199', label: 'Preview', connected_secs: 8, is_preview_only: true, target_screen: 'window:777', screen_label: '窗口 · Safari - Docs' },
+  ];
+  await envPerm.ctx.refreshAdmin();
+  const viewersBothHtml = envPerm.elements.get('viewersBody').innerHTML;
+  assert.ok(viewersBothHtml.includes('btn-preview-viewer'),
+    `remote viewer row must expose local 预览 button to verify what remote viewer sees: ${viewersBothHtml}`);
+  assert.equal((viewersBothHtml.match(/btn-preview-viewer/g) || []).length, 1,
+    'only non-preview remote viewer rows should show 预览 button');
+  assert.ok(!envPerm.elements.get('pushIncludePreviewWrap').classList.contains('hidden'),
+    'when both remote viewers and local preview windows are online, 同步本地预览窗 toggle must be visible');
+  envPerm.elements.get('chkPushIncludePreview').checked = true;
+  pushWindowRequests.length = 0;
+  await envPerm.ctx.assignSelectedWindowToViewers();
+  assert.deepEqual(pushWindowRequests, [
+    { id: 42, screen_id: 'window:777' },
+    { id: 88, screen_id: 'window:777' },
+  ], 'push with 同步本地预览窗 checked must update both remote viewers and local preview windows');
+  envPerm.elements.get('chkPushIncludePreview').checked = false;
+  pushWindowRequests.length = 0;
+  await envPerm.ctx.assignSelectedWindowToViewers();
+  assert.deepEqual(pushWindowRequests, [
+    { id: 42, screen_id: 'window:777' },
+  ], 'push with 同步本地预览窗 unchecked must update only remote viewers');
+  permStatePayload.web_viewers = [
+    { id: 42, peer: '192.168.1.50:55123', label: 'Safari', connected_secs: 15, target_screen: 'window:777', screen_label: '窗口 · Safari - Docs' },
+  ];
+  await envPerm.ctx.refreshAdmin();
+  assert.ok(envPerm.elements.get('pushIncludePreviewWrap').classList.contains('hidden'),
+    '同步本地预览窗 toggle must hide when no local preview window is open');
 
   // Trusted-devices polling anti-flicker regression (A3): online device timestamp ticks must NOT rebuild #trustedBody every 2s
   permStatePayload.trusted_devices = [

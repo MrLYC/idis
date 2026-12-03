@@ -399,7 +399,7 @@ impl SessionRegistry {
                     let _ = self.ensure_standalone_web_capture_locked();
                 }
                 self.sync_capture_pause_states();
-                self.request_active_keyframes();
+                self.request_keyframe_for_target(None);
                 drop(_mode_guard);
                 if prev_was_independent {
                     self.on_independent_web_capture_stopped();
@@ -408,7 +408,7 @@ impl SessionRegistry {
             }
         }
         self.sync_capture_pause_states();
-        self.request_active_keyframes();
+        self.request_keyframe_for_target(None);
         if persist {
             self.persist_config_patch(|c| {
                 c.web_screen_mode = mode;
@@ -663,12 +663,7 @@ impl SessionRegistry {
         }
         if let Some(wid_str) = id.strip_prefix("window:") {
             if let Ok(wid) = wid_str.parse::<u32>() {
-                if let Some(win) = self
-                    .backend
-                    .list_shareable_windows()
-                    .into_iter()
-                    .find(|w| w.id == wid)
-                {
+                if let Some(win) = self.backend.find_shareable_window(wid) {
                     return win.display_label();
                 }
             }
@@ -757,9 +752,7 @@ impl SessionRegistry {
                 .map_err(|_| anyhow!("无效的窗口 ID: {raw:?}"))?;
             let win = self
                 .backend
-                .list_shareable_windows()
-                .into_iter()
-                .find(|w| w.id == wid)
+                .find_shareable_window(wid)
                 .ok_or_else(|| anyhow!("窗口 #{wid} 不存在或已关闭"))?;
             return Ok((
                 canonical,
@@ -1379,7 +1372,7 @@ impl SessionRegistry {
         }
         self.stop_standalone_web_capture_if_no_viewers();
         self.sync_capture_pause_states();
-        self.request_active_keyframes();
+        self.request_keyframe_for_target(target.as_deref());
         if let Some(w) = waker {
             w.wake();
         }
@@ -1767,9 +1760,7 @@ impl SessionRegistry {
                     .map_err(|_| anyhow!("无效的窗口标识: {screen_id}"))?;
                 let win = self
                     .backend
-                    .list_shareable_windows()
-                    .into_iter()
-                    .find(|w| w.id == wid)
+                    .find_shareable_window(wid)
                     .ok_or_else(|| anyhow!("窗口 #{wid} 不存在或已关闭"))?;
                 let eff_hidpi = if self.backend.supports_hidpi() {
                     vs.web_hidpi.max(1)
@@ -1958,11 +1949,18 @@ impl SessionRegistry {
                 }
             }
             if unexpected_disconnect {
+                let is_window_cap = screen_id_v.starts_with("window:");
                 let err_detail = hdl_v
                     .try_lock()
                     .ok()
                     .and_then(|h| h.last_runtime_error())
-                    .unwrap_or_else(|| "网页副屏采集进程意外退出".to_string());
+                    .unwrap_or_else(|| {
+                        if is_window_cap {
+                            "共享的窗口已关闭，在线网页观众已自动切回默认屏幕".to_string()
+                        } else {
+                            "网页副屏采集进程意外退出".to_string()
+                        }
+                    });
                 warn!(
                     "[web-screen:{screen_id_v}] Capture backend terminated unexpectedly ({err_detail})"
                 );
@@ -1972,6 +1970,7 @@ impl SessionRegistry {
                 }
                 let sid_cleanup = screen_id_v.clone();
                 let auto_shot_cleanup = auto_shot_v.clone();
+                let subs_cleanup = subs_v.clone();
                 thread::spawn(move || {
                     let dead = {
                         let mut guard = custom_caps_v.lock().unwrap();
@@ -1984,6 +1983,29 @@ impl SessionRegistry {
                     if let Some(mut c) = dead {
                         c.shutdown();
                         auto_shot_cleanup.notify_wake();
+                    }
+                    // When a shared macOS window closes, never leave viewers frozen forever:
+                    // kick preview-only popups and smoothly return regular viewers to the default screen.
+                    if sid_cleanup.starts_with("window:") {
+                        let mut wakers = Vec::new();
+                        if let Ok(mut subs) = subs_cleanup.lock() {
+                            subs.retain_mut(|s| {
+                                if s.target_screen.as_deref() == Some(sid_cleanup.as_str()) {
+                                    if s.is_preview_only {
+                                        s.kick();
+                                        return false;
+                                    }
+                                    s.target_screen = None;
+                                    s.screen_epoch.fetch_add(1, Ordering::AcqRel);
+                                    s.tx.clear_pending();
+                                    wakers.push(s.tx.waker());
+                                }
+                                true
+                            });
+                        }
+                        for w in wakers {
+                            w.wake();
+                        }
                     }
                 });
             }
@@ -2027,6 +2049,13 @@ impl SessionRegistry {
             self.sync_capture_pause_states();
         }
         Ok(())
+    }
+
+    /// Ensure the default Web capture (standalone or follow-iPad) is started and unpaused when
+    /// a viewer falls back to the default screen (e.g. after a shared single window closes).
+    pub fn ensure_default_web_capture_ready(&self) {
+        let _ = self.ensure_standalone_web_capture();
+        self.sync_capture_pause_states();
     }
 
     pub(super) fn ensure_standalone_web_capture(&self) -> Result<()> {
@@ -2772,7 +2801,7 @@ impl SessionRegistry {
         // Always sync capture pause states on viewer join (e.g. Viewer 2 joining while Viewer 1
         // had paused standalone capture in a background tab, or shared-mode iPad paused).
         self.sync_capture_pause_states();
-        self.request_active_keyframes();
+        self.request_keyframe_for_target(target_screen.as_deref());
 
         Ok(WebStreamSubscription {
             id: sub_id,

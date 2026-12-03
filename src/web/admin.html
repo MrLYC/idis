@@ -2502,7 +2502,7 @@ async function refreshAdmin() {
     return '<span class="badge" style="background:rgba(139,148,158,.16);color:var(--muted)">离线</span>';
   };
   const formatLastConnected = (t) => {
-    const ts = Number(t.last_connected_at || t.last_seen_at || t.trusted_at || 0);
+    const ts = Number(t.last_connected_at || t.last_seen_at || 0);
     const exact = formatLocalDateTime(ts);
     if (t.connected) {
       return `<span style="color:var(--ok);font-weight:600;font-size:12px">当前在线</span>${exact ? `<div style="color:var(--muted);font-size:11px" title="${esc(exact)}">${esc(exact)}</div>` : ''}`;
@@ -2533,7 +2533,7 @@ async function refreshAdmin() {
     d.settings.trust_ttl_hours,
     d.trusted_devices.map(t => [
       t.fingerprint, t.name, t.model, !!t.connected, Number(t.active_connections || 0),
-      t.connected ? 0 : Number(t.last_connected_at || t.last_seen_at || t.trusted_at || 0),
+      t.connected ? 0 : Number(t.last_connected_at || t.last_seen_at || 0),
       t.expires_at, t.connected ? 0 : t.last_seen_at,
       !!(t.is_web ?? (String(t.model || '').toLowerCase() === 'web browser')),
       !!t.auto_web_control,
@@ -4530,10 +4530,15 @@ async function setIpadSessionScreen(key, screenId) {
   }
 }
 
+function truncateGraphemeSafe(str, maxChars) {
+  const chars = Array.from(String(str || ''));
+  return chars.length > maxChars ? `${chars.slice(0, maxChars).join('')}…` : String(str || '');
+}
+
 function formatWindowOptionLabel(w) {
   const app = String((w && w.app) || '').trim();
   const rawTitle = String((w && w.title) || '').trim();
-  const shortTitle = rawTitle.length > 32 ? `${rawTitle.slice(0, 32)}…` : rawTitle;
+  const shortTitle = truncateGraphemeSafe(rawTitle, 32);
   const name = shortTitle && shortTitle.toLowerCase() !== app.toLowerCase()
     ? `${app} - ${shortTitle}`
     : (app || `窗口 #${w.id}`);
@@ -4758,10 +4763,16 @@ async function openScreenPreviewPopup(screenId, width, height, msgEl, titleFallb
   // 1) Prefer true chromeless always-on-top Document Picture-in-Picture when available (Chrome/Edge in secure context)
   let pipWin = null;
   let pipIframe = null;
+  let pipRequested = false;
+  let pipClosedEarly = false;
   if (typeof window !== 'undefined' && window.documentPictureInPicture && typeof window.documentPictureInPicture.requestWindow === 'function') {
     try {
       pipWin = await window.documentPictureInPicture.requestWindow({ width: popupW, height: popupH });
       if (pipWin && pipWin.document) {
+        pipRequested = true;
+        if (typeof pipWin.addEventListener === 'function') {
+          pipWin.addEventListener('pagehide', () => { pipClosedEarly = true; }, { once: true });
+        }
         pipWin.document.title = `idis · ${titleFallback}`;
         pipWin.document.body.style.cssText = 'margin:0;padding:0;background:#000;overflow:hidden;width:100vw;height:100vh;';
         pipIframe = pipWin.document.createElement('iframe');
@@ -4776,6 +4787,7 @@ async function openScreenPreviewPopup(screenId, width, height, msgEl, titleFallb
   }
   // 2) Fallback: minimal chromeless-style popup window (works across all browsers & plain LAN HTTP)
   let popup = null;
+  let popupRequested = false;
   if (!pipWin) {
     const scrW = (typeof screen !== 'undefined' && screen.availWidth) ? screen.availWidth : 1280;
     const scrH = (typeof screen !== 'undefined' && screen.availHeight) ? screen.availHeight : 800;
@@ -4786,6 +4798,7 @@ async function openScreenPreviewPopup(screenId, width, height, msgEl, titleFallb
       `idis_preview_${String(screenId).replace(/[^a-zA-Z0-9_]/g, '_')}`,
       `popup=yes,width=${popupW},height=${popupH},left=${left},top=${top},menubar=no,toolbar=no,location=no,status=no,personalbar=no,directories=no,scrollbars=no,resizable=yes`
     );
+    popupRequested = !!popup;
   }
   const r = await api('/api/admin/screens/browse', {
     method: 'POST',
@@ -4801,20 +4814,35 @@ async function openScreenPreviewPopup(screenId, width, height, msgEl, titleFallb
   }
   const url = `${location.protocol}//${location.hostname}:${r.data.viewer_port}${r.data.path}`;
   const label = r.data.screen_label || titleFallback;
-  if (pipWin && !pipWin.closed && pipIframe) {
-    pipWin.document.title = `idis · ${label}`;
-    pipIframe.src = url;
-    if (msgEl) { msgEl.className = 'msg ok'; msgEl.textContent = `已打开「${label}」无工具栏置顶小窗（Document PiP）。`; }
-    showToast(`已弹出「${label}」无工具栏小窗`, 'ok');
-  } else if (popup && !popup.closed) {
-    popup.location.href = url;
-    popup.focus();
-    if (msgEl) { msgEl.className = 'msg ok'; msgEl.textContent = `已打开「${label}」极简预览小窗（也可在窗口内点击「画中画」弹出无边框置顶小窗）。`; }
-    showToast(`已弹出「${label}」极简小窗`, 'ok');
+  if (pipRequested) {
+    if (pipWin && !pipWin.closed && !pipClosedEarly && pipIframe) {
+      pipWin.document.title = `idis · ${label}`;
+      pipIframe.src = url;
+      if (msgEl) { msgEl.className = 'msg ok'; msgEl.textContent = `已打开「${label}」无工具栏置顶小窗（Document PiP）。`; }
+      showToast(`已弹出「${label}」无工具栏小窗`, 'ok');
+    } else {
+      // User closed the PiP window before the browse ticket returned: treat as cancel, never open a surprise tab.
+      if (msgEl) { msgEl.className = 'msg'; msgEl.textContent = '已取消打开预览小窗。'; }
+    }
+  } else if (popupRequested) {
+    if (popup && !popup.closed) {
+      popup.location.href = url;
+      if (typeof popup.focus === 'function') popup.focus();
+      if (msgEl) { msgEl.className = 'msg ok'; msgEl.textContent = `已打开「${label}」极简预览小窗（也可在窗口内点击「画中画」弹出无边框置顶小窗）。`; }
+      showToast(`已弹出「${label}」极简小窗`, 'ok');
+    } else {
+      if (msgEl) { msgEl.className = 'msg'; msgEl.textContent = '已取消打开预览小窗。'; }
+    }
   } else {
-    window.open(url, '_blank');
-    if (msgEl) { msgEl.className = 'msg ok'; msgEl.textContent = `已打开「${label}」预览页。`; }
-    showToast(`已打开「${label}」预览页`, 'ok');
+    const tab = window.open(url, '_blank');
+    if (tab) {
+      if (msgEl) { msgEl.className = 'msg ok'; msgEl.textContent = `已打开「${label}」预览页。`; }
+      showToast(`已打开「${label}」预览页`, 'ok');
+    } else {
+      const warnTxt = '浏览器拦截了弹窗，请在地址栏允许弹出窗口后重试。';
+      if (msgEl) { msgEl.className = 'msg warn'; msgEl.textContent = warnTxt; }
+      showToast('浏览器拦截了弹窗，请允许弹出窗口', 'warn');
+    }
   }
   refreshAdmin();
 }
@@ -4880,11 +4908,11 @@ function renderShareableWindows(d) {
         const sel = wid === selectedShareWindowId;
         const app = String(w.app || '').trim();
         const rawTitle = String(w.title || '').trim();
-        const shortTitle = rawTitle.length > 28 ? `${rawTitle.slice(0, 28)}…` : rawTitle;
+        const shortTitle = truncateGraphemeSafe(rawTitle, 28);
         const label = shortTitle && shortTitle.toLowerCase() !== app.toLowerCase()
           ? `${app} · ${shortTitle}`
           : (app || `窗口 #${wid}`);
-        return `<button type="button" class="win-chip ${sel ? 'selected' : ''}" aria-pressed="${sel}" data-win-id="${wid}" onclick="selectShareWindow(${wid})" title="${esc(`${app}${rawTitle ? ' - ' + rawTitle : ''} (${w.width}×${w.height})`)}">${esc(label)} <span style="color:var(--muted);font-size:11px">${w.width}×${w.height}</span></button>`;
+        return `<button type="button" class="win-chip ${sel ? 'selected' : ''}" aria-pressed="${sel}" data-win-id="${wid}" onclick="selectShareWindow(${wid})" title="${esc(`${app}${rawTitle ? ' - ' + rawTitle : ''} (${Number(w.width) || 0}×${Number(w.height) || 0})`)}"><bdi>${esc(label)}</bdi> <span style="color:var(--muted);font-size:11px">${Number(w.width) || 0}×${Number(w.height) || 0}</span></button>`;
       }).join('');
     }
   }

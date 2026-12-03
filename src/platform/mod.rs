@@ -644,6 +644,13 @@ pub trait DisplayBackend: Send + Sync {
         Vec::new()
     }
 
+    /// Look up one exact shareable window by ID without being affected by list truncation caps.
+    fn find_shareable_window(&self, window_id: u32) -> Option<ShareableWindowInfo> {
+        self.list_shareable_windows()
+            .into_iter()
+            .find(|w| w.id == window_id)
+    }
+
     /// Capture a lossless PNG screenshot of an arbitrary OS display (`display_id == 0` -> primary)
     /// without requiring an active H.264 streaming session.
     fn save_display_screenshot_png(

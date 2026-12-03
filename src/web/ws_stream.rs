@@ -360,7 +360,8 @@ pub(super) fn handle_ws_stream(
                                             if last_idr_req.elapsed() >= Duration::from_millis(300)
                                             {
                                                 last_idr_req = Instant::now();
-                                                reader_registry.request_active_keyframes();
+                                                reader_registry
+                                                    .request_keyframe_for_viewer(viewer_id);
                                             }
                                         }
                                         Some("viewer_visibility") => {
@@ -732,7 +733,12 @@ pub(super) fn handle_ws_stream(
                 }
             }
             if screen_switched {
-                state.registry.request_active_keyframes();
+                if cur_target_screen.is_none() {
+                    state.registry.ensure_default_web_capture_ready();
+                }
+                state
+                    .registry
+                    .request_keyframe_for_target(cur_target_screen.as_deref());
             }
         }
 
@@ -913,7 +919,7 @@ pub(super) fn handle_ws_stream(
                     }
                 }
             }
-            state.registry.request_active_keyframes();
+            state.registry.request_keyframe_for_viewer(viewer_id);
         }
 
         match sub.rx.recv_timeout_shared_tagged(Duration::from_millis(120)) {
@@ -963,7 +969,9 @@ pub(super) fn handle_ws_stream(
                     if viewer_awaiting_idr && !frame.is_keyframe {
                         if last_kf_req.elapsed() >= Duration::from_millis(300) {
                             last_kf_req = Instant::now();
-                            state.registry.request_active_keyframes();
+                            state
+                                .registry
+                                .request_keyframe_for_target(Some(pinned_id.as_str()));
                         }
                         continue;
                     }
@@ -1045,7 +1053,7 @@ pub(super) fn handle_ws_stream(
                     viewer_awaiting_idr = true;
                     if last_kf_req.elapsed() >= Duration::from_millis(300) {
                         last_kf_req = Instant::now();
-                        state.registry.request_active_keyframes();
+                        state.registry.request_keyframe_for_target(None);
                     }
                     continue;
                 }
@@ -1075,7 +1083,7 @@ pub(super) fn handle_ws_stream(
                 if viewer_awaiting_idr && !frame.is_keyframe {
                     if last_kf_req.elapsed() >= Duration::from_millis(300) {
                         last_kf_req = Instant::now();
-                        state.registry.request_active_keyframes();
+                        state.registry.request_keyframe_for_target(None);
                     }
                     continue;
                 }
@@ -1101,7 +1109,7 @@ pub(super) fn handle_ws_stream(
                 if viewer_awaiting_idr && !frame.is_keyframe {
                     if last_kf_req.elapsed() >= Duration::from_millis(300) {
                         last_kf_req = Instant::now();
-                        state.registry.request_active_keyframes();
+                        state.registry.request_keyframe_for_target(None);
                     }
                     continue;
                 }
@@ -1128,7 +1136,7 @@ pub(super) fn handle_ws_stream(
                     if viewer_awaiting_idr && !pkt.is_keyframe {
                         if last_kf_req.elapsed() >= Duration::from_millis(300) {
                             last_kf_req = Instant::now();
-                            state.registry.request_active_keyframes();
+                            state.registry.request_keyframe_for_target(None);
                         }
                         continue;
                     }
@@ -1181,7 +1189,7 @@ pub(super) fn handle_ws_stream(
                 {
                     // Retry keyframe request on static screens so a missed <80ms edge never stalls.
                     last_kf_req = Instant::now();
-                    state.registry.request_active_keyframes();
+                    state.registry.request_keyframe_for_viewer(viewer_id);
                 }
                 if sub.target_screen().is_none() {
                     let cur_source = state.registry.current_web_stream_source();

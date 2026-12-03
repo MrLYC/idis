@@ -44,6 +44,7 @@ pub struct MockBackend {
     pub shareable_windows: Arc<Mutex<Vec<crate::platform::ShareableWindowInfo>>>,
     pub recorded_pauses: Arc<Mutex<Vec<bool>>>,
     pub keyframe_requests: Arc<AtomicUsize>,
+    pub recorded_keyframe_targets: Arc<Mutex<Vec<(u32, u32)>>>,
     pub query_cursor_calls: Arc<AtomicUsize>,
     pub cursor_visible: Arc<AtomicBool>,
     pub cursor_pos: Arc<Mutex<(u32, u32)>>,
@@ -88,6 +89,7 @@ impl Default for MockBackend {
             shareable_windows: Arc::new(Mutex::new(Vec::new())),
             recorded_pauses: Arc::new(Mutex::new(Vec::new())),
             keyframe_requests: Arc::new(AtomicUsize::new(0)),
+            recorded_keyframe_targets: Arc::new(Mutex::new(Vec::new())),
             query_cursor_calls: Arc::new(AtomicUsize::new(0)),
             cursor_visible: Arc::new(AtomicBool::new(true)),
             cursor_pos: Arc::new(Mutex::new((100, 120))),
@@ -153,6 +155,17 @@ impl MockBackend {
             false
         }
     }
+
+    /// Close capture sender at `idx` (0-based) to simulate unexpected capture termination (e.g. closed window).
+    pub fn close_capture_sender(&self, idx: usize) -> bool {
+        let senders = self.frame_senders.lock().unwrap();
+        if let Some(tx) = senders.get(idx) {
+            tx.close();
+            true
+        } else {
+            false
+        }
+    }
 }
 
 struct MockBonjour;
@@ -183,6 +196,7 @@ impl Drop for MockVirtualDisplay {
 
 struct MockCapture {
     display_id: u32,
+    window_id: u32,
     bounds_map: DisplayBoundsMap,
     is_virtual: bool,
     stop_flag: Arc<AtomicBool>,
@@ -195,6 +209,7 @@ struct MockCapture {
     recorded_quality_updates: Arc<Mutex<Vec<(u32, u32, u32)>>>,
     recorded_pauses: Arc<Mutex<Vec<bool>>>,
     keyframe_requests: Arc<AtomicUsize>,
+    recorded_keyframe_targets: Arc<Mutex<Vec<(u32, u32)>>>,
     query_cursor_calls: Arc<AtomicUsize>,
     cursor_visible: Arc<AtomicBool>,
     cursor_pos: Arc<Mutex<(u32, u32)>>,
@@ -225,6 +240,10 @@ impl CaptureHandle for MockCapture {
 
     fn request_keyframe(&self) {
         self.keyframe_requests.fetch_add(1, Ordering::AcqRel);
+        self.recorded_keyframe_targets
+            .lock()
+            .unwrap()
+            .push((self.display_id, self.window_id));
     }
 
     fn set_show_cursor(&mut self, show_cursor: bool) -> Result<()> {
@@ -583,6 +602,7 @@ impl DisplayBackend for MockBackend {
         Ok((
             Box::new(MockCapture {
                 display_id,
+                window_id: params.window_id,
                 bounds_map: self.mock_display_bounds.clone(),
                 is_virtual,
                 stop_flag,
@@ -595,6 +615,7 @@ impl DisplayBackend for MockBackend {
                 recorded_quality_updates: self.recorded_quality_updates.clone(),
                 recorded_pauses: self.recorded_pauses.clone(),
                 keyframe_requests: self.keyframe_requests.clone(),
+                recorded_keyframe_targets: self.recorded_keyframe_targets.clone(),
                 query_cursor_calls: self.query_cursor_calls.clone(),
                 cursor_visible: self.cursor_visible.clone(),
                 cursor_pos: self.cursor_pos.clone(),

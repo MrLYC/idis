@@ -735,8 +735,8 @@ impl SessionRegistry {
         );
     }
 
-    /// Ask all active capture encoders to emit an immediate IDR keyframe (used on Web viewer join,
-    /// P2P fallback, MSE queue recovery, and tab foreground resume).
+    /// Ask all active capture encoders to emit an immediate IDR keyframe (used for truly global
+    /// transitions such as host screen unlock).
     pub fn request_active_keyframes(&self) {
         let mut handles: Vec<SharedCaptureHandle> = Vec::new();
         {
@@ -765,20 +765,96 @@ impl SessionRegistry {
         }
     }
 
+    /// Ask ONLY the capture encoder backing `target_screen` (`None` = default Web stream,
+    /// `Some("window:<id>")` / `Some("vd:<id>")` / `Some("ipad:<key>")` / etc.) to emit an
+    /// immediate IDR keyframe, avoiding unnecessary IDR bitrate spikes on unrelated iPads or
+    /// other pinned window/virtual-display streams.
+    pub fn request_keyframe_for_target(&self, target_screen: Option<&str>) {
+        let handle: Option<SharedCaptureHandle> = if let Some(tid) = target_screen {
+            if let Some(ipad_key) = tid.strip_prefix("ipad:") {
+                let target_lower = ipad_key.to_ascii_lowercase();
+                self.sessions.lock().ok().and_then(|sessions| {
+                    sessions.values().find_map(|sess| {
+                        let cap = sess.capture.as_ref()?;
+                        let matches_fp = sess
+                            .fingerprint
+                            .as_deref()
+                            .is_some_and(|fp| fp.eq_ignore_ascii_case(&target_lower));
+                        let matches_name = sess
+                            .handshake
+                            .as_ref()
+                            .is_some_and(|hs| hs.name.trim().eq_ignore_ascii_case(&target_lower));
+                        (matches_fp || matches_name).then(|| cap.handle.clone())
+                    })
+                })
+            } else {
+                self.custom_web_captures
+                    .lock()
+                    .ok()
+                    .and_then(|custom| custom.get(tid).map(|c| c.handle.clone()))
+            }
+        } else {
+            let standalone_hdl = self
+                .standalone_web_capture
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|c| c.handle.clone()));
+            if standalone_hdl.is_some() {
+                standalone_hdl
+            } else {
+                let owner_id = self.web_follow_ipad_session_id.load(Ordering::Acquire);
+                self.sessions.lock().ok().and_then(|sessions| {
+                    if owner_id != 0 {
+                        if let Some(cap) = sessions
+                            .values()
+                            .find(|s| s.id == owner_id)
+                            .and_then(|s| s.capture.as_ref())
+                        {
+                            return Some(cap.handle.clone());
+                        }
+                    }
+                    sessions
+                        .values()
+                        .find_map(|s| s.capture.as_ref().map(|c| c.handle.clone()))
+                })
+            }
+        };
+        if let Some(hdl) = handle {
+            if let Ok(g) = hdl.try_lock() {
+                g.request_keyframe();
+            }
+        }
+    }
+
+    /// Ask ONLY the capture encoder currently watched by `viewer_id` to emit an immediate IDR.
+    pub fn request_keyframe_for_viewer(&self, viewer_id: u64) {
+        let target = self.web_subscribers.lock().ok().and_then(|subs| {
+            subs.iter()
+                .find(|s| s.id == viewer_id)
+                .map(|s| s.target_screen.clone())
+        });
+        if let Some(target_screen) = target {
+            self.request_keyframe_for_target(target_screen.as_deref());
+        }
+    }
+
     /// Update a Web viewer's tab visibility (background tabs pause WS push & allow idle capture pause).
     pub fn set_web_viewer_visible(&self, viewer_id: u64, visible: bool) {
-        let changed = {
+        let (changed, target_screen) = {
             let subs = self.web_subscribers.lock().unwrap();
             if let Some(entry) = subs.iter().find(|s| s.id == viewer_id) {
-                entry.visible.swap(visible, Ordering::AcqRel) != visible
+                (
+                    entry.visible.swap(visible, Ordering::AcqRel) != visible,
+                    entry.target_screen.clone(),
+                )
             } else {
-                false
+                (false, None)
             }
         };
         if changed {
             self.sync_capture_pause_states();
             if visible {
-                self.request_active_keyframes();
+                self.request_keyframe_for_target(target_screen.as_deref());
             }
         }
     }

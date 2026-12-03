@@ -898,6 +898,7 @@ static CVPixelBufferRef id_pixel_buffer_from_cgimage(CGImageRef image, uint32_t 
 @property (nonatomic, assign) uint32_t windowID;
 @property (nonatomic, assign) uint32_t lastWindowLogW;
 @property (nonatomic, assign) uint32_t lastWindowLogH;
+@property (nonatomic, assign) uint32_t windowMissingChecks;
 @property (nonatomic, strong) dispatch_source_t windowResizeTimer;
 @property (nonatomic, assign) uint32_t requestedLogicalW;
 @property (nonatomic, assign) uint32_t requestedLogicalH;
@@ -2094,6 +2095,7 @@ static BOOL id_query_window_bounds(uint32_t windowID, CGRect *outBounds) {
                                     || atomic_load_explicit(&strongWatch->_stopped, memory_order_acquire)
                                     || atomic_load_explicit(&strongWatch->_sleeping, memory_order_acquire)
                                     || atomic_load_explicit(&strongWatch->_paused, memory_order_acquire)
+                                    || atomic_load_explicit(&strongWatch->_windowResizePending, memory_order_acquire)
                                     || atomic_load_explicit(&strongWatch->_generation, memory_order_acquire) != startGen
                                     || atomic_load_explicit(&strongWatch->_loggedFirstPb, memory_order_acquire)) {
                                     return;
@@ -2291,8 +2293,15 @@ static BOOL id_query_window_bounds(uint32_t windowID, CGRect *outBounds) {
                     && !atomic_load_explicit(&strongSelf->_stopped, memory_order_acquire)
                     && !atomic_load_explicit(&strongSelf->_sleeping, memory_order_acquire)
                     && atomic_load_explicit(&strongSelf->_generation, memory_order_acquire) == myGen) {
-                    if (atomic_load_explicit(&gLastScreenCaptureDenied, memory_order_acquire) || attempt >= 6) {
-                        id_diag_log("sc_restart_stopped", @"attempt=%d denied=%d vdOk=%d encOk=%d", attempt, atomic_load_explicit(&gLastScreenCaptureDenied, memory_order_acquire) ? 1 : 0, vdOk ? 1 : 0, encOk ? 1 : 0);
+                    CGRect winCheckRect = CGRectZero;
+                    BOOL winGone = (strongSelf.windowID != 0 && attempt >= 2 && !id_query_window_bounds(strongSelf.windowID, &winCheckRect));
+                    if (atomic_load_explicit(&gLastScreenCaptureDenied, memory_order_acquire) || attempt >= 6 || winGone) {
+                        id_diag_log("sc_restart_stopped", @"attempt=%d denied=%d vdOk=%d encOk=%d winGone=%d", attempt, atomic_load_explicit(&gLastScreenCaptureDenied, memory_order_acquire) ? 1 : 0, vdOk ? 1 : 0, encOk ? 1 : 0, winGone ? 1 : 0);
+                        if (strongSelf.windowID != 0 && strongSelf.queue) {
+                            dispatch_async(strongSelf.queue, ^{
+                                [strongSelf notifyCaptureEndedLocked];
+                            });
+                        }
                         return;
                     }
                     // Capped exponential backoff (0.5s -> 1s -> 2s -> 4s -> 5s), bounded to avoid infinite flicker loops.
@@ -2304,6 +2313,15 @@ static BOOL id_query_window_bounds(uint32_t windowID, CGRect *outBounds) {
             }
         }
     );
+}
+
+- (void)notifyCaptureEndedLocked {
+    if (atomic_load_explicit(&_stopped, memory_order_acquire)) return;
+    IDFrameCallback cb = self.callback;
+    void *cbCtx = self.callbackCtx;
+    if (cb && cbCtx) {
+        cb(cbCtx, 0, 0, 0, -1, NULL, 0);
+    }
 }
 
 - (void)scheduleCaptureRestartAfterMs:(int64_t)delayMs targetW:(uint32_t)targetW targetH:(uint32_t)targetH {
@@ -2508,6 +2526,18 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
             || atomic_load_explicit(&strongSelf->_sleeping, memory_order_acquire)
             || atomic_load_explicit(&strongSelf->_paused, memory_order_acquire)) return;
         if (stream != strongSelf.scStream) return;
+        if (strongSelf.windowID != 0) {
+            CGRect winCheckRect = CGRectZero;
+            if (!id_query_window_bounds(strongSelf.windowID, &winCheckRect)) {
+                id_diag_log("sc_window_closed_on_stop", @"windowID=%u", strongSelf.windowID);
+                if (strongSelf.queue) {
+                    dispatch_async(strongSelf.queue, ^{
+                        [strongSelf notifyCaptureEndedLocked];
+                    });
+                }
+                return;
+            }
+        }
         [strongSelf scheduleCaptureRestartAfterMs:500 targetW:0 targetH:0];
     });
 }
@@ -2547,6 +2577,7 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
         if (self.modeCheckCounter % 3 == 0 || atomic_load_explicit(&_windowResizePending, memory_order_acquire)) {
             CGRect liveWinBounds = CGRectZero;
             if (id_query_window_bounds(self.windowID, &liveWinBounds)) {
+                self.windowMissingChecks = 0;
                 uint32_t liveW = ((uint32_t)llround(liveWinBounds.size.width)) & ~1u;
                 uint32_t liveH = ((uint32_t)llround(liveWinBounds.size.height)) & ~1u;
                 if (liveW >= 64 && liveH >= 64) {
@@ -2589,6 +2620,7 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
                                                           height:&nextH
                                                     logicalWidth:strongSelf.lastWindowLogW
                                                    logicalHeight:strongSelf.lastWindowLogH];
+                            atomic_store_explicit(&strongSelf->_captureTier, 0, memory_order_release);
                             id_diag_log("sc_window_resize_settle", @"windowID=%u log=%ux%u -> pix=%ux%u", strongSelf.windowID, strongSelf.lastWindowLogW, strongSelf.lastWindowLogH, nextW, nextH);
                             [strongSelf scheduleCaptureRestartAfterMs:0 targetW:nextW targetH:nextH attempt:0];
                         });
@@ -2596,6 +2628,14 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
                         self.windowResizeTimer = timer;
                         return;
                     }
+                }
+            } else {
+                self.windowMissingChecks++;
+                if (self.windowMissingChecks >= 2) {
+                    self.windowMissingChecks = 0;
+                    id_diag_log("sc_window_gone_in_stream", @"windowID=%u", self.windowID);
+                    [self notifyCaptureEndedLocked];
+                    return;
                 }
             }
         }
@@ -2988,8 +3028,10 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
         effFps = self.fps > 0 ? self.fps : 30;
         effMaxEdge = self.maxPixelEdge;
 
-        uint32_t logW = self.requestedLogicalW >= 320 ? self.requestedLogicalW : 1024;
-        uint32_t logH = self.requestedLogicalH >= 240 ? self.requestedLogicalH : 768;
+        uint32_t minW = self.windowID != 0 ? 128u : 320u;
+        uint32_t minH = self.windowID != 0 ? 96u : 240u;
+        uint32_t logW = self.requestedLogicalW >= minW ? self.requestedLogicalW : (self.windowID != 0 ? 640u : 1024u);
+        uint32_t logH = self.requestedLogicalH >= minH ? self.requestedLogicalH : (self.windowID != 0 ? 480u : 768u);
         [self computeCapturePixelWidth:&newPixW height:&newPixH logicalWidth:logW logicalHeight:logH];
         uint32_t scFps = atomic_load_explicit(&self->_scConfiguredFps, memory_order_acquire);
         // Only reconfigure SCStream when pixel dimensions change or target FPS exceeds SCStream's
@@ -3014,7 +3056,9 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
     if (!needStreamUpdate) {
         return YES;
     }
-    if (newPixW < 320 || newPixH < 240) {
+    uint32_t minPixW = self.windowID != 0 ? 128u : 320u;
+    uint32_t minPixH = self.windowID != 0 ? 96u : 240u;
+    if (newPixW < minPixW || newPixH < minPixH) {
         dispatch_sync(self.queue, ^{
             if (atomic_load_explicit(&self->_stopped, memory_order_acquire)) return;
             self.fps = savedPrevFps;
@@ -3672,7 +3716,6 @@ char *id_macos_list_shareable_windows(void) {
                 @"height": @(h),
                 @"on_screen": @(onScreen),
             }];
-            if (items.count >= 80) break;
         }
         CFRelease(arr);
         [items sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
@@ -3683,9 +3726,64 @@ char *id_macos_list_shareable_windows(void) {
             if (appCmp != NSOrderedSame) return appCmp;
             return [a[@"id"] compare:b[@"id"]];
         }];
+        if (items.count > 80) {
+            [items removeObjectsInRange:NSMakeRange(80, items.count - 80)];
+        }
         NSError *jsonErr = nil;
         NSData *data = [NSJSONSerialization dataWithJSONObject:items options:0 error:&jsonErr];
         if (!data || jsonErr) return strdup("[]");
+        char *buf = (char *)malloc(data.length + 1);
+        if (!buf) return NULL;
+        memcpy(buf, data.bytes, data.length);
+        buf[data.length] = '\0';
+        return buf;
+    }
+}
+
+char *id_macos_get_shareable_window(uint32_t window_id) {
+    @autoreleasepool {
+        if (window_id == 0) return NULL;
+        CFArrayRef arr = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionIncludingWindow,
+            (CGWindowID)window_id
+        );
+        if (!arr) return NULL;
+        pid_t selfPid = getpid();
+        NSDictionary *matched = nil;
+        if (CFArrayGetCount(arr) > 0) {
+            NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(arr, 0);
+            NSNumber *layerNum = info[(id)kCGWindowLayer];
+            NSNumber *pidNum = info[(id)kCGWindowOwnerPID];
+            NSString *owner = info[(id)kCGWindowOwnerName];
+            CGRect bounds = CGRectZero;
+            CFDictionaryRef bDict = (__bridge CFDictionaryRef)info[(id)kCGWindowBounds];
+            if (layerNum && layerNum.intValue == 0
+                && (!pidNum || pidNum.intValue != (int)selfPid)
+                && [owner isKindOfClass:[NSString class]] && owner.length > 0
+                && bDict && CGRectMakeWithDictionaryRepresentation(bDict, &bounds)) {
+                uint32_t w = (uint32_t)llround(bounds.size.width);
+                uint32_t h = (uint32_t)llround(bounds.size.height);
+                if (w >= 120 && h >= 80) {
+                    NSString *title = info[(id)kCGWindowName];
+                    if (![title isKindOfClass:[NSString class]]) title = @"";
+                    title = [title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                    BOOL onScreen = [info[(id)kCGWindowIsOnscreen] boolValue];
+                    matched = @{
+                        @"id": @(window_id),
+                        @"app": owner,
+                        @"title": title,
+                        @"width": @(w),
+                        @"height": @(h),
+                        @"on_screen": @(onScreen),
+                    };
+                }
+            }
+        }
+        CFRelease(arr);
+        if (!matched) return NULL;
+        NSError *jsonErr = nil;
+        NSData *data = [NSJSONSerialization dataWithJSONObject:matched options:0 error:&jsonErr];
+        if (!data || jsonErr) return NULL;
         char *buf = (char *)malloc(data.length + 1);
         if (!buf) return NULL;
         memcpy(buf, data.bytes, data.length);

@@ -7616,6 +7616,68 @@ fn macos_single_window_share_view_only_and_browse_e2e() {
     let _ = unblock_tx.send(());
     let _ = pending_handle.join();
 
+    // 5) A5 regression: targeted keyframe request for a window:777 viewer must ONLY hit window_id=777,
+    //    never spamming unrelated captures (e.g. main screen / iPad captures).
+    {
+        mock.recorded_keyframe_targets.lock().unwrap().clear();
+        reg.request_keyframe_for_viewer(regular_id);
+        let kf_targets = mock.recorded_keyframe_targets.lock().unwrap().clone();
+        assert!(
+            !kf_targets.is_empty() && kf_targets.iter().all(|&(_, wid)| wid == 777),
+            "A5 regression: targeted keyframe for window:777 viewer must ONLY hit window 777, got {kf_targets:?}"
+        );
+    }
+
+    // 6) B1 regression: when the shared window closes (backend closes FrameSender), preview-only popup is
+    //    kicked cleanly and regular viewer automatically returns to default screen (target_screen == null).
+    let win_sender_idx = mock
+        .recorded_capture_window_ids
+        .lock()
+        .unwrap()
+        .iter()
+        .position(|&wid| wid == 777)
+        .expect("window 777 capture index");
+    assert!(mock.close_capture_sender(win_sender_idx));
+
+    // Regular viewer must switch back to default screen (`target_screen == null`) promptly
+    let mut returned_to_default = false;
+    for _ in 0..40 {
+        let (_, _, st_body) = http_call_full(addr, "GET", "/api/admin/state", None, None);
+        let st_val: serde_json::Value = serde_json::from_str(&st_body).unwrap();
+        if let Some(v) = st_val["web_viewers"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|v| v["id"] == regular_id))
+        {
+            if v["target_screen"].is_null() {
+                returned_to_default = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        returned_to_default,
+        "B1 regression: closing shared window:777 must automatically return regular viewer to default screen"
+    );
+    // Preview-only popup watching window:777 must be evicted cleanly
+    let mut preview_evicted = false;
+    for _ in 0..40 {
+        let (_, _, st_body) = http_call_full(addr, "GET", "/api/admin/state", None, None);
+        let st_val: serde_json::Value = serde_json::from_str(&st_body).unwrap();
+        let has_preview = st_val["web_viewers"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v["is_preview_only"] == true));
+        if !has_preview {
+            preview_evicted = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        preview_evicted,
+        "B1 regression: closing shared window:777 must kick preview-only popup instead of freezing forever"
+    );
+
     drop(preview_ws);
     drop(viewer_ws);
     stop.store(true, Ordering::SeqCst);

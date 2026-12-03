@@ -1748,6 +1748,89 @@ console.log('PASS [2/6]: viewer.html approval, 4001 non-reconnect, QuotaExceeded
     'A3 regression: polling while a trusted device is online must NOT rebuild #trustedBody every 2s'
   );
 
+  // A11 regression: trusted device with no connection history (last_connected_at=0, last_seen_at=0) must show 暂无记录 (not trusted_at)
+  delete trustedBodyEl.innerHTML;
+  permStatePayload.trusted_devices = [
+    {
+      fingerprint: 'fp-never-seen',
+      name: 'Fresh Device',
+      model: 'Web Browser',
+      connected: false,
+      active_connections: 0,
+      last_connected_at: 0,
+      last_seen_at: 0,
+      trusted_at: 1699990000,
+      expires_at: 1700086500,
+      is_web: true,
+      auto_web_control: false,
+    },
+  ];
+  await envPerm.ctx.refreshAdmin();
+  assert.ok(
+    envPerm.elements.get('trustedBody').innerHTML.includes('暂无记录')
+      && !envPerm.elements.get('trustedBody').innerHTML.includes('2023-'),
+    'A11 regression: last_connected_at=0 must show 暂无记录 rather than falling back to trusted_at'
+  );
+
+  // A12 regression: emoji-safe truncation & <bdi> isolation in window chips
+  const emojiTitle = '🚀'.repeat(30);
+  const truncEmoji = envPerm.ctx.truncateGraphemeSafe(emojiTitle, 28);
+  assert.ok(
+    truncEmoji.endsWith('…') && truncEmoji.isWellFormed() && Array.from(truncEmoji).length === 29,
+    'A12 regression: truncateGraphemeSafe must never split emoji surrogate pairs'
+  );
+  assert.ok(
+    envPerm.elements.get('shareWindowChips').innerHTML.includes('<bdi>'),
+    'A12 regression: .win-chip label must be wrapped in <bdi> for RTL safety'
+  );
+
+  // A10 regression: openScreenPreviewPopup handles blocked popup & early-closed PiP window without false success or surprise tab
+  let openCalls = [];
+  const origWinOpen = envPerm.ctx.window.open;
+  const origPip = envPerm.ctx.window.documentPictureInPicture;
+  const msgMock = { className: '', textContent: '' };
+  envPerm.ctx.window.documentPictureInPicture = null;
+  envPerm.ctx.window.open = (...args) => { openCalls.push(args); return null; };
+  // Mock /api/admin/screens/browse in a lightweight isolated env
+  const envPop = createDomEnv(adminHtml, {
+    fetchImpl: async (url) => {
+      if (url === '/api/admin/screens/browse') {
+        return { ok: true, status: 200, json: async () => ({ viewer_port: 8788, path: '/view?popup=1&screen=main&ticket=t1', screen_label: '主屏幕' }) };
+      }
+      return { ok: true, status: 200, json: async () => permStatePayload };
+    },
+  });
+  let popOpenCount = 0;
+  envPop.ctx.window.documentPictureInPicture = null;
+  envPop.ctx.window.open = () => { popOpenCount += 1; return null; };
+  await envPop.ctx.openScreenPreviewPopup('main', 640, 480, msgMock, '主屏幕');
+  assert.ok(
+    msgMock.textContent.includes('拦截了弹窗') && msgMock.className.includes('warn'),
+    `A10 regression: blocked window.open must warn user instead of reporting success (got: ${msgMock.textContent})`
+  );
+  // Early-closed Document PiP window must cancel cleanly and NOT spawn a surprise fallback tab
+  let surpriseTabOpens = 0;
+  envPop.ctx.window.open = () => { surpriseTabOpens += 1; return {}; };
+  envPop.ctx.window.documentPictureInPicture = {
+    requestWindow: async () => ({
+      closed: true,
+      document: {
+        title: '',
+        body: { style: {}, appendChild() {} },
+        createElement: () => ({ style: {}, setAttribute() {} }),
+      },
+      addEventListener() {},
+      close() {},
+    }),
+  };
+  await envPop.ctx.openScreenPreviewPopup('main', 640, 480, msgMock, '主屏幕');
+  assert.equal(surpriseTabOpens, 0, 'A10 regression: early-closed PiP window must NOT fall through to a surprise window.open tab');
+  assert.ok(msgMock.textContent.includes('已取消'), `A10 regression: early-closed PiP must report cancel (got: ${msgMock.textContent})`);
+  envPerm.ctx.window.open = origWinOpen;
+  envPerm.ctx.window.documentPictureInPicture = origPip;
+  void openCalls;
+  void popOpenCount;
+
   const viewersWindowHtml = envPerm.elements.get('viewersBody').innerHTML;
   assert.ok(
     viewersWindowHtml.includes('单窗仅观看')
@@ -2145,6 +2228,21 @@ console.log('PASS [4/6]: admin.html CLI builder & continuous screenshot chip syn
   assert.ok(
     !beforeQueueDrain.includes('windowResizeTimer') && queueDrainBlock.includes('dispatch_source_cancel(self.windowResizeTimer)'),
     'A2 regression: windowResizeTimer must ONLY be cancelled inside dispatch_sync(self.queue) in -stop to prevent cross-thread over-release'
+  );
+  // A6/A7/A8/B1 guardrails in macos/bridge.m
+  assert.ok(
+    bridgeSrc.includes('atomic_load_explicit(&strongWatch->_windowResizePending, memory_order_acquire)')
+      && bridgeSrc.includes('atomic_store_explicit(&strongSelf->_captureTier, 0, memory_order_release);'),
+    'A6 regression: first-frame watchdog must skip while _windowResizePending and resize settle must reset _captureTier to 0'
+  );
+  assert.ok(
+    bridgeSrc.includes('uint32_t minPixW = self.windowID != 0 ? 128u : 320u;')
+      && bridgeSrc.includes('id_macos_get_shareable_window')
+      && bridgeSrc.includes('kCGWindowListOptionIncludingWindow')
+      && bridgeSrc.includes('notifyCaptureEndedLocked')
+      && bridgeSrc.includes('sc_window_closed_on_stop')
+      && bridgeSrc.includes('sc_window_gone_in_stream'),
+    'A7/A8/B1 regression: small-window ABR floor, exact window lookup, and window-closed terminal notification must exist in macos/bridge.m'
   );
 }
 console.log('PASS [5/6]: macos/bridge.m static Objective-C selector & main RunLoop anti-freeze guardrails verified');

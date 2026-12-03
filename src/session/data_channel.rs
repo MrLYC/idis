@@ -1811,7 +1811,7 @@ impl SessionRegistry {
             }
             if was_follow_owner {
                 self.sync_capture_pause_states();
-                self.request_active_keyframes();
+                self.request_keyframe_for_target(None);
             }
             // Delay standalone Web virtual display spin-up by 6s in follow-iPad mode so a brief
             // iPad Wi-Fi blip/reconnect does not thrash macOS virtual displays (`168 -> 169 -> 170`).

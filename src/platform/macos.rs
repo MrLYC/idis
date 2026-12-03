@@ -118,6 +118,7 @@ extern "C" {
         ctx: *mut c_void,
     ) -> *mut c_void;
     fn id_macos_list_shareable_windows() -> *mut c_char;
+    fn id_macos_get_shareable_window(window_id: u32) -> *mut c_char;
     fn id_macos_move_cursor_to_display(handle: *mut c_void);
     fn id_macos_inject_mouse(
         handle: *mut c_void,
@@ -264,7 +265,17 @@ extern "C" fn frame_trampoline(
     data: *const u8,
     len: usize,
 ) {
-    if ctx.is_null() || data.is_null() || len == 0 {
+    if ctx.is_null() {
+        return;
+    }
+    if data.is_null() && len == 0 && is_keyframe < 0 {
+        // Terminal end-of-stream sentinel from macOS bridge (e.g. shared window closed):
+        // close FrameSender so Rust custom capture thread wakes with Disconnected & notifies viewers.
+        let tx = unsafe { &*(ctx as *const FrameSender) };
+        tx.close();
+        return;
+    }
+    if data.is_null() || len == 0 {
         return;
     }
     let tx = unsafe { &*(ctx as *const FrameSender) };
@@ -884,6 +895,19 @@ impl DisplayBackend for MacOsBackend {
         let parsed = unsafe {
             let s = std::ffi::CStr::from_ptr(raw).to_string_lossy();
             serde_json::from_str::<Vec<crate::platform::ShareableWindowInfo>>(&s).unwrap_or_default()
+        };
+        unsafe { id_macos_free_bytes(raw as *mut u8) };
+        parsed
+    }
+
+    fn find_shareable_window(&self, window_id: u32) -> Option<crate::platform::ShareableWindowInfo> {
+        let raw = unsafe { id_macos_get_shareable_window(window_id) };
+        if raw.is_null() {
+            return None;
+        }
+        let parsed = unsafe {
+            let s = std::ffi::CStr::from_ptr(raw).to_string_lossy();
+            serde_json::from_str::<crate::platform::ShareableWindowInfo>(&s).ok()
         };
         unsafe { id_macos_free_bytes(raw as *mut u8) };
         parsed

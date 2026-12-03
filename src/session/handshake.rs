@@ -1452,7 +1452,7 @@ impl SessionRegistry {
                 }
                 // Immediately elect and unpause any remaining iPad in FollowIpad mode and request an IDR.
                 self.sync_capture_pause_states();
-                self.request_active_keyframes();
+                self.request_keyframe_for_target(None);
             }
         }
     }

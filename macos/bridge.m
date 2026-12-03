@@ -1937,6 +1937,7 @@ static double id_window_backing_scale(CGRect winBounds) {
                     atomic_store_explicit(&gLastScreenCaptureDenied, NO, memory_order_release);
                     SCContentFilter *filter = nil;
                     CGRect scFrame = CGRectZero;
+                    uint32_t foundID = 0;
                     if (isSingleWindow) {
                         SCWindow *foundWin = nil;
                         for (SCWindow *win in content.windows) {
@@ -1960,6 +1961,7 @@ static double id_window_backing_scale(CGRect winBounds) {
                             self.requestedLogicalW = lw;
                             self.requestedLogicalH = lh;
                         }
+                        foundID = foundWin.windowID;
                         filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:foundWin];
                     } else {
                         SCDisplay *found = nil;
@@ -2004,6 +2006,7 @@ static double id_window_backing_scale(CGRect winBounds) {
                             dispatch_semaphore_signal(sem);
                             return;
                         }
+                        foundID = found.displayID;
                         filter = [[SCContentFilter alloc] initWithDisplay:found excludingWindows:@[]];
                     }
                     if (scFrame.size.width > 0.0 && scFrame.size.height > 0.0) {
@@ -2078,7 +2081,7 @@ static double id_window_backing_scale(CGRect winBounds) {
                                 tier,
                                 tier == 0 ? "420v" : "BGRA",
                                 targetID,
-                                found.displayID,
+                                foundID,
                                 scFrame.origin.x,
                                 scFrame.origin.y,
                                 scFrame.size.width,
@@ -2408,7 +2411,7 @@ static double id_window_backing_scale(CGRect winBounds) {
                             strongSelf.windowFreezeStartNs = 0;
                             strongSelf.lastWindowReconfigNs = id_monotonic_ns();
                             atomic_store_explicit(&strongSelf->_windowResizePending, NO, memory_order_release);
-                            atomic_store_explicit(&strongSelf->_forceKeyframe, YES, memory_order_release);
+                            atomic_store_explicit(&strongSelf->_forceNextKeyframe, YES, memory_order_release);
                         });
                         if (encOk) {
                             updatedInPlace = YES;

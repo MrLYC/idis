@@ -2565,8 +2565,10 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
                     || !strongSelf.refineVtSession) return;
                 if (!strongSelf.needsRefine || !strongSelf.lastPixelBuffer) return;
 
-                CVPixelBufferRef pb = strongSelf.lastPixelBuffer;
-                strongSelf.lastPixelBuffer = NULL;
+                // Keep `lastPixelBuffer` retained on the controller (released on pause/stop/replacement)
+                // so static-screen screenshots (`id_macos_capture_screenshot_png`) and on-demand IDR
+                // requests stay instant in-memory instead of falling back to external `screencapture`.
+                CVPixelBufferRef pb = CVPixelBufferRetain(strongSelf.lastPixelBuffer);
                 strongSelf.needsRefine = NO;
 
                 static NSDictionary *kRefineKeyProps = nil;
@@ -5007,6 +5009,20 @@ int32_t id_macos_cursor_png(void *handle, uint32_t video_w, uint32_t video_h, ui
     return id_macos_cursor_png_if_changed(handle, video_w, video_h, NULL, out_ptr, out_len) == 1 ? 1 : 0;
 }
 
+static int32_t id_png_from_cgimage(CGImageRef cgImg, uint8_t **out_ptr, size_t *out_len) {
+    if (!cgImg || !out_ptr || !out_len) return 0;
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cgImg];
+    if (!rep) return 0;
+    NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    if (!png || png.length == 0) return 0;
+    uint8_t *buf = (uint8_t *)malloc(png.length);
+    if (!buf) return 0;
+    memcpy(buf, png.bytes, png.length);
+    *out_ptr = buf;
+    *out_len = png.length;
+    return 1;
+}
+
 int32_t id_macos_capture_screenshot_png(void *handle, uint8_t **out_ptr, size_t *out_len) {
     @autoreleasepool {
         if (!handle || !out_ptr || !out_len) return 0;
@@ -5028,17 +5044,93 @@ int32_t id_macos_capture_screenshot_png(void *handle, uint8_t **out_ptr, size_t 
             if (cgImg) CGImageRelease(cgImg);
             return 0;
         }
-        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cgImg];
+        int32_t ok = id_png_from_cgimage(cgImg, out_ptr, out_len);
         CGImageRelease(cgImg);
-        if (!rep) return 0;
-        NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-        if (!png || png.length == 0) return 0;
-        uint8_t *buf = (uint8_t *)malloc(png.length);
-        if (!buf) return 0;
-        memcpy(buf, png.bytes, png.length);
-        *out_ptr = buf;
-        *out_len = png.length;
-        return 1;
+        return ok;
+    }
+}
+
+int32_t id_macos_display_screenshot_png(uint32_t display_id, uint8_t **out_ptr, size_t *out_len) {
+    @autoreleasepool {
+        if (!out_ptr || !out_len) return 0;
+        *out_ptr = NULL;
+        *out_len = 0;
+        CGDirectDisplayID targetID = display_id != 0 ? (CGDirectDisplayID)display_id : CGMainDisplayID();
+        // 1) Prefer macOS 14+ in-process ScreenCaptureKit SCScreenshotManager (works cleanly on
+        //    physical & CGVirtualDisplay screens, including negative coordinates, with zero CLI quirks).
+        if (@available(macOS 14.0, *)) {
+            Class ssCls = NSClassFromString(@"SCScreenshotManager");
+            if (ssCls != Nil && [ssCls respondsToSelector:@selector(captureImageWithFilter:configuration:completionHandler:)]) {
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                __block SCDisplay *matchedDisplay = nil;
+                [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                           onScreenWindowsOnly:NO
+                                                             completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
+                    if (!error && content) {
+                        for (SCDisplay *d in content.displays) {
+                            if (d.displayID == targetID) {
+                                matchedDisplay = d;
+                                break;
+                            }
+                        }
+                    }
+                    dispatch_semaphore_signal(sem);
+                }];
+                if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC))) == 0 && matchedDisplay) {
+                    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:matchedDisplay excludingWindows:@[]];
+                    SCStreamConfiguration *cfg = [SCStreamConfiguration new];
+                    size_t pixW = (size_t)matchedDisplay.width;
+                    size_t pixH = (size_t)matchedDisplay.height;
+                    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(targetID);
+                    if (mode) {
+                        size_t mw = CGDisplayModeGetPixelWidth(mode);
+                        size_t mh = CGDisplayModeGetPixelHeight(mode);
+                        CGDisplayModeRelease(mode);
+                        if (mw >= 64 && mh >= 64) {
+                            pixW = mw;
+                            pixH = mh;
+                        }
+                    }
+                    cfg.width = MAX((size_t)64, pixW);
+                    cfg.height = MAX((size_t)64, pixH);
+                    cfg.showsCursor = YES;
+                    dispatch_semaphore_t capSem = dispatch_semaphore_create(0);
+                    __block CGImageRef capturedImg = NULL;
+                    __block _Atomic BOOL capTimedOut = NO;
+                    [(Class<IDSCScreenshotManagerProto>)ssCls captureImageWithFilter:filter
+                                                                       configuration:cfg
+                                                                   completionHandler:^(CGImageRef _Nullable img, NSError * _Nullable err) {
+                        (void)err;
+                        if (img && !atomic_load_explicit(&capTimedOut, memory_order_acquire)) {
+                            capturedImg = CGImageRetain(img);
+                        }
+                        dispatch_semaphore_signal(capSem);
+                    }];
+                    long waitRc = dispatch_semaphore_wait(capSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)));
+                    if (waitRc != 0) {
+                        atomic_store_explicit(&capTimedOut, YES, memory_order_release);
+                    }
+                    if (waitRc == 0 && capturedImg) {
+                        int32_t ok = id_png_from_cgimage(capturedImg, out_ptr, out_len);
+                        CGImageRelease(capturedImg);
+                        if (ok != 0) return 1;
+                    } else if (capturedImg) {
+                        CGImageRelease(capturedImg);
+                    }
+                }
+            }
+        }
+        // 2) Fallback: CoreGraphics CGDisplayCreateImage via dlsym (avoids macOS 15 SDK deprecation error).
+        IDCGDisplayCreateImageFn cgCreateImage = (IDCGDisplayCreateImageFn)dlsym(RTLD_DEFAULT, "CGDisplayCreateImage");
+        if (cgCreateImage) {
+            CGImageRef cgImg = cgCreateImage(targetID);
+            if (cgImg) {
+                int32_t ok = id_png_from_cgimage(cgImg, out_ptr, out_len);
+                CGImageRelease(cgImg);
+                if (ok != 0) return 1;
+            }
+        }
+        return 0;
     }
 }
 

@@ -2295,6 +2295,22 @@ console.log('PASS [4/6]: admin.html CLI builder & continuous screenshot chip syn
       && bridgeSrc.includes('self.modeCheckCounter % 30 == 0'),
     'B2/B3/B4 regression: lightweight updateConfiguration resize, max-freeze cap, Retina backing scale, and 1Hz/contentRect detection must exist in macos/bridge.m'
   );
+  // macOS continuous screenshot guardrail:
+  // 1) Never pass POSIX `--` to `/usr/sbin/screencapture` (macOS screencapture exits 0 without writing PNG!)
+  // 2) Keep native in-process `id_macos_display_screenshot_png` (SCScreenshotManager / CGDisplayCreateImage)
+  // 3) Refine timer must retain `lastPixelBuffer` instead of nulling it out (keeps live static-screen shots instant).
+  const macosRsSrc = fs.readFileSync(path.join(repoRoot, 'src/platform/macos.rs'), 'utf8');
+  assert.ok(
+    !macosRsSrc.includes('cmd.arg("--").arg(dest)')
+      && macosRsSrc.includes('id_macos_display_screenshot_png')
+      && macosRsSrc.includes('format!("-R{x},{y},{w},{h}")'),
+    'src/platform/macos.rs must prefer id_macos_display_screenshot_png and NEVER pass `--` to macOS /usr/sbin/screencapture'
+  );
+  assert.ok(
+    bridgeSrc.includes('int32_t id_macos_display_screenshot_png(')
+      && bridgeSrc.includes('CVPixelBufferRetain(strongSelf.lastPixelBuffer)'),
+    'macos/bridge.m must provide id_macos_display_screenshot_png and preserve lastPixelBuffer across refineTimer'
+  );
 }
 console.log('PASS [5/6]: macos/bridge.m static Objective-C selector & main RunLoop anti-freeze guardrails verified');
 

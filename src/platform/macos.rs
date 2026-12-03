@@ -174,6 +174,11 @@ extern "C" {
         out_ptr: *mut *mut u8,
         out_len: *mut usize,
     ) -> i32;
+    fn id_macos_display_screenshot_png(
+        display_id: u32,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
     fn id_macos_free_bytes(ptr: *mut u8);
     fn id_macos_helper_set_display_mode(
         display_id: u32,
@@ -697,25 +702,51 @@ fn capture_macos_display_bounds_png(display_id: u32, dest: &std::path::Path) -> 
     if display_id != 0 && !has_bounds {
         return Err(anyhow!("目标显示器（ID {display_id}）不存在或已断开"));
     }
+
+    // 1) Prefer in-process macOS native screenshot (ScreenCaptureKit SCScreenshotManager / CGDisplayCreateImage).
+    let mut ptr: *mut u8 = std::ptr::null_mut();
+    let mut len: usize = 0;
+    let native_ok = unsafe { id_macos_display_screenshot_png(target_did, &mut ptr, &mut len) };
+    if native_ok != 0 && !ptr.is_null() && len > 0 {
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+        unsafe { id_macos_free_bytes(ptr) };
+        std::fs::write(dest, &bytes)?;
+        return Ok(());
+    }
+
+    // 2) Fallback: `/usr/sbin/screencapture` CLI.
+    // IMPORTANT: macOS `/usr/sbin/screencapture` does NOT support POSIX `--` (passing `--` makes it
+    // exit with status 0 without writing any file!), and combining `-R{x},{y},{w},{h}` avoids getopt
+    // misparsing negative x/y display coordinates as flags.
     let mut cmd = std::process::Command::new("/usr/sbin/screencapture");
     cmd.stdin(std::process::Stdio::null())
         .arg("-x")
         .arg("-t")
         .arg("png");
     if has_bounds {
-        cmd.arg("-R").arg(format!("{x},{y},{w},{h}"));
+        cmd.arg(format!("-R{x},{y},{w},{h}"));
     }
-    cmd.arg("--").arg(dest);
-    let status = cmd.status()?;
-    if !status.success() {
+    cmd.arg(dest);
+    let output = cmd.output()?;
+    let stderr_txt = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !output.status.success() {
         let _ = std::fs::remove_file(dest);
-        return Err(anyhow!("screencapture 退出状态异常: {status}"));
+        if stderr_txt.is_empty() {
+            return Err(anyhow!("screencapture 退出状态异常: {}", output.status));
+        }
+        return Err(anyhow!(
+            "screencapture 退出状态异常 ({}): {stderr_txt}",
+            output.status
+        ));
     }
     if std::fs::metadata(dest).is_err_and(|_| true)
         || std::fs::metadata(dest).is_ok_and(|m| m.len() == 0)
     {
         let _ = std::fs::remove_file(dest);
-        return Err(anyhow!("screencapture 未生成有效 PNG 文件"));
+        if stderr_txt.is_empty() {
+            return Err(anyhow!("screencapture 未生成有效 PNG 文件"));
+        }
+        return Err(anyhow!("screencapture 未生成有效 PNG 文件 ({stderr_txt})"));
     }
     Ok(())
 }

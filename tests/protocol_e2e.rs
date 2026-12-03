@@ -7628,6 +7628,29 @@ fn macos_single_window_share_view_only_and_browse_e2e() {
         );
     }
 
+    // 5b) B4 regression: /api/admin/state uses the 1.5s window list cache & eliminates N+1 per viewer,
+    //     while explicit GET /api/admin/windows always performs a fresh enumeration.
+    {
+        let _ = http_call_full(addr, "GET", "/api/admin/windows", None, None);
+        mock.list_windows_calls.store(0, Ordering::SeqCst);
+        for _ in 0..3 {
+            let (c, _, _) = http_call_full(addr, "GET", "/api/admin/state", None, None);
+            assert_eq!(c, 200);
+        }
+        assert_eq!(
+            mock.list_windows_calls.load(Ordering::SeqCst),
+            0,
+            "B4 regression: rapid /api/admin/state polls must reuse cached window list with zero N+1 backend calls"
+        );
+        let (wc, _, _) = http_call_full(addr, "GET", "/api/admin/windows", None, None);
+        assert_eq!(wc, 200);
+        assert_eq!(
+            mock.list_windows_calls.load(Ordering::SeqCst),
+            1,
+            "B4 regression: explicit GET /api/admin/windows must refresh the window list immediately"
+        );
+    }
+
     // 6) B1 regression: when the shared window closes (backend closes FrameSender), preview-only popup is
     //    kicked cleanly and regular viewer automatically returns to default screen (target_screen == null).
     let win_sender_idx = mock

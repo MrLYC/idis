@@ -408,6 +408,7 @@ pub struct SessionRegistry {
     confirm_lock: Mutex<()>,
     tty_prompt_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<String>>>>,
     tty_reader_started: AtomicBool,
+    cached_shareable_windows: Mutex<Option<(Instant, Vec<crate::platform::ShareableWindowInfo>)>>,
 }
 
 impl SessionRegistry {
@@ -1062,6 +1063,7 @@ impl SessionRegistry {
             confirm_lock: Mutex::new(()),
             tty_prompt_tx: Arc::new(Mutex::new(None)),
             tty_reader_started: AtomicBool::new(false),
+            cached_shareable_windows: Mutex::new(None),
         };
         if migrated_or_new {
             reg.persist_current_settings();

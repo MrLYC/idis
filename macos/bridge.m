@@ -898,6 +898,10 @@ static CVPixelBufferRef id_pixel_buffer_from_cgimage(CGImageRef image, uint32_t 
 @property (nonatomic, assign) uint32_t windowID;
 @property (nonatomic, assign) uint32_t lastWindowLogW;
 @property (nonatomic, assign) uint32_t lastWindowLogH;
+@property (nonatomic, assign) double lastWindowScaleFactor;
+@property (nonatomic, assign) uint64_t windowFreezeStartNs;
+@property (nonatomic, assign) uint64_t lastWindowReconfigNs;
+@property (nonatomic, assign) CGRect lastWindowContentRect;
 @property (nonatomic, assign) uint32_t windowMissingChecks;
 @property (nonatomic, strong) dispatch_source_t windowResizeTimer;
 @property (nonatomic, assign) uint32_t requestedLogicalW;
@@ -1158,6 +1162,28 @@ static BOOL id_query_window_bounds(uint32_t windowID, CGRect *outBounds) {
     return ok;
 }
 
+static double id_window_backing_scale(CGRect winBounds) {
+    CGDirectDisplayID did = CGMainDisplayID();
+    if (winBounds.size.width >= 1.0 && winBounds.size.height >= 1.0) {
+        CGPoint center = CGPointMake(CGRectGetMidX(winBounds), CGRectGetMidY(winBounds));
+        CGDirectDisplayID hits[1] = {0};
+        uint32_t count = 0;
+        if (CGGetDisplaysWithPoint(center, 1, hits, &count) == kCGErrorSuccess && count > 0 && hits[0] != 0) {
+            did = hits[0];
+        }
+    }
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
+    if (!mode) return 1.0;
+    size_t logW = CGDisplayModeGetWidth(mode);
+    size_t pixW = CGDisplayModeGetPixelWidth(mode);
+    CGDisplayModeRelease(mode);
+    if (logW == 0 || pixW == 0) return 1.0;
+    double scale = (double)pixW / (double)logW;
+    if (scale < 1.0) scale = 1.0;
+    if (scale > 2.0) scale = 2.0;
+    return scale;
+}
+
 - (void)computeCapturePixelWidth:(uint32_t *)outW
                           height:(uint32_t *)outH
                     logicalWidth:(uint32_t)logicalW
@@ -1174,9 +1200,16 @@ static BOOL id_query_window_bounds(uint32_t windowID, CGRect *outBounds) {
                 lh = bh;
             }
         }
-        uint32_t scale = self.hiDPI >= 2 ? 2 : 1;
-        uint32_t targetW = MAX(128u, (lw * scale) & ~1u);
-        uint32_t targetH = MAX(96u, (lh * scale) & ~1u);
+        // Use observed SCStreamFrameInfoScaleFactor or the display's actual Retina backing scale
+        // (capped by maxPixelEdge) so Retina windows render crisp text even at web_hidpi=1 while
+        // 1x external-display windows never waste 4x pixels at web_hidpi=2.
+        double scale = self.lastWindowScaleFactor >= 0.75
+            ? self.lastWindowScaleFactor
+            : id_window_backing_scale(winBounds);
+        if (scale < 1.0) scale = 1.0;
+        if (scale > 2.0) scale = 2.0;
+        uint32_t targetW = MAX(128u, ((uint32_t)llround((double)lw * scale)) & ~1u);
+        uint32_t targetH = MAX(96u, ((uint32_t)llround((double)lh * scale)) & ~1u);
         clamp_encoded_dimensions(&targetW, &targetH, self.maxPixelEdge);
         if (outW) *outW = targetW;
         if (outH) *outH = targetH;
@@ -2324,6 +2357,76 @@ static BOOL id_query_window_bounds(uint32_t windowID, CGRect *outBounds) {
     }
 }
 
+- (void)applyWindowResizeWidth:(uint32_t)nextW height:(uint32_t)nextH {
+    if (nextW < 128 || nextH < 96) return;
+    __weak IDCaptureController *weakSelf = self;
+    dispatch_async(self.lifecycleQueue, ^{
+        @autoreleasepool {
+            IDCaptureController *strongSelf = weakSelf;
+            if (!strongSelf
+                || atomic_load_explicit(&strongSelf->_stopped, memory_order_acquire)
+                || atomic_load_explicit(&strongSelf->_sleeping, memory_order_acquire)
+                || atomic_load_explicit(&strongSelf->_paused, memory_order_acquire)) {
+                return;
+            }
+            BOOL updatedInPlace = NO;
+            if (@available(macOS 12.3, *)) {
+                uint32_t curTier = atomic_load_explicit(&strongSelf->_captureTier, memory_order_acquire);
+                if (strongSelf.scStream && curTier < 2) {
+                    uint32_t effFps = strongSelf.fps > 0 ? strongSelf.fps : 30;
+                    SCStreamConfiguration *cfg = [SCStreamConfiguration new];
+                    cfg.width = nextW;
+                    cfg.height = nextH;
+                    cfg.scalesToFit = YES;
+                    if (curTier == 0) {
+                        if ([cfg respondsToSelector:NSSelectorFromString(@"setCaptureResolution:")]) {
+                            [cfg setValue:@(1) forKey:@"captureResolution"];
+                        }
+                        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+                        cfg.colorSpaceName = kCGColorSpaceSRGB;
+                        cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+                    } else {
+                        cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+                    }
+                    cfg.minimumFrameInterval = id_sc_min_frame_interval(effFps);
+                    cfg.queueDepth = 4;
+                    cfg.showsCursor = atomic_load_explicit(&strongSelf->_atomicShowCursor, memory_order_acquire);
+
+                    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                    __block NSError *updErr = nil;
+                    [strongSelf.scStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable error) {
+                        updErr = error;
+                        dispatch_semaphore_signal(sem);
+                    }];
+                    long waitRes = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)));
+                    if (waitRes == 0 && !updErr
+                        && !atomic_load_explicit(&strongSelf->_stopped, memory_order_acquire)) {
+                        __block BOOL encOk = NO;
+                        dispatch_sync(strongSelf.queue, ^{
+                            if (atomic_load_explicit(&strongSelf->_stopped, memory_order_acquire)) return;
+                            encOk = [strongSelf createEncoderWidth:nextW height:nextH];
+                            strongSelf.windowFreezeStartNs = 0;
+                            strongSelf.lastWindowReconfigNs = id_monotonic_ns();
+                            atomic_store_explicit(&strongSelf->_windowResizePending, NO, memory_order_release);
+                            atomic_store_explicit(&strongSelf->_forceKeyframe, YES, memory_order_release);
+                        });
+                        if (encOk) {
+                            updatedInPlace = YES;
+                            id_diag_log("sc_window_resize_applied", @"mode=updateConfiguration windowID=%u pix=%ux%u", strongSelf.windowID, nextW, nextH);
+                        }
+                    } else {
+                        id_diag_log("sc_window_resize_upd_err", @"windowID=%u waitRes=%ld err=%@", strongSelf.windowID, waitRes, updErr ? updErr.localizedDescription : @"<nil>");
+                    }
+                }
+            }
+            if (!updatedInPlace) {
+                atomic_store_explicit(&strongSelf->_captureTier, 0, memory_order_release);
+                [strongSelf scheduleCaptureRestartAfterMs:0 targetW:nextW targetH:nextH attempt:0];
+            }
+        }
+    });
+}
+
 - (void)scheduleCaptureRestartAfterMs:(int64_t)delayMs targetW:(uint32_t)targetW targetH:(uint32_t)targetH {
     [self scheduleCaptureRestartAfterMs:delayMs targetW:targetW targetH:targetH attempt:0];
 }
@@ -2571,10 +2674,57 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
         return;
     }
 
-    // Single-window capture: detect live window resize and freeze frames until 200ms after drag settles.
+    uint32_t pbW = (uint32_t)CVPixelBufferGetWidth(pb) & ~1u;
+    uint32_t pbH = (uint32_t)CVPixelBufferGetHeight(pb) & ~1u;
+    double scScaleFactor = 0.0;
+    double scContentScale = 0.0;
+    CGRect scContentRect = CGRectZero;
+    if (@available(macOS 12.3, *)) {
+        CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+        if (attachments && CFArrayGetCount(attachments) > 0) {
+            NSDictionary *att = (__bridge NSDictionary *)CFArrayGetValueAtIndex(attachments, 0);
+            NSNumber *sf = att[SCStreamFrameInfoScaleFactor];
+            if (sf) scScaleFactor = sf.doubleValue;
+            NSNumber *cs = att[SCStreamFrameInfoContentScale];
+            if (cs) scContentScale = cs.doubleValue;
+            CFDictionaryRef crDict = (__bridge CFDictionaryRef)att[SCStreamFrameInfoContentRect];
+            if (crDict) {
+                CGRectMakeWithDictionaryRepresentation(crDict, &scContentRect);
+            }
+        }
+    }
+
+    // Single-window capture: detect live window resize via zero-IPC SCStreamFrameInfoContentRect
+    // (plus 1Hz WindowServer heartbeat) and apply via lightweight updateConfiguration: 200ms after
+    // drag settles, with a 1s max-freeze cap so continuously animated windows never stall forever.
     self.modeCheckCounter++;
     if (self.windowID != 0) {
-        if (self.modeCheckCounter % 3 == 0 || atomic_load_explicit(&_windowResizePending, memory_order_acquire)) {
+        BOOL scaleChanged = NO;
+        if (scScaleFactor >= 0.75) {
+            double clampedSf = scScaleFactor > 2.0 ? 2.0 : (scScaleFactor < 1.0 ? 1.0 : scScaleFactor);
+            if (self.lastWindowScaleFactor < 0.75) {
+                self.lastWindowScaleFactor = clampedSf;
+            } else if (fabs(clampedSf - self.lastWindowScaleFactor) >= 0.25) {
+                self.lastWindowScaleFactor = clampedSf;
+                scaleChanged = YES;
+            }
+        }
+        BOOL contentRectChanged = NO;
+        if (scContentRect.size.width >= 32.0 && scContentRect.size.height >= 32.0) {
+            if (self.lastWindowContentRect.size.width >= 32.0 && self.lastWindowContentRect.size.height >= 32.0) {
+                if (fabs(scContentRect.size.width - self.lastWindowContentRect.size.width) >= 2.0
+                    || fabs(scContentRect.size.height - self.lastWindowContentRect.size.height) >= 2.0) {
+                    contentRectChanged = YES;
+                }
+            }
+            self.lastWindowContentRect = scContentRect;
+        }
+        BOOL resizePending = atomic_load_explicit(&_windowResizePending, memory_order_acquire);
+        BOOL shouldQueryBounds = contentRectChanged
+            || scaleChanged
+            || (resizePending && (self.modeCheckCounter % 3 == 0))
+            || (self.modeCheckCounter % 30 == 0);
+        if (shouldQueryBounds) {
             CGRect liveWinBounds = CGRectZero;
             if (id_query_window_bounds(self.windowID, &liveWinBounds)) {
                 self.windowMissingChecks = 0;
@@ -2585,15 +2735,35 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
                     int32_t dh = (int32_t)liveH - (int32_t)self.lastWindowLogH;
                     if (dw < 0) dw = -dw;
                     if (dh < 0) dh = -dh;
-                    if (dw >= 2 || dh >= 2) {
+                    if (dw >= 2 || dh >= 2 || scaleChanged) {
                         self.lastWindowLogW = liveW;
                         self.lastWindowLogH = liveH;
                         self.requestedLogicalW = liveW;
                         self.requestedLogicalH = liveH;
+                        uint64_t nowNs = id_monotonic_ns();
+                        if (self.windowFreezeStartNs == 0) {
+                            self.windowFreezeStartNs = nowNs;
+                        }
                         atomic_store_explicit(&_windowResizePending, YES, memory_order_release);
                         if (self.windowResizeTimer) {
                             dispatch_source_cancel(self.windowResizeTimer);
                             self.windowResizeTimer = nil;
+                        }
+                        // Bounded max freeze: if a window resizes continuously for >=1s, force a
+                        // lightweight reconfigure immediately (respecting 350ms min interval).
+                        BOOL hitMaxFreeze = (nowNs - self.windowFreezeStartNs >= 1000000000ULL)
+                            && (nowNs - self.lastWindowReconfigNs >= 350000000ULL);
+                        if (hitMaxFreeze) {
+                            uint32_t nextW = 0, nextH = 0;
+                            [self computeCapturePixelWidth:&nextW
+                                                    height:&nextH
+                                              logicalWidth:self.lastWindowLogW
+                                             logicalHeight:self.lastWindowLogH];
+                            self.windowFreezeStartNs = 0;
+                            self.lastWindowReconfigNs = nowNs;
+                            id_diag_log("sc_window_resize_max_freeze", @"windowID=%u log=%ux%u -> pix=%ux%u", self.windowID, self.lastWindowLogW, self.lastWindowLogH, nextW, nextH);
+                            [self applyWindowResizeWidth:nextW height:nextH];
+                            return;
                         }
                         dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.queue);
                         dispatch_source_set_timer(
@@ -2620,9 +2790,8 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
                                                           height:&nextH
                                                     logicalWidth:strongSelf.lastWindowLogW
                                                    logicalHeight:strongSelf.lastWindowLogH];
-                            atomic_store_explicit(&strongSelf->_captureTier, 0, memory_order_release);
                             id_diag_log("sc_window_resize_settle", @"windowID=%u log=%ux%u -> pix=%ux%u", strongSelf.windowID, strongSelf.lastWindowLogW, strongSelf.lastWindowLogH, nextW, nextH);
-                            [strongSelf scheduleCaptureRestartAfterMs:0 targetW:nextW targetH:nextH attempt:0];
+                            [strongSelf applyWindowResizeWidth:nextW height:nextH];
                         });
                         dispatch_resume(timer);
                         self.windowResizeTimer = timer;
@@ -2696,25 +2865,6 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
         }
     }
 
-    uint32_t pbW = (uint32_t)CVPixelBufferGetWidth(pb) & ~1u;
-    uint32_t pbH = (uint32_t)CVPixelBufferGetHeight(pb) & ~1u;
-    double scScaleFactor = 0.0;
-    double scContentScale = 0.0;
-    CGRect scContentRect = CGRectZero;
-    if (@available(macOS 12.3, *)) {
-        CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
-        if (attachments && CFArrayGetCount(attachments) > 0) {
-            NSDictionary *att = (__bridge NSDictionary *)CFArrayGetValueAtIndex(attachments, 0);
-            NSNumber *sf = att[SCStreamFrameInfoScaleFactor];
-            if (sf) scScaleFactor = sf.doubleValue;
-            NSNumber *cs = att[SCStreamFrameInfoContentScale];
-            if (cs) scContentScale = cs.doubleValue;
-            CFDictionaryRef crDict = (__bridge CFDictionaryRef)att[SCStreamFrameInfoContentRect];
-            if (crDict) {
-                CGRectMakeWithDictionaryRepresentation(crDict, &scContentRect);
-            }
-        }
-    }
     BOOL firstPb = !atomic_exchange_explicit(&_loggedFirstPb, YES, memory_order_acq_rel);
     if (firstPb || pbW != self.encWidth || pbH != self.encHeight) {
         CGRect bounds = CGDisplayBounds(self.displayID);

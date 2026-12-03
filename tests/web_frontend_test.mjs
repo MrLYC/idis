@@ -2244,6 +2244,19 @@ console.log('PASS [4/6]: admin.html CLI builder & continuous screenshot chip syn
       && bridgeSrc.includes('sc_window_gone_in_stream'),
     'A7/A8/B1 regression: small-window ABR floor, exact window lookup, and window-closed terminal notification must exist in macos/bridge.m'
   );
+  // B2/B3/B4 guardrails in macos/bridge.m
+  assert.ok(
+    bridgeSrc.includes('applyWindowResizeWidth:')
+      && bridgeSrc.includes('sc_window_resize_applied')
+      && bridgeSrc.includes('sc_window_resize_max_freeze')
+      && bridgeSrc.includes('windowFreezeStartNs')
+      && bridgeSrc.includes('lastWindowReconfigNs')
+      && bridgeSrc.includes('id_window_backing_scale')
+      && bridgeSrc.includes('lastWindowScaleFactor')
+      && bridgeSrc.includes('lastWindowContentRect')
+      && bridgeSrc.includes('self.modeCheckCounter % 30 == 0'),
+    'B2/B3/B4 regression: lightweight updateConfiguration resize, max-freeze cap, Retina backing scale, and 1Hz/contentRect detection must exist in macos/bridge.m'
+  );
 }
 console.log('PASS [5/6]: macos/bridge.m static Objective-C selector & main RunLoop anti-freeze guardrails verified');
 

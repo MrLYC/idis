@@ -1763,7 +1763,10 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
     };
     let (mux_hits, mux_misses) = state.mux_cache.stats();
     let web_p2p = state.p2p.summary(mux_hits, mux_misses);
-    let raw_web_viewers = state.registry.list_web_viewers();
+    let shareable_windows = state.registry.list_shareable_windows_cached();
+    let raw_web_viewers = state
+        .registry
+        .list_web_viewers_with_windows(&shareable_windows);
     let sessions = state.registry.list_sessions();
     let web_viewers: Vec<serde_json::Value> = raw_web_viewers
         .iter()
@@ -2041,7 +2044,7 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
             "builtin_presets": crate::user_config::ConfigPreset::builtin_presets(),
             "virtual_displays": state.registry.list_standalone_virtual_displays(),
             "screens": state.registry.list_target_screens(),
-            "windows": state.registry.list_shareable_windows(),
+            "windows": shareable_windows,
             "auto_screenshot": state.registry.auto_screenshot_status(),
             "logs": state.logs.snapshot(),
         }),

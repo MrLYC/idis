@@ -42,6 +42,7 @@ pub struct MockBackend {
     pub recorded_capture_display_ids: Arc<Mutex<Vec<u32>>>,
     pub recorded_capture_window_ids: Arc<Mutex<Vec<u32>>>,
     pub shareable_windows: Arc<Mutex<Vec<crate::platform::ShareableWindowInfo>>>,
+    pub list_windows_calls: Arc<AtomicUsize>,
     pub recorded_pauses: Arc<Mutex<Vec<bool>>>,
     pub keyframe_requests: Arc<AtomicUsize>,
     pub recorded_keyframe_targets: Arc<Mutex<Vec<(u32, u32)>>>,
@@ -87,6 +88,7 @@ impl Default for MockBackend {
             recorded_capture_display_ids: Arc::new(Mutex::new(Vec::new())),
             recorded_capture_window_ids: Arc::new(Mutex::new(Vec::new())),
             shareable_windows: Arc::new(Mutex::new(Vec::new())),
+            list_windows_calls: Arc::new(AtomicUsize::new(0)),
             recorded_pauses: Arc::new(Mutex::new(Vec::new())),
             keyframe_requests: Arc::new(AtomicUsize::new(0)),
             recorded_keyframe_targets: Arc::new(Mutex::new(Vec::new())),
@@ -395,6 +397,7 @@ impl DisplayBackend for MockBackend {
     }
 
     fn list_shareable_windows(&self) -> Vec<crate::platform::ShareableWindowInfo> {
+        self.list_windows_calls.fetch_add(1, Ordering::AcqRel);
         self.shareable_windows.lock().unwrap().clone()
     }
 

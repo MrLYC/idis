@@ -82,7 +82,28 @@ impl SessionRegistry {
         if !self.backend.supports_window_capture() {
             return Vec::new();
         }
-        self.backend.list_shareable_windows()
+        let fresh = self.backend.list_shareable_windows();
+        if let Ok(mut g) = self.cached_shareable_windows.lock() {
+            *g = Some((Instant::now(), fresh.clone()));
+        }
+        fresh
+    }
+
+    /// Return a short-TTL (1.5s) cached window list for background `/api/admin/state` polling so
+    /// frequent admin polls do not hammer macOS WindowServer with `CGWindowListCopyWindowInfo`.
+    pub fn list_shareable_windows_cached(&self) -> Vec<crate::platform::ShareableWindowInfo> {
+        if !self.backend.supports_window_capture() {
+            return Vec::new();
+        }
+        const WINDOW_LIST_CACHE_TTL: Duration = Duration::from_millis(1500);
+        if let Ok(g) = self.cached_shareable_windows.lock() {
+            if let Some((ts, ref list)) = *g {
+                if ts.elapsed() < WINDOW_LIST_CACHE_TTL {
+                    return list.clone();
+                }
+            }
+        }
+        self.list_shareable_windows()
     }
 
     pub fn supports_independent_web_screen(&self) -> bool {
@@ -599,6 +620,14 @@ impl SessionRegistry {
     }
 
     pub fn describe_target_screen(&self, target: Option<&str>) -> String {
+        self.describe_target_screen_with_windows(target, None)
+    }
+
+    pub(crate) fn describe_target_screen_with_windows(
+        &self,
+        target: Option<&str>,
+        windows: Option<&[crate::platform::ShareableWindowInfo]>,
+    ) -> String {
         let Some(id) = target else {
             return match self.web_screen_mode() {
                 WebScreenMode::Main => "跟随默认（电脑主屏幕）".to_string(),
@@ -663,6 +692,9 @@ impl SessionRegistry {
         }
         if let Some(wid_str) = id.strip_prefix("window:") {
             if let Ok(wid) = wid_str.parse::<u32>() {
+                if let Some(win) = windows.and_then(|list| list.iter().find(|w| w.id == wid)) {
+                    return win.display_label();
+                }
                 if let Some(win) = self.backend.find_shareable_window(wid) {
                     return win.display_label();
                 }
@@ -765,6 +797,20 @@ impl SessionRegistry {
     }
 
     pub fn list_web_viewers(&self) -> Vec<WebViewerSnapshot> {
+        self.list_web_viewers_internal(None)
+    }
+
+    pub fn list_web_viewers_with_windows(
+        &self,
+        windows: &[crate::platform::ShareableWindowInfo],
+    ) -> Vec<WebViewerSnapshot> {
+        self.list_web_viewers_internal(Some(windows))
+    }
+
+    fn list_web_viewers_internal(
+        &self,
+        windows: Option<&[crate::platform::ShareableWindowInfo]>,
+    ) -> Vec<WebViewerSnapshot> {
         let ctrl_id = self.web_controller_id.load(Ordering::Acquire);
         let raw: Vec<_> = {
             let subs = self.web_subscribers.lock().unwrap();
@@ -795,7 +841,8 @@ impl SessionRegistry {
                     target_screen,
                     is_preview_only,
                 )| {
-                    let screen_label = self.describe_target_screen(target_screen.as_deref());
+                    let screen_label = self
+                        .describe_target_screen_with_windows(target_screen.as_deref(), windows);
                     WebViewerSnapshot {
                         id,
                         peer,

@@ -433,20 +433,33 @@ pub(super) fn handle_connection(
                     format!("http://[::1]:{admin_port}"),
                     format!("https://localhost:{admin_port}"),
                     format!("https://127.0.0.1:{admin_port}"),
+                    format!("https://[::1]:{admin_port}"),
                 ];
                 if let Some(raw_host) = req.headers.get("host") {
-                    let host_only = raw_host
-                        .trim()
-                        .split(':')
-                        .next()
-                        .unwrap_or("")
-                        .trim();
-                    if !host_only.is_empty()
-                        && host_only.len() <= 128
-                        && host_only
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-                    {
+                    let trimmed = raw_host.trim();
+                    let host_only = if trimmed.starts_with('[') {
+                        trimmed
+                            .find(']')
+                            .map(|end| &trimmed[..=end])
+                            .unwrap_or("")
+                    } else {
+                        trimmed.split(':').next().unwrap_or("").trim()
+                    };
+                    let valid_host = if host_only.starts_with('[') && host_only.ends_with(']') {
+                        let inner = &host_only[1..host_only.len() - 1];
+                        !inner.is_empty()
+                            && inner.len() <= 64
+                            && inner
+                                .bytes()
+                                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+                    } else {
+                        !host_only.is_empty()
+                            && host_only.len() <= 128
+                            && host_only
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+                    };
+                    if valid_host {
                         let http_origin = format!("http://{host_only}:{admin_port}");
                         let https_origin = format!("https://{host_only}:{admin_port}");
                         if !origins.contains(&http_origin) {

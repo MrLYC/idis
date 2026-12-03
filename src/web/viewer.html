@@ -275,11 +275,24 @@
   body.page-fullscreen .fs-hud, body.popup-mode .fs-hud { display: flex; }
   body.page-fullscreen .fs-hud.idle, body.popup-mode .fs-hud.idle { opacity: 0; pointer-events: none; }
   .fs-hud-pull {
-    display: none; position: fixed; top: 4px; left: 50%; transform: translateX(-50%); z-index: 10000;
+    display: none; position: fixed; top: 4px; left: 50%; transform: translateX(-50%); z-index: 10003;
     padding: 3px 12px; border-radius: 999px; font-size: 11px; line-height: 1.2;
     background: rgba(13, 17, 23, 0.55); color: rgba(230, 237, 243, 0.78);
     border: 1px solid rgba(255, 255, 255, 0.14); backdrop-filter: blur(6px);
     cursor: pointer; user-select: none; -webkit-user-select: none;
+  }
+  body.popup-mode .fs-hud {
+    top: 6px; right: 6px; max-width: calc(100vw - 12px);
+    padding: 4px 6px; gap: 4px; border-radius: 8px; flex-wrap: nowrap; overflow-x: auto;
+  }
+  body.popup-mode .fs-hud button { padding: 3px 7px; font-size: 11px; white-space: nowrap; }
+  body.popup-mode #fsStreamMeta,
+  body.popup-mode #fsStreamSourceBadge,
+  body.popup-mode #fsStreamP2pBadge { display: none !important; }
+  @media (max-height: 360px), (max-width: 520px) {
+    .fs-hud { top: 6px; right: 6px; max-width: calc(100vw - 12px); padding: 4px 6px; gap: 4px; }
+    .fs-hud button { padding: 3px 7px; font-size: 11px; }
+    #fsStreamMeta, #fsStreamSourceBadge, #fsStreamP2pBadge { display: none !important; }
   }
   body.page-fullscreen .fs-hud.idle ~ .fs-hud-pull,
   body.popup-mode .fs-hud.idle ~ .fs-hud-pull { display: inline-flex; align-items: center; gap: 4px; }
@@ -3157,15 +3170,21 @@ function togglePageFullscreen() {
   }
 }
 
+let lastEscapeKeyAt = 0;
+
 function onNativeFullscreenChange() {
   const nativeFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
   if (!nativeFs && document.body.classList.contains('page-fullscreen')) {
     // On mobile browsers (Android Chrome / Safari / iPadOS), dragging the soft keyboard dock
     // or focusing its input often forces the browser to drop native Fullscreen API. Keep CSS
-    // page-fullscreen intact while the soft keyboard dock is open or was just interacted with.
-    const preserveMobileFs = mobileKeyboardOpen
+    // page-fullscreen intact while the soft keyboard dock is open or was just interacted with,
+    // UNLESS the user explicitly pressed Escape to exit fullscreen.
+    const explicitEscExit = (Date.now() - lastEscapeKeyAt) < 800;
+    const preserveMobileFs = !explicitEscExit && (
+      mobileKeyboardOpen
       || mobileKbdDragState !== null
-      || (Date.now() - lastMobileKbdInteractAt < 1800);
+      || (Date.now() - lastMobileKbdInteractAt < 1800)
+    );
     if (!preserveMobileFs) {
       document.body.classList.remove('page-fullscreen');
       if (fsHudTimer) { clearTimeout(fsHudTimer); fsHudTimer = null; }
@@ -3185,11 +3204,21 @@ function onNativeFullscreenChange() {
 document.addEventListener('fullscreenchange', onNativeFullscreenChange);
 document.addEventListener('webkitfullscreenchange', onNativeFullscreenChange);
 document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    lastEscapeKeyAt = Date.now();
+  }
   if (currentTab !== 'view' || !authStatus.viewer_logged_in) return;
   const stageEl = document.getElementById('secViewStage');
   if (stageEl && stageEl.classList.contains('hidden')) return;
   const tag = (e.target && e.target.tagName || '').toLowerCase();
-  if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+  if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+    if (e.key === 'Escape' && e.target && e.target.id === 'mobileKbdInput' && isPageFullscreen() && !isRemoteControlActive()) {
+      e.preventDefault();
+      closeMobileKeyboard();
+      exitPageFullscreen();
+    }
+    return;
+  }
   if (isRemoteControlActive()) {
     if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Shift' || e.key === 'Control' || e.key === 'Alt' || e.key === 'Meta' || e.key === 'CapsLock') return;

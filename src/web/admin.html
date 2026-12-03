@@ -2261,7 +2261,7 @@ async function refreshAdmin() {
       v.p2p_active, v.p2p_parent_id, v.p2p_children,
       v.p2p_supported, v.p2p_can_relay, v.p2p_fallback_reason,
     ]),
-    screenOpts.map(o => [o.value, o.label]),
+    screenOpts.map(o => (String(o.value || '').startsWith('window:') ? [o.value] : [o.value, o.label])),
   ]);
   const viewerSelectFocused = vbody && typeof vbody.contains === 'function' && vbody.contains(document.activeElement)
     && document.activeElement && document.activeElement.tagName === 'SELECT';
@@ -4858,6 +4858,7 @@ let lastShareWindows = [];
 let lastShareWindowsSig = '';
 let lastOnlineNonPreviewViewerIds = [];
 let shareWindowClosedNotice = false;
+let forceShareWindowRender = false;
 
 function renderShareableWindows(d) {
   const card = document.getElementById('windowShareCard');
@@ -4898,7 +4899,10 @@ function renderShareableWindows(d) {
     selectedShareWindowId,
     list.map(w => [w.id, w.app, w.title, w.width, w.height, !!w.on_screen]),
   ]);
-  if (sig !== lastShareWindowsSig) {
+  const chipsFocused = typeof chipsEl.contains === 'function'
+    && document.activeElement
+    && chipsEl.contains(document.activeElement);
+  if (sig !== lastShareWindowsSig && (!chipsFocused || forceShareWindowRender)) {
     lastShareWindowsSig = sig;
     if (!list.length) {
       chipsEl.innerHTML = '<span style="color:var(--muted);font-size:12px">当前未检测到可共享的应用窗口，请点击「刷新窗口列表」</span>';
@@ -4936,11 +4940,16 @@ function selectShareWindow(winId) {
   selectedShareWindowId = Number(winId) || 0;
   shareWindowClosedNotice = false;
   lastShareWindowsSig = '';
-  renderShareableWindows({
-    host: { supports_window_capture: true },
-    windows: lastShareWindows,
-    web_viewers: lastOnlineNonPreviewViewerIds.map(id => ({ id, is_preview_only: false })),
-  });
+  forceShareWindowRender = true;
+  try {
+    renderShareableWindows({
+      host: { supports_window_capture: true },
+      windows: lastShareWindows,
+      web_viewers: lastOnlineNonPreviewViewerIds.map(id => ({ id, is_preview_only: false })),
+    });
+  } finally {
+    forceShareWindowRender = false;
+  }
 }
 
 async function refreshShareableWindows() {

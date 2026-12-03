@@ -924,6 +924,24 @@ console.log('PASS [1/6]: Static DOM ID & inline handler integrity (admin.html + 
     '单窗口共享 · 仅观看（支持缩放/拖拽）',
     'viewer.html must display single-window view-only badge when target_screen is window:<id>'
   );
+  // UX-F3 regression: explicit Escape keydown allows exiting page-fullscreen even while mobileKbdDock was open;
+  // and .fs-hud-pull sits above .mobile-kbd-dock (z-index > 10002), while popup-mode hides verbose HUD badges.
+  envQ.ctx.enterPageFullscreen();
+  const keyListeners = envQ.docListeners.get('keydown') || [];
+  for (const fn of keyListeners) {
+    fn({ key: 'Escape', target: { tagName: 'DIV' }, preventDefault() {} });
+  }
+  envQ.ctx.onNativeFullscreenChange();
+  assert.equal(
+    envQ.ctx.document.body.classList.contains('page-fullscreen'),
+    false,
+    'UX-F3 regression: explicit Escape must exit page-fullscreen cleanly without getting trapped'
+  );
+  assert.ok(
+    viewerHtml.includes('z-index: 10003')
+      && viewerHtml.includes('body.popup-mode #fsStreamMeta'),
+    'UX-F3/F6 regression: fs-hud-pull must sit above mobile-kbd-dock and popup-mode must compact HUD'
+  );
 }
 console.log('PASS [2/6]: viewer.html approval, 4001 non-reconnect, QuotaExceededError, MSE IDR gate, movable kbd & keydown guard');
 
@@ -1838,6 +1856,26 @@ console.log('PASS [2/6]: viewer.html approval, 4001 non-reconnect, QuotaExceeded
       && viewersWindowHtml.includes('value="window:777" selected'),
     `viewersBody must show 单窗仅观看 badge and omit 设为主控 for window:777 viewers (got: ${viewersWindowHtml})`
   );
+  // UX-F5 regression: volatile window title changes must NOT rebuild #viewersBody or steal focus from #shareWindowChips
+  const viewersBodyEl = envPerm.elements.get('viewersBody');
+  let viewersWrites = 0;
+  let viewersBacking = viewersBodyEl.innerHTML;
+  Object.defineProperty(viewersBodyEl, 'innerHTML', {
+    configurable: true,
+    get() { return viewersBacking; },
+    set(v) { viewersWrites += 1; viewersBacking = String(v); },
+  });
+  permStatePayload.windows = [
+    { id: 999, app: '1Password', title: 'Vault - Updated Tab 2', width: 640, height: 480, on_screen: true },
+    { id: 777, app: 'Safari', title: 'Docs - Live Clock 09:55', width: 800, height: 600, on_screen: true },
+  ];
+  await envPerm.ctx.refreshAdmin();
+  assert.equal(
+    viewersWrites,
+    0,
+    'UX-F5 regression: volatile window title change in screenOpts must NOT rebuild #viewersBody'
+  );
+  delete viewersBodyEl.innerHTML;
 }
 console.log('PASS [3/6]: admin.html pendingByAddr isolation, XSS escaping, exhaustive .sku-chips highlights & gestures');
 

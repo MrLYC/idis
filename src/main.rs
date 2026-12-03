@@ -18,6 +18,7 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
 
+#[cfg(feature = "sentry")]
 fn init_sentry(config: &AppConfig, resolved_proxy: &ResolvedProxy) -> Option<sentry::ClientInitGuard> {
     let dsn = config
         .sentry_dsn
@@ -60,6 +61,11 @@ fn init_sentry(config: &AppConfig, resolved_proxy: &ResolvedProxy) -> Option<sen
     });
 
     Some(guard)
+}
+
+#[cfg(not(feature = "sentry"))]
+fn init_sentry(_config: &AppConfig, _resolved_proxy: &ResolvedProxy) -> Option<()> {
+    None
 }
 
 fn main() -> Result<()> {
@@ -207,12 +213,13 @@ fn main() -> Result<()> {
     let debug_layer = debug_recorder
         .as_ref()
         .map(|r| DebugTraceLayer::new(r.clone()).with_filter(EnvFilter::new("idis=debug,info")));
-    tracing_subscriber::registry()
+    let subscriber = tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer().with_filter(fmt_filter_layer))
         .with(LogBufferLayer::new(log_buffer.clone()).with_filter(web_filter_layer))
-        .with(debug_layer)
-        .with(sentry::integrations::tracing::layer())
-        .init();
+        .with(debug_layer);
+    #[cfg(feature = "sentry")]
+    let subscriber = subscriber.with(sentry::integrations::tracing::layer());
+    subscriber.init();
 
     if config.debug || debug_recorder.is_some() {
         idis::platform::enable_platform_diagnostics();
@@ -227,8 +234,18 @@ fn main() -> Result<()> {
         info!("DEBUG log level enabled in terminal and Web console");
     }
 
+    #[cfg(feature = "sentry")]
     if _sentry_guard.is_some() {
         info!("Sentry reporting enabled (env={})", config.sentry_env);
+    }
+    #[cfg(not(feature = "sentry"))]
+    if config
+        .sentry_dsn
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        warn!("--sentry-dsn is set, but this binary was compiled without the `sentry` feature");
     }
 
     let backend = default_backend(config.mock);
@@ -389,6 +406,7 @@ fn main() -> Result<()> {
             }
             Err(e) => {
                 error!("Failed to start Web control server: {e:#}");
+                #[cfg(feature = "sentry")]
                 sentry::integrations::anyhow::capture_anyhow(&e);
                 return Err(e.context("explicitly requested --web listener failed to bind"));
             }
@@ -414,6 +432,7 @@ fn main() -> Result<()> {
             activated.wifi_data.take(),
         ) {
             error!("Failed to start Wi-Fi server: {e:#}");
+            #[cfg(feature = "sentry")]
             sentry::integrations::anyhow::capture_anyhow(&e);
             if let Some(mut wh) = web_handle.take() {
                 wh.stop();

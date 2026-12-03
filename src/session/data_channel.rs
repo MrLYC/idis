@@ -403,6 +403,7 @@ impl SessionRegistry {
             Err(e) => {
                 self.record_capture_error("ipad", &e);
                 error!("[{key}] failed to start display capture/encoder: {e:#}");
+                #[cfg(feature = "sentry")]
                 sentry::integrations::anyhow::capture_anyhow(&e);
                 // Clear & close the stored data_writer ONLY for new socket attachments (not live screen switches)
                 // so a failed live screen switch never kills the healthy iPad TCP/USB socket.

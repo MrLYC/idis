@@ -46,6 +46,10 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "12.3"
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: Check --no-default-features build (no-sentry)
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
+
       - name: Run Web frontend & static integrity tests
         if: matrix.os == 'ubuntu-latest'
         run: |

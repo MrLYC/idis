@@ -1,0 +1,229 @@
+import { useEffect, useState } from 'preact/hooks';
+import { api, apiPost } from '../api';
+import { useToast } from '../components/Toast';
+import type { AdminState, ShareableWindowInfo } from '../types';
+import { formatWindowOptionLabel, openScreenPreviewPopup, truncateGraphemeSafe } from '../utils/format';
+
+interface WindowShareCardProps {
+  state: AdminState;
+  onRefresh: () => Promise<void>;
+}
+
+export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
+  const showToast = useToast();
+  const supported = !!state.host.supports_window_capture;
+  const [windows, setWindows] = useState<ShareableWindowInfo[]>(state.windows || []);
+  const [selectedId, setSelectedId] = useState(0);
+  const [closedNotice, setClosedNotice] = useState(false);
+  const [includePreview, setIncludePreview] = useState(true);
+  const [msg, setMsg] = useState<{ text: string; kind: '' | 'ok' | 'err' | 'warn' }>({ text: '', kind: '' });
+
+  useEffect(() => {
+    const list = state.windows || [];
+    setWindows(list);
+    // Privacy invariant: if the selected window closes between polls, NEVER auto-select list[0]!
+    if (selectedId && !list.some((w) => w.id === selectedId)) {
+      setSelectedId(0);
+      setClosedNotice(true);
+      setMsg({ text: '所选窗口已关闭，已取消选中，请重新点选要共享的窗口。', kind: 'warn' });
+    }
+  }, [state.windows, selectedId]);
+
+  if (!supported) return null;
+
+  const allViewers = state.web_viewers || [];
+  const remoteIds = allViewers.filter((v) => !v.is_preview_only).map((v) => v.id);
+  const previewIds = allViewers.filter((v) => !!v.is_preview_only).map((v) => v.id);
+  const hasBoth = remoteIds.length > 0 && previewIds.length > 0;
+  const maxWebViewers = state.settings.max_web_viewers ?? 0;
+  const selWin = windows.find((w) => w.id === selectedId) || null;
+  const pushTargetIds = remoteIds.length > 0
+    ? (hasBoth && includePreview ? [...remoteIds, ...previewIds] : remoteIds)
+    : previewIds;
+
+  const refreshWindows = async () => {
+    const r = await api<{ supported?: boolean; windows?: ShareableWindowInfo[] }>('/api/admin/windows');
+    if (r.ok && r.data) {
+      const list = r.data.windows || [];
+      setWindows(list);
+      setMsg({ text: `已刷新窗口列表（共 ${list.length} 个可共享窗口）。`, kind: 'ok' });
+      showToast('窗口列表已刷新', 'ok');
+    } else {
+      const err = r.data?.error || '刷新窗口列表失败';
+      setMsg({ text: err, kind: 'err' });
+      showToast(err, 'err');
+    }
+  };
+
+  const browseSelected = async () => {
+    if (!selWin) {
+      showToast('请先选择一个窗口', 'warn');
+      return;
+    }
+    await openScreenPreviewPopup(`window:${selWin.id}`, selWin.width, selWin.height, formatWindowOptionLabel(selWin), (text, kind) => {
+      setMsg({ text, kind: kind === 'info' ? '' : kind });
+      showToast(text, kind);
+    });
+  };
+
+  const pushToViewers = async () => {
+    if (!selWin) {
+      showToast('请先选择一个窗口', 'warn');
+      return;
+    }
+    if (pushTargetIds.length === 0) {
+      showToast('当前没有在线网页观众', 'warn');
+      return;
+    }
+    const winLabel = formatWindowOptionLabel(selWin);
+    const targetDesc = remoteIds.length > 0
+      ? (hasBoth && includePreview
+        ? `${remoteIds.length} 位在线网页观众及 ${previewIds.length} 个本地预览窗`
+        : `${remoteIds.length} 位在线网页观众`)
+      : `${previewIds.length} 个在线预览窗`;
+    if (typeof window.confirm === 'function') {
+      const ok = window.confirm(`确认将窗口「${winLabel}」推送给当前 ${targetDesc}（仅观看模式）吗？`);
+      if (!ok) return;
+    }
+    const sid = `window:${selWin.id}`;
+    let okCount = 0;
+    let lastErr = '';
+    for (const vid of pushTargetIds) {
+      const r = await apiPost('/api/admin/viewers/screen', { id: vid, screen_id: sid });
+      if (r.ok) okCount++;
+      else lastErr = r.data?.error || '切换失败';
+    }
+    if (okCount > 0) {
+      const txt = `已推送至 ${targetDesc}：「${winLabel}」（仅观看模式）。`;
+      setMsg({ text: txt, kind: 'ok' });
+      showToast(txt, 'ok');
+    } else {
+      const err = lastErr || '推送单窗口失败';
+      setMsg({ text: err, kind: 'err' });
+      showToast(err, 'err');
+    }
+    await onRefresh();
+  };
+
+  const previewText = selWin
+    ? `已选：${formatWindowOptionLabel(selWin)} · 仅观看${
+        pushTargetIds.length === 0
+          ? (maxWebViewers === 0
+            ? '（暂无在线观众，当前观看上限为 0，可点「小窗浏览」或调大上限）'
+            : '（暂无在线网页观众，可先点「小窗浏览」或让浏览器连入）')
+          : ''
+      }`
+    : (closedNotice ? '所选窗口已关闭，请重新点选上方窗口' : '请点选上方窗口');
+
+  const pushBtnText = remoteIds.length > 0
+    ? `推送给在线网页观众 (${remoteIds.length})`
+    : previewIds.length > 0
+      ? `推送给在线预览窗 (${previewIds.length})`
+      : '推送给在线网页观众';
+
+  const pushBtnTitle = remoteIds.length > 0
+    ? (hasBoth
+      ? '将所选窗口推送给当前在线网页观众（勾选「同步本地预览窗」可同时核对预览画面）'
+      : '将所选窗口推送给当前所有在线网页观众（仅观看模式）')
+    : previewIds.length > 0
+      ? '当前无外部网页观众，点击可将所选窗口直接切换至已打开的预览窗'
+      : (maxWebViewers === 0
+        ? '当前无在线观众（网页观看上限为 0，可先点「小窗浏览」或在上方调大观看上限）'
+        : '当前暂无在线网页观众（可先点「小窗浏览」或让浏览器连入）');
+
+  return (
+    <div class="card" id="windowShareCard">
+      <div class="row" style={{ justifyContent: 'space-between', marginBottom: '8px' }}>
+        <h3 style={{ margin: 0 }}>
+          单窗口共享 <span class="badge info">仅 macOS · 仅观看</span>{' '}
+          <span id="shareWindowCountBadge" class="badge info">{windows.length} 个窗口</span>
+        </h3>
+        <button type="button" onClick={() => void refreshWindows()}>刷新窗口列表</button>
+      </div>
+      <div style={{ color: 'var(--muted)', fontSize: '12px', marginBottom: '10px' }}>
+        直接采集单个应用窗口（即使被其他窗口遮挡），仅支持观看、不支持远程键鼠主控；拖动缩放窗口时画面短暂冻结，停手约 200ms 后自动重配分辨率。
+      </div>
+      <div class="win-chips" id="shareWindowChips">
+        {windows.length === 0 ? (
+          <span style={{ color: 'var(--muted)', fontSize: '12px' }}>
+            当前未检测到可共享的应用窗口，请点击「刷新窗口列表」
+          </span>
+        ) : (
+          windows.map((w) => {
+            const sel = w.id === selectedId;
+            const app = String(w.app || '').trim();
+            const rawTitle = String(w.title || '').trim();
+            const shortTitle = truncateGraphemeSafe(rawTitle, 28);
+            const label = shortTitle && shortTitle.toLowerCase() !== app.toLowerCase()
+              ? `${app} · ${shortTitle}`
+              : (app || `窗口 #${w.id}`);
+            return (
+              <button
+                key={w.id}
+                type="button"
+                class={`win-chip${sel ? ' selected' : ''}`}
+                aria-pressed={sel ? 'true' : 'false'}
+                data-win-id={w.id}
+                title={`${app}${rawTitle ? ` - ${rawTitle}` : ''} (${w.width}×${w.height})`}
+                onClick={() => {
+                  setSelectedId(w.id);
+                  setClosedNotice(false);
+                }}
+              >
+                <bdi>{label}</bdi>{' '}
+                <span style={{ color: 'var(--muted)', fontSize: '11px' }}>{w.width}×{w.height}</span>
+              </button>
+            );
+          })
+        )}
+      </div>
+      <div class="sku-actions" style={{ marginTop: '10px' }}>
+        <span class="sku-preview" id="selectedWindowPreview">{previewText}</span>
+        <span class="row">
+          <label
+            id="pushIncludePreviewWrap"
+            class={hasBoth ? undefined : 'hidden'}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '4px',
+              fontSize: '12px',
+              color: 'var(--muted)',
+              cursor: 'pointer',
+              userSelect: 'none',
+            }}
+            title="推送给远程网页观众时，同步切换已打开的本地预览窗，方便核对观众实际看到的画面"
+          >
+            <input
+              type="checkbox"
+              id="chkPushIncludePreview"
+              checked={includePreview}
+              onChange={(e) => setIncludePreview((e.currentTarget as HTMLInputElement).checked)}
+            />
+            同步本地预览窗
+          </label>
+          <button
+            type="button"
+            class="primary"
+            id="btnBrowseWindow"
+            disabled={!selWin}
+            onClick={() => void browseSelected()}
+          >
+            小窗浏览
+          </button>
+          <button
+            type="button"
+            class="ok"
+            id="btnPushWindowToViewers"
+            disabled={!selWin || pushTargetIds.length === 0}
+            title={pushBtnTitle}
+            onClick={() => void pushToViewers()}
+          >
+            {pushBtnText}
+          </button>
+        </span>
+      </div>
+      {msg.text && <div id="windowShareMsg" class={`msg ${msg.kind}`}>{msg.text}</div>}
+    </div>
+  );
+}

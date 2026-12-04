@@ -4371,15 +4371,7 @@ fn iter3_web_eviction_ghost_trust_and_cli_builder_bridge_e2e() {
     //    and parse EVERY emitted CLI command with Rust's real `clap::Parser` (`AppConfig::try_parse_from`)!
     use clap::Parser;
     let node_script = r#"
-const fs = require('fs');
-const vm = require('vm');
-const html = fs.readFileSync('src/web/admin.html', 'utf8');
-const scripts = [...html.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/g)].map(m => m[1]).join('\n');
-const mq = scripts.match(/function shellQuote\([\s\S]*?\n\}/);
-const m = scripts.match(/function buildCliCommand\([\s\S]*?\n\}/);
-if (!mq || !m) throw new Error('shellQuote/buildCliCommand not found');
-const ctx = vm.createContext({ encodeURIComponent, Number, String, Boolean, Array, Object, document: { getElementById: () => ({ checked: false }) } });
-vm.runInContext(mq[0] + '\n' + m[0], ctx);
+import { buildCliCommand } from './web-ui/src/utils/cliBuilder.mjs';
 const profiles = [
   {
     cli_config: {
@@ -4408,9 +4400,10 @@ const profiles = [
     settings: { allow_input: false, client_cursor: false, max_extended_screens: 1, max_web_viewers: 0, auto_max_in_flight: true, max_in_flight: 2, web_screen_mode: 'independent', web_require_approval: false, lock_action_ipad: 'pause', lock_action_web: 'pause', lock_delay_secs: 10, low_power: true },
   },
 ];
-console.log(JSON.stringify(profiles.map(p => ctx.buildCliCommand(p))));
+console.log(JSON.stringify(profiles.map(p => buildCliCommand(p, { includeToken: false, showAll: false, multiline: false }))));
 "#;
     let out = Command::new("node")
+        .arg("--input-type=module")
         .arg("-e")
         .arg(node_script)
         .output()

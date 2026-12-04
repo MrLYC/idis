@@ -55,3 +55,13 @@ jobs:
         run: |
           node tests/web_frontend_test.mjs
           node tests/docs_pages_test.mjs
+
+      - name: Build & verify Preact Web UI + Playwright E2E
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          npm --prefix web-ui ci --include=dev
+          npm --prefix web-ui run typecheck
+          npm --prefix web-ui run build
+          git diff --exit-code src/web/admin.html
+          npx --prefix web-ui playwright-core install chromium-headless-shell
+          npm --prefix web-ui run test:e2e

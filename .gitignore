@@ -1,5 +1,9 @@
 /target
 /dist
+/web-ui/node_modules
+/web-ui/dist
+/web-ui/test-results
+/web-ui/playwright-report
 .DS_Store
 .env
 .env.*

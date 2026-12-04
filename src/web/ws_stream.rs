@@ -229,6 +229,8 @@ pub(super) fn handle_ws_stream(
     let reader_writer = shared_writer.clone();
     let reader_write_failed = Arc::new(AtomicBool::new(false));
     let main_write_failed = reader_write_failed.clone();
+    let close_sent = Arc::new(AtomicBool::new(false));
+    let reader_close_sent = close_sent.clone();
     let reader_kicked = kicked_io.clone();
     let reader_waker = sub.rx.waker();
     let reader_pong = last_pong_ms.clone();
@@ -468,6 +470,7 @@ pub(super) fn handle_ws_stream(
                             if !reader_kicked.load(Ordering::Acquire) {
                                 if let Ok(mut w) = reader_writer.lock() {
                                     if !reader_write_failed.load(Ordering::Acquire)
+                                        && !reader_close_sent.swap(true, Ordering::AcqRel)
                                         && write_ws_frame_tcp_deadline(
                                             &mut w,
                                             0x8,
@@ -1329,7 +1332,10 @@ pub(super) fn handle_ws_stream(
             .unregister_and_maybe_reset(viewer_id, || state.mux_cache.reset());
     }
     drop(sub);
-    if !write_failed && !main_write_failed.load(Ordering::Acquire) {
+    if !write_failed
+        && !main_write_failed.load(Ordering::Acquire)
+        && !close_sent.swap(true, Ordering::AcqRel)
+    {
         if let Ok(mut w) = shared_writer.try_lock() {
             let close_payload: &[u8] = if kicked_by_lock {
                 // Custom RFC 6455 close code 4002 ("host screen locked") so viewer stops auto-reconnecting.

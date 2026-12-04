@@ -33,8 +33,8 @@ export function createInitialMockState() {
       capabilities: {
         screen_recording_permission_required: false,
         screen_recording_granted: true,
-        accessibility_permission_required: false,
-        accessibility_granted: true,
+        accessibility_permission_required: true,
+        accessibility_granted: false,
       },
       last_capture_error: null,
     },
@@ -83,8 +83,8 @@ export function createInitialMockState() {
       web_max_pixel_edge: 1920,
     },
     polling: {
-      main_loop_ms: 100,
-      cursor_poll_ms: 20,
+      main_loop_ms: 250,
+      cursor_poll_ms: 8,
       usb_retry_ms: 1000,
       admin_poll_ms: 1200,
     },
@@ -242,11 +242,10 @@ export function createInitialMockState() {
       max_count: 100,
       stop_on_lock: true,
       stop_on_screen_gone: true,
-      saved_count: 0,
+      captured_count: 0,
       skipped_unchanged: 0,
       last_error: null,
-      last_file: null,
-      output_dir: '/mock/screenshots',
+      last_saved_path: null,
     },
     cli_config: {
       has_explicit_admin_token: false,
@@ -323,12 +322,23 @@ export async function startMockAdminServer() {
       return sendJson(res, 200, { supported: state.host.supports_window_capture, windows: state.windows });
     }
     if (req.method === 'GET' && p === '/api/admin/config') {
-      return sendJson(res, 200, { ok: true, path: state.host.config_path, content: state.yaml_text });
+      return sendJson(res, 200, {
+        path: state.host.config_path,
+        persisted: true,
+        config_corrupt: false,
+        raw_disk_yaml: null,
+        parse_error: null,
+        yaml: state.yaml_text,
+      });
     }
     if (req.method === 'GET' && p === '/api/admin/qr') {
-      res.writeHead(200, { 'Content-Type': 'image/svg+xml; charset=utf-8' });
-      res.end('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="#fff"/></svg>');
-      return;
+      const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 10 10"><rect width="10" height="10" fill="#fff"/></svg>';
+      if (url.searchParams.get('format') === 'svg') {
+        res.writeHead(200, { 'Content-Type': 'image/svg+xml; charset=utf-8' });
+        res.end(svg);
+        return;
+      }
+      return sendJson(res, 200, { ok: true, svg });
     }
 
     const body = req.method === 'POST' ? await readJson(req) : {};
@@ -343,7 +353,41 @@ export async function startMockAdminServer() {
       return sendJson(res, 200, { ok: true });
     }
     if (p === '/api/admin/settings') {
+      // Strictly mirror real Rust UpdateSettingsReq validation so contract mismatches fail fast!
+      if (body.disable_view_token !== true && body.rotate_view_token !== true && typeof body.view_token === 'string') {
+        if (body.view_token.trim().length < 4) {
+          return sendJson(res, 400, { error: '观看口令长度至少 4 位' });
+        }
+      }
+      if ('polling' in body) {
+        return sendJson(res, 400, { error: 'polling must use flat main_loop_ms/cursor_poll_ms/usb_retry_ms/admin_poll_ms fields' });
+      }
+      if (body.gestures && typeof body.gestures === 'object') {
+        const validKinds = new Set([
+          'none', 'toggle_pause', 'disconnect', 'toggle_input', 'toggle_low_power',
+          'cycle_preset', 'apply_preset', 'request_keyframe', 'screenshot',
+          'toggle_auto_screenshot', 'lock_host', 'close_web_sharing',
+          'hotkey', 'right_click', 'scroll',
+        ]);
+        for (const slotKey of ['left_top_swipe_right', 'left_bottom_swipe_right', 'right_top_swipe_left', 'right_bottom_swipe_left']) {
+          const slot = body.gestures[slotKey];
+          if (slot && (!validKinds.has(slot.kind) || (slot.kind === 'hotkey' && typeof slot.keys !== 'string'))) {
+            return sendJson(res, 400, { error: 'invalid json' });
+          }
+        }
+      }
+      if (body.disable_view_token === true) {
+        state.settings.view_token_enabled = false;
+        state.settings.view_token = null;
+      } else if (body.rotate_view_token === true) {
+        state.settings.view_token_enabled = true;
+        state.settings.view_token = 'rotated88';
+      } else if (typeof body.view_token === 'string') {
+        state.settings.view_token_enabled = true;
+        state.settings.view_token = body.view_token.trim();
+      }
       for (const [k, v] of Object.entries(body)) {
+        if (k === 'view_token' || k === 'disable_view_token' || k === 'rotate_view_token') continue;
         if (k in state.settings) state.settings[k] = v;
         if (k in state.video) state.video[k] = v;
         if (k in state.polling) state.polling[k] = v;
@@ -480,8 +524,17 @@ export async function startMockAdminServer() {
       return sendJson(res, 200, { ok: true });
     }
     if (p === '/api/admin/config') {
-      state.yaml_text = body.content || '';
-      return sendJson(res, 200, { ok: true });
+      if (typeof body.yaml !== 'string') {
+        return sendJson(res, 400, { error: 'invalid json' });
+      }
+      state.yaml_text = body.yaml;
+      return sendJson(res, 200, { ok: true, path: state.host.config_path, yaml: state.yaml_text });
+    }
+    if (p === '/api/admin/permissions/request') {
+      if (typeof body.kind !== 'string' || !body.kind) {
+        return sendJson(res, 400, { error: 'invalid json' });
+      }
+      return sendJson(res, 200, { ok: true, message: `已处理权限请求: ${body.kind}`, capabilities: state.host.capabilities });
     }
     return sendJson(res, 200, { ok: true });
   });

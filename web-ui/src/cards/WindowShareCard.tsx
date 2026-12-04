@@ -211,7 +211,7 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
             disabled={!selWin}
             onStatus={(text, kind) => {
               setMsg({ text, kind: kind === 'info' ? '' : kind });
-              if (kind === 'warn' || kind === 'err') showToast(text, kind);
+              if (kind === 'warn' || kind === 'err' || kind === 'info') showToast(text, kind);
             }}
           />
           <button

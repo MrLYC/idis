@@ -1147,20 +1147,78 @@ static inline CMTime id_sc_min_frame_interval(uint32_t fps) {
     if (outPixH) *outPixH = ph & ~1u;
 }
 
-static BOOL id_query_window_bounds(uint32_t windowID, CGRect *outBounds) {
-    if (windowID == 0 || !outBounds) return NO;
+static NSDictionary *id_copy_window_info_by_id(uint32_t windowID) {
+    if (windowID == 0) return nil;
     CFArrayRef arr = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, (CGWindowID)windowID);
-    if (!arr) return NO;
-    BOOL ok = NO;
-    if (CFArrayGetCount(arr) > 0) {
-        NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(arr, 0);
-        CFDictionaryRef bDict = (__bridge CFDictionaryRef)info[(id)kCGWindowBounds];
-        if (bDict && CGRectMakeWithDictionaryRepresentation(bDict, outBounds)) {
-            ok = (outBounds->size.width >= 64.0 && outBounds->size.height >= 64.0);
+    if (arr) {
+        if (CFArrayGetCount(arr) > 0) {
+            NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(arr, 0);
+            NSDictionary *copy = [info copy];
+            CFRelease(arr);
+            return copy;
+        }
+        CFRelease(arr);
+    }
+    // Off-space / hidden windows may be omitted by `OptionIncludingWindow` even though they
+    // appear in `OptionAll` (used by `id_macos_list_shareable_windows`). Fall back to `OptionAll`
+    // so every window listed in the UI can be resolved consistently.
+    CFArrayRef allArr = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID
+    );
+    if (!allArr) return nil;
+    NSDictionary *matched = nil;
+    CFIndex count = CFArrayGetCount(allArr);
+    for (CFIndex i = 0; i < count; i++) {
+        NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(allArr, i);
+        NSNumber *widNum = info[(id)kCGWindowNumber];
+        if (widNum && widNum.unsignedIntValue == windowID) {
+            matched = [info copy];
+            break;
         }
     }
-    CFRelease(arr);
-    return ok;
+    CFRelease(allArr);
+    return matched;
+}
+
+static BOOL id_is_skipped_shareable_window(NSString *owner, NSString *title) {
+    static NSSet<NSString *> *skipOwners = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        skipOwners = [NSSet setWithArray:@[
+            @"Window Server",
+            @"WindowManager",
+            @"Dock",
+            @"SystemUIServer",
+            @"Control Center",
+            @"Spotlight",
+            @"Notification Center",
+            @"loginwindow",
+            @"Wallpaper",
+            @"ScreenSaverEngine",
+            @"Open and Save Panel Service",
+            @"UniversalControl",
+            @"TextInputMenuAgent"
+        ]];
+    });
+    if ([skipOwners containsObject:owner]) return YES;
+    if (title.length > 0
+        && ([title isEqualToString:@"Gesture Blocking Overlay"]
+            || [title isEqualToString:@"Menubar"])) {
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL id_query_window_bounds(uint32_t windowID, CGRect *outBounds) {
+    if (windowID == 0 || !outBounds) return NO;
+    NSDictionary *info = id_copy_window_info_by_id(windowID);
+    if (!info) return NO;
+    CFDictionaryRef bDict = (__bridge CFDictionaryRef)info[(id)kCGWindowBounds];
+    if (bDict && CGRectMakeWithDictionaryRepresentation(bDict, outBounds)) {
+        return (outBounds->size.width >= 64.0 && outBounds->size.height >= 64.0);
+    }
+    return NO;
 }
 
 static double id_window_backing_scale(CGRect winBounds) {
@@ -1185,7 +1243,8 @@ static double id_window_backing_scale(CGRect winBounds) {
     return scale;
 }
 
-static double id_window_effective_scale(double observedScale, CGRect winBounds) {
+static double id_window_effective_scale(double observedScale, CGRect winBounds, uint32_t hiDPI) {
+    if (hiDPI <= 1) return 1.0;
     double scale = observedScale >= 0.75 ? observedScale : id_window_backing_scale(winBounds);
     if (scale < 1.0) scale = 1.0;
     if (scale > 2.0) scale = 2.0;
@@ -1257,10 +1316,9 @@ static void id_configure_sc_capture_resolution(
                 lh = bh;
             }
         }
-        // Use observed SCStreamFrameInfoScaleFactor or the display's actual Retina backing scale
-        // (capped by maxPixelEdge) so Retina windows render crisp text even at web_hidpi=1 while
-        // 1x external-display windows never waste 4x pixels at web_hidpi=2.
-        double scale = id_window_effective_scale(self.lastWindowScaleFactor, winBounds);
+        // Respect `self.hiDPI` (1x = logical size with SCCaptureResolutionNominal; 2x = display
+        // Retina backing scale, still clamped to 1x on non-Retina external displays).
+        double scale = id_window_effective_scale(self.lastWindowScaleFactor, winBounds, self.hiDPI);
         id_compute_window_capture_pixels(outW, outH, lw, lh, scale, self.maxPixelEdge);
         return;
     }
@@ -2067,7 +2125,7 @@ static void id_configure_sc_capture_resolution(
                     uint32_t cfgW = w;
                     uint32_t cfgH = h;
                     if (isSingleWindow) {
-                        double winScale = id_window_effective_scale(self.lastWindowScaleFactor, scFrame);
+                        double winScale = id_window_effective_scale(self.lastWindowScaleFactor, scFrame, self.hiDPI);
                         uint32_t lw = scFrame.size.width >= 64.0 ? (((uint32_t)llround(scFrame.size.width)) & ~1u) : self.lastWindowLogW;
                         uint32_t lh = scFrame.size.height >= 64.0 ? (((uint32_t)llround(scFrame.size.height)) & ~1u) : self.lastWindowLogH;
                         id_compute_window_capture_pixels(&cfgW, &cfgH, lw, lh, winScale, self.maxPixelEdge);
@@ -2778,7 +2836,9 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
                 self.lastWindowScaleFactor = clampedSf;
             } else if (fabs(clampedSf - self.lastWindowScaleFactor) >= 0.25) {
                 self.lastWindowScaleFactor = clampedSf;
-                scaleChanged = YES;
+                if (self.hiDPI >= 2) {
+                    scaleChanged = YES;
+                }
             }
         }
         BOOL contentRectChanged = NO;
@@ -3348,7 +3408,7 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
                 uint32_t cfgW = newPixW;
                 uint32_t cfgH = newPixH;
                 if (self.windowID != 0) {
-                    double winScale = id_window_effective_scale(self.lastWindowScaleFactor, cachedScFrame);
+                    double winScale = id_window_effective_scale(self.lastWindowScaleFactor, cachedScFrame, self.hiDPI);
                     uint32_t lw = cachedScFrame.size.width >= 64.0 ? (((uint32_t)llround(cachedScFrame.size.width)) & ~1u) : self.lastWindowLogW;
                     uint32_t lh = cachedScFrame.size.height >= 64.0 ? (((uint32_t)llround(cachedScFrame.size.height)) & ~1u) : self.lastWindowLogH;
                     id_compute_window_capture_pixels(&cfgW, &cfgH, lw, lh, winScale, effMaxEdge);
@@ -3923,17 +3983,6 @@ char *id_macos_list_shareable_windows(void) {
         );
         if (!arr) return strdup("[]");
         pid_t selfPid = getpid();
-        NSSet<NSString *> *skipOwners = [NSSet setWithArray:@[
-            @"Window Server",
-            @"Dock",
-            @"SystemUIServer",
-            @"Control Center",
-            @"Spotlight",
-            @"Notification Center",
-            @"loginwindow",
-            @"Wallpaper",
-            @"ScreenSaverEngine"
-        ]];
         NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
         CFIndex count = CFArrayGetCount(arr);
         for (CFIndex i = 0; i < count; i++) {
@@ -3947,16 +3996,16 @@ char *id_macos_list_shareable_windows(void) {
             if (wid == 0) continue;
             NSString *owner = info[(id)kCGWindowOwnerName];
             if (![owner isKindOfClass:[NSString class]] || owner.length == 0) continue;
-            if ([skipOwners containsObject:owner]) continue;
+            NSString *title = info[(id)kCGWindowName];
+            if (![title isKindOfClass:[NSString class]]) title = @"";
+            title = [title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (id_is_skipped_shareable_window(owner, title)) continue;
             CGRect bounds = CGRectZero;
             CFDictionaryRef bDict = (__bridge CFDictionaryRef)info[(id)kCGWindowBounds];
             if (!bDict || !CGRectMakeWithDictionaryRepresentation(bDict, &bounds)) continue;
             uint32_t w = (uint32_t)llround(bounds.size.width);
             uint32_t h = (uint32_t)llround(bounds.size.height);
             if (w < 120 || h < 80) continue;
-            NSString *title = info[(id)kCGWindowName];
-            if (![title isKindOfClass:[NSString class]]) title = @"";
-            title = [title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
             BOOL onScreen = [info[(id)kCGWindowIsOnscreen] boolValue];
             if (!onScreen && title.length == 0) continue;
             [items addObject:@{
@@ -3994,43 +4043,37 @@ char *id_macos_list_shareable_windows(void) {
 char *id_macos_get_shareable_window(uint32_t window_id) {
     @autoreleasepool {
         if (window_id == 0) return NULL;
-        CFArrayRef arr = CGWindowListCopyWindowInfo(
-            kCGWindowListOptionIncludingWindow,
-            (CGWindowID)window_id
-        );
-        if (!arr) return NULL;
+        NSDictionary *info = id_copy_window_info_by_id(window_id);
+        if (!info) return NULL;
         pid_t selfPid = getpid();
         NSDictionary *matched = nil;
-        if (CFArrayGetCount(arr) > 0) {
-            NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(arr, 0);
-            NSNumber *layerNum = info[(id)kCGWindowLayer];
-            NSNumber *pidNum = info[(id)kCGWindowOwnerPID];
-            NSString *owner = info[(id)kCGWindowOwnerName];
-            CGRect bounds = CGRectZero;
-            CFDictionaryRef bDict = (__bridge CFDictionaryRef)info[(id)kCGWindowBounds];
-            if (layerNum && layerNum.intValue == 0
-                && (!pidNum || pidNum.intValue != (int)selfPid)
-                && [owner isKindOfClass:[NSString class]] && owner.length > 0
-                && bDict && CGRectMakeWithDictionaryRepresentation(bDict, &bounds)) {
-                uint32_t w = (uint32_t)llround(bounds.size.width);
-                uint32_t h = (uint32_t)llround(bounds.size.height);
-                if (w >= 120 && h >= 80) {
-                    NSString *title = info[(id)kCGWindowName];
-                    if (![title isKindOfClass:[NSString class]]) title = @"";
-                    title = [title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-                    BOOL onScreen = [info[(id)kCGWindowIsOnscreen] boolValue];
-                    matched = @{
-                        @"id": @(window_id),
-                        @"app": owner,
-                        @"title": title,
-                        @"width": @(w),
-                        @"height": @(h),
-                        @"on_screen": @(onScreen),
-                    };
-                }
+        NSNumber *layerNum = info[(id)kCGWindowLayer];
+        NSNumber *pidNum = info[(id)kCGWindowOwnerPID];
+        NSString *owner = info[(id)kCGWindowOwnerName];
+        NSString *title = info[(id)kCGWindowName];
+        if (![title isKindOfClass:[NSString class]]) title = @"";
+        title = [title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        CGRect bounds = CGRectZero;
+        CFDictionaryRef bDict = (__bridge CFDictionaryRef)info[(id)kCGWindowBounds];
+        if (layerNum && layerNum.intValue == 0
+            && (!pidNum || pidNum.intValue != (int)selfPid)
+            && [owner isKindOfClass:[NSString class]] && owner.length > 0
+            && !id_is_skipped_shareable_window(owner, title)
+            && bDict && CGRectMakeWithDictionaryRepresentation(bDict, &bounds)) {
+            uint32_t w = (uint32_t)llround(bounds.size.width);
+            uint32_t h = (uint32_t)llround(bounds.size.height);
+            if (w >= 120 && h >= 80) {
+                BOOL onScreen = [info[(id)kCGWindowIsOnscreen] boolValue];
+                matched = @{
+                    @"id": @(window_id),
+                    @"app": owner,
+                    @"title": title,
+                    @"width": @(w),
+                    @"height": @(h),
+                    @"on_screen": @(onScreen),
+                };
             }
         }
-        CFRelease(arr);
         if (!matched) return NULL;
         NSError *jsonErr = nil;
         NSData *data = [NSJSONSerialization dataWithJSONObject:matched options:0 error:&jsonErr];

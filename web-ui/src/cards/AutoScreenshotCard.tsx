@@ -116,7 +116,7 @@ export function AutoScreenshotCard({ state, onRefresh }: AutoScreenshotCardProps
       <h2>
         <span>持续截屏</span>
         <span id="autoShotStatusBadge" class={`badge ${a.running ? 'ok' : 'info'}`}>
-          {a.running ? `运行中 · 已保存 ${a.saved_count ?? 0} 张` : '未运行'}
+          {a.running ? `运行中 · 已保存 ${a.captured_count ?? a.saved_count ?? 0} 张` : '未运行'}
         </span>
       </h2>
       <div class="sku-form">
@@ -262,7 +262,7 @@ export function AutoScreenshotCard({ state, onRefresh }: AutoScreenshotCardProps
             {a.last_error
               ? `最近异常：${a.last_error}`
               : a.running
-                ? `已保存 ${a.saved_count ?? 0} 张 · 去重跳过 ${a.skipped_unchanged ?? 0} 次`
+                ? `已保存 ${a.captured_count ?? a.saved_count ?? 0} 张 · 去重跳过 ${a.skipped_unchanged ?? 0} 次`
                 : `保存目录：${a.output_dir || state.settings.screenshot_dir || state.settings.default_screenshot_dir || '系统默认图片目录'}`}
           </span>
           <span class="row">

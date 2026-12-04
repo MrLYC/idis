@@ -139,7 +139,7 @@ export function WebScreenCard({ state, onRefresh }: WebScreenCardProps) {
             compact
             onStatus={(text, kind) => {
               setMsg({ text, kind: kind === 'info' ? '' : kind });
-              if (kind === 'warn' || kind === 'err') showToast(text, kind);
+              if (kind === 'warn' || kind === 'err' || kind === 'info') showToast(text, kind);
             }}
           />
           <button

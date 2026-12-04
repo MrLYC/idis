@@ -25,8 +25,8 @@ export function BannersAndPending({ state, onRefresh, onOpenConfigCard }: Banner
     !caps.accessibility_granted;
   const showCapErr = !!lastCapErr && lastCapErr.code !== 'screen_recording_denied';
 
-  const requestOsPermission = async (action: string) => {
-    const r = await apiPost<{ message?: string }>('/api/admin/permissions/request', { action });
+  const requestOsPermission = async (kind: string) => {
+    const r = await apiPost<{ message?: string }>('/api/admin/permissions/request', { kind });
     if (r.ok) {
       showToast(r.data?.message || '已触发系统权限操作', 'ok');
     } else {
@@ -185,7 +185,12 @@ export function BannersAndPending({ state, onRefresh, onOpenConfigCard }: Banner
           <div id="pendingList" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
             {pending.map((p: PendingApproval) => {
               const busy = inFlight.has(p.id);
-              const kindLabel = p.kind === 'web' || p.transport === 'web' ? '网页副屏' : (p.transport || 'iPad');
+              const kindLabel =
+                p.is_web || p.kind === 'web' || p.transport === 'web'
+                  ? '网页副屏'
+                  : p.is_usb
+                    ? 'USB'
+                    : (p.transport || 'Wi-Fi');
               return (
                 <div
                   key={p.id}
@@ -205,7 +210,11 @@ export function BannersAndPending({ state, onRefresh, onOpenConfigCard }: Banner
                     <div style={{ color: 'var(--muted)', fontSize: '12px', marginTop: '2px' }}>
                       来源 <code>{p.peer || p.addr || '-'}</code>
                       {p.fingerprint && <> · 指纹 <code>{p.fingerprint}</code></>}
-                      {typeof p.remaining_secs === 'number' && <> · 剩余 {p.remaining_secs}s</>}
+                      {typeof p.waiting_secs === 'number'
+                        ? <> · 已等待 {p.waiting_secs}s</>
+                        : typeof p.remaining_secs === 'number'
+                          ? <> · 剩余 {p.remaining_secs}s</>
+                          : null}
                     </div>
                   </div>
                   <div class="row">

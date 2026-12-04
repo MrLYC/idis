@@ -12,13 +12,13 @@ interface EdgeGesturesCardProps {
 
 const DEFAULT_GESTURES: GesturesConfig = {
   enabled: false,
-  edge_zone_pct: 5,
-  min_swipe_pct: 4,
-  move_cursor_on_hotkey: true,
-  left_top_swipe_right: { kind: 'hotkey', keys: 'ctrl+left', move_cursor_to_ipad: true },
-  left_bottom_swipe_right: { kind: 'screenshot' },
-  right_top_swipe_left: { kind: 'hotkey', keys: 'ctrl+right', move_cursor_to_ipad: true },
-  right_bottom_swipe_left: { kind: 'disconnect' },
+  edge_zone_pct: 8,
+  min_swipe_pct: 6,
+  move_cursor_on_hotkey: false,
+  left_top_swipe_right: { kind: 'hotkey', keys: 'ctrl+left' },
+  left_bottom_swipe_right: { kind: 'hotkey', keys: 'cmd+tab' },
+  right_top_swipe_left: { kind: 'toggle_pause' },
+  right_bottom_swipe_left: { kind: 'toggle_input' },
 };
 
 type SlotKey =
@@ -28,11 +28,44 @@ type SlotKey =
   | 'right_bottom_swipe_left';
 
 const SLOTS: { key: SlotKey; edge: 'left' | 'right'; posTag: string; title: string }[] = [
-  { key: 'left_top_swipe_right', edge: 'left', posTag: '左上', title: '左上角' },
-  { key: 'right_top_swipe_left', edge: 'right', posTag: '右上', title: '右上角' },
-  { key: 'left_bottom_swipe_right', edge: 'left', posTag: '左下', title: '左下角' },
-  { key: 'right_bottom_swipe_left', edge: 'right', posTag: '右下', title: '右下角' },
+  { key: 'left_top_swipe_right', edge: 'left', posTag: '左上', title: '角' },
+  { key: 'right_top_swipe_left', edge: 'right', posTag: '右上', title: '角' },
+  { key: 'left_bottom_swipe_right', edge: 'left', posTag: '左下', title: '角' },
+  { key: 'right_bottom_swipe_left', edge: 'right', posTag: '右下', title: '角' },
 ];
+
+function sanitizeSlotAction(cfg: GestureSlotConfig | undefined): GestureSlotConfig {
+  const kind = cfg?.kind || 'none';
+  if (kind === 'hotkey') {
+    return {
+      kind: 'hotkey',
+      keys: (cfg?.keys || 'ctrl+left').trim(),
+      ...(typeof cfg?.move_cursor_to_ipad === 'boolean'
+        ? { move_cursor_to_ipad: cfg.move_cursor_to_ipad }
+        : {}),
+    };
+  }
+  if (kind === 'toggle_auto_screenshot') {
+    return {
+      kind: 'toggle_auto_screenshot',
+      use_ipad_screen: cfg?.use_ipad_screen !== false,
+    };
+  }
+  if (kind === 'apply_preset') {
+    return {
+      kind: 'apply_preset',
+      preset: (cfg?.preset || '').trim(),
+    };
+  }
+  if (kind === 'scroll') {
+    const delta = Number(cfg?.delta);
+    return {
+      kind: 'scroll',
+      delta: Number.isFinite(delta) && delta !== 0 ? Math.max(-1000, Math.min(1000, Math.round(delta))) : -120,
+    };
+  }
+  return { kind };
+}
 
 const QUICK_HOTKEYS = [
   { keys: 'ctrl+left', label: '左桌面' },
@@ -54,15 +87,40 @@ export function EdgeGesturesCard({ state, onRefresh }: EdgeGesturesCardProps) {
     }));
   };
 
+  const changeSlotKind = (key: SlotKey, nextKind: GestureActionKind) => {
+    setDraft((prev) => {
+      const cur = prev[key] || { kind: 'none' };
+      const presetFallback = state.presets?.[0]?.name || state.builtin_presets?.[0]?.name || '日常均衡';
+      let next: GestureSlotConfig = { kind: nextKind };
+      if (nextKind === 'hotkey') {
+        next = { kind: 'hotkey', keys: cur.keys || 'ctrl+left', move_cursor_to_ipad: cur.move_cursor_to_ipad ?? true };
+      } else if (nextKind === 'toggle_auto_screenshot') {
+        next = { kind: 'toggle_auto_screenshot', use_ipad_screen: cur.use_ipad_screen !== false };
+      } else if (nextKind === 'apply_preset') {
+        next = { kind: 'apply_preset', preset: cur.preset || presetFallback };
+      } else if (nextKind === 'scroll') {
+        next = { kind: 'scroll', delta: cur.delta || -120 };
+      }
+      return { ...prev, [key]: next };
+    });
+  };
+
   const apply = async () => {
-    const r = await apiPost('/api/admin/settings', { gestures: draft });
+    const payload: GesturesConfig = {
+      ...draft,
+      left_top_swipe_right: sanitizeSlotAction(draft.left_top_swipe_right),
+      left_bottom_swipe_right: sanitizeSlotAction(draft.left_bottom_swipe_right),
+      right_top_swipe_left: sanitizeSlotAction(draft.right_top_swipe_left),
+      right_bottom_swipe_left: sanitizeSlotAction(draft.right_bottom_swipe_left),
+    };
+    const r = await apiPost('/api/admin/settings', { gestures: payload });
     if (!r.ok) {
       const err = r.data?.error || '保存边缘手势失败';
       setMsg({ text: err, kind: 'err' });
       showToast(err, 'err');
       return;
     }
-    markSaved(draft);
+    markSaved(payload);
     setMsg({ text: 'iPad 边缘手势已保存并生效', kind: 'ok' });
     showToast('iPad 边缘手势已应用', 'ok');
     await onRefresh();
@@ -148,15 +206,21 @@ export function EdgeGesturesCard({ state, onRefresh }: EdgeGesturesCardProps) {
                       style={{ padding: '4px 8px', fontSize: '12px', minWidth: '130px' }}
                       value={cfg.kind}
                       onChange={(e) =>
-                        updateSlot(slot.key, {
-                          kind: (e.currentTarget as HTMLSelectElement).value as GestureActionKind,
-                        })
+                        changeSlotKind(slot.key, (e.currentTarget as HTMLSelectElement).value as GestureActionKind)
                       }
                     >
                       <option value="none">无动作</option>
                       <option value="hotkey">触发快捷键</option>
+                      <option value="toggle_pause">暂停/恢复投屏</option>
+                      <option value="toggle_input">开关远程触控</option>
+                      <option value="toggle_low_power">开关省电模式</option>
+                      <option value="cycle_preset">循环切换预设</option>
+                      <option value="apply_preset">应用指定预设</option>
+                      <option value="request_keyframe">刷新关键帧</option>
                       <option value="screenshot">截屏保存</option>
-                      <option value="auto_screenshot_toggle">开关持续截屏</option>
+                      <option value="toggle_auto_screenshot">开关持续截屏</option>
+                      <option value="right_click">模拟鼠标右键</option>
+                      <option value="scroll">鼠标滚轮滚动</option>
                       <option value="lock_host">锁定主机屏幕</option>
                       <option value="disconnect">断开 iPad 连接</option>
                       <option value="close_web_sharing">关闭网页副屏共享</option>
@@ -196,6 +260,32 @@ export function EdgeGesturesCard({ state, onRefresh }: EdgeGesturesCardProps) {
                       </button>
                     </div>
                   )}
+                  {cfg.kind === 'apply_preset' && (
+                    <div class="gesture-extra">
+                      <input
+                        type="text"
+                        placeholder="预设名称"
+                        style={{ width: '150px', minWidth: '120px', padding: '4px 8px', fontSize: '12px' }}
+                        value={cfg.preset || ''}
+                        onInput={(e) => updateSlot(slot.key, { preset: (e.currentTarget as HTMLInputElement).value })}
+                      />
+                    </div>
+                  )}
+                  {cfg.kind === 'scroll' && (
+                    <div class="gesture-extra">
+                      <label style={{ fontSize: '12px', color: 'var(--muted)' }}>
+                        滚轮值：
+                        <input
+                          type="number"
+                          min={-1000}
+                          max={1000}
+                          style={{ width: '80px', minWidth: '72px', padding: '4px 8px', fontSize: '12px', marginLeft: '4px' }}
+                          value={cfg.delta ?? -120}
+                          onInput={(e) => updateSlot(slot.key, { delta: Number((e.currentTarget as HTMLInputElement).value) || -120 })}
+                        />
+                      </label>
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -205,7 +295,7 @@ export function EdgeGesturesCard({ state, onRefresh }: EdgeGesturesCardProps) {
         <div class="sku-actions">
           <span class="sku-preview">
             {lastG
-              ? `最近触发：${lastG.slot} → ${lastG.action}${lastG.detail ? ` (${lastG.detail})` : ''}`
+              ? `最近触发：${lastG.slot_label || lastG.slot} → ${lastG.action}${lastG.blocked_reason ? `（已拦截：${lastG.blocked_reason}）` : (lastG.detail ? ` (${lastG.detail})` : '')}`
               : '在 iPad 屏幕左右边缘向内短滑即可触发对应动作'}
           </span>
           <span class="row">

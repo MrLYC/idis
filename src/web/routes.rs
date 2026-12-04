@@ -534,35 +534,22 @@ pub(super) fn handle_connection(
                     "'self'".to_string(),
                     format!("http://localhost:{admin_port}"),
                     format!("http://127.0.0.1:{admin_port}"),
-                    format!("http://[::1]:{admin_port}"),
                     format!("https://localhost:{admin_port}"),
                     format!("https://127.0.0.1:{admin_port}"),
-                    format!("https://[::1]:{admin_port}"),
                 ];
                 if let Some(raw_host) = req.headers.get("host") {
                     let trimmed = raw_host.trim();
                     let host_only = if trimmed.starts_with('[') {
-                        trimmed
-                            .find(']')
-                            .map(|end| &trimmed[..=end])
-                            .unwrap_or("")
+                        // Chromium rejects bracketed IPv6 literals in CSP `frame-ancestors`.
+                        ""
                     } else {
                         trimmed.split(':').next().unwrap_or("").trim()
                     };
-                    let valid_host = if host_only.starts_with('[') && host_only.ends_with(']') {
-                        let inner = &host_only[1..host_only.len() - 1];
-                        !inner.is_empty()
-                            && inner.len() <= 64
-                            && inner
-                                .bytes()
-                                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-                    } else {
-                        !host_only.is_empty()
-                            && host_only.len() <= 128
-                            && host_only
-                                .bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
-                    };
+                    let valid_host = !host_only.is_empty()
+                        && host_only.len() <= 128
+                        && host_only
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
                     if valid_host {
                         let http_origin = format!("http://{host_only}:{admin_port}");
                         let https_origin = format!("https://{host_only}:{admin_port}");
@@ -1181,7 +1168,17 @@ pub(super) fn handle_connection(
                     &serde_json::json!({ "error": "二维码内容为空或超过 512 字节限制" }),
                 );
             }
+            let want_svg = parse_query_param(req.query.as_deref(), "format")
+                .map(|v| v.trim().eq_ignore_ascii_case("svg"))
+                .unwrap_or(false);
             match state.cached_qr_svg(text) {
+                Some(svg) if want_svg => send_response(
+                    &mut stream,
+                    "200 OK",
+                    "image/svg+xml; charset=utf-8",
+                    &[],
+                    svg.as_bytes(),
+                ),
                 Some(svg) => send_json(
                     &mut stream,
                     "200 OK",
@@ -3309,6 +3306,7 @@ fn handle_admin_permissions_request(
 ) -> Result<()> {
     #[derive(Deserialize)]
     struct PermissionReq {
+        #[serde(alias = "action")]
         kind: String,
     }
     let Ok(payload) = serde_json::from_slice::<PermissionReq>(body) else {

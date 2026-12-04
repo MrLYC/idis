@@ -170,7 +170,7 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
                   : '-';
                 const statusBadge = sess.awaiting_confirm
                   ? <span class="badge warn">待审批</span>
-                  : sess.paused
+                  : (sess.stream_paused || sess.paused)
                     ? <span class="badge warn">已暂停</span>
                     : sess.streaming
                       ? <span class="badge ok">投屏中</span>

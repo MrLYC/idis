@@ -19,18 +19,28 @@ export type LockAction = 'pause' | 'disconnect' | 'keep';
 export type AbrSensitivity = 'conservative' | 'balanced' | 'aggressive';
 export type GestureActionKind =
   | 'none'
-  | 'hotkey'
-  | 'screenshot'
-  | 'auto_screenshot_toggle'
-  | 'lock_host'
+  | 'toggle_pause'
   | 'disconnect'
-  | 'close_web_sharing';
+  | 'toggle_input'
+  | 'toggle_low_power'
+  | 'cycle_preset'
+  | 'apply_preset'
+  | 'request_keyframe'
+  | 'screenshot'
+  | 'toggle_auto_screenshot'
+  | 'lock_host'
+  | 'close_web_sharing'
+  | 'hotkey'
+  | 'right_click'
+  | 'scroll';
 
 export interface GestureSlotConfig {
   kind: GestureActionKind;
   keys?: string;
   move_cursor_to_ipad?: boolean;
-  screenshot_dir?: string;
+  preset?: string;
+  use_ipad_screen?: boolean;
+  delta?: number;
 }
 
 export interface GesturesConfig {
@@ -46,10 +56,14 @@ export interface GesturesConfig {
 
 export interface LastGestureInfo {
   slot: string;
+  slot_label?: string;
   action: string;
+  peer?: string;
   detail?: string;
-  ts_unix: number;
-  ok: boolean;
+  blocked_reason?: string;
+  triggered_at_unix_ms?: number;
+  ts_unix?: number;
+  ok?: boolean;
 }
 
 export interface HostCapabilities {
@@ -269,6 +283,7 @@ export interface SessionInfo {
   authorized: boolean;
   awaiting_confirm?: boolean;
   streaming: boolean;
+  stream_paused?: boolean;
   paused?: boolean;
   width?: number;
   height?: number;
@@ -314,11 +329,14 @@ export interface PendingApproval {
   id: number;
   kind?: string;
   transport?: string;
+  is_web?: boolean;
+  is_usb?: boolean;
   peer?: string;
   addr?: string;
   name?: string;
   model?: string;
   fingerprint?: string;
+  waiting_secs?: number;
   remaining_secs?: number;
 }
 
@@ -369,6 +387,7 @@ export interface AutoScreenshotStatus {
   max_count: number;
   stop_on_lock: boolean;
   stop_on_screen_gone: boolean;
+  captured_count?: number;
   saved_count?: number;
   skipped_unchanged?: number;
   started_unix?: number;

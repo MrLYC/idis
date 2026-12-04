@@ -41,6 +41,7 @@ async function main() {
 
   const pageErrors = [];
   const consoleErrors = [];
+  const badHttpResponses = [];
 
   try {
     const context = await browser.newContext({ viewport: { width: 1280, height: 860 } });
@@ -48,6 +49,11 @@ async function main() {
     page.on('pageerror', (e) => pageErrors.push(String(e)));
     page.on('console', (m) => {
       if (m.type() === 'error') consoleErrors.push(m.text());
+    });
+    page.on('response', (res) => {
+      if (res.status() >= 400) {
+        badHttpResponses.push(`${res.status()} ${res.url()}`);
+      }
     });
     // Stub window.open & window.confirm so popup / confirm tests are deterministic
     await page.addInitScript(() => {
@@ -107,7 +113,7 @@ async function main() {
     }
     assert.notEqual(chipStyles.selBg, chipStyles.unselBg, 'selected .sku-chip must have distinct background');
     assert.notEqual(chipStyles.selBorder, chipStyles.unselBorder, 'selected .sku-chip must have distinct border');
-    console.log('PASS [E2E 1/7]: Real Chromium render, copy discipline & computed .sku-chip.selected CSS');
+    console.log('PASS [E2E 1/9]: Real Chromium render, copy discipline & computed .sku-chip.selected CSS');
 
     // =========================================================================
     // [2] Preset card single-row button geometry & double-click inline rename
@@ -138,7 +144,7 @@ async function main() {
       srv.requests.some((r) => r.path === '/api/admin/presets/rename' && r.body.new_name === '重命名预设'),
       'double-click preset rename must POST /api/admin/presets/rename'
     );
-    console.log('PASS [E2E 2/7]: Preset single-row geometry (0 wrap) & double-click inline rename');
+    console.log('PASS [E2E 2/9]: Preset single-row geometry (0 wrap) & double-click inline rename');
 
     // =========================================================================
     // [3] Virtual display double-click rename
@@ -170,7 +176,7 @@ async function main() {
         'first click on VD 销毁 must arm ConfirmButton'
       );
     }
-    console.log('PASS [E2E 3/7]: Virtual display double-click inline rename & destroy confirmation');
+    console.log('PASS [E2E 3/9]: Virtual display double-click inline rename & destroy confirmation');
 
     // =========================================================================
     // [4] Single-window share: highlight survival across 2s poll, privacy on close,
@@ -213,7 +219,7 @@ async function main() {
     srv.state.windows = [{ id: 999, app: '1Password', title: 'Vault', width: 640, height: 480, on_screen: true }];
     await page.waitForTimeout(1500);
     assert.equal(await page.locator('#shareWindowChips .win-chip.selected').count(), 0, 'closed window must never auto-select 1Password');
-    console.log('PASS [E2E 4/7]: Single-window share highlight, privacy on close, preview sync & default browse');
+    console.log('PASS [E2E 4/9]: Single-window share highlight, privacy on close, preview sync & default browse');
 
     // =========================================================================
     // [5] Trusted devices: double-click rename + Trust Policy anti-clobber & shrink confirm
@@ -262,7 +268,7 @@ async function main() {
       await page.locator('#trustTtlChips .sku-chip:has-text("永不过期")').click();
       assert.equal(await page.locator('#trustCleanupInput').isDisabled(), true, '永不过期 should disable cleanup interval input');
     }
-    console.log(`PASS [E2E 5/7]: Trusted double-click rename${strictPostMigration ? ' + Trust TTL chips, anti-clobber & shrink confirm' : ''}`);
+    console.log(`PASS [E2E 5/9]: Trusted double-click rename${strictPostMigration ? ' + Trust TTL chips, anti-clobber & shrink confirm' : ''}`);
 
     // =========================================================================
     // [6] Edge gestures 4-corner grid invariant + Global config anti-clobber
@@ -290,19 +296,96 @@ async function main() {
       await page.waitForTimeout(1600);
       assert.equal(await page.locator('#portIdleCloseInput').inputValue(), '600', '2s poll MUST NOT clobber #portIdleCloseInput draft');
     }
-    console.log('PASS [E2E 6/7]: Edge gestures layout invariant & global draft anti-clobber');
+    console.log('PASS [E2E 6/9]: Edge gestures layout invariant & global draft anti-clobber');
 
     // =========================================================================
-    // [7] Narrow / Mobile viewport (390x844) layout & zero errors
+    // [7] Strict Rust API Contract & Real QR Image Checks
+    // =========================================================================
+    if (strictPostMigration) {
+      // 7a. Both QR <img> elements must decode as real images (naturalWidth > 0)
+      const qrImgs = await page.evaluate(() =>
+        Array.from(document.querySelectorAll('.qr-box img')).map((img) => ({
+          alt: img.alt,
+          src: img.getAttribute('src'),
+          complete: img.complete,
+          nw: img.naturalWidth,
+          nh: img.naturalHeight,
+        }))
+      );
+      assert.ok(qrImgs.length >= 2, `expected at least 2 QR images, got ${qrImgs.length}`);
+      for (const img of qrImgs) {
+        assert.ok(img.complete && img.nw > 0 && img.nh > 0, `QR image broken: ${JSON.stringify(img)}`);
+      }
+
+      // 7b. Permission banner buttons must POST { kind } and succeed with 200 OK
+      srv.requests.length = 0;
+      await page.locator('#accessibilityWarnBanner button.warn').click();
+      await page.waitForTimeout(150);
+      assert.ok(
+        srv.requests.some((r) => r.path === '/api/admin/permissions/request' && r.body.kind === 'accessibility'),
+        'accessibility button must POST { kind: "accessibility" }'
+      );
+
+      // 7c. YAML config editor must load from `yaml` and save via `{ yaml }`
+      srv.requests.length = 0;
+      const cfgDetails = page.locator('#configCard');
+      if (!(await cfgDetails.evaluate((el) => el.open))) {
+        await cfgDetails.locator('summary').click();
+      }
+      await page.waitForFunction(() => (document.getElementById('configYamlEditor')?.value || '').length > 0);
+      await page.locator('#configCard button:has-text("保存并应用")').click();
+      await page.waitForTimeout(150);
+      assert.ok(
+        srv.requests.some((r) => r.path === '/api/admin/config' && typeof r.body.yaml === 'string' && r.body.yaml.length > 0),
+        'YAML save must POST { yaml: "..." }'
+      );
+
+      // 7d. Polling save must send flat main_loop_ms/cursor_poll_ms/usb_retry_ms/admin_poll_ms
+      srv.requests.length = 0;
+      await page.locator('#pollingPresetChips .sku-chip:has-text("极速响应")').click();
+      await page.locator('#globalConfigCard button:has-text("保存")').last().click();
+      await page.waitForTimeout(150);
+      assert.ok(
+        srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.main_loop_ms === 100 && !('polling' in r.body)),
+        'polling save must POST flat main_loop_ms/cursor_poll_ms/usb_retry_ms/admin_poll_ms'
+      );
+
+      // 7e. Edge gesture `toggle_auto_screenshot` must save cleanly
+      srv.requests.length = 0;
+      await page.locator('#gesturesCard .gesture-slot select').first().selectOption('toggle_auto_screenshot');
+      await page.locator('#btnApplyGestures').click();
+      await page.waitForTimeout(150);
+      assert.ok(
+        srv.requests.some(
+          (r) => r.path === '/api/admin/settings' && r.body.gestures?.left_top_swipe_right?.kind === 'toggle_auto_screenshot'
+        ),
+        'edge gesture save must use Rust kind "toggle_auto_screenshot"'
+      );
+
+      // 7f. Disable view token must POST { disable_view_token: true } (ConfirmButton 2-click)
+      srv.requests.length = 0;
+      await page.locator('#viewerConnCard button:has-text("关闭观看")').click();
+      await page.locator('#viewerConnCard button:has-text("确认关闭观看？")').click();
+      await page.waitForTimeout(150);
+      assert.ok(
+        srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.disable_view_token === true),
+        'disable view token must POST { disable_view_token: true }'
+      );
+      console.log('PASS [E2E 7/9]: Strict Rust API contracts (QR SVG, permissions, YAML, polling, gestures, disable_view_token)');
+    }
+
+    // =========================================================================
+    // [8] Narrow / Mobile viewport (390x844) layout & zero errors
     // =========================================================================
     await page.setViewportSize({ width: 390, height: 844 });
     await page.waitForTimeout(200);
     const overflowPx = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     assert.ok(overflowPx <= 2, `mobile 390px viewport must not have horizontal page overflow (got +${overflowPx}px)`);
 
+    assert.deepEqual(badHttpResponses, [], `unexpected HTTP >=400 responses: ${badHttpResponses.join('; ')}`);
     assert.deepEqual(pageErrors, [], `unexpected pageerror: ${pageErrors.join('; ')}`);
     assert.deepEqual(consoleErrors, [], `unexpected console.error: ${consoleErrors.join('; ')}`);
-    console.log('PASS [E2E 7/8]: Mobile 390px viewport (0 overflow) & zero console/page errors');
+    console.log('PASS [E2E 8/9]: Mobile 390px viewport (0 overflow) & zero HTTP 4xx/5xx/console/page errors');
 
     // =========================================================================
     // [8] Real-browser /view smoke test (desktop + mobile 390x844, a11y & #mobileKbdDock)
@@ -328,7 +411,7 @@ async function main() {
     assert.deepEqual(viewPageErrors, [], `unexpected /view pageerror: ${viewPageErrors.join('; ')}`);
     assert.deepEqual(viewConsoleErrors, [], `unexpected /view console.error: ${viewConsoleErrors.join('; ')}`);
     await viewPage.close();
-    console.log('PASS [E2E 8/8]: Real Chromium /view mobile smoke test, a11y labels & zero errors');
+    console.log('PASS [E2E 9/9]: Real Chromium /view mobile smoke test, a11y labels & zero errors');
   } finally {
     await browser.close();
     await srv.close();

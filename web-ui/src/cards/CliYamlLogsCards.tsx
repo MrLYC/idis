@@ -1,4 +1,4 @@
-import { useRef, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { api, apiPost } from '../api';
 import { ConfirmButton } from '../components/ConfirmButton';
 import { useToast } from '../components/Toast';
@@ -33,29 +33,49 @@ export function CliYamlLogsCards({
   const cliCmd = buildCliCommand(state, { includeToken, showAll, multiline });
 
   const loadConfigYaml = async (notify: boolean) => {
-    const r = await api<{ content?: string }>('/api/admin/config');
+    const r = await api<{
+      yaml?: string;
+      content?: string;
+      config_corrupt?: boolean;
+      raw_disk_yaml?: string | null;
+      parse_error?: string | null;
+    }>('/api/admin/config');
     if (!r.ok) {
       const err = r.data?.error || '读取配置文件失败';
       setYamlMsg({ text: err, kind: 'err' });
       if (notify) showToast(err, 'err');
       return;
     }
-    setYamlText(r.data?.content || '');
+    const text = (r.data?.config_corrupt && r.data?.raw_disk_yaml)
+      ? r.data.raw_disk_yaml
+      : (r.data?.yaml ?? r.data?.content ?? '');
+    setYamlText(text);
     setYamlLoaded(true);
     setYamlDirty(false);
-    if (notify) {
+    if (r.data?.config_corrupt && r.data?.parse_error) {
+      setYamlMsg({ text: `YAML 解析失败：${r.data.parse_error}`, kind: 'err' });
+    } else if (notify) {
       setYamlMsg({ text: '已从磁盘重新加载配置文件', kind: 'ok' });
       showToast('已重载配置文件', 'ok');
     }
   };
 
+  useEffect(() => {
+    if (configCardOpen && !yamlLoaded) {
+      void loadConfigYaml(false);
+    }
+  }, [configCardOpen, yamlLoaded]);
+
   const saveConfigYaml = async () => {
-    const r = await apiPost('/api/admin/config', { content: yamlText });
+    const r = await apiPost<{ yaml?: string }>('/api/admin/config', { yaml: yamlText });
     if (!r.ok) {
       const err = r.data?.error || '保存配置文件失败';
       setYamlMsg({ text: err, kind: 'err' });
       showToast(err, 'err');
       return;
+    }
+    if (typeof r.data?.yaml === 'string') {
+      setYamlText(r.data.yaml);
     }
     setYamlDirty(false);
     setYamlMsg({ text: '配置文件已保存并生效', kind: 'ok' });

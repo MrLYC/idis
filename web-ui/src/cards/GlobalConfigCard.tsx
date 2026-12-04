@@ -10,15 +10,15 @@ interface GlobalConfigCardProps {
 }
 
 const POLLING_PRESETS = [
-  { key: 'responsive', label: '极速响应', main: 100, cursor: 16, usb: 500, admin: 1000 },
-  { key: 'balanced', label: '默认均衡', main: 100, cursor: 20, usb: 1000, admin: 2000 },
-  { key: 'eco', label: '省电低频', main: 250, cursor: 50, usb: 2000, admin: 4000 },
+  { key: 'responsive', label: '极速响应', main: 100, cursor: 8, usb: 500, admin: 1000 },
+  { key: 'balanced', label: '默认均衡', main: 250, cursor: 8, usb: 1000, admin: 2000 },
+  { key: 'eco', label: '省电低频', main: 500, cursor: 50, usb: 3000, admin: 5000 },
 ] as const;
 
 export function GlobalConfigCard({ state, onRefresh }: GlobalConfigCardProps) {
   const showToast = useToast();
   const s = state.settings;
-  const p = state.polling || s.polling || { main_loop_ms: 100, cursor_poll_ms: 20, usb_retry_ms: 1000, admin_poll_ms: 2000 };
+  const p = state.polling || s.polling || { main_loop_ms: 250, cursor_poll_ms: 8, usb_retry_ms: 1000, admin_poll_ms: 2000 };
 
   const extDraft = useServerDraft({ maxExt: String(s.max_extended_screens ?? 2) });
   const ffmpegDraft = useServerDraft({ path: s.ffmpeg_path || '' });
@@ -28,8 +28,8 @@ export function GlobalConfigCard({ state, onRefresh }: GlobalConfigCardProps) {
     autoLock: String(s.auto_lock_on_disconnect_secs ?? 0),
   });
   const pollDraft = useServerDraft({
-    main: String(p.main_loop_ms ?? 100),
-    cursor: String(p.cursor_poll_ms ?? 20),
+    main: String(p.main_loop_ms ?? 250),
+    cursor: String(p.cursor_poll_ms ?? 8),
     usb: String(p.usb_retry_ms ?? 1000),
     admin: String(p.admin_poll_ms ?? 2000),
   });
@@ -137,7 +137,10 @@ export function GlobalConfigCard({ state, onRefresh }: GlobalConfigCardProps) {
       return;
     }
     const r = await apiPost('/api/admin/settings', {
-      polling: { main_loop_ms: main, cursor_poll_ms: cursor, usb_retry_ms: usb, admin_poll_ms: admin },
+      main_loop_ms: main,
+      cursor_poll_ms: cursor,
+      usb_retry_ms: usb,
+      admin_poll_ms: admin,
     });
     if (!r.ok) { showToast(r.data?.error || '保存轮询策略失败', 'err'); return; }
     pollDraft.markSaved({
@@ -331,7 +334,7 @@ export function GlobalConfigCard({ state, onRefresh }: GlobalConfigCardProps) {
             />
             <button
               type="button"
-              onClick={() => void savePolling({ main: 100, cursor: 20, usb: 1000, admin: 2000 })}
+              onClick={() => void savePolling({ main: 250, cursor: 8, usb: 1000, admin: 2000 })}
             >
               重置默认
             </button>

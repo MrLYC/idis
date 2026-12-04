@@ -8224,3 +8224,190 @@ fn admin_logout_revokes_preview_sessions_and_kicks_pip_e2e() {
     reg.close_all();
     web.stop();
 }
+
+#[test]
+fn qr_svg_permissions_csp_and_ws_single_close_contract() {
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+    use std::time::Instant;
+
+    fn http_call(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let b = body.unwrap_or("");
+        let ck = cookie.map(|c| format!("Cookie: {c}\r\n")).unwrap_or_default();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{ck}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+            b.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, body_out) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, head.to_string(), body_out.to_string())
+    }
+
+    let mut cfg = test_config();
+    cfg.wifi = false;
+    cfg.max_web_viewers = 0;
+    cfg.web_screen_mode = Some(idis::config::WebScreenMode::Main);
+    cfg.port_idle_close_secs = 0;
+
+    let mock = Arc::new(MockBackend::new());
+    let reg = Arc::new(SessionRegistry::new(cfg, mock));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        None,
+        None,
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .unwrap();
+    let addr = web.addr;
+
+    // 1) /api/admin/qr returns JSON by default AND image/svg+xml when format=svg
+    let (q_json_code, q_json_hdr, q_json_body) =
+        http_call(addr, "GET", "/api/admin/qr?text=hello", None, None);
+    assert_eq!(q_json_code, 200);
+    assert!(q_json_hdr.to_ascii_lowercase().contains("application/json"));
+    let q_json: serde_json::Value = serde_json::from_str(&q_json_body).unwrap();
+    assert_eq!(q_json["ok"], true);
+    assert!(q_json["svg"].as_str().unwrap_or("").contains("<svg"));
+
+    let (q_svg_code, q_svg_hdr, q_svg_body) =
+        http_call(addr, "GET", "/api/admin/qr?format=svg&text=hello", None, None);
+    assert_eq!(q_svg_code, 200);
+    assert!(q_svg_hdr.to_ascii_lowercase().contains("image/svg+xml"));
+    assert!(q_svg_body.trim_start().starts_with("<svg"));
+
+    // 2) /api/admin/permissions/request accepts { "kind": "recheck" } (and legacy alias "action")
+    let (pk_code, _, pk_body) = http_call(
+        addr,
+        "POST",
+        "/api/admin/permissions/request",
+        None,
+        Some(r#"{"kind":"recheck"}"#),
+    );
+    assert_eq!(pk_code, 200, "permissions kind=recheck failed: {pk_body}");
+    let (pa_code, _, pa_body) = http_call(
+        addr,
+        "POST",
+        "/api/admin/permissions/request",
+        None,
+        Some(r#"{"action":"recheck"}"#),
+    );
+    assert_eq!(pa_code, 200, "permissions action alias failed: {pa_body}");
+
+    // 3) Popup preview /view?popup=1 CSP frame-ancestors must NOT contain invalid [::1] literals
+    let (bc, _, bbody) = http_call(
+        addr,
+        "POST",
+        "/api/admin/screens/browse",
+        None,
+        Some(r#"{"screen_id":null}"#),
+    );
+    assert_eq!(bc, 200, "browse failed: {bbody}");
+    let bjson: serde_json::Value = serde_json::from_str(&bbody).unwrap();
+    let vaddr = SocketAddr::from(([127, 0, 0, 1], bjson["viewer_port"].as_u64().unwrap() as u16));
+    let bpath = bjson["path"].as_str().unwrap();
+    let (rc, rhdr, _) = http_call(vaddr, "GET", bpath, None, None);
+    assert_eq!(rc, 302);
+    let preview_cookie = rhdr
+        .lines()
+        .find_map(|line| {
+            let low = line.to_ascii_lowercase();
+            if low.starts_with("set-cookie:") {
+                let rest = line.split_once(':')?.1.trim();
+                let first = rest.split(';').next()?.trim();
+                first.starts_with("idis_preview=").then(|| first.to_string())
+            } else {
+                None
+            }
+        })
+        .expect("preview cookie missing");
+    let (vc, vhdr, _) = http_call(vaddr, "GET", "/view?popup=1", Some(&preview_cookie), None);
+    assert_eq!(vc, 200);
+    assert!(
+        !vhdr.contains("[::1]"),
+        "popup /view CSP frame-ancestors must not contain [::1]: {vhdr}"
+    );
+
+    // 4) Client-initiated WebSocket Close receives at most ONE Close frame (no duplicate Close)
+    let mut ws = TcpStream::connect(addr).unwrap();
+    ws.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let ws_req = format!(
+        "GET /api/admin/screens/ws HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    ws.write_all(ws_req.as_bytes()).unwrap();
+    let mut hs = Vec::new();
+    let mut b1 = [0u8; 1];
+    while !hs.ends_with(b"\r\n\r\n") {
+        ws.read_exact(&mut b1).unwrap();
+        hs.push(b1[0]);
+    }
+    assert!(String::from_utf8_lossy(&hs).starts_with("HTTP/1.1 101"));
+    // Send masked RFC 6455 Close frame (FIN=1, opcode=0x8, MASK=1, len=0, mask=0x11223344)
+    ws.write_all(&[0x88, 0x80, 0x11, 0x22, 0x33, 0x44]).unwrap();
+    let mut close_count = 0usize;
+    let mut hdr2 = [0u8; 2];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match ws.read_exact(&mut hdr2) {
+            Ok(()) => {
+                let opcode = hdr2[0] & 0x0F;
+                let len7 = (hdr2[1] & 0x7F) as usize;
+                let plen = if len7 == 126 {
+                    let mut ex = [0u8; 2];
+                    if ws.read_exact(&mut ex).is_err() {
+                        break;
+                    }
+                    u16::from_be_bytes(ex) as usize
+                } else if len7 == 127 {
+                    let mut ex = [0u8; 8];
+                    if ws.read_exact(&mut ex).is_err() {
+                        break;
+                    }
+                    u64::from_be_bytes(ex) as usize
+                } else {
+                    len7
+                };
+                if plen > 0 {
+                    let mut skip = vec![0u8; plen];
+                    if ws.read_exact(&mut skip).is_err() {
+                        break;
+                    }
+                }
+                if opcode == 0x8 {
+                    close_count += 1;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    assert_eq!(
+        close_count, 1,
+        "server must reply with exactly ONE WebSocket Close frame, got {close_count}"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+}

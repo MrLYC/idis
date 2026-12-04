@@ -216,7 +216,7 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
                     title={v.name || `虚拟屏 #${v.id}`}
                     onStatus={(text, kind) => {
                       setMsg({ text, kind: kind === 'info' ? '' : kind });
-                      if (kind === 'warn' || kind === 'err') showToast(text, kind);
+                      if (kind === 'warn' || kind === 'err' || kind === 'info') showToast(text, kind);
                     }}
                   />
                   <button

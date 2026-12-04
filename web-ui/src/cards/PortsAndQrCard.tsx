@@ -83,7 +83,7 @@ export function PortsAndQrCard({ state, onRefresh }: PortsAndQrCardProps) {
   };
 
   const disableViewToken = async () => {
-    const r = await apiPost('/api/admin/settings', { view_token: '' });
+    const r = await apiPost('/api/admin/settings', { disable_view_token: true });
     if (!r.ok) {
       setTokenMsg({ text: r.data?.error || '关闭观看口令失败', kind: 'err' });
       return;
@@ -300,7 +300,7 @@ export function PortsAndQrCard({ state, onRefresh }: PortsAndQrCardProps) {
               <>
                 <div class="qr-box">
                   <img
-                    src={`/api/admin/qr?text=${encodeURIComponent(activeWebUrl)}`}
+                    src={`/api/admin/qr?format=svg&text=${encodeURIComponent(activeWebUrl)}`}
                     alt="网页观看二维码"
                     style={{ width: '100%', height: '100%' }}
                   />
@@ -379,7 +379,7 @@ export function PortsAndQrCard({ state, onRefresh }: PortsAndQrCardProps) {
               <>
                 <div class="qr-box">
                   <img
-                    src={`/api/admin/qr?text=${encodeURIComponent(activeWifiEp)}`}
+                    src={`/api/admin/qr?format=svg&text=${encodeURIComponent(activeWifiEp)}`}
                     alt="iPad Wi-Fi 连接二维码"
                     style={{ width: '100%', height: '100%' }}
                   />

@@ -93,6 +93,8 @@ button.primary.pulse { box-shadow: 0 0 0 3px rgba(47,129,247,.38); }
 button.ok { background: #238636; border-color: #2ea043; color: #fff; }
 button.danger { background: #da3633; border-color: #f85149; color: #fff; }
 button.warn { background: #9e6a03; border-color: var(--warn); color: #fff; }
+button.pip-on { background: rgba(47,129,247,.16); border-color: var(--accent); color: #79c0ff; }
+button.pip-ready { box-shadow: 0 0 0 2px rgba(47,129,247,.45); }
 button:disabled { opacity: 0.5; cursor: not-allowed; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); font-variant-numeric: tabular-nums; }

@@ -1,7 +1,8 @@
 use super::http::{
-    ct_eq, generate_random_hex, is_json_content_type, is_loopback_peer, is_safe_loopback_host,
-    origin_matches_host, parse_cookies, parse_query_param, percent_encode_query_val,
-    read_http_request, send_json, send_response, send_viewer_html_response,
+    csp_connect_src_for_host, ct_eq, generate_random_hex, is_json_content_type, is_loopback_peer,
+    is_safe_loopback_host, origin_matches_host, parse_cookies, parse_query_param,
+    percent_encode_query_val, read_http_request, send_admin_html_response, send_json,
+    send_response, send_viewer_html_response,
 };
 use super::ws_stream::{handle_ws_stream, WsAuth};
 use super::{unix_now_secs, ListenerScope, WebState, SESSION_TTL};
@@ -272,6 +273,7 @@ fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
         | ("POST", "/api/admin/auto-screenshot/stop")
         | ("GET", "/api/admin/windows")
         | ("POST", "/api/admin/screens/browse")
+        | ("GET", "/api/admin/screens/ws")
         | ("POST", "/api/admin/permissions/request") => Some(ADMIN_AUTH),
         _ => None,
     }
@@ -457,10 +459,9 @@ pub(super) fn handle_connection(
                                 (false, None) => "Location: /view".to_string(),
                             };
                             let hdrs = vec![
-                                format!(
-                                    "Set-Cookie: idis_preview={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
-                                    SESSION_TTL.as_secs()
-                                ),
+                                // Session cookie (no Max-Age): the preview dies with the browser
+                                // session and is additionally bound to the parent admin session.
+                                format!("Set-Cookie: idis_preview={sid}; HttpOnly; SameSite=Strict; Path=/"),
                                 redirect_loc,
                             ];
                             // Never mint/overwrite `idis_vid` on a cross-site 302 redirect; let the
@@ -577,11 +578,13 @@ pub(super) fn handle_connection(
             } else {
                 None
             };
+            let connect_src = csp_connect_src_for_host(&req.headers);
             send_viewer_html_response(
                 &mut stream,
                 &extra,
                 VIEWER_HTML.as_bytes(),
                 popup_frame_ancestors.as_deref(),
+                &connect_src,
             )
         }
         ("GET", "/") if scope == ListenerScope::Viewer => {
@@ -598,13 +601,8 @@ pub(super) fn handle_connection(
             )
         }
         ("GET", "/") | ("GET", "/admin") => {
-            send_response(
-                &mut stream,
-                "200 OK",
-                "text/html; charset=utf-8",
-                &[],
-                ADMIN_HTML.as_bytes(),
-            )
+            let connect_src = csp_connect_src_for_host(&req.headers);
+            send_admin_html_response(&mut stream, ADMIN_HTML.as_bytes(), &connect_src)
         }
         ("GET", "/api/auth/status") => {
             let viewer_enabled = state.view_token.lock().unwrap().is_some() || is_preview;
@@ -794,6 +792,10 @@ pub(super) fn handle_connection(
         ("POST", "/api/admin/logout") => {
             if let Some(tok) = admin_cookie {
                 state.registry.kick_web_viewers_by_tag(tok);
+                // End every popup / Document PiP preview minted by this admin session as well.
+                for preview_sid in state.revoke_preview_sessions_for_admin(tok) {
+                    state.registry.kick_web_viewers_by_tag(&preview_sid);
+                }
             }
             state.revoke_admin_cookie(admin_cookie);
             let clear = "Set-Cookie: idis_admin=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
@@ -1122,10 +1124,16 @@ pub(super) fn handle_connection(
             let ws_auth = if is_admin {
                 if loopback_auto_admin {
                     WsAuth::LoopbackAdmin
-                } else if let Some(tok) = admin_cookie {
+                } else if let Some(tok) = admin_cookie.filter(|t| state.verify_admin_cookie(Some(t))) {
                     WsAuth::AdminCookie(tok.to_string())
                 } else {
-                    WsAuth::LoopbackAdmin
+                    return send_response(
+                        &mut stream,
+                        "401 Unauthorized",
+                        "text/plain",
+                        &[],
+                        b"admin authentication required",
+                    );
                 }
             } else if is_preview {
                 WsAuth::PreviewCookie(preview_cookie.unwrap_or_default().to_string())
@@ -1155,6 +1163,7 @@ pub(super) fn handle_connection(
                 Some(viewer_label),
                 initial_target_screen,
                 is_preview,
+                false,
                 state,
                 stop_a,
                 stop_g,
@@ -1563,7 +1572,79 @@ pub(super) fn handle_connection(
             )
         }
         ("POST", "/api/admin/screens/browse") => {
-            handle_admin_screens_browse(&mut stream, peer, &state, &req.body)
+            let admin_tag = admin_cookie
+                .filter(|t| state.verify_admin_cookie(Some(t)))
+                .map(str::to_string);
+            handle_admin_screens_browse(&mut stream, peer, &state, &req.body, admin_tag)
+        }
+        ("GET", "/api/admin/screens/ws") => {
+            if !origin_matches_host(&req.headers) {
+                return send_response(&mut stream, "403 Forbidden", "text/plain", &[], b"forbidden");
+            }
+            state.registry.refresh_host_lock_state_now(true);
+            if state.registry.is_web_lock_disconnect_admit_blocked() {
+                return send_json(
+                    &mut stream,
+                    "423 Locked",
+                    &[],
+                    &serde_json::json!({ "error": "主机已锁屏（当前网页端锁屏策略为自动断开），请先解锁主机" }),
+                );
+            }
+            if state.registry.is_low_power() {
+                return send_json(
+                    &mut stream,
+                    "403 Forbidden",
+                    &[],
+                    &serde_json::json!({ "error": "当前处于极简省电模式，已暂停画中画预览" }),
+                );
+            }
+            let raw_screen = parse_query_param(req.query.as_deref(), "screen")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            let screen_id_opt = if raw_screen.is_empty() || raw_screen.eq_ignore_ascii_case("default")
+            {
+                None
+            } else {
+                match state.registry.resolve_browse_screen(&raw_screen) {
+                    Ok((sid, _, _, _)) => Some(sid),
+                    Err(e) => {
+                        return send_json(
+                            &mut stream,
+                            "400 Bad Request",
+                            &[],
+                            &serde_json::json!({ "error": format!("{e:#}") }),
+                        );
+                    }
+                }
+            };
+            let ws_auth = if loopback_auto_admin {
+                WsAuth::LoopbackAdmin
+            } else if let Some(tok) = admin_cookie.filter(|t| state.verify_admin_cookie(Some(t))) {
+                WsAuth::AdminCookie(tok.to_string())
+            } else {
+                // Never fall back to an unrevocable LoopbackAdmin stream for non-loopback callers.
+                return send_response(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "text/plain",
+                    &[],
+                    b"admin authentication required",
+                );
+            };
+            handle_ws_stream(
+                stream,
+                peer,
+                &req.headers,
+                ws_auth,
+                Some(viewer_fp),
+                Some(format!("控制端画中画 · {viewer_label}")),
+                screen_id_opt,
+                true,
+                true,
+                state,
+                stop_a,
+                stop_g,
+            )
         }
         ("POST", "/api/admin/permissions/request") => {
             handle_admin_permissions_request(&mut stream, peer, &state, &req.body)
@@ -1616,9 +1697,13 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
     let (mux_hits, mux_misses) = state.mux_cache.stats();
     let web_p2p = state.p2p.summary(mux_hits, mux_misses);
     let shareable_windows = state.registry.list_shareable_windows_cached();
-    let raw_web_viewers = state
+    let raw_web_viewers: Vec<_> = state
         .registry
-        .list_web_viewers_with_windows(&shareable_windows);
+        .list_web_viewers_with_windows(&shareable_windows)
+        .into_iter()
+        // The Admin console's own one-click PiP is never a viewer / push target.
+        .filter(|v| !v.is_admin_pip)
+        .collect();
     let sessions = state.registry.list_sessions();
     let web_viewers: Vec<serde_json::Value> = raw_web_viewers
         .iter()
@@ -3131,6 +3216,7 @@ fn handle_admin_screens_browse(
     peer: SocketAddr,
     state: &Arc<WebState>,
     body: &[u8],
+    admin_tag: Option<String>,
 ) -> Result<()> {
     let Ok(payload) = serde_json::from_slice::<BrowseScreenReq>(body) else {
         return send_json(
@@ -3176,7 +3262,7 @@ fn handle_admin_screens_browse(
                 }
             }
         };
-    let ticket = state.create_preview_ticket(screen_id_opt.clone());
+    let ticket = state.create_preview_ticket(screen_id_opt.clone(), admin_tag);
     state.sync_viewer_listener();
     let Some(vaddr) = state.viewer_addr() else {
         return send_json(
@@ -3270,6 +3356,11 @@ mod route_policy_tests {
         assert!(p_state.allows_scope(ListenerScope::Admin));
         assert!(!p_state.allows_scope(ListenerScope::Viewer));
         assert!(p_state.require_admin);
+
+        let p_admin_ws = route_policy("GET", "/api/admin/screens/ws").unwrap();
+        assert!(p_admin_ws.allows_scope(ListenerScope::Admin));
+        assert!(!p_admin_ws.allows_scope(ListenerScope::Viewer));
+        assert!(p_admin_ws.require_admin);
 
         let p_login = route_policy("POST", "/api/admin/login").unwrap();
         assert!(p_login.allows_scope(ListenerScope::Admin));

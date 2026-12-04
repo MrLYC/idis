@@ -61,6 +61,7 @@ jobs:
         run: |
           npm --prefix web-ui ci --include=dev
           npm --prefix web-ui run typecheck
+          npm --prefix web-ui run test:unit
           npm --prefix web-ui run build
           git diff --exit-code src/web/admin.html
           npx --prefix web-ui playwright-core install chromium-headless-shell

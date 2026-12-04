@@ -1,5 +1,6 @@
 import { useState } from 'preact/hooks';
 import { apiPost } from '../api';
+import { PipToggleButton } from '../components/PipToggleButton';
 import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
 import { useServerDraft } from '../hooks/useServerDraft';
@@ -126,23 +127,32 @@ export function WebScreenCard({ state, onRefresh }: WebScreenCardProps) {
 
   return (
     <div class="card">
-      <h2>
-        <span>网页副屏</span>
+      <div class="row" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+        <h2 style={{ margin: 0 }}>网页副屏</h2>
         <span class="row">
           {dirty && <span class="badge warn" id="webDirtyBadge">待应用</span>}
           <span class="badge info" id="webScreenModeBadge">{modeBadgeLabel}</span>
+          <PipToggleButton
+            id="btnPipDefaultWebScreen"
+            screenId={null}
+            title="网页副屏默认画面"
+            compact
+            onStatus={(text, kind) => {
+              setMsg({ text, kind: kind === 'info' ? '' : kind });
+              if (kind === 'warn' || kind === 'err') showToast(text, kind);
+            }}
+          />
           <button
             type="button"
-            class="primary"
             id="btnPreviewDefaultWebScreen"
             style={{ padding: '4px 10px', fontSize: '12px' }}
-            title="打开本地预览小窗，实时确认远程网页观众默认看到的画面"
+            title="打开可缩放/全屏/控屏的预览观看页，核对远程网页观众默认看到的画面"
             onClick={() => void browseDefault()}
           >
-            本地预览
+            预览窗
           </button>
         </span>
-      </h2>
+      </div>
       <div class="sku-form">
         <div class="sku-row">
           <div class="sku-label">屏幕来源</div>

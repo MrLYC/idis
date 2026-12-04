@@ -17,6 +17,7 @@ import { WebScreenCard } from './cards/WebScreenCard';
 import { WindowShareCard } from './cards/WindowShareCard';
 import { ToastProvider } from './components/Toast';
 import type { AdminState, AuthStatus } from './types';
+import { closeDirectPip } from './utils/directPip';
 
 function AdminAppInner() {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
@@ -24,19 +25,35 @@ function AdminAppInner() {
   const [configCardOpen, setConfigCardOpen] = useState(false);
   const pollMsRef = useRef(2000);
   const refreshBusyRef = useRef(false);
+  const refreshQueuedRef = useRef(false);
+  const lastStateJsonRef = useRef('');
+  const authGenRef = useRef(0);
 
   const refreshAdmin = useCallback(async () => {
-    if (refreshBusyRef.current) return;
+    if (refreshBusyRef.current) {
+      // Queue one follow-up refresh so post-mutation onRefresh() is never silently dropped.
+      refreshQueuedRef.current = true;
+      return;
+    }
     refreshBusyRef.current = true;
+    const reqGen = authGenRef.current;
     try {
       const r = await api<AdminState>('/api/admin/state');
+      if (authGenRef.current !== reqGen) return;
       if (r.status === 401) {
+        authGenRef.current += 1;
+        lastStateJsonRef.current = '';
+        void closeDirectPip();
         setAuth((prev) => ({ ...(prev || { admin_auth_required: true }), admin_logged_in: false }));
         setState(null);
         return;
       }
       if (r.ok && r.data && r.data.host) {
-        setState(r.data);
+        const serialized = JSON.stringify(r.data);
+        if (serialized !== lastStateJsonRef.current) {
+          lastStateJsonRef.current = serialized;
+          setState(r.data);
+        }
         const ms = Number(r.data.polling?.admin_poll_ms || r.data.settings?.polling?.admin_poll_ms || 2000);
         if (Number.isFinite(ms) && ms >= 500 && ms <= 30000) {
           pollMsRef.current = ms;
@@ -44,6 +61,10 @@ function AdminAppInner() {
       }
     } finally {
       refreshBusyRef.current = false;
+      if (refreshQueuedRef.current && authGenRef.current === reqGen) {
+        refreshQueuedRef.current = false;
+        void refreshAdmin();
+      }
     }
   }, []);
 
@@ -157,6 +178,9 @@ function AdminAppInner() {
               showLogout={!!auth.admin_auth_required}
               onRefresh={refreshAdmin}
               onLoggedOut={() => {
+                authGenRef.current += 1;
+                lastStateJsonRef.current = '';
+                void closeDirectPip();
                 setState(null);
                 setAuth((prev) => ({ ...(prev || { admin_auth_required: true }), admin_logged_in: false }));
               }}

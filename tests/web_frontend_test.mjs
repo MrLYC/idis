@@ -84,7 +84,7 @@ function makeMockElement(id = '') {
   };
 }
 
-function createDomEnv(html, { fetchImpl, wsHook } = {}) {
+function createDomEnv(html, { fetchImpl, wsHook, search = '', hash = '', asyncMse = false } = {}) {
   const htmlIds = extractElementIds(html);
   const elements = new Map();
   for (const id of htmlIds) {
@@ -129,10 +129,14 @@ function createDomEnv(html, { fetchImpl, wsHook } = {}) {
     }
   }
 
+  const mediaSources = [];
+
   class MockSourceBuffer {
     constructor() {
       this.updating = false;
       this.appended = [];
+      this.aborted = 0;
+      this.removed = [];
       this.listeners = new Map();
       this.buffered = { length: 0, start: () => 0, end: () => 0 };
     }
@@ -140,12 +144,27 @@ function createDomEnv(html, { fetchImpl, wsHook } = {}) {
       if (!this.listeners.has(ev)) this.listeners.set(ev, []);
       this.listeners.get(ev).push(fn);
     }
+    abort() {
+      this.aborted++;
+      this.updating = false;
+    }
     appendBuffer(buf) {
       this.appended.push(new Uint8Array(buf));
+      if (asyncMse) {
+        this.updating = true;
+        return;
+      }
       const fns = this.listeners.get('updateend') || [];
       fns.forEach((f) => f());
     }
-    remove() {}
+    flushUpdateEnd() {
+      this.updating = false;
+      const fns = this.listeners.get('updateend') || [];
+      fns.forEach((f) => f());
+    }
+    remove(s, e) {
+      this.removed.push([s, e]);
+    }
   }
 
   class MockMediaSource {
@@ -153,20 +172,35 @@ function createDomEnv(html, { fetchImpl, wsHook } = {}) {
       return true;
     }
     constructor() {
-      this.readyState = 'open';
+      this.readyState = asyncMse ? 'closed' : 'open';
       this.sourceBuffers = [];
       this.listeners = new Map();
+      mediaSources.push(this);
     }
     addEventListener(ev, fn) {
       if (!this.listeners.has(ev)) this.listeners.set(ev, []);
       this.listeners.get(ev).push(fn);
-      if (ev === 'sourceopen') fn();
+      if (ev === 'sourceopen' && !asyncMse) fn();
+    }
+    open() {
+      this.readyState = 'open';
+      const fns = this.listeners.get('sourceopen') || [];
+      fns.forEach((f) => f());
     }
     addSourceBuffer() {
       const sb = new MockSourceBuffer();
       this.sourceBuffers.push(sb);
       sourceBuffers.push(sb);
       return sb;
+    }
+    removeSourceBuffer(sb) {
+      this.removedBuffers = (this.removedBuffers || 0) + 1;
+      const idx = this.sourceBuffers.indexOf(sb);
+      if (idx >= 0) this.sourceBuffers.splice(idx, 1);
+    }
+    endOfStream() {
+      this.ended = true;
+      this.readyState = 'ended';
     }
   }
 
@@ -231,8 +265,9 @@ function createDomEnv(html, { fetchImpl, wsHook } = {}) {
       protocol: 'http:',
       host: '127.0.0.1:8787',
       pathname: '/',
-      search: '',
-      href: 'http://127.0.0.1:8787/',
+      search,
+      hash,
+      href: `http://127.0.0.1:8787/${search}${hash}`,
     },
     history: { replaceState: () => {} },
     navigator: {
@@ -279,12 +314,14 @@ function createDomEnv(html, { fetchImpl, wsHook } = {}) {
   };
   sandbox.window = sandbox;
   sandbox.self = sandbox;
+  sandbox.top = sandbox;
+  sandbox.self = sandbox;
 
   const ctx = vm.createContext(sandbox);
   for (const script of extractScripts(html)) {
     vm.runInContext(script, ctx);
   }
-  return { ctx, elements, htmlIds, docListeners, winListeners, wsInstances, sourceBuffers, timers };
+  return { ctx, elements, htmlIds, docListeners, winListeners, wsInstances, sourceBuffers, mediaSources, timers };
 }
 
 // =========================================================================
@@ -455,6 +492,176 @@ console.log('PASS [1/6]: Static DOM ID, Preact single-file integrity & zero-CDN 
     wsAfterKick + 1,
     'explicit reconnectStream() must clear manualReconnectRequired latch and reconnect'
   );
+
+  // Video PiP regression tests:
+  // 1) Switching macOS Space / backgrounding tab while Video PiP is active MUST keep stream active
+  //    (never send `viewer_visibility: false`), and leaving PiP while hidden MUST pause after 3s.
+  // 2) Same-codec resolution changes while Video PiP is active MUST reuse the existing MediaSource /
+  //    SourceBuffer instead of replacing `video.src` (prevents Chromium PiP compositor crash).
+  // 3) Inside a Document PiP iframe (`?popup=1&doc_pip=1`), nested Video PiP buttons MUST be hidden
+  //    and `toggleVideoPip()` MUST refuse to invoke `requestPictureInPicture()`.
+  {
+    const envPip = createDomEnv(viewerHtml, {
+      search: '?popup=1&screen=window:59410',
+      fetchImpl: async (url) => {
+        if (url === '/api/auth/status') {
+          return { ok: true, status: 200, json: async () => ({ ...authReply, viewer_logged_in: true, viewer_approved: true }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      },
+    });
+    await envPip.ctx.checkAuth();
+    const wsPip = envPip.wsInstances[envPip.wsInstances.length - 1];
+    wsPip.onmessage({
+      data: JSON.stringify({
+        type: 'init',
+        codec: 'avc1.42c01e',
+        width: 836,
+        height: 586,
+        source: 'window:59410',
+        target_screen: 'window:59410',
+        epoch: 1,
+        reset: true,
+      }),
+    });
+    const sbBeforeResize = envPip.sourceBuffers.length;
+    const videoEl = envPip.elements.get('screenVideo');
+    envPip.ctx.document.pictureInPictureElement = videoEl;
+    envPip.ctx.document.hidden = true;
+
+    // Trigger visibilitychange while in Video PiP -> must NOT schedule viewer_visibility:false
+    assert.equal(envPip.ctx.isVideoPipActive(), true, 'Video PiP must be detected as active');
+    assert.equal(envPip.ctx.isViewerHidden(), false, 'Tab switch / Space switch during Video PiP must NOT treat viewer as hidden');
+    for (const fn of envPip.docListeners.get('visibilitychange') || []) fn();
+    for (const t of envPip.timers) {
+      if (!t.cleared && !t.interval && t.ms === 3000) t.fn();
+    }
+    const pausedMsgs = wsPip.sent.filter((s) => typeof s === 'string' && s.includes('"viewer_visibility"') && s.includes('false'));
+    assert.equal(pausedMsgs.length, 0, 'Video PiP active during document.hidden MUST NOT send viewer_visibility:false');
+
+    // Same-codec resolution update while Video PiP is active -> MUST reuse existing SourceBuffer (no video.src swap)
+    wsPip.onmessage({
+      data: JSON.stringify({
+        type: 'init',
+        codec: 'avc1.42c01e',
+        width: 1672,
+        height: 1172,
+        source: 'window:59410',
+        target_screen: 'window:59410',
+        epoch: 1,
+        reset: false,
+      }),
+    });
+    assert.equal(
+      envPip.sourceBuffers.length,
+      sbBeforeResize,
+      'Same-codec resolution change during active Video PiP must reuse MediaSource/SourceBuffer instead of swapping video.src'
+    );
+
+    // Full-path in-PiP screen switch / reset: must soft-reset SourceBuffer via abort() instead of swapping video.src!
+    const sbPip = envPip.sourceBuffers[envPip.sourceBuffers.length - 1];
+    const abortsBefore = sbPip.aborted;
+    wsPip.onmessage({
+      data: JSON.stringify({
+        type: 'init',
+        codec: 'avc1.42c01e',
+        width: 1024,
+        height: 730,
+        source: 'window:65151',
+        target_screen: 'window:65151',
+        epoch: 2,
+        reset: true,
+      }),
+    });
+    assert.equal(
+      envPip.sourceBuffers.length,
+      sbBeforeResize,
+      'Epoch/reset switch during active Video PiP must reuse attached MediaSource instead of replacing video.src'
+    );
+    assert.ok(sbPip.aborted > abortsBefore, 'Full-path in-PiP timeline reset must call sb.abort()');
+
+    // Exiting Video PiP while document is still hidden -> viewer becomes hidden and pauses after 3s
+    envPip.ctx.document.pictureInPictureElement = null;
+    assert.equal(envPip.ctx.isViewerHidden(), true, 'Exiting Video PiP while document.hidden must mark viewer hidden');
+    envPip.ctx.syncViewerVisibilityState();
+    for (const t of envPip.timers) {
+      if (!t.cleared && !t.interval && t.ms === 3000) t.fn();
+    }
+    const pausedAfterLeave = wsPip.sent.filter((s) => typeof s === 'string' && s.includes('"viewer_visibility"') && s.includes('false'));
+    assert.equal(pausedAfterLeave.length, 1, 'Leaving Video PiP while hidden must send viewer_visibility:false after 3s');
+
+    // Document PiP iframe guard: nested Video PiP buttons must be hidden & blocked
+    const envDocPip = createDomEnv(viewerHtml, {
+      search: '?popup=1&doc_pip=1',
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ admin_logged_in: false, viewer_logged_in: false, viewer_enabled: false }),
+      }),
+    });
+    assert.equal(envDocPip.elements.get('btnVideoPip').style.display, 'none', 'Document PiP iframe must hide #btnVideoPip');
+    assert.equal(envDocPip.elements.get('fsBtnVideoPip').style.display, 'none', 'Document PiP iframe must hide #fsBtnVideoPip');
+    let nestedPipCalled = false;
+    envDocPip.elements.get('screenVideo').requestPictureInPicture = async () => { nestedPipCalled = true; };
+    await envDocPip.ctx.toggleVideoPip();
+    assert.equal(nestedPipCalled, false, 'toggleVideoPip() inside Document PiP iframe must never invoke requestPictureInPicture()');
+
+    // Async MSE timing test: init segment arriving BEFORE sourceopen + backpressure while updating=true
+    const envAsync = createDomEnv(viewerHtml, {
+      asyncMse: true,
+      fetchImpl: async (url) => {
+        if (url === '/api/auth/status') {
+          return { ok: true, status: 200, json: async () => ({ ...authReply, viewer_logged_in: true, viewer_approved: true }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      },
+    });
+    await envAsync.ctx.checkAuth();
+    const wsAsync = envAsync.wsInstances[envAsync.wsInstances.length - 1];
+    wsAsync.onmessage({
+      data: JSON.stringify({ type: 'init', codec: 'avc1.42c01e', width: 1280, height: 720, source: 'main', reset: true }),
+    });
+    wsAsync.onmessage({ data: new Uint8Array([0x01, 0x66, 0x74, 0x79, 0x70]).buffer });
+    assert.equal(envAsync.sourceBuffers.length, 0, 'SourceBuffer must not exist before async sourceopen');
+    envAsync.mediaSources[envAsync.mediaSources.length - 1].open();
+    assert.equal(envAsync.sourceBuffers.length, 1, 'SourceBuffer created on async sourceopen');
+    const asyncSb = envAsync.sourceBuffers[0];
+    assert.equal(asyncSb.appended.length, 1, 'pendingInit must be appended immediately on sourceopen');
+    assert.equal(asyncSb.updating, true, 'async SourceBuffer must stay updating until updateend');
+    wsAsync.onmessage({ data: new Uint8Array([0x02, 0x6d, 0x6f, 0x6f, 0x66]).buffer });
+    assert.equal(asyncSb.appended.length, 1, 'IDR must wait in sbQueue while SourceBuffer is updating');
+    asyncSb.flushUpdateEnd();
+    assert.equal(asyncSb.appended.length, 2, 'queued IDR must append on updateend');
+
+    // Background decode-error recovery: tryRecoverMediaSource while hidden sets mseRecoverPending ->
+    // returning to foreground (onViewerForegroundOrOnline) MUST reconnect instead of staying black!
+    envAsync.ctx.document.hidden = true;
+    const wsBeforeBgErr = envAsync.wsInstances.length;
+    envAsync.ctx.tryRecoverMediaSource('bg-decode-err');
+    for (const t of envAsync.timers) {
+      if (!t.cleared && !t.interval && t.ms <= 2000) t.fn();
+    }
+    assert.equal(envAsync.wsInstances.length, wsBeforeBgErr, 'hidden tab must defer recovery reconnect');
+    envAsync.ctx.document.hidden = false;
+    envAsync.ctx.onViewerForegroundOrOnline();
+    await new Promise((r) => setImmediate(r));
+    assert.equal(envAsync.wsInstances.length, wsBeforeBgErr + 1, 'foreground return with mseRecoverPending must reconnect');
+
+    // Fragment `#token=...` auto-login strips hash and POSTs /api/view/login without URL query leak
+    let postedHashToken = null;
+    createDomEnv(viewerHtml, {
+      hash: '#token=frag-pass-999',
+      fetchImpl: async (url, opts) => {
+        if (url === '/api/view/login') {
+          postedHashToken = JSON.parse(opts.body).token;
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ admin_logged_in: false, viewer_logged_in: false, viewer_enabled: true }) };
+      },
+    });
+    await new Promise((r) => setImmediate(r));
+    assert.equal(postedHashToken, 'frag-pass-999', '#token= fragment must POST /api/view/login');
+  }
 
   // P2-C5 regression: Pending mseRecoverTimer MUST be cancelled by terminal 4001/4002 close
   // and must NEVER override manualReconnectRequired!
@@ -1279,6 +1486,12 @@ console.log('PASS [4/6]: Trust policy draft/confirm, copy discipline & gesture b
   // B2/B3/B4 guardrails in macos/bridge.m
   assert.ok(
     bridgeSrc.includes('applyWindowResizeWidth:')
+      && bridgeSrc.includes('forceRebuild:(BOOL)forceRebuild')
+      && bridgeSrc.includes('id_compute_window_capture_pixels(')
+      && bridgeSrc.includes('id_configure_sc_capture_resolution(')
+      && bridgeSrc.includes('[cfg setValue:@(2) forKey:@"captureResolution"];')
+      && bridgeSrc.includes('windowScaleRebuildPending')
+      && bridgeSrc.includes('sc_window_resize_rebuild')
       && bridgeSrc.includes('sc_window_resize_applied')
       && bridgeSrc.includes('sc_window_resize_max_freeze')
       && bridgeSrc.includes('windowFreezeStartNs')
@@ -1286,8 +1499,20 @@ console.log('PASS [4/6]: Trust policy draft/confirm, copy discipline & gesture b
       && bridgeSrc.includes('id_window_backing_scale')
       && bridgeSrc.includes('lastWindowScaleFactor')
       && bridgeSrc.includes('lastWindowContentRect')
+      && bridgeSrc.includes('uint32_t encMinW = self.windowID != 0 ? 128u : 320u;')
       && bridgeSrc.includes('self.modeCheckCounter % 30 == 0'),
-    'B2/B3/B4 regression: lightweight updateConfiguration resize, max-freeze cap, Retina backing scale, and 1Hz/contentRect detection must exist in macos/bridge.m'
+    'B2/B3/B4 + 1/4-frame regression: unified single-window scaling, matched captureResolution, scale-change stream rebuild, and single-window padding heal must exist in macos/bridge.m'
+  );
+  // Document PiP iframe & popup security guardrails in web-ui/src/utils/format.ts
+  const formatTsSrc = fs.readFileSync(path.join(repoRoot, 'web-ui/src/utils/format.ts'), 'utf8');
+  assert.ok(
+    !formatTsSrc.includes('fullscreen; picture-in-picture')
+      && formatTsSrc.includes("pipIframe.setAttribute('allow', 'fullscreen')")
+      && formatTsSrc.includes("pipIframe.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms')")
+      && formatTsSrc.includes('popup.opener = null')
+      && formatTsSrc.includes("'noopener,noreferrer'")
+      && formatTsSrc.includes('doc_pip=1'),
+    'web-ui/src/utils/format.ts must disable nested picture-in-picture, sandbox Document PiP iframe, clear popup.opener, and pass doc_pip=1'
   );
   // macOS continuous screenshot guardrail:
   // 1) Never pass POSIX `--` to `/usr/sbin/screencapture` (macOS screencapture exits 0 without writing PNG!)

@@ -836,6 +836,7 @@ impl SessionRegistry {
                         s.connected_at_unix,
                         s.target_screen.clone(),
                         s.is_preview_only,
+                        s.is_admin_pip,
                     )
                 })
                 .collect()
@@ -851,6 +852,7 @@ impl SessionRegistry {
                     connected_at_unix,
                     target_screen,
                     is_preview_only,
+                    is_admin_pip,
                 )| {
                     let screen_label = self
                         .describe_target_screen_with_windows(target_screen.as_deref(), windows);
@@ -865,6 +867,7 @@ impl SessionRegistry {
                         screen_label,
                         can_control: ctrl_id != 0 && ctrl_id == id && !is_preview_only,
                         is_preview_only,
+                        is_admin_pip,
                     }
                 },
             )
@@ -873,6 +876,15 @@ impl SessionRegistry {
 
     pub fn web_controller_id(&self) -> u64 {
         self.web_controller_id.load(Ordering::Acquire)
+    }
+
+    /// Mark a live preview-only subscriber as the Admin console's own one-click Video PiP stream.
+    pub fn mark_web_subscriber_admin_pip(&self, sub_id: u64) {
+        if let Ok(mut subs) = self.web_subscribers.lock() {
+            if let Some(s) = subs.iter_mut().find(|s| s.id == sub_id && s.is_preview_only) {
+                s.is_admin_pip = true;
+            }
+        }
     }
 
     pub fn is_web_viewer_controller(&self, viewer_id: u64) -> bool {
@@ -2813,6 +2825,7 @@ impl SessionRegistry {
                 label,
                 is_admin,
                 is_preview_only,
+                is_admin_pip: false,
                 target_screen: target_screen.clone(),
                 screen_epoch: screen_epoch.clone(),
                 connected_at: Instant::now(),

@@ -1,6 +1,8 @@
 import { useState } from 'preact/hooks';
 import { apiPost } from '../api';
+import { ConfirmButton } from '../components/ConfirmButton';
 import { InlineRename } from '../components/InlineRename';
+import { PipToggleButton } from '../components/PipToggleButton';
 import { useToast } from '../components/Toast';
 import type { AdminState, VirtualDisplayInfo } from '../types';
 import { openScreenPreviewPopup } from '../utils/format';
@@ -106,7 +108,7 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
           </span>
         </h3>
         <span style={{ color: 'var(--muted)', fontSize: '12px' }}>
-          当次有效，平时零编码开销，点击「浏览」弹出网页副屏小窗
+          当次有效，平时零编码开销；「画中画」为系统纯视频浮窗，「预览窗」为可缩放/全屏观看页
         </span>
       </div>
 
@@ -209,8 +211,26 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
                   <span style={{ color: 'var(--muted)' }}>ID {v.display_id}</span>
                 </span>
                 <span class="row">
-                  <button type="button" class="primary" onClick={() => void browseVd(v)}>浏览</button>
-                  <button type="button" class="danger" onClick={() => void removeVd(v.id)}>销毁</button>
+                  <PipToggleButton
+                    screenId={`vd:${v.id}`}
+                    title={v.name || `虚拟屏 #${v.id}`}
+                    onStatus={(text, kind) => {
+                      setMsg({ text, kind: kind === 'info' ? '' : kind });
+                      if (kind === 'warn' || kind === 'err') showToast(text, kind);
+                    }}
+                  />
+                  <button
+                    type="button"
+                    title="打开可缩放/全屏的预览观看页"
+                    onClick={() => void browseVd(v)}
+                  >
+                    预览窗
+                  </button>
+                  <ConfirmButton
+                    label="销毁"
+                    confirmLabel="确认销毁？"
+                    onConfirm={() => removeVd(v.id)}
+                  />
                 </span>
               </div>
             ))

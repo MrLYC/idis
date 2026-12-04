@@ -410,14 +410,14 @@
           </span>
           <button class="hidden" id="btnToggleWebIndepView" onclick="toggleWebIndependentScreen()">切换为独立网页副屏</button>
           <span class="zoom-group" id="viewerZoomGroup" title="缩放画面（仅只读/退出主控时可用：支持鼠标滚轮、触控板/双指捏合，放大后可拖拽，按 0 重置）">
-            <button onclick="stepViewZoom(-0.25)">−</button>
-            <button id="btnZoomReset" onclick="resetViewZoom()">100%</button>
-            <button onclick="stepViewZoom(0.25)">+</button>
+            <button aria-label="缩小" onclick="stepViewZoom(-0.25)">−</button>
+            <button id="btnZoomReset" aria-label="重置缩放" onclick="resetViewZoom()">100%</button>
+            <button aria-label="放大" onclick="stepViewZoom(0.25)">+</button>
           </span>
           <button onclick="reconnectStream()">重连画面</button>
           <button id="btnToggleFit" onclick="toggleFit()">适应/铺满</button>
-          <button id="btnVideoPip" onclick="toggleVideoPip()" title="弹出无边框置顶视频画中画小窗（纯观看）">画中画</button>
-          <button class="primary" id="btnFullscreen" onclick="togglePageFullscreen()">网页全屏 (F)</button>
+          <button id="btnVideoPip" aria-pressed="false" onclick="toggleVideoPip()" title="弹出无边框置顶视频画中画小窗（纯观看）">画中画</button>
+          <button class="primary" id="btnFullscreen" aria-pressed="false" onclick="togglePageFullscreen()">网页全屏 (F)</button>
           <button onclick="viewerLogout()">退出观看</button>
         </div>
       </div>
@@ -437,14 +437,14 @@
           <button class="hidden" id="fsBtnToggleControl" onclick="toggleRemoteControlActive()">控制权</button>
           <button class="primary hidden" id="fsBtnMobileKeyboard" onclick="toggleMobileKeyboard()" title="呼出软键盘">⌨️ 键盘</button>
           <span class="zoom-group" id="fsZoomGroup">
-            <button onclick="stepViewZoom(-0.25)">−</button>
-            <button id="fsBtnZoomReset" onclick="resetViewZoom()">100%</button>
-            <button onclick="stepViewZoom(0.25)">+</button>
+            <button aria-label="缩小" onclick="stepViewZoom(-0.25)">−</button>
+            <button id="fsBtnZoomReset" aria-label="重置缩放" onclick="resetViewZoom()">100%</button>
+            <button aria-label="放大" onclick="stepViewZoom(0.25)">+</button>
           </span>
           <button id="fsBtnToggleFit" onclick="toggleFit()">适应/铺满</button>
-          <button id="fsBtnVideoPip" onclick="toggleVideoPip()" title="弹出无边框置顶画中画小窗">画中画</button>
+          <button id="fsBtnVideoPip" aria-pressed="false" onclick="toggleVideoPip()" title="弹出无边框置顶画中画小窗">画中画</button>
           <button onclick="reconnectStream()">重连</button>
-          <button class="primary" id="fsBtnFullscreen" onclick="togglePageFullscreen()">退出全屏 (Esc)</button>
+          <button class="primary" id="fsBtnFullscreen" aria-pressed="true" onclick="togglePageFullscreen()">退出全屏 (Esc)</button>
         </div>
         <button type="button" class="fs-hud-pull" id="fsHudPull" onclick="event.stopPropagation(); wakeFsHud(true)" onpointerdown="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation(); wakeFsHud(true)" title="展开顶部控制条">⋯ 控制栏</button>
         <div class="mobile-kbd-dock hidden" id="mobileKbdDock" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()" onpointerdown="event.stopPropagation()" onpointermove="event.stopPropagation()" onpointerup="event.stopPropagation()" onpointercancel="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()" ontouchmove="event.stopPropagation()" ontouchend="event.stopPropagation()" ontouchcancel="event.stopPropagation()">
@@ -516,6 +516,9 @@ let debugStatsTimer = null;
 let mseErrorWindowStart = 0;
 let mseErrorCount = 0;
 let mseAwaitingIdr = true;
+let mseRecoverPending = false;
+let deferredSoftResetCodec = null;
+let pipUserPaused = false;
 let lastNeedIdrAt = 0;
 let lastAppendedKind = 0;
 let lastIdrBufferedTime = 0;
@@ -524,9 +527,21 @@ let tabVisibilitySentHidden = false;
 let urlTokenFailed = false;
 const initSearchParams = new URLSearchParams(location.search);
 const isPopupMode = initSearchParams.get('popup') === '1';
+const isDocPipFrame = initSearchParams.get('doc_pip') === '1';
 let currentTargetScreen = initSearchParams.get('screen') || '';
 if (isPopupMode) {
   document.body.classList.add('popup-mode');
+}
+// Support fragment `#token=...` auto-login so long-lived viewer passcodes stay out of URL query / proxy logs.
+let pendingHashToken = null;
+if (location.hash && location.hash.length > 1) {
+  const hp = new URLSearchParams(location.hash.slice(1));
+  const ht = (hp.get('token') || '').trim();
+  if (ht) {
+    pendingHashToken = ht;
+    const cleanUrl = location.pathname + location.search;
+    try { history.replaceState(null, '', cleanUrl || '/view'); } catch (_) {}
+  }
 }
 if (initSearchParams.has('token')) {
   urlTokenFailed = true;
@@ -534,9 +549,23 @@ if (initSearchParams.has('token')) {
 } else if (initSearchParams.has('ticket')) {
   const keep = new URLSearchParams();
   if (isPopupMode) keep.set('popup', '1');
+  if (initSearchParams.get('doc_pip') === '1') keep.set('doc_pip', '1');
   if (currentTargetScreen) keep.set('screen', currentTargetScreen);
   const qs = keep.toString();
   history.replaceState(null, '', qs ? `/view?${qs}` : '/view');
+}
+function isVideoPipActive() {
+  const video = document.getElementById('screenVideo');
+  if (document.pictureInPictureElement && (!video || document.pictureInPictureElement === video)) {
+    return true;
+  }
+  if (video && video.webkitPresentationMode === 'picture-in-picture') {
+    return true;
+  }
+  return false;
+}
+function isViewerHidden() {
+  return document.hidden && !isVideoPipActive();
 }
 function debugTrace(event, data = {}) {
   if (!authStatus || !(authStatus.debug_trace_active ?? authStatus.debug_enabled)) return;
@@ -895,7 +924,7 @@ function setStreamStatus(text, cls) {
 
 function scheduleReconnect(prefix, minDelayMs = 0) {
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-  if (document.hidden) {
+  if (isViewerHidden()) {
     setStreamStatus(`${prefix}，切回前台后将自动重连`, 'warn');
     return;
   }
@@ -906,7 +935,7 @@ function scheduleReconnect(prefix, minDelayMs = 0) {
   setStreamStatus(`${prefix}，${secs} 秒后自动重连...`, 'err');
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
-    if (currentTab === 'view' && !document.hidden) {
+    if (currentTab === 'view' && !isViewerHidden()) {
       checkAuth();
     }
   }, delay);
@@ -930,10 +959,12 @@ function tryRecoverMediaSource(reason) {
     const backoffMs = Math.min(2000, 300 * Math.pow(2, mseErrorCount - 1));
     sourceBuffer = null;
     sbQueue = [];
+    mseRecoverPending = true;
     setStreamStatus(`${reason}，正在自动恢复 (${mseErrorCount}/5)...`, 'warn');
     mseRecoverTimer = setTimeout(() => {
       mseRecoverTimer = null;
-      if (currentTab === 'view' && authStatus.viewer_logged_in && !document.hidden && !manualReconnectRequired) {
+      if (currentTab === 'view' && authStatus.viewer_logged_in && !isViewerHidden() && !manualReconnectRequired) {
+        mseRecoverPending = false;
         // Reconnect WS so server starts a fresh tfdt=0 timeline and immediately seeds a cached IDR
         // (avoids black screen on static desktops after MSE eviction/wake).
         reconnectStream(true);
@@ -942,14 +973,78 @@ function tryRecoverMediaSource(reason) {
   }
 }
 
+function softResetViewerSourceBuffer(codec, preserveQueue = false) {
+  const sb = sourceBuffer;
+  const ms = mediaSource;
+  if (!sb || !ms || ms.readyState !== 'open') return false;
+  if (!preserveQueue) {
+    sbQueue = [];
+    pendingInit = null;
+  }
+  if (sb.updating) {
+    try {
+      sb.abort();
+    } catch (_) {
+      deferredSoftResetCodec = codec;
+      return true;
+    }
+  }
+  try {
+    const mime = `video/mp4; codecs="${codec}"`;
+    if (codec !== currentCodec) {
+      if (typeof sb.changeType === 'function') {
+        sb.changeType(mime);
+      } else if ((codec || '').split('.')[0].toLowerCase() !== (currentCodec || '').split('.')[0].toLowerCase()) {
+        return false;
+      } else {
+        sb.abort();
+      }
+    } else {
+      sb.abort();
+    }
+    const b = sb.buffered;
+    if (b && b.length > 0) {
+      sb.remove(0, b.end(b.length - 1) + 1);
+    }
+    currentCodec = codec;
+    lastAppendedKind = 0;
+    lastIdrBufferedTime = 0;
+    mseRecoverPending = false;
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 function resetMediaSource(codec, initToReplay = null) {
   const video = document.getElementById('screenVideo');
+  const prevMs = mediaSource;
+  const prevSb = sourceBuffer;
   sbQueue = [];
   sourceBuffer = null;
+  mediaSource = null;
+  deferredSoftResetCodec = null;
+  mseRecoverPending = false;
   lastAppendedKind = 0;
   lastIdrBufferedTime = 0;
   currentCodec = codec;
   pendingInit = initToReplay || null;
+
+  // Cleanly detach the previous SourceBuffer / MediaSource before attaching a new one so
+  // hardware VideoToolbox / Chromium PiP compositors never leak or crash across resets.
+  if (prevMs) {
+    try {
+      if (prevSb && prevMs.readyState === 'open') {
+        if (prevSb.updating) {
+          try { prevSb.abort(); } catch (_) {}
+        }
+        try { prevMs.removeSourceBuffer(prevSb); } catch (_) {}
+      }
+      if (prevMs.readyState === 'open') {
+        try { prevMs.endOfStream(); } catch (_) {}
+      }
+    } catch (_) {}
+  }
 
   const MS = window.MediaSource || window.ManagedMediaSource;
   if (!MS) {
@@ -993,7 +1088,7 @@ function resetMediaSource(codec, initToReplay = null) {
   };
   myMs.addEventListener('sourceopen', () => {
     if (mediaSource !== myMs) return;
-    debugTrace('mse_sourceopen', { codec, dims: currentDims, ua: navigator.userAgent });
+    debugTrace('mse_sourceopen', { codec, dims: currentDims });
     try {
       const mySb = myMs.addSourceBuffer(mime);
       sourceBuffer = mySb;
@@ -1005,6 +1100,16 @@ function resetMediaSource(codec, initToReplay = null) {
       });
       mySb.addEventListener('updateend', () => {
         if (sourceBuffer !== mySb) return;
+        if (deferredSoftResetCodec) {
+          const nextCodec = deferredSoftResetCodec;
+          deferredSoftResetCodec = null;
+          if (!softResetViewerSourceBuffer(nextCodec, true)) {
+            resetMediaSource(nextCodec);
+            return;
+          }
+          pumpQueue();
+          return;
+        }
         if (lastAppendedKind === 2 && video && video.buffered.length > 0) {
           lastIdrBufferedTime = video.buffered.end(video.buffered.length - 1);
         }
@@ -1077,7 +1182,7 @@ function trimAndChaseLive(video) {
     const lag = end - video.currentTime;
     // 4-stage smooth live catch-up: use gentle playbackRate ramps up to 1.0s so mobile/Android
     // MediaCodec never stutters on hard seeks mid-GOP; hard-seek only on >1.0s drift or underrun.
-    if (video.currentTime < start || lag > 1.0) {
+    if (video.currentTime < start || video.currentTime > end + 0.3 || lag > 1.0) {
       video.playbackRate = 1.0;
       video.currentTime = Math.max(start, end - 0.05);
       if (lag > 1.0) requestStreamIdr();
@@ -1090,7 +1195,7 @@ function trimAndChaseLive(video) {
     } else if (lag <= 0.10 && video.playbackRate !== 1.0) {
       video.playbackRate = 1.0;
     }
-    if (video.paused && !document.hidden) {
+    if (video.paused && !isViewerHidden() && !pipUserPaused) {
       video.play().catch(() => {});
     }
     // Evict old history only up to the latest safely-buffered IDR boundary so 2s and 8s GOP IPPP
@@ -1131,7 +1236,7 @@ function isMobileBrowser() {
 }
 
 function getP2pRelayPriority() {
-  if (typeof RTCPeerConnection !== 'function' || document.hidden) return 0;
+  if (typeof RTCPeerConnection !== 'function' || isViewerHidden()) return 0;
   // Prefer desktop foreground tabs (priority 2, fanout 3); allow foreground mobile/tablet
   // browsers as fallback roots (priority 1, fanout 2) when no desktop viewer is online.
   return isMobileBrowser() ? 1 : 2;
@@ -1311,7 +1416,7 @@ function ensureP2pTimer() {
       }
     }
     // 2) Child stall watchdog: if parent silent >2.5s while active & unlocked, instant WS fallback!
-    if (p2pActive && !p2pHostLocked && !document.hidden && p2pLastRecvAt > 0) {
+    if (p2pActive && !p2pHostLocked && !isViewerHidden() && p2pLastRecvAt > 0) {
       if (Date.now() - p2pLastRecvAt > 2500) {
         debugTrace('p2p_child_stall_fallback', { parent_id: p2pParentId, silent_ms: Date.now() - p2pLastRecvAt });
         closeP2pParent('stall_timeout');
@@ -1599,16 +1704,33 @@ function handleStreamMeta(meta, rawJson, fromP2p) {
     relayToP2pChildren(3, new TextEncoder().encode(rawJson));
     const dimsKey = `${meta.width}x${meta.height}`;
     const epochChanged = typeof meta.epoch === 'number' && currentEpoch !== null && meta.epoch !== currentEpoch;
-    const shouldReset = activeStreamNeedsFreshMs
-      || !mediaSource
-      || currentDims !== dimsKey
-      || currentCodec !== meta.codec
-      || epochChanged
-      || (!fromP2p && !!meta.reset && !p2pActive);
+    const codecChanged = currentCodec !== meta.codec;
+    const dimsChanged = currentDims !== dimsKey;
+    const explicitReset = !fromP2p && !!meta.reset && !p2pActive;
+    const needsTimelineReset = activeStreamNeedsFreshMs || epochChanged || explicitReset;
+    const hasOpenPipMs = isVideoPipActive()
+      && !!mediaSource
+      && mediaSource.readyState === 'open'
+      && !!sourceBuffer;
     if (typeof meta.epoch === 'number') {
       currentEpoch = meta.epoch;
     }
-    if (shouldReset) {
+    if (hasOpenPipMs) {
+      // While Video PiP is active, NEVER swap `video.src` (which can crash Chromium's macOS PiP
+      // compositor): reuse the attached MediaSource in-band for resizes and soft-reset the
+      // SourceBuffer (`abort` + `remove` + fresh init segment) for reconnects / screen switches.
+      if (needsTimelineReset || codecChanged) {
+        activeStreamNeedsFreshMs = false;
+        mseAwaitingIdr = true;
+        currentDims = dimsKey;
+        if (!softResetViewerSourceBuffer(meta.codec)) {
+          resetMediaSource(meta.codec);
+        }
+      } else if (dimsChanged) {
+        mseAwaitingIdr = true;
+        currentDims = dimsKey;
+      }
+    } else if (needsTimelineReset || !mediaSource || codecChanged || dimsChanged) {
       activeStreamNeedsFreshMs = false;
       mseAwaitingIdr = true;
       currentDims = dimsKey;
@@ -1709,7 +1831,7 @@ function startStream() {
     reconnectAttempt = 0;
     lastServerActivityAt = Date.now();
     setStreamStatus('已连接，等待画面...', 'info');
-    debugTrace('ws_open', { host: location.host });
+    debugTrace('ws_open', { screen: currentTargetScreen || 'default' });
     // Announce WebRTC P2P capability so server can build a shallow LAN relay tree for >=2 viewers.
     const relayPrio = getP2pRelayPriority();
     sendWsJson({
@@ -1720,11 +1842,11 @@ function startStream() {
     });
     // If the viewer tab was backgrounded while waiting for Admin approval, schedule the standard
     // 3s hidden-tab pause so the host doesn't stream 1080p into an invisible tab indefinitely.
-    if (document.hidden) {
+    if (isViewerHidden()) {
       if (tabHidePauseTimer) clearTimeout(tabHidePauseTimer);
       tabHidePauseTimer = setTimeout(() => {
         tabHidePauseTimer = null;
-        if (document.hidden && ws === myWs && myWs.readyState === WebSocket.OPEN && p2pChildren.size === 0) {
+        if (isViewerHidden() && ws === myWs && myWs.readyState === WebSocket.OPEN && p2pChildren.size === 0) {
           tabVisibilitySentHidden = true;
           sendWsJson({ type: 'viewer_visibility', visible: false });
         }
@@ -1732,7 +1854,7 @@ function startStream() {
     }
     if (wsWatchdogTimer) clearInterval(wsWatchdogTimer);
     wsWatchdogTimer = setInterval(() => {
-      if (ws !== myWs || document.hidden) return;
+      if (ws !== myWs || isViewerHidden()) return;
       if (myWs.readyState === WebSocket.OPEN && Date.now() - lastServerActivityAt > 45000) {
         debugTrace('ws_watchdog_timeout', { silent_ms: Date.now() - lastServerActivityAt });
         reconnectStream();
@@ -1931,11 +2053,11 @@ function startStream() {
             `网页观众人数已满 (${r.data.active_web_viewers}/${r.data.max_web_viewers})，请稍后重试或在管理后台调大观看人数上限`,
             'warn'
           );
-          if (!document.hidden && !manualReconnectRequired) {
+          if (!isViewerHidden() && !manualReconnectRequired) {
             if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
             reconnectTimer = setTimeout(() => {
               reconnectTimer = null;
-              if (!document.hidden && !manualReconnectRequired) checkAuth();
+              if (!isViewerHidden() && !manualReconnectRequired) checkAuth();
             }, 5000);
           }
           return;
@@ -2609,23 +2731,43 @@ function clampViewTransform() {
   viewTy = Math.max(-maxY, Math.min(maxY, viewTy));
 }
 
+let viewTransformRaf = 0;
+let lastRenderedZoomPct = '';
+
+function scheduleViewTransform() {
+  if (viewTransformRaf) return;
+  viewTransformRaf = requestAnimationFrame(() => {
+    viewTransformRaf = 0;
+    applyViewTransform();
+  });
+}
+
 function applyViewTransform() {
   clampViewTransform();
   const stage = document.getElementById('viewerStage');
   const video = document.getElementById('screenVideo');
   if (video) {
-    video.style.transform = viewScale <= 1.001
+    const nextTransform = viewScale <= 1.001
       ? ''
       : `translate3d(${viewTx.toFixed(2)}px, ${viewTy.toFixed(2)}px, 0) scale(${viewScale.toFixed(4)})`;
+    if (video.style.transform !== nextTransform) {
+      video.style.transform = nextTransform;
+    }
   }
   if (stage) {
-    stage.classList.toggle('zoomed', viewScale > 1.001);
-    if (viewScale <= 1.001) stage.classList.remove('dragging');
+    const zoomed = viewScale > 1.001;
+    if (stage.classList.contains('zoomed') !== zoomed) {
+      stage.classList.toggle('zoomed', zoomed);
+    }
+    if (!zoomed && stage.classList.contains('dragging')) stage.classList.remove('dragging');
   }
   const pct = `${Math.round(viewScale * 100)}%`;
-  for (const id of ['btnZoomReset', 'fsBtnZoomReset']) {
-    const el = document.getElementById(id);
-    if (el) el.textContent = pct;
+  if (pct !== lastRenderedZoomPct) {
+    lastRenderedZoomPct = pct;
+    for (const id of ['btnZoomReset', 'fsBtnZoomReset']) {
+      const el = document.getElementById(id);
+      if (el) el.textContent = pct;
+    }
   }
 }
 
@@ -2785,7 +2927,7 @@ function initViewerPanZoom() {
     if (Math.hypot(dx, dy) > 3) mouseDragMoved = true;
     viewTx = mouseOrigTx + dx;
     viewTy = mouseOrigTy + dy;
-    applyViewTransform();
+    scheduleViewTransform();
   });
 
   const endMouseDrag = (e) => {
@@ -2998,7 +3140,7 @@ function initViewerPanZoom() {
       viewTy += (y - touchPrevY);
       touchPrevX = x;
       touchPrevY = y;
-      applyViewTransform();
+      scheduleViewTransform();
     }
   }, { passive: false });
 
@@ -3096,37 +3238,57 @@ function wakeFsHud(evOrForce) {
 function updateFullscreenButton() {
   const fs = isPageFullscreen();
   const btn = document.getElementById('btnFullscreen');
-  if (btn) btn.textContent = fs ? '退出全屏 (Esc)' : '网页全屏 (F)';
+  if (btn) {
+    btn.textContent = fs ? '退出全屏 (Esc)' : '网页全屏 (F)';
+    btn.setAttribute('aria-pressed', fs ? 'true' : 'false');
+  }
   const fsBtn = document.getElementById('fsBtnFullscreen');
-  if (fsBtn) fsBtn.textContent = fs ? '退出全屏 (Esc)' : '网页全屏 (F)';
+  if (fsBtn) {
+    fsBtn.textContent = fs ? '退出全屏 (Esc)' : '网页全屏 (F)';
+    fsBtn.setAttribute('aria-pressed', fs ? 'true' : 'false');
+  }
 }
 
 function updateVideoPipButtons(active) {
   const label = active ? '退出画中画' : '画中画';
   for (const id of ['btnVideoPip', 'fsBtnVideoPip']) {
     const el = document.getElementById(id);
-    if (el) el.textContent = label;
+    if (!el) continue;
+    if (isDocPipFrame) {
+      el.style.display = 'none';
+      el.disabled = true;
+      continue;
+    }
+    el.textContent = label;
+    el.setAttribute('aria-pressed', active ? 'true' : 'false');
   }
 }
 
 async function toggleVideoPip() {
+  if (isDocPipFrame) {
+    showToast('当前已在置顶小窗（Document PiP）中，无需再嵌套画中画', 'info');
+    return;
+  }
   const video = document.getElementById('screenVideo');
   if (!video) return;
   try {
     if (document.pictureInPictureElement) {
       await document.exitPictureInPicture();
       updateVideoPipButtons(false);
+      syncViewerVisibilityState();
       return;
     }
     if (typeof video.requestPictureInPicture === 'function' && document.pictureInPictureEnabled !== false) {
       await video.requestPictureInPicture();
       updateVideoPipButtons(true);
+      syncViewerVisibilityState();
       return;
     }
     if (typeof video.webkitSupportsPresentationMode === 'function' && video.webkitSupportsPresentationMode('picture-in-picture')) {
       const next = video.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture';
       video.webkitSetPresentationMode(next);
       updateVideoPipButtons(next === 'picture-in-picture');
+      syncViewerVisibilityState();
       return;
     }
     showToast('当前浏览器暂不支持视频画中画，请等待画面加载完成或使用 Chrome / Edge / Safari', 'warn');
@@ -3136,12 +3298,41 @@ async function toggleVideoPip() {
 }
 
 (() => {
+  updateVideoPipButtons(false);
   const video = document.getElementById('screenVideo');
   if (video && video.addEventListener) {
-    video.addEventListener('enterpictureinpicture', () => updateVideoPipButtons(true));
-    video.addEventListener('leavepictureinpicture', () => updateVideoPipButtons(false));
+    video.addEventListener('enterpictureinpicture', () => {
+      updateVideoPipButtons(true);
+      syncViewerVisibilityState();
+    });
+    video.addEventListener('leavepictureinpicture', () => {
+      pipUserPaused = false;
+      updateVideoPipButtons(false);
+      syncViewerVisibilityState();
+    });
     video.addEventListener('webkitpresentationmodechanged', () => {
-      updateVideoPipButtons(video.webkitPresentationMode === 'picture-in-picture');
+      const active = video.webkitPresentationMode === 'picture-in-picture';
+      if (!active) pipUserPaused = false;
+      updateVideoPipButtons(active);
+      syncViewerVisibilityState();
+    });
+    video.addEventListener('pause', () => {
+      if (!isVideoPipActive() || !ws || ws.readyState !== WebSocket.OPEN) return;
+      pipUserPaused = true;
+      if (p2pChildren.size === 0) {
+        tabVisibilitySentHidden = true;
+        sendWsJson({ type: 'viewer_visibility', visible: false });
+      }
+    });
+    video.addEventListener('play', () => {
+      if (!pipUserPaused) return;
+      pipUserPaused = false;
+      if (tabVisibilitySentHidden) {
+        tabVisibilitySentHidden = false;
+        mseAwaitingIdr = true;
+        sendWsJson({ type: 'viewer_visibility', visible: true });
+        requestStreamIdr();
+      }
     });
   }
   if (document.body.classList.contains('popup-mode')) {
@@ -3281,18 +3472,22 @@ document.addEventListener('keydown', (e) => {
 });
 
 function onViewerForegroundOrOnline() {
-  if (document.hidden || currentTab !== 'view') return;
+  if (isViewerHidden() || currentTab !== 'view') return;
   if (manualReconnectRequired) return;
   if (!authStatus.viewer_logged_in) {
     checkAuth();
     return;
   }
-  const stale = !ws || ws.readyState !== WebSocket.OPEN || (Date.now() - lastServerActivityAt > 20000);
+  const stale = !ws
+    || ws.readyState !== WebSocket.OPEN
+    || mseRecoverPending
+    || (Date.now() - lastServerActivityAt > 20000);
   if (stale) {
+    mseRecoverPending = false;
     reconnectAttempt = 0;
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     if (ws && ws.readyState === WebSocket.OPEN) {
-      reconnectStream();
+      reconnectStream(true);
     } else {
       checkAuth();
     }
@@ -3301,23 +3496,23 @@ function onViewerForegroundOrOnline() {
   const video = document.getElementById('screenVideo');
   if (video) {
     trimAndChaseLive(video);
-    if (video.paused) {
+    if (video.paused && !pipUserPaused) {
       video.play().catch(() => {});
     }
   }
 }
 
-document.addEventListener('visibilitychange', () => {
+function syncViewerVisibilityState() {
   if (ws && ws.readyState === WebSocket.OPEN && typeof RTCPeerConnection === 'function') {
     const relayPrio = getP2pRelayPriority();
     sendWsJson({ type: 'p2p_caps', can_relay: relayPrio > 0, relay_priority: relayPrio });
   }
-  if (document.hidden) {
+  if (isViewerHidden()) {
     if (tabHidePauseTimer) clearTimeout(tabHidePauseTimer);
     tabHidePauseTimer = setTimeout(() => {
       tabHidePauseTimer = null;
-      // Pause server push for background tabs (unless actively relaying to P2P children).
-      if (document.hidden && ws && ws.readyState === WebSocket.OPEN && p2pChildren.size === 0) {
+      // Pause server push for background tabs (unless actively in Video PiP or relaying to P2P children).
+      if (isViewerHidden() && ws && ws.readyState === WebSocket.OPEN && p2pChildren.size === 0) {
         tabVisibilitySentHidden = true;
         sendWsJson({ type: 'viewer_visibility', visible: false });
       }
@@ -3335,11 +3530,25 @@ document.addEventListener('visibilitychange', () => {
     }
     onViewerForegroundOrOnline();
   }
-});
+}
+
+document.addEventListener('visibilitychange', syncViewerVisibilityState);
 window.addEventListener('online', onViewerForegroundOrOnline);
 window.addEventListener('pageshow', onViewerForegroundOrOnline);
 
-checkAuth();
+(async () => {
+  if (pendingHashToken) {
+    const tok = pendingHashToken;
+    pendingHashToken = null;
+    try {
+      await api('/api/view/login', {
+        method: 'POST',
+        body: JSON.stringify({ token: tok }),
+      });
+    } catch (_) {}
+  }
+  checkAuth();
+})();
 </script>
 </body>
 </html>

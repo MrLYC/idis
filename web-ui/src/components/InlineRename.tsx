@@ -115,23 +115,36 @@ export function InlineRename({
   }
 
   const cls = `${slotClassName}${editable ? ' editable-name' : ''}`.trim();
-  const title = editable ? '双击改名' : undefined;
+  const title = editable ? '双击或按 Enter 改名' : undefined;
+  const kbdProps = editable
+    ? {
+        tabIndex: 0,
+        role: 'button' as const,
+        'aria-label': `${value}（双击或按 Enter 改名）`,
+        onKeyDown: (e: KeyboardEvent) => {
+          if (e.key === 'Enter' || e.key === 'F2') {
+            e.preventDefault();
+            startEdit();
+          }
+        },
+      }
+    : {};
   if (as === 'td') {
     return (
       <td class={cellClassName} title={title} onDblClick={startEdit} {...extraProps}>
-        <span class={cls}>{value}</span>
+        <span class={cls} {...kbdProps}>{value}</span>
       </td>
     );
   }
   if (as === 'span') {
     return (
-      <span class={cls} title={title} onDblClick={startEdit} {...extraProps}>
+      <span class={cls} title={title} onDblClick={startEdit} {...kbdProps} {...extraProps}>
         {value}
       </span>
     );
   }
   return (
-    <strong class={cls} title={title} onDblClick={startEdit} {...extraProps}>
+    <strong class={cls} title={title} onDblClick={startEdit} {...kbdProps} {...extraProps}>
       {value}
     </strong>
   );

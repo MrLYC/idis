@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -485,6 +486,27 @@ export async function startMockAdminServer() {
     return sendJson(res, 200, { ok: true });
   });
 
+  const openSockets = new Set();
+  server.on('upgrade', (req, socket) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    const key = req.headers['sec-websocket-key'];
+    if (!key || (u.pathname !== '/ws/stream' && u.pathname !== '/api/admin/screens/ws')) {
+      socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    const accept = crypto
+      .createHash('sha1')
+      .update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest('base64');
+    socket.write(
+      `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`
+    );
+    openSockets.add(socket);
+    socket.on('close', () => openSockets.delete(socket));
+    socket.on('error', () => openSockets.delete(socket));
+  });
+
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = server.address().port;
   return {
@@ -492,6 +514,9 @@ export async function startMockAdminServer() {
     state,
     requests,
     getPollCount: () => pollCount,
-    close: () => new Promise((resolve) => server.close(resolve)),
+    close: () => {
+      for (const s of openSockets) s.destroy();
+      return new Promise((resolve) => server.close(resolve));
+    },
   };
 }

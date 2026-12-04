@@ -7954,6 +7954,10 @@ fn preview_viewer_persists_default_screen_switch_when_max_viewers_zero_e2e() {
     );
     let (drc, drhdr, _) = http_call_full(vaddr, "GET", dpath, None, None);
     assert_eq!(drc, 302);
+    assert!(
+        !drhdr.to_ascii_lowercase().contains("max-age="),
+        "idis_preview must be a session cookie (no Max-Age): {drhdr}"
+    );
     let default_preview_cookie =
         extract_cookie(&drhdr, "idis_preview").expect("default preview cookie missing");
     let mut default_ws = ws_open_path(vaddr, "/ws/stream", &default_preview_cookie);
@@ -7973,8 +7977,249 @@ fn preview_viewer_persists_default_screen_switch_when_max_viewers_zero_e2e() {
         "direct default-screen preview popup must initialize on default screen"
     );
 
+    // 4) Direct same-origin Admin PiP WebSocket (`GET /api/admin/screens/ws`) works on Admin port
+    //    (even when max_web_viewers == 0) for both single windows (`window:901`) and default screen,
+    //    while remaining strictly unreachable on the Viewer port and hidden from `web_viewers`.
+    let (v_ws_code, _, _) = http_call_full(vaddr, "GET", "/api/admin/screens/ws?screen=window:901", None, None);
+    assert_eq!(v_ws_code, 404, "viewer port must never expose /api/admin/screens/ws");
+
+    let mut admin_pip_ws = ws_open_path(addr, "/api/admin/screens/ws?screen=window:901", "");
+    let mut got_pip_init = false;
+    let mut got_pip_bin = false;
+    for _ in 0..30 {
+        if let Some((op, payload)) = ws_read(&mut admin_pip_ws) {
+            if op == 0x1 {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                    if v["type"] == "init" && v["target_screen"] == "window:901" {
+                        got_pip_init = true;
+                    }
+                }
+            } else if op == 0x2 && !payload.is_empty() {
+                got_pip_bin = true;
+            }
+            if got_pip_init && got_pip_bin {
+                break;
+            }
+        }
+    }
+    assert!(
+        got_pip_init && got_pip_bin,
+        "direct admin PiP WebSocket must stream window:901 init + binary frames on admin port"
+    );
+
+    // Admin's own one-click PiP (`is_admin_pip=true`) MUST NOT appear in `/api/admin/state` `web_viewers`
+    // so pushing a window never hijacks the admin's own PiP or lists it as a kickable viewer.
+    let (sc, _, sbody) = http_call_full(addr, "GET", "/api/admin/state", None, None);
+    assert_eq!(sc, 200);
+    let sjson: serde_json::Value = serde_json::from_str(&sbody).unwrap();
+    let admin_pip_leaked = sjson["web_viewers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v["label"].as_str().unwrap_or("").contains("控制端画中画"));
+    assert!(
+        !admin_pip_leaked,
+        "admin one-click PiP stream must be excluded from web_viewers: {sbody}"
+    );
+
+    drop(admin_pip_ws);
     drop(default_ws);
     drop(preview_ws2);
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+}
+
+#[test]
+fn admin_logout_revokes_preview_sessions_and_kicks_pip_e2e() {
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+
+    fn http_call(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n");
+        if let Some(c) = cookie {
+            req.push_str(&format!("Cookie: {c}\r\n"));
+        }
+        if let Some(b) = body {
+            req.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                b.len()
+            ));
+        }
+        req.push_str("Connection: close\r\n\r\n");
+        if let Some(b) = body {
+            req.push_str(b);
+        }
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        (code, head.to_string(), resp_body.to_string())
+    }
+
+    fn extract_cookie(head: &str, name: &str) -> Option<String> {
+        let prefix = format!("{name}=");
+        for line in head.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("set-cookie") {
+                    let pair = v.trim().split(';').next().unwrap_or("");
+                    if pair.starts_with(&prefix) {
+                        return Some(pair.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn ws_open(addr: SocketAddr, path: &str, cookie: &str) -> TcpStream {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nCookie: {cookie}\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut hdr = Vec::new();
+        let mut b = [0u8; 1];
+        while !hdr.ends_with(b"\r\n\r\n") {
+            s.read_exact(&mut b).unwrap();
+            hdr.push(b[0]);
+        }
+        assert!(
+            String::from_utf8_lossy(&hdr).starts_with("HTTP/1.1 101"),
+            "ws upgrade failed: {}",
+            String::from_utf8_lossy(&hdr)
+        );
+        s
+    }
+
+    fn ws_is_closed(ws: &mut TcpStream) -> bool {
+        let mut h = [0u8; 2];
+        for _ in 0..40 {
+            match ws.read_exact(&mut h) {
+                Err(_) => return true,
+                Ok(()) => {
+                    let op = h[0] & 0x0f;
+                    let len7 = (h[1] & 0x7f) as usize;
+                    let len = if len7 < 126 {
+                        len7
+                    } else if len7 == 126 {
+                        let mut ext = [0u8; 2];
+                        if ws.read_exact(&mut ext).is_err() {
+                            return true;
+                        }
+                        u16::from_be_bytes(ext) as usize
+                    } else {
+                        let mut ext = [0u8; 8];
+                        if ws.read_exact(&mut ext).is_err() {
+                            return true;
+                        }
+                        u64::from_be_bytes(ext) as usize
+                    };
+                    let mut payload = vec![0u8; len];
+                    if ws.read_exact(&mut payload).is_err() {
+                        return true;
+                    }
+                    if op == 0x8 {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    let mut cfg = test_config();
+    cfg.wifi = false;
+    cfg.max_web_viewers = 0;
+    cfg.web_screen_mode = Some(idis::config::WebScreenMode::Main);
+    cfg.port_idle_close_secs = 0;
+
+    let mock = Arc::new(MockBackend::new());
+    let reg = Arc::new(SessionRegistry::new(cfg, mock));
+    let stop = Arc::new(AtomicBool::new(false));
+    // Explicit admin token on loopback enforces cookie auth (so logout revokes sessions).
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("logout-adm-secret".to_string()),
+        None,
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .unwrap();
+    let addr = web.addr;
+
+    // Unauthenticated direct PiP WS must be rejected with 401.
+    let (unauth_code, _, _) = http_call(addr, "GET", "/api/admin/screens/ws", None, None);
+    assert_eq!(unauth_code, 401, "unauthenticated /api/admin/screens/ws must return 401");
+
+    // Admin logs in, opens BOTH a popup preview and a direct PiP stream.
+    let (lc, lhdr, _) = http_call(
+        addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        Some(r#"{"token":"logout-adm-secret"}"#),
+    );
+    assert_eq!(lc, 200);
+    let admin_cookie = extract_cookie(&lhdr, "idis_admin").expect("admin cookie missing");
+
+    let (bc, _, bbody) = http_call(
+        addr,
+        "POST",
+        "/api/admin/screens/browse",
+        Some(&admin_cookie),
+        Some(r#"{"screen_id":null}"#),
+    );
+    assert_eq!(bc, 200, "browse failed: {bbody}");
+    let bjson: serde_json::Value = serde_json::from_str(&bbody).unwrap();
+    let vaddr = SocketAddr::from(([127, 0, 0, 1], bjson["viewer_port"].as_u64().unwrap() as u16));
+    let bpath = bjson["path"].as_str().unwrap();
+    let (rc, rhdr, _) = http_call(vaddr, "GET", bpath, None, None);
+    assert_eq!(rc, 302);
+    let preview_cookie = extract_cookie(&rhdr, "idis_preview").expect("preview cookie missing");
+
+    let mut popup_ws = ws_open(vaddr, "/ws/stream", &preview_cookie);
+    let mut pip_ws = ws_open(addr, "/api/admin/screens/ws", &admin_cookie);
+
+    // Admin logs out -> MUST kick BOTH the direct PiP WS and the popup preview WS, and revoke the preview cookie!
+    let (oc, _, _) = http_call(addr, "POST", "/api/admin/logout", Some(&admin_cookie), Some("{}"));
+    assert_eq!(oc, 200);
+
+    assert!(ws_is_closed(&mut pip_ws), "admin logout must kick live direct PiP WebSocket");
+    assert!(ws_is_closed(&mut popup_ws), "admin logout must kick live popup preview WebSocket");
+
+    let (post_auth, _, post_body) =
+        http_call(vaddr, "GET", "/api/auth/status", Some(&preview_cookie), None);
+    assert_eq!(post_auth, 200);
+    let post_json: serde_json::Value = serde_json::from_str(&post_body).unwrap();
+    assert_eq!(
+        post_json["viewer_is_preview"], false,
+        "preview cookie must be revoked after parent admin logout: {post_body}"
+    );
+    let (reopen_code, _, _) = http_call(vaddr, "GET", "/ws/stream", Some(&preview_cookie), None);
+    assert_eq!(
+        reopen_code, 401,
+        "revoked preview cookie must be rejected with 401 on /ws/stream"
+    );
+
     stop.store(true, Ordering::SeqCst);
     reg.close_all();
     web.stop();

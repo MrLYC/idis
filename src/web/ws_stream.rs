@@ -37,6 +37,7 @@ pub(super) fn handle_ws_stream(
     viewer_label: Option<String>,
     initial_target_screen: Option<String>,
     is_preview_only: bool,
+    is_admin_pip: bool,
     state: Arc<WebState>,
     stop_a: Arc<AtomicBool>,
     stop_g: Arc<AtomicBool>,
@@ -115,6 +116,9 @@ pub(super) fn handle_ws_stream(
         sub: Some(sub),
         registry: &state.registry,
     };
+    if is_admin_pip && is_preview_only {
+        state.registry.mark_web_subscriber_admin_pip(sub.id);
+    }
     // `set_view_token` rotation/disable or `web_require_approval` flip can never slip past `kick_all_web_viewers`.
     let post_sub_auth_ok = match &ws_auth {
         WsAuth::AdminCookie(tok) => state.verify_admin_cookie(Some(tok)),

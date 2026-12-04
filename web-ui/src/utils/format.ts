@@ -136,7 +136,9 @@ export async function openScreenPreviewPopup(
         pipWin.document.body.style.cssText = 'margin:0;padding:0;background:#000;overflow:hidden;width:100vw;height:100vh;';
         pipIframe = pipWin.document.createElement('iframe');
         pipIframe.style.cssText = 'border:0;width:100vw;height:100vh;display:block;background:#000;';
-        pipIframe.setAttribute('allow', 'fullscreen; picture-in-picture');
+        // Never grant nested picture-in-picture inside a Document PiP iframe (prevents Chromium PiP crash).
+        pipIframe.setAttribute('allow', 'fullscreen');
+        pipIframe.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms');
         pipWin.document.body.appendChild(pipIframe);
       }
     } catch {
@@ -177,21 +179,28 @@ export async function openScreenPreviewPopup(
   if (pipRequested) {
     if (pipWin && !pipWin.closed && !pipClosedEarly && pipIframe) {
       pipWin.document.title = `idis · ${label}`;
-      pipIframe.src = url;
+      const sep = url.includes('?') ? '&' : '?';
+      pipIframe.src = `${url}${sep}doc_pip=1`;
       onStatus?.(`已打开「${label}」无工具栏置顶小窗（Document PiP）。`, 'ok');
     } else {
       onStatus?.('已取消打开预览小窗。', 'info');
     }
   } else if (popupRequested) {
     if (popup && !popup.closed) {
+      // Sever window.opener while still same-origin about:blank (defense against reverse tabnabbing).
+      try {
+        popup.opener = null;
+      } catch {
+        // ignore
+      }
       popup.location.href = url;
       popup.focus?.();
-      onStatus?.(`已打开「${label}」极简预览小窗（也可在窗口内点击「画中画」弹出无边框置顶小窗）。`, 'ok');
+      onStatus?.(`已打开「${label}」预览窗（也可在窗口内点击「画中画」弹出无边框浮窗）。`, 'ok');
     } else {
-      onStatus?.('已取消打开预览小窗。', 'info');
+      onStatus?.('已取消打开预览窗。', 'info');
     }
   } else {
-    const tab = window.open(url, '_blank');
+    const tab = window.open(url, '_blank', 'noopener,noreferrer');
     if (tab) {
       onStatus?.(`已打开「${label}」预览页。`, 'ok');
     } else {

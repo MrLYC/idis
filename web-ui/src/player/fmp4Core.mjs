@@ -1,0 +1,160 @@
+// Pure, zero-DOM fMP4 / MSE player policy functions shared across admin direct PiP and tests.
+
+export function codecFamily(codec) {
+  return String(codec || '').split('.')[0].toLowerCase();
+}
+
+/**
+ * Decide how to react to a server `init` JSON metadata message.
+ * @returns {{ action: 'reset_ms' | 'soft_reset_sb' | 'in_band_resize' | 'noop', dimsKey: string, nextEpoch: number | null }}
+ */
+export function decideInitAction(meta, cur) {
+  const dimsKey = `${meta.width || 0}x${meta.height || 0}`;
+  const hasNewEpoch = typeof meta.epoch === 'number';
+  const epochChanged = hasNewEpoch && cur.epoch !== null && meta.epoch !== cur.epoch;
+  const nextEpoch = hasNewEpoch ? meta.epoch : cur.epoch;
+  const codecChanged = cur.codec !== meta.codec;
+  const dimsChanged = cur.dims !== dimsKey;
+  const timelineReset = !!cur.needsTimelineReset || epochChanged || !!meta.reset;
+
+  if (!cur.hasMediaSource) {
+    return { action: 'reset_ms', dimsKey, nextEpoch };
+  }
+  if (cur.pipOpen) {
+    if (timelineReset || codecChanged) {
+      return { action: 'soft_reset_sb', dimsKey, nextEpoch };
+    }
+    if (dimsChanged) {
+      return { action: 'in_band_resize', dimsKey, nextEpoch };
+    }
+    return { action: 'noop', dimsKey, nextEpoch };
+  }
+  if (codecChanged || timelineReset || dimsChanged) {
+    return { action: 'reset_ms', dimsKey, nextEpoch };
+  }
+  return { action: 'noop', dimsKey, nextEpoch };
+}
+
+/**
+ * Compute live-edge chase rate / hard seek, playback resume, and IDR-aligned history eviction.
+ */
+export function computeChasePlan({
+  start,
+  end,
+  currentTime,
+  playbackRate = 1.0,
+  lastIdrBufferedTime = 0,
+  paused = false,
+  userPaused = false,
+}) {
+  const lag = end - currentTime;
+  let nextRate = playbackRate;
+  let seekTo = null;
+  let needIdr = false;
+
+  // `currentTime > end + 0.3` occurs right after a soft timeline reset where a new stream starts at tfdt=0.
+  if (currentTime < start || currentTime > end + 0.3 || lag > 1.0) {
+    nextRate = 1.0;
+    seekTo = Math.max(start, end - 0.05);
+    if (lag > 1.0) needIdr = true;
+  } else if (lag > 0.45) {
+    nextRate = 1.25;
+  } else if (lag > 0.25) {
+    nextRate = 1.12;
+  } else if (lag > 0.12) {
+    nextRate = 1.05;
+  } else if (lag <= 0.10) {
+    nextRate = 1.0;
+  }
+
+  const effTime = seekTo !== null ? seekTo : currentTime;
+  let evictRange = null;
+  if (end - start > 9.5 && effTime - start > 3.0) {
+    const idrGuard =
+      lastIdrBufferedTime > start + 0.1 && lastIdrBufferedTime <= effTime
+        ? lastIdrBufferedTime - 0.05
+        : effTime - 1.2;
+    const removeEnd = Math.min(effTime - 1.2, idrGuard);
+    if (removeEnd > start + 0.5) {
+      evictRange = [start, removeEnd];
+    }
+  }
+
+  return {
+    nextRate,
+    seekTo,
+    needIdr,
+    shouldPlay: paused && !userPaused,
+    evictRange,
+  };
+}
+
+/**
+ * Enqueue a binary segment (kind 1 = init, 2 = IDR, 3 = P-frame) with IDR gating and backlog cap.
+ */
+export function enqueueMediaSegment(queue, kind, payload, awaitingIdr, maxMediaBacklog = 16) {
+  if (kind === 1) {
+    return {
+      queue: [...queue, { kind: 1, payload }],
+      awaitingIdr,
+      needIdr: false,
+      dropped: false,
+    };
+  }
+  if (kind !== 2 && kind !== 3) {
+    return { queue, awaitingIdr, needIdr: false, dropped: true };
+  }
+  if (kind === 3 && awaitingIdr) {
+    return { queue, awaitingIdr: true, needIdr: true, dropped: true };
+  }
+  let nextQueue = queue;
+  let nextAwaiting = awaitingIdr;
+  if (kind === 2) {
+    nextAwaiting = false;
+    // Flush stale media frames while keeping any queued init segments strictly ordered.
+    nextQueue = queue.filter((item) => item.kind === 1);
+  }
+  const mediaBacklog = nextQueue.reduce((n, item) => n + (item.kind === 1 ? 0 : 1), 0);
+  if (mediaBacklog >= maxMediaBacklog) {
+    return {
+      queue: nextQueue.filter((item) => item.kind === 1),
+      awaitingIdr: true,
+      needIdr: true,
+      dropped: true,
+    };
+  }
+  return {
+    queue: [...nextQueue, { kind, payload }],
+    awaitingIdr: nextAwaiting,
+    needIdr: false,
+    dropped: false,
+  };
+}
+
+/**
+ * Recover from SourceBuffer `QuotaExceededError`: preserve init segments, drop media backlog,
+ * request a fresh IDR, and evict only history safely behind the current playback position.
+ */
+export function planQuotaRecovery(queue, failedItem, bufferedStart, bufferedEnd, currentTime) {
+  const nextQueue = queue.filter((item) => item.kind === 1);
+  if (failedItem && failedItem.kind === 1) {
+    nextQueue.unshift(failedItem);
+  }
+  let removeRange = null;
+  if (
+    typeof bufferedStart === 'number' &&
+    typeof bufferedEnd === 'number' &&
+    bufferedEnd > bufferedStart
+  ) {
+    const removeEnd = Math.min(bufferedEnd - 0.5, currentTime - 0.2);
+    if (removeEnd > bufferedStart + 0.1) {
+      removeRange = [bufferedStart, removeEnd];
+    }
+  }
+  return {
+    queue: nextQueue,
+    awaitingIdr: true,
+    needIdr: true,
+    removeRange,
+  };
+}

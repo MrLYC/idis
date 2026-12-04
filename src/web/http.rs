@@ -395,15 +395,44 @@ pub(super) fn send_response(
     )
 }
 
+/// Build a strict same-host CSP `connect-src` directive from the request `Host` header
+/// (eliminating wildcard `ws: wss:` exfiltration while keeping same-host WebSockets working
+/// on older WebKit engines where `'self'` alone excludes `ws:`/`wss:`).
+pub(super) fn csp_connect_src_for_host(headers: &HashMap<String, String>) -> String {
+    if let Some(raw_host) = headers.get("host") {
+        let h = raw_host.trim();
+        let safe = !h.is_empty()
+            && h.len() <= 255
+            && h.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'));
+        if safe {
+            return format!("'self' ws://{h} wss://{h}");
+        }
+    }
+    "'self'".to_string()
+}
+
+pub(super) fn send_admin_html_response(
+    stream: &mut TcpStream,
+    body: &[u8],
+    connect_src: &str,
+) -> Result<()> {
+    let csp = format!(
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src {connect_src}; frame-ancestors 'none'; base-uri 'none'"
+    );
+    send_response_with_csp(stream, "200 OK", "text/html; charset=utf-8", &csp, &[], body)
+}
+
 pub(super) fn send_viewer_html_response(
     stream: &mut TcpStream,
     extra_headers: &[String],
     body: &[u8],
     frame_ancestors: Option<&str>,
+    connect_src: &str,
 ) -> Result<()> {
     let ancestors = frame_ancestors.unwrap_or("'none'");
     let csp = format!(
-        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self' ws: wss:; frame-ancestors {ancestors}; base-uri 'none'"
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src {connect_src}; frame-ancestors {ancestors}; base-uri 'none'"
     );
     send_response_with_csp_and_framing(
         stream,

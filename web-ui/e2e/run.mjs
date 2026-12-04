@@ -153,7 +153,24 @@ async function main() {
       srv.requests.some((r) => r.path === '/api/admin/virtual-displays/rename' && r.body.name === '工作副屏'),
       'double-click VD rename must POST /api/admin/virtual-displays/rename'
     );
-    console.log('PASS [E2E 3/7]: Virtual display double-click inline rename');
+    if (strictPostMigration) {
+      // Virtual display destroy MUST require 2-step ConfirmButton (first click arms confirm, no POST!)
+      srv.requests.length = 0;
+      const destroyBtn = page.locator('#vdListBox [data-vd-row="5"] button:has-text("销毁")');
+      await destroyBtn.click();
+      await page.waitForTimeout(150);
+      assert.equal(
+        srv.requests.filter((r) => r.path === '/api/admin/virtual-displays/remove').length,
+        0,
+        'first click on VD 销毁 must NOT immediately POST /remove'
+      );
+      assert.equal(
+        await page.locator('#vdListBox [data-vd-row="5"] button:has-text("确认销毁？")').isVisible(),
+        true,
+        'first click on VD 销毁 must arm ConfirmButton'
+      );
+    }
+    console.log('PASS [E2E 3/7]: Virtual display double-click inline rename & destroy confirmation');
 
     // =========================================================================
     // [4] Single-window share: highlight survival across 2s poll, privacy on close,
@@ -262,6 +279,11 @@ async function main() {
     assert.equal(gestureCheck.slotsRepeatHints, false, 'individual gesture-slot must NEVER repeat directional swipe hints');
 
     if (strictPostMigration) {
+      // Verify direct Admin one-click PiP buttons exist with aria-pressed and clean state
+      assert.equal(await page.locator('#btnPipDefaultWebScreen').isVisible(), true, 'WebScreenCard must render #btnPipDefaultWebScreen');
+      assert.equal(await page.locator('#btnPipWindow').isVisible(), true, 'WindowShareCard must render #btnPipWindow');
+      assert.equal(await page.locator('#btnPipDefaultWebScreen').getAttribute('aria-pressed'), 'false', '#btnPipDefaultWebScreen must expose aria-pressed');
+      assert.equal(await page.locator('#btnPipWindow').getAttribute('aria-pressed'), 'false', '#btnPipWindow must expose aria-pressed');
       // Verify previously-clobbered inputs (portIdleCloseInput, lockDelayInput) also survive 2s poll after blur!
       await page.locator('#portIdleCloseInput').fill('600');
       await page.locator('h1').click();
@@ -280,7 +302,33 @@ async function main() {
 
     assert.deepEqual(pageErrors, [], `unexpected pageerror: ${pageErrors.join('; ')}`);
     assert.deepEqual(consoleErrors, [], `unexpected console.error: ${consoleErrors.join('; ')}`);
-    console.log('PASS [E2E 7/7]: Mobile 390px viewport (0 overflow) & zero console/page errors');
+    console.log('PASS [E2E 7/8]: Mobile 390px viewport (0 overflow) & zero console/page errors');
+
+    // =========================================================================
+    // [8] Real-browser /view smoke test (desktop + mobile 390x844, a11y & #mobileKbdDock)
+    // =========================================================================
+    const viewPage = await context.newPage();
+    const viewPageErrors = [];
+    const viewConsoleErrors = [];
+    viewPage.on('pageerror', (e) => viewPageErrors.push(e.message));
+    viewPage.on('console', (m) => { if (m.type() === 'error') viewConsoleErrors.push(m.text()); });
+    await viewPage.setViewportSize({ width: 390, height: 844 });
+    await viewPage.goto(`${srv.url}/view`, { waitUntil: 'domcontentloaded' });
+    await viewPage.waitForSelector('#screenVideo', { state: 'attached' });
+    const viewA11y = await viewPage.evaluate(() => ({
+      zoomOutLabel: document.querySelector('#viewerZoomGroup button[aria-label="缩小"]') !== null,
+      zoomInLabel: document.querySelector('#viewerZoomGroup button[aria-label="放大"]') !== null,
+      pipPressed: document.getElementById('btnVideoPip')?.getAttribute('aria-pressed'),
+      hasMobileDock: document.getElementById('mobileKbdDock') !== null,
+    }));
+    assert.equal(viewA11y.zoomOutLabel, true, '/view zoom-out button must have aria-label');
+    assert.equal(viewA11y.zoomInLabel, true, '/view zoom-in button must have aria-label');
+    assert.equal(viewA11y.pipPressed, 'false', '/view PiP button must expose aria-pressed');
+    assert.equal(viewA11y.hasMobileDock, true, '/view must include #mobileKbdDock');
+    assert.deepEqual(viewPageErrors, [], `unexpected /view pageerror: ${viewPageErrors.join('; ')}`);
+    assert.deepEqual(viewConsoleErrors, [], `unexpected /view console.error: ${viewConsoleErrors.join('; ')}`);
+    await viewPage.close();
+    console.log('PASS [E2E 8/8]: Real Chromium /view mobile smoke test, a11y labels & zero errors');
   } finally {
     await browser.close();
     await srv.close();

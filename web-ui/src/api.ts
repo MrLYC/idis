@@ -11,12 +11,12 @@ export async function api<T = Record<string, unknown>>(
 ): Promise<ApiResult<T>> {
   try {
     const res = await fetch(url, {
+      ...opts,
       credentials: 'same-origin',
       headers: {
         'Content-Type': 'application/json',
         ...(opts.headers || {}),
       },
-      ...opts,
     });
     const data = await res.json().catch(() => ({}));
     return { ok: res.ok, status: res.status, networkError: false, data };

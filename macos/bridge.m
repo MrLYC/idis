@@ -901,6 +901,7 @@ static CVPixelBufferRef id_pixel_buffer_from_cgimage(CGImageRef image, uint32_t 
 @property (nonatomic, assign) double lastWindowScaleFactor;
 @property (nonatomic, assign) uint64_t windowFreezeStartNs;
 @property (nonatomic, assign) uint64_t lastWindowReconfigNs;
+@property (nonatomic, assign) BOOL windowScaleRebuildPending;
 @property (nonatomic, assign) CGRect lastWindowContentRect;
 @property (nonatomic, assign) uint32_t windowMissingChecks;
 @property (nonatomic, strong) dispatch_source_t windowResizeTimer;
@@ -1184,6 +1185,62 @@ static double id_window_backing_scale(CGRect winBounds) {
     return scale;
 }
 
+static double id_window_effective_scale(double observedScale, CGRect winBounds) {
+    double scale = observedScale >= 0.75 ? observedScale : id_window_backing_scale(winBounds);
+    if (scale < 1.0) scale = 1.0;
+    if (scale > 2.0) scale = 2.0;
+    return scale;
+}
+
+static void id_compute_window_capture_pixels(
+    uint32_t *outW,
+    uint32_t *outH,
+    uint32_t logicalW,
+    uint32_t logicalH,
+    double scale,
+    uint32_t maxPixelEdge
+) {
+    uint32_t lw = logicalW >= 64 ? (logicalW & ~1u) : 640u;
+    uint32_t lh = logicalH >= 64 ? (logicalH & ~1u) : 480u;
+    if (scale < 1.0) scale = 1.0;
+    if (scale > 2.0) scale = 2.0;
+    uint32_t targetW = MAX(128u, ((uint32_t)llround((double)lw * scale)) & ~1u);
+    uint32_t targetH = MAX(96u, ((uint32_t)llround((double)lh * scale)) & ~1u);
+    clamp_encoded_dimensions(&targetW, &targetH, maxPixelEdge);
+    if (outW) *outW = targetW;
+    if (outH) *outH = targetH;
+}
+
+static void id_configure_sc_capture_resolution(
+    id cfg,
+    BOOL isSingleWindow,
+    uint32_t cfgW,
+    uint32_t cfgH,
+    CGRect scFrame
+) {
+    if (!cfg || ![cfg respondsToSelector:NSSelectorFromString(@"setCaptureResolution:")]) {
+        return;
+    }
+    if (!isSingleWindow) {
+        // Displays: SCCaptureResolutionBest (1) preserves crisp Retina capture.
+        [cfg setValue:@(1) forKey:@"captureResolution"];
+        return;
+    }
+    // Single windows: match captureResolution to the requested pixel scale so macOS 14+
+    // ScreenCaptureKit never mismatches a 2x Best backing render against a 1x CVPixelBuffer
+    // (or vice versa), which otherwise clips/pads the window into the top-left 1/4 quadrant.
+    if (scFrame.size.width >= 64.0 && scFrame.size.height >= 64.0) {
+        uint32_t logW = (uint32_t)llround(scFrame.size.width);
+        uint32_t logH = (uint32_t)llround(scFrame.size.height);
+        if (cfgW <= logW + 2 && cfgH <= logH + 2) {
+            // SCCaptureResolutionNominal (2) = 1x logical backing.
+            [cfg setValue:@(2) forKey:@"captureResolution"];
+            return;
+        }
+    }
+    [cfg setValue:@(1) forKey:@"captureResolution"];
+}
+
 - (void)computeCapturePixelWidth:(uint32_t *)outW
                           height:(uint32_t *)outH
                     logicalWidth:(uint32_t)logicalW
@@ -1203,16 +1260,8 @@ static double id_window_backing_scale(CGRect winBounds) {
         // Use observed SCStreamFrameInfoScaleFactor or the display's actual Retina backing scale
         // (capped by maxPixelEdge) so Retina windows render crisp text even at web_hidpi=1 while
         // 1x external-display windows never waste 4x pixels at web_hidpi=2.
-        double scale = self.lastWindowScaleFactor >= 0.75
-            ? self.lastWindowScaleFactor
-            : id_window_backing_scale(winBounds);
-        if (scale < 1.0) scale = 1.0;
-        if (scale > 2.0) scale = 2.0;
-        uint32_t targetW = MAX(128u, ((uint32_t)llround((double)lw * scale)) & ~1u);
-        uint32_t targetH = MAX(96u, ((uint32_t)llround((double)lh * scale)) & ~1u);
-        clamp_encoded_dimensions(&targetW, &targetH, self.maxPixelEdge);
-        if (outW) *outW = targetW;
-        if (outH) *outH = targetH;
+        double scale = id_window_effective_scale(self.lastWindowScaleFactor, winBounds);
+        id_compute_window_capture_pixels(outW, outH, lw, lh, scale, self.maxPixelEdge);
         return;
     }
 
@@ -2017,7 +2066,14 @@ static double id_window_backing_scale(CGRect winBounds) {
 
                     uint32_t cfgW = w;
                     uint32_t cfgH = h;
-                    fit_capture_to_sc_frame(&cfgW, &cfgH, scFrame, self.hiDPI, self.maxPixelEdge);
+                    if (isSingleWindow) {
+                        double winScale = id_window_effective_scale(self.lastWindowScaleFactor, scFrame);
+                        uint32_t lw = scFrame.size.width >= 64.0 ? (((uint32_t)llround(scFrame.size.width)) & ~1u) : self.lastWindowLogW;
+                        uint32_t lh = scFrame.size.height >= 64.0 ? (((uint32_t)llround(scFrame.size.height)) & ~1u) : self.lastWindowLogH;
+                        id_compute_window_capture_pixels(&cfgW, &cfgH, lw, lh, winScale, self.maxPixelEdge);
+                    } else {
+                        fit_capture_to_sc_frame(&cfgW, &cfgH, scFrame, self.hiDPI, self.maxPixelEdge);
+                    }
 
                     SCStreamConfiguration *cfg = [SCStreamConfiguration new];
                     cfg.width = cfgW;
@@ -2026,10 +2082,8 @@ static double id_window_backing_scale(CGRect winBounds) {
                     BOOL wantCursor = atomic_load_explicit(&self->_atomicShowCursor, memory_order_acquire);
                     cfg.showsCursor = wantCursor;
                     if (tier == 0) {
-                        // Tier 0: native NV12 + Retina best resolution (62.5% less bandwidth on Apple Silicon).
-                        if ([cfg respondsToSelector:NSSelectorFromString(@"setCaptureResolution:")]) {
-                            [cfg setValue:@(1) forKey:@"captureResolution"];
-                        }
+                        // Tier 0: native NV12 + matched backing resolution (62.5% less bandwidth on Apple Silicon).
+                        id_configure_sc_capture_resolution(cfg, isSingleWindow, cfgW, cfgH, scFrame);
                         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
                         cfg.colorSpaceName = kCGColorSpaceSRGB;
                         cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
@@ -2069,6 +2123,7 @@ static double id_window_backing_scale(CGRect winBounds) {
                                 atomic_store_explicit(&self->_loggedFirstPb, NO, memory_order_release);
                                 atomic_store_explicit(&self->_nullPbLogCount, 0, memory_order_release);
                                 atomic_store_explicit(&self->_windowResizePending, NO, memory_order_release);
+                                self.windowScaleRebuildPending = NO;
                                 ok = YES;
                             } else if (!startErr) {
                                 // Controller stopped, timed out, or superseded mid-start: tear down orphan immediately.
@@ -2360,7 +2415,7 @@ static double id_window_backing_scale(CGRect winBounds) {
     }
 }
 
-- (void)applyWindowResizeWidth:(uint32_t)nextW height:(uint32_t)nextH {
+- (void)applyWindowResizeWidth:(uint32_t)nextW height:(uint32_t)nextH forceRebuild:(BOOL)forceRebuild {
     if (nextW < 128 || nextH < 96) return;
     __weak IDCaptureController *weakSelf = self;
     dispatch_async(self.lifecycleQueue, ^{
@@ -2373,56 +2428,68 @@ static double id_window_backing_scale(CGRect winBounds) {
                 return;
             }
             BOOL updatedInPlace = NO;
-            if (@available(macOS 12.3, *)) {
-                uint32_t curTier = atomic_load_explicit(&strongSelf->_captureTier, memory_order_acquire);
-                if (strongSelf.scStream && curTier < 2) {
-                    uint32_t effFps = strongSelf.fps > 0 ? strongSelf.fps : 30;
-                    SCStreamConfiguration *cfg = [SCStreamConfiguration new];
-                    cfg.width = nextW;
-                    cfg.height = nextH;
-                    cfg.scalesToFit = YES;
-                    if (curTier == 0) {
-                        if ([cfg respondsToSelector:NSSelectorFromString(@"setCaptureResolution:")]) {
-                            [cfg setValue:@(1) forKey:@"captureResolution"];
+            // When the window's backing scale changed (e.g. moved between 2x Retina and 1x external
+            // display), always rebuild SCContentFilter + SCStream instead of calling in-place
+            // `updateConfiguration:`: macOS SCK otherwise clips/pads content into the top-left 1/4
+            // quadrant and can corrupt Metal-backed windows (such as iTerm2).
+            if (!forceRebuild) {
+                if (@available(macOS 12.3, *)) {
+                    uint32_t curTier = atomic_load_explicit(&strongSelf->_captureTier, memory_order_acquire);
+                    if (strongSelf.scStream && curTier < 2) {
+                        os_unfair_lock_lock(&strongSelf->_boundsLock);
+                        CGRect cachedScFrame = strongSelf->_scDisplayFrame;
+                        os_unfair_lock_unlock(&strongSelf->_boundsLock);
+                        if (cachedScFrame.size.width < 64.0 || cachedScFrame.size.height < 64.0) {
+                            cachedScFrame = CGRectMake(0, 0, strongSelf.lastWindowLogW, strongSelf.lastWindowLogH);
                         }
-                        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-                        cfg.colorSpaceName = kCGColorSpaceSRGB;
-                        cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
-                    } else {
-                        cfg.pixelFormat = kCVPixelFormatType_32BGRA;
-                    }
-                    cfg.minimumFrameInterval = id_sc_min_frame_interval(effFps);
-                    cfg.queueDepth = 4;
-                    cfg.showsCursor = atomic_load_explicit(&strongSelf->_atomicShowCursor, memory_order_acquire);
+                        uint32_t effFps = strongSelf.fps > 0 ? strongSelf.fps : 30;
+                        SCStreamConfiguration *cfg = [SCStreamConfiguration new];
+                        cfg.width = nextW;
+                        cfg.height = nextH;
+                        cfg.scalesToFit = YES;
+                        if (curTier == 0) {
+                            id_configure_sc_capture_resolution(cfg, YES, nextW, nextH, cachedScFrame);
+                            cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+                            cfg.colorSpaceName = kCGColorSpaceSRGB;
+                            cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+                        } else {
+                            cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+                        }
+                        cfg.minimumFrameInterval = id_sc_min_frame_interval(effFps);
+                        cfg.queueDepth = 4;
+                        cfg.showsCursor = atomic_load_explicit(&strongSelf->_atomicShowCursor, memory_order_acquire);
 
-                    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-                    __block NSError *updErr = nil;
-                    [strongSelf.scStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable error) {
-                        updErr = error;
-                        dispatch_semaphore_signal(sem);
-                    }];
-                    long waitRes = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)));
-                    if (waitRes == 0 && !updErr
-                        && !atomic_load_explicit(&strongSelf->_stopped, memory_order_acquire)) {
-                        __block BOOL encOk = NO;
-                        dispatch_sync(strongSelf.queue, ^{
-                            if (atomic_load_explicit(&strongSelf->_stopped, memory_order_acquire)) return;
-                            encOk = [strongSelf createEncoderWidth:nextW height:nextH];
-                            strongSelf.windowFreezeStartNs = 0;
-                            strongSelf.lastWindowReconfigNs = id_monotonic_ns();
-                            atomic_store_explicit(&strongSelf->_windowResizePending, NO, memory_order_release);
-                            atomic_store_explicit(&strongSelf->_forceNextKeyframe, YES, memory_order_release);
-                        });
-                        if (encOk) {
-                            updatedInPlace = YES;
-                            id_diag_log("sc_window_resize_applied", @"mode=updateConfiguration windowID=%u pix=%ux%u", strongSelf.windowID, nextW, nextH);
+                        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                        __block NSError *updErr = nil;
+                        [strongSelf.scStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable error) {
+                            updErr = error;
+                            dispatch_semaphore_signal(sem);
+                        }];
+                        long waitRes = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)));
+                        if (waitRes == 0 && !updErr
+                            && !atomic_load_explicit(&strongSelf->_stopped, memory_order_acquire)) {
+                            __block BOOL encOk = NO;
+                            dispatch_sync(strongSelf.queue, ^{
+                                if (atomic_load_explicit(&strongSelf->_stopped, memory_order_acquire)) return;
+                                encOk = [strongSelf createEncoderWidth:nextW height:nextH];
+                                strongSelf.windowFreezeStartNs = 0;
+                                strongSelf.lastWindowReconfigNs = id_monotonic_ns();
+                                strongSelf.windowScaleRebuildPending = NO;
+                                atomic_store_explicit(&strongSelf->_windowResizePending, NO, memory_order_release);
+                                atomic_store_explicit(&strongSelf->_forceNextKeyframe, YES, memory_order_release);
+                            });
+                            if (encOk) {
+                                updatedInPlace = YES;
+                                id_diag_log("sc_window_resize_applied", @"mode=updateConfiguration windowID=%u pix=%ux%u", strongSelf.windowID, nextW, nextH);
+                            }
+                        } else {
+                            id_diag_log("sc_window_resize_upd_err", @"windowID=%u waitRes=%ld err=%@", strongSelf.windowID, waitRes, updErr ? updErr.localizedDescription : @"<nil>");
                         }
-                    } else {
-                        id_diag_log("sc_window_resize_upd_err", @"windowID=%u waitRes=%ld err=%@", strongSelf.windowID, waitRes, updErr ? updErr.localizedDescription : @"<nil>");
                     }
                 }
             }
             if (!updatedInPlace) {
+                id_diag_log("sc_window_resize_rebuild", @"windowID=%u forceRebuild=%d pix=%ux%u", strongSelf.windowID, forceRebuild ? 1 : 0, nextW, nextH);
                 atomic_store_explicit(&strongSelf->_captureTier, 0, memory_order_release);
                 [strongSelf scheduleCaptureRestartAfterMs:0 targetW:nextW targetH:nextH attempt:0];
             }
@@ -2745,6 +2812,12 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
                         self.lastWindowLogH = liveH;
                         self.requestedLogicalW = liveW;
                         self.requestedLogicalH = liveH;
+                        if (scaleChanged) {
+                            self.windowScaleRebuildPending = YES;
+                        }
+                        os_unfair_lock_lock(&self->_boundsLock);
+                        self->_scDisplayFrame = liveWinBounds;
+                        os_unfair_lock_unlock(&self->_boundsLock);
                         uint64_t nowNs = id_monotonic_ns();
                         if (self.windowFreezeStartNs == 0) {
                             self.windowFreezeStartNs = nowNs;
@@ -2764,16 +2837,19 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
                                                     height:&nextH
                                               logicalWidth:self.lastWindowLogW
                                              logicalHeight:self.lastWindowLogH];
+                            BOOL needRebuild = self.windowScaleRebuildPending;
+                            self.windowScaleRebuildPending = NO;
                             self.windowFreezeStartNs = 0;
                             self.lastWindowReconfigNs = nowNs;
-                            id_diag_log("sc_window_resize_max_freeze", @"windowID=%u log=%ux%u -> pix=%ux%u", self.windowID, self.lastWindowLogW, self.lastWindowLogH, nextW, nextH);
-                            [self applyWindowResizeWidth:nextW height:nextH];
+                            id_diag_log("sc_window_resize_max_freeze", @"windowID=%u log=%ux%u -> pix=%ux%u rebuild=%d", self.windowID, self.lastWindowLogW, self.lastWindowLogH, nextW, nextH, needRebuild ? 1 : 0);
+                            [self applyWindowResizeWidth:nextW height:nextH forceRebuild:needRebuild];
                             return;
                         }
+                        int64_t settleMs = self.windowScaleRebuildPending ? 400LL : 200LL;
                         dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.queue);
                         dispatch_source_set_timer(
                             timer,
-                            dispatch_time(DISPATCH_TIME_NOW, 200LL * NSEC_PER_MSEC),
+                            dispatch_time(DISPATCH_TIME_NOW, settleMs * NSEC_PER_MSEC),
                             DISPATCH_TIME_FOREVER,
                             20LL * NSEC_PER_MSEC
                         );
@@ -2795,8 +2871,10 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
                                                           height:&nextH
                                                     logicalWidth:strongSelf.lastWindowLogW
                                                    logicalHeight:strongSelf.lastWindowLogH];
-                            id_diag_log("sc_window_resize_settle", @"windowID=%u log=%ux%u -> pix=%ux%u", strongSelf.windowID, strongSelf.lastWindowLogW, strongSelf.lastWindowLogH, nextW, nextH);
-                            [strongSelf applyWindowResizeWidth:nextW height:nextH];
+                            BOOL needRebuild = strongSelf.windowScaleRebuildPending;
+                            strongSelf.windowScaleRebuildPending = NO;
+                            id_diag_log("sc_window_resize_settle", @"windowID=%u log=%ux%u -> pix=%ux%u rebuild=%d", strongSelf.windowID, strongSelf.lastWindowLogW, strongSelf.lastWindowLogH, nextW, nextH, needRebuild ? 1 : 0);
+                            [strongSelf applyWindowResizeWidth:nextW height:nextH forceRebuild:needRebuild];
                         });
                         dispatch_resume(timer);
                         self.windowResizeTimer = timer;
@@ -2905,31 +2983,42 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
             scContentScale,
             self.hiDPI
         );
-        // Detect ScreenCaptureKit right/bottom black padding: when the CVPixelBuffer is larger
-        // than the display's actual rendered backing pixels (`scFrame * scScaleFactor`),
-        // restart the stream at the exact non-black content size.
-        uint32_t effLogW = bounds.size.width >= 320.0
+        // Detect ScreenCaptureKit right/bottom black padding or 1/4 quadrant scale mismatch:
+        // when the CVPixelBuffer diverges from the actual rendered backing pixels (`scFrame * scScaleFactor`),
+        // restart the stream at the exact backing pixel size (rebuilding SCContentFilter + SCStream).
+        uint32_t effLogW = (self.windowID == 0 && bounds.size.width >= 320.0)
             ? (uint32_t)llround(bounds.size.width)
             : (uint32_t)llround(scFrame.size.width);
-        uint32_t effLogH = bounds.size.height >= 240.0
+        uint32_t effLogH = (self.windowID == 0 && bounds.size.height >= 240.0)
             ? (uint32_t)llround(bounds.size.height)
             : (uint32_t)llround(scFrame.size.height);
-        if (self.windowID == 0 && firstPb && effLogW >= 320 && effLogH >= 240 && scScaleFactor >= 0.5) {
+        uint32_t minHealLogW = self.windowID != 0 ? 64u : 320u;
+        uint32_t minHealLogH = self.windowID != 0 ? 64u : 240u;
+        uint32_t minHealPixW = self.windowID != 0 ? 128u : 320u;
+        uint32_t minHealPixH = self.windowID != 0 ? 96u : 240u;
+        if (firstPb && effLogW >= minHealLogW && effLogH >= minHealLogH && scScaleFactor >= 0.5) {
             uint32_t realPixW = ((uint32_t)llround((double)effLogW * scScaleFactor)) & ~1u;
             uint32_t realPixH = ((uint32_t)llround((double)effLogH * scScaleFactor)) & ~1u;
-            if (realPixW >= 320 && realPixH >= 240 && (pbW > realPixW + 8 || pbH > realPixH + 8)) {
-                uint32_t healW = realPixW;
-                uint32_t healH = realPixH;
-                clamp_encoded_dimensions(&healW, &healH, self.maxPixelEdge);
-                if (healW != pbW || healH != pbH) {
-                    uint64_t nowNs = id_monotonic_ns();
-                    uint64_t prevHeal = atomic_load_explicit(&_lastScaleHealNs, memory_order_relaxed);
-                    if (nowNs - prevHeal > 3000000000ULL
-                        && atomic_compare_exchange_strong_explicit(&_lastScaleHealNs, &prevHeal, nowNs, memory_order_acq_rel, memory_order_relaxed)) {
-                        id_diag_log("sc_padding_heal", @"displayID=%u pb=%ux%u realPix=%ux%u -> heal=%ux%u", self.displayID, pbW, pbH, realPixW, realPixH, healW, healH);
-                        [self scheduleCaptureRestartAfterMs:80 targetW:healW targetH:healH attempt:0];
-                        return;
+            uint32_t healW = MAX(minHealPixW, realPixW);
+            uint32_t healH = MAX(minHealPixH, realPixH);
+            clamp_encoded_dimensions(&healW, &healH, self.maxPixelEdge);
+            BOOL needsHeal = (self.windowID != 0)
+                ? (realPixW >= minHealPixW && realPixH >= minHealPixH
+                    && (pbW > healW + 8 || pbH > healH + 8 || pbW + 8 < healW || pbH + 8 < healH))
+                : (realPixW >= minHealPixW && realPixH >= minHealPixH
+                    && (pbW > realPixW + 8 || pbH > realPixH + 8));
+            if (needsHeal && (healW != pbW || healH != pbH)) {
+                uint64_t nowNs = id_monotonic_ns();
+                uint64_t prevHeal = atomic_load_explicit(&_lastScaleHealNs, memory_order_relaxed);
+                if (nowNs - prevHeal > 3000000000ULL
+                    && atomic_compare_exchange_strong_explicit(&_lastScaleHealNs, &prevHeal, nowNs, memory_order_acq_rel, memory_order_relaxed)) {
+                    if (self.windowID != 0) {
+                        double clampedSf = scScaleFactor > 2.0 ? 2.0 : (scScaleFactor < 1.0 ? 1.0 : scScaleFactor);
+                        self.lastWindowScaleFactor = clampedSf;
                     }
+                    id_diag_log("sc_padding_heal", @"displayID=%u windowID=%u pb=%ux%u realPix=%ux%u scale=%.2f -> heal=%ux%u", self.displayID, self.windowID, pbW, pbH, realPixW, realPixH, scScaleFactor, healW, healH);
+                    [self scheduleCaptureRestartAfterMs:80 targetW:healW targetH:healH attempt:0];
+                    return;
                 }
             }
         }
@@ -2965,7 +3054,9 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
             }
         }
     }
-    if (pbW >= 320 && pbH >= 240 && (pbW != self.encWidth || pbH != self.encHeight || !self.vtSession)) {
+    uint32_t encMinW = self.windowID != 0 ? 128u : 320u;
+    uint32_t encMinH = self.windowID != 0 ? 96u : 240u;
+    if (pbW >= encMinW && pbH >= encMinH && (pbW != self.encWidth || pbH != self.encHeight || !self.vtSession)) {
         if (![self createEncoderWidth:pbW height:pbH]) {
             [self scheduleCaptureRestartAfterMs:1000 targetW:pbW targetH:pbH attempt:1];
             return;
@@ -3256,16 +3347,21 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
                 os_unfair_lock_unlock(&self->_boundsLock);
                 uint32_t cfgW = newPixW;
                 uint32_t cfgH = newPixH;
-                fit_capture_to_sc_frame(&cfgW, &cfgH, cachedScFrame, self.hiDPI, effMaxEdge);
+                if (self.windowID != 0) {
+                    double winScale = id_window_effective_scale(self.lastWindowScaleFactor, cachedScFrame);
+                    uint32_t lw = cachedScFrame.size.width >= 64.0 ? (((uint32_t)llround(cachedScFrame.size.width)) & ~1u) : self.lastWindowLogW;
+                    uint32_t lh = cachedScFrame.size.height >= 64.0 ? (((uint32_t)llround(cachedScFrame.size.height)) & ~1u) : self.lastWindowLogH;
+                    id_compute_window_capture_pixels(&cfgW, &cfgH, lw, lh, winScale, effMaxEdge);
+                } else {
+                    fit_capture_to_sc_frame(&cfgW, &cfgH, cachedScFrame, self.hiDPI, effMaxEdge);
+                }
 
                 SCStreamConfiguration *cfg = [SCStreamConfiguration new];
                 cfg.width = cfgW;
                 cfg.height = cfgH;
                 cfg.scalesToFit = YES;
                 if (curTier == 0) {
-                    if ([cfg respondsToSelector:NSSelectorFromString(@"setCaptureResolution:")]) {
-                        [cfg setValue:@(1) forKey:@"captureResolution"];
-                    }
+                    id_configure_sc_capture_resolution(cfg, self.windowID != 0, cfgW, cfgH, cachedScFrame);
                     cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
                     cfg.colorSpaceName = kCGColorSpaceSRGB;
                     cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;

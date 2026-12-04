@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { api, apiPost } from '../api';
+import { PipToggleButton } from '../components/PipToggleButton';
 import { useToast } from '../components/Toast';
 import type { AdminState, ShareableWindowInfo } from '../types';
 import { formatWindowOptionLabel, openScreenPreviewPopup, truncateGraphemeSafe } from '../utils/format';
@@ -202,14 +203,25 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
             />
             同步本地预览窗
           </label>
+          <PipToggleButton
+            id="btnPipWindow"
+            screenId={selWin ? `window:${selWin.id}` : '__none__'}
+            title={selWin ? formatWindowOptionLabel(selWin) : '所选窗口'}
+            variant="secondary"
+            disabled={!selWin}
+            onStatus={(text, kind) => {
+              setMsg({ text, kind: kind === 'info' ? '' : kind });
+              if (kind === 'warn' || kind === 'err') showToast(text, kind);
+            }}
+          />
           <button
             type="button"
-            class="primary"
             id="btnBrowseWindow"
             disabled={!selWin}
+            title="打开可缩放/全屏的预览观看页（画中画为系统纯视频浮窗）"
             onClick={() => void browseSelected()}
           >
-            小窗浏览
+            预览窗
           </button>
           <button
             type="button"

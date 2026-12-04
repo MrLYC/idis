@@ -148,6 +148,8 @@ pub struct WebViewerSnapshot {
     pub screen_label: String,
     pub can_control: bool,
     pub is_preview_only: bool,
+    /// Admin console's own one-click Video PiP stream (never a push target).
+    pub is_admin_pip: bool,
 }
 
 /// Serializable snapshot of the Web extended-screen mode and active stream source.

@@ -430,6 +430,9 @@ pub(super) struct WebSubscriberEntry {
     pub(super) label: Option<String>,
     pub(super) is_admin: bool,
     pub(super) is_preview_only: bool,
+    /// Admin console's own one-click Video PiP stream (`/api/admin/screens/ws`): hidden from the
+    /// Admin viewer list / push targets so pushing a window never hijacks the admin's own PiP.
+    pub(super) is_admin_pip: bool,
     pub(super) target_screen: Option<String>,
     pub(super) screen_epoch: Arc<AtomicU64>,
     pub(super) connected_at: Instant,

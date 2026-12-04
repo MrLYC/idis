@@ -159,11 +159,16 @@ struct ViewerListenerRuntime {
 struct PreviewTicket {
     screen_id: Option<String>,
     created_at: Instant,
+    /// Admin session cookie that minted this ticket (`None` for loopback passwordless admin).
+    admin_tag: Option<String>,
 }
 
 struct PreviewSession {
     screen_id: Option<String>,
     created_at: u64,
+    /// Parent admin session: the preview stays valid only while this admin session is alive,
+    /// so Admin logout (or admin session expiry) immediately revokes every popup it opened.
+    admin_tag: Option<String>,
 }
 
 struct WebState {
@@ -397,7 +402,11 @@ impl WebState {
         });
     }
 
-    pub(super) fn create_preview_ticket(&self, screen_id: Option<String>) -> String {
+    pub(super) fn create_preview_ticket(
+        &self,
+        screen_id: Option<String>,
+        admin_tag: Option<String>,
+    ) -> String {
         let ticket = generate_random_hex(24);
         let mut map = self.preview_tickets.lock().unwrap();
         map.retain(|_, v| v.created_at.elapsed() < Duration::from_secs(60));
@@ -417,6 +426,7 @@ impl WebState {
             PreviewTicket {
                 screen_id,
                 created_at: Instant::now(),
+                admin_tag,
             },
         );
         ticket
@@ -449,6 +459,7 @@ impl WebState {
             PreviewSession {
                 screen_id: entry.screen_id.clone(),
                 created_at: now,
+                admin_tag: entry.admin_tag.clone(),
             },
         );
         Some((sid, entry.screen_id))
@@ -460,9 +471,39 @@ impl WebState {
         let tok = token?;
         let now = unix_now_secs();
         let ttl = SESSION_TTL.as_secs();
+        let (screen_id, admin_tag) = {
+            let mut map = self.preview_sessions.lock().unwrap();
+            map.retain(|_, s| now.saturating_sub(s.created_at) < ttl);
+            let s = map.get(tok)?;
+            (s.screen_id.clone(), s.admin_tag.clone())
+        };
+        // Never hold `preview_sessions` while locking `admin_sessions` (no nested lock order).
+        if let Some(ref parent) = admin_tag {
+            if !self.verify_admin_cookie(Some(parent)) {
+                self.preview_sessions.lock().unwrap().remove(tok);
+                return None;
+            }
+        }
+        Some(screen_id)
+    }
+
+    /// Revoke every preview session minted by `admin_tag` and return their preview cookies so the
+    /// caller can kick the matching live WebSocket streams (Admin logout must end all popups).
+    pub(super) fn revoke_preview_sessions_for_admin(&self, admin_tag: &str) -> Vec<String> {
+        self.preview_tickets
+            .lock()
+            .unwrap()
+            .retain(|_, t| t.admin_tag.as_deref() != Some(admin_tag));
         let mut map = self.preview_sessions.lock().unwrap();
-        map.retain(|_, s| now.saturating_sub(s.created_at) < ttl);
-        map.get(tok).map(|s| s.screen_id.clone())
+        let revoked: Vec<String> = map
+            .iter()
+            .filter(|(_, s)| s.admin_tag.as_deref() == Some(admin_tag))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &revoked {
+            map.remove(k);
+        }
+        revoked
     }
 
     /// Persist an admin screen reassignment onto the backing preview cookie so browser reloads or

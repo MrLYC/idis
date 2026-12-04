@@ -776,7 +776,11 @@ impl SessionRegistry {
                                     if frame.is_keyframe {
                                         if let Ok(mut cf) = custom_last_f_v.lock() {
                                             let cur_fps = video_v.lock().map(|v| v.fps.max(1)).unwrap_or(30);
-                                            cf.insert(my_ipad_screen_id_v.clone(), (cur_fps, frame.clone()));
+                                            let ep = web_source_epoch_v.load(Ordering::Acquire);
+                                            cf.insert(
+                                                my_ipad_screen_id_v.clone(),
+                                                (ep, cur_fps, frame.clone()),
+                                            );
                                         }
                                     }
                                     send_frame_to_web_subscribers_for_target(
@@ -2289,7 +2293,7 @@ impl SessionRegistry {
             GestureAction::CloseWebSharing => {
                 let prev_viewers = self.active_web_viewers();
                 let was_open = self.trigger_close_web_sharing();
-                self.kick_all_web_viewers();
+                self.kick_external_web_viewers();
                 info!(
                     "[{key}] Gesture CloseWebSharing -> was_open={was_open}, disconnected_viewers={prev_viewers}"
                 );

@@ -956,6 +956,9 @@ impl SessionRegistry {
             let Some(entry) = subs.iter().find(|s| s.id == viewer_id) else {
                 return Err(anyhow!("网页观众 #{viewer_id} 不存在或已断开"));
             };
+            if entry.is_admin_pip {
+                return Err(anyhow!("管理端画中画不支持授予主控权"));
+            }
             if entry.is_preview_only {
                 return Err(anyhow!("预览窗口不支持授予主控权"));
             }
@@ -1401,6 +1404,9 @@ impl SessionRegistry {
         let (found, prev_target, waker, revoked_ctrl) = {
             let mut subs = self.web_subscribers.lock().unwrap();
             if let Some(entry) = subs.iter_mut().find(|s| s.id == viewer_id) {
+                if entry.is_admin_pip {
+                    return Err(anyhow!("管理端画中画不支持切换目标屏幕"));
+                }
                 let prev = entry.target_screen.clone();
                 if prev == target {
                     return Ok(target);
@@ -1465,10 +1471,13 @@ impl SessionRegistry {
         if self.is_host_lock_paused_web() || self.is_web_lock_disconnect_blocking() {
             return None;
         }
+        let cur_epoch = self.web_source_epoch();
         self.custom_web_last_frames
             .lock()
             .ok()
             .and_then(|g| g.get(screen_id).cloned())
+            .filter(|(ep, _, _)| *ep == cur_epoch)
+            .map(|(_, fps, frame)| (fps, frame))
     }
 
     pub(super) fn on_standalone_virtual_display_removed(&self, vd_id: u64) {
@@ -1626,6 +1635,71 @@ impl SessionRegistry {
         };
         self.stop_standalone_web_capture_if_no_viewers();
         removed
+    }
+
+    pub fn kick_external_web_viewers_with_fingerprints(&self) -> Vec<String> {
+        let fps = {
+            let mut subs = self.web_subscribers.lock().unwrap();
+            let mut out = Vec::new();
+            let mut kept = Vec::with_capacity(subs.len());
+            for s in subs.drain(..) {
+                if s.is_admin_pip {
+                    kept.push(s);
+                } else {
+                    if let Some(fp) = s.fingerprint {
+                        out.push(fp);
+                    }
+                    s.tx.close();
+                    if let Some(f) = s.unblock_io {
+                        f();
+                    }
+                }
+            }
+            *subs = kept;
+            out
+        };
+        self.stop_standalone_web_capture_if_no_viewers();
+        fps
+    }
+
+    pub fn kick_external_web_viewers(&self) -> usize {
+        let count = {
+            let mut subs = self.web_subscribers.lock().unwrap();
+            let mut n = 0usize;
+            let mut kept = Vec::with_capacity(subs.len());
+            for s in subs.drain(..) {
+                if s.is_admin_pip {
+                    kept.push(s);
+                } else {
+                    n += 1;
+                    s.kick();
+                }
+            }
+            *subs = kept;
+            n
+        };
+        self.stop_standalone_web_capture_if_no_viewers();
+        count
+    }
+
+    pub fn kick_regular_web_viewers(&self) -> usize {
+        let count = {
+            let mut subs = self.web_subscribers.lock().unwrap();
+            let mut n = 0usize;
+            let mut kept = Vec::with_capacity(subs.len());
+            for s in subs.drain(..) {
+                if s.is_preview_only || s.is_admin_pip {
+                    kept.push(s);
+                } else {
+                    n += 1;
+                    s.kick();
+                }
+            }
+            *subs = kept;
+            n
+        };
+        self.stop_standalone_web_capture_if_no_viewers();
+        count
     }
 
     pub fn kick_all_web_viewers_with_fingerprints(&self) -> Vec<String> {
@@ -1916,6 +1990,7 @@ impl SessionRegistry {
         let subs_v = self.web_subscribers.clone();
         let custom_caps_v = self.custom_web_captures.clone();
         let custom_last_v = self.custom_web_last_frames.clone();
+        let web_source_epoch_v = self.web_source_epoch.clone();
         let size_v = actual_size.clone();
         let host_lock_paused_web_v = self.host_lock_paused_web.clone();
         let web_lock_disconnecting_v = self.web_lock_disconnecting.clone();
@@ -1990,7 +2065,8 @@ impl SessionRegistry {
                         }
                         if frame.is_keyframe {
                             if let Ok(mut lf) = custom_last_v.lock() {
-                                lf.insert(screen_id_v.clone(), (fps, frame.clone()));
+                                let ep = web_source_epoch_v.load(Ordering::Acquire);
+                                lf.insert(screen_id_v.clone(), (ep, fps, frame.clone()));
                             }
                         }
                         send_frame_to_web_subscribers_for_target(&subs_v, &screen_id_v, frame);
@@ -2665,6 +2741,43 @@ impl SessionRegistry {
         self.subscribe_web_stream_with_identity(peer, session_tag, None, None, false)
     }
 
+    /// Start any missing on-demand custom captures for pinned Web viewers (e.g. viewers that joined
+    /// while host lock paused Web transmission and must resume cleanly upon unlock).
+    pub(super) fn resume_custom_web_captures_if_needed(&self) {
+        let can_capture_while_locked =
+            !cfg!(target_os = "windows") || self.backend.capabilities().secure_desktop_capture;
+        if self.is_host_lock_paused_web()
+            || self.is_web_lock_disconnect_blocking()
+            || self.is_low_power()
+            || (self.is_host_screen_locked()
+                && (self.lock_action_web() != crate::config::LockAction::Keep
+                    || !can_capture_while_locked))
+        {
+            return;
+        }
+        let missing: Vec<String> = {
+            let custom = self.custom_web_captures.lock().unwrap();
+            let subs = self.web_subscribers.lock().unwrap();
+            let max_web = self.max_web_viewers();
+            let mut needed = std::collections::HashSet::new();
+            for s in subs.iter() {
+                if s.is_preview_only || max_web > 0 {
+                    if let Some(ref tid) = s.target_screen {
+                        if !tid.starts_with("ipad:") && !custom.contains_key(tid) {
+                            needed.insert(tid.clone());
+                        }
+                    }
+                }
+            }
+            needed.into_iter().collect()
+        };
+        for tid in missing {
+            if let Err(e) = self.ensure_custom_web_capture(&tid) {
+                warn!("Failed to resume custom Web capture for '{tid}' after unlock: {e:#}");
+            }
+        }
+    }
+
     pub fn subscribe_web_stream_with_identity(
         &self,
         peer: String,
@@ -2681,6 +2794,7 @@ impl SessionRegistry {
             is_admin,
             None,
             false,
+            false,
         )
     }
 
@@ -2694,6 +2808,7 @@ impl SessionRegistry {
         is_admin: bool,
         raw_target_screen: Option<&str>,
         is_preview_only: bool,
+        is_admin_pip: bool,
     ) -> Result<WebStreamSubscription> {
         self.record_external_activity();
         self.refresh_host_lock_state_now(true);
@@ -2739,10 +2854,27 @@ impl SessionRegistry {
                     "网页观看已关闭（当前处于低电量模式，请退出低电量模式后再试）"
                 ));
             }
+            let effective_admin_pip = is_preview_only && is_admin_pip;
             if is_preview_only {
                 let preview_count = subs.iter().filter(|s| s.is_preview_only).count();
                 if preview_count >= MAX_PREVIEW_POPUPS {
-                    return Err(anyhow!("虚拟屏浏览弹窗已达上限（{MAX_PREVIEW_POPUPS}）"));
+                    // If Admin is rapidly switching local PiP screens before the previous WS teardown
+                    // finishes, evict the oldest stale Admin PiP stream instead of failing with 429.
+                    let stale_pip_idx = if effective_admin_pip {
+                        subs.iter()
+                            .position(|s| {
+                                s.is_admin_pip && s.session_tag.as_deref() == session_tag.as_deref()
+                            })
+                            .or_else(|| subs.iter().position(|s| s.is_admin_pip))
+                    } else {
+                        None
+                    };
+                    if let Some(idx) = stale_pip_idx {
+                        let old = subs.remove(idx);
+                        old.kick();
+                    } else {
+                        return Err(anyhow!("虚拟屏浏览弹窗已达上限（{MAX_PREVIEW_POPUPS}）"));
+                    }
                 }
             } else {
                 let max_viewers = self.max_web_viewers();
@@ -2825,7 +2957,7 @@ impl SessionRegistry {
                 label,
                 is_admin,
                 is_preview_only,
-                is_admin_pip: false,
+                is_admin_pip: effective_admin_pip,
                 target_screen: target_screen.clone(),
                 screen_epoch: screen_epoch.clone(),
                 connected_at: Instant::now(),

@@ -23,14 +23,27 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
     !!state.host.supports_independent_web_screen,
     windows,
   );
-  const ipadScreenOpts = [
-    { value: '', label: '默认（独立扩展/主屏）' },
-    ...(state.host.supports_independent_web_screen ? [{ value: 'independent', label: '独立网页副屏' }] : []),
-    ...screens.map((sc) => ({
-      value: sc.id,
-      label: `${sc.kind === 'virtual' ? '虚拟屏 · ' : ''}${sc.name || sc.id}${sc.width && sc.height ? ` (${sc.width}×${sc.height})` : ''}`,
-    })),
-  ];
+  const buildIpadScreenOptions = (sess: SessionInfo) => {
+    const selfFp = (sess.fingerprint || '').trim().toLowerCase();
+    const selfName = (sess.name || '').trim().toLowerCase();
+    const opts: { value: string; label: string }[] = [
+      { value: '', label: '默认（跟随全局 iPad 模式）' },
+      { value: 'extend', label: '独立扩展屏' },
+    ];
+    for (const sc of screens) {
+      if (sc.id === 'independent') continue;
+      if (sc.kind === 'ipad') {
+        const scFp = (sc.device_fingerprint || '').trim().toLowerCase();
+        if (selfFp && scFp && selfFp === scFp) continue;
+        if (!selfFp && selfName && sc.id.toLowerCase() === `ipad:${selfName}`) continue;
+      }
+      opts.push({
+        value: sc.id,
+        label: `${sc.kind === 'virtual' ? '虚拟屏 · ' : ''}${sc.name || sc.id}${sc.width && sc.height ? ` (${sc.width}×${sc.height})` : ''}`,
+      });
+    }
+    return opts;
+  };
 
   const disconnectSession = async (key: string) => {
     const r = await apiPost('/api/admin/sessions/disconnect', { key });
@@ -42,9 +55,10 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
     await onRefresh();
   };
 
-  const assignIpadScreen = async (key: string, screenId: string) => {
+  const assignIpadScreen = async (key: string, screenId: string, selectEl?: HTMLSelectElement, prevVal?: string) => {
     const r = await apiPost('/api/admin/sessions/screen', { key, screen_id: screenId || null });
     if (!r.ok) {
+      if (selectEl && prevVal !== undefined) selectEl.value = prevVal;
       showToast(r.data?.error || '切换设备屏幕失败', 'err');
       return;
     }
@@ -62,9 +76,10 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
     await onRefresh();
   };
 
-  const assignViewerScreen = async (id: number, screenId: string) => {
+  const assignViewerScreen = async (id: number, screenId: string, selectEl?: HTMLSelectElement, prevVal?: string) => {
     const r = await apiPost('/api/admin/viewers/screen', { id, screen_id: screenId || null });
     if (!r.ok) {
+      if (selectEl && prevVal !== undefined) selectEl.value = prevVal;
       showToast(r.data?.error || '切换观众屏幕失败', 'err');
       return;
     }
@@ -78,7 +93,17 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
       showToast(r.data?.error || '切换主控权失败', 'err');
       return;
     }
-    showToast(grant ? `已授予观众 #${id} 远程键鼠主控权` : `已收回观众 #${id} 主控权`, 'ok');
+    const missingA11y = grant
+      && state.host.capabilities?.accessibility_permission_required
+      && !state.host.capabilities?.accessibility_granted;
+    showToast(
+      grant
+        ? (missingA11y
+          ? `已授予观众 #${id} 主控权（⚠ 请先授予 macOS 辅助功能权限否则点击无效）`
+          : `已授予观众 #${id} 远程键鼠主控权`)
+        : `已收回观众 #${id} 主控权`,
+      missingA11y ? 'warn' : 'ok',
+    );
     await onRefresh();
   };
 
@@ -165,9 +190,19 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
             ) : (
               sessions.map((sess: SessionInfo) => {
                 const curTarget = sess.target_screen || '';
+                const rowIpadOpts = buildIpadScreenOptions(sess);
+                if (curTarget && !rowIpadOpts.some((o) => o.value === curTarget)) {
+                  rowIpadOpts.push({ value: curTarget, label: sess.screen_label || curTarget });
+                }
                 const resTxt = sess.width && sess.height
                   ? `${sess.width}×${sess.height}${sess.hidpi ? ` (${sess.hidpi}x)` : ''}`
                   : '-';
+                const logTxt = sess.logical_width && sess.logical_height
+                  && (sess.logical_width !== sess.width || sess.logical_height !== sess.height)
+                  ? `逻辑 ${sess.logical_width}×${sess.logical_height}`
+                  : '';
+                const rttMs = sess.abr?.rtt_ms ?? sess.rtt_ms;
+                const abrTier = sess.abr?.tier ?? sess.abr_tier ?? 0;
                 const statusBadge = sess.awaiting_confirm
                   ? <span class="badge warn">待审批</span>
                   : (sess.stream_paused || sess.paused)
@@ -194,19 +229,38 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
                       <select
                         value={curTarget}
                         style={{ padding: '4px 8px', fontSize: '12px', maxWidth: '170px' }}
-                        onChange={(e) => void assignIpadScreen(sess.key, (e.currentTarget as HTMLSelectElement).value)}
+                        onChange={(e) => {
+                          const el = e.currentTarget as HTMLSelectElement;
+                          void assignIpadScreen(sess.key, el.value, el, curTarget);
+                        }}
                       >
-                        {ipadScreenOpts.map((o) => (
+                        {rowIpadOpts.map((o) => (
                           <option key={o.value} value={o.value}>{o.label}</option>
                         ))}
                       </select>
                     </td>
-                    <td>{resTxt}</td>
+                    <td>
+                      <div>
+                        {resTxt}
+                        {sess.is_pixel_exact && <span class="badge ok" style={{ marginLeft: '4px', fontSize: '10px' }}>点对点</span>}
+                      </div>
+                      {logTxt && <div style={{ color: 'var(--muted)', fontSize: '11px' }}>{logTxt}</div>}
+                      {typeof sess.actual_fps === 'number' && sess.actual_fps > 0 && (
+                        <div style={{ color: 'var(--muted)', fontSize: '11px' }}>
+                          {Math.round(sess.actual_fps)}fps
+                          {typeof sess.actual_bitrate_kbps === 'number' && sess.actual_bitrate_kbps > 0
+                            ? ` · ${(sess.actual_bitrate_kbps / 1000).toFixed(1)}Mbps`
+                            : ''}
+                          {sess.abr?.unfocused_fps_halved ? ' · 失焦降半帧' : ''}
+                          {abrTier > 0 ? ` · ABR T${abrTier}` : ''}
+                        </div>
+                      )}
+                    </td>
                     <td>{statusBadge}</td>
                     <td>
                       {sess.in_flight ?? 0}/{sess.max_in_flight ?? '-'} · 丢 {sess.dropped_frames ?? 0}
-                      {typeof sess.rtt_ms === 'number' && (
-                        <div style={{ color: 'var(--muted)', fontSize: '11px' }}>RTT {Math.round(sess.rtt_ms)}ms</div>
+                      {typeof rttMs === 'number' && (
+                        <div style={{ color: 'var(--muted)', fontSize: '11px' }}>RTT {Math.round(rttMs)}ms</div>
                       )}
                     </td>
                     <td>{sess.idle_secs ?? 0}s</td>
@@ -296,7 +350,10 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
                         data-id={v.id}
                         value={curTarget}
                         style={{ padding: '4px 8px', fontSize: '12px', maxWidth: '190px' }}
-                        onChange={(e) => void assignViewerScreen(v.id, (e.currentTarget as HTMLSelectElement).value)}
+                        onChange={(e) => {
+                          const el = e.currentTarget as HTMLSelectElement;
+                          void assignViewerScreen(v.id, el.value, el, curTarget);
+                        }}
                       >
                         {rowOpts.map((o) => (
                           <option key={o.value} value={o.value}>{o.label}</option>

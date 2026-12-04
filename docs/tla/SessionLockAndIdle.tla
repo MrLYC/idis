@@ -9,8 +9,8 @@
       `on_host_screen_lock_changed_with_grace`, `tick_host_lock_policy`)
     - `src/session/flow_control.rs` (`sync_capture_pause_states_inner`)
     - `src/session/handshake.rs` (iPad handshake admission)
-    - `src/session/web_screen.rs` (`subscribe_web_stream`)
-    - `src/web/routes.rs` (`/ws/stream`, `/api/admin/state`)
+    - `src/session/web_screen.rs` (`subscribe_web_stream_for_screen`, `resume_custom_web_captures_if_needed`)
+    - `src/web/routes.rs` (`/ws/stream`, `/api/admin/screens/ws`, `/api/admin/state`)
     - `macos/bridge.m` (`sleepAssertionID`, `id_macos_capture_set_paused`)
     - `src/main.rs` (idle/active event loop)
 

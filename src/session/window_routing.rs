@@ -331,6 +331,7 @@ impl SessionRegistry {
         }
         info!("Created ephemeral standalone virtual display #{seq} '{name}' ({w}x{h}, display_id={display_id})");
         self.record_external_activity();
+        self.notify_lifecycle_wakeup();
         Ok(info_out)
     }
 

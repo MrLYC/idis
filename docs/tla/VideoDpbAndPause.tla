@@ -37,6 +37,8 @@ VARIABLES
     web_source_epoch,       \* Authoritative SessionRegistry web_source_epoch (0..1 bounded)
     web_cache_valid,        \* SessionRegistry last_*_web_frame populated (Iter-7 P1-B1)
     web_cache_epoch,        \* Epoch tag stored inside last_*_web_frame
+    custom_cache_valid,     \* SessionRegistry custom_web_last_frames populated (pinned screens/windows)
+    custom_cache_epoch,     \* Epoch tag stored inside custom_web_last_frames (web_source_epoch)
     web_mux_source,         \* SharedWebMuxer committed source ("ipad" | "main")
     web_mux_epoch,          \* SharedWebMuxer committed source_epoch (P1-B2)
     web_awaiting_idr,       \* ws_stream writer DPB gate
@@ -53,6 +55,7 @@ vars == <<
     slot_frame, slot_overwritten, slot_awaiting_idr,
     ipad_awaiting_idr, ipad_paused, ipad_dpb_valid,
     web_follow_needs_idr, web_source, web_source_epoch, web_cache_valid, web_cache_epoch,
+    custom_cache_valid, custom_cache_epoch,
     web_mux_source, web_mux_epoch,
     web_awaiting_idr, web_needs_idr, web_tab_hidden, web_p2p_active, web_dpb_valid,
     corrupt_decode_ipad, corrupt_decode_web, stale_epoch_seed_leak
@@ -76,6 +79,8 @@ TypeOK ==
     /\ web_source_epoch \in {0, 1}
     /\ web_cache_valid \in BOOLEAN
     /\ web_cache_epoch \in {0, 1}
+    /\ custom_cache_valid \in BOOLEAN
+    /\ custom_cache_epoch \in {0, 1}
     /\ web_mux_source \in {"ipad", "main"}
     /\ web_mux_epoch \in {0, 1}
     /\ web_awaiting_idr \in BOOLEAN
@@ -105,6 +110,8 @@ Init ==
     /\ web_source_epoch = 0
     /\ web_cache_valid = FALSE
     /\ web_cache_epoch = 0
+    /\ custom_cache_valid = FALSE
+    /\ custom_cache_epoch = 0
     /\ web_mux_source = "ipad"
     /\ web_mux_epoch = 0
     /\ web_awaiting_idr = TRUE
@@ -125,7 +132,7 @@ EncodeFrame(kind) ==
     /\ UNCHANGED <<target_res, enc_res, atomic_size, capture_paused, sleep_assertion_held,
                    active_stream_res, slot_awaiting_idr, ipad_awaiting_idr, ipad_paused,
                    ipad_dpb_valid, web_follow_needs_idr, web_source, web_source_epoch,
-                   web_cache_valid, web_cache_epoch,
+                   web_cache_valid, web_cache_epoch, custom_cache_valid, custom_cache_epoch,
                    web_mux_source, web_mux_epoch, web_awaiting_idr, web_needs_idr, web_tab_hidden,
                    web_p2p_active, web_dpb_valid, corrupt_decode_ipad, corrupt_decode_web,
                    stale_epoch_seed_leak>>
@@ -156,6 +163,8 @@ ConsumeSlot ==
               /\ web_follow_needs_idr' = (web_source # "ipad")
               /\ web_cache_valid' = TRUE
               /\ web_cache_epoch' = web_source_epoch
+              /\ custom_cache_valid' = TRUE
+              /\ custom_cache_epoch' = web_source_epoch
               /\ web_mux_source' = web_source
               /\ web_mux_epoch' = web_source_epoch
               /\ web_needs_idr' = FALSE
@@ -182,6 +191,8 @@ ConsumeSlot ==
                   /\ web_follow_needs_idr' = (web_follow_needs_idr \/ (web_source # "ipad"))
                   /\ web_cache_valid' = web_cache_valid
                   /\ web_cache_epoch' = web_cache_epoch
+                  /\ custom_cache_valid' = custom_cache_valid
+                  /\ custom_cache_epoch' = custom_cache_epoch
                   /\ web_mux_source' = web_mux_source
                   /\ web_mux_epoch' = web_mux_epoch
                   /\ web_awaiting_idr' = TRUE
@@ -194,6 +205,8 @@ ConsumeSlot ==
                   /\ web_follow_needs_idr' = (web_follow_needs_idr \/ (web_source # "ipad"))
                   /\ web_cache_valid' = web_cache_valid
                   /\ web_cache_epoch' = web_cache_epoch
+                  /\ custom_cache_valid' = custom_cache_valid
+                  /\ custom_cache_epoch' = custom_cache_epoch
                   /\ web_mux_source' = web_mux_source
                   /\ web_mux_epoch' = web_mux_epoch
                   /\ web_needs_idr' = FALSE
@@ -227,7 +240,7 @@ IpadPendingOverflow ==
     /\ UNCHANGED <<target_res, enc_res, atomic_size, capture_paused, sleep_assertion_held,
                    active_stream_res, slot_frame, slot_overwritten, slot_awaiting_idr,
                    ipad_paused, web_follow_needs_idr, web_source, web_source_epoch,
-                   web_cache_valid, web_cache_epoch,
+                   web_cache_valid, web_cache_epoch, custom_cache_valid, custom_cache_epoch,
                    web_mux_source, web_mux_epoch, web_awaiting_idr, web_needs_idr,
                    web_tab_hidden, web_p2p_active, web_dpb_valid, corrupt_decode_ipad,
                    corrupt_decode_web, stale_epoch_seed_leak>>
@@ -243,6 +256,7 @@ WebSourceSwitchOrFailover ==
     /\ UNCHANGED <<target_res, enc_res, atomic_size, capture_paused, sleep_assertion_held,
                    active_stream_res, slot_frame, slot_overwritten, slot_awaiting_idr,
                    ipad_awaiting_idr, ipad_paused, ipad_dpb_valid, web_cache_valid, web_cache_epoch,
+                   custom_cache_valid, custom_cache_epoch,
                    web_mux_source, web_mux_epoch,
                    web_awaiting_idr, web_needs_idr, web_tab_hidden, web_p2p_active,
                    corrupt_decode_ipad, corrupt_decode_web, stale_epoch_seed_leak>>
@@ -256,25 +270,29 @@ WebSameSourceEpochBump ==
     /\ UNCHANGED <<target_res, enc_res, atomic_size, capture_paused, sleep_assertion_held,
                    active_stream_res, slot_frame, slot_overwritten, slot_awaiting_idr,
                    ipad_awaiting_idr, ipad_paused, ipad_dpb_valid, web_source,
-                   web_cache_valid, web_cache_epoch,
+                   web_cache_valid, web_cache_epoch, custom_cache_valid, custom_cache_epoch,
                    web_mux_source, web_mux_epoch, web_awaiting_idr, web_needs_idr,
                    web_tab_hidden, web_p2p_active, corrupt_decode_ipad, corrupt_decode_web,
                    stale_epoch_seed_leak>>
 
-\* 2e. Newly joining / P2P-fallback Web viewer queries `SharedWebMuxer::latest_packet_for_source`
-\*     and falls back to `SessionRegistry::cached_web_idr_frame()` (Iter-7 P1-B1 & P2-B3):
-\*     BOTH paths MUST enforce `epoch = web_source_epoch`; seeding from an older-epoch cache
+\* 2e. Newly joining / P2P-fallback / pinned Web viewer queries `SharedWebMuxer::latest_packet_for_source`,
+\*     `SessionRegistry::cached_web_idr_frame()`, and `cached_custom_web_idr_frame()`:
+\*     ALL THREE paths MUST enforce `epoch = web_source_epoch`; seeding from an older-epoch cache
 \*     trips `stale_epoch_seed_leak`.
 WebViewerSeedFromMuxCache ==
     /\ LET
            mux_hit == (web_mux_source = web_source /\ web_mux_epoch = web_source_epoch)
            cache_hit == (~mux_hit /\ web_cache_valid /\ web_cache_epoch = web_source_epoch)
+           custom_hit == (custom_cache_valid /\ custom_cache_epoch = web_source_epoch)
            seeded_epoch == IF mux_hit THEN web_mux_epoch
                            ELSE IF cache_hit THEN web_cache_epoch
                            ELSE web_source_epoch
+           custom_seeded_epoch == IF custom_hit THEN custom_cache_epoch ELSE web_source_epoch
        IN
        /\ stale_epoch_seed_leak' =
-              (stale_epoch_seed_leak \/ ((mux_hit \/ cache_hit) /\ seeded_epoch # web_source_epoch))
+              (stale_epoch_seed_leak
+               \/ ((mux_hit \/ cache_hit) /\ seeded_epoch # web_source_epoch)
+               \/ (custom_hit /\ custom_seeded_epoch # web_source_epoch))
        /\ IF cache_hit THEN
               /\ web_mux_source' = web_source
               /\ web_mux_epoch' = web_cache_epoch
@@ -285,6 +303,7 @@ WebViewerSeedFromMuxCache ==
                    active_stream_res, slot_frame, slot_overwritten, slot_awaiting_idr,
                    ipad_awaiting_idr, ipad_paused, ipad_dpb_valid, web_follow_needs_idr,
                    web_source, web_source_epoch, web_cache_valid, web_cache_epoch,
+                   custom_cache_valid, custom_cache_epoch,
                    web_awaiting_idr, web_needs_idr, web_tab_hidden, web_p2p_active,
                    web_dpb_valid, corrupt_decode_ipad, corrupt_decode_web>>
 
@@ -297,7 +316,7 @@ IpadPause ==
     /\ UNCHANGED <<target_res, enc_res, atomic_size, capture_paused, sleep_assertion_held,
                    active_stream_res, slot_frame, slot_overwritten, slot_awaiting_idr,
                    web_follow_needs_idr, web_source, web_source_epoch,
-                   web_cache_valid, web_cache_epoch,
+                   web_cache_valid, web_cache_epoch, custom_cache_valid, custom_cache_epoch,
                    web_mux_source, web_mux_epoch, web_awaiting_idr, web_needs_idr,
                    web_tab_hidden, web_p2p_active, web_dpb_valid, corrupt_decode_ipad,
                    corrupt_decode_web, stale_epoch_seed_leak>>
@@ -309,7 +328,7 @@ IpadResume ==
     /\ UNCHANGED <<target_res, enc_res, atomic_size, capture_paused, sleep_assertion_held,
                    active_stream_res, slot_frame, slot_overwritten, slot_awaiting_idr,
                    ipad_dpb_valid, web_follow_needs_idr, web_source, web_source_epoch,
-                   web_cache_valid, web_cache_epoch,
+                   web_cache_valid, web_cache_epoch, custom_cache_valid, custom_cache_epoch,
                    web_mux_source, web_mux_epoch, web_awaiting_idr, web_needs_idr,
                    web_tab_hidden, web_p2p_active, web_dpb_valid, corrupt_decode_ipad,
                    corrupt_decode_web, stale_epoch_seed_leak>>
@@ -324,7 +343,7 @@ WebTabHide ==
                    active_stream_res, slot_frame, slot_overwritten, slot_awaiting_idr,
                    ipad_awaiting_idr, ipad_paused, ipad_dpb_valid,
                    web_follow_needs_idr, web_source, web_source_epoch,
-                   web_cache_valid, web_cache_epoch,
+                   web_cache_valid, web_cache_epoch, custom_cache_valid, custom_cache_epoch,
                    web_mux_source, web_mux_epoch, web_awaiting_idr, web_p2p_active,
                    corrupt_decode_ipad, corrupt_decode_web, stale_epoch_seed_leak>>
 
@@ -336,7 +355,7 @@ WebTabShow ==
                    active_stream_res, slot_frame, slot_overwritten, slot_awaiting_idr,
                    ipad_awaiting_idr, ipad_paused, ipad_dpb_valid,
                    web_follow_needs_idr, web_source, web_source_epoch,
-                   web_cache_valid, web_cache_epoch,
+                   web_cache_valid, web_cache_epoch, custom_cache_valid, custom_cache_epoch,
                    web_mux_source, web_mux_epoch, web_awaiting_idr, web_p2p_active,
                    web_dpb_valid, corrupt_decode_ipad, corrupt_decode_web, stale_epoch_seed_leak>>
 
@@ -349,7 +368,7 @@ WebP2pActivate ==
                    active_stream_res, slot_frame, slot_overwritten, slot_awaiting_idr,
                    ipad_awaiting_idr, ipad_paused, ipad_dpb_valid,
                    web_follow_needs_idr, web_source, web_source_epoch,
-                   web_cache_valid, web_cache_epoch,
+                   web_cache_valid, web_cache_epoch, custom_cache_valid, custom_cache_epoch,
                    web_mux_source, web_mux_epoch, web_awaiting_idr, web_tab_hidden,
                    corrupt_decode_ipad, corrupt_decode_web, stale_epoch_seed_leak>>
 
@@ -362,7 +381,7 @@ WebP2pFallback ==
                    active_stream_res, slot_frame, slot_overwritten, slot_awaiting_idr,
                    ipad_awaiting_idr, ipad_paused, ipad_dpb_valid,
                    web_follow_needs_idr, web_source, web_source_epoch,
-                   web_cache_valid, web_cache_epoch,
+                   web_cache_valid, web_cache_epoch, custom_cache_valid, custom_cache_epoch,
                    web_mux_source, web_mux_epoch, web_awaiting_idr, web_tab_hidden,
                    corrupt_decode_ipad, corrupt_decode_web, stale_epoch_seed_leak>>
 
@@ -380,7 +399,7 @@ CapturePause ==
     /\ web_dpb_valid' = FALSE
     /\ UNCHANGED <<target_res, enc_res, atomic_size, slot_frame, slot_overwritten,
                    ipad_paused, web_follow_needs_idr, web_source, web_source_epoch,
-                   web_cache_valid, web_cache_epoch,
+                   web_cache_valid, web_cache_epoch, custom_cache_valid, custom_cache_epoch,
                    web_mux_source, web_mux_epoch, web_needs_idr, web_tab_hidden,
                    web_p2p_active, corrupt_decode_ipad, corrupt_decode_web,
                    stale_epoch_seed_leak>>
@@ -398,9 +417,10 @@ CaptureReconfigure(r) ==
     /\ web_awaiting_idr' = TRUE
     /\ web_dpb_valid' = FALSE
     /\ web_cache_valid' = FALSE
+    /\ custom_cache_valid' = FALSE
     /\ UNCHANGED <<capture_paused, sleep_assertion_held, slot_frame, slot_overwritten,
                    ipad_paused, web_follow_needs_idr, web_source, web_source_epoch,
-                   web_cache_epoch,
+                   web_cache_epoch, custom_cache_epoch,
                    web_mux_source, web_mux_epoch, web_needs_idr, web_tab_hidden,
                    web_p2p_active, corrupt_decode_ipad, corrupt_decode_web,
                    stale_epoch_seed_leak>>
@@ -419,7 +439,7 @@ CaptureResume ==
     /\ web_awaiting_idr' = TRUE
     /\ UNCHANGED <<target_res, slot_frame, slot_overwritten,
                    ipad_paused, ipad_dpb_valid, web_follow_needs_idr, web_source, web_source_epoch,
-                   web_cache_valid, web_cache_epoch,
+                   web_cache_valid, web_cache_epoch, custom_cache_valid, custom_cache_epoch,
                    web_mux_source, web_mux_epoch, web_needs_idr, web_tab_hidden,
                    web_p2p_active, web_dpb_valid, corrupt_decode_ipad, corrupt_decode_web,
                    stale_epoch_seed_leak>>

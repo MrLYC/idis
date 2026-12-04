@@ -3902,6 +3902,7 @@ fn chaos_standalone_virtual_display_browse_and_close_all_race() {
                         true,
                         screen_choice.as_deref(),
                         rng.next_bool(),
+                        false,
                     ) {
                         let _ = reg.set_web_viewer_target_screen(sub.id, Some("main"));
                         let _ = reg.set_web_viewer_target_screen(sub.id, None);
@@ -3977,6 +3978,7 @@ fn chaos_standalone_virtual_display_browse_and_close_all_race() {
                 true,
                 Some(&format!("vd:{}", vd.id)),
                 true,
+                false,
             )
             .unwrap();
         assert_eq!(mock.live_virtual_display_ids().len(), 1);

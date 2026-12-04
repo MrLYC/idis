@@ -819,7 +819,7 @@ fn print_connection_guide(
                     let enc = web::percent_encode_query_val(tok);
                     conn.web_viewer_urls
                         .iter()
-                        .map(|u| format!("{u}?token={enc}"))
+                        .map(|u| format!("{u}#token={enc}"))
                         .collect()
                 }
                 None => conn.web_viewer_urls.clone(),
@@ -855,7 +855,7 @@ fn print_connection_guide(
     let mut printed_any = false;
     if let Some(viewer_url) = conn.primary_web_viewer_url() {
         let qr_url = match view_token.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(tok) => format!("{viewer_url}?token={}", web::percent_encode_query_val(tok)),
+            Some(tok) => format!("{viewer_url}#token={}", web::percent_encode_query_val(tok)),
             None => viewer_url.to_string(),
         };
         if let Ok(qr) = QrCode::encode(&qr_url) {

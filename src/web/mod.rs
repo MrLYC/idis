@@ -163,12 +163,20 @@ struct PreviewTicket {
     admin_tag: Option<String>,
 }
 
+/// Grace period after a preview popup closes its last WebSocket (or after consuming a ticket
+/// before opening its first WS) before the ephemeral preview session is reaped (`SEC-4`).
+const PREVIEW_DETACH_GRACE: Duration = Duration::from_secs(30);
+
 struct PreviewSession {
     screen_id: Option<String>,
     created_at: u64,
     /// Parent admin session: the preview stays valid only while this admin session is alive,
     /// so Admin logout (or admin session expiry) immediately revokes every popup it opened.
     admin_tag: Option<String>,
+    /// Number of currently open WebSocket streams backed by this preview cookie.
+    active_ws: usize,
+    /// Timestamp when `active_ws` became 0 (`Some` initially until the first WS upgrades).
+    detached_at: Option<Instant>,
 }
 
 struct WebState {
@@ -460,9 +468,33 @@ impl WebState {
                 screen_id: entry.screen_id.clone(),
                 created_at: now,
                 admin_tag: entry.admin_tag.clone(),
+                active_ws: 0,
+                detached_at: Some(Instant::now()),
             },
         );
+        self.registry.notify_lifecycle_wakeup();
         Some((sid, entry.screen_id))
+    }
+
+    pub(super) fn preview_ws_attached(&self, token: &str) {
+        let mut map = self.preview_sessions.lock().unwrap();
+        if let Some(sess) = map.get_mut(token) {
+            sess.active_ws = sess.active_ws.saturating_add(1);
+            sess.detached_at = None;
+        }
+    }
+
+    pub(super) fn preview_ws_detached(&self, token: &str) {
+        {
+            let mut map = self.preview_sessions.lock().unwrap();
+            if let Some(sess) = map.get_mut(token) {
+                sess.active_ws = sess.active_ws.saturating_sub(1);
+                if sess.active_ws == 0 {
+                    sess.detached_at = Some(Instant::now());
+                }
+            }
+        }
+        self.registry.notify_lifecycle_wakeup();
     }
 
     /// Returns `Some(screen_id)` if the preview cookie is valid (`None` inner value means the
@@ -473,8 +505,17 @@ impl WebState {
         let ttl = SESSION_TTL.as_secs();
         let (screen_id, admin_tag) = {
             let mut map = self.preview_sessions.lock().unwrap();
-            map.retain(|_, s| now.saturating_sub(s.created_at) < ttl);
-            let s = map.get(tok)?;
+            map.retain(|_, s| {
+                now.saturating_sub(s.created_at) < ttl
+                    && (s.active_ws > 0
+                        || s.detached_at
+                            .is_none_or(|d| d.elapsed() < PREVIEW_DETACH_GRACE))
+            });
+            let s = map.get_mut(tok)?;
+            // Refresh detach grace while the popup is actively polling `/api/auth/status` or reloading `/view`.
+            if s.active_ws == 0 {
+                s.detached_at = Some(Instant::now());
+            }
             (s.screen_id.clone(), s.admin_tag.clone())
         };
         // Never hold `preview_sessions` while locking `admin_sessions` (no nested lock order).
@@ -527,19 +568,60 @@ impl WebState {
     }
 
     pub(super) fn has_active_preview_access(&self) -> bool {
+        self.prune_and_next_preview_reap().0
+    }
+
+    /// Prune expired/orphaned preview tickets & detached preview sessions (without holding
+    /// nested locks) and return `(has_active, next_reap_wait)` so the watchdog closes the
+    /// ephemeral `0.0.0.0` Viewer port promptly even when `port_idle_close_secs == 0` (`SEC-4`).
+    pub(super) fn prune_and_next_preview_reap(&self) -> (bool, Option<Duration>) {
+        let mut next_wait: Option<Duration> = None;
+        let ticket_ttl = Duration::from_secs(60);
         let has_ticket = {
             let mut t = self.preview_tickets.lock().unwrap();
-            t.retain(|_, v| v.created_at.elapsed() < Duration::from_secs(60));
+            t.retain(|_, v| v.created_at.elapsed() < ticket_ttl);
+            for v in t.values() {
+                let rem = ticket_ttl.saturating_sub(v.created_at.elapsed());
+                next_wait = Some(next_wait.map_or(rem, |cur| cur.min(rem)));
+            }
             !t.is_empty()
         };
-        if has_ticket {
-            return true;
-        }
         let now = unix_now_secs();
         let ttl = SESSION_TTL.as_secs();
-        let mut s = self.preview_sessions.lock().unwrap();
-        s.retain(|_, v| now.saturating_sub(v.created_at) < ttl);
-        !s.is_empty()
+        // Collect candidate `(sid, admin_tag)` first so we never lock `admin_sessions` inside `preview_sessions`.
+        let parent_checks: Vec<(String, String)> = {
+            let mut s = self.preview_sessions.lock().unwrap();
+            s.retain(|_, v| {
+                now.saturating_sub(v.created_at) < ttl
+                    && (v.active_ws > 0
+                        || v.detached_at
+                            .is_none_or(|d| d.elapsed() < PREVIEW_DETACH_GRACE))
+            });
+            s.iter()
+                .filter_map(|(k, v)| v.admin_tag.as_ref().map(|tag| (k.clone(), tag.clone())))
+                .collect()
+        };
+        let dead_parents: Vec<String> = parent_checks
+            .into_iter()
+            .filter(|(_, tag)| !self.verify_admin_cookie(Some(tag)))
+            .map(|(k, _)| k)
+            .collect();
+        let has_session = {
+            let mut s = self.preview_sessions.lock().unwrap();
+            for k in dead_parents {
+                s.remove(&k);
+            }
+            for v in s.values() {
+                if v.active_ws == 0 {
+                    if let Some(det) = v.detached_at {
+                        let rem = PREVIEW_DETACH_GRACE.saturating_sub(det.elapsed());
+                        next_wait = Some(next_wait.map_or(rem, |cur| cur.min(rem)));
+                    }
+                }
+            }
+            !s.is_empty()
+        };
+        (has_ticket || has_session, next_wait)
     }
 
     /// Atomically verify `candidate` against `view_token` and mint a viewer session cookie
@@ -604,7 +686,7 @@ impl WebState {
             self.clear_preview_access();
         }
         self.cancel_pending_web_approvals(None);
-        self.registry.kick_all_web_viewers();
+        self.registry.kick_external_web_viewers();
         self.sync_viewer_listener();
     }
 
@@ -645,7 +727,9 @@ impl WebState {
             .unwrap()
             .as_ref()
             .map(|rt| rt.opened_at)?;
-        if self.registry.active_web_viewers() > 0 || self.has_pending_web_approval() {
+        // Only external Viewer-port subscribers (regular viewers + preview popups) hold the
+        // Viewer port open; Admin's local `/api/admin/screens/ws` PiP never defeats `SEC-4`!
+        if self.registry.active_viewer_port_subscribers() > 0 || self.has_pending_web_approval() {
             self.registry.record_web_activity();
             return None;
         }
@@ -1411,6 +1495,14 @@ pub fn start_web_server_with_listener(
                         next_wait = Some(next_wait.map_or(rem, |cur| cur.min(rem)));
                     }
                 }
+                let (_has_preview, preview_reap_wait) = st_watch.prune_and_next_preview_reap();
+                if let Some(rem) = preview_reap_wait {
+                    let rem_clamped = rem.max(Duration::from_millis(250));
+                    next_wait = Some(next_wait.map_or(rem_clamped, |cur| cur.min(rem_clamped)));
+                }
+                // Always reconcile the ephemeral Viewer listener after pruning expired tickets /
+                // detached preview sessions, even when `port_idle_close_secs == 0` (`SEC-4`).
+                st_watch.sync_viewer_listener();
                 if limit > 0 {
                     let limit_dur = Duration::from_secs(limit);
                     if let Some(v_idle) = st_watch.viewer_idle_duration() {

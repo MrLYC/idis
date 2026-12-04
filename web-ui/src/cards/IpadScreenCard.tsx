@@ -1,4 +1,4 @@
-import { useState } from 'preact/hooks';
+import { useMemo, useState } from 'preact/hooks';
 import { apiPost } from '../api';
 import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
@@ -7,16 +7,16 @@ import type { AbrSensitivity, AdminState, IpadScreenMode } from '../types';
 
 interface IpadScreenCardProps {
   state: AdminState;
+  syncGen?: number;
   onRefresh: () => Promise<void>;
 }
 
-const IPAD_RES_PRESETS = [
+const BASE_IPAD_RES_PRESETS = [
   { value: '0x0', label: '自动（匹配 iPad）' },
   { value: '1024x768', label: '1024×768' },
   { value: '1194x834', label: '1194×834' },
   { value: '1366x1024', label: '1366×1024' },
   { value: '1920x1080', label: '1920×1080' },
-  { value: 'custom', label: '自定义' },
 ];
 
 const IPAD_QUALITY_PRESETS = [
@@ -35,17 +35,44 @@ const EDGE_PRESETS = [
   { value: 'custom', label: '自定义' },
 ];
 
-export function IpadScreenCard({ state, onRefresh }: IpadScreenCardProps) {
+const IN_FLIGHT_PRESETS = [
+  { value: 'auto', label: '在途自动调控', okStyle: true },
+  { value: '0', label: '不限 (0)' },
+  { value: '2', label: '固定 2 帧（最低延迟）' },
+  { value: '3', label: '固定 3 帧' },
+  { value: '4', label: '固定 4 帧' },
+  { value: 'custom', label: '自定义' },
+];
+
+export function IpadScreenCard({ state, syncGen = 0, onRefresh }: IpadScreenCardProps) {
   const showToast = useToast();
   const v = state.video;
   const s = state.settings;
   const supportsHidpi = state.host.supports_hidpi !== false;
-  const supportsVd = state.host.supports_virtual_display !== false;
+  const supportsVd = (state.host.capabilities?.virtual_display ?? state.host.supports_virtual_display) !== false;
   const supportsLiveAbr = state.host.capabilities?.live_abr_quality !== false;
+
+  const resPresets = useMemo(() => {
+    const opts = [...BASE_IPAD_RES_PRESETS];
+    const seen = new Set(opts.map((o) => o.value));
+    for (const sess of state.sessions || []) {
+      const nw = sess.native_width || 0;
+      const nh = sess.native_height || 0;
+      if (nw >= 320 && nh >= 240) {
+        const key = `${nw}x${nh}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          opts.push({ value: key, label: `${nw}×${nh} (${sess.name || '已连 iPad'} 原生)` });
+        }
+      }
+    }
+    opts.push({ value: 'custom', label: '自定义' });
+    return opts;
+  }, [state.sessions]);
 
   const resKeyOf = (w: number, h: number) => {
     const k = `${w}x${h}`;
-    return IPAD_RES_PRESETS.some((p) => p.value === k) ? k : 'custom';
+    return resPresets.some((p) => p.value === k) ? k : 'custom';
   };
   const qualKeyOf = (fps: number, mbps: number) => {
     const k = `${fps}:${mbps}`;
@@ -55,28 +82,37 @@ export function IpadScreenCard({ state, onRefresh }: IpadScreenCardProps) {
     const k = String(e || 0);
     return EDGE_PRESETS.some((p) => p.value === k) ? k : 'custom';
   };
+  const inFlightKeyOf = (auto: boolean, mif: number) => {
+    if (auto) return 'auto';
+    const k = String(mif);
+    return IN_FLIGHT_PRESETS.some((p) => p.value === k) ? k : 'custom';
+  };
+
+  const srvMaxInFlight = s.max_in_flight ?? 4;
+  const srvAutoInFlight = s.auto_max_in_flight !== false;
 
   const serverObj = {
     screenMode: (s.ipad_screen_mode || 'extend') as IpadScreenMode,
     resKey: resKeyOf(v.width, v.height),
-    width: v.width || 1024,
-    height: v.height || 768,
+    width: String(v.width || 1024),
+    height: String(v.height || 768),
     qualKey: qualKeyOf(v.fps, v.bitrate_mbps),
-    fps: v.fps || 30,
-    bitrate: v.bitrate_mbps || 16,
+    fps: String(v.fps || 30),
+    bitrate: String(v.bitrate_mbps || 16),
     hidpi: supportsHidpi ? (v.hidpi >= 2 ? 2 : 1) : 1,
     integerScale: !!v.integer_scale,
     edgeKey: edgeKeyOf(v.max_pixel_edge),
-    maxPixelEdge: v.max_pixel_edge || 1920,
+    maxPixelEdge: String(v.max_pixel_edge || 1920),
     adaptiveQuality: !!v.adaptive_quality,
     abrSensitivity: (v.abr_sensitivity || 'balanced') as AbrSensitivity,
     halfFpsUnfocused: !!v.half_fps_when_unfocused,
     clientCursor: !!s.client_cursor,
-    autoInFlight: s.auto_max_in_flight !== false,
-    maxInFlight: s.max_in_flight || 4,
+    inFlightKey: inFlightKeyOf(srvAutoInFlight, srvMaxInFlight),
+    autoInFlight: srvAutoInFlight,
+    maxInFlight: String(srvMaxInFlight),
   };
 
-  const { draft, dirty, patchDraft, reset, markSaved } = useServerDraft(serverObj);
+  const { draft, dirty, patchDraft, reset, markSaved } = useServerDraft(serverObj, syncGen);
   const [msg, setMsg] = useState<{ text: string; kind: '' | 'ok' | 'err' }>({ text: '', kind: '' });
 
   const hasWifiNoUdpCursor =
@@ -84,29 +120,68 @@ export function IpadScreenCard({ state, onRefresh }: IpadScreenCardProps) {
     (state.sessions || []).some((sess) => sess.transport === 'wifi' && sess.streaming && !sess.udp_cursor);
 
   const applySettings = async () => {
-    const w = draft.resKey === '0x0' ? 0 : draft.width;
-    const h = draft.resKey === '0x0' ? 0 : draft.height;
-    const edge = draft.edgeKey === '0' ? 0 : draft.maxPixelEdge;
-    if (w > 0 && (w < 320 || w > 3840 || h < 240 || h > 2160)) {
-      setMsg({ text: '自定义分辨率需在 320×240 ~ 3840×2160 之间', kind: 'err' });
+    const w = draft.resKey === '0x0' ? 0 : Number(draft.width);
+    const h = draft.resKey === '0x0' ? 0 : Number(draft.height);
+    const fps = Number(draft.fps);
+    const bitrate = Number(draft.bitrate);
+    const edge = draft.edgeKey === '0' ? 0 : Number(draft.maxPixelEdge);
+    const mif = Number(draft.maxInFlight);
+
+    if (w !== 0 || h !== 0) {
+      if (!Number.isInteger(w) || !Number.isInteger(h) || w < 320 || w > 3840 || h < 240 || h > 2160) {
+        setMsg({ text: '自定义分辨率需在 320×240 ~ 3840×2160 之间', kind: 'err' });
+        return;
+      }
+    }
+    if (!Number.isInteger(fps) || fps < 5 || fps > 120) {
+      setMsg({ text: 'FPS 需在 5 ~ 120 之间', kind: 'err' });
       return;
     }
-    const payload = {
-      ipad_screen_mode: draft.screenMode,
-      width: w,
-      height: h,
-      fps: draft.fps,
-      bitrate_mbps: draft.bitrate,
-      hidpi: draft.hidpi,
-      integer_scale: draft.integerScale,
-      max_pixel_edge: edge,
-      adaptive_quality: draft.adaptiveQuality,
-      abr_sensitivity: draft.abrSensitivity,
-      half_fps_when_unfocused: draft.halfFpsUnfocused,
-      client_cursor: draft.clientCursor,
-      auto_max_in_flight: draft.autoInFlight,
-      max_in_flight: draft.maxInFlight,
-    };
+    if (!Number.isInteger(bitrate) || bitrate < 2 || bitrate > 60) {
+      setMsg({ text: '码率需在 2 ~ 60 Mbps 之间', kind: 'err' });
+      return;
+    }
+    if (edge !== 0 && (!Number.isInteger(edge) || edge < 640 || edge > 3840)) {
+      setMsg({ text: '推流长边上限需为 0 或 640 ~ 3840 px', kind: 'err' });
+      return;
+    }
+    if (!draft.autoInFlight && (!Number.isInteger(mif) || mif < 0 || mif > 12)) {
+      setMsg({ text: '在途缓冲帧数需在 0 ~ 12 之间', kind: 'err' });
+      return;
+    }
+
+    // Diff-patch only changed fields so temporary CLI flags / Eco caps aren't dirtied (CFG-1 / CFG-4).
+    const payload: Record<string, unknown> = {};
+    if (draft.screenMode !== serverObj.screenMode) payload.ipad_screen_mode = draft.screenMode;
+    const srvW = serverObj.resKey === '0x0' ? 0 : Number(serverObj.width);
+    const srvH = serverObj.resKey === '0x0' ? 0 : Number(serverObj.height);
+    if (w !== srvW || h !== srvH) {
+      payload.width = w;
+      payload.height = h;
+    }
+    if (fps !== Number(serverObj.fps)) payload.fps = fps;
+    if (bitrate !== Number(serverObj.bitrate)) payload.bitrate_mbps = bitrate;
+    if (draft.hidpi !== serverObj.hidpi) payload.hidpi = draft.hidpi;
+    if (draft.integerScale !== serverObj.integerScale) payload.integer_scale = draft.integerScale;
+    const srvEdge = serverObj.edgeKey === '0' ? 0 : Number(serverObj.maxPixelEdge);
+    if (edge !== srvEdge) payload.max_pixel_edge = edge;
+    if (draft.adaptiveQuality !== serverObj.adaptiveQuality) payload.adaptive_quality = draft.adaptiveQuality;
+    if (draft.abrSensitivity !== serverObj.abrSensitivity) payload.abr_sensitivity = draft.abrSensitivity;
+    if (draft.halfFpsUnfocused !== serverObj.halfFpsUnfocused) payload.half_fps_when_unfocused = draft.halfFpsUnfocused;
+    if (draft.clientCursor !== serverObj.clientCursor) payload.client_cursor = draft.clientCursor;
+    if (draft.autoInFlight !== serverObj.autoInFlight) {
+      payload.auto_max_in_flight = draft.autoInFlight;
+      if (!draft.autoInFlight) payload.max_in_flight = mif;
+    } else if (!draft.autoInFlight && mif !== Number(serverObj.maxInFlight)) {
+      payload.max_in_flight = mif;
+    }
+
+    if (Object.keys(payload).length === 0) {
+      markSaved(draft);
+      setMsg({ text: '当前设置未发生变化', kind: 'ok' });
+      return;
+    }
+
     const r = await apiPost('/api/admin/settings', payload);
     if (!r.ok) {
       const err = r.data?.error || '应用 iPad 设置失败';
@@ -120,26 +195,18 @@ export function IpadScreenCard({ state, onRefresh }: IpadScreenCardProps) {
     await onRefresh();
   };
 
-  const resetDefaults = () => {
-    patchDraft({
-      screenMode: supportsVd ? 'extend' : 'mirror',
-      resKey: '0x0',
-      width: 0,
-      height: 0,
-      qualKey: '30:16',
-      fps: 30,
-      bitrate: 16,
-      hidpi: supportsHidpi ? 2 : 1,
-      integerScale: false,
-      edgeKey: '0',
-      maxPixelEdge: 0,
-      adaptiveQuality: true,
-      abrSensitivity: 'balanced',
-      halfFpsUnfocused: false,
-      clientCursor: false,
-      autoInFlight: true,
-      maxInFlight: 4,
-    });
+  const resetDefaults = async () => {
+    const r = await apiPost('/api/admin/settings', { reset_video: true });
+    if (!r.ok) {
+      const err = r.data?.error || '重置 iPad 设置失败';
+      setMsg({ text: err, kind: 'err' });
+      showToast(err, 'err');
+      return;
+    }
+    reset();
+    setMsg({ text: 'iPad 扩展屏设置已重置为默认', kind: 'ok' });
+    showToast('iPad 扩展屏设置已重置为默认', 'ok');
+    await onRefresh();
   };
 
   const summaryRes = v.width && v.height ? `${v.width}×${v.height}` : '自动';
@@ -162,11 +229,16 @@ export function IpadScreenCard({ state, onRefresh }: IpadScreenCardProps) {
               id="ipadModeChips"
               options={[
                 { value: 'extend', label: '独立扩展屏', disabled: !supportsVd },
-                { value: 'mirror', label: '镜像主屏' },
+                { value: 'main', label: '镜像主屏' },
               ]}
               selected={draft.screenMode}
               onSelect={(val) => patchDraft({ screenMode: val as IpadScreenMode })}
             />
+            <div id="ipadScreenModeHint" style={{ color: 'var(--muted)', fontSize: '12px' }}>
+              {draft.screenMode === 'main'
+                ? '直接镜像电脑主屏幕到 iPad（零虚拟屏开销，适合演示或单屏控制）'
+                : '创建独立的系统扩展屏幕，可在系统显示设置中自由排列位置'}
+            </div>
           </div>
         </div>
 
@@ -175,13 +247,13 @@ export function IpadScreenCard({ state, onRefresh }: IpadScreenCardProps) {
           <div class="sku-body">
             <SkuChips
               id="ipadResChips"
-              options={IPAD_RES_PRESETS}
+              options={resPresets}
               selected={draft.resKey}
               onSelect={(val) => {
-                if (val === '0x0') patchDraft({ resKey: '0x0', width: 0, height: 0 });
-                else if (val === 'custom') patchDraft({ resKey: 'custom', width: draft.width || 1024, height: draft.height || 768 });
+                if (val === '0x0') patchDraft({ resKey: '0x0', width: '0', height: '0' });
+                else if (val === 'custom') patchDraft({ resKey: 'custom', width: draft.width === '0' ? '1024' : draft.width, height: draft.height === '0' ? '768' : draft.height });
                 else {
-                  const [w, h] = String(val).split('x').map(Number);
+                  const [w, h] = String(val).split('x');
                   patchDraft({ resKey: String(val), width: w, height: h });
                 }
               }}
@@ -195,7 +267,7 @@ export function IpadScreenCard({ state, onRefresh }: IpadScreenCardProps) {
                   step={2}
                   style={{ width: '84px', minWidth: '78px' }}
                   value={draft.width}
-                  onInput={(e) => patchDraft({ width: Number((e.currentTarget as HTMLInputElement).value) || 0 })}
+                  onInput={(e) => patchDraft({ width: (e.currentTarget as HTMLInputElement).value })}
                 />
                 <span>×</span>
                 <input
@@ -205,7 +277,7 @@ export function IpadScreenCard({ state, onRefresh }: IpadScreenCardProps) {
                   step={2}
                   style={{ width: '84px', minWidth: '78px' }}
                   value={draft.height}
-                  onInput={(e) => patchDraft({ height: Number((e.currentTarget as HTMLInputElement).value) || 0 })}
+                  onInput={(e) => patchDraft({ height: (e.currentTarget as HTMLInputElement).value })}
                 />
               </div>
             )}
@@ -222,7 +294,7 @@ export function IpadScreenCard({ state, onRefresh }: IpadScreenCardProps) {
               onSelect={(val) => {
                 const found = IPAD_QUALITY_PRESETS.find((q) => q.value === val);
                 if (found && found.value !== 'custom') {
-                  patchDraft({ qualKey: found.value, fps: found.fps, bitrate: found.mbps });
+                  patchDraft({ qualKey: found.value, fps: String(found.fps), bitrate: String(found.mbps) });
                 } else {
                   patchDraft({ qualKey: 'custom' });
                 }
@@ -237,7 +309,7 @@ export function IpadScreenCard({ state, onRefresh }: IpadScreenCardProps) {
                   max={120}
                   style={{ width: '72px', minWidth: '68px' }}
                   value={draft.fps}
-                  onInput={(e) => patchDraft({ fps: Number((e.currentTarget as HTMLInputElement).value) || 30 })}
+                  onInput={(e) => patchDraft({ fps: (e.currentTarget as HTMLInputElement).value })}
                 />
                 <label style={{ fontSize: '12px', color: 'var(--muted)' }}>码率 Mbps：</label>
                 <input
@@ -246,7 +318,7 @@ export function IpadScreenCard({ state, onRefresh }: IpadScreenCardProps) {
                   max={60}
                   style={{ width: '72px', minWidth: '68px' }}
                   value={draft.bitrate}
-                  onInput={(e) => patchDraft({ bitrate: Number((e.currentTarget as HTMLInputElement).value) || 8 })}
+                  onInput={(e) => patchDraft({ bitrate: (e.currentTarget as HTMLInputElement).value })}
                 />
               </div>
             )}
@@ -256,15 +328,26 @@ export function IpadScreenCard({ state, onRefresh }: IpadScreenCardProps) {
         <div class="sku-row">
           <div class="sku-label">Retina HiDPI</div>
           <div class="sku-body">
-            <SkuChips
-              id="ipadHidpiChips"
-              options={[
-                { value: 1, label: '1x 标准' },
-                { value: 2, label: '2x Retina 锐利', disabled: !supportsHidpi },
-              ]}
-              selected={draft.hidpi}
-              onSelect={(val) => patchDraft({ hidpi: Number(val) })}
-            />
+            <div class="row" style={{ gap: '8px' }}>
+              <SkuChips
+                id="ipadHidpiChips"
+                options={[
+                  { value: 1, label: '1x 标准' },
+                  { value: 2, label: '2x Retina 锐利', disabled: !supportsHidpi },
+                ]}
+                selected={draft.hidpi}
+                onSelect={(val) => patchDraft({ hidpi: Number(val) })}
+              />
+              <SkuChips
+                id="ipadIntScaleChips"
+                options={[
+                  { value: 'off', label: '常规缩放' },
+                  { value: 'on', label: '整数像素对齐', okStyle: true },
+                ]}
+                selected={draft.integerScale ? 'on' : 'off'}
+                onSelect={(val) => patchDraft({ integerScale: val === 'on' })}
+              />
+            </div>
           </div>
         </div>
 
@@ -276,8 +359,8 @@ export function IpadScreenCard({ state, onRefresh }: IpadScreenCardProps) {
               options={EDGE_PRESETS}
               selected={draft.edgeKey}
               onSelect={(val) => {
-                if (val === 'custom') patchDraft({ edgeKey: 'custom', maxPixelEdge: draft.maxPixelEdge || 1920 });
-                else patchDraft({ edgeKey: String(val), maxPixelEdge: Number(val) });
+                if (val === 'custom') patchDraft({ edgeKey: 'custom', maxPixelEdge: draft.maxPixelEdge === '0' ? '1920' : draft.maxPixelEdge });
+                else patchDraft({ edgeKey: String(val), maxPixelEdge: String(val) });
               }}
             />
             {draft.edgeKey === 'custom' && (
@@ -289,7 +372,7 @@ export function IpadScreenCard({ state, onRefresh }: IpadScreenCardProps) {
                   step={2}
                   style={{ width: '100px', minWidth: '90px' }}
                   value={draft.maxPixelEdge}
-                  onInput={(e) => patchDraft({ maxPixelEdge: Number((e.currentTarget as HTMLInputElement).value) || 1920 })}
+                  onInput={(e) => patchDraft({ maxPixelEdge: (e.currentTarget as HTMLInputElement).value })}
                 />
                 <span style={{ fontSize: '12px', color: 'var(--muted)' }}>px</span>
               </div>
@@ -336,18 +419,27 @@ export function IpadScreenCard({ state, onRefresh }: IpadScreenCardProps) {
             <div class="row" style={{ gap: '8px' }}>
               <SkuChips
                 id="ipadInFlightChips"
-                options={[
-                  { value: 'auto', label: '在途自动调控', okStyle: true },
-                  { value: '2', label: '固定 2 帧（最低延迟）' },
-                  { value: '3', label: '固定 3 帧' },
-                  { value: '4', label: '固定 4 帧' },
-                ]}
-                selected={draft.autoInFlight ? 'auto' : String(draft.maxInFlight)}
+                options={IN_FLIGHT_PRESETS}
+                selected={draft.inFlightKey}
                 onSelect={(val) => {
-                  if (val === 'auto') patchDraft({ autoInFlight: true });
-                  else patchDraft({ autoInFlight: false, maxInFlight: Number(val) });
+                  if (val === 'auto') patchDraft({ inFlightKey: 'auto', autoInFlight: true });
+                  else if (val === 'custom') patchDraft({ inFlightKey: 'custom', autoInFlight: false });
+                  else patchDraft({ inFlightKey: String(val), autoInFlight: false, maxInFlight: String(val) });
                 }}
               />
+              {draft.inFlightKey === 'custom' && (
+                <div class="sku-custom" style={{ marginTop: 0 }}>
+                  <input
+                    type="number"
+                    min={0}
+                    max={12}
+                    style={{ width: '68px', minWidth: '64px' }}
+                    value={draft.maxInFlight}
+                    onInput={(e) => patchDraft({ autoInFlight: false, maxInFlight: (e.currentTarget as HTMLInputElement).value })}
+                  />
+                  <span style={{ fontSize: '12px', color: 'var(--muted)' }}>帧</span>
+                </div>
+              )}
               <SkuChips
                 id="ipadCursorChips"
                 options={[
@@ -368,7 +460,7 @@ export function IpadScreenCard({ state, onRefresh }: IpadScreenCardProps) {
 
         <div class="sku-actions">
           <span class="sku-preview">
-            {draft.screenMode === 'mirror' ? '镜像主屏' : '独立扩展屏'} · {draft.resKey === '0x0' ? '自动分辨率' : `${draft.width}×${draft.height}`} · {draft.fps}fps / {draft.bitrate}Mbps · {draft.hidpi}x
+            {draft.screenMode === 'main' ? '镜像主屏' : '独立扩展屏'} · {draft.resKey === '0x0' ? '自动分辨率' : `${draft.width}×${draft.height}`} · {draft.fps}fps / {draft.bitrate}Mbps · {draft.hidpi}x
           </span>
           <span class="row">
             <button type="button" class={`primary${dirty ? ' pulse' : ''}`} id="btnApplyIpad" onClick={() => void applySettings()}>
@@ -377,7 +469,7 @@ export function IpadScreenCard({ state, onRefresh }: IpadScreenCardProps) {
             {dirty && (
               <button type="button" id="btnDiscardIpad" onClick={reset}>放弃修改</button>
             )}
-            <button type="button" class="warn" onClick={resetDefaults}>重置默认</button>
+            <button type="button" class="warn" onClick={() => void resetDefaults()}>重置默认</button>
           </span>
         </div>
       </div>

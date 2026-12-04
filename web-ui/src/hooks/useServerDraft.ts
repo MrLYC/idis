@@ -11,47 +11,61 @@ export interface ServerDraft<T> {
 
 /**
  * Unified server-synced form draft hook.
- * Eliminates all `document.activeElement !== inp` polling clobber bugs:
- * - While `dirty === false`, background polls keep `draft` seamlessly synchronized with `serverValue`.
- * - Once the user edits any field (`dirty === true`), background polls NEVER overwrite `draft`
- *   even after the user blurs the input or moves focus to another control / Save button.
- * - `markSaved()` or `reset()` clears `dirty` cleanly.
+ * - While `dirty === false`, incoming server updates synchronize `draft` seamlessly.
+ * - After `markSaved(saved)`, keeps `draft = saved` without reverting back to the stale pre-refresh
+ *   `serverValue` on the immediate render; only resyncs once `serverValue` actually changes again
+ *   or when `resetGen` increments (e.g. preset apply / YAML save / reload / reset).
+ * - Automatically clears `dirty` if the user edits `draft` back to match `serverValue`.
  */
-export function useServerDraft<T>(serverValue: T): ServerDraft<T> {
+export function useServerDraft<T>(serverValue: T, resetGen = 0): ServerDraft<T> {
   const [draft, setDraftState] = useState<T>(serverValue);
   const [dirty, setDirty] = useState(false);
   const serverSig = JSON.stringify(serverValue);
-  const lastSyncedSig = useRef(serverSig);
+  const prevServerSigRef = useRef(serverSig);
+  const prevResetGenRef = useRef(resetGen);
 
   useEffect(() => {
-    if (!dirty && serverSig !== lastSyncedSig.current) {
-      lastSyncedSig.current = serverSig;
+    const genChanged = resetGen !== prevResetGenRef.current;
+    const serverChanged = serverSig !== prevServerSigRef.current;
+    prevResetGenRef.current = resetGen;
+    prevServerSigRef.current = serverSig;
+
+    if (genChanged) {
+      setDirty(false);
+      setDraftState(serverValue);
+      return;
+    }
+    if (!dirty && serverChanged) {
       setDraftState(serverValue);
     }
-  }, [dirty, serverSig]);
+  }, [dirty, serverSig, resetGen]);
 
   const setDraft = useCallback((updater: T | ((prev: T) => T)) => {
-    setDirty(true);
-    setDraftState(updater);
-  }, []);
+    setDraftState((prev) => {
+      const next = typeof updater === 'function' ? (updater as (p: T) => T)(prev) : updater;
+      setDirty(JSON.stringify(next) !== serverSig);
+      return next;
+    });
+  }, [serverSig]);
 
   const patchDraft = useCallback((partial: Partial<T>) => {
-    setDirty(true);
-    setDraftState((prev) => ({ ...prev, ...partial }));
-  }, []);
+    setDraftState((prev) => {
+      const next = { ...prev, ...partial };
+      setDirty(JSON.stringify(next) !== serverSig);
+      return next;
+    });
+  }, [serverSig]);
 
   const reset = useCallback(() => {
-    lastSyncedSig.current = serverSig;
+    prevServerSigRef.current = serverSig;
     setDirty(false);
     setDraftState(serverValue);
   }, [serverSig, serverValue]);
 
   const markSaved = useCallback((nextServer?: T) => {
+    prevServerSigRef.current = serverSig;
     if (nextServer !== undefined) {
-      lastSyncedSig.current = JSON.stringify(nextServer);
       setDraftState(nextServer);
-    } else {
-      lastSyncedSig.current = serverSig;
     }
     setDirty(false);
   }, [serverSig]);

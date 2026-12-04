@@ -131,7 +131,14 @@ export async function openScreenPreviewPopup(
       pipWin = await docPip.requestWindow({ width: popupW, height: popupH });
       if (pipWin && pipWin.document) {
         pipRequested = true;
-        pipWin.addEventListener('pagehide', () => { pipClosedEarly = true; }, { once: true });
+        pipWin.addEventListener('pagehide', () => {
+          pipClosedEarly = true;
+          try {
+            if (pipIframe) pipIframe.src = 'about:blank';
+          } catch {
+            // ignore teardown error
+          }
+        }, { once: true });
         pipWin.document.title = `idis · ${titleFallback}`;
         pipWin.document.body.style.cssText = 'margin:0;padding:0;background:#000;overflow:hidden;width:100vw;height:100vh;';
         pipIframe = pipWin.document.createElement('iframe');
@@ -155,9 +162,12 @@ export async function openScreenPreviewPopup(
     const left = Math.max(0, Math.round((scrW - popupW) / 2));
     const top = Math.max(0, Math.round((scrH - popupH) / 2));
     const popupKey = screenId ? String(screenId).replace(/[^a-zA-Z0-9_]/g, '_') : 'default';
+    // Use a unique window name so opening a new preview (or retrying after a transient API failure)
+    // never clobbers an already-open cross-origin preview window with `about:blank`.
+    const uniquePopupName = `idis_preview_${popupKey}_${Date.now().toString(36)}`;
     popup = window.open(
       'about:blank',
-      `idis_preview_${popupKey}`,
+      uniquePopupName,
       `popup=yes,width=${popupW},height=${popupH},left=${left},top=${top},menubar=no,toolbar=no,location=no,status=no,personalbar=no,directories=no,scrollbars=no,resizable=yes`,
     );
     popupRequested = !!popup;
@@ -178,10 +188,14 @@ export async function openScreenPreviewPopup(
   const label = r.data.screen_label || titleFallback;
   if (pipRequested) {
     if (pipWin && !pipWin.closed && !pipClosedEarly && pipIframe) {
-      pipWin.document.title = `idis · ${label}`;
-      const sep = url.includes('?') ? '&' : '?';
-      pipIframe.src = `${url}${sep}doc_pip=1`;
-      onStatus?.(`已打开「${label}」无工具栏置顶小窗（Document PiP）。`, 'ok');
+      try {
+        pipWin.document.title = `idis · ${label}`;
+        const sep = url.includes('?') ? '&' : '?';
+        pipIframe.src = `${url}${sep}doc_pip=1`;
+        onStatus?.(`已打开「${label}」无工具栏置顶小窗（Document PiP）。`, 'ok');
+      } catch {
+        onStatus?.('预览小窗已关闭，请重新打开。', 'info');
+      }
     } else {
       onStatus?.('已取消打开预览小窗。', 'info');
     }

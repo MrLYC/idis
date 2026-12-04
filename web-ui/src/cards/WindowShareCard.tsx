@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { api, apiPost } from '../api';
 import { PipToggleButton } from '../components/PipToggleButton';
 import { useToast } from '../components/Toast';
@@ -15,6 +15,8 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
   const supported = !!state.host.supports_window_capture;
   const [windows, setWindows] = useState<ShareableWindowInfo[]>(state.windows || []);
   const [selectedId, setSelectedId] = useState(0);
+  const selectedIdRef = useRef(0);
+  selectedIdRef.current = selectedId;
   const [closedNotice, setClosedNotice] = useState(false);
   const [includePreview, setIncludePreview] = useState(true);
   const [msg, setMsg] = useState<{ text: string; kind: '' | 'ok' | 'err' | 'warn' }>({ text: '', kind: '' });
@@ -23,12 +25,14 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
     const list = state.windows || [];
     setWindows(list);
     // Privacy invariant: if the selected window closes between polls, NEVER auto-select list[0]!
-    if (selectedId && !list.some((w) => w.id === selectedId)) {
+    // Use selectedIdRef so clicking a newly refreshed window never re-runs this effect against stale state.windows.
+    const curSel = selectedIdRef.current;
+    if (curSel && !list.some((w) => w.id === curSel)) {
       setSelectedId(0);
       setClosedNotice(true);
       setMsg({ text: '所选窗口已关闭，已取消选中，请重新点选要共享的窗口。', kind: 'warn' });
     }
-  }, [state.windows, selectedId]);
+  }, [state.windows]);
 
   if (!supported) return null;
 
@@ -47,6 +51,10 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
     if (r.ok && r.data) {
       const list = r.data.windows || [];
       setWindows(list);
+      if (selectedIdRef.current && !list.some((w) => w.id === selectedIdRef.current)) {
+        setSelectedId(0);
+        setClosedNotice(true);
+      }
       setMsg({ text: `已刷新窗口列表（共 ${list.length} 个可共享窗口）。`, kind: 'ok' });
       showToast('窗口列表已刷新', 'ok');
     } else {
@@ -108,11 +116,13 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
 
   const previewText = selWin
     ? `已选：${formatWindowOptionLabel(selWin)} · 仅观看${
-        pushTargetIds.length === 0
-          ? (maxWebViewers === 0
-            ? '（暂无在线观众，当前观看上限为 0，可点「小窗浏览」或调大上限）'
-            : '（暂无在线网页观众，可先点「小窗浏览」或让浏览器连入）')
-          : ''
+        selWin.on_screen === false
+          ? '（⚠ 该窗口已最小化或在其他桌面，请先切到前台否则可能黑屏）'
+          : pushTargetIds.length === 0
+            ? (maxWebViewers === 0
+              ? '（暂无在线观众，当前观看上限为 0，可点「画中画」「预览窗」或调大上限）'
+              : '（暂无在线网页观众，可先点「画中画」「预览窗」或让浏览器连入）')
+            : ''
       }`
     : (closedNotice ? '所选窗口已关闭，请重新点选上方窗口' : '请点选上方窗口');
 
@@ -129,8 +139,8 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
     : previewIds.length > 0
       ? '当前无外部网页观众，点击可将所选窗口直接切换至已打开的预览窗'
       : (maxWebViewers === 0
-        ? '当前无在线观众（网页观看上限为 0，可先点「小窗浏览」或在上方调大观看上限）'
-        : '当前暂无在线网页观众（可先点「小窗浏览」或让浏览器连入）');
+        ? '当前无在线观众（网页观看上限为 0，可先点「画中画」「预览窗」或在上方调大观看上限）'
+        : '当前暂无在线网页观众（可先点「画中画」「预览窗」或让浏览器连入）');
 
   return (
     <div class="card" id="windowShareCard">
@@ -173,6 +183,9 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
               >
                 <bdi>{label}</bdi>{' '}
                 <span style={{ color: 'var(--muted)', fontSize: '11px' }}>{w.width}×{w.height}</span>
+                {w.on_screen === false && (
+                  <span class="badge warn" style={{ marginLeft: '4px', fontSize: '10px' }}>已最小化/其他桌面</span>
+                )}
               </button>
             );
           })

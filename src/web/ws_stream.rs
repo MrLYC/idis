@@ -81,6 +81,7 @@ pub(super) fn handle_ws_stream(
         is_admin_ws,
         initial_target_screen.as_deref(),
         is_preview_only,
+        is_admin_pip,
     ) {
         Ok(s) => s,
         Err(e) => {
@@ -112,14 +113,31 @@ pub(super) fn handle_ws_stream(
             }
         }
     }
+    struct PreviewAttachGuard<'a> {
+        state: &'a WebState,
+        token: Option<String>,
+    }
+    impl Drop for PreviewAttachGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(tok) = self.token.take() {
+                self.state.preview_ws_detached(&tok);
+            }
+        }
+    }
+    let _preview_attach_guard = if let WsAuth::PreviewCookie(ref tok) = ws_auth {
+        state.preview_ws_attached(tok);
+        Some(PreviewAttachGuard {
+            state: state.as_ref(),
+            token: Some(tok.clone()),
+        })
+    } else {
+        None
+    };
     let sub = SubFinishGuard {
         sub: Some(sub),
         registry: &state.registry,
     };
-    if is_admin_pip && is_preview_only {
-        state.registry.mark_web_subscriber_admin_pip(sub.id);
-    }
-    // `set_view_token` rotation/disable or `web_require_approval` flip can never slip past `kick_all_web_viewers`.
+    // `set_view_token` rotation/disable or `web_require_approval` flip can never slip past `kick_external_web_viewers`.
     let post_sub_auth_ok = match &ws_auth {
         WsAuth::AdminCookie(tok) => state.verify_admin_cookie(Some(tok)),
         WsAuth::ViewerCookie(tok) => state.verify_viewer_cookie(Some(tok)),
@@ -496,6 +514,7 @@ pub(super) fn handle_ws_stream(
                             if ping_count <= 30 && !reader_kicked.load(Ordering::Acquire) {
                                 if let Ok(mut w) = reader_writer.lock() {
                                     if reader_write_failed.load(Ordering::Acquire)
+                                        || reader_close_sent.load(Ordering::Acquire)
                                         || write_ws_frame_tcp_deadline(
                                             &mut w,
                                             0xA,
@@ -878,6 +897,7 @@ pub(super) fn handle_ws_stream(
                                 .is_err()
                             {
                                 write_failed = true;
+                                main_write_failed.store(true, Ordering::Release);
                                 break;
                             }
                         }
@@ -922,6 +942,7 @@ pub(super) fn handle_ws_stream(
                     .is_err()
                     {
                         write_failed = true;
+                        main_write_failed.store(true, Ordering::Release);
                         break;
                     }
                 }
@@ -1047,6 +1068,7 @@ pub(super) fn handle_ws_stream(
                     drop(w);
                     if write_res.is_err() {
                         write_failed = true;
+                        main_write_failed.store(true, Ordering::Release);
                         break;
                     }
                     if chunk.is_keyframe {
@@ -1170,6 +1192,7 @@ pub(super) fn handle_ws_stream(
                     .is_err()
                     {
                         write_failed = true;
+                        main_write_failed.store(true, Ordering::Release);
                         break;
                     }
                     drop(w);
@@ -1332,26 +1355,25 @@ pub(super) fn handle_ws_stream(
             .unregister_and_maybe_reset(viewer_id, || state.mux_cache.reset());
     }
     drop(sub);
-    if !write_failed
-        && !main_write_failed.load(Ordering::Acquire)
-        && !close_sent.swap(true, Ordering::AcqRel)
-    {
+    if !write_failed && !main_write_failed.load(Ordering::Acquire) {
         if let Ok(mut w) = shared_writer.try_lock() {
-            let close_payload: &[u8] = if kicked_by_lock {
-                // Custom RFC 6455 close code 4002 ("host screen locked") so viewer stops auto-reconnecting.
-                &4002u16.to_be_bytes()
-            } else if kicked_by_admin {
-                // Custom RFC 6455 close code 4001 ("kicked by admin") so viewer stops auto-reconnecting.
-                &4001u16.to_be_bytes()
-            } else {
-                &[]
-            };
-            let _ = write_ws_frame_tcp_deadline(
-                &mut w,
-                0x8,
-                close_payload,
-                Instant::now() + Duration::from_millis(200),
-            );
+            if !close_sent.swap(true, Ordering::AcqRel) {
+                let close_payload: &[u8] = if kicked_by_lock {
+                    // Custom RFC 6455 close code 4002 ("host screen locked") so viewer stops auto-reconnecting.
+                    &4002u16.to_be_bytes()
+                } else if kicked_by_admin {
+                    // Custom RFC 6455 close code 4001 ("kicked by admin") so viewer stops auto-reconnecting.
+                    &4001u16.to_be_bytes()
+                } else {
+                    &[]
+                };
+                let _ = write_ws_frame_tcp_deadline(
+                    &mut w,
+                    0x8,
+                    close_payload,
+                    Instant::now() + Duration::from_millis(200),
+                );
+            }
         }
     }
     // Always shut down lock-free so any blocked `reader_handle` Pong/read unblocks immediately.

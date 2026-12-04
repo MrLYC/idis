@@ -8,6 +8,7 @@ import {
 
 const FIRST_FRAME_TIMEOUT_MS = 6000;
 const READY_IDLE_TIMEOUT_MS = 20000;
+const WS_SILENCE_TIMEOUT_MS = 45000;
 const RECOVERY_HINT = '可改用预览窗';
 
 function normalizeKey(screenId) {
@@ -61,8 +62,11 @@ export function createDirectPipController(deps = {}) {
   let userClosedDuringSwitch = false;
   let needsTimelineReset = false;
   let deferredSoftResetCodec = null;
+  let pendingSeekAfterReset = false;
   let userPaused = false;
   let readyExpiryTimer = 0;
+  let wsWatchdogTimer = 0;
+  let lastWsActivityAt = 0;
   let statusCb = null;
   let pageHideBound = false;
 
@@ -105,6 +109,27 @@ export function createDirectPipController(deps = {}) {
     }
   }
 
+  function clearWsWatchdog() {
+    if (wsWatchdogTimer) {
+      clearTimer(wsWatchdogTimer);
+      wsWatchdogTimer = 0;
+    }
+  }
+
+  function armWsWatchdog(gen, myWs) {
+    clearWsWatchdog();
+    lastWsActivityAt = nowFn();
+    wsWatchdogTimer = setTimer(() => {
+      wsWatchdogTimer = 0;
+      if (streamGen !== gen || ws !== myWs) return;
+      if (nowFn() - lastWsActivityAt >= WS_SILENCE_TIMEOUT_MS) {
+        void failAndClose('画中画视频流长时间无响应，已自动关闭，请重新打开');
+      } else {
+        armWsWatchdog(gen, myWs);
+      }
+    }, WS_SILENCE_TIMEOUT_MS);
+  }
+
   function cancelPending() {
     const p = pendingAttempt;
     pendingAttempt = null;
@@ -124,6 +149,7 @@ export function createDirectPipController(deps = {}) {
 
   function closeWsOnly() {
     cancelPending();
+    clearWsWatchdog();
     streamGen++;
     const oldWs = ws;
     ws = null;
@@ -143,36 +169,26 @@ export function createDirectPipController(deps = {}) {
   }
 
   function detachMediaSource() {
-    const prevMs = mediaSource;
-    const prevSb = sourceBuffer;
     sbQueue = [];
     pendingInit = null;
     sourceBuffer = null;
     mediaSource = null;
     lastAppendedKind = 0;
     lastIdrBufferedTime = 0;
-    if (prevMs) {
-      try {
-        if (prevSb && prevMs.readyState === 'open') {
-          if (prevSb.updating) {
-            try { prevSb.abort(); } catch { /* ignore */ }
-          }
-          try { prevMs.removeSourceBuffer(prevSb); } catch { /* ignore */ }
-        }
-        if (prevMs.readyState === 'open') {
-          try { prevMs.endOfStream(); } catch { /* ignore */ }
-        }
-      } catch {
-        // ignore teardown error
-      }
-    }
+    // Do NOT call `prevMs.removeSourceBuffer()` or `prevMs.endOfStream()` synchronously:
+    // on macOS Chromium (especially inside VideoOverlayWindowMac / PWA app shims), forcing
+    // synchronous SourceBuffer removal while VideoToolbox or PiP NSWindow is mid-teardown
+    // can trigger a GPU/Browser process crash. Let src reassignment / deferred clear detach it.
     if (videoEl && videoEl._msUrl && urlApi) {
-      try { urlApi.revokeObjectURL(videoEl._msUrl); } catch { /* ignore */ }
+      const oldUrl = videoEl._msUrl;
       videoEl._msUrl = null;
+      setTimer(() => {
+        try { urlApi.revokeObjectURL(oldUrl); } catch { /* ignore */ }
+      }, 250);
     }
   }
 
-  function stopDirectStream(clearSrc) {
+  function stopDirectStream(clearSrc, deferSrcClear = false) {
     closeWsOnly();
     clearReadyExpiry();
     detachMediaSource();
@@ -182,14 +198,28 @@ export function createDirectPipController(deps = {}) {
     awaitingIdr = true;
     needsTimelineReset = false;
     deferredSoftResetCodec = null;
+    pendingSeekAfterReset = false;
     userPaused = false;
     if (clearSrc && videoEl) {
-      try {
-        videoEl.pause();
-        videoEl.removeAttribute('src');
-        videoEl.load();
-      } catch {
-        // ignore
+      const v = videoEl;
+      const clearNow = () => {
+        // Only clear if a newer stream hasn't already attached to this video element.
+        if (ws || mediaSource) return;
+        try {
+          v.pause();
+          v.removeAttribute('src');
+          v.load();
+        } catch {
+          // ignore
+        }
+      };
+      if (deferSrcClear) {
+        try { v.pause(); } catch { /* ignore */ }
+        // Wait for AppKit / VideoOverlayWindowMac to complete leavepictureinpicture teardown
+        // before resetting the media pipeline.
+        setTimer(clearNow, 80);
+      } else {
+        clearNow();
       }
     }
   }
@@ -209,12 +239,13 @@ export function createDirectPipController(deps = {}) {
 
   async function closeDirectPip() {
     const v = videoEl;
+    const wasInPip = isPipActiveOnVideo(v);
     switchingScreen = false;
     userClosedDuringSwitch = false;
     pendingScreenKey = null;
     pendingLabel = '';
     await exitPipIfActive(v);
-    stopDirectStream(true);
+    stopDirectStream(true, wasInPip);
     resetUiState();
   }
 
@@ -236,7 +267,7 @@ export function createDirectPipController(deps = {}) {
       userClosedDuringSwitch = true;
       return;
     }
-    stopDirectStream(true);
+    stopDirectStream(true, true);
     pendingScreenKey = null;
     pendingLabel = '';
     resetUiState();
@@ -285,6 +316,7 @@ export function createDirectPipController(deps = {}) {
       sendNeedIdr();
     });
     v.addEventListener('error', () => {
+      if (!mediaSource) return;
       if (!state.activeScreenId && !state.busyScreenId && !state.readyScreenId) return;
       void failAndClose('画中画画面解码异常，已自动关闭，请重新打开');
     });
@@ -304,6 +336,7 @@ export function createDirectPipController(deps = {}) {
 
   function trimAndChaseLive(v) {
     if (!sourceBuffer || sourceBuffer.updating || !v.buffered || v.buffered.length === 0) return;
+    const forceSeek = pendingSeekAfterReset;
     const plan = computeChasePlan({
       start: v.buffered.start(0),
       end: v.buffered.end(v.buffered.length - 1),
@@ -312,7 +345,9 @@ export function createDirectPipController(deps = {}) {
       lastIdrBufferedTime,
       paused: !!v.paused,
       userPaused,
+      forceSeek,
     });
+    if (forceSeek) pendingSeekAfterReset = false;
     if (v.playbackRate !== plan.nextRate) v.playbackRate = plan.nextRate;
     if (plan.seekTo !== null) v.currentTime = plan.seekTo;
     if (plan.needIdr) sendNeedIdr();
@@ -335,8 +370,19 @@ export function createDirectPipController(deps = {}) {
     sbQueue = plan.queue;
     awaitingIdr = plan.awaitingIdr;
     if (plan.needIdr) sendNeedIdr();
+    let evicted = false;
     if (plan.removeRange && sourceBuffer && !sourceBuffer.updating) {
-      try { sourceBuffer.remove(plan.removeRange[0], plan.removeRange[1]); } catch { /* ignore */ }
+      try {
+        sourceBuffer.remove(plan.removeRange[0], plan.removeRange[1]);
+        evicted = true;
+      } catch {
+        evicted = false;
+      }
+    }
+    if (!evicted) {
+      if (!currentCodec || !softResetSourceBuffer(currentCodec, true)) {
+        void failAndClose('画中画解码缓冲配额已满，已自动关闭，请重新打开');
+      }
     }
   }
 
@@ -366,12 +412,10 @@ export function createDirectPipController(deps = {}) {
       pendingInit = null;
     }
     if (sb.updating) {
-      try {
-        sb.abort();
-      } catch {
-        deferredSoftResetCodec = codec;
-        return true;
-      }
+      // Never call sb.abort() mid-appendBuffer: wait cleanly for updateend to avoid
+      // ChunkDemuxer / VideoToolbox races on macOS Chromium.
+      deferredSoftResetCodec = codec;
+      return true;
     }
     try {
       if (codec !== currentCodec) {
@@ -392,6 +436,7 @@ export function createDirectPipController(deps = {}) {
       currentCodec = codec;
       lastAppendedKind = 0;
       lastIdrBufferedTime = 0;
+      pendingSeekAfterReset = true;
       return true;
     } catch {
       return false;
@@ -437,7 +482,7 @@ export function createDirectPipController(deps = {}) {
     v._msUrl = objUrl;
     v.src = objUrl;
     myMs.addEventListener('sourceopen', () => {
-      if (mediaSource !== myMs) return;
+      if (mediaSource !== myMs || sourceBuffer || (myMs.sourceBuffers && myMs.sourceBuffers.length > 0)) return;
       try {
         const mySb = myMs.addSourceBuffer(mime);
         sourceBuffer = mySb;
@@ -451,16 +496,20 @@ export function createDirectPipController(deps = {}) {
       } catch {
         void failAndClose('画中画初始化解码器失败，已自动关闭');
       }
-    });
+    }, { once: true });
     v.play().catch(() => {});
     return true;
   }
 
   function handleInitMeta(v, gen, meta) {
     if (meta.screen_label) pendingLabel = meta.screen_label;
+    const pipOpen = isPipActiveOnVideo(v);
+    const hasUsableMs = pipOpen
+      ? (!!mediaSource && mediaSource.readyState === 'open' && !!sourceBuffer)
+      : !!mediaSource;
     const decision = decideInitAction(meta, {
-      hasMediaSource: !!mediaSource,
-      pipOpen: isPipActiveOnVideo(v),
+      hasMediaSource: hasUsableMs,
+      pipOpen,
       codec: currentCodec,
       dims: currentDims,
       epoch: currentEpoch,
@@ -480,6 +529,7 @@ export function createDirectPipController(deps = {}) {
       return;
     }
     if (decision.action === 'in_band_resize') {
+      currentCodec = meta.codec;
       awaitingIdr = true;
       currentDims = decision.dimsKey;
       return;
@@ -489,7 +539,12 @@ export function createDirectPipController(deps = {}) {
       awaitingIdr = true;
       currentDims = decision.dimsKey;
       if (!resetDirectMediaSource(v, meta.codec)) {
-        settlePending(gen, { ok: false, reason: `当前浏览器不支持解码 ${meta.codec}，${RECOVERY_HINT}` });
+        const reason = `当前浏览器不支持解码 ${meta.codec}，${RECOVERY_HINT}`;
+        if (pendingAttempt && pendingAttempt.gen === gen) {
+          settlePending(gen, { ok: false, reason });
+        } else {
+          void failAndClose(reason);
+        }
       }
     }
   }
@@ -524,6 +579,7 @@ export function createDirectPipController(deps = {}) {
         v.webkitSupportsPresentationMode('picture-in-picture') &&
         typeof v.webkitSetPresentationMode === 'function'
       ) {
+        if (v.paused) v.play().catch(() => {});
         v.webkitSetPresentationMode('picture-in-picture');
         return new Promise((resolve) => {
           const deadline = setTimer(() => {
@@ -587,21 +643,25 @@ export function createDirectPipController(deps = {}) {
     const myWs = new WsCtor(`${wsProto}//${loc.host}/api/admin/screens/ws${qs}`);
     myWs.binaryType = 'arraybuffer';
     ws = myWs;
+    armWsWatchdog(myGen, myWs);
 
     myWs.onmessage = (ev) => {
       if (streamGen !== myGen || ws !== myWs) return;
+      lastWsActivityAt = nowFn();
       if (typeof ev.data === 'string') {
         let meta;
         try { meta = JSON.parse(ev.data); } catch { return; }
         if (meta.type === 'init' && meta.codec) {
           handleInitMeta(v, myGen, meta);
+        } else if (meta.type === 'host_lock' && meta.locked) {
+          void failAndClose('主机已锁屏，画中画预览已暂停并自动关闭');
         }
         return;
       }
       const bytes = new Uint8Array(ev.data);
       const wasAwaiting = awaitingIdr;
       handleBinary(bytes);
-      if (wasAwaiting && !awaitingIdr && isPipActiveOnVideo(v)) {
+      if (wasAwaiting && !awaitingIdr && !deferredSoftResetCodec && isPipActiveOnVideo(v)) {
         settlePending(myGen, { ok: true });
       }
     };
@@ -609,15 +669,25 @@ export function createDirectPipController(deps = {}) {
       if (streamGen !== myGen) return;
       settlePending(myGen, { ok: false, reason: '画中画视频流连接失败（请确认目标窗口未关闭且主机未锁屏/省电）' });
     };
-    myWs.onclose = () => {
+    myWs.onclose = (ev) => {
       if (streamGen !== myGen) return;
+      if (ws === myWs) ws = null;
+      clearWsWatchdog();
+      const closeReason = ev?.code === 4002
+        ? '主机已锁屏，画中画已自动关闭'
+        : ev?.code === 4001
+          ? '管理员已断开该画面流，画中画已自动关闭'
+          : '画中画视频流已断开（目标窗口可能已关闭）';
       if (pendingAttempt && pendingAttempt.gen === myGen) {
-        settlePending(myGen, { ok: false, reason: '画中画视频流已断开（目标窗口可能已关闭）' });
+        settlePending(myGen, { ok: false, reason: closeReason });
         return;
       }
-      if (state.activeScreenId || state.readyScreenId) {
+      if (state.activeScreenId || state.readyScreenId || state.busyScreenId) {
         const label = pendingLabel || state.label;
-        void closeDirectPip().then(() => onStatus?.(`「${label}」画面已结束，画中画已自动关闭。`, 'info'));
+        const msg = ev?.code === 4002 || ev?.code === 4001
+          ? closeReason
+          : `「${label}」画面已结束，画中画已自动关闭。`;
+        void closeDirectPip().then(() => onStatus?.(msg, 'info'));
       }
     };
 
@@ -632,10 +702,12 @@ export function createDirectPipController(deps = {}) {
     const screenKey = normalizeKey(screenId);
     const v0 = videoEl;
 
-    if (state.readyScreenId === screenKey && v0 && v0.readyState >= 1 && ws && ws.readyState === 1) {
-      const entering = enterPipNow(v0);
+    if (state.readyScreenId === screenKey && !state.busyScreenId && v0 && v0.readyState >= 1 && ws && ws.readyState === 1) {
+      const readyGen = streamGen;
       clearReadyExpiry();
-      const ok = await entering;
+      emitState({ busyScreenId: screenKey, readyScreenId: null });
+      const ok = await enterPipNow(v0);
+      if (streamGen !== readyGen || !ws || ws.readyState !== 1) return;
       if (ok) {
         pendingScreenKey = screenKey;
         emitState({ activeScreenId: screenKey, readyScreenId: null, busyScreenId: null });
@@ -676,7 +748,9 @@ export function createDirectPipController(deps = {}) {
       userClosedDuringSwitch = false;
       userPaused = false;
     } else {
-      stopDirectStream(true);
+      // Do not synchronously run `v.removeAttribute('src'); v.load()` when immediately starting a
+      // replacement stream: let `resetDirectMediaSource` assign the new ObjectURL cleanly.
+      stopDirectStream(false);
     }
     pendingScreenKey = screenKey;
     pendingLabel = titleFallback;
@@ -717,7 +791,7 @@ export function createDirectPipController(deps = {}) {
 
     if (hasTransientActivation()) {
       const ok = await enterPipNow(v);
-      if (streamGen !== myGen) return;
+      if (streamGen !== myGen || !ws || ws.readyState !== 1) return;
       if (ok) {
         emitState({ activeScreenId: screenKey, busyScreenId: null, readyScreenId: null, label });
         onStatus?.(`已弹出「${label}」画中画`, 'ok');

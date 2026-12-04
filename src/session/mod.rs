@@ -351,7 +351,8 @@ pub struct CaptureErrorNotice {
 
 /// Central session coordinator shared by Wi-Fi, USB, and Web transports.
 pub(super) type CachedWebFrameSlot = Arc<Mutex<Option<(u64, Arc<EncodedFrame>)>>>;
-pub(super) type CustomWebLastFramesMap = Arc<Mutex<HashMap<String, (u32, Arc<EncodedFrame>)>>>;
+pub(super) type CustomWebLastFramesMap =
+    Arc<Mutex<HashMap<String, (u64, u32, Arc<EncodedFrame>)>>>;
 pub(super) type WebControllerMouseSlot =
     Arc<Mutex<Option<(u64, flow_control::SharedCaptureHandle, f64, f64)>>>;
 

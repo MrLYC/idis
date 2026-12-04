@@ -1,8 +1,9 @@
 use super::http::{
-    csp_connect_src_for_host, ct_eq, generate_random_hex, is_json_content_type, is_loopback_peer,
-    is_safe_loopback_host, origin_matches_host, parse_cookies, parse_query_param,
-    percent_encode_query_val, read_http_request, send_admin_html_response, send_json,
-    send_response, send_viewer_html_response,
+    csp_connect_src_for_host, csp_frame_src_for_host, ct_eq, generate_random_hex,
+    is_json_content_type, is_loopback_peer, is_safe_loopback_host, origin_matches_host,
+    parse_cookies, parse_query_param, percent_encode_query_val, read_http_request,
+    send_admin_html_response, send_json, send_response, send_svg_response,
+    send_viewer_html_response,
 };
 use super::ws_stream::{handle_ws_stream, WsAuth};
 use super::{unix_now_secs, ListenerScope, WebState, SESSION_TTL};
@@ -75,6 +76,8 @@ struct ResetConfigReq {
 #[derive(Deserialize)]
 struct PresetNameReq {
     name: String,
+    #[serde(default)]
+    overwrite: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -136,6 +139,7 @@ struct UpdateSettingsReq {
     #[serde(alias = "max_screen_connections", alias = "max_connections")]
     max_extended_screens: Option<usize>,
     max_web_viewers: Option<usize>,
+    auto_open_web_viewers: Option<bool>,
     view_token: Option<String>,
     disable_view_token: Option<bool>,
     rotate_view_token: Option<bool>,
@@ -242,6 +246,7 @@ fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
         | ("POST", "/api/view/request-approval")
         | ("POST", "/api/view/logout") => Some(VIEWER_PUBLIC),
         ("GET", "/api/admin/qr")
+        | ("POST", "/api/admin/qr")
         | ("GET", "/api/admin/state")
         | ("POST", "/api/admin/sessions/disconnect")
         | ("POST", "/api/admin/viewers/disconnect")
@@ -446,17 +451,23 @@ pub(super) fn handle_connection(
                             let is_popup = parse_query_param(req.query.as_deref(), "popup")
                                 .as_deref()
                                 == Some("1");
-                            let redirect_loc = match (is_popup, bound_screen.as_deref()) {
-                                (true, Some(scr)) => format!(
-                                    "Location: /view?popup=1&screen={}",
-                                    percent_encode_query_val(scr)
-                                ),
-                                (true, None) => "Location: /view?popup=1".to_string(),
-                                (false, Some(scr)) => format!(
-                                    "Location: /view?screen={}",
-                                    percent_encode_query_val(scr)
-                                ),
-                                (false, None) => "Location: /view".to_string(),
+                            let is_doc_pip = parse_query_param(req.query.as_deref(), "doc_pip")
+                                .as_deref()
+                                == Some("1");
+                            let mut qparts: Vec<String> = Vec::new();
+                            if is_popup {
+                                qparts.push("popup=1".to_string());
+                            }
+                            if is_doc_pip {
+                                qparts.push("doc_pip=1".to_string());
+                            }
+                            if let Some(scr) = bound_screen.as_deref() {
+                                qparts.push(format!("screen={}", percent_encode_query_val(scr)));
+                            }
+                            let redirect_loc = if qparts.is_empty() {
+                                "Location: /view".to_string()
+                            } else {
+                                format!("Location: /view?{}", qparts.join("&"))
                             };
                             let hdrs = vec![
                                 // Session cookie (no Max-Age): the preview dies with the browser
@@ -589,7 +600,8 @@ pub(super) fn handle_connection(
         }
         ("GET", "/") | ("GET", "/admin") => {
             let connect_src = csp_connect_src_for_host(&req.headers);
-            send_admin_html_response(&mut stream, ADMIN_HTML.as_bytes(), &connect_src)
+            let frame_src = csp_frame_src_for_host(&req.headers);
+            send_admin_html_response(&mut stream, ADMIN_HTML.as_bytes(), &connect_src, &frame_src)
         }
         ("GET", "/api/auth/status") => {
             let viewer_enabled = state.view_token.lock().unwrap().is_some() || is_preview;
@@ -699,7 +711,7 @@ pub(super) fn handle_connection(
                     .cloned()
                     .unwrap_or_else(|| serde_json::json!({}));
                 let clean_payload = crate::debug_trace::sanitize_json_value(serde_json::json!({
-                    "peer": peer.ip().to_string(),
+                    "peer": crate::debug_trace::redact_bundle_network_text(&peer.ip().to_string()),
                     "role": if is_admin { "admin" } else { "viewer" },
                     "detail": data,
                 }));
@@ -753,6 +765,7 @@ pub(super) fn handle_connection(
             if ct_eq(payload.token.trim(), expected) {
                 state.clear_login_failures(peer.ip(), true);
                 state.registry.record_external_activity();
+                state.revoke_admin_cookie(admin_cookie);
                 let sid = state.create_admin_session();
                 info!("[web {peer}] Admin logged in");
                 let cookie = format!(
@@ -785,6 +798,7 @@ pub(super) fn handle_connection(
                 }
             }
             state.revoke_admin_cookie(admin_cookie);
+            state.sync_viewer_listener();
             let clear = "Set-Cookie: idis_admin=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
                 .to_string();
             send_json(
@@ -1172,13 +1186,44 @@ pub(super) fn handle_connection(
                 .map(|v| v.trim().eq_ignore_ascii_case("svg"))
                 .unwrap_or(false);
             match state.cached_qr_svg(text) {
-                Some(svg) if want_svg => send_response(
+                Some(svg) if want_svg => send_svg_response(&mut stream, svg.as_bytes()),
+                Some(svg) => send_json(
                     &mut stream,
                     "200 OK",
-                    "image/svg+xml; charset=utf-8",
                     &[],
-                    svg.as_bytes(),
+                    &serde_json::json!({ "ok": true, "svg": svg }),
                 ),
+                None => send_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &[],
+                    &serde_json::json!({ "error": "二维码生成失败" }),
+                ),
+            }
+        }
+        ("POST", "/api/admin/qr") => {
+            #[derive(Deserialize)]
+            struct QrReq {
+                text: String,
+            }
+            let Ok(payload) = serde_json::from_slice::<QrReq>(&req.body) else {
+                return send_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &[],
+                    &serde_json::json!({ "error": "invalid json" }),
+                );
+            };
+            let text = payload.text.trim();
+            if text.is_empty() || text.len() > 512 {
+                return send_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &[],
+                    &serde_json::json!({ "error": "二维码内容为空或超过 512 字节限制" }),
+                );
+            }
+            match state.cached_qr_svg(text) {
                 Some(svg) => send_json(
                     &mut stream,
                     "200 OK",
@@ -1231,11 +1276,16 @@ pub(super) fn handle_connection(
                 }
             };
             if let Some(id) = payload.id {
+                let preview_tag = state.registry.web_viewer_preview_session_tag(id);
                 if let Some(Some(fp)) = state.registry.kick_web_viewer(id) {
                     state.revoke_web_viewer_once(&fp);
                 }
+                if preview_tag.is_some() {
+                    state.revoke_preview_cookie(preview_tag.as_deref());
+                    state.sync_viewer_listener();
+                }
             } else {
-                for fp in state.registry.kick_all_web_viewers_with_fingerprints() {
+                for fp in state.registry.kick_external_web_viewers_with_fingerprints() {
                     state.revoke_web_viewer_once(&fp);
                 }
                 state.clear_web_once_approvals();
@@ -1684,7 +1734,7 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
         let urls: Vec<String> = conn
             .web_viewer_urls
             .iter()
-            .map(|u| format!("{u}?token={encoded}"))
+            .map(|u| format!("{u}#token={encoded}"))
             .collect();
         let qr = urls.first().and_then(|u| state.cached_qr_svg(u));
         (urls, qr)
@@ -1730,14 +1780,16 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
         })
         .collect();
     let (active_preset, custom_presets) = state.registry.list_presets();
+    let caps = state.registry.capabilities();
     let host_json = serde_json::json!({
         "host_name": host.host_name,
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "supports_hidpi": state.registry.supports_hidpi(),
+        "supports_virtual_display": caps.virtual_display,
         "supports_independent_web_screen": state.registry.supports_independent_web_screen(),
         "supports_window_capture": state.registry.supports_window_capture(),
-        "capabilities": state.registry.capabilities(),
+        "capabilities": caps,
         "executable_path": std::env::current_exe().ok().map(|p| p.display().to_string()),
         "last_capture_error": state.registry.last_capture_error(),
         "config_corrupt": state.registry.is_config_corrupt(),
@@ -2091,6 +2143,8 @@ fn handle_admin_settings(
     }
     if let Some(max_web) = payload.max_web_viewers {
         state.registry.set_max_web_viewers(max_web);
+    } else if payload.auto_open_web_viewers == Some(true) {
+        state.registry.auto_open_web_viewers_runtime();
     }
     if let Some(auto_mif) = payload.auto_max_in_flight {
         if auto_mif {
@@ -2699,7 +2753,11 @@ fn handle_admin_preset_save(
             &serde_json::json!({ "error": "invalid json" }),
         );
     };
-    match state.registry.save_current_as_preset(&payload.name) {
+    let overwrite = payload.overwrite.unwrap_or(true);
+    match state
+        .registry
+        .save_current_as_preset_with_overwrite(&payload.name, overwrite)
+    {
         Ok(preset) => {
             let (active_preset, presets) = state.registry.list_presets();
             info!("[web {peer}] Admin saved config preset {:?}", preset.name);
@@ -2715,12 +2773,15 @@ fn handle_admin_preset_save(
                 }),
             )
         }
-        Err(e) => send_json(
-            stream,
-            "400 Bad Request",
-            &[],
-            &serde_json::json!({ "error": format!("{e:#}") }),
-        ),
+        Err(e) => {
+            let msg = format!("{e:#}");
+            let status = if !overwrite && msg.contains("预设名称已存在") {
+                "409 Conflict"
+            } else {
+                "400 Bad Request"
+            };
+            send_json(stream, status, &[], &serde_json::json!({ "error": msg }))
+        }
     }
 }
 
@@ -3030,10 +3091,7 @@ fn handle_admin_trusted_rename(
             if !rec.is_web_browser() {
                 rec.auto_web_control = false;
             }
-            info!(
-                "[web {peer}] Admin renamed trusted device {} -> {:?}",
-                rec.fingerprint, rec.name
-            );
+            info!("[web {peer}] Admin renamed trusted device");
             send_json(
                 stream,
                 "200 OK",
@@ -3143,6 +3201,12 @@ fn handle_admin_viewer_set_screen(
                 "[web {peer}] Admin assigned viewer #{} target screen -> {:?}",
                 payload.id, applied
             );
+            let filtered_viewers: Vec<_> = state
+                .registry
+                .list_web_viewers()
+                .into_iter()
+                .filter(|v| !v.is_admin_pip)
+                .collect();
             send_json(
                 stream,
                 "200 OK",
@@ -3151,7 +3215,7 @@ fn handle_admin_viewer_set_screen(
                     "ok": true,
                     "target_screen": applied,
                     "screen_label": state.registry.describe_target_screen(applied.as_deref()),
-                    "web_viewers": state.registry.list_web_viewers(),
+                    "web_viewers": filtered_viewers,
                 }),
             )
         }
@@ -3187,6 +3251,12 @@ fn handle_admin_viewer_set_control(
                 "[web {peer}] Admin set viewer #{} remote control -> {}",
                 payload.id, granted
             );
+            let filtered_viewers: Vec<_> = state
+                .registry
+                .list_web_viewers()
+                .into_iter()
+                .filter(|v| !v.is_admin_pip)
+                .collect();
             send_json(
                 stream,
                 "200 OK",
@@ -3195,7 +3265,7 @@ fn handle_admin_viewer_set_control(
                     "ok": true,
                     "granted": granted,
                     "web_controller_id": state.registry.web_controller_id(),
-                    "web_viewers": state.registry.list_web_viewers(),
+                    "web_viewers": filtered_viewers,
                 }),
             )
         }
@@ -3278,7 +3348,7 @@ fn handle_admin_screens_browse(
         None => format!("/view?popup=1&ticket={}", percent_encode_query_val(&ticket)),
     };
     info!(
-        "[web {peer}] Admin opened popup preview for screen {:?} ({screen_label}, {width}x{height}) on viewer port {}",
+        "[web {peer}] Admin opened popup preview for screen {:?} ({width}x{height}) on viewer port {}",
         screen_id_opt.as_deref().unwrap_or("default"),
         vaddr.port()
     );

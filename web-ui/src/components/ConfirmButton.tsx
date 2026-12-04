@@ -1,3 +1,4 @@
+import type { JSX } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 
 interface ConfirmButtonProps {
@@ -6,19 +7,22 @@ interface ConfirmButtonProps {
   className?: string;
   disabled?: boolean;
   title?: string;
+  style?: JSX.CSSProperties;
   onConfirm: () => void | Promise<void>;
 }
 
-/** Two-step armed confirmation button (auto-disarms after 3.5s) for destructive actions. */
+/** Two-step armed confirmation button (auto-disarms after 3.5s) with async busy guard. */
 export function ConfirmButton({
   label,
   confirmLabel,
   className = 'danger',
   disabled = false,
   title,
+  style,
   onConfirm,
 }: ConfirmButtonProps) {
   const [armed, setArmed] = useState(false);
+  const [busy, setBusy] = useState(false);
   const timerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -27,7 +31,8 @@ export function ConfirmButton({
     };
   }, []);
 
-  const handleClick = () => {
+  const handleClick = async () => {
+    if (busy || disabled) return;
     if (!armed) {
       setArmed(true);
       if (timerRef.current !== null) window.clearTimeout(timerRef.current);
@@ -42,17 +47,25 @@ export function ConfirmButton({
       timerRef.current = null;
     }
     setArmed(false);
-    void onConfirm();
+    setBusy(true);
+    try {
+      await onConfirm();
+    } finally {
+      setBusy(false);
+    }
   };
+
+  const armedClass = className === 'warn' ? 'danger' : 'warn';
 
   return (
     <button
       type="button"
-      class={armed ? 'danger' : className}
-      disabled={disabled}
+      class={armed ? armedClass : className}
+      disabled={disabled || busy}
       title={title}
+      style={style}
       data-armed={armed ? '1' : undefined}
-      onClick={handleClick}
+      onClick={() => void handleClick()}
     >
       {armed ? confirmLabel : label}
     </button>

@@ -362,16 +362,39 @@ async function main() {
         'edge gesture save must use Rust kind "toggle_auto_screenshot"'
       );
 
-      // 7f. Disable view token must POST { disable_view_token: true } (ConfirmButton 2-click)
+      // 7f. Disable view token must POST { disable_view_token: true }, hide QR, and expose clickable empty QR quick-gen shortcut!
       srv.requests.length = 0;
       await page.locator('#viewerConnCard button:has-text("关闭观看")').click();
       await page.locator('#viewerConnCard button:has-text("确认关闭观看？")').click();
-      await page.waitForTimeout(150);
+      await page.waitForSelector('#btnQuickGenWebQr');
       assert.ok(
         srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.disable_view_token === true),
         'disable view token must POST { disable_view_token: true }'
       );
-      console.log('PASS [E2E 7/9]: Strict Rust API contracts (QR SVG, permissions, YAML, polling, gestures, disable_view_token)');
+      assert.equal(
+        await page.locator('#viewerQrSlot img').count(),
+        0,
+        'disabling view token must NOT display a fake public QR image'
+      );
+      // Clicking the empty QR placeholder shortcut must rotate token and restore QR
+      srv.requests.length = 0;
+      await page.locator('#btnQuickGenWebQr').click();
+      await page.waitForSelector('#viewerQrSlot img');
+      assert.ok(
+        srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.rotate_view_token === true),
+        'clicking empty Web QR placeholder shortcut must POST { rotate_view_token: true }'
+      );
+
+      // 7g. Edge gestures must use 3 sku-chip groups + screen-edge labels (no 左上角) + no raw follow_ipad enum
+      assert.equal(await page.locator('#gestureEdgeZoneChips .sku-chip').count(), 4, 'edge zone must use sku-chips');
+      assert.equal(await page.locator('#gestureMinSwipeChips .sku-chip').count(), 4, 'min swipe must use sku-chips');
+      assert.equal(await page.locator('#gestureMoveCursorChips .sku-chip').count(), 2, 'move cursor must use sku-chips');
+      const gestText = await page.locator('#gesturesCard').innerText();
+      assert.ok(gestText.includes('左边缘上半屏') && gestText.includes('右边缘上半屏'), 'gesture slots must describe screen edges (上半屏/下半屏)');
+      assert.ok(!gestText.includes('左上角'), 'gesture slots must NOT say 左上角');
+      const webPrevText = await page.locator('#webDraftPreview').innerText();
+      assert.ok(!webPrevText.includes('follow_ipad'), `webDraftPreview must not leak raw enum: ${webPrevText}`);
+      console.log('PASS [E2E 7/9]: Strict Rust API contracts, QR empty-slot shortcuts & restored v0.4.3 UX');
     }
 
     // =========================================================================

@@ -21,13 +21,19 @@ import { closeDirectPip } from './utils/directPip';
 
 function AdminAppInner() {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
+  const [authError, setAuthError] = useState<string>('');
   const [state, setState] = useState<AdminState | null>(null);
   const [configCardOpen, setConfigCardOpen] = useState(false);
+  const [syncGen, setSyncGen] = useState(0);
   const pollMsRef = useRef(2000);
   const refreshBusyRef = useRef(false);
   const refreshQueuedRef = useRef(false);
   const lastStateJsonRef = useRef('');
   const authGenRef = useRef(0);
+
+  const bumpSyncGen = useCallback(() => {
+    setSyncGen((g) => g + 1);
+  }, []);
 
   const refreshAdmin = useCallback(async () => {
     if (refreshBusyRef.current) {
@@ -71,16 +77,25 @@ function AdminAppInner() {
   const checkAuth = useCallback(async () => {
     const r = await api<AuthStatus>('/api/auth/status');
     if (r.ok && r.data) {
+      setAuthError('');
       setAuth(r.data);
       if (r.data.admin_logged_in) {
         await refreshAdmin();
       }
+    } else {
+      setAuthError(r.data?.error || '无法连接到主机控制端，正在等待恢复...');
     }
   }, [refreshAdmin]);
 
   useEffect(() => {
     void checkAuth();
   }, [checkAuth]);
+
+  useEffect(() => {
+    if (auth !== null || !authError) return;
+    const t = window.setTimeout(() => { void checkAuth(); }, 3000);
+    return () => window.clearTimeout(t);
+  }, [auth, authError, checkAuth]);
 
   useEffect(() => {
     if (!auth?.admin_logged_in) return;
@@ -110,10 +125,19 @@ function AdminAppInner() {
   }, [auth?.admin_logged_in, refreshAdmin]);
 
   const debugOn = !!(state?.host.debug_logging_enabled ?? state?.host.debug_enabled ?? auth?.debug_logging_enabled);
-  const serviceMode = !!state?.host.capabilities?.windows_service_mode;
+  const serviceMode = !!(
+    state?.host.capabilities?.secure_desktop_capture
+    ?? state?.host.capabilities?.windows_service_mode
+  );
   const viewerPort = state?.connection?.web_viewer_port || state?.connection?.viewer_port;
-  const viewerHref = viewerPort
-    ? `${location.protocol}//${location.hostname}:${viewerPort}/view`
+  const viewerPublicReady = !!(
+    state?.settings?.view_token_enabled
+    && (state?.settings?.max_web_viewers ?? 0) > 0
+    && !state?.settings?.low_power
+    && viewerPort
+  );
+  const viewerHref = viewerPublicReady
+    ? `${location.protocol}//${location.hostname}:${viewerPort}/view${state?.settings?.view_token ? `#token=${encodeURIComponent(state.settings.view_token)}` : ''}`
     : undefined;
 
   return (
@@ -147,7 +171,7 @@ function AdminAppInner() {
               id="tabView"
               href={viewerHref}
               target="_blank"
-              rel="noopener"
+              rel="noopener noreferrer"
               style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}
             >
               网页副屏观看 ↗
@@ -158,7 +182,16 @@ function AdminAppInner() {
 
       <main>
         {auth === null ? (
-          <div class="card" style={{ color: 'var(--muted)' }}>正在连接主机控制端...</div>
+          <div class="card" style={{ color: 'var(--muted)' }}>
+            {authError ? (
+              <div class="row" style={{ justifyContent: 'space-between' }}>
+                <span style={{ color: 'var(--warn)' }}>{authError}</span>
+                <button type="button" class="primary" onClick={() => void checkAuth()}>立即重试</button>
+              </div>
+            ) : (
+              '正在连接主机控制端...'
+            )}
+          </div>
         ) : !auth.admin_logged_in ? (
           <LoginCard onLoggedIn={checkAuth} />
         ) : !state ? (
@@ -185,21 +218,21 @@ function AdminAppInner() {
                 setAuth((prev) => ({ ...(prev || { admin_auth_required: true }), admin_logged_in: false }));
               }}
             />
-            <PortsAndQrCard state={state} onRefresh={refreshAdmin} />
+            <PortsAndQrCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
             <ActiveConnectionsCard state={state} onRefresh={refreshAdmin} />
-            <PresetsCard state={state} onRefresh={refreshAdmin} />
-            <GlobalConfigCard state={state} onRefresh={refreshAdmin} />
-            <IpadScreenCard state={state} onRefresh={refreshAdmin} />
-            <EdgeGesturesCard state={state} onRefresh={refreshAdmin} />
-            <WebScreenCard state={state} onRefresh={refreshAdmin} />
+            <PresetsCard state={state} onRefresh={async () => { bumpSyncGen(); await refreshAdmin(); }} />
+            <GlobalConfigCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
+            <IpadScreenCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
+            <EdgeGesturesCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
+            <WebScreenCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
             <VirtualDisplaysCard state={state} onRefresh={refreshAdmin} />
             <WindowShareCard state={state} onRefresh={refreshAdmin} />
-            <AutoScreenshotCard state={state} onRefresh={refreshAdmin} />
+            <AutoScreenshotCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
             <CliYamlLogsCards
               state={state}
               configCardOpen={configCardOpen}
               onConfigCardToggle={setConfigCardOpen}
-              onRefresh={refreshAdmin}
+              onRefresh={async () => { bumpSyncGen(); await refreshAdmin(); }}
             />
             <TrustedDevicesCard state={state} onRefresh={refreshAdmin} />
           </section>

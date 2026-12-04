@@ -618,6 +618,9 @@ impl SessionRegistry {
                 if let Ok(mut lf) = self.last_standalone_web_frame.lock() {
                     *lf = None;
                 }
+                if let Ok(mut clf) = self.custom_web_last_frames.lock() {
+                    clf.clear();
+                }
             }
             (true, LockAction::Disconnect) => {
                 if self.lock_state_epoch.load(Ordering::Acquire) != epoch {
@@ -635,6 +638,9 @@ impl SessionRegistry {
                 }
                 if let Ok(mut lf) = self.last_standalone_web_frame.lock() {
                     *lf = None;
+                }
+                if let Ok(mut clf) = self.custom_web_last_frames.lock() {
+                    clf.clear();
                 }
                 info!("Host locked (web=disconnect): disconnecting all Web viewers and releasing standalone Web virtual display");
                 self.revoke_web_controller("host_locked");
@@ -659,6 +665,9 @@ impl SessionRegistry {
                     if let Ok(mut lf) = self.last_standalone_web_frame.lock() {
                         *lf = None;
                     }
+                    if let Ok(mut clf) = self.custom_web_last_frames.lock() {
+                        clf.clear();
+                    }
                     self.request_active_keyframes();
                 }
                 // Always check if standalone Web capture needs to resume (covers grace-period mode/iPad transitions),
@@ -670,6 +679,7 @@ impl SessionRegistry {
                     || (act_web == LockAction::Keep && can_capture_while_locked)
                 {
                     self.resume_standalone_web_capture_if_needed();
+                    self.resume_custom_web_captures_if_needed();
                 }
             }
         }

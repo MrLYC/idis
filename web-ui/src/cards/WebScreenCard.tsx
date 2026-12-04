@@ -9,6 +9,7 @@ import { openScreenPreviewPopup } from '../utils/format';
 
 interface WebScreenCardProps {
   state: AdminState;
+  syncGen?: number;
   onRefresh: () => Promise<void>;
 }
 
@@ -45,7 +46,7 @@ const WEB_EDGE_PRESETS = [
   { value: 'custom', label: '自定义' },
 ];
 
-export function WebScreenCard({ state, onRefresh }: WebScreenCardProps) {
+export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardProps) {
   const showToast = useToast();
   const s = state.settings;
   const v = state.video;
@@ -64,38 +65,76 @@ export function WebScreenCard({ state, onRefresh }: WebScreenCardProps) {
     screenMode: (s.web_screen_mode || (s.web_independent_screen ? 'independent' : 'follow_ipad')) as WebScreenMode,
     requireApproval: s.web_require_approval !== false,
     limitKey: limitKeyOf(s.max_web_viewers ?? 0),
-    maxViewers: s.max_web_viewers ?? 0,
+    maxViewers: String(s.max_web_viewers ?? 0),
     qualKey: qualKeyOf(v.web_fps, v.web_bitrate_mbps),
-    webFps: v.web_fps || 30,
-    webBitrate: v.web_bitrate_mbps || 8,
+    webFps: String(v.web_fps || 30),
+    webBitrate: String(v.web_bitrate_mbps || 8),
     resKey: resKeyOf(v.web_width, v.web_height),
-    webW: v.web_width || 1280,
-    webH: v.web_height || 720,
+    webW: String(v.web_width || 1280),
+    webH: String(v.web_height || 720),
     webHidpi: supportsHidpi ? (v.web_hidpi >= 2 ? 2 : 1) : 1,
     edgeKey: edgeKeyOf(v.web_max_pixel_edge),
-    webEdge: v.web_max_pixel_edge || 1920,
+    webEdge: String(v.web_max_pixel_edge || 1920),
     p2pEnabled: s.p2p_relay_enabled !== false,
   };
 
-  const { draft, dirty, patchDraft, reset, markSaved } = useServerDraft(serverDraft);
+  const { draft, dirty, patchDraft, reset, markSaved } = useServerDraft(serverDraft, syncGen);
   const [msg, setMsg] = useState<{ text: string; kind: '' | 'ok' | 'err' | 'warn' }>({ text: '', kind: '' });
 
   const apply = async () => {
-    const w = draft.resKey === '0x0' ? 0 : draft.webW;
-    const h = draft.resKey === '0x0' ? 0 : draft.webH;
-    const edge = draft.edgeKey === '0' ? 0 : draft.webEdge;
-    const r = await apiPost('/api/admin/settings', {
-      web_screen_mode: draft.screenMode,
-      web_require_approval: draft.requireApproval,
-      max_web_viewers: draft.maxViewers,
-      web_fps: draft.webFps,
-      web_bitrate_mbps: draft.webBitrate,
-      web_width: w,
-      web_height: h,
-      web_hidpi: draft.webHidpi,
-      web_max_pixel_edge: edge,
-      p2p_relay_enabled: draft.p2pEnabled,
-    });
+    const maxViewers = Number(draft.maxViewers);
+    const webFps = Number(draft.webFps);
+    const webBitrate = Number(draft.webBitrate);
+    const w = draft.resKey === '0x0' ? 0 : Number(draft.webW);
+    const h = draft.resKey === '0x0' ? 0 : Number(draft.webH);
+    const edge = draft.edgeKey === '0' ? 0 : Number(draft.webEdge);
+
+    if (!Number.isInteger(maxViewers) || maxViewers < 0 || maxViewers > 128) {
+      setMsg({ text: '观看人数上限需在 0 ~ 128 之间', kind: 'err' });
+      return;
+    }
+    if (!Number.isInteger(webFps) || webFps < 5 || webFps > 120) {
+      setMsg({ text: '网页帧率 FPS 需在 5 ~ 120 之间', kind: 'err' });
+      return;
+    }
+    if (!Number.isInteger(webBitrate) || webBitrate < 2 || webBitrate > 60) {
+      setMsg({ text: '网页码率需在 2 ~ 60 Mbps 之间', kind: 'err' });
+      return;
+    }
+    if ((w !== 0 || h !== 0) && (!Number.isInteger(w) || !Number.isInteger(h) || w < 320 || w > 3840 || h < 240 || h > 2160)) {
+      setMsg({ text: '网页分辨率需为 0（自动）或 320×240 ~ 3840×2160', kind: 'err' });
+      return;
+    }
+    if (edge !== 0 && (!Number.isInteger(edge) || edge < 640 || edge > 3840)) {
+      setMsg({ text: '推流长边上限需为 0 或 640 ~ 3840 px', kind: 'err' });
+      return;
+    }
+
+    // Diff-patch only changed fields so unrelated fields (e.g. idle-closed max_web_viewers or CLI overrides) stay untouched.
+    const payload: Record<string, unknown> = {};
+    if (draft.screenMode !== serverDraft.screenMode) payload.web_screen_mode = draft.screenMode;
+    if (draft.requireApproval !== serverDraft.requireApproval) payload.web_require_approval = draft.requireApproval;
+    if (maxViewers !== Number(serverDraft.maxViewers)) payload.max_web_viewers = maxViewers;
+    if (webFps !== Number(serverDraft.webFps)) payload.web_fps = webFps;
+    if (webBitrate !== Number(serverDraft.webBitrate)) payload.web_bitrate_mbps = webBitrate;
+    const srvW = serverDraft.resKey === '0x0' ? 0 : Number(serverDraft.webW);
+    const srvH = serverDraft.resKey === '0x0' ? 0 : Number(serverDraft.webH);
+    if (w !== srvW || h !== srvH) {
+      payload.web_width = w;
+      payload.web_height = h;
+    }
+    if (draft.webHidpi !== serverDraft.webHidpi) payload.web_hidpi = draft.webHidpi;
+    const srvEdge = serverDraft.edgeKey === '0' ? 0 : Number(serverDraft.webEdge);
+    if (edge !== srvEdge) payload.web_max_pixel_edge = edge;
+    if (draft.p2pEnabled !== serverDraft.p2pEnabled) payload.p2p_relay_enabled = draft.p2pEnabled;
+
+    if (Object.keys(payload).length === 0) {
+      markSaved(draft);
+      setMsg({ text: '当前设置未发生变化', kind: 'ok' });
+      return;
+    }
+
+    const r = await apiPost('/api/admin/settings', payload);
     if (!r.ok) {
       const err = r.data?.error || '应用网页副屏设置失败';
       setMsg({ text: err, kind: 'err' });
@@ -117,6 +156,27 @@ export function WebScreenCard({ state, onRefresh }: WebScreenCardProps) {
       showToast(text, kind);
     });
   };
+
+  const resetDefaults = async () => {
+    const r = await apiPost('/api/admin/settings', { reset_web_video: true });
+    if (!r.ok) {
+      const err = r.data?.error || '重置网页副屏设置失败';
+      setMsg({ text: err, kind: 'err' });
+      showToast(err, 'err');
+      return;
+    }
+    reset();
+    setMsg({ text: '网页副屏设置已重置为默认', kind: 'ok' });
+    showToast('网页副屏设置已重置为默认', 'ok');
+    await onRefresh();
+  };
+
+  const draftModeLabel =
+    draft.screenMode === 'independent'
+      ? '独立网页副屏'
+      : draft.screenMode === 'main'
+        ? '镜像电脑主屏'
+        : '跟随 iPad 屏幕';
 
   const modeBadgeLabel =
     serverDraft.screenMode === 'independent'
@@ -199,7 +259,7 @@ export function WebScreenCard({ state, onRefresh }: WebScreenCardProps) {
               selected={draft.limitKey}
               onSelect={(val) => {
                 if (val === 'custom') patchDraft({ limitKey: 'custom' });
-                else patchDraft({ limitKey: String(val), maxViewers: Number(val) });
+                else patchDraft({ limitKey: String(val), maxViewers: String(val) });
               }}
             />
             {draft.limitKey === 'custom' && (
@@ -211,7 +271,7 @@ export function WebScreenCard({ state, onRefresh }: WebScreenCardProps) {
                   max={128}
                   style={{ width: '84px', minWidth: '78px' }}
                   value={draft.maxViewers}
-                  onInput={(e) => patchDraft({ maxViewers: Number((e.currentTarget as HTMLInputElement).value) || 0 })}
+                  onInput={(e) => patchDraft({ maxViewers: (e.currentTarget as HTMLInputElement).value })}
                 />
                 <span style={{ fontSize: '12px', color: 'var(--muted)' }}>人，0 为禁止观看</span>
               </div>
@@ -229,7 +289,7 @@ export function WebScreenCard({ state, onRefresh }: WebScreenCardProps) {
               onSelect={(val) => {
                 const found = WEB_QUALITY_PRESETS.find((q) => q.value === val);
                 if (found && found.value !== 'custom') {
-                  patchDraft({ qualKey: found.value, webFps: found.fps, webBitrate: found.mbps });
+                  patchDraft({ qualKey: found.value, webFps: String(found.fps), webBitrate: String(found.mbps) });
                 } else {
                   patchDraft({ qualKey: 'custom' });
                 }
@@ -244,7 +304,7 @@ export function WebScreenCard({ state, onRefresh }: WebScreenCardProps) {
                   max={120}
                   style={{ width: '74px', minWidth: '70px' }}
                   value={draft.webFps}
-                  onInput={(e) => patchDraft({ webFps: Number((e.currentTarget as HTMLInputElement).value) || 30 })}
+                  onInput={(e) => patchDraft({ webFps: (e.currentTarget as HTMLInputElement).value })}
                 />
                 <label style={{ fontSize: '12px', color: 'var(--muted)' }}>码率 Mbps：</label>
                 <input
@@ -253,7 +313,7 @@ export function WebScreenCard({ state, onRefresh }: WebScreenCardProps) {
                   max={60}
                   style={{ width: '74px', minWidth: '70px' }}
                   value={draft.webBitrate}
-                  onInput={(e) => patchDraft({ webBitrate: Number((e.currentTarget as HTMLInputElement).value) || 8 })}
+                  onInput={(e) => patchDraft({ webBitrate: (e.currentTarget as HTMLInputElement).value })}
                 />
               </div>
             )}
@@ -268,10 +328,10 @@ export function WebScreenCard({ state, onRefresh }: WebScreenCardProps) {
               options={WEB_RES_PRESETS}
               selected={draft.resKey}
               onSelect={(val) => {
-                if (val === '0x0') patchDraft({ resKey: '0x0', webW: 0, webH: 0 });
-                else if (val === 'custom') patchDraft({ resKey: 'custom', webW: draft.webW || 1280, webH: draft.webH || 720 });
+                if (val === '0x0') patchDraft({ resKey: '0x0', webW: '0', webH: '0' });
+                else if (val === 'custom') patchDraft({ resKey: 'custom', webW: draft.webW === '0' ? '1280' : draft.webW, webH: draft.webH === '0' ? '720' : draft.webH });
                 else {
-                  const [w, h] = String(val).split('x').map(Number);
+                  const [w, h] = String(val).split('x');
                   patchDraft({ resKey: String(val), webW: w, webH: h });
                 }
               }}
@@ -285,7 +345,7 @@ export function WebScreenCard({ state, onRefresh }: WebScreenCardProps) {
                   step={2}
                   style={{ width: '86px', minWidth: '80px' }}
                   value={draft.webW}
-                  onInput={(e) => patchDraft({ webW: Number((e.currentTarget as HTMLInputElement).value) || 1280 })}
+                  onInput={(e) => patchDraft({ webW: (e.currentTarget as HTMLInputElement).value })}
                 />
                 <span>×</span>
                 <input
@@ -295,7 +355,7 @@ export function WebScreenCard({ state, onRefresh }: WebScreenCardProps) {
                   step={2}
                   style={{ width: '86px', minWidth: '80px' }}
                   value={draft.webH}
-                  onInput={(e) => patchDraft({ webH: Number((e.currentTarget as HTMLInputElement).value) || 720 })}
+                  onInput={(e) => patchDraft({ webH: (e.currentTarget as HTMLInputElement).value })}
                 />
               </div>
             )}
@@ -325,8 +385,8 @@ export function WebScreenCard({ state, onRefresh }: WebScreenCardProps) {
               options={WEB_EDGE_PRESETS}
               selected={draft.edgeKey}
               onSelect={(val) => {
-                if (val === 'custom') patchDraft({ edgeKey: 'custom', webEdge: draft.webEdge || 1920 });
-                else patchDraft({ edgeKey: String(val), webEdge: Number(val) });
+                if (val === 'custom') patchDraft({ edgeKey: 'custom', webEdge: draft.webEdge === '0' ? '1920' : draft.webEdge });
+                else patchDraft({ edgeKey: String(val), webEdge: String(val) });
               }}
             />
             {draft.edgeKey === 'custom' && (
@@ -338,7 +398,7 @@ export function WebScreenCard({ state, onRefresh }: WebScreenCardProps) {
                   step={2}
                   style={{ width: '100px', minWidth: '90px' }}
                   value={draft.webEdge}
-                  onInput={(e) => patchDraft({ webEdge: Number((e.currentTarget as HTMLInputElement).value) || 1920 })}
+                  onInput={(e) => patchDraft({ webEdge: (e.currentTarget as HTMLInputElement).value })}
                 />
                 <span style={{ fontSize: '12px', color: 'var(--muted)' }}>px</span>
               </div>
@@ -363,7 +423,7 @@ export function WebScreenCard({ state, onRefresh }: WebScreenCardProps) {
 
         <div class="sku-actions">
           <span class="sku-preview" id="webDraftPreview">
-            {draft.screenMode} · 最多 {draft.maxViewers} 人 · {draft.webFps}fps / {draft.webBitrate}Mbps
+            {draftModeLabel} · 最多 {draft.maxViewers} 人 · {draft.webFps}fps / {draft.webBitrate}Mbps
           </span>
           <span class="row">
             <button type="button" class={`primary${dirty ? ' pulse' : ''}`} id="btnApplyWeb" onClick={() => void apply()}>
@@ -375,24 +435,7 @@ export function WebScreenCard({ state, onRefresh }: WebScreenCardProps) {
             <button
               type="button"
               class="warn"
-              onClick={() =>
-                patchDraft({
-                  screenMode: 'follow_ipad',
-                  requireApproval: true,
-                  limitKey: '0',
-                  maxViewers: 0,
-                  qualKey: '30:8',
-                  webFps: 30,
-                  webBitrate: 8,
-                  resKey: '0x0',
-                  webW: 0,
-                  webH: 0,
-                  webHidpi: 1,
-                  edgeKey: '1920',
-                  webEdge: 1920,
-                  p2pEnabled: true,
-                })
-              }
+              onClick={() => void resetDefaults()}
             >
               重置默认
             </button>

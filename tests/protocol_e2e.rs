@@ -7060,6 +7060,7 @@ fn trusted_device_global_ttl_renew_and_cleanup_e2e() {
             false,
             Some("main"),
             false,
+            false,
         )
         .unwrap();
     let (_, pruned) = reg.refresh_trusted_devices(None);
@@ -8206,15 +8207,47 @@ fn admin_logout_revokes_preview_sessions_and_kicks_pip_e2e() {
     assert!(ws_is_closed(&mut pip_ws), "admin logout must kick live direct PiP WebSocket");
     assert!(ws_is_closed(&mut popup_ws), "admin logout must kick live popup preview WebSocket");
 
+    // SEC-4: With no public view_token/max_web_viewers, revoking the last preview session on
+    // Admin logout MUST immediately close the ephemeral 0.0.0.0 Viewer listener!
+    assert!(
+        web.viewer_addr().is_none(),
+        "ephemeral viewer listener must close immediately on admin logout"
+    );
+    assert!(
+        TcpStream::connect(vaddr).is_err(),
+        "closed viewer port must refuse connections after admin logout"
+    );
+
+    // Even if a fresh Admin session re-opens the Viewer listener, the revoked preview cookie must stay dead.
+    let (lc2, lhdr2, _) = http_call(
+        addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        Some(r#"{"token":"logout-adm-secret"}"#),
+    );
+    assert_eq!(lc2, 200);
+    let admin_cookie2 = extract_cookie(&lhdr2, "idis_admin").expect("second admin cookie missing");
+    let (bc2, _, bbody2) = http_call(
+        addr,
+        "POST",
+        "/api/admin/screens/browse",
+        Some(&admin_cookie2),
+        Some(r#"{"screen_id":null}"#),
+    );
+    assert_eq!(bc2, 200, "second browse failed: {bbody2}");
+    let bjson2: serde_json::Value = serde_json::from_str(&bbody2).unwrap();
+    let vaddr2 = SocketAddr::from(([127, 0, 0, 1], bjson2["viewer_port"].as_u64().unwrap() as u16));
+
     let (post_auth, _, post_body) =
-        http_call(vaddr, "GET", "/api/auth/status", Some(&preview_cookie), None);
+        http_call(vaddr2, "GET", "/api/auth/status", Some(&preview_cookie), None);
     assert_eq!(post_auth, 200);
     let post_json: serde_json::Value = serde_json::from_str(&post_body).unwrap();
     assert_eq!(
         post_json["viewer_is_preview"], false,
         "preview cookie must be revoked after parent admin logout: {post_body}"
     );
-    let (reopen_code, _, _) = http_call(vaddr, "GET", "/ws/stream", Some(&preview_cookie), None);
+    let (reopen_code, _, _) = http_call(vaddr2, "GET", "/ws/stream", Some(&preview_cookie), None);
     assert_eq!(
         reopen_code, 401,
         "revoked preview cookie must be rejected with 401 on /ws/stream"

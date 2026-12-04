@@ -27,6 +27,10 @@ describe('fmp4Core', () => {
       'soft_reset_sb',
     );
     assert.equal(
+      decideInitAction({ codec: 'avc1.42c028', width: 1920, height: 1080, epoch: 1, reset: false }, base).action,
+      'in_band_resize',
+    );
+    assert.equal(
       decideInitAction({ codec: 'avc1.640028', width: 1024, height: 730, epoch: 1, reset: false }, base).action,
       'soft_reset_sb',
     );
@@ -40,6 +44,16 @@ describe('fmp4Core', () => {
     const jump = computeChasePlan({ start: 0, end: 0.2, currentTime: 4.5, paused: false, userPaused: false });
     assert.equal(jump.nextRate, 1.0);
     assert.ok(jump.seekTo !== null && jump.seekTo <= 0.2);
+
+    const staticResetJump = computeChasePlan({
+      start: 0,
+      end: 0.033,
+      currentTime: 0.18,
+      paused: false,
+      userPaused: false,
+      forceSeek: true,
+    });
+    assert.equal(staticResetJump.seekTo, 0);
 
     const pausedByUser = computeChasePlan({ start: 0, end: 1.0, currentTime: 0.95, paused: true, userPaused: true });
     assert.equal(pausedByUser.shouldPlay, false);

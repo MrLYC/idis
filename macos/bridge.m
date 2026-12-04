@@ -503,6 +503,8 @@ static BOOL id_spawn_set_display_mode_helper(
 @property (nonatomic, assign) CGDirectDisplayID displayID;
 @property (nonatomic, assign) uint32_t hiDPI;
 @property (nonatomic, assign) BOOL lastModeMatchedExact;
+@property (nonatomic, assign) uint32_t requestedLogicalW;
+@property (nonatomic, assign) uint32_t requestedLogicalH;
 @end
 
 @implementation IDVirtualDisplayWrapper
@@ -540,6 +542,8 @@ static BOOL id_in_virtual_display_topology_guard_window(void) {
 
     id_mark_virtual_display_topology_change();
     self.hiDPI = hiDPI >= 2 ? 2 : 1;
+    self.requestedLogicalW = width;
+    self.requestedLogicalH = height;
     // Keep maxPixels, sizeInMillimeters, vendorID, productID, and serialNum deterministic across
     // reconnects so macOS WindowServer recognizes the same monitor and preserves arrangement & windows.
     // 7680x4320 supports up to 4K 2x HiDPI modes without WindowServer clamping away requested modes.
@@ -553,10 +557,24 @@ static BOOL id_in_virtual_display_topology_guard_window(void) {
     [desc setValue:(name ?: @"idis") forKey:@"name"];
     [desc setValue:@(maxW) forKey:@"maxPixelsWide"];
     [desc setValue:@(maxH) forKey:@"maxPixelsHigh"];
-    // Match physical panel aspect ratio (~132 pt/inch / ~264 PPI iPad Retina) so WindowServer
-    // recognizes portrait vs landscape orientation accurately (e.g. 197x148mm landscape, 148x197mm portrait).
-    double mmW = MAX(80.0, MIN(600.0, (double)width * 25.4 / 132.0));
-    double mmH = MAX(80.0, MIN(600.0, (double)height * 25.4 / 132.0));
+    // Match physical panel aspect ratio (~132 pt/inch / ~264 PPI iPad Retina) and scale both axes
+    // proportionally when clamping to [80mm, 600mm] so small displays like 480x320 keep 1.5:1 aspect.
+    double mmW = (double)width * 25.4 / 132.0;
+    double mmH = (double)height * 25.4 / 132.0;
+    double minSide = MIN(mmW, mmH);
+    if (minSide > 0.0 && minSide < 80.0) {
+        double k = 80.0 / minSide;
+        mmW *= k;
+        mmH *= k;
+    }
+    double maxSide = MAX(mmW, mmH);
+    if (maxSide > 600.0) {
+        double k = 600.0 / maxSide;
+        mmW *= k;
+        mmH *= k;
+    }
+    mmW = MAX(80.0, MIN(600.0, mmW));
+    mmH = MAX(80.0, MIN(600.0, mmH));
     CGSize sizeMM = CGSizeMake(mmW, mmH);
     [desc setValue:[NSValue valueWithSize:sizeMM] forKey:@"sizeInMillimeters"];
     [desc setValue:@(0x1E6D) forKey:@"vendorID"];
@@ -716,7 +734,13 @@ static BOOL id_in_virtual_display_topology_guard_window(void) {
 
 static const uint8_t kAnnexBStartCode[4] = {0x00, 0x00, 0x00, 0x01};
 
-static void clamp_encoded_dimensions(uint32_t *w, uint32_t *h, uint32_t maxEdge) {
+static void clamp_encoded_dimensions_min(
+    uint32_t *w,
+    uint32_t *h,
+    uint32_t maxEdge,
+    uint32_t minW,
+    uint32_t minH
+) {
     uint32_t tw = *w;
     uint32_t th = *h;
     uint32_t cap = (maxEdge >= 320 ? maxEdge : 2048) & ~1u;
@@ -728,12 +752,16 @@ static void clamp_encoded_dimensions(uint32_t *w, uint32_t *h, uint32_t maxEdge)
         tw = (uint32_t)((((uint64_t)tw * cap + th / 2) / th));
         th = cap;
     }
-    if (tw < 320) tw = 320;
-    if (th < 240) th = 240;
+    if (tw < minW) tw = minW;
+    if (th < minH) th = minH;
     uint32_t ew = (tw + 1u) & ~1u;
     uint32_t eh = (th + 1u) & ~1u;
     *w = ew <= cap ? ew : cap;
     *h = eh <= cap ? eh : cap;
+}
+
+static void clamp_encoded_dimensions(uint32_t *w, uint32_t *h, uint32_t maxEdge) {
+    clamp_encoded_dimensions_min(w, h, maxEdge, 320u, 240u);
 }
 
 // Cap SCStreamConfiguration width/height to the actual display's rendered pixel capacity and match
@@ -901,6 +929,8 @@ static CVPixelBufferRef id_pixel_buffer_from_cgimage(CGImageRef image, uint32_t 
 @property (nonatomic, assign) double lastWindowScaleFactor;
 @property (nonatomic, assign) uint64_t windowFreezeStartNs;
 @property (nonatomic, assign) uint64_t lastWindowReconfigNs;
+@property (nonatomic, assign) uint64_t windowResizeSeq;
+@property (nonatomic, assign) uint64_t lastWindowOptionAllNs;
 @property (nonatomic, assign) BOOL windowScaleRebuildPending;
 @property (nonatomic, assign) CGRect lastWindowContentRect;
 @property (nonatomic, assign) uint32_t windowMissingChecks;
@@ -1147,7 +1177,7 @@ static inline CMTime id_sc_min_frame_interval(uint32_t fps) {
     if (outPixH) *outPixH = ph & ~1u;
 }
 
-static NSDictionary *id_copy_window_info_by_id(uint32_t windowID) {
+static NSDictionary *id_copy_window_info_by_id_ex(uint32_t windowID, BOOL allowOptionAll) {
     if (windowID == 0) return nil;
     CFArrayRef arr = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, (CGWindowID)windowID);
     if (arr) {
@@ -1159,6 +1189,7 @@ static NSDictionary *id_copy_window_info_by_id(uint32_t windowID) {
         }
         CFRelease(arr);
     }
+    if (!allowOptionAll) return nil;
     // Off-space / hidden windows may be omitted by `OptionIncludingWindow` even though they
     // appear in `OptionAll` (used by `id_macos_list_shareable_windows`). Fall back to `OptionAll`
     // so every window listed in the UI can be resolved consistently.
@@ -1181,6 +1212,10 @@ static NSDictionary *id_copy_window_info_by_id(uint32_t windowID) {
     return matched;
 }
 
+static NSDictionary *id_copy_window_info_by_id(uint32_t windowID) {
+    return id_copy_window_info_by_id_ex(windowID, YES);
+}
+
 static BOOL id_is_skipped_shareable_window(NSString *owner, NSString *title) {
     static NSSet<NSString *> *skipOwners = nil;
     static dispatch_once_t onceToken;
@@ -1198,7 +1233,8 @@ static BOOL id_is_skipped_shareable_window(NSString *owner, NSString *title) {
             @"ScreenSaverEngine",
             @"Open and Save Panel Service",
             @"UniversalControl",
-            @"TextInputMenuAgent"
+            @"TextInputMenuAgent",
+            @"HazeOver"
         ]];
     });
     if ([skipOwners containsObject:owner]) return YES;
@@ -1210,15 +1246,19 @@ static BOOL id_is_skipped_shareable_window(NSString *owner, NSString *title) {
     return NO;
 }
 
-static BOOL id_query_window_bounds(uint32_t windowID, CGRect *outBounds) {
+static BOOL id_query_window_bounds_ex(uint32_t windowID, CGRect *outBounds, BOOL allowOptionAll) {
     if (windowID == 0 || !outBounds) return NO;
-    NSDictionary *info = id_copy_window_info_by_id(windowID);
+    NSDictionary *info = id_copy_window_info_by_id_ex(windowID, allowOptionAll);
     if (!info) return NO;
     CFDictionaryRef bDict = (__bridge CFDictionaryRef)info[(id)kCGWindowBounds];
     if (bDict && CGRectMakeWithDictionaryRepresentation(bDict, outBounds)) {
         return (outBounds->size.width >= 64.0 && outBounds->size.height >= 64.0);
     }
     return NO;
+}
+
+static BOOL id_query_window_bounds(uint32_t windowID, CGRect *outBounds) {
+    return id_query_window_bounds_ex(windowID, outBounds, YES);
 }
 
 static double id_window_backing_scale(CGRect winBounds) {
@@ -1265,7 +1305,7 @@ static void id_compute_window_capture_pixels(
     if (scale > 2.0) scale = 2.0;
     uint32_t targetW = MAX(128u, ((uint32_t)llround((double)lw * scale)) & ~1u);
     uint32_t targetH = MAX(96u, ((uint32_t)llround((double)lh * scale)) & ~1u);
-    clamp_encoded_dimensions(&targetW, &targetH, maxPixelEdge);
+    clamp_encoded_dimensions_min(&targetW, &targetH, maxPixelEdge, 128u, 96u);
     if (outW) *outW = targetW;
     if (outH) *outH = targetH;
 }
@@ -2146,7 +2186,11 @@ static void id_configure_sc_capture_resolution(
                         cfg.colorSpaceName = kCGColorSpaceSRGB;
                         cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
                     } else {
-                        // Tier 1/2: minimal 32BGRA config for Intel/AMD GPU ScreenCaptureKit compatibility.
+                        // Tier 1/2: minimal 32BGRA config for Intel/AMD GPU ScreenCaptureKit compatibility;
+                        // keep captureResolution matched on single windows so 1x hiDPI never clips to 1/4 quadrant.
+                        if (isSingleWindow) {
+                            id_configure_sc_capture_resolution(cfg, YES, cfgW, cfgH, scFrame);
+                        }
                         cfg.pixelFormat = kCVPixelFormatType_32BGRA;
                     }
                     cfg.minimumFrameInterval = id_sc_min_frame_interval(fps);
@@ -2226,7 +2270,8 @@ static void id_configure_sc_capture_resolution(
                                                           showCursor:fallbackCursor];
             }
             if (ok) {
-                if (tier < 2) {
+                uint32_t maxWatchTier = isSingleWindow ? 1u : 2u;
+                if (tier < maxWatchTier) {
                     // First-frame watchdog with automatic escalation for Intel/AMD Macs where
                     // SCStream starts cleanly yet emits 0 frames:
                     //   Tier 0 (NV12) --1.5s--> Tier 1 (minimal 32BGRA) --2.0s--> Tier 2 (CGDisplayStream / Screenshot fallback)
@@ -2473,7 +2518,10 @@ static void id_configure_sc_capture_resolution(
     }
 }
 
-- (void)applyWindowResizeWidth:(uint32_t)nextW height:(uint32_t)nextH forceRebuild:(BOOL)forceRebuild {
+- (void)applyWindowResizeWidth:(uint32_t)nextW
+                        height:(uint32_t)nextH
+                  forceRebuild:(BOOL)forceRebuild
+                           seq:(uint64_t)seq {
     if (nextW < 128 || nextH < 96) return;
     __weak IDCaptureController *weakSelf = self;
     dispatch_async(self.lifecycleQueue, ^{
@@ -2505,8 +2553,8 @@ static void id_configure_sc_capture_resolution(
                         cfg.width = nextW;
                         cfg.height = nextH;
                         cfg.scalesToFit = YES;
+                        id_configure_sc_capture_resolution(cfg, YES, nextW, nextH, cachedScFrame);
                         if (curTier == 0) {
-                            id_configure_sc_capture_resolution(cfg, YES, nextW, nextH, cachedScFrame);
                             cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
                             cfg.colorSpaceName = kCGColorSpaceSRGB;
                             cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
@@ -2530,10 +2578,13 @@ static void id_configure_sc_capture_resolution(
                             dispatch_sync(strongSelf.queue, ^{
                                 if (atomic_load_explicit(&strongSelf->_stopped, memory_order_acquire)) return;
                                 encOk = [strongSelf createEncoderWidth:nextW height:nextH];
-                                strongSelf.windowFreezeStartNs = 0;
                                 strongSelf.lastWindowReconfigNs = id_monotonic_ns();
-                                strongSelf.windowScaleRebuildPending = NO;
-                                atomic_store_explicit(&strongSelf->_windowResizePending, NO, memory_order_release);
+                                // Never clobber a newer concurrent resize/scale-change pending on `self.queue`.
+                                if (strongSelf.windowResizeSeq == seq) {
+                                    strongSelf.windowFreezeStartNs = 0;
+                                    strongSelf.windowScaleRebuildPending = NO;
+                                    atomic_store_explicit(&strongSelf->_windowResizePending, NO, memory_order_release);
+                                }
                                 atomic_store_explicit(&strongSelf->_forceNextKeyframe, YES, memory_order_release);
                             });
                             if (encOk) {
@@ -2858,7 +2909,13 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
             || (self.modeCheckCounter % 30 == 0);
         if (shouldQueryBounds) {
             CGRect liveWinBounds = CGRectZero;
-            if (id_query_window_bounds(self.windowID, &liveWinBounds)) {
+            uint64_t qNowNs = id_monotonic_ns();
+            BOOL allowAll = (self.lastWindowOptionAllNs == 0) || (qNowNs - self.lastWindowOptionAllNs >= 3000000000ULL);
+            BOOL gotBounds = id_query_window_bounds_ex(self.windowID, &liveWinBounds, allowAll);
+            if (!gotBounds && allowAll) {
+                self.lastWindowOptionAllNs = qNowNs;
+            }
+            if (gotBounds) {
                 self.windowMissingChecks = 0;
                 uint32_t liveW = ((uint32_t)llround(liveWinBounds.size.width)) & ~1u;
                 uint32_t liveH = ((uint32_t)llround(liveWinBounds.size.height)) & ~1u;
@@ -2872,6 +2929,8 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
                         self.lastWindowLogH = liveH;
                         self.requestedLogicalW = liveW;
                         self.requestedLogicalH = liveH;
+                        self.windowResizeSeq++;
+                        uint64_t mySeq = self.windowResizeSeq;
                         if (scaleChanged) {
                             self.windowScaleRebuildPending = YES;
                         }
@@ -2902,7 +2961,7 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
                             self.windowFreezeStartNs = 0;
                             self.lastWindowReconfigNs = nowNs;
                             id_diag_log("sc_window_resize_max_freeze", @"windowID=%u log=%ux%u -> pix=%ux%u rebuild=%d", self.windowID, self.lastWindowLogW, self.lastWindowLogH, nextW, nextH, needRebuild ? 1 : 0);
-                            [self applyWindowResizeWidth:nextW height:nextH forceRebuild:needRebuild];
+                            [self applyWindowResizeWidth:nextW height:nextH forceRebuild:needRebuild seq:mySeq];
                             return;
                         }
                         int64_t settleMs = self.windowScaleRebuildPending ? 400LL : 200LL;
@@ -2932,9 +2991,10 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
                                                     logicalWidth:strongSelf.lastWindowLogW
                                                    logicalHeight:strongSelf.lastWindowLogH];
                             BOOL needRebuild = strongSelf.windowScaleRebuildPending;
+                            uint64_t settleSeq = strongSelf.windowResizeSeq;
                             strongSelf.windowScaleRebuildPending = NO;
                             id_diag_log("sc_window_resize_settle", @"windowID=%u log=%ux%u -> pix=%ux%u rebuild=%d", strongSelf.windowID, strongSelf.lastWindowLogW, strongSelf.lastWindowLogH, nextW, nextH, needRebuild ? 1 : 0);
-                            [strongSelf applyWindowResizeWidth:nextW height:nextH forceRebuild:needRebuild];
+                            [strongSelf applyWindowResizeWidth:nextW height:nextH forceRebuild:needRebuild seq:settleSeq];
                         });
                         dispatch_resume(timer);
                         self.windowResizeTimer = timer;
@@ -3057,11 +3117,16 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
         uint32_t minHealPixW = self.windowID != 0 ? 128u : 320u;
         uint32_t minHealPixH = self.windowID != 0 ? 96u : 240u;
         if (firstPb && effLogW >= minHealLogW && effLogH >= minHealLogH && scScaleFactor >= 0.5) {
-            uint32_t realPixW = ((uint32_t)llround((double)effLogW * scScaleFactor)) & ~1u;
-            uint32_t realPixH = ((uint32_t)llround((double)effLogH * scScaleFactor)) & ~1u;
+            // Single windows respect `self.hiDPI` (1x logical with SCCaptureResolutionNominal vs 2x Retina);
+            // using raw `scScaleFactor` on `hiDPI=1` would falsely heal 1x -> 2x in a loop!
+            double healScale = (self.windowID != 0)
+                ? id_window_effective_scale(scScaleFactor, scFrame, self.hiDPI)
+                : scScaleFactor;
+            uint32_t realPixW = ((uint32_t)llround((double)effLogW * healScale)) & ~1u;
+            uint32_t realPixH = ((uint32_t)llround((double)effLogH * healScale)) & ~1u;
             uint32_t healW = MAX(minHealPixW, realPixW);
             uint32_t healH = MAX(minHealPixH, realPixH);
-            clamp_encoded_dimensions(&healW, &healH, self.maxPixelEdge);
+            clamp_encoded_dimensions_min(&healW, &healH, self.maxPixelEdge, minHealPixW, minHealPixH);
             BOOL needsHeal = (self.windowID != 0)
                 ? (realPixW >= minHealPixW && realPixH >= minHealPixH
                     && (pbW > healW + 8 || pbH > healH + 8 || pbW + 8 < healW || pbH + 8 < healH))
@@ -3076,7 +3141,7 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
                         double clampedSf = scScaleFactor > 2.0 ? 2.0 : (scScaleFactor < 1.0 ? 1.0 : scScaleFactor);
                         self.lastWindowScaleFactor = clampedSf;
                     }
-                    id_diag_log("sc_padding_heal", @"displayID=%u windowID=%u pb=%ux%u realPix=%ux%u scale=%.2f -> heal=%ux%u", self.displayID, self.windowID, pbW, pbH, realPixW, realPixH, scScaleFactor, healW, healH);
+                    id_diag_log("sc_padding_heal", @"displayID=%u windowID=%u pb=%ux%u realPix=%ux%u scale=%.2f -> heal=%ux%u", self.displayID, self.windowID, pbW, pbH, realPixW, realPixH, healScale, healW, healH);
                     [self scheduleCaptureRestartAfterMs:80 targetW:healW targetH:healH attempt:0];
                     return;
                 }
@@ -3474,13 +3539,15 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
             BOOL prevShow = atomic_exchange_explicit(&self->_atomicShowCursor, show, memory_order_acq_rel);
             BOOL changed = (prevShow != show);
             __block uint32_t curPixW = 0, curPixH = 0;
+            uint32_t minW = self.windowID != 0 ? 128u : 320u;
+            uint32_t minH = self.windowID != 0 ? 96u : 240u;
             dispatch_sync(self.queue, ^{
                 self.showCursor = show;
-                uint32_t logW = self.requestedLogicalW >= 320 ? self.requestedLogicalW : 1024;
-                uint32_t logH = self.requestedLogicalH >= 240 ? self.requestedLogicalH : 768;
+                uint32_t logW = self.requestedLogicalW >= (self.windowID != 0 ? 64u : 320u) ? self.requestedLogicalW : 1024;
+                uint32_t logH = self.requestedLogicalH >= (self.windowID != 0 ? 64u : 240u) ? self.requestedLogicalH : 768;
                 [self computeCapturePixelWidth:&curPixW height:&curPixH logicalWidth:logW logicalHeight:logH];
             });
-            if (!changed || curPixW < 320 || curPixH < 240) {
+            if (!changed || curPixW < minW || curPixH < minH) {
                 id_diag_log("cursor_show_update", @"show=%d changed=%d restarted=0 ok=1", show ? 1 : 0, changed ? 1 : 0);
                 return;
             }
@@ -3597,6 +3664,7 @@ static void id_unregister_active_virtual_controller(IDCaptureController *ctrl);
 
 static os_unfair_lock gActiveVirtualControllersLock = OS_UNFAIR_LOCK_INIT;
 static NSHashTable<IDCaptureController *> *gActiveVirtualControllers = nil;
+static NSHashTable<IDVirtualDisplayWrapper *> *gActiveStandaloneVirtualDisplays = nil;
 
 static void id_register_active_virtual_controller(IDCaptureController *ctrl) {
     if (!ctrl) return;
@@ -3617,20 +3685,65 @@ static void id_unregister_active_virtual_controller(IDCaptureController *ctrl) {
     os_unfair_lock_unlock(&gActiveVirtualControllersLock);
 }
 
+static void id_register_standalone_virtual_display(IDVirtualDisplayWrapper *vd) {
+    if (!vd) return;
+    os_unfair_lock_lock(&gActiveVirtualControllersLock);
+    if (!gActiveStandaloneVirtualDisplays) {
+        gActiveStandaloneVirtualDisplays = [NSHashTable weakObjectsHashTable];
+    }
+    [gActiveStandaloneVirtualDisplays addObject:vd];
+    os_unfair_lock_unlock(&gActiveVirtualControllersLock);
+}
+
+static void id_unregister_standalone_virtual_display(IDVirtualDisplayWrapper *vd) {
+    if (!vd) return;
+    os_unfair_lock_lock(&gActiveVirtualControllersLock);
+    if (gActiveStandaloneVirtualDisplays) {
+        [gActiveStandaloneVirtualDisplays removeObject:vd];
+    }
+    os_unfair_lock_unlock(&gActiveVirtualControllersLock);
+}
+
 static void id_reassert_active_virtual_displays_after_topology_change(void) {
     NSArray<IDCaptureController *> *snapshot = nil;
+    NSArray<IDVirtualDisplayWrapper *> *standaloneSnap = nil;
     os_unfair_lock_lock(&gActiveVirtualControllersLock);
     if (gActiveVirtualControllers) {
         snapshot = [gActiveVirtualControllers allObjects];
     }
+    if (gActiveStandaloneVirtualDisplays) {
+        standaloneSnap = [gActiveStandaloneVirtualDisplays allObjects];
+    }
     os_unfair_lock_unlock(&gActiveVirtualControllersLock);
-    if (!snapshot || snapshot.count == 0) return;
+    if ((!snapshot || snapshot.count == 0) && (!standaloneSnap || standaloneSnap.count == 0)) return;
 
     // Re-check twice (150ms & 550ms) because macOS WindowServer applies DisplaySets topology
     // profiles asynchronously after a standalone CGVirtualDisplay attaches or detaches.
     static const int64_t delaysMs[2] = { 150, 550 };
     for (int i = 0; i < 2; i++) {
         int64_t delayMs = delaysMs[i];
+        for (IDVirtualDisplayWrapper *vd in standaloneSnap) {
+            __weak IDVirtualDisplayWrapper *weakVd = vd;
+            dispatch_after(
+                dispatch_time(DISPATCH_TIME_NOW, delayMs * NSEC_PER_MSEC),
+                dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                ^{
+                    @autoreleasepool {
+                        IDVirtualDisplayWrapper *strongVd = weakVd;
+                        if (!strongVd || !strongVd.displayObj || strongVd.displayID == kCGNullDirectDisplay) return;
+                        uint32_t wantW = strongVd.requestedLogicalW;
+                        uint32_t wantH = strongVd.requestedLogicalH;
+                        if (wantW < 320 || wantH < 240) return;
+                        CGRect curB = CGDisplayBounds(strongVd.displayID);
+                        uint32_t curW = (uint32_t)llround(curB.size.width);
+                        uint32_t curH = (uint32_t)llround(curB.size.height);
+                        if (!strongVd.lastModeMatchedExact || (curW > 0 && (curW != wantW || curH != wantH))) {
+                            [strongVd selectMatchingCGDisplayModeLogicalW:wantW logicalH:wantH];
+                        }
+                    }
+                }
+            );
+        }
         for (IDCaptureController *ctrl in snapshot) {
             __weak IDCaptureController *weakCtrl = ctrl;
             dispatch_after(
@@ -4064,14 +4177,16 @@ char *id_macos_get_shareable_window(uint32_t window_id) {
             uint32_t h = (uint32_t)llround(bounds.size.height);
             if (w >= 120 && h >= 80) {
                 BOOL onScreen = [info[(id)kCGWindowIsOnscreen] boolValue];
-                matched = @{
-                    @"id": @(window_id),
-                    @"app": owner,
-                    @"title": title,
-                    @"width": @(w),
-                    @"height": @(h),
-                    @"on_screen": @(onScreen),
-                };
+                if (onScreen || title.length > 0) {
+                    matched = @{
+                        @"id": @(window_id),
+                        @"app": owner,
+                        @"title": title,
+                        @"width": @(w),
+                        @"height": @(h),
+                        @"on_screen": @(onScreen),
+                    };
+                }
             }
         }
         if (!matched) return NULL;
@@ -4243,16 +4358,18 @@ int32_t id_macos_capture_set_paused(void *handle, int32_t paused) {
                 if (!atomic_load_explicit(&ctrl->_sleeping, memory_order_acquire)) {
                     __block uint32_t pw = 0;
                     __block uint32_t ph = 0;
+                    uint32_t minW = ctrl.windowID != 0 ? 128u : 320u;
+                    uint32_t minH = ctrl.windowID != 0 ? 96u : 240u;
                     if (ctrl.queue) {
                         dispatch_sync(ctrl.queue, ^{
-                            uint32_t logW = ctrl.requestedLogicalW >= 320 ? ctrl.requestedLogicalW : 1024;
-                            uint32_t logH = ctrl.requestedLogicalH >= 240 ? ctrl.requestedLogicalH : 768;
+                            uint32_t logW = ctrl.requestedLogicalW >= (ctrl.windowID != 0 ? 64u : 320u) ? ctrl.requestedLogicalW : 1024;
+                            uint32_t logH = ctrl.requestedLogicalH >= (ctrl.windowID != 0 ? 64u : 240u) ? ctrl.requestedLogicalH : 768;
                             [ctrl computeCapturePixelWidth:&pw height:&ph logicalWidth:logW logicalHeight:logH];
-                            if (pw < 320 || ph < 240) {
-                                pw = ctrl.encWidth >= 320 ? ctrl.encWidth : logW;
-                                ph = ctrl.encHeight >= 240 ? ctrl.encHeight : logH;
+                            if (pw < minW || ph < minH) {
+                                pw = ctrl.encWidth >= minW ? ctrl.encWidth : logW;
+                                ph = ctrl.encHeight >= minH ? ctrl.encHeight : logH;
                             }
-                            if (pw >= 320 && ph >= 240) {
+                            if (pw >= minW && ph >= minH) {
                                 if (pw != ctrl.encWidth || ph != ctrl.encHeight || !ctrl.vtSession) {
                                     [ctrl createEncoderWidth:pw height:ph];
                                 }
@@ -4261,7 +4378,7 @@ int32_t id_macos_capture_set_paused(void *handle, int32_t paused) {
                             }
                         });
                     }
-                    if (pw < 320 || ph < 240) {
+                    if (pw < minW || ph < minH) {
                         uint64_t packed = atomic_load_explicit(&ctrl->_atomicSize, memory_order_acquire);
                         pw = (uint32_t)(packed >> 32);
                         ph = (uint32_t)(packed & 0xFFFFFFFFu);
@@ -5355,11 +5472,22 @@ void *id_macos_virtual_display_create(
             return NULL;
         }
         // Brief settle window so WindowServer registers bounds before immediate preview/capture.
+        CGRect settledBounds = CGRectZero;
         for (int i = 0; i < 6; i++) {
-            CGRect b = CGDisplayBounds(vd.displayID);
-            if (b.size.width >= 320.0 && b.size.height >= 240.0) break;
+            settledBounds = CGDisplayBounds(vd.displayID);
+            if (settledBounds.size.width >= 320.0 && settledBounds.size.height >= 240.0) break;
             usleep(35000);
         }
+        // If WindowServer defaulted a small standalone virtual display (e.g. 480x320) to a half-size
+        // 2x HiDPI mode (240x160 pt), re-assert the requested 1x logical mode now that the display
+        // has settled in WindowServer's active mode table. Avoid redundant helper spawns when the
+        // initial mode match succeeded and local CGDisplayBounds cache is merely lagging at 0x0.
+        uint32_t settledW = (uint32_t)llround(settledBounds.size.width);
+        uint32_t settledH = (uint32_t)llround(settledBounds.size.height);
+        if (!vd.lastModeMatchedExact || (settledW > 0 && (settledW != w || settledH != h))) {
+            [vd selectMatchingCGDisplayModeLogicalW:w logicalH:h];
+        }
+        id_register_standalone_virtual_display(vd);
         id_mark_virtual_display_topology_change();
         id_reassert_active_virtual_displays_after_topology_change();
         id_diag_log("standalone_vd_created", @"name=%@ displayID=%u req=%ux%u", nsName, vd.displayID, w, h);
@@ -5378,6 +5506,7 @@ void id_macos_virtual_display_destroy(void *handle) {
         if (!handle) return;
         id_mark_virtual_display_topology_change();
         IDVirtualDisplayWrapper *vd = (__bridge_transfer IDVirtualDisplayWrapper *)handle;
+        id_unregister_standalone_virtual_display(vd);
         id_diag_log("standalone_vd_destroyed", @"displayID=%u", vd.displayID);
         vd.displayObj = nil;
         id_mark_virtual_display_topology_change();

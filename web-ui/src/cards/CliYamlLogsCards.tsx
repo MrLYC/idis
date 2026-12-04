@@ -29,6 +29,7 @@ export function CliYamlLogsCards({
   const [yamlDirty, setYamlDirty] = useState(false);
   const [yamlMsg, setYamlMsg] = useState<{ text: string; kind: '' | 'ok' | 'err' }>({ text: '', kind: '' });
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const logBoxRef = useRef<HTMLDivElement>(null);
 
   const cliCmd = buildCliCommand(state, { includeToken, showAll, multiline });
 
@@ -84,6 +85,9 @@ export function CliYamlLogsCards({
   };
 
   const reloadFromDisk = async () => {
+    if (yamlDirty && typeof window.confirm === 'function') {
+      if (!window.confirm('当前编辑器有未保存修改，确定放弃并从磁盘重载吗？')) return;
+    }
     const r = await apiPost('/api/admin/config/reload', {});
     if (!r.ok) {
       const err = r.data?.error || '从磁盘重载失败';
@@ -95,8 +99,8 @@ export function CliYamlLogsCards({
     await onRefresh();
   };
 
-  const resetConfig = async () => {
-    const r = await apiPost('/api/admin/config/reset', {});
+  const resetConfig = async (keepTrusted = true) => {
+    const r = await apiPost('/api/admin/config/reset', { keep_trusted: keepTrusted });
     if (!r.ok) {
       const err = r.data?.error || '重置偏好失败';
       setYamlMsg({ text: err, kind: 'err' });
@@ -104,12 +108,16 @@ export function CliYamlLogsCards({
       return;
     }
     await loadConfigYaml(false);
-    setYamlMsg({ text: '已重置为默认配置', kind: 'ok' });
-    showToast('已重置配置文件', 'ok');
+    setYamlMsg({ text: keepTrusted ? '已重置为默认配置（已保留受信设备）' : '已重置全部配置并清空受信设备', kind: 'ok' });
+    showToast(keepTrusted ? '已重置配置文件' : '已重置全部配置', 'ok');
     await onRefresh();
   };
 
   const downloadYaml = () => {
+    if (!yamlText.trim()) {
+      showToast('配置内容为空，请先同步或加载配置', 'warn');
+      return;
+    }
     const blob = new Blob([yamlText], { type: 'text/yaml;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -132,6 +140,14 @@ export function CliYamlLogsCards({
   };
 
   const logs = state.logs || [];
+  useEffect(() => {
+    const el = logBoxRef.current;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+    if (nearBottom) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [logs.length]);
   const formatLogLine = (entry: LogEntry | string): string => {
     if (typeof entry === 'string') return entry;
     const ts = entry.time || (entry.ts ? formatLocalDateTime(entry.ts) : '');
@@ -200,6 +216,7 @@ export function CliYamlLogsCards({
             <button type="button" class={`primary${yamlDirty ? ' pulse' : ''}`} onClick={() => void saveConfigYaml()}>
               保存并应用
             </button>
+            <button type="button" onClick={() => void loadConfigYaml(true)}>同步当前配置</button>
             <button type="button" onClick={() => void reloadFromDisk()}>从磁盘重载</button>
             <button type="button" onClick={downloadYaml}>导出 YAML</button>
             <button type="button" onClick={() => fileInputRef.current?.click()}>导入 YAML</button>
@@ -207,8 +224,16 @@ export function CliYamlLogsCards({
               label="重置偏好"
               confirmLabel="确认重置偏好？"
               className="warn"
-              onConfirm={resetConfig}
+              onConfirm={() => resetConfig(true)}
             />
+            {state.host.config_corrupt && (
+              <ConfirmButton
+                label="强制重建默认配置"
+                confirmLabel="确认覆盖损坏文件？"
+                className="danger"
+                onConfirm={() => resetConfig(false)}
+              />
+            )}
             <input
               ref={fileInputRef}
               id="configImportInput"
@@ -241,6 +266,21 @@ export function CliYamlLogsCards({
             setYamlText((e.currentTarget as HTMLTextAreaElement).value);
             setYamlDirty(true);
           }}
+          onKeyDown={(e) => {
+            if (e.key === 'Tab') {
+              e.preventDefault();
+              const ta = e.currentTarget as HTMLTextAreaElement;
+              const start = ta.selectionStart ?? 0;
+              const end = ta.selectionEnd ?? 0;
+              const next = `${yamlText.slice(0, start)}  ${yamlText.slice(end)}`;
+              setYamlText(next);
+              setYamlDirty(true);
+              requestAnimationFrame(() => {
+                ta.selectionStart = start + 2;
+                ta.selectionEnd = start + 2;
+              });
+            }
+          }}
         />
         {yamlMsg.text && <div id="configYamlMsg" class={`msg ${yamlMsg.kind}`}>{yamlMsg.text}</div>}
       </details>
@@ -254,7 +294,7 @@ export function CliYamlLogsCards({
             点击展开查看实时运行日志
           </span>
         </summary>
-        <div class="log-box" id="logBox">
+        <div class="log-box" id="logBox" ref={logBoxRef}>
           {logs.length === 0 ? '暂无日志' : logs.map(formatLogLine).join('\n')}
         </div>
       </details>

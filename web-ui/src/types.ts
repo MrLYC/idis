@@ -14,7 +14,7 @@ export interface AuthStatus {
 }
 
 export type WebScreenMode = 'follow_ipad' | 'independent' | 'main';
-export type IpadScreenMode = 'extend' | 'mirror';
+export type IpadScreenMode = 'extend' | 'main';
 export type LockAction = 'pause' | 'disconnect' | 'keep';
 export type AbrSensitivity = 'conservative' | 'balanced' | 'aggressive';
 export type GestureActionKind =
@@ -74,7 +74,10 @@ export interface HostCapabilities {
   virtual_display?: boolean;
   live_abr_quality?: boolean;
   hidpi?: boolean;
+  secure_desktop_capture?: boolean;
   windows_service_mode?: boolean;
+  screen_lock_detection?: boolean;
+  input_injection?: boolean;
   input_injection_backend?: string;
   input_injection_note?: string;
   ffmpeg_available?: boolean;
@@ -172,11 +175,13 @@ export interface PollingConfig {
 }
 
 export interface InputStats {
-  total_events?: number;
-  mouse_moves?: number;
-  clicks?: number;
-  keys?: number;
-  dropped_no_ax?: number;
+  received?: number;
+  injected?: number;
+  dropped_view_only?: number;
+  dropped_locked?: number;
+  dropped_no_permission?: number;
+  decode_errors?: number;
+  gestures_triggered?: number;
 }
 
 export interface AdminSettings {
@@ -300,8 +305,19 @@ export interface SessionInfo {
   udp_cursor?: boolean;
   idle_secs?: number;
   rtt_ms?: number | null;
+  actual_fps?: number;
+  actual_bitrate_kbps?: number;
   target_screen?: string | null;
   screen_label?: string | null;
+  abr?: {
+    enabled?: boolean;
+    tier?: number;
+    scale_pct?: number;
+    target_fps?: number;
+    target_bitrate_mbps?: number;
+    rtt_ms?: number | null;
+    unfocused_fps_halved?: boolean;
+  };
   abr_tier?: number;
   abr_target_fps?: number;
   abr_target_bitrate_mbps?: number;
@@ -390,9 +406,13 @@ export interface AutoScreenshotStatus {
   captured_count?: number;
   saved_count?: number;
   skipped_unchanged?: number;
+  waiting_for_change?: boolean;
   started_unix?: number;
+  started_at_unix?: number;
   remaining_secs?: number | null;
+  stop_reason?: string | null;
   last_error?: string | null;
+  last_saved_path?: string | null;
   last_file?: string | null;
   output_dir?: string;
 }

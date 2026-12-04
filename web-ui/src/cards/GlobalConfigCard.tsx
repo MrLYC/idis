@@ -6,6 +6,7 @@ import type { AdminState, LockAction } from '../types';
 
 interface GlobalConfigCardProps {
   state: AdminState;
+  syncGen?: number;
   onRefresh: () => Promise<void>;
 }
 
@@ -15,24 +16,23 @@ const POLLING_PRESETS = [
   { key: 'eco', label: '省电低频', main: 500, cursor: 50, usb: 3000, admin: 5000 },
 ] as const;
 
-export function GlobalConfigCard({ state, onRefresh }: GlobalConfigCardProps) {
+export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfigCardProps) {
   const showToast = useToast();
   const s = state.settings;
+  const caps = state.host.capabilities || {};
   const p = state.polling || s.polling || { main_loop_ms: 250, cursor_poll_ms: 8, usb_retry_ms: 1000, admin_poll_ms: 2000 };
 
-  const extDraft = useServerDraft({ maxExt: String(s.max_extended_screens ?? 2) });
-  const ffmpegDraft = useServerDraft({ path: s.ffmpeg_path || '' });
-  const shotDirDraft = useServerDraft({ dir: s.screenshot_dir || '' });
-  const lockDraft = useServerDraft({
-    delay: String(s.lock_delay_secs ?? 10),
-    autoLock: String(s.auto_lock_on_disconnect_secs ?? 0),
-  });
+  const extDraft = useServerDraft({ maxExt: String(s.max_extended_screens ?? 2) }, syncGen);
+  const ffmpegDraft = useServerDraft({ path: s.ffmpeg_path || '' }, syncGen);
+  const shotDirDraft = useServerDraft({ dir: s.screenshot_dir || '' }, syncGen);
+  const lockDelayDraft = useServerDraft({ delay: String(s.lock_delay_secs ?? 10) }, syncGen);
+  const autoLockDraft = useServerDraft({ autoLock: String(s.auto_lock_on_disconnect_secs ?? 0) }, syncGen);
   const pollDraft = useServerDraft({
     main: String(p.main_loop_ms ?? 250),
     cursor: String(p.cursor_poll_ms ?? 8),
     usb: String(p.usb_retry_ms ?? 1000),
     admin: String(p.admin_poll_ms ?? 2000),
-  });
+  }, syncGen);
 
   const activePollPreset = POLLING_PRESETS.find(
     (pr) =>
@@ -89,36 +89,48 @@ export function GlobalConfigCard({ state, onRefresh }: GlobalConfigCardProps) {
     await onRefresh();
   };
 
-  const saveLockActions = async (ipad: LockAction, web: LockAction) => {
+  const saveLockActions = async (ipad: LockAction, web: LockAction, selectEl?: HTMLSelectElement, prevVal?: string) => {
     const r = await apiPost('/api/admin/settings', { lock_action_ipad: ipad, lock_action_web: web });
-    if (!r.ok) { showToast(r.data?.error || '更新锁屏策略失败', 'err'); return; }
+    if (!r.ok) {
+      if (selectEl && prevVal !== undefined) selectEl.value = prevVal;
+      showToast(r.data?.error || '更新锁屏策略失败', 'err');
+      return;
+    }
     showToast('锁屏策略已更新', 'ok');
     await onRefresh();
   };
 
   const saveLockDelay = async () => {
-    const val = Number(lockDraft.draft.delay);
+    const val = Number(lockDelayDraft.draft.delay);
     if (!Number.isInteger(val) || val < 0 || val > 3600) {
       showToast('延迟执行秒数需在 0 ~ 3600 之间', 'err');
       return;
     }
     const r = await apiPost('/api/admin/settings', { lock_delay_secs: val });
     if (!r.ok) { showToast(r.data?.error || '保存延迟秒数失败', 'err'); return; }
-    lockDraft.markSaved({ ...lockDraft.draft, delay: String(val) });
+    lockDelayDraft.markSaved({ delay: String(val) });
     showToast(val === 0 ? '锁屏策略已设为立即执行' : `锁屏延迟执行已设为 ${val} 秒`, 'ok');
     await onRefresh();
   };
 
   const saveAutoLock = async () => {
-    const val = Number(lockDraft.draft.autoLock);
+    const val = Number(autoLockDraft.draft.autoLock);
     if (!Number.isInteger(val) || val < 0 || val > 3600) {
       showToast('退出自动锁屏需在 0 ~ 3600 秒之间', 'err');
       return;
     }
     const r = await apiPost('/api/admin/settings', { auto_lock_on_disconnect_secs: val });
     if (!r.ok) { showToast(r.data?.error || '保存退出自动锁屏失败', 'err'); return; }
-    lockDraft.markSaved({ ...lockDraft.draft, autoLock: String(val) });
+    autoLockDraft.markSaved({ autoLock: String(val) });
     showToast(val === 0 ? '已关闭退出自动锁屏' : `退出自动锁屏已设为 ${val} 秒`, 'ok');
+    await onRefresh();
+  };
+
+  const resetPollingDefaults = async () => {
+    const r = await apiPost('/api/admin/settings', { reset_polling: true });
+    if (!r.ok) { showToast(r.data?.error || '重置轮询策略失败', 'err'); return; }
+    pollDraft.markSaved({ main: '250', cursor: '8', usb: '1000', admin: '2000' });
+    showToast('已恢复默认轮询策略', 'ok');
     await onRefresh();
   };
 
@@ -155,12 +167,30 @@ export function GlobalConfigCard({ state, onRefresh }: GlobalConfigCardProps) {
 
   const lockIpad = (s.lock_action_ipad || 'pause') as LockAction;
   const lockWeb = (s.lock_action_web || 'pause') as LockAction;
+  const inputDiagHint = (() => {
+    if (caps.accessibility_permission_required && !caps.accessibility_granted) {
+      return '⚠ 尚未授予 macOS「辅助功能」权限，远程触控与键鼠输入将被系统忽略（请在顶部横幅授权）。';
+    }
+    if (caps.input_injection === false) {
+      return '当前主机平台暂不支持远程键鼠输入注入（仅支持观看）。';
+    }
+    if (s.input_stats && (s.input_stats.dropped_no_permission || 0) > 0) {
+      return `已丢弃 ${s.input_stats.dropped_no_permission} 次无权限输入事件，请检查系统辅助功能授权。`;
+    }
+    return '';
+  })();
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const effectiveShotBase = shotDirDraft.draft.dir.trim() || s.default_screenshot_dir || '~/Pictures/idis';
 
   return (
     <div class="card" id="globalConfigCard">
       <h2>
         <span>全局配置</span>
-        {s.host_screen_locked && <span id="hostLockBadge" class="badge warn">主机已锁屏</span>}
+        {s.host_screen_locked && (
+          <span id="hostLockBadge" class={`badge ${s.host_lock_enforced ? 'err' : 'warn'}`}>
+            {s.host_lock_enforced ? '主机已锁屏 · 策略已生效' : '主机已锁屏（延迟计时中）'}
+          </span>
+        )}
       </h2>
       <div class="grid">
         {/* Column 1: Permissions, paths & modes */}
@@ -173,9 +203,16 @@ export function GlobalConfigCard({ state, onRefresh }: GlobalConfigCardProps) {
             </span>
             <button type="button" id="toggleInputBtn" onClick={() => void toggleAllowInput()}>切换</button>
           </div>
-          {state.host.capabilities?.input_injection_note && (
+          {inputDiagHint && (
             <div id="inputDiagHint" style={{ color: 'var(--warn)', fontSize: '12px', marginTop: '4px' }}>
-              {String(state.host.capabilities.input_injection_note)}
+              {inputDiagHint}
+            </div>
+          )}
+          {s.input_stats && (s.input_stats.received || 0) > 0 && (
+            <div style={{ color: 'var(--muted)', fontSize: '11px', marginTop: '4px' }}>
+              输入统计：收到 {s.input_stats.received ?? 0} · 注入 {s.input_stats.injected ?? 0}
+              {(s.input_stats.dropped_no_permission || 0) > 0 && ` · 无权限丢弃 ${s.input_stats.dropped_no_permission}`}
+              {(s.input_stats.gestures_triggered || 0) > 0 && ` · 手势 ${s.input_stats.gestures_triggered}`}
             </div>
           )}
           <div class="row" style={{ marginTop: '10px' }}>
@@ -218,6 +255,9 @@ export function GlobalConfigCard({ state, onRefresh }: GlobalConfigCardProps) {
           </div>
           <div style={{ color: 'var(--muted)', fontSize: '12px', marginTop: '4px' }}>
             Linux / Windows 采集与编码可执行文件路径（留空默认 ffmpeg，新建连接时生效）
+            {state.host.capabilities?.ffmpeg_resolved_path && (
+              <> · 当前解析：<code>{String(state.host.capabilities.ffmpeg_resolved_path)}</code></>
+            )}
           </div>
           <div class="row" style={{ marginTop: '10px' }}>
             <span>截屏保存路径：</span>
@@ -233,21 +273,29 @@ export function GlobalConfigCard({ state, onRefresh }: GlobalConfigCardProps) {
             <button type="button" class={shotDirDraft.dirty ? 'primary' : undefined} onClick={() => void saveScreenshotDir()}>保存</button>
           </div>
           <div id="globalScreenshotDirHint" style={{ color: 'var(--muted)', fontSize: '12px', marginTop: '4px' }}>
-            手势截屏与持续截屏共用此路径，自动按日期创建子目录 idis-YYYY-MM-DD
+            手势截屏与持续截屏共用此路径，保存示例：<code>{`${effectiveShotBase}/idis-${todayStr}`}</code>
           </div>
         </div>
 
         {/* Column 2: Lock Policy */}
         <div class="stat" id="lockPolicyStat">
           <div class="label">锁屏后策略</div>
-          <div id="lockPolicyControls">
+          {state.host.capabilities?.screen_lock_detection === false && (
+            <div id="lockPolicyUnsupportedHint" style={{ color: 'var(--warn)', fontSize: '12px', marginTop: '6px' }}>
+              当前系统环境暂不支持自动检测锁屏状态（以下锁屏联动策略不会自动触发）。
+            </div>
+          )}
+          <div id="lockPolicyControls" class={caps.screen_lock_detection === false ? 'hidden' : undefined}>
             <div class="row" style={{ marginTop: '10px' }}>
               <span>iPad：</span>
               <select
                 id="lockActionIpadSel"
                 style={{ minWidth: '175px' }}
                 value={lockIpad}
-                onChange={(e) => void saveLockActions((e.currentTarget as HTMLSelectElement).value as LockAction, lockWeb)}
+                onChange={(e) => {
+                  const el = e.currentTarget as HTMLSelectElement;
+                  void saveLockActions(el.value as LockAction, lockWeb, el, lockIpad);
+                }}
               >
                 <option value="pause">暂停投屏，解锁恢复</option>
                 <option value="disconnect">断开连接并释放虚拟屏</option>
@@ -260,7 +308,10 @@ export function GlobalConfigCard({ state, onRefresh }: GlobalConfigCardProps) {
                 id="lockActionWebSel"
                 style={{ minWidth: '175px' }}
                 value={lockWeb}
-                onChange={(e) => void saveLockActions(lockIpad, (e.currentTarget as HTMLSelectElement).value as LockAction)}
+                onChange={(e) => {
+                  const el = e.currentTarget as HTMLSelectElement;
+                  void saveLockActions(lockIpad, el.value as LockAction, el, lockWeb);
+                }}
               >
                 <option value="pause">暂停推流，解锁恢复</option>
                 <option value="disconnect">断开观众并释放独立屏</option>
@@ -277,12 +328,12 @@ export function GlobalConfigCard({ state, onRefresh }: GlobalConfigCardProps) {
                   max={3600}
                   style={{ width: '68px', minWidth: '68px' }}
                   title="锁屏后延迟多少秒执行，0 为立即"
-                  value={lockDraft.draft.delay}
-                  onInput={(e) => lockDraft.patchDraft({ delay: (e.currentTarget as HTMLInputElement).value })}
+                  value={lockDelayDraft.draft.delay}
+                  onInput={(e) => lockDelayDraft.patchDraft({ delay: (e.currentTarget as HTMLInputElement).value })}
                   onKeyDown={(e) => { if (e.key === 'Enter') void saveLockDelay(); }}
                 />
                 <span style={{ color: 'var(--muted)', fontSize: '12px' }}>秒</span>
-                <button type="button" class={lockDraft.dirty ? 'primary' : undefined} onClick={() => void saveLockDelay()}>保存</button>
+                <button type="button" class={lockDelayDraft.dirty ? 'primary' : undefined} onClick={() => void saveLockDelay()}>保存</button>
               </div>
             )}
             <div class="row" style={{ marginTop: '8px', paddingTop: '8px', borderTop: '1px dashed var(--border)' }}>
@@ -294,12 +345,12 @@ export function GlobalConfigCard({ state, onRefresh }: GlobalConfigCardProps) {
                 max={3600}
                 style={{ width: '68px', minWidth: '68px' }}
                 title="网页主控和 iPad 全部退出后延迟多少秒自动锁屏，0 为关闭"
-                value={lockDraft.draft.autoLock}
-                onInput={(e) => lockDraft.patchDraft({ autoLock: (e.currentTarget as HTMLInputElement).value })}
+                value={autoLockDraft.draft.autoLock}
+                onInput={(e) => autoLockDraft.patchDraft({ autoLock: (e.currentTarget as HTMLInputElement).value })}
                 onKeyDown={(e) => { if (e.key === 'Enter') void saveAutoLock(); }}
               />
               <span style={{ color: 'var(--muted)', fontSize: '12px' }}>秒</span>
-              <button type="button" class={lockDraft.dirty ? 'primary' : undefined} onClick={() => void saveAutoLock()}>保存</button>
+              <button type="button" class={autoLockDraft.dirty ? 'primary' : undefined} onClick={() => void saveAutoLock()}>保存</button>
               {typeof s.auto_lock_remaining_secs === 'number' && s.auto_lock_remaining_secs > 0 && (
                 <span class="badge warn" id="autoLockCountdownBadge">
                   将在 {s.auto_lock_remaining_secs}s 后锁屏
@@ -334,7 +385,7 @@ export function GlobalConfigCard({ state, onRefresh }: GlobalConfigCardProps) {
             />
             <button
               type="button"
-              onClick={() => void savePolling({ main: 250, cursor: 8, usb: 1000, admin: 2000 })}
+              onClick={() => void resetPollingDefaults()}
             >
               重置默认
             </button>

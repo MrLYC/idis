@@ -344,6 +344,11 @@ export async function startMockAdminServer() {
     const body = req.method === 'POST' ? await readJson(req) : {};
     requests.push({ method: req.method, path: p, body });
 
+    if (req.method === 'POST' && p === '/api/admin/qr') {
+      const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 10 10"><rect width="10" height="10" fill="#fff"/></svg>';
+      return sendJson(res, 200, { ok: true, svg });
+    }
+
     if (p === '/api/admin/login') {
       state.authed = true;
       return sendJson(res, 200, { ok: true });
@@ -376,15 +381,31 @@ export async function startMockAdminServer() {
           }
         }
       }
+      if ('ipad_screen_mode' in body && body.ipad_screen_mode !== 'extend' && body.ipad_screen_mode !== 'main') {
+        return sendJson(res, 400, { error: 'invalid json' });
+      }
+      if (body.auto_open_web_viewers === true && !('max_web_viewers' in body) && state.settings.max_web_viewers === 0) {
+        state.settings.max_web_viewers = 1;
+      }
       if (body.disable_view_token === true) {
         state.settings.view_token_enabled = false;
         state.settings.view_token = null;
+        state.connection.viewer_listener_active = false;
+        state.connection.web_viewer_listening = false;
       } else if (body.rotate_view_token === true) {
         state.settings.view_token_enabled = true;
         state.settings.view_token = 'rotated88';
+        state.connection.viewer_listener_active = true;
+        state.connection.web_viewer_listening = true;
       } else if (typeof body.view_token === 'string') {
         state.settings.view_token_enabled = true;
         state.settings.view_token = body.view_token.trim();
+        state.connection.viewer_listener_active = true;
+        state.connection.web_viewer_listening = true;
+      }
+      if ('wifi_enabled' in body) {
+        state.settings.wifi_enabled = !!body.wifi_enabled;
+        state.connection.wifi_enabled = !!body.wifi_enabled;
       }
       for (const [k, v] of Object.entries(body)) {
         if (k === 'view_token' || k === 'disable_view_token' || k === 'rotate_view_token') continue;
@@ -405,7 +426,7 @@ export async function startMockAdminServer() {
           state.trusted_devices.forEach((d) => { d.expires_at = (d.connected ? now : d.last_seen_at) + ttl; });
         }
       }
-      return sendJson(res, 200, { ok: true, settings: state.settings, video: state.video });
+      return sendJson(res, 200, { ok: true, max_web_viewers: state.settings.max_web_viewers, settings: state.settings, video: state.video });
     }
     if (p === '/api/admin/presets/rename') {
       const target = state.presets.find((x) => x.name === body.old_name);
@@ -424,8 +445,12 @@ export async function startMockAdminServer() {
         low_power: state.settings.low_power,
         allow_input: state.settings.allow_input,
       };
-      if (idx >= 0) state.presets[idx] = item;
-      else state.presets.push(item);
+      if (idx >= 0) {
+        if (body.overwrite === false) return sendJson(res, 409, { error: `预设名称已存在：${body.name}` });
+        state.presets[idx] = item;
+      } else {
+        state.presets.push(item);
+      }
       state.active_preset = body.name;
       return sendJson(res, 200, { ok: true });
     }

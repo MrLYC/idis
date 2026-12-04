@@ -1077,6 +1077,10 @@ impl SessionRegistry {
 
         // Hot-reconfigure standalone Web capture only when Web-affecting parameters changed.
         if affects_web {
+            self.bump_web_source_epoch();
+            if let Ok(mut clf) = self.custom_web_last_frames.lock() {
+                clf.clear();
+            }
             let standalone_hdl = {
                 let guard = self.standalone_web_capture.lock().unwrap();
                 guard.as_ref().map(|c| c.handle.clone())
@@ -1324,6 +1328,14 @@ impl SessionRegistry {
 
     /// Snapshot current runtime configuration into a named preset and persist to `~/.config/idis.yaml`.
     pub fn save_current_as_preset(&self, raw_name: &str) -> Result<ConfigPreset> {
+        self.save_current_as_preset_with_overwrite(raw_name, true)
+    }
+
+    pub fn save_current_as_preset_with_overwrite(
+        &self,
+        raw_name: &str,
+        overwrite: bool,
+    ) -> Result<ConfigPreset> {
         if self.is_config_corrupt() {
             return Err(anyhow!(
                 "当前配置文件格式有误，请先在「配置文件」卡片中修复并保存后再管理预设"
@@ -1337,6 +1349,9 @@ impl SessionRegistry {
 
         let mut next_presets = self.presets.lock().unwrap().clone();
         if let Some(pos) = next_presets.iter().position(|p| p.name == name) {
+            if !overwrite {
+                return Err(anyhow!("预设名称已存在：{name}"));
+            }
             next_presets[pos] = preset.clone();
         } else {
             if next_presets.len() >= MAX_CUSTOM_PRESETS {
@@ -1801,6 +1816,23 @@ impl SessionRegistry {
         self.set_max_web_viewers_inner(max_viewers, false);
     }
 
+    /// Re-open runtime `max_web_viewers` from persisted baseline (`>= 1`) without dirtying `idis.yaml`
+    /// (CFG-2 safe quick-open when generating/enabling Web viewer QR after idle auto-close or 0 baseline).
+    pub fn auto_open_web_viewers_runtime(&self) -> usize {
+        let _tx = self.config_tx_lock.lock().unwrap();
+        if self.is_low_power() {
+            return 0;
+        }
+        let cur = self.max_web_viewers();
+        if cur > 0 {
+            return cur;
+        }
+        let baseline_limit = self.persisted_baseline.lock().unwrap().max_web_viewers;
+        let target = baseline_limit.max(1);
+        self.set_max_web_viewers_inner(target, false);
+        self.max_web_viewers()
+    }
+
     fn set_max_web_viewers_inner(&self, max_viewers: usize, persist: bool) {
         let low_power = self.is_low_power();
         let requested = max_viewers.min(128);
@@ -1822,20 +1854,35 @@ impl SessionRegistry {
             }
         }
         if clamped == 0 {
-            self.kick_all_web_viewers();
+            if low_power {
+                self.kick_all_web_viewers();
+            } else {
+                self.kick_regular_web_viewers();
+            }
         } else {
             let kicked = {
                 let mut subs = self.web_subscribers.lock().unwrap();
-                if subs.len() > clamped {
-                    let excess: Vec<_> = subs.drain(clamped..).collect();
-                    let n = excess.len();
-                    for s in excess {
-                        s.kick();
+                let mut seen_regular = 0usize;
+                let mut excess = Vec::new();
+                let mut kept = Vec::with_capacity(subs.len());
+                for s in subs.drain(..) {
+                    if !s.is_preview_only && !s.is_admin_pip {
+                        if seen_regular < clamped {
+                            seen_regular += 1;
+                            kept.push(s);
+                        } else {
+                            excess.push(s);
+                        }
+                    } else {
+                        kept.push(s);
                     }
-                    n
-                } else {
-                    0
                 }
+                *subs = kept;
+                let n = excess.len();
+                for s in excess {
+                    s.kick();
+                }
+                n
             };
             if kicked > 0 {
                 info!("Disconnected {kicked} excess Web viewer(s) after lowering max_web_viewers to {clamped}");
@@ -1861,8 +1908,24 @@ impl SessionRegistry {
         sess_n + standalone_n
     }
 
+    /// Number of active regular Web viewers subject to `max_web_viewers` quota (excludes Admin popups & Admin PiP).
     pub fn active_web_viewers(&self) -> usize {
-        self.web_subscribers.lock().unwrap().len()
+        self.web_subscribers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| !s.is_preview_only && !s.is_admin_pip)
+            .count()
+    }
+
+    /// Number of active subscribers using the external Viewer listener (regular viewers + preview popups; excludes Admin local PiP).
+    pub fn active_viewer_port_subscribers(&self) -> usize {
+        self.web_subscribers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| !s.is_admin_pip)
+            .count()
     }
 
     pub fn is_auto_max_in_flight(&self) -> bool {

@@ -518,7 +518,9 @@ let mseErrorCount = 0;
 let mseAwaitingIdr = true;
 let mseRecoverPending = false;
 let deferredSoftResetCodec = null;
+let pendingSeekAfterReset = false;
 let pipUserPaused = false;
+let pipPausedSent = false;
 let lastNeedIdrAt = 0;
 let lastAppendedKind = 0;
 let lastIdrBufferedTime = 0;
@@ -973,6 +975,24 @@ function tryRecoverMediaSource(reason) {
   }
 }
 
+function exitVideoPipSafe(video) {
+  if (!video || !isVideoPipActive()) return;
+  try {
+    if (document.pictureInPictureElement === video && typeof document.exitPictureInPicture === 'function') {
+      document.exitPictureInPicture().catch(() => {});
+    } else if (video.webkitPresentationMode === 'picture-in-picture' && typeof video.webkitSetPresentationMode === 'function') {
+      video.webkitSetPresentationMode('inline');
+    }
+  } catch (_) {}
+}
+
+function isSameProfileLevelOnlyChange(prevCodec, nextCodec) {
+  if (!prevCodec || !nextCodec || prevCodec === nextCodec) return false;
+  const a = String(prevCodec).toLowerCase();
+  const b = String(nextCodec).toLowerCase();
+  return /^avc1\.[0-9a-f]{6}$/.test(a) && /^avc1\.[0-9a-f]{6}$/.test(b) && a.slice(0, 9) === b.slice(0, 9);
+}
+
 function softResetViewerSourceBuffer(codec, preserveQueue = false) {
   const sb = sourceBuffer;
   const ms = mediaSource;
@@ -982,12 +1002,10 @@ function softResetViewerSourceBuffer(codec, preserveQueue = false) {
     pendingInit = null;
   }
   if (sb.updating) {
-    try {
-      sb.abort();
-    } catch (_) {
-      deferredSoftResetCodec = codec;
-      return true;
-    }
+    // Never call sb.abort() mid-appendBuffer: wait cleanly for updateend to avoid
+    // ChunkDemuxer / VideoToolbox races on macOS Chromium.
+    deferredSoftResetCodec = codec;
+    return true;
   }
   try {
     const mime = `video/mp4; codecs="${codec}"`;
@@ -1009,6 +1027,7 @@ function softResetViewerSourceBuffer(codec, preserveQueue = false) {
     currentCodec = codec;
     lastAppendedKind = 0;
     lastIdrBufferedTime = 0;
+    pendingSeekAfterReset = true;
     mseRecoverPending = false;
     return true;
   } catch (_) {
@@ -1018,33 +1037,18 @@ function softResetViewerSourceBuffer(codec, preserveQueue = false) {
 
 function resetMediaSource(codec, initToReplay = null) {
   const video = document.getElementById('screenVideo');
-  const prevMs = mediaSource;
-  const prevSb = sourceBuffer;
+  // Never swap `video.src` while Video PiP is active (macOS Chromium VideoOverlayWindowMac crash guard).
+  exitVideoPipSafe(video);
   sbQueue = [];
   sourceBuffer = null;
   mediaSource = null;
   deferredSoftResetCodec = null;
+  pendingSeekAfterReset = false;
   mseRecoverPending = false;
   lastAppendedKind = 0;
   lastIdrBufferedTime = 0;
   currentCodec = codec;
   pendingInit = initToReplay || null;
-
-  // Cleanly detach the previous SourceBuffer / MediaSource before attaching a new one so
-  // hardware VideoToolbox / Chromium PiP compositors never leak or crash across resets.
-  if (prevMs) {
-    try {
-      if (prevSb && prevMs.readyState === 'open') {
-        if (prevSb.updating) {
-          try { prevSb.abort(); } catch (_) {}
-        }
-        try { prevMs.removeSourceBuffer(prevSb); } catch (_) {}
-      }
-      if (prevMs.readyState === 'open') {
-        try { prevMs.endOfStream(); } catch (_) {}
-      }
-    } catch (_) {}
-  }
 
   const MS = window.MediaSource || window.ManagedMediaSource;
   if (!MS) {
@@ -1057,9 +1061,13 @@ function resetMediaSource(codec, initToReplay = null) {
     return;
   }
 
+  // Defer revoking the previous ObjectURL and avoid synchronous `removeSourceBuffer()` /
+  // `endOfStream()` calls right before reassigning `video.src`, preventing macOS Chromium
+  // VideoToolbox / VideoOverlayWindowMac teardown races.
   if (video._msUrl) {
-    try { URL.revokeObjectURL(video._msUrl); } catch (_) {}
+    const oldUrl = video._msUrl;
     video._msUrl = null;
+    setTimeout(() => { try { URL.revokeObjectURL(oldUrl); } catch (_) {} }, 250);
   }
   const myMs = new MS();
   mediaSource = myMs;
@@ -1087,7 +1095,7 @@ function resetMediaSource(codec, initToReplay = null) {
     tryRecoverMediaSource('解码异常');
   };
   myMs.addEventListener('sourceopen', () => {
-    if (mediaSource !== myMs) return;
+    if (mediaSource !== myMs || sourceBuffer || (myMs.sourceBuffers && myMs.sourceBuffers.length > 0)) return;
     debugTrace('mse_sourceopen', { codec, dims: currentDims });
     try {
       const mySb = myMs.addSourceBuffer(mime);
@@ -1104,7 +1112,8 @@ function resetMediaSource(codec, initToReplay = null) {
           const nextCodec = deferredSoftResetCodec;
           deferredSoftResetCodec = null;
           if (!softResetViewerSourceBuffer(nextCodec, true)) {
-            resetMediaSource(nextCodec);
+            resetMediaSource(nextCodec, lastInitPayload);
+            requestStreamIdr();
             return;
           }
           pumpQueue();
@@ -1125,7 +1134,7 @@ function resetMediaSource(codec, initToReplay = null) {
     } catch (e) {
       setStreamStatus('MSE 初始化失败: ' + e.message, 'err');
     }
-  });
+  }, { once: true });
   video.play().catch(() => {});
 }
 
@@ -1155,11 +1164,14 @@ function pumpQueue() {
       const video = document.getElementById('screenVideo');
       let evicted = false;
       if (video && video.buffered.length > 0) {
+        const start = video.buffered.start(0);
         const end = video.buffered.end(video.buffered.length - 1);
-        const target = Math.max(0, end - 0.5);
-        if (target > 0.05) {
+        const removeEnd = video.currentTime > start + 0.3
+          ? Math.min(end - 0.5, video.currentTime - 0.2)
+          : (end - start > 1.0 ? end - 0.5 : 0);
+        if (removeEnd > start + 0.1) {
           try {
-            sourceBuffer.remove(0, target);
+            sourceBuffer.remove(start, removeEnd);
             evicted = true;
           } catch (_) {}
         }
@@ -1180,9 +1192,11 @@ function trimAndChaseLive(video) {
     const start = video.buffered.start(0);
     const end = video.buffered.end(video.buffered.length - 1);
     const lag = end - video.currentTime;
+    const forceSeek = pendingSeekAfterReset;
+    if (forceSeek) pendingSeekAfterReset = false;
     // 4-stage smooth live catch-up: use gentle playbackRate ramps up to 1.0s so mobile/Android
-    // MediaCodec never stutters on hard seeks mid-GOP; hard-seek only on >1.0s drift or underrun.
-    if (video.currentTime < start || video.currentTime > end + 0.3 || lag > 1.0) {
+    // MediaCodec never stutters on hard seeks mid-GOP; hard-seek only on >1.0s drift, underrun, or soft-reset.
+    if (forceSeek || video.currentTime < start || video.currentTime > end + 0.3 || lag > 1.0) {
       video.playbackRate = 1.0;
       video.currentTime = Math.max(start, end - 0.05);
       if (lag > 1.0) requestStreamIdr();
@@ -1704,7 +1718,8 @@ function handleStreamMeta(meta, rawJson, fromP2p) {
     relayToP2pChildren(3, new TextEncoder().encode(rawJson));
     const dimsKey = `${meta.width}x${meta.height}`;
     const epochChanged = typeof meta.epoch === 'number' && currentEpoch !== null && meta.epoch !== currentEpoch;
-    const codecChanged = currentCodec !== meta.codec;
+    const levelOnlyChange = isSameProfileLevelOnlyChange(currentCodec, meta.codec);
+    const codecChanged = currentCodec !== meta.codec && !levelOnlyChange;
     const dimsChanged = currentDims !== dimsKey;
     const explicitReset = !fromP2p && !!meta.reset && !p2pActive;
     const needsTimelineReset = activeStreamNeedsFreshMs || epochChanged || explicitReset;
@@ -1717,20 +1732,22 @@ function handleStreamMeta(meta, rawJson, fromP2p) {
     }
     if (hasOpenPipMs) {
       // While Video PiP is active, NEVER swap `video.src` (which can crash Chromium's macOS PiP
-      // compositor): reuse the attached MediaSource in-band for resizes and soft-reset the
-      // SourceBuffer (`abort` + `remove` + fresh init segment) for reconnects / screen switches.
+      // compositor): reuse the attached MediaSource in-band for resizes / H.264 level changes and
+      // soft-reset the SourceBuffer (`abort` + `remove` + fresh init segment) for reconnects / switches.
       if (needsTimelineReset || codecChanged) {
         activeStreamNeedsFreshMs = false;
         mseAwaitingIdr = true;
         currentDims = dimsKey;
         if (!softResetViewerSourceBuffer(meta.codec)) {
-          resetMediaSource(meta.codec);
+          resetMediaSource(meta.codec, lastInitPayload);
+          requestStreamIdr();
         }
-      } else if (dimsChanged) {
+      } else if (dimsChanged || levelOnlyChange) {
+        currentCodec = meta.codec;
         mseAwaitingIdr = true;
         currentDims = dimsKey;
       }
-    } else if (needsTimelineReset || !mediaSource || codecChanged || dimsChanged) {
+    } else if (needsTimelineReset || !mediaSource || codecChanged || dimsChanged || levelOnlyChange) {
       activeStreamNeedsFreshMs = false;
       mseAwaitingIdr = true;
       currentDims = dimsKey;
@@ -1785,6 +1802,14 @@ function handleStreamBinary(kind, payload, fromP2p) {
       relayToP2pChildren(2, payload);
     } else {
       relayToP2pChildren(5, payload);
+    }
+    if (pipUserPaused) {
+      return;
+    }
+    if (isIdr) {
+      // Flush stale queued media frames on a fresh IDR (prevents pre-sourceopen init2 + idr1 mismatch)
+      // while preserving any strictly ordered init segments (`kind === 1`).
+      sbQueue = sbQueue.filter(item => item.kind === 1);
     }
     // Only drop older media frames, NEVER drop queued init segments (kind === 1).
     // Allow up to 16 queued frames (~530ms at 30fps) so normal mobile Wi-Fi TCP bursts never wipe
@@ -2080,6 +2105,10 @@ function stopStream(preserveMseCounter = false) {
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   if (tabHidePauseTimer) { clearTimeout(tabHidePauseTimer); tabHidePauseTimer = null; }
   tabVisibilitySentHidden = false;
+  pipUserPaused = false;
+  pipPausedSent = false;
+  pendingSeekAfterReset = false;
+  deferredSoftResetCodec = null;
   if (debugStatsTimer) { clearInterval(debugStatsTimer); debugStatsTimer = null; }
   if (wsWatchdogTimer) { clearInterval(wsWatchdogTimer); wsWatchdogTimer = null; }
   if (mseRecoverTimer) { clearTimeout(mseRecoverTimer); mseRecoverTimer = null; }
@@ -2106,11 +2135,27 @@ function stopStream(preserveMseCounter = false) {
   currentEpoch = null;
   const video = document.getElementById('screenVideo');
   if (video) {
+    const wasInPip = isVideoPipActive();
+    exitVideoPipSafe(video);
     if (video._msUrl) {
-      try { URL.revokeObjectURL(video._msUrl); } catch (_) {}
+      const oldUrl = video._msUrl;
       video._msUrl = null;
+      setTimeout(() => { try { URL.revokeObjectURL(oldUrl); } catch (_) {} }, 250);
     }
-    video.src = '';
+    const clearVideoSrc = () => {
+      if (mediaSource) return;
+      try {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      } catch (_) {}
+    };
+    if (wasInPip) {
+      try { video.pause(); } catch (_) {}
+      setTimeout(clearVideoSrc, 80);
+    } else {
+      clearVideoSrc();
+    }
     video.style.opacity = '1';
   }
   resetViewZoom();
@@ -3307,12 +3352,26 @@ async function toggleVideoPip() {
     });
     video.addEventListener('leavepictureinpicture', () => {
       pipUserPaused = false;
+      if (pipPausedSent && !isViewerHidden()) {
+        pipPausedSent = false;
+        mseAwaitingIdr = true;
+        sendWsJson({ type: 'viewer_visibility', visible: true });
+        requestStreamIdr();
+      }
       updateVideoPipButtons(false);
       syncViewerVisibilityState();
     });
     video.addEventListener('webkitpresentationmodechanged', () => {
       const active = video.webkitPresentationMode === 'picture-in-picture';
-      if (!active) pipUserPaused = false;
+      if (!active) {
+        pipUserPaused = false;
+        if (pipPausedSent && !isViewerHidden()) {
+          pipPausedSent = false;
+          mseAwaitingIdr = true;
+          sendWsJson({ type: 'viewer_visibility', visible: true });
+          requestStreamIdr();
+        }
+      }
       updateVideoPipButtons(active);
       syncViewerVisibilityState();
     });
@@ -3320,18 +3379,20 @@ async function toggleVideoPip() {
       if (!isVideoPipActive() || !ws || ws.readyState !== WebSocket.OPEN) return;
       pipUserPaused = true;
       if (p2pChildren.size === 0) {
-        tabVisibilitySentHidden = true;
+        pipPausedSent = true;
         sendWsJson({ type: 'viewer_visibility', visible: false });
       }
     });
     video.addEventListener('play', () => {
       if (!pipUserPaused) return;
       pipUserPaused = false;
-      if (tabVisibilitySentHidden) {
-        tabVisibilitySentHidden = false;
-        mseAwaitingIdr = true;
-        sendWsJson({ type: 'viewer_visibility', visible: true });
-        requestStreamIdr();
+      if (pipPausedSent) {
+        pipPausedSent = false;
+        if (!isViewerHidden() && !tabVisibilitySentHidden) {
+          mseAwaitingIdr = true;
+          sendWsJson({ type: 'viewer_visibility', visible: true });
+          requestStreamIdr();
+        }
       }
     });
   }
@@ -3524,9 +3585,11 @@ function syncViewerVisibilityState() {
     }
     if (tabVisibilitySentHidden) {
       tabVisibilitySentHidden = false;
-      mseAwaitingIdr = true;
-      sendWsJson({ type: 'viewer_visibility', visible: true });
-      requestStreamIdr();
+      if (!pipUserPaused) {
+        mseAwaitingIdr = true;
+        sendWsJson({ type: 'viewer_visibility', visible: true });
+        requestStreamIdr();
+      }
     }
     onViewerForegroundOrOnline();
   }
@@ -3535,8 +3598,28 @@ function syncViewerVisibilityState() {
 document.addEventListener('visibilitychange', syncViewerVisibilityState);
 window.addEventListener('online', onViewerForegroundOrOnline);
 window.addEventListener('pageshow', onViewerForegroundOrOnline);
+window.addEventListener('pagehide', () => {
+  teardownP2p();
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  if (tabHidePauseTimer) { clearTimeout(tabHidePauseTimer); tabHidePauseTimer = null; }
+  if (debugStatsTimer) { clearInterval(debugStatsTimer); debugStatsTimer = null; }
+  if (wsWatchdogTimer) { clearInterval(wsWatchdogTimer); wsWatchdogTimer = null; }
+  if (mseRecoverTimer) { clearTimeout(mseRecoverTimer); mseRecoverTimer = null; }
+  if (ws) {
+    const oldWs = ws;
+    ws = null;
+    try {
+      oldWs.onopen = null;
+      oldWs.onmessage = null;
+      oldWs.onclose = null;
+      oldWs.onerror = null;
+      oldWs.close(1000, 'pagehide');
+    } catch (_) {}
+  }
+});
 
 (async () => {
+  let hashLoginError = null;
   if (pendingHashToken) {
     const tok = pendingHashToken;
     pendingHashToken = null;
@@ -3545,9 +3628,19 @@ window.addEventListener('pageshow', onViewerForegroundOrOnline);
         method: 'POST',
         body: JSON.stringify({ token: tok }),
       });
-    } catch (_) {}
+    } catch (e) {
+      hashLoginError = e?.message || '分享链接中的观看口令无效或已过期，请重新扫码或输入口令';
+    }
   }
-  checkAuth();
+  await checkAuth();
+  if (hashLoginError && !authStatus.viewer_logged_in) {
+    const errEl = document.getElementById('viewLoginMsg');
+    if (errEl) {
+      errEl.textContent = hashLoginError;
+      errEl.className = 'msg err';
+    }
+    showToast(hashLoginError, 'warn');
+  }
 })();
 </script>
 </body>

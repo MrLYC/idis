@@ -253,6 +253,7 @@ fn is_sensitive_json_key(key: &str) -> bool {
             | "mac"
             | "peer_mac"
             | "name"
+            | "screen_label"
             | "session_id"
             | "idis_admin"
             | "idis_view"
@@ -440,6 +441,8 @@ pub fn sanitize_log_message(input: &str) -> String {
                 Some(("idisplay_vid=", 13usize))
             } else if lb[i..].starts_with(b"cookie=") {
                 Some(("cookie=", 7usize))
+            } else if lb[i..].starts_with(b"ticket=") {
+                Some(("ticket=", 7usize))
             } else if lb[i..].starts_with(b"token=") {
                 Some(("token=", 6usize))
             } else {
@@ -496,12 +499,40 @@ pub fn sanitize_log_message(input: &str) -> String {
         }
     }
 
-    // 3) Scan for remaining bare colon/hyphen-separated MAC addresses and strip ANSI/control chars.
+    // 3) Scan for remaining bare colon/hyphen-separated MAC addresses and `fp:<hex>` fingerprints,
+    //    and strip ANSI/control chars.
     let mac_redacted = redact_bare_colon_macs(&kv_redacted);
-    mac_redacted
+    let fp_redacted = redact_bare_fp_tokens(&mac_redacted);
+    fp_redacted
         .chars()
         .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
         .collect()
+}
+
+fn redact_bare_fp_tokens(s: &str) -> String {
+    let b = s.as_bytes();
+    let lower = s.to_ascii_lowercase();
+    let lb = lower.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        let prev_ok = i == 0 || !b[i - 1].is_ascii_alphanumeric();
+        if prev_ok && lb[i..].starts_with(b"fp:") {
+            let mut j = i + 3;
+            while j < b.len() && b[j].is_ascii_hexdigit() {
+                j += 1;
+            }
+            if j - (i + 3) >= 12 {
+                out.push_str("fp:<redacted>");
+                i = j;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 fn redact_bare_colon_macs(s: &str) -> String {
@@ -640,6 +671,45 @@ pub fn redact_bundle_network_text(input: &str) -> String {
             }
         }
         let ch = host_clean[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    redact_ipv6_literals(&out)
+}
+
+fn redact_ipv6_literals(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_hexdigit() || bytes[i] == b':' {
+            let prev_ok = i == 0
+                || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b':');
+            if prev_ok {
+                let mut j = i;
+                let mut colons = 0usize;
+                while j < bytes.len() && (bytes[j].is_ascii_hexdigit() || bytes[j] == b':') {
+                    if bytes[j] == b':' {
+                        colons += 1;
+                    }
+                    j += 1;
+                }
+                if colons >= 2 && j - i >= 3 {
+                    let cand = &s[i..j];
+                    if cand == "::1" || cand == "::" {
+                        out.push_str(cand);
+                        i = j;
+                        continue;
+                    }
+                    if cand.parse::<std::net::Ipv6Addr>().is_ok() {
+                        out.push_str("<ipv6>");
+                        i = j;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
         out.push(ch);
         i += ch.len_utf8();
     }

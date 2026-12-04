@@ -401,10 +401,14 @@ pub(super) fn send_response(
 pub(super) fn csp_connect_src_for_host(headers: &HashMap<String, String>) -> String {
     if let Some(raw_host) = headers.get("host") {
         let h = raw_host.trim();
+        // Exclude bracketed IPv6 literals because CSP host-source grammar does not accept `[` / `]`;
+        // `'self'` already permits same-origin WebSockets on modern browsers.
         let safe = !h.is_empty()
             && h.len() <= 255
+            && !h.contains('[')
+            && !h.contains(']')
             && h.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'));
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'));
         if safe {
             return format!("'self' ws://{h} wss://{h}");
         }
@@ -412,13 +416,46 @@ pub(super) fn csp_connect_src_for_host(headers: &HashMap<String, String>) -> Str
     "'self'".to_string()
 }
 
+/// Build a strict same-host CSP `frame-src` directive so Document PiP iframes on the Admin console
+/// can embed the ephemeral cross-port Viewer listener (`http://<host>:<viewer_port>/view?popup=1`)
+/// without permitting arbitrary third-party frames.
+pub(super) fn csp_frame_src_for_host(headers: &HashMap<String, String>) -> String {
+    if let Some(raw_host) = headers.get("host") {
+        let h = raw_host.trim();
+        let host_only = h.split(':').next().unwrap_or("").trim();
+        let safe = !host_only.is_empty()
+            && host_only.len() <= 253
+            && !h.contains('[')
+            && !h.contains(']')
+            && host_only
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'));
+        if safe {
+            return format!("'self' http://{host_only}:* https://{host_only}:*");
+        }
+    }
+    "'self'".to_string()
+}
+
+pub(super) fn send_svg_response(stream: &mut TcpStream, body: &[u8]) -> Result<()> {
+    send_response_with_csp(
+        stream,
+        "200 OK",
+        "image/svg+xml; charset=utf-8",
+        "default-src 'none'; script-src 'none'; style-src 'none'; img-src 'none'; object-src 'none'; sandbox; frame-ancestors 'none'; base-uri 'none'",
+        &[],
+        body,
+    )
+}
+
 pub(super) fn send_admin_html_response(
     stream: &mut TcpStream,
     body: &[u8],
     connect_src: &str,
+    frame_src: &str,
 ) -> Result<()> {
     let csp = format!(
-        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src {connect_src}; frame-ancestors 'none'; base-uri 'none'"
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src {connect_src}; frame-src {frame_src}; object-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
     );
     send_response_with_csp(stream, "200 OK", "text/html; charset=utf-8", &csp, &[], body)
 }
@@ -432,7 +469,7 @@ pub(super) fn send_viewer_html_response(
 ) -> Result<()> {
     let ancestors = frame_ancestors.unwrap_or("'none'");
     let csp = format!(
-        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src {connect_src}; frame-ancestors {ancestors}; base-uri 'none'"
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src {connect_src}; object-src 'none'; form-action 'self'; frame-ancestors {ancestors}; base-uri 'none'"
     );
     send_response_with_csp_and_framing(
         stream,

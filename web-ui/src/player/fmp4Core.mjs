@@ -5,6 +5,21 @@ export function codecFamily(codec) {
 }
 
 /**
+ * Returns true if two codec strings belong to the same H.264 profile (differing only in `level_idc`,
+ * e.g. `avc1.4d401f` <-> `avc1.4d4028` when VideoToolbox `Main_AutoLevel` resizes a window).
+ * Same-profile level changes can append a new `ftyp+moov` in-band without `changeType()` / `remove()`.
+ */
+export function isSameProfileLevelOnlyChange(prevCodec, nextCodec) {
+  if (!prevCodec || !nextCodec || prevCodec === nextCodec) return false;
+  const a = String(prevCodec).toLowerCase();
+  const b = String(nextCodec).toLowerCase();
+  if (/^avc1\.[0-9a-f]{6}$/.test(a) && /^avc1\.[0-9a-f]{6}$/.test(b)) {
+    return a.slice(0, 9) === b.slice(0, 9);
+  }
+  return false;
+}
+
+/**
  * Decide how to react to a server `init` JSON metadata message.
  * @returns {{ action: 'reset_ms' | 'soft_reset_sb' | 'in_band_resize' | 'noop', dimsKey: string, nextEpoch: number | null }}
  */
@@ -13,7 +28,8 @@ export function decideInitAction(meta, cur) {
   const hasNewEpoch = typeof meta.epoch === 'number';
   const epochChanged = hasNewEpoch && cur.epoch !== null && meta.epoch !== cur.epoch;
   const nextEpoch = hasNewEpoch ? meta.epoch : cur.epoch;
-  const codecChanged = cur.codec !== meta.codec;
+  const levelOnlyChange = isSameProfileLevelOnlyChange(cur.codec, meta.codec);
+  const codecChanged = cur.codec !== meta.codec && !levelOnlyChange;
   const dimsChanged = cur.dims !== dimsKey;
   const timelineReset = !!cur.needsTimelineReset || epochChanged || !!meta.reset;
 
@@ -24,12 +40,12 @@ export function decideInitAction(meta, cur) {
     if (timelineReset || codecChanged) {
       return { action: 'soft_reset_sb', dimsKey, nextEpoch };
     }
-    if (dimsChanged) {
+    if (dimsChanged || levelOnlyChange) {
       return { action: 'in_band_resize', dimsKey, nextEpoch };
     }
     return { action: 'noop', dimsKey, nextEpoch };
   }
-  if (codecChanged || timelineReset || dimsChanged) {
+  if (codecChanged || timelineReset || dimsChanged || levelOnlyChange) {
     return { action: 'reset_ms', dimsKey, nextEpoch };
   }
   return { action: 'noop', dimsKey, nextEpoch };
@@ -46,14 +62,16 @@ export function computeChasePlan({
   lastIdrBufferedTime = 0,
   paused = false,
   userPaused = false,
+  forceSeek = false,
 }) {
   const lag = end - currentTime;
   let nextRate = playbackRate;
   let seekTo = null;
   let needIdr = false;
 
-  // `currentTime > end + 0.3` occurs right after a soft timeline reset where a new stream starts at tfdt=0.
-  if (currentTime < start || currentTime > end + 0.3 || lag > 1.0) {
+  // `forceSeek` handles the `(end, end + 0.3]` dead zone right after a soft reset on a static screen
+  // where `tfdt=0` has only one IDR frame (`[0, 0.033]`) and `currentTime` was e.g. `0.15s`.
+  if (forceSeek || currentTime < start || currentTime > end + 0.3 || lag > 1.0) {
     nextRate = 1.0;
     seekTo = Math.max(start, end - 0.05);
     if (lag > 1.0) needIdr = true;

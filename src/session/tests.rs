@@ -2857,6 +2857,7 @@ use std::time::Duration;
                 true,
                 Some(&vd_screen_id),
                 true,
+                false,
             )
             .unwrap();
         assert_eq!(

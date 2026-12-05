@@ -9128,8 +9128,11 @@ E0rVc0xUC7oGxvDu5Jjwc0tH/fGSeJqg+rh1d4KzYa6JDWqAunsy6Pm6\n\
         Some(tls_rt),
     )
     .expect("start HTTPS web server");
-    let admin_addr = web.addr;
-    let viewer_addr = web.viewer_addr().expect("viewer HTTPS listener active");
+    let admin_addr = SocketAddr::from(([127, 0, 0, 1], web.addr.port()));
+    let viewer_addr = SocketAddr::from((
+        [127, 0, 0, 1],
+        web.viewer_addr().expect("viewer HTTPS listener active").port(),
+    ));
 
     // 1) Plain HTTP on HTTPS port must gracefully 301-redirect to https://
     {

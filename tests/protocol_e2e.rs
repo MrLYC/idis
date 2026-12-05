@@ -73,8 +73,6 @@ fn test_config() -> AppConfig {
         no_low_power: false,
         ping_timeout_secs: 20,
         max_in_flight: idis::config::MaxInFlight::Fixed(3),
-        sentry_dsn: None,
-        sentry_env: "test".to_string(),
         proxy: None,
         use_system_proxy: false,
         web: false,
@@ -8556,4 +8554,190 @@ fn pause_web_viewers_and_non_destructive_reset_web_video_e2e() {
     reg.close_all();
     web.stop();
     let _ = std::fs::remove_file(&cfg_path);
+}
+
+#[test]
+fn diagnostics_knowledge_graph_analyze_and_bundle_e2e() {
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+
+    fn http_req(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let b = body.unwrap_or("");
+        let ck = cookie.map(|c| format!("Cookie: {c}\r\n")).unwrap_or_default();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{ck}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+            b.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, body_out) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, body_out.to_string())
+    }
+
+    let mut cfg = test_config();
+    cfg.wifi = false;
+    cfg.max_web_viewers = 0;
+    cfg.port_idle_close_secs = 0;
+
+    let mock = Arc::new(MockBackend::new());
+    let reg = Arc::new(SessionRegistry::new(cfg, mock));
+    let logs = LogBuffer::new();
+    // Seed a realistic causal chain in logs: Screen Recording permission denied -> capture start failed.
+    logs.push(
+        "WARN".into(),
+        "idis::platform::macos".into(),
+        "macOS Screen Recording permission is NOT granted for /Users/secretuser/idis".into(),
+    );
+    logs.push(
+        "ERROR".into(),
+        "idis::session::data_channel".into(),
+        "failed to start display capture/encoder: denied from 192.168.50.99".into(),
+    );
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("adminpass99".into()),
+        None,
+        reg.clone(),
+        logs,
+        stop.clone(),
+    )
+    .unwrap();
+    let addr = web.addr;
+
+    // 1) Unauthenticated request must be rejected with 401.
+    let (unauth_code, _) = http_req(
+        addr,
+        "POST",
+        "/api/admin/diagnostics/analyze",
+        None,
+        Some(r#"{"symptom":"black_screen"}"#),
+    );
+    assert_eq!(unauth_code, 401);
+
+    // 2) Login as Admin and obtain cookie.
+    let mut login_s = TcpStream::connect(addr).unwrap();
+    login_s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let login_body = r#"{"token":"adminpass99"}"#;
+    let login_req = format!(
+        "POST /api/admin/login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{login_body}",
+        login_body.len()
+    );
+    login_s.write_all(login_req.as_bytes()).unwrap();
+    let mut raw_login = Vec::new();
+    let _ = login_s.read_to_end(&mut raw_login);
+    let login_txt = String::from_utf8_lossy(&raw_login);
+    let admin_cookie = login_txt
+        .lines()
+        .find_map(|l| {
+            let lower = l.to_ascii_lowercase();
+            if lower.starts_with("set-cookie:") && l.contains("idis_admin=") {
+                l.split_once(':').map(|(_, v)| v.trim().split(';').next().unwrap_or("").to_string())
+            } else {
+                None
+            }
+        })
+        .expect("admin login must set idis_admin cookie");
+
+    // 3) Critical viewer fault is accepted by POST /api/debug/event even when --debug is OFF,
+    //    and POST /api/admin/diagnostics/analyze combines backend logs + viewer fault + client_events.
+    let (ev_code, _) = http_req(
+        addr,
+        "POST",
+        "/api/debug/event",
+        Some(&admin_cookie),
+        Some(r#"{"event":"mse_error","data":{"codec":"avc1.640028","msg":"decode failed"}}"#),
+    );
+    assert_eq!(ev_code, 200);
+
+    let analyze_payload = serde_json::json!({
+        "symptom": "black_screen",
+        "client_events": [{
+            "ts_ms": 0,
+            "kind": "pip_error",
+            "summary": "PiP failed on /Users/secretuser/app",
+            "detail": "NotAllowedError"
+        }]
+    })
+    .to_string();
+    let (code, body) = http_req(
+        addr,
+        "POST",
+        "/api/admin/diagnostics/analyze",
+        Some(&admin_cookie),
+        Some(&analyze_payload),
+    );
+    assert_eq!(code, 200, "diagnostics analyze failed: {body}");
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["overall_status"], "error");
+    assert_eq!(json["nodes"].as_array().unwrap().len(), 13);
+    assert_eq!(json["analyzed_client_event_count"], 1);
+    let browser_node = json["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == "browser_player")
+        .expect("browser_player node must exist");
+    assert_eq!(browser_node["status"], "error");
+    assert!(
+        browser_node["evidence"].as_array().unwrap().len() >= 2,
+        "browser_player must capture both viewer mse_error and admin pip_error: {browser_node}"
+    );
+    let roots: Vec<&str> = json["root_cause_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(roots.contains(&"permissions"), "expected permissions in root_cause_ids: {roots:?}");
+    let downstream: Vec<&str> = json["downstream_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(downstream.contains(&"capture_macos"), "expected capture_macos in downstream_ids: {downstream:?}");
+    assert!(downstream.contains(&"browser_player"), "expected browser_player in downstream_ids: {downstream:?}");
+    let issue_url = json["issue_url"].as_str().unwrap_or("");
+    assert!(issue_url.starts_with("https://github.com/MrLYC/idis/issues/new?"));
+    let md = json["feedback_markdown"].as_str().unwrap_or("");
+    assert!(!md.contains("secretuser"), "feedback_markdown must redact home username");
+    assert!(!md.contains("192.168.50.99"), "feedback_markdown must redact LAN IP");
+    assert!(!issue_url.contains("secretuser"), "issue_url must redact home username");
+
+    // 3b) POST /api/admin/diagnostics/clear-crash enforces auth and succeeds for admin.
+    let (cc_unauth, _) = http_req(addr, "POST", "/api/admin/diagnostics/clear-crash", None, Some("{}"));
+    assert_eq!(cc_unauth, 401);
+    let (cc_ok, _) = http_req(addr, "POST", "/api/admin/diagnostics/clear-crash", Some(&admin_cookie), Some("{}"));
+    assert_eq!(cc_ok, 200);
+
+    // 4) GET /api/admin/debug/bundle also embeds the diagnostics analysis summary.
+    let (b_code, b_body) = http_req(addr, "GET", "/api/admin/debug/bundle", Some(&admin_cookie), None);
+    assert_eq!(b_code, 200);
+    let bundle: serde_json::Value = serde_json::from_str(&b_body).unwrap();
+    assert_eq!(bundle["diagnostics"]["overall_status"], "error");
+
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
 }

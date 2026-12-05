@@ -589,6 +589,34 @@ function debugTrace(event, data = {}) {
   } catch (_) {}
 }
 
+// Always-on lightweight critical fault reporter for the built-in self-check graph
+// (rate-limited to 1 report per fault type every 5s; backend stores only sanitized in-memory ring).
+const viewerFaultLastSent = Object.create(null);
+function reportViewerFault(event, data = {}) {
+  if (!authStatus || (!authStatus.viewer_logged_in && !authStatus.admin_logged_in)) return;
+  const now = Date.now();
+  if (viewerFaultLastSent[event] && now - viewerFaultLastSent[event] < 5000) return;
+  viewerFaultLastSent[event] = now;
+  try {
+    fetch('/api/debug/event', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ event, data }),
+      keepalive: true,
+    }).catch(() => {});
+  } catch (_) {}
+}
+window.addEventListener('error', (ev) => {
+  const msg = String(ev && (ev.message || (ev.error && ev.error.message)) || 'script_error').slice(0, 120);
+  reportViewerFault('js_error', { msg, line: ev && ev.lineno ? ev.lineno : 0 });
+});
+window.addEventListener('unhandledrejection', (ev) => {
+  const r = ev && ev.reason;
+  const msg = String(r && r.message ? r.message : r || 'unhandled_rejection').slice(0, 120);
+  reportViewerFault('js_error', { msg, kind: 'unhandledrejection' });
+});
+
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
@@ -1060,11 +1088,13 @@ function resetMediaSource(codec, initToReplay = null) {
   const MS = window.MediaSource || window.ManagedMediaSource;
   if (!MS) {
     setStreamStatus('当前浏览器不支持 MSE/fMP4 播放', 'err');
+    reportViewerFault('mse_unsupported', { stage: 'reset' });
     return;
   }
   const mime = `video/mp4; codecs="${codec}"`;
   if (!MS.isTypeSupported(mime)) {
     setStreamStatus('浏览器不支持编解码器 ' + codec, 'err');
+    reportViewerFault('codec_unsupported', { codec });
     return;
   }
 
@@ -1093,12 +1123,14 @@ function resetMediaSource(codec, initToReplay = null) {
   };
   video.onerror = () => {
     if (mediaSource !== myMs) return;
-    debugTrace('video_error', {
+    const errPayload = {
       code: video.error ? video.error.code : null,
       message: video.error ? video.error.message : null,
       codec: currentCodec,
       dims: currentDims,
-    });
+    };
+    debugTrace('video_error', errPayload);
+    reportViewerFault('mse_error', errPayload);
     tryRecoverMediaSource('解码异常');
   };
   myMs.addEventListener('sourceopen', () => {
@@ -1111,6 +1143,7 @@ function resetMediaSource(codec, initToReplay = null) {
       mySb.addEventListener('error', () => {
         if (sourceBuffer !== mySb) return;
         debugTrace('mse_sb_error', { codec: currentCodec, dims: currentDims });
+        reportViewerFault('sourcebuffer_error', { codec: currentCodec, dims: currentDims });
         tryRecoverMediaSource('缓冲异常');
       });
       mySb.addEventListener('updateend', () => {
@@ -1140,6 +1173,7 @@ function resetMediaSource(codec, initToReplay = null) {
       pumpQueue();
     } catch (e) {
       setStreamStatus('MSE 初始化失败: ' + e.message, 'err');
+      reportViewerFault('mse_error', { stage: 'sourceopen', msg: String(e && e.message || e).slice(0, 100) });
     }
   }, { once: true });
   video.play().catch(() => {});
@@ -1161,6 +1195,7 @@ function pumpQueue() {
   } catch (e) {
     lastAppendedKind = 0;
     if (e.name === 'QuotaExceededError') {
+      reportViewerFault('quota_exceeded', { queue_len: sbQueue.length, dims: currentDims });
       // Preserve init segment (including `next` itself if it was an init segment) when evicting media backlog.
       if (next.kind === 1) {
         sbQueue.unshift(next);
@@ -1187,6 +1222,7 @@ function pumpQueue() {
         tryRecoverMediaSource('解码缓冲配额已满');
       }
     } else if (currentCodec) {
+      reportViewerFault('sourcebuffer_error', { name: e.name, msg: String(e && e.message || '').slice(0, 100) });
       // Route through the 5-retry circuit breaker instead of resetting unconditionally.
       tryRecoverMediaSource('解码缓冲异常');
     }
@@ -1513,6 +1549,7 @@ function prepareP2pChildForParent(parentId) {
   pc._pendingCandidates = [];
   pc._connectDeadline = setTimeout(() => {
     if (p2pParentPc === pc && !p2pActive) {
+      reportViewerFault('p2p_ice_failed', { reason: 'connect_timeout' });
       closeP2pParent('connect_timeout');
     }
   }, 6000);
@@ -1534,6 +1571,9 @@ function prepareP2pChildForParent(parentId) {
       return;
     }
     if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+      if (pc.connectionState === 'failed') {
+        reportViewerFault('p2p_ice_failed', { reason: 'pc_failed' });
+      }
       closeP2pParent('pc_' + pc.connectionState);
     } else if (pc.connectionState === 'disconnected' && !pc._disconnectGrace) {
       pc._disconnectGrace = setTimeout(() => {
@@ -1845,6 +1885,7 @@ function startStream() {
   const MS = window.MediaSource || window.ManagedMediaSource;
   if (!MS) {
     setStreamStatus('当前浏览器不支持 MSE/fMP4 视频流，请使用新版 Chrome / Safari / Edge 浏览器', 'err');
+    reportViewerFault('mse_unsupported', { stage: 'connect' });
     return;
   }
 
@@ -2096,6 +2137,7 @@ function startStream() {
         }
       }
       if (streamGen !== myGen) return;
+      reportViewerFault('ws_error', { code: ev.code, got_frame: gotFrame });
       scheduleReconnect('连接已断开');
     }
   };
@@ -3394,6 +3436,7 @@ async function toggleVideoPip() {
     }
     showToast('当前浏览器暂不支持视频画中画，请等待画面加载完成或使用 Chrome / Edge / Safari', 'warn');
   } catch (e) {
+    reportViewerFault('pip_error', { msg: String(e && e.message || e).slice(0, 100) });
     showToast('打开画中画失败（请先等待画面出现后再试）', 'warn');
   }
 }

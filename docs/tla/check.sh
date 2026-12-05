@@ -53,6 +53,7 @@ if [[ ${#SPECS[@]} -eq 0 ]]; then
     "VideoDpbAndPause"
     "ConfigAndPresets"
     "ViewerControlAndUiState"
+    "DiagnosticsCausalGraph"
   )
 fi
 

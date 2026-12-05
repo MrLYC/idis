@@ -180,9 +180,6 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
           <button type="button" onClick={() => void refreshWindows()}>刷新窗口列表</button>
         </span>
       </h2>
-      <div style={{ color: 'var(--muted)', fontSize: '12px', marginBottom: '10px' }}>
-        选中单个应用窗口后，可在本机开画中画/预览窗，或推送给在线浏览器观看（仅观看，支持遮挡采集）。
-      </div>
       <div class="win-chips" id="shareWindowChips">
         {windows.length === 0 ? (
           <span style={{ color: 'var(--muted)', fontSize: '12px' }}>

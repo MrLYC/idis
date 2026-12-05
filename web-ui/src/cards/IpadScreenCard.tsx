@@ -235,11 +235,6 @@ export function IpadScreenCard({ state, syncGen = 0, onRefresh }: IpadScreenCard
               selected={draft.screenMode}
               onSelect={(val) => patchDraft({ screenMode: val as IpadScreenMode })}
             />
-            <div id="ipadScreenModeHint" style={{ color: 'var(--muted)', fontSize: '12px' }}>
-              {draft.screenMode === 'main'
-                ? '直接镜像电脑主屏幕到 iPad（零虚拟屏开销，适合演示或单屏控制）'
-                : '创建独立的系统扩展屏幕，可在系统显示设置中自由排列位置'}
-            </div>
           </div>
         </div>
 

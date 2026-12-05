@@ -89,8 +89,6 @@ fn base_config() -> AppConfig {
         no_low_power: false,
         ping_timeout_secs: 20,
         max_in_flight: MaxInFlight::Fixed(4),
-        sentry_dsn: None,
-        sentry_env: "test".to_string(),
         proxy: None,
         use_system_proxy: false,
         web: false,
@@ -1494,7 +1492,6 @@ fn spawn_idis_mock_subprocess(
     let stderr_file = std::fs::File::create(stderr_log).expect("create stderr log");
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_idis"));
     for var in [
-        "SENTRY_DSN",
         "IDIS_CONFIG",
         "IDIS_TRUSTED_DEVICES",
         "IDIS_WEB_ADMIN_TOKEN",

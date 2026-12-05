@@ -336,8 +336,13 @@ async function main() {
       assert.equal(await page.locator('#gestureEdgeZoneChips .sku-chip').count(), 4, 'edge zone must use sku-chips');
       assert.equal(await page.locator('#gestureMinSwipeChips .sku-chip').count(), 4, 'min swipe must use sku-chips');
       assert.equal(await page.locator('#gestureMoveCursorChips .sku-chip').count(), 2, 'move cursor must use sku-chips');
+      const slotHeads = await page.locator('#gesturesCard .gesture-slot-head').allInnerTexts();
+      assert.deepEqual(
+        slotHeads.map((s) => s.trim()),
+        ['左上', '右上', '左下', '右下'],
+        `gesture slot headers must be concise without redundant repetition, got: ${JSON.stringify(slotHeads)}`
+      );
       const gestText = await page.locator('#gesturesCard').innerText();
-      assert.ok(gestText.includes('左边缘上半屏') && gestText.includes('右边缘上半屏'), 'gesture slots must describe screen edges (上半屏/下半屏)');
       assert.ok(!gestText.includes('左上角'), 'gesture slots must NOT say 左上角');
       const webPrevText = await page.locator('#webDraftPreview').innerText();
       assert.ok(!webPrevText.includes('follow_ipad'), `webDraftPreview must not leak raw enum: ${webPrevText}`);
@@ -426,7 +431,41 @@ async function main() {
         srv.requests.some((r) => r.path === '/api/admin/config' && typeof r.body.yaml === 'string' && r.body.yaml.length > 0),
         'YAML save must POST { yaml: "..." }'
       );
-      console.log('PASS [E2E 7/9]: Strict Rust API contracts, unified pause/resume/clear QR flow & YAML editor');
+
+      // 7f. Self-check causal knowledge graph & one-click GitHub Issue pre-fill
+      await switchTab(page, 'overview');
+      srv.requests.length = 0;
+      await page.locator('#btnQuickSelfCheck').click();
+      await page.waitForSelector('#diagGraphSvg [data-diag-node="permissions"]');
+      assert.equal(
+        await page.locator('#diagGraphSvg [data-diag-node]').count(),
+        13,
+        'diagnostics causal graph must render all 13 subsystem nodes (including browser_player)'
+      );
+      assert.ok(
+        srv.requests.some(
+          (r) => r.path === '/api/admin/diagnostics/analyze'
+            && r.body.symptom === 'auto'
+            && Array.isArray(r.body.client_events)
+        ),
+        'clicking 🩺 异常自检 must switch to system tab and POST /api/admin/diagnostics/analyze with client_events'
+      );
+      srv.requests.length = 0;
+      await page.locator('#diagSymptomChips .sku-chip:has-text("黑屏 / 无画面")').click();
+      await page.waitForTimeout(150);
+      assert.ok(
+        srv.requests.some((r) => r.path === '/api/admin/diagnostics/analyze' && r.body.symptom === 'black_screen'),
+        'clicking symptom chip must re-run diagnostics with selected symptom'
+      );
+      await page.evaluate(() => { window.__openedUrls = []; });
+      await page.locator('#btnOpenDiagIssue').click();
+      const openedIssueUrls = await page.evaluate(() => window.__openedUrls);
+      assert.equal(openedIssueUrls.length, 1, 'one-click GitHub Issue button must open pre-filled issue URL');
+      assert.ok(
+        openedIssueUrls[0].startsWith('https://github.com/MrLYC/idis/issues/new?'),
+        `unexpected GitHub Issue URL: ${openedIssueUrls[0]}`
+      );
+      console.log('PASS [E2E 7/9]: Strict Rust API contracts, unified QR flow, YAML editor & causal self-check + GitHub Issue');
     }
 
     // =========================================================================

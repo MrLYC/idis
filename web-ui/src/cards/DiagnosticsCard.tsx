@@ -1,0 +1,483 @@
+import { useCallback, useEffect, useMemo, useState } from 'preact/hooks';
+import { apiPost } from '../api';
+import { SkuChips } from '../components/SkuChips';
+import { useToast } from '../components/Toast';
+import type { DiagnosticNodeResult, DiagnosticReport, DiagnosticSymptom } from '../types';
+import { copyText } from '../utils/format';
+import { getClientDiagnosticEvents } from '../utils/clientDiagnostics';
+
+interface DiagnosticsCardProps {
+  /** Monotonic trigger bumped when user clicks top-bar "🩺 异常自检" to auto-run analysis. */
+  autoRunTrigger?: number;
+}
+
+const SYMPTOM_OPTIONS: { value: DiagnosticSymptom; label: string }[] = [
+  { value: 'auto', label: '一键全面自检' },
+  { value: 'black_screen', label: '黑屏 / 无画面' },
+  { value: 'lag_stutter', label: '卡顿 / 掉帧' },
+  { value: 'cannot_connect', label: '连不上 / 扫码失败' },
+  { value: 'input_failed', label: '无法控屏 / 手势无效' },
+  { value: 'window_or_vd', label: '单窗口 / 虚拟屏' },
+];
+
+const LAYER_TITLES = ['基础 · 权限与策略', '屏幕 · 采集与虚拟屏', '通道 · 分发与控制'];
+const NODE_W = 196;
+const NODE_H = 44;
+const COL_X = [24, 326, 628];
+const SVG_W = 848;
+
+function nodeColors(n: DiagnosticNodeResult) {
+  if (n.status === 'error') {
+    return { fill: 'rgba(248, 81, 73, 0.16)', stroke: '#f85149', dot: '#f85149', text: '#ffdcd7' };
+  }
+  if (n.status === 'warn') {
+    return { fill: 'rgba(210, 153, 34, 0.16)', stroke: '#d29922', dot: '#d29922', text: '#f8e3a1' };
+  }
+  if (n.status === 'info') {
+    return { fill: 'rgba(47, 129, 247, 0.12)', stroke: '#2f81f7', dot: '#79c0ff', text: '#c9d1d9' };
+  }
+  return { fill: '#161b22', stroke: '#30363d', dot: '#3fb950', text: '#c9d1d9' };
+}
+
+function roleBadge(role: DiagnosticNodeResult['role']) {
+  if (role === 'root_cause') return { cls: 'badge err', text: '根因嫌疑' };
+  if (role === 'downstream') return { cls: 'badge warn', text: '连带受影响' };
+  if (role === 'historical') return { cls: 'badge info', text: '常规/历史提示' };
+  return { cls: 'badge ok', text: '正常' };
+}
+
+export function DiagnosticsCard({ autoRunTrigger = 0 }: DiagnosticsCardProps) {
+  const showToast = useToast();
+  const [symptom, setSymptom] = useState<DiagnosticSymptom>('auto');
+  const [loading, setLoading] = useState(false);
+  const [report, setReport] = useState<DiagnosticReport | null>(null);
+  const [selectedNodeId, setSelectedNodeId] = useState<string>('');
+  const [errMsg, setErrMsg] = useState('');
+
+  const runAnalysis = useCallback(async (targetSymptom: DiagnosticSymptom) => {
+    setLoading(true);
+    setErrMsg('');
+    try {
+      const r = await apiPost<DiagnosticReport>('/api/admin/diagnostics/analyze', {
+        symptom: targetSymptom,
+        client_events: getClientDiagnosticEvents(),
+      });
+      if (!r.ok || !r.data) {
+        const msg = (r.data as { error?: string } | null)?.error || '执行自检分析失败';
+        setErrMsg(msg);
+        showToast(msg, 'err');
+        return;
+      }
+      setReport(r.data);
+      const firstHit = r.data.root_cause_ids[0] || r.data.downstream_ids[0] || '';
+      setSelectedNodeId(firstHit);
+    } finally {
+      setLoading(false);
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    if (autoRunTrigger > 0) {
+      void runAnalysis(symptom);
+    }
+  }, [autoRunTrigger]);
+
+  // Compute deterministic 3-column DAG node coordinates
+  const graphLayout = useMemo(() => {
+    if (!report) return null;
+    const cols: DiagnosticNodeResult[][] = [[], [], []];
+    for (const n of report.nodes) {
+      const colIdx = Math.max(0, Math.min(2, n.layer));
+      cols[colIdx].push(n);
+    }
+    const maxRows = Math.max(1, ...cols.map((c) => c.length));
+    const topPad = 34;
+    const rowGap = 14;
+    const svgH = topPad + maxRows * NODE_H + (maxRows - 1) * rowGap + 18;
+    const pos: Record<string, { x: number; y: number; cx: number; cy: number }> = {};
+    cols.forEach((col, cIdx) => {
+      const colTotalH = col.length * NODE_H + Math.max(0, col.length - 1) * rowGap;
+      const startY = topPad + Math.max(0, Math.round((svgH - topPad - 18 - colTotalH) / 2));
+      col.forEach((n, rIdx) => {
+        const x = COL_X[cIdx];
+        const y = startY + rIdx * (NODE_H + rowGap);
+        pos[n.id] = { x, y, cx: x + NODE_W / 2, cy: y + NODE_H / 2 };
+      });
+    });
+    return { pos, svgH };
+  }, [report]);
+
+  const nodeMap = useMemo(() => {
+    const m = new Map<string, DiagnosticNodeResult>();
+    if (report) {
+      for (const n of report.nodes) m.set(n.id, n);
+    }
+    return m;
+  }, [report]);
+
+  const displayScopes = useMemo(() => {
+    if (!report) return [];
+    const abnormal = report.nodes
+      .filter((n) => n.status === 'error' || n.status === 'warn' || n.status === 'info')
+      .sort((a, b) => {
+        const rank = (r: string) => (r === 'root_cause' ? 3 : r === 'downstream' ? 2 : 1);
+        return rank(b.role) - rank(a.role) || b.score - a.score;
+      });
+    if (selectedNodeId) {
+      const sel = nodeMap.get(selectedNodeId);
+      if (sel) {
+        return [sel, ...abnormal.filter((n) => n.id !== sel.id)];
+      }
+    }
+    return abnormal;
+  }, [report, selectedNodeId, nodeMap]);
+
+  const handleOpenIssue = () => {
+    if (!report) return;
+    copyText(report.feedback_markdown, () => {
+      showToast('已打开 GitHub Issue 页面，并同步复制完整脱敏报告到剪贴板', 'ok');
+    });
+    const w = window.open(report.issue_url, '_blank', 'noopener,noreferrer');
+    if (w) {
+      try { w.opener = null; } catch { /* ignore */ }
+    }
+  };
+
+  const handleClearCrash = async () => {
+    const r = await apiPost('/api/admin/diagnostics/clear-crash', {});
+    if (!r.ok) {
+      showToast(r.data.error || '清除崩溃标记失败', 'err');
+      return;
+    }
+    showToast('已清除上次崩溃记录', 'ok');
+    await runAnalysis(symptom);
+  };
+
+  const overallBadge = report
+    ? report.overall_status === 'error'
+      ? { cls: 'badge err', text: '发现异常' }
+      : report.overall_status === 'warn'
+        ? { cls: 'badge warn', text: '存在警告' }
+        : { cls: 'badge ok', text: '运行正常' }
+    : null;
+
+  return (
+    <div class="card" id="diagnosticsCard">
+      <h2>
+        <span class="row">
+          <span>故障自检与因果图谱</span>
+          {overallBadge && <span id="diagOverallBadge" class={overallBadge.cls}>{overallBadge.text}</span>}
+        </span>
+        <button
+          type="button"
+          id="btnRunDiagnostics"
+          class="primary"
+          disabled={loading}
+          onClick={() => void runAnalysis(symptom)}
+        >
+          {loading ? '分析中…' : (report ? '重新分析' : '立即分析')}
+        </button>
+      </h2>
+
+      <div class="sku-form">
+        <div class="sku-row">
+          <div class="sku-label">遇到的问题</div>
+          <div class="sku-body">
+            <SkuChips
+              id="diagSymptomChips"
+              options={SYMPTOM_OPTIONS}
+              selected={symptom}
+              onSelect={(v) => {
+                const next = v as DiagnosticSymptom;
+                setSymptom(next);
+                if (report) void runAnalysis(next);
+              }}
+            />
+          </div>
+        </div>
+      </div>
+
+      {errMsg && <div class="msg err">{errMsg}</div>}
+
+      {report && graphLayout && (
+        <div id="diagResultArea" style={{ marginTop: '12px' }}>
+          {/* Overall Summary & One-Click Issue / Copy Actions */}
+          <div
+            class="sub-panel"
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: '10px',
+              marginTop: 0,
+            }}
+          >
+            <div style={{ flex: '1 1 280px', minWidth: 0 }}>
+              <div id="diagSummaryText" style={{ fontWeight: 600, fontSize: '13.5px' }}>
+                {report.summary}
+              </div>
+              <div style={{ color: 'var(--muted)', fontSize: '11.5px', marginTop: '2px' }}>
+                已扫描 {report.analyzed_log_count} 条日志 / {report.analyzed_event_count} 条运行事件 / {report.analyzed_client_event_count ?? 0} 条前端事件（近 {Math.round(report.recent_window_secs / 60)} 分钟活跃窗口）· 点击下方图谱节点可查看详情
+              </div>
+            </div>
+            <div class="row" style={{ gap: '8px' }}>
+              {report.has_crash_record && (
+                <button
+                  type="button"
+                  id="btnClearCrashRecord"
+                  class="danger"
+                  title="反馈问题后可清除本地崩溃标记"
+                  onClick={() => void handleClearCrash()}
+                >
+                  清除崩溃标记
+                </button>
+              )}
+              <button
+                type="button"
+                id="btnCopyDiagReport"
+                onClick={() => copyText(report.feedback_markdown, () => showToast('已复制脱敏诊断报告到剪贴板', 'ok'))}
+              >
+                复制反馈报告
+              </button>
+              <button
+                type="button"
+                id="btnOpenDiagIssue"
+                class="ok"
+                title="自动预填标题、标签与脱敏报告并打开 GitHub Issue 页面"
+                onClick={handleOpenIssue}
+              >
+                一键提 GitHub Issue ↗
+              </button>
+            </div>
+          </div>
+
+          {/* Interactive 3-Layer SVG Causal Knowledge Graph */}
+          <div class="diag-graph-wrap">
+            <svg
+              id="diagGraphSvg"
+              class="diag-graph-svg"
+              viewBox={`0 0 ${SVG_W} ${graphLayout.svgH}`}
+              role="img"
+              aria-label="子系统故障因果图谱"
+            >
+              <defs>
+                <marker id="diagArrowMuted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+                  <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="rgba(139,148,158,0.45)" />
+                </marker>
+                <marker id="diagArrowActive" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                  <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#f85149" />
+                </marker>
+                <marker id="diagArrowFocus" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+                  <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#58a6ff" />
+                </marker>
+              </defs>
+
+              {/* Column headers */}
+              {LAYER_TITLES.map((title, idx) => (
+                <text
+                  key={title}
+                  x={COL_X[idx] + NODE_W / 2}
+                  y={18}
+                  text-anchor="middle"
+                  fill="#8b949e"
+                  font-size="11.5"
+                  font-weight="600"
+                >
+                  {title}
+                </text>
+              ))}
+
+              {/* Causal edges */}
+              {report.edges.map((e) => {
+                const p1 = graphLayout.pos[e.from];
+                const p2 = graphLayout.pos[e.to];
+                if (!p1 || !p2) return null;
+                const sameCol = Math.abs(p1.x - p2.x) < 10;
+                let d: string;
+                if (sameCol) {
+                  const sideX = p1.x + NODE_W + 14;
+                  d = `M ${p1.x + NODE_W} ${p1.cy} C ${sideX} ${p1.cy}, ${sideX} ${p2.cy}, ${p2.x + NODE_W} ${p2.cy}`;
+                } else {
+                  const goingRight = p2.x > p1.x;
+                  const x1 = goingRight ? p1.x + NODE_W : p1.x;
+                  const x2 = goingRight ? p2.x : p2.x + NODE_W;
+                  const mx = (x1 + x2) / 2;
+                  d = `M ${x1} ${p1.cy} C ${mx} ${p1.cy}, ${mx} ${p2.cy}, ${x2} ${p2.cy}`;
+                }
+                const touchesSelected = selectedNodeId && (e.from === selectedNodeId || e.to === selectedNodeId);
+                const stroke = e.active
+                  ? '#f85149'
+                  : touchesSelected
+                    ? '#58a6ff'
+                    : 'rgba(139,148,158,0.25)';
+                const sw = e.active ? 2.2 : touchesSelected ? 1.6 : 1;
+                const marker = e.active
+                  ? 'url(#diagArrowActive)'
+                  : touchesSelected
+                    ? 'url(#diagArrowFocus)'
+                    : 'url(#diagArrowMuted)';
+                return (
+                  <path
+                    key={`${e.from}->${e.to}`}
+                    d={d}
+                    fill="none"
+                    stroke={stroke}
+                    stroke-width={sw}
+                    stroke-dasharray={e.active ? undefined : (touchesSelected ? '4 2' : undefined)}
+                    marker-end={marker}
+                  >
+                    <title>{e.reason}</title>
+                  </path>
+                );
+              })}
+
+              {/* Subsystem nodes */}
+              {report.nodes.map((n) => {
+                const p = graphLayout.pos[n.id];
+                if (!p) return null;
+                const c = nodeColors(n);
+                const isSelected = selectedNodeId === n.id;
+                const isRoot = n.role === 'root_cause';
+                const dimmed = !n.symptom_relevant && n.status === 'ok' && !isSelected;
+                return (
+                  <g
+                    key={n.id}
+                    class="diag-node-g"
+                    data-diag-node={n.id}
+                    opacity={dimmed ? 0.55 : 1}
+                    onClick={() => setSelectedNodeId((cur) => (cur === n.id ? '' : n.id))}
+                  >
+                    {isRoot && (
+                      <rect
+                        x={p.x - 3}
+                        y={p.y - 3}
+                        width={NODE_W + 6}
+                        height={NODE_H + 6}
+                        rx={10}
+                        fill="none"
+                        stroke={c.stroke}
+                        stroke-width="1.5"
+                        stroke-opacity="0.55"
+                      />
+                    )}
+                    <rect
+                      class="diag-node-box"
+                      x={p.x}
+                      y={p.y}
+                      width={NODE_W}
+                      height={NODE_H}
+                      rx={8}
+                      fill={c.fill}
+                      stroke={isSelected ? '#58a6ff' : c.stroke}
+                      stroke-width={isSelected ? 2.4 : 1.3}
+                    />
+                    <circle cx={p.x + 14} cy={p.cy} r={4.5} fill={c.dot} />
+                    <text
+                      x={p.x + 26}
+                      y={p.cy + 4}
+                      fill={c.text}
+                      font-size="12.5"
+                      font-weight={isRoot || isSelected ? '700' : '500'}
+                    >
+                      {n.short_label}
+                    </text>
+                    {isRoot && (
+                      <text
+                        x={p.x + NODE_W - 10}
+                        y={p.cy + 4}
+                        text-anchor="end"
+                        fill="#ff7b72"
+                        font-size="10.5"
+                        font-weight="700"
+                      >
+                        根因
+                      </text>
+                    )}
+                    {n.role === 'downstream' && (
+                      <text
+                        x={p.x + NODE_W - 10}
+                        y={p.cy + 4}
+                        text-anchor="end"
+                        fill="#f8e3a1"
+                        font-size="10.5"
+                        font-weight="600"
+                      >
+                        受影响
+                      </text>
+                    )}
+                    <title>{`${n.label}（点击查看证据与源码范围）`}</title>
+                  </g>
+                );
+              })}
+            </svg>
+          </div>
+
+          {/* Ranked Scope Details */}
+          <div id="diagScopeList" style={{ marginTop: '10px' }}>
+            {displayScopes.length === 0 ? (
+              <div class="diag-scope-item sev-ok" style={{ fontSize: '12.5px', color: 'var(--muted)' }}>
+                所有 {report.nodes.length} 个子系统（含浏览器渲染端）当前均无异常告警；如果问题刚才发生但未捕获，可先在下方「系统信息与诊断」打开「调试日志」，复现问题后再点「重新分析」或直接点「一键提 GitHub Issue」。
+              </div>
+            ) : (
+              displayScopes.map((n) => {
+                const rb = roleBadge(n.role);
+                const causeLabels = n.caused_by
+                  .map((cid) => nodeMap.get(cid)?.label || cid)
+                  .join(' / ');
+                return (
+                  <div
+                    key={n.id}
+                    class={`diag-scope-item sev-${n.status}`}
+                    data-scope-node={n.id}
+                    style={selectedNodeId === n.id ? { borderColor: 'var(--accent)' } : undefined}
+                  >
+                    <div class="row" style={{ justifyContent: 'space-between', gap: '6px' }}>
+                      <div class="row" style={{ gap: '6px' }}>
+                        <strong>{n.label}</strong>
+                        <span class={rb.cls}>{rb.text}</span>
+                        {causeLabels && (
+                          <span class="badge info">← 由 {causeLabels} 引发</span>
+                        )}
+                      </div>
+                      <span style={{ color: 'var(--muted)', fontSize: '11px' }}>
+                        定位代码：{n.source_files.map((f, i) => (
+                          <span key={f}>{i > 0 ? ' · ' : ''}<code>{f}</code></span>
+                        ))}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: '12.5px', marginTop: '6px', color: 'var(--text)' }}>
+                      建议排查：{n.remediation}
+                    </div>
+                    {n.evidence.length > 0 && (
+                      <ul class="diag-evidence-list">
+                        {n.evidence.map((ev, idx) => (
+                          <li key={`${ev.summary}-${idx}`}>
+                            <strong>{ev.summary}</strong>
+                            {ev.count > 1 && ` (×${ev.count})`}
+                            {ev.detail && <> — <code>{ev.detail}</code></>}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {/* Transparent sanitized report preview */}
+          <details class="adv-section" style={{ marginTop: '10px' }}>
+            <summary>
+              <span>预览将提交给开发者的脱敏反馈正文</span>
+              <span style={{ fontWeight: 400, fontSize: '11px' }}>已隐藏 IP、口令、用户名与隐私窗口标题</span>
+            </summary>
+            <pre class="log-box" id="diagMarkdownPreview" style={{ margin: 0, maxHeight: '200px' }}>
+              {report.feedback_markdown}
+            </pre>
+          </details>
+        </div>
+      )}
+    </div>
+  );
+}

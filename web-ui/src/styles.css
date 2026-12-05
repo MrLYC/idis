@@ -293,11 +293,10 @@ code { background: var(--panel-alt); padding: 2px 6px; border-radius: 4px; font-
 }
 .gesture-pos-tag {
   display: inline-block;
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 700;
-  padding: 1px 6px;
+  padding: 2px 9px;
   border-radius: 999px;
-  margin-right: 6px;
   vertical-align: middle;
 }
 .gesture-pos-tag.left { background: rgba(47, 129, 247, 0.2); color: #79c0ff; }
@@ -381,6 +380,39 @@ details.adv-section[open] > summary { color: var(--text); margin-bottom: 10px; }
 .tech-disclosure { display: inline-block; font-size: 11px; color: var(--muted); }
 .tech-disclosure summary { cursor: pointer; list-style: none; color: var(--muted); }
 .tech-disclosure summary::-webkit-details-marker { display: none; }
+.diag-graph-wrap {
+  margin-top: 12px;
+  background: #010409;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px;
+  overflow: hidden;
+}
+.diag-graph-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+.diag-node-g { cursor: pointer; }
+.diag-node-g:hover rect.diag-node-box { stroke-width: 2.2; }
+.diag-scope-item {
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  margin-top: 8px;
+}
+.diag-scope-item.sev-error { border-left: 3px solid var(--danger); }
+.diag-scope-item.sev-warn { border-left: 3px solid var(--warn); }
+.diag-scope-item.sev-info { border-left: 3px solid var(--accent); }
+.diag-scope-item.sev-ok { border-left: 3px solid var(--ok); }
+.diag-evidence-list {
+  margin: 6px 0 0;
+  padding-left: 16px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.diag-evidence-list li { margin-bottom: 4px; word-break: break-word; }
 @media (max-width: 720px) {
   header { padding: 10px 12px; }
   main { margin: 10px auto; padding: 0 10px 32px; }

@@ -4,6 +4,7 @@ import {
   type DirectPipState,
   type DirectPipStatusCb,
 } from '../player/directPipController.mjs';
+import { recordClientFault } from './clientDiagnostics';
 
 export type { DirectPipState };
 
@@ -33,7 +34,13 @@ export function toggleDirectScreenPip(
   titleFallback: string,
   onStatus?: DirectPipStatusCb,
 ): Promise<void> {
-  return defaultController.toggleDirectScreenPip(screenId, titleFallback, onStatus);
+  const wrappedStatus: DirectPipStatusCb = (text, kind) => {
+    if (kind === 'err') {
+      recordClientFault('pip_error', '管理端画中画启动或推流失败', text);
+    }
+    onStatus?.(text, kind);
+  };
+  return defaultController.toggleDirectScreenPip(screenId, titleFallback, wrappedStatus);
 }
 
 export function closeDirectPip(): Promise<void> {

@@ -126,11 +126,8 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
         <span class="row">
           <span>独立虚拟屏</span>
           <span id="vdCountBadge" class={`badge ${vds.length > 0 ? 'ok' : 'info'}`}>
-            {vds.length} 块虚拟屏
+            {vds.length} 块
           </span>
-        </span>
-        <span style={{ color: 'var(--muted)', fontSize: '12px', fontWeight: 400 }}>
-          临时按需创建，可单独用画中画/预览窗查看或分配给 iPad / 网页观众
         </span>
       </h2>
 

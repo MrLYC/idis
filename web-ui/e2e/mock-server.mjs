@@ -349,6 +349,55 @@ export async function startMockAdminServer() {
       return sendJson(res, 200, { ok: true, svg });
     }
 
+    if (p === '/api/admin/diagnostics/analyze') {
+      const symptom = typeof body.symptom === 'string' ? body.symptom : 'auto';
+      const nodes = [
+        { id: 'permissions', label: '系统权限门禁', short_label: '系统权限', layer: 0, status: 'warn', role: 'root_cause', score: 25, symptom_relevant: true, caused_by: [], source_files: ['src/platform/macos.rs', 'macos/bridge.m'], remediation: '前往系统设置开启辅助功能授权。', evidence: [{ kind: 'live_state', severity: 'warn', summary: '未授予 macOS「辅助功能」权限', detail: '远程键鼠输入将被系统丢弃', remediation: '前往系统设置开启辅助功能授权。', source_hint: 'src/platform/macos.rs', count: 1 }] },
+        { id: 'config_lifecycle', label: '配置持久化与省电周期', short_label: '配置/周期', layer: 0, status: 'ok', role: 'healthy', score: 0, symptom_relevant: true, caused_by: [], source_files: ['src/session/config_store.rs'], remediation: '配置正常。', evidence: [] },
+        { id: 'auth_lock', label: '审批、鉴权与主机锁屏', short_label: '审批/锁屏', layer: 0, status: 'ok', role: 'healthy', score: 0, symptom_relevant: true, caused_by: [], source_files: ['src/session/lock_policy.rs'], remediation: '锁屏策略正常。', evidence: [] },
+        { id: 'virtual_display', label: '虚拟屏与分辨率拓扑', short_label: '虚拟屏拓扑', layer: 1, status: 'ok', role: 'healthy', score: 0, symptom_relevant: true, caused_by: [], source_files: ['macos/bridge.m'], remediation: '虚拟屏正常。', evidence: [] },
+        { id: 'window_share', label: '单窗口采集与屏幕路由', short_label: '单窗/路由', layer: 1, status: 'ok', role: 'healthy', score: 0, symptom_relevant: true, caused_by: [], source_files: ['src/session/web_screen.rs'], remediation: '单窗口正常。', evidence: [] },
+        { id: 'capture_macos', label: 'macOS 原生采集与编码', short_label: 'macOS 采集', layer: 1, status: 'ok', role: 'healthy', score: 0, symptom_relevant: true, caused_by: [], source_files: ['macos/bridge.m'], remediation: '采集正常。', evidence: [] },
+        { id: 'capture_ffmpeg', label: 'FFmpeg / 跨平台采集', short_label: 'FFmpeg采集', layer: 1, status: 'ok', role: 'healthy', score: 0, symptom_relevant: false, caused_by: [], source_files: ['src/platform/ffmpeg_capture.rs'], remediation: '无需使用。', evidence: [] },
+        { id: 'usb_transport', label: 'USB / usbmuxd 隧道', short_label: 'USB 通道', layer: 2, status: 'ok', role: 'healthy', score: 0, symptom_relevant: true, caused_by: [], source_files: ['src/transport/usbmux.rs'], remediation: 'USB 正常。', evidence: [] },
+        { id: 'wifi_transport', label: 'Wi-Fi / Bonjour 与 ABR', short_label: 'Wi-Fi/ABR', layer: 2, status: 'ok', role: 'healthy', score: 0, symptom_relevant: true, caused_by: [], source_files: ['src/transport/wifi.rs'], remediation: 'Wi-Fi 正常。', evidence: [] },
+        { id: 'web_stream', label: '网页端口、WS 与视频流', short_label: '网页画面流', layer: 2, status: 'ok', role: 'healthy', score: 0, symptom_relevant: true, caused_by: [], source_files: ['src/web/ws_stream.rs'], remediation: '网页流正常。', evidence: [] },
+        { id: 'p2p_relay', label: '局域网 WebRTC P2P 接力', short_label: 'P2P 接力', layer: 2, status: 'ok', role: 'healthy', score: 0, symptom_relevant: true, caused_by: [], source_files: ['src/web/p2p.rs'], remediation: 'P2P 正常。', evidence: [] },
+        { id: 'input_gestures', label: '远程键鼠控屏与手势', short_label: '控屏/手势', layer: 2, status: 'warn', role: 'downstream', score: 10, symptom_relevant: true, caused_by: ['permissions'], source_files: ['src/session/data_channel.rs'], remediation: '请先授予系统辅助功能权限。', evidence: [{ kind: 'live_state', severity: 'warn', summary: '远程输入因缺少权限被丢弃', detail: 'dropped_no_permission=2', remediation: '授予辅助功能权限', source_hint: 'src/session/data_channel.rs', count: 2 }] },
+        { id: 'browser_player', label: '浏览器渲染 / MSE / PiP', short_label: '浏览器播放', layer: 2, status: 'ok', role: 'healthy', score: 0, symptom_relevant: true, caused_by: [], source_files: ['src/web/viewer.html', 'web-ui/src/player/directPipController.mjs'], remediation: '浏览器播放正常。', evidence: [] },
+      ];
+      const edges = [
+        { from: 'permissions', to: 'capture_macos', reason: '缺少录屏权限会阻断采集', active: false },
+        { from: 'permissions', to: 'input_gestures', reason: '缺少辅助功能权限会丢弃键鼠输入', active: true },
+        { from: 'capture_macos', to: 'web_stream', reason: '采集异常会导致网页断流', active: false },
+        { from: 'web_stream', to: 'browser_player', reason: '服务端流中断会引发浏览器播放报错', active: false },
+      ];
+      const md = `### 问题现象\n- 反馈分类：${symptom}\n- 疑似根因：系统权限门禁\n`;
+      const title = `[自检反馈] ${symptom} — 疑似根因：系统权限门禁 (v0.5.3)`;
+      return sendJson(res, 200, {
+        generated_at: Math.floor(Date.now() / 1000),
+        symptom,
+        symptom_label: symptom,
+        overall_status: 'warn',
+        summary: '定位到 1 处疑似根因（系统权限门禁），并连带影响 1 个下游模块',
+        root_cause_ids: ['permissions'],
+        downstream_ids: ['input_gestures'],
+        nodes,
+        edges,
+        analyzed_log_count: 1,
+        analyzed_event_count: 0,
+        analyzed_client_event_count: Array.isArray(body.client_events) ? body.client_events.length : 0,
+        has_crash_record: false,
+        recent_window_secs: 300,
+        feedback_markdown: md,
+        issue_title: title,
+        issue_url: `https://github.com/MrLYC/idis/issues/new?title=${encodeURIComponent(title)}&labels=bug%2Cdiagnostics&body=${encodeURIComponent(md)}`,
+      });
+    }
+    if (p === '/api/admin/diagnostics/clear-crash') {
+      return sendJson(res, 200, { ok: true });
+    }
+
     if (p === '/api/admin/login') {
       state.authed = true;
       return sendJson(res, 200, { ok: true });

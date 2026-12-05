@@ -193,13 +193,15 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
   const lockIpad = (s.lock_action_ipad || 'pause') as LockAction;
   const lockWeb = (s.lock_action_web || 'pause') as LockAction;
   const inputDiagHint = (() => {
-    if (caps.accessibility_permission_required && !caps.accessibility_granted) {
-      return '⚠ 尚未授予 macOS「辅助功能」权限，远程触控与键鼠输入将被系统忽略（请在顶部横幅授权）。';
-    }
+    // macOS missing Accessibility permission is already shown in the global top banner.
     if (caps.input_injection === false) {
       return '当前主机平台暂不支持远程键鼠输入注入（仅支持观看）。';
     }
-    if (s.input_stats && (s.input_stats.dropped_no_permission || 0) > 0) {
+    if (
+      !(caps.accessibility_permission_required && !caps.accessibility_granted) &&
+      s.input_stats &&
+      (s.input_stats.dropped_no_permission || 0) > 0
+    ) {
       return `已丢弃 ${s.input_stats.dropped_no_permission} 次无权限输入事件，请检查系统辅助功能授权。`;
     }
     return '';
@@ -228,10 +230,10 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
           <div class="row" style={{ marginTop: '10px' }}>
             <span>远程键鼠控屏：</span>
             <span id="inputBadge" class={`badge ${s.allow_input ? 'warn' : 'ok'}`}>
-              {s.allow_input ? '允许控制' : '仅观看'}
+              {s.allow_input ? '已允许' : '仅观看'}
             </span>
             <button type="button" id="toggleInputBtn" onClick={() => void toggleAllowInput()}>
-              {s.allow_input ? '关闭控制' : '允许控制'}
+              {s.allow_input ? '关闭' : '开启'}
             </button>
           </div>
           {inputDiagHint && (
@@ -242,14 +244,11 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
           <div class="row" style={{ marginTop: '10px' }}>
             <span>极简省电模式：</span>
             <span id="lowPowerBadge" class={`badge ${s.low_power ? 'ok' : 'info'}`}>
-              {s.low_power ? '开启中' : '关闭'}
+              {s.low_power ? '已开启' : '关闭'}
             </span>
             <button type="button" id="toggleLowPowerBtn" onClick={() => void toggleLowPower()}>
-              {s.low_power ? '退出省电' : '开启省电'}
+              {s.low_power ? '关闭' : '开启'}
             </button>
-          </div>
-          <div style={{ color: 'var(--muted)', fontSize: '12px', marginTop: '4px' }}>
-            开启后暂停网页观看，仅保留受信设备低功耗连接（15fps / 4Mbps）。
           </div>
 
           <div class="row" style={{ marginTop: '12px' }}>

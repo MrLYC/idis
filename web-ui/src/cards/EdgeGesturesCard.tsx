@@ -43,11 +43,11 @@ type SlotKey =
   | 'right_top_swipe_left'
   | 'right_bottom_swipe_left';
 
-const SLOTS: { key: SlotKey; edge: 'left' | 'right'; posTag: string; title: string }[] = [
-  { key: 'left_top_swipe_right', edge: 'left', posTag: '左上', title: '左边缘上半屏' },
-  { key: 'right_top_swipe_left', edge: 'right', posTag: '右上', title: '右边缘上半屏' },
-  { key: 'left_bottom_swipe_right', edge: 'left', posTag: '左下', title: '左边缘下半屏' },
-  { key: 'right_bottom_swipe_left', edge: 'right', posTag: '右下', title: '右边缘下半屏' },
+const SLOTS: { key: SlotKey; edge: 'left' | 'right'; label: string }[] = [
+  { key: 'left_top_swipe_right', edge: 'left', label: '左上' },
+  { key: 'right_top_swipe_left', edge: 'right', label: '右上' },
+  { key: 'left_bottom_swipe_right', edge: 'left', label: '左下' },
+  { key: 'right_bottom_swipe_left', edge: 'right', label: '右下' },
 ];
 
 const QUICK_HOTKEYS = [
@@ -143,7 +143,7 @@ export function EdgeGesturesCard({ state, syncGen = 0, onRefresh }: EdgeGestures
       if (resolved[s.key]?.kind === 'scroll' && rawStr !== undefined) {
         const parsed = Number(rawStr);
         if (!Number.isFinite(parsed) || parsed === 0 || parsed < -1000 || parsed > 1000) {
-          setMsg({ text: `${s.title} 滚轮幅度需为 -1000 ~ 1000 之间的非零整数`, kind: 'err' });
+          setMsg({ text: `${s.label} 滚轮幅度需为 -1000 ~ 1000 之间的非零整数`, kind: 'err' });
           return;
         }
         resolved[s.key] = { ...resolved[s.key], delta: Math.round(parsed) };
@@ -224,13 +224,13 @@ export function EdgeGesturesCard({ state, syncGen = 0, onRefresh }: EdgeGestures
       </h2>
       <div class="sku-form">
         <div class="sku-row">
-          <div class="sku-label">边缘手势开关</div>
+          <div class="sku-label">开关</div>
           <div class="sku-body">
             <SkuChips
               id="gestureEnabledChips"
               options={[
                 { value: 'off', label: '关闭' },
-                { value: 'on', label: '开启边缘手势', okStyle: true },
+                { value: 'on', label: '开启', okStyle: true },
               ]}
               selected={draft.enabled ? 'on' : 'off'}
               onSelect={(v) => void toggleEnabledInstant(v === 'on')}
@@ -239,7 +239,7 @@ export function EdgeGesturesCard({ state, syncGen = 0, onRefresh }: EdgeGestures
         </div>
 
         <div class="sku-row">
-          <div class="sku-label">边缘热区宽度</div>
+          <div class="sku-label">热区宽度</div>
           <div class="sku-body">
             <SkuChips
               id="gestureEdgeZoneChips"
@@ -263,20 +263,17 @@ export function EdgeGesturesCard({ state, syncGen = 0, onRefresh }: EdgeGestures
         </div>
 
         <div class="sku-row">
-          <div class="sku-label">快捷键鼠标跟随</div>
+          <div class="sku-label">快捷键鼠标</div>
           <div class="sku-body">
             <SkuChips
               id="gestureMoveCursorChips"
               options={[
-                { value: 'off', label: '保持鼠标原位' },
-                { value: 'on', label: '自动移到 iPad 屏幕', okStyle: true },
+                { value: 'off', label: '保持原位' },
+                { value: 'on', label: '移到 iPad 屏幕', okStyle: true },
               ]}
               selected={draft.move_cursor_on_hotkey ? 'on' : 'off'}
               onSelect={(v) => patchDraft({ move_cursor_on_hotkey: v === 'on' })}
             />
-            <div style={{ color: 'var(--muted)', fontSize: '12px' }}>
-              触发「快捷键」类手势前，是否先将鼠标移至当前 iPad 屏幕（单槽位可独立覆盖）。
-            </div>
           </div>
         </div>
 
@@ -284,7 +281,7 @@ export function EdgeGesturesCard({ state, syncGen = 0, onRefresh }: EdgeGestures
         <div class="gesture-screen-frame" style={draft.enabled ? undefined : { opacity: 0.78 }}>
           <div class="gesture-screen-bar">
             <span style={{ color: '#79c0ff' }}>▌ 左侧边缘（向右短滑 →）</span>
-            <span class="bar-center">iPad 屏幕四区布局（按实际位置排布）</span>
+            <span class="bar-center">iPad 屏幕四区（上 / 下半屏）</span>
             <span style={{ color: '#7ee787' }}>（← 向左短滑）右侧边缘 ▐</span>
           </div>
           <div class="gesture-grid" id="gestureSlotsGrid">
@@ -299,10 +296,7 @@ export function EdgeGesturesCard({ state, syncGen = 0, onRefresh }: EdgeGestures
               return (
                 <div key={slot.key} class={`gesture-slot edge-${slot.edge}`}>
                   <div class="gesture-slot-head">
-                    <span>
-                      <span class={`gesture-pos-tag ${slot.edge}`}>{slot.posTag}</span>
-                      {slot.title}
-                    </span>
+                    <span class={`gesture-pos-tag ${slot.edge}`}>{slot.label}</span>
                   </div>
                   <select
                     style={{
@@ -485,7 +479,7 @@ export function EdgeGesturesCard({ state, syncGen = 0, onRefresh }: EdgeGestures
           <span class="sku-preview" id="gestureLastTrigger">
             {lastG
               ? `最近触发：${lastG.slot_label || lastG.slot} → ${lastG.action}${lastG.blocked_reason ? `（已拦截：${lastG.blocked_reason}）` : (lastG.detail ? ` (${lastG.detail})` : '')}`
-              : '最近触发：暂无（在 iPad 屏幕左右边缘向内短滑即可触发对应动作）'}
+              : '最近触发：暂无'}
           </span>
           <span class="row">
             <button type="button" class={`primary${dirty ? ' pulse' : ''}`} id="btnApplyGestures" onClick={() => void apply()}>

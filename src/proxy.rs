@@ -1,7 +1,7 @@
 use std::process::Command;
 
 /// All proxy-related environment variables cleared by default so neither
-/// third-party HTTP clients (e.g. Sentry/ureq) nor child processes (e.g. ffmpeg)
+/// third-party HTTP clients nor child processes (e.g. ffmpeg)
 /// silently route traffic through an inherited proxy.
 pub const PROXY_ENV_VARS: &[&str] = &[
     "HTTP_PROXY",
@@ -44,7 +44,7 @@ impl ResolvedProxy {
 
 /// Remove all proxy environment variables from the current process.
 ///
-/// Must be called early in `main()` before spawning background threads or initializing Sentry.
+/// Must be called early in `main()` before spawning background threads.
 pub fn sanitize_proxy_env() {
     for key in PROXY_ENV_VARS {
         std::env::remove_var(key);

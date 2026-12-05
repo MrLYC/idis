@@ -491,14 +491,6 @@ pub struct AppConfig {
     #[arg(long, value_parser = MaxInFlight::parse, default_value = "auto", help_heading = "Video & Quality")]
     pub max_in_flight: MaxInFlight,
 
-    /// Sentry DSN for automatic error and crash reporting (can also be set via SENTRY_DSN env)
-    #[arg(long, env = "SENTRY_DSN", help_heading = "Diagnostics & Runtime")]
-    pub sentry_dsn: Option<String>,
-
-    /// Sentry environment tag (e.g. production, dev)
-    #[arg(long, env = "SENTRY_ENV", default_value = "production", help_heading = "Diagnostics & Runtime")]
-    pub sentry_env: String,
-
     /// Explicit HTTP/HTTPS proxy URL for outbound requests (e.g. http://127.0.0.1:7890; default: none / direct)
     #[arg(long, help_heading = "Network & Transport")]
     pub proxy: Option<String>,
@@ -639,7 +631,6 @@ mod tests {
         assert_eq!(cfg.port_idle_close_secs, 300, "default port_idle_close_secs must be 300s");
         assert_eq!(cfg.ping_timeout_secs, 20);
         assert_eq!(cfg.max_in_flight, MaxInFlight::Auto);
-        assert!(cfg.sentry_dsn.is_none());
         assert!(cfg.proxy.is_none(), "outbound proxy must be disabled by default");
         assert!(
             !cfg.use_system_proxy,

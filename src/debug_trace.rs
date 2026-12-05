@@ -347,7 +347,7 @@ impl tracing::field::Visit for TraceVisitor {
 }
 
 /// Redact PII (MAC addresses, UIDs, device names, tokens, Unix & Windows home usernames)
-/// from raw tracing strings before writing them to `--debug` JSONL or Sentry breadcrumbs.
+/// from raw tracing strings before writing them to `--debug` JSONL or diagnostic reports.
 pub fn sanitize_log_message(input: &str) -> String {
     if input.contains("Generated random Web Admin token") {
         return "Generated random Web Admin token: <redacted>".to_string();

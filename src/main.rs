@@ -4,7 +4,7 @@ use idis::config::AppConfig;
 use idis::debug_trace::{self, DebugTraceLayer};
 use idis::netinfo::{self, HostConnectionInfo};
 use idis::platform::{self, default_backend};
-use idis::proxy::{self, ResolvedProxy};
+use idis::proxy;
 use idis::qr::QrCode;
 use idis::session::SessionRegistry;
 use idis::transport::{usbmux, wifi};
@@ -17,56 +17,6 @@ use tracing::{error, info, warn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
-
-#[cfg(feature = "sentry")]
-fn init_sentry(config: &AppConfig, resolved_proxy: &ResolvedProxy) -> Option<sentry::ClientInitGuard> {
-    let dsn = config
-        .sentry_dsn
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-
-    let mut options = sentry::ClientOptions::default();
-    options.release = sentry::release_name!();
-    options.environment = Some(config.sentry_env.clone().into());
-    options.attach_stacktrace = true;
-    options.send_default_pii = false;
-    options.http_proxy = resolved_proxy.http_proxy.clone().map(Into::into);
-    options.https_proxy = resolved_proxy.https_proxy.clone().map(Into::into);
-    options.before_breadcrumb = Some(Arc::new(|mut crumb| {
-        if let Some(msg) = crumb.message.take() {
-            crumb.message = Some(debug_trace::sanitize_log_message(&msg));
-        }
-        Some(crumb)
-    }));
-    options.before_send = Some(Arc::new(|mut event| {
-        if let Some(msg) = event.message.take() {
-            event.message = Some(debug_trace::sanitize_log_message(&msg));
-        }
-        Some(event)
-    }));
-    let guard = sentry::init((dsn, options));
-
-    let (eff_fps, eff_bitrate) = config
-        .quality
-        .map(|q| q.defaults())
-        .unwrap_or((config.fps, config.bitrate_mbps));
-    sentry::configure_scope(|scope| {
-        scope.set_tag("os", std::env::consts::OS);
-        scope.set_tag("arch", std::env::consts::ARCH);
-        scope.set_tag("capture_mode", format!("{:?}", config.mode));
-        scope.set_tag("fps", eff_fps.to_string());
-        scope.set_tag("bitrate_mbps", eff_bitrate.to_string());
-        scope.set_tag("client_cursor", config.client_cursor.to_string());
-    });
-
-    Some(guard)
-}
-
-#[cfg(not(feature = "sentry"))]
-fn init_sentry(_config: &AppConfig, _resolved_proxy: &ResolvedProxy) -> Option<()> {
-    None
-}
 
 fn main() -> Result<()> {
     // Fast-path internal helper on macOS: select exact CGDisplayMode from a fresh process before
@@ -152,15 +102,15 @@ fn main() -> Result<()> {
     if config.windows_service_worker {
         platform::windows_service::enable_service_worker_mode();
     }
-    // Apply proxy policy AND adopt OS-activated sockets BEFORE initializing Sentry or spawning any
-    // threads so `std::env::remove_var` (proxy & systemd LISTEN_* vars) runs strictly single-threaded.
+    // Apply proxy policy AND adopt OS-activated sockets BEFORE spawning any threads
+    // so `std::env::remove_var` (proxy & systemd LISTEN_* vars) runs strictly single-threaded.
     let resolved_proxy =
         proxy::resolve_and_apply_proxy_policy(config.proxy.as_deref(), config.use_system_proxy);
     let mut activated =
         idis::transport::socket_activation::take_activated_sockets(config.web, config.wifi);
     let enable_web = config.web || activated.web.is_some();
     let enable_wifi = config.wifi || activated.has_wifi();
-    let _sentry_guard = init_sentry(&config, &resolved_proxy);
+    idis::diagnostics::install_panic_hook(idis::diagnostics::default_crash_log_path());
 
     let debug_recorder = if let Some(raw_path) = config
         .debug_log
@@ -217,8 +167,6 @@ fn main() -> Result<()> {
         .with(tracing_subscriber::fmt::layer().with_filter(fmt_filter_layer))
         .with(LogBufferLayer::new(log_buffer.clone()).with_filter(web_filter_layer))
         .with(debug_layer);
-    #[cfg(feature = "sentry")]
-    let subscriber = subscriber.with(sentry::integrations::tracing::layer());
     subscriber.init();
 
     if config.debug || debug_recorder.is_some() {
@@ -232,20 +180,6 @@ fn main() -> Result<()> {
         );
     } else if config.debug {
         info!("DEBUG log level enabled in terminal and Web console");
-    }
-
-    #[cfg(feature = "sentry")]
-    if _sentry_guard.is_some() {
-        info!("Sentry reporting enabled (env={})", config.sentry_env);
-    }
-    #[cfg(not(feature = "sentry"))]
-    if config
-        .sentry_dsn
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty())
-    {
-        warn!("--sentry-dsn is set, but this binary was compiled without the `sentry` feature");
     }
 
     let backend = default_backend(config.mock);
@@ -406,8 +340,6 @@ fn main() -> Result<()> {
             }
             Err(e) => {
                 error!("Failed to start Web control server: {e:#}");
-                #[cfg(feature = "sentry")]
-                sentry::integrations::anyhow::capture_anyhow(&e);
                 return Err(e.context("explicitly requested --web listener failed to bind"));
             }
         }
@@ -432,8 +364,6 @@ fn main() -> Result<()> {
             activated.wifi_data.take(),
         ) {
             error!("Failed to start Wi-Fi server: {e:#}");
-            #[cfg(feature = "sentry")]
-            sentry::integrations::anyhow::capture_anyhow(&e);
             if let Some(mut wh) = web_handle.take() {
                 wh.stop();
             }

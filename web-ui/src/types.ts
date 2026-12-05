@@ -490,3 +490,72 @@ export interface AdminState {
   gestures?: GesturesConfig;
   logs: (LogEntry | string)[];
 }
+
+export type DiagnosticSeverity = 'ok' | 'info' | 'warn' | 'error';
+
+export type DiagnosticSymptom =
+  | 'auto'
+  | 'black_screen'
+  | 'lag_stutter'
+  | 'cannot_connect'
+  | 'input_failed'
+  | 'window_or_vd';
+
+export interface ClientDiagnosticEvent {
+  ts_ms: number;
+  kind: string;
+  summary: string;
+  detail: string;
+}
+
+export interface DiagnosticEvidence {
+  kind: 'live_state' | 'recent_log' | 'history_log' | 'trace_event' | 'client_event';
+  severity: DiagnosticSeverity;
+  summary: string;
+  detail: string;
+  remediation: string;
+  source_hint: string;
+  count: number;
+}
+
+export interface DiagnosticNodeResult {
+  id: string;
+  label: string;
+  short_label: string;
+  layer: number;
+  status: DiagnosticSeverity;
+  role: 'root_cause' | 'downstream' | 'historical' | 'healthy';
+  score: number;
+  symptom_relevant: boolean;
+  caused_by: string[];
+  source_files: string[];
+  remediation: string;
+  evidence: DiagnosticEvidence[];
+}
+
+export interface DiagnosticEdgeResult {
+  from: string;
+  to: string;
+  reason: string;
+  active: boolean;
+}
+
+export interface DiagnosticReport {
+  generated_at: number;
+  symptom: DiagnosticSymptom;
+  symptom_label: string;
+  overall_status: DiagnosticSeverity;
+  summary: string;
+  root_cause_ids: string[];
+  downstream_ids: string[];
+  nodes: DiagnosticNodeResult[];
+  edges: DiagnosticEdgeResult[];
+  analyzed_log_count: number;
+  analyzed_event_count: number;
+  analyzed_client_event_count?: number;
+  has_crash_record?: boolean;
+  recent_window_secs: number;
+  feedback_markdown: string;
+  issue_title: string;
+  issue_url: string;
+}

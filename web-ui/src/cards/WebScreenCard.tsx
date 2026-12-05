@@ -232,11 +232,11 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
               selected={draft.screenMode}
               onSelect={(val) => patchDraft({ screenMode: val as WebScreenMode })}
             />
-            <div id="webScreenModeHint" style={{ color: 'var(--muted)', fontSize: '12px' }}>
-              {s.max_web_viewers === 0
-                ? '对外浏览器观看当前已暂停（可在「连接与总览」一键开启）；此处可提前配好默认画面与画质。'
-                : '外部网页观众默认看到此画面；也可在「在线连接」中为单名观众切换任意屏幕或窗口。'}
-            </div>
+            {s.max_web_viewers === 0 && (
+              <div id="webScreenModeHint" style={{ color: 'var(--muted)', fontSize: '12px' }}>
+                对外观看已暂停，此处可提前预配。
+              </div>
+            )}
           </div>
         </div>
 
@@ -278,7 +278,7 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
                   value={draft.maxViewers}
                   onInput={(e) => patchDraft({ maxViewers: (e.currentTarget as HTMLInputElement).value })}
                 />
-                <span style={{ fontSize: '12px', color: 'var(--muted)' }}>人（暂停对外观看请用「连接与总览」开关）</span>
+                <span style={{ fontSize: '12px', color: 'var(--muted)' }}>人</span>
               </div>
             )}
           </div>

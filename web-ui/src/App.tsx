@@ -4,6 +4,7 @@ import { ActiveConnectionsCard } from './cards/ActiveConnectionsCard';
 import { AutoScreenshotCard } from './cards/AutoScreenshotCard';
 import { BannersAndPending } from './cards/BannersAndPending';
 import { CliYamlLogsCards } from './cards/CliYamlLogsCards';
+import { DiagnosticsCard } from './cards/DiagnosticsCard';
 import { EdgeGesturesCard } from './cards/EdgeGesturesCard';
 import { GlobalConfigCard } from './cards/GlobalConfigCard';
 import { HostStatusCard } from './cards/HostStatusCard';
@@ -42,6 +43,7 @@ function AdminAppInner() {
   const [state, setState] = useState<AdminState | null>(null);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>(parseInitialTab);
   const [configCardOpen, setConfigCardOpen] = useState(false);
+  const [diagRunTrigger, setDiagRunTrigger] = useState(0);
   const [syncGen, setSyncGen] = useState(0);
   const pollMsRef = useRef(2000);
   const refreshBusyRef = useRef(false);
@@ -199,6 +201,14 @@ function AdminAppInner() {
     setAuth((prev) => ({ ...(prev || { admin_auth_required: true }), admin_logged_in: false }));
   };
 
+  const openSelfCheck = () => {
+    selectTab('system');
+    setDiagRunTrigger((n) => n + 1);
+    requestAnimationFrame(() => {
+      document.getElementById('diagnosticsCard')?.scrollIntoView({ behavior: 'smooth' });
+    });
+  };
+
   const quickLogout = async () => {
     await apiPost('/api/admin/logout', {});
     handleLoggedOut();
@@ -308,6 +318,15 @@ function AdminAppInner() {
                   <span class="switch-dot" />
                   省电模式：{state.settings.low_power ? '开' : '关'}
                 </button>
+                <button
+                  type="button"
+                  id="btnQuickSelfCheck"
+                  style={{ padding: '4px 9px', fontSize: '12px' }}
+                  title="打开故障因果图谱并执行一键异常自检"
+                  onClick={openSelfCheck}
+                >
+                  🩺 异常自检
+                </button>
                 <button type="button" style={{ padding: '4px 9px', fontSize: '12px' }} onClick={() => void refreshAdmin()}>
                   刷新
                 </button>
@@ -388,6 +407,7 @@ function AdminAppInner() {
 
             {/* Tab 4: Global Config, Security & Diagnostics */}
             <div role="tabpanel" id="panel-system" hidden={activeTab !== 'system'}>
+              <DiagnosticsCard autoRunTrigger={diagRunTrigger} />
               <GlobalConfigCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
               <TrustedDevicesCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
               <HostStatusCard

@@ -1,3 +1,5 @@
+import { recordClientFault } from './utils/clientDiagnostics';
+
 export interface ApiResult<T = Record<string, unknown>> {
   ok: boolean;
   status: number;
@@ -5,10 +7,24 @@ export interface ApiResult<T = Record<string, unknown>> {
   data: T & { error?: string };
 }
 
+function shouldRecordApiError(url: string, status: number): boolean {
+  const path = url.split('?')[0];
+  if (path === '/api/debug/event') return false;
+  // Normal unauthenticated login checks return 401/403 — do not pollute diagnostics.
+  if (
+    (status === 401 || status === 403) &&
+    (path === '/api/admin/state' || path === '/api/auth/status' || path === '/api/admin/login')
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export async function api<T = Record<string, unknown>>(
   url: string,
   opts: RequestInit = {},
 ): Promise<ApiResult<T>> {
+  const path = url.split('?')[0];
   try {
     const res = await fetch(url, {
       ...opts,
@@ -19,8 +35,18 @@ export async function api<T = Record<string, unknown>>(
       },
     });
     const data = await res.json().catch(() => ({}));
+    if (!res.ok && shouldRecordApiError(url, res.status)) {
+      const errText = typeof (data as { error?: unknown }).error === 'string'
+        ? (data as { error: string }).error
+        : res.statusText || '';
+      recordClientFault('api_error', `API ${res.status}: ${path}`, errText);
+    }
     return { ok: res.ok, status: res.status, networkError: false, data };
-  } catch {
+  } catch (err) {
+    if (path !== '/api/debug/event') {
+      const msg = err instanceof Error ? err.message : '无法连接服务器';
+      recordClientFault('api_error', `API 网络中断: ${path}`, msg);
+    }
     return {
       ok: false,
       status: 0,

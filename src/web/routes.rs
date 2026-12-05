@@ -1,10 +1,11 @@
 use super::http::{
     csp_connect_src_for_host, csp_frame_src_for_host, ct_eq, generate_random_hex,
     is_json_content_type, is_loopback_peer, is_safe_loopback_host, origin_matches_host,
-    parse_cookies, parse_query_param, percent_encode_query_val, read_http_request,
+    parse_cookies, parse_query_param, percent_encode_query_val, read_http_request_web,
     send_admin_html_response, send_json, send_response, send_svg_response,
     send_viewer_html_response,
 };
+use super::tls::WebStream;
 use super::ws_stream::{handle_ws_stream, WsAuth};
 use super::{unix_now_secs, ListenerScope, WebState, SESSION_TTL};
 use crate::config::{AbrSensitivity, LockAction, QualityPreset, WebScreenMode};
@@ -13,7 +14,7 @@ use crate::trust::{compute_web_viewer_fingerprint, parse_web_client_label};
 use crate::user_config::EdgeGesturesConfig;
 use anyhow::Result;
 use serde::Deserialize;
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tracing::{info, warn};
@@ -281,6 +282,7 @@ fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
         | ("POST", "/api/admin/auto-screenshot/start")
         | ("POST", "/api/admin/auto-screenshot/stop")
         | ("GET", "/api/admin/windows")
+        | ("POST", "/api/admin/windows/activate")
         | ("POST", "/api/admin/screens/browse")
         | ("GET", "/api/admin/screens/ws")
         | ("POST", "/api/admin/permissions/request") => Some(ADMIN_AUTH),
@@ -289,7 +291,7 @@ fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
 }
 
 pub(super) fn handle_connection(
-    mut stream: TcpStream,
+    mut stream: WebStream,
     peer: SocketAddr,
     state: Arc<WebState>,
     stop_a: Arc<AtomicBool>,
@@ -300,12 +302,13 @@ pub(super) fn handle_connection(
         || stop_g.load(Ordering::Acquire)
         || state.stopping.load(Ordering::Acquire)
     {
-        let _ = stream.shutdown(Shutdown::Both);
+        stream.shutdown_both();
         return Ok(());
     }
-    let Some(req) = read_http_request(&stream)? else {
+    let Some(req) = read_http_request_web(&mut stream)? else {
         return Ok(());
     };
+    let secure_attr = if state.tls_enabled() { "; Secure" } else { "" };
     let cookies = parse_cookies(&req.headers);
     let admin_cookie = cookies.get("idis_admin").map(String::as_str);
     let viewer_cookie = cookies.get("idis_view").map(String::as_str);
@@ -323,7 +326,7 @@ pub(super) fn handle_connection(
             // the existing device identity instead of minting a new fingerprint on every visit.
             // Auth cookies (`idis_view`, `idis_admin`, `idis_preview`) remain `SameSite=Strict`.
             let hdr = format!(
-                "Set-Cookie: idis_vid={v}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000"
+                "Set-Cookie: idis_vid={v}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000{secure_attr}"
             );
             (v, Some(hdr))
         }
@@ -476,7 +479,7 @@ pub(super) fn handle_connection(
                             let hdrs = vec![
                                 // Session cookie (no Max-Age): the preview dies with the browser
                                 // session and is additionally bound to the parent admin session.
-                                format!("Set-Cookie: idis_preview={sid}; HttpOnly; SameSite=Strict; Path=/"),
+                                format!("Set-Cookie: idis_preview={sid}; HttpOnly; SameSite=Strict; Path=/{secure_attr}"),
                                 redirect_loc,
                             ];
                             // Never mint/overwrite `idis_vid` on a cross-site 302 redirect; let the
@@ -513,7 +516,7 @@ pub(super) fn handle_connection(
                             info!("[web {peer}] Extended-screen viewer authenticated via URL ?token=");
                             let hdrs = vec![
                                 format!(
-                                    "Set-Cookie: idis_view={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+                                    "Set-Cookie: idis_view={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{secure_attr}",
                                     SESSION_TTL.as_secs()
                                 ),
                                 "Location: /view".to_string(),
@@ -776,7 +779,7 @@ pub(super) fn handle_connection(
                 let sid = state.create_admin_session();
                 info!("[web {peer}] Admin logged in");
                 let cookie = format!(
-                    "Set-Cookie: idis_admin={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+                    "Set-Cookie: idis_admin={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{secure_attr}",
                     SESSION_TTL.as_secs()
                 );
                 send_json(
@@ -846,7 +849,7 @@ pub(super) fn handle_connection(
                 state.registry.record_web_activity();
                 info!("[web {peer}] Extended-screen viewer authenticated");
                 let mut hdrs = vec![format!(
-                    "Set-Cookie: idis_view={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
+                    "Set-Cookie: idis_view={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{secure_attr}",
                     SESSION_TTL.as_secs()
                 )];
                 if let Some(vc) = vid_set_cookie {
@@ -916,11 +919,11 @@ pub(super) fn handle_connection(
                 is_web: true,
             };
             let decision = state.enqueue_pending_approval_with_liveness(&pending, || {
-                crate::transport::is_tcp_peer_closed(&stream)
+                crate::transport::is_tcp_peer_closed(stream.raw_tcp())
             });
             // Final guard against ghost approval/trust if the browser tab closed (FIN/RST),
             // logged out, or the admin rotated/disabled `view_token` while waiting (P1-C1).
-            let peer_closed = crate::transport::is_tcp_peer_closed(&stream);
+            let peer_closed = crate::transport::is_tcp_peer_closed(stream.raw_tcp());
             let still_authed = is_admin || state.verify_viewer_cookie(viewer_cookie);
             match decision {
                 ConfirmDecision::AllowAndTrust => {
@@ -1639,6 +1642,37 @@ pub(super) fn handle_connection(
                 }),
             )
         }
+        ("POST", "/api/admin/windows/activate") => {
+            #[derive(serde::Deserialize)]
+            struct Req {
+                window_id: u32,
+            }
+            let parsed: Req = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(_) => {
+                    return send_json(
+                        &mut stream,
+                        "400 Bad Request",
+                        &[],
+                        &serde_json::json!({ "error": "invalid window_id" }),
+                    );
+                }
+            };
+            match state.registry.activate_shareable_window(parsed.window_id) {
+                Ok(windows) => send_json(
+                    &mut stream,
+                    "200 OK",
+                    &[],
+                    &serde_json::json!({ "ok": true, "windows": windows }),
+                ),
+                Err(e) => send_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &[],
+                    &serde_json::json!({ "error": format!("{e:#}") }),
+                ),
+            }
+        }
         ("POST", "/api/admin/screens/browse") => {
             let admin_tag = admin_cookie
                 .filter(|t| state.verify_admin_cookie(Some(t)))
@@ -1726,7 +1760,7 @@ pub(super) fn handle_connection(
     }
 }
 
-fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
+fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Result<()> {
     state.trigger_async_lock_refresh();
     let cfg = state.registry.config();
     let host = state.registry.host_info();
@@ -1735,12 +1769,19 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
     let view_token_enabled = view_token_opt.is_some();
     let lan_ips = state.cached_lan_ipv4s();
     let wifi_addrs = state.effective_wifi_addrs();
-    let conn = crate::netinfo::HostConnectionInfo::build_with_viewer(
+    let mut conn = crate::netinfo::HostConnectionInfo::build_with_viewer(
         lan_ips,
         wifi_addrs.map(|(t, _)| t.ip()),
         wifi_addrs.map(|(t, d)| (t.port(), d.port())),
         Some(state.web_addr),
         state.viewer_addr(),
+    );
+    let tls_status = state.tls_status();
+    conn.apply_tls(
+        tls_status.enabled,
+        tls_status.dns_name.as_deref(),
+        Some(state.web_addr.port()),
+        state.viewer_addr().map(|a| a.port()),
     );
     let wifi_idle_remaining_secs = state.wifi_remaining_idle_close().map(|d| d.as_secs());
     let web_viewer_idle_remaining_secs = state.viewer_remaining_idle_close().map(|d| d.as_secs());
@@ -1859,6 +1900,9 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
         "port_idle_close_secs": state.registry.port_idle_close_secs(),
         "wifi_idle_remaining_secs": wifi_idle_remaining_secs,
         "web_viewer_idle_remaining_secs": web_viewer_idle_remaining_secs,
+        "tls_enabled": tls_status.enabled,
+        "tls_mode": tls_status.mode,
+        "tls_dns_name": tls_status.dns_name,
     });
     let settings_json = serde_json::json!({
         "allow_input": state.registry.is_input_allowed(),
@@ -2059,7 +2103,7 @@ fn handle_admin_state(stream: &mut TcpStream, state: &WebState) -> Result<()> {
 }
 
 fn handle_admin_settings(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     peer: SocketAddr,
     state: &Arc<WebState>,
     body: &[u8],
@@ -2412,7 +2456,7 @@ fn handle_admin_settings(
     )
 }
 
-fn handle_admin_config_get(stream: &mut TcpStream, state: &WebState) -> Result<()> {
+fn handle_admin_config_get(stream: &mut WebStream, state: &WebState) -> Result<()> {
     let cfg = state.registry.export_persisted_config();
     let yaml = match cfg.to_yaml_string() {
         Ok(y) => y,
@@ -2531,7 +2575,7 @@ struct DiagnosticsAnalyzeReq {
 }
 
 fn handle_admin_diagnostics_analyze(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     state: &WebState,
     body: &[u8],
 ) -> Result<()> {
@@ -2549,7 +2593,7 @@ fn handle_admin_diagnostics_analyze(
     send_json(stream, "200 OK", &[], &report)
 }
 
-fn handle_admin_debug_bundle(stream: &mut TcpStream, state: &WebState) -> Result<()> {
+fn handle_admin_debug_bundle(stream: &mut WebStream, state: &WebState) -> Result<()> {
     let cfg = state.registry.config();
     let (mux_hits, mux_misses) = state.mux_cache.stats();
     let web_p2p = state.p2p.summary(mux_hits, mux_misses);
@@ -2606,7 +2650,7 @@ fn handle_admin_debug_bundle(stream: &mut TcpStream, state: &WebState) -> Result
 }
 
 fn handle_admin_config_save(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     peer: SocketAddr,
     state: &WebState,
     body: &[u8],
@@ -2686,7 +2730,7 @@ fn handle_admin_config_save(
 }
 
 fn handle_admin_config_reload(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     peer: SocketAddr,
     state: &WebState,
 ) -> Result<()> {
@@ -2743,7 +2787,7 @@ fn handle_admin_config_reload(
 }
 
 fn handle_admin_config_reset(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     peer: SocketAddr,
     state: &WebState,
     body: &[u8],
@@ -2815,7 +2859,7 @@ fn handle_admin_config_reset(
 }
 
 fn handle_admin_preset_apply(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     peer: SocketAddr,
     state: &WebState,
     body: &[u8],
@@ -2860,7 +2904,7 @@ fn handle_admin_preset_apply(
 }
 
 fn handle_admin_preset_save(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     peer: SocketAddr,
     state: &WebState,
     body: &[u8],
@@ -2906,7 +2950,7 @@ fn handle_admin_preset_save(
 }
 
 fn handle_admin_preset_delete(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     peer: SocketAddr,
     state: &WebState,
     body: &[u8],
@@ -2947,7 +2991,7 @@ fn handle_admin_preset_delete(
 }
 
 fn handle_admin_preset_rename(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     peer: SocketAddr,
     state: &WebState,
     body: &[u8],
@@ -2991,7 +3035,7 @@ fn handle_admin_preset_rename(
     }
 }
 
-fn handle_admin_screens(stream: &mut TcpStream, state: &WebState) -> Result<()> {
+fn handle_admin_screens(stream: &mut WebStream, state: &WebState) -> Result<()> {
     send_json(
         stream,
         "200 OK",
@@ -3004,7 +3048,7 @@ fn handle_admin_screens(stream: &mut TcpStream, state: &WebState) -> Result<()> 
 }
 
 fn handle_admin_virtual_display_create(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     peer: SocketAddr,
     state: &WebState,
     body: &[u8],
@@ -3048,7 +3092,7 @@ fn handle_admin_virtual_display_create(
 }
 
 fn handle_admin_virtual_display_remove(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     peer: SocketAddr,
     state: &WebState,
     body: &[u8],
@@ -3079,7 +3123,7 @@ fn handle_admin_virtual_display_remove(
 }
 
 fn handle_admin_virtual_display_rename(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     peer: SocketAddr,
     state: &WebState,
     body: &[u8],
@@ -3123,7 +3167,7 @@ fn handle_admin_virtual_display_rename(
 }
 
 fn handle_admin_session_set_screen(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     peer: SocketAddr,
     state: &WebState,
     body: &[u8],
@@ -3172,7 +3216,7 @@ fn handle_admin_session_set_screen(
 }
 
 fn handle_admin_trusted_rename(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     peer: SocketAddr,
     state: &WebState,
     body: &[u8],
@@ -3238,7 +3282,7 @@ fn handle_admin_trusted_rename(
 }
 
 fn handle_admin_auto_screenshot_start(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     peer: SocketAddr,
     state: &WebState,
     body: &[u8],
@@ -3277,7 +3321,7 @@ fn handle_admin_auto_screenshot_start(
 }
 
 fn handle_admin_auto_screenshot_stop(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     peer: SocketAddr,
     state: &WebState,
 ) -> Result<()> {
@@ -3295,7 +3339,7 @@ fn handle_admin_auto_screenshot_stop(
 }
 
 fn handle_admin_viewer_set_screen(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     peer: SocketAddr,
     state: &WebState,
     body: &[u8],
@@ -3349,7 +3393,7 @@ fn handle_admin_viewer_set_screen(
 }
 
 fn handle_admin_viewer_set_control(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     peer: SocketAddr,
     state: &WebState,
     body: &[u8],
@@ -3399,7 +3443,7 @@ fn handle_admin_viewer_set_control(
 }
 
 fn handle_admin_screens_browse(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     peer: SocketAddr,
     state: &Arc<WebState>,
     body: &[u8],
@@ -3489,7 +3533,7 @@ fn handle_admin_screens_browse(
 }
 
 fn handle_admin_permissions_request(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     peer: SocketAddr,
     state: &WebState,
     body: &[u8],

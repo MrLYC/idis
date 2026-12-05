@@ -79,6 +79,30 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
     });
   };
 
+  const activateSelected = async () => {
+    if (!selWin) {
+      showToast('请先选择一个窗口', 'warn');
+      return;
+    }
+    const r = await apiPost<{ ok?: boolean; windows?: ShareableWindowInfo[]; error?: string }>(
+      '/api/admin/windows/activate',
+      { window_id: selWin.id },
+    );
+    if (!r.ok) {
+      const err = r.data?.error || '唤起窗口到前台失败';
+      setMsg({ text: err, kind: 'err' });
+      showToast(err, 'err');
+      return;
+    }
+    if (Array.isArray(r.data?.windows)) {
+      setWindows(r.data.windows);
+    }
+    const txt = `已将「${formatWindowOptionLabel(selWin)}」唤起到前台。`;
+    setMsg({ text: txt, kind: 'ok' });
+    showToast('窗口已唤起到前台', 'ok');
+    await onRefresh();
+  };
+
   const pushToViewers = async () => {
     if (!selWin) {
       showToast('请先选择一个窗口', 'warn');
@@ -157,6 +181,12 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
         ? '当前无在线观众（网页观看上限为 0，可先点「画中画」「预览窗」或在上方调大观看上限）'
         : '当前暂无在线网页观众（可先点「画中画」「预览窗」或让浏览器连入）');
 
+  const sortedWindows = [...windows].sort((a, b) => {
+    const aOn = a.on_screen === false ? 1 : 0;
+    const bOn = b.on_screen === false ? 1 : 0;
+    return aOn - bOn;
+  });
+
   return (
     <div class="card" id="windowShareCard">
       <h2>
@@ -181,12 +211,12 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
         </span>
       </h2>
       <div class="win-chips" id="shareWindowChips">
-        {windows.length === 0 ? (
+        {sortedWindows.length === 0 ? (
           <span style={{ color: 'var(--muted)', fontSize: '12px' }}>
             当前未检测到可共享的应用窗口，请点击「刷新窗口列表」
           </span>
         ) : (
-          windows.map((w) => {
+          sortedWindows.map((w) => {
             const sel = w.id === selectedId;
             const app = String(w.app || '').trim();
             const rawTitle = String(w.title || '').trim();
@@ -242,6 +272,16 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
             />
             同步本地预览窗
           </label>
+          <button
+            type="button"
+            id="btnActivateWindow"
+            class={selWin && selWin.on_screen === false ? 'warn' : undefined}
+            disabled={!selWin}
+            title="将所选窗口从台前调度/最小化状态唤起到主机前台，便于 ScreenCaptureKit 正常出帧"
+            onClick={() => void activateSelected()}
+          >
+            唤起到前台
+          </button>
           <PipToggleButton
             id="btnPipWindow"
             screenId={selWin ? `window:${selWin.id}` : '__none__'}

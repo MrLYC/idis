@@ -28,9 +28,12 @@ pub const CRITICAL_BROWSER_FAULTS: &[&str] = &[
     "mse_unsupported",
     "codec_unsupported",
     "mse_error",
+    "mse_stall",
     "sourcebuffer_error",
     "quota_exceeded",
     "pip_error",
+    "pip_black_frame",
+    "pip_close_failed",
     "ws_error",
     "js_error",
     "p2p_ice_failed",
@@ -539,6 +542,14 @@ const LOG_RULES: &[LogPatternRule] = &[
     },
     LogPatternRule {
         node_id: "capture_macos",
+        pattern: "Target window is off-screen or minimized",
+        severity: Severity::Warn,
+        summary: "所选 macOS 单窗口已最小化或位于其他桌面，采集无画面",
+        remediation: "在 Mac 上将该窗口恢复到当前桌面并切回前台，或改选其他在前台显示的窗口。",
+        source_hint: "src/web/ws_stream.rs",
+    },
+    LogPatternRule {
+        node_id: "capture_macos",
         pattern: "failed to start display capture/encoder:",
         severity: Severity::Error,
         summary: "显示器采集与编码管线启动失败",
@@ -823,6 +834,22 @@ const LOG_RULES: &[LogPatternRule] = &[
         summary: "网页视频流握手被服务端拒绝",
         remediation: "检查观看人数是否已满、是否处于省电模式或登录态是否已过期。",
         source_hint: "src/web/ws_stream.rs",
+    },
+    LogPatternRule {
+        node_id: "web_stream",
+        pattern: "received zero video frames after 3s",
+        severity: Severity::Warn,
+        summary: "网页视频流建连后 3 秒仍未收到首帧（静默零帧）",
+        remediation: "检查目标窗口是否最小化、系统录屏权限是否生效，或点击重连/切换画面源。",
+        source_hint: "src/web/ws_stream.rs",
+    },
+    LogPatternRule {
+        node_id: "web_stream",
+        pattern: "TLS initialization failed",
+        severity: Severity::Warn,
+        summary: "HTTPS / Tailscale 证书初始化失败，已自动回退为 HTTP",
+        remediation: "检查 Tailscale 管理后台（DNS 页面）是否已开启 MagicDNS 与 HTTPS Certificates，或确认 --tls-cert 与 --tls-key 证书私钥匹配。",
+        source_hint: "src/web/tls.rs",
     },
     // 10. P2P relay
     LogPatternRule {
@@ -1761,6 +1788,12 @@ fn classify_browser_fault(kind: &str) -> (Severity, &'static str, &'static str, 
             "点击观看页「重连画面」或刷新页面；若持续出现请提交 Issue。",
             "src/web/viewer.html",
         ),
+        "mse_stall" => (
+            Severity::Warn,
+            "浏览器 MSE 播放出现缓冲断层、时钟漂移或解码停滞",
+            "常见于静止桌面或弱网丢帧；播放器已自动尝试跳帧追平，若仍卡顿请点「重连画面」。",
+            "web-ui/src/player/directPipController.mjs",
+        ),
         "quota_exceeded" => (
             Severity::Warn,
             "浏览器视频解码缓冲区触达配额上限（已自动尝试清理恢复）",
@@ -1771,6 +1804,18 @@ fn classify_browser_fault(kind: &str) -> (Severity, &'static str, &'static str, 
             Severity::Warn,
             "画中画 (PiP) 弹出或推流切换失败",
             "确认浏览器允许画中画且处于非省电状态，或改用「预览窗」打开。",
+            "web-ui/src/player/directPipController.mjs",
+        ),
+        "pip_black_frame" => (
+            Severity::Warn,
+            "画中画浮窗已打开但无解码画面或解码长期停滞",
+            "确认目标窗口未最小化且有画面刷新；可点击顶部「关闭画中画」后重开或改用「预览窗」。",
+            "web-ui/src/player/directPipController.mjs",
+        ),
+        "pip_close_failed" => (
+            Severity::Warn,
+            "关闭画中画时浏览器退出超时或拒绝，已触发强制拆除",
+            "若系统画中画浮窗仍残留在桌面，可点击浮窗右上角 × 或刷新当前标签页。",
             "web-ui/src/player/directPipController.mjs",
         ),
         "ws_error" => (
@@ -2431,5 +2476,90 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn offscreen_window_log_triggers_capture_macos_root_cause() {
+        let now = 1_700_000_500u64;
+        let rt = RuntimeDiagnosticInput {
+            version: "0.5.4".into(),
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            screen_recording_required: true,
+            screen_recording_granted: true,
+            ..Default::default()
+        };
+        let logs = vec![LogEntry {
+            ts: now - 5,
+            level: "WARN".to_string(),
+            target: "idis::web::ws_stream".to_string(),
+            message: "[web-screen:window:42] Target window is off-screen or minimized (on_screen=false) — macOS ScreenCaptureKit cannot deliver frames until restored".to_string(),
+        }];
+        let report = analyze_at(now, DiagnosticSymptom::Auto, &rt, &logs, &[]);
+        assert_eq!(report.overall_status, Severity::Warn);
+        assert!(
+            report.root_cause_ids.contains(&"capture_macos".to_string()),
+            "expected capture_macos root cause, got: {:?}",
+            report.root_cause_ids
+        );
+    }
+
+    #[test]
+    fn gray_failure_probes_surface_in_self_check() {
+        let now = 1_700_000_500u64;
+        let rt = RuntimeDiagnosticInput {
+            version: "0.5.4".into(),
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            screen_recording_required: true,
+            screen_recording_granted: true,
+            ..Default::default()
+        };
+        // 1) Universal backend 3s zero-frame WARN -> web_stream root cause
+        let zero_logs = vec![LogEntry {
+            ts: now - 2,
+            level: "WARN".into(),
+            target: "idis::web::ws_stream".into(),
+            message: "[web-stream] WebSocket viewer #7 received zero video frames after 3s (target=standalone)".into(),
+        }];
+        let r1 = analyze_at(now, DiagnosticSymptom::Auto, &rt, &zero_logs, &[]);
+        assert_eq!(r1.overall_status, Severity::Warn);
+        assert!(
+            r1.root_cause_ids.contains(&"web_stream".to_string()),
+            "expected web_stream root cause for 3s zero-frame WARN, got: {:?}",
+            r1.root_cause_ids
+        );
+
+        // 2) Frontend gray-failure probes (pip_black_frame, pip_close_failed, mse_stall) -> browser_player root cause
+        for kind in ["pip_black_frame", "pip_close_failed", "mse_stall"] {
+            let ce = vec![ClientDiagnosticEvent {
+                ts_ms: (now - 1) * 1000,
+                kind: kind.into(),
+                summary: format!("probe {kind}"),
+                detail: "synthetic".into(),
+            }];
+            let r = analyze_at_with_client_events(now, DiagnosticSymptom::Auto, &rt, &[], &[], &ce);
+            assert_eq!(r.overall_status, Severity::Warn, "kind={kind} must elevate status to Warn");
+            assert!(
+                r.root_cause_ids.contains(&"browser_player".to_string()),
+                "kind={kind} must surface browser_player root cause, got: {:?}",
+                r.root_cause_ids
+            );
+        }
+
+        // 3) TLS/Tailscale cert init failure log -> web_stream root cause
+        let tls_logs = vec![LogEntry {
+            ts: now - 3,
+            level: "WARN".into(),
+            target: "idis".into(),
+            message: "TLS initialization failed (falling back to plain HTTP): tailscale cert failed".into(),
+        }];
+        let r_tls = analyze_at(now, DiagnosticSymptom::CannotConnect, &rt, &tls_logs, &[]);
+        assert_eq!(r_tls.overall_status, Severity::Warn);
+        assert!(
+            r_tls.root_cause_ids.contains(&"web_stream".to_string()),
+            "TLS init failure must surface web_stream root cause, got: {:?}",
+            r_tls.root_cause_ids
+        );
     }
 }

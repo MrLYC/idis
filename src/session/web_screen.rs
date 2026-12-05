@@ -130,6 +130,82 @@ impl SessionRegistry {
         self.list_shareable_windows()
     }
 
+    /// Bring a shareable macOS window (including Stage Manager / minimized windows) to the foreground
+    /// and invalidate the cached window list so the next poll reflects `on_screen = true`.
+    pub fn activate_shareable_window(&self, window_id: u32) -> Result<Vec<crate::platform::ShareableWindowInfo>> {
+        if !self.backend.supports_window_capture() {
+            anyhow::bail!("当前平台暂不支持单窗口唤起（仅 macOS 支持）");
+        }
+        if window_id == 0 {
+            anyhow::bail!("无效的窗口 ID");
+        }
+        self.backend.activate_shareable_window(window_id)?;
+        if let Ok(mut g) = self.cached_shareable_windows.lock() {
+            *g = None;
+        }
+        Ok(self.list_shareable_windows())
+    }
+
+    /// Strict 5-layer security gate for controller-only explicit clipboard sync.
+    fn assert_web_viewer_clipboard_allowed(&self, viewer_id: u64) -> Result<()> {
+        if self.is_low_power() {
+            anyhow::bail!("当前处于省电模式，已禁用剪贴板同步");
+        }
+        if self.is_host_lock_paused_web() || self.is_web_lock_disconnect_blocking() {
+            anyhow::bail!("主机已锁屏，禁止读写主机剪贴板");
+        }
+        if !self.is_input_allowed() {
+            anyhow::bail!("主机未开启远程控屏，禁止剪贴板同步");
+        }
+        let target_screen = {
+            let subs = self.web_subscribers.lock().unwrap();
+            let Some(sub) = subs.iter().find(|s| s.id == viewer_id) else {
+                anyhow::bail!("当前连接无效");
+            };
+            if sub.is_preview_only {
+                anyhow::bail!("本机预览窗为只读模式，不可读写主机剪贴板");
+            }
+            sub.target_screen.clone()
+        };
+        if is_window_target_screen(target_screen.as_deref()) {
+            anyhow::bail!("单窗口共享为严格只读模式，禁止剪贴板同步");
+        }
+        if !self.is_web_viewer_controller(viewer_id) {
+            anyhow::bail!("剪贴板同步仅限当前主控观众使用");
+        }
+        Ok(())
+    }
+
+    /// Read plain UTF-8 text from host clipboard strictly for the active remote controller.
+    pub fn read_host_clipboard_for_viewer(&self, viewer_id: u64) -> Result<String> {
+        self.assert_web_viewer_clipboard_allowed(viewer_id)?;
+        self.backend.read_clipboard_text()
+    }
+
+    /// Write plain UTF-8 text (<= 64 KiB) to host clipboard strictly for the active remote controller.
+    pub fn write_host_clipboard_for_viewer(&self, viewer_id: u64, text: &str) -> Result<()> {
+        self.assert_web_viewer_clipboard_allowed(viewer_id)?;
+        if text.len() > crate::platform::MAX_CLIPBOARD_BYTES {
+            anyhow::bail!("剪贴板文本超出 64 KiB 上限");
+        }
+        self.backend.write_clipboard_text(text)
+    }
+
+    /// Returns `true` when `target` is a `window:<wid>` whose latest window-list snapshot
+    /// reports `on_screen == false` (minimized to Dock or parked on another macOS Space).
+    pub fn is_target_window_offscreen(&self, target: &str) -> bool {
+        let Some(wid) = target
+            .strip_prefix("window:")
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            return false;
+        };
+        self.list_shareable_windows_cached()
+            .into_iter()
+            .find(|w| w.id == wid)
+            .is_some_and(|w| !w.on_screen)
+    }
+
     pub fn supports_independent_web_screen(&self) -> bool {
         self.backend.supports_virtual_display()
             && self.config.mode == crate::config::CaptureMode::Extend

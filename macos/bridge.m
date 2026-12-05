@@ -4088,6 +4088,70 @@ void *id_macos_capture_start_window(
     );
 }
 
+static BOOL id_is_regular_gui_pid(pid_t pid, NSMutableDictionary<NSNumber *, NSNumber *> *cache) {
+    if (pid <= 0) return NO;
+    NSNumber *key = @(pid);
+    if (cache) {
+        NSNumber *cached = cache[key];
+        if (cached) return cached.boolValue;
+    }
+    NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    BOOL regular = (app != nil && app.activationPolicy == NSApplicationActivationPolicyRegular);
+    if (cache) {
+        cache[key] = @(regular);
+    }
+    return regular;
+}
+
+static BOOL id_window_passes_share_filter(
+    NSDictionary *info,
+    pid_t selfPid,
+    NSMutableDictionary<NSNumber *, NSNumber *> *regularCache,
+    NSString **outOwner,
+    NSString **outTitle,
+    uint32_t *outW,
+    uint32_t *outH,
+    BOOL *outOnScreen
+) {
+    NSNumber *layerNum = info[(id)kCGWindowLayer];
+    if (!layerNum) return NO;
+    int layer = layerNum.intValue;
+    // Standard desktop windows live on layer 0; allow floating app windows (e.g. iTerm2 Hotkey Window) on layer 3.
+    if (layer != 0 && layer != 3) return NO;
+    NSNumber *pidNum = info[(id)kCGWindowOwnerPID];
+    pid_t pid = pidNum ? (pid_t)pidNum.intValue : 0;
+    if (pid == selfPid) return NO;
+    NSString *owner = info[(id)kCGWindowOwnerName];
+    if (![owner isKindOfClass:[NSString class]] || owner.length == 0) return NO;
+    NSString *title = info[(id)kCGWindowName];
+    if (![title isKindOfClass:[NSString class]]) title = @"";
+    title = [title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (id_is_skipped_shareable_window(owner, title)) return NO;
+    NSNumber *sharingNum = info[(id)kCGWindowSharingState];
+    if (sharingNum && sharingNum.intValue == kCGWindowSharingNone) return NO;
+    NSNumber *alphaNum = info[(id)kCGWindowAlpha];
+    if (alphaNum && alphaNum.doubleValue <= 0.01) return NO;
+    CGRect bounds = CGRectZero;
+    CFDictionaryRef bDict = (__bridge CFDictionaryRef)info[(id)kCGWindowBounds];
+    if (!bDict || !CGRectMakeWithDictionaryRepresentation(bDict, &bounds)) return NO;
+    uint32_t w = (uint32_t)llround(bounds.size.width);
+    uint32_t h = (uint32_t)llround(bounds.size.height);
+    if (w < 120 || h < 80) return NO;
+    BOOL onScreen = [info[(id)kCGWindowIsOnscreen] boolValue];
+    BOOL isRegular = id_is_regular_gui_pid(pid, regularCache);
+    if (layer == 3 && !(isRegular && w >= 200 && h >= 140)) return NO;
+    // Stage Manager / Minimal-titlebar apps (such as iTerm2) frequently report an empty
+    // kCGWindowName while docked off-stage (onScreen == NO). Retain them when owned by a
+    // regular GUI application with non-trivial window dimensions so they never vanish.
+    if (!onScreen && title.length == 0 && !(isRegular && w >= 200 && h >= 140)) return NO;
+    if (outOwner) *outOwner = owner;
+    if (outTitle) *outTitle = title;
+    if (outW) *outW = w;
+    if (outH) *outH = h;
+    if (outOnScreen) *outOnScreen = onScreen;
+    return YES;
+}
+
 char *id_macos_list_shareable_windows(void) {
     @autoreleasepool {
         CFArrayRef arr = CGWindowListCopyWindowInfo(
@@ -4097,30 +4161,20 @@ char *id_macos_list_shareable_windows(void) {
         if (!arr) return strdup("[]");
         pid_t selfPid = getpid();
         NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
+        NSMutableDictionary<NSNumber *, NSNumber *> *regularCache = [NSMutableDictionary dictionary];
         CFIndex count = CFArrayGetCount(arr);
         for (CFIndex i = 0; i < count; i++) {
             NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(arr, i);
-            NSNumber *layerNum = info[(id)kCGWindowLayer];
-            if (!layerNum || layerNum.intValue != 0) continue;
-            NSNumber *pidNum = info[(id)kCGWindowOwnerPID];
-            if (pidNum && pidNum.intValue == (int)selfPid) continue;
             NSNumber *widNum = info[(id)kCGWindowNumber];
             uint32_t wid = widNum ? widNum.unsignedIntValue : 0;
             if (wid == 0) continue;
-            NSString *owner = info[(id)kCGWindowOwnerName];
-            if (![owner isKindOfClass:[NSString class]] || owner.length == 0) continue;
-            NSString *title = info[(id)kCGWindowName];
-            if (![title isKindOfClass:[NSString class]]) title = @"";
-            title = [title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-            if (id_is_skipped_shareable_window(owner, title)) continue;
-            CGRect bounds = CGRectZero;
-            CFDictionaryRef bDict = (__bridge CFDictionaryRef)info[(id)kCGWindowBounds];
-            if (!bDict || !CGRectMakeWithDictionaryRepresentation(bDict, &bounds)) continue;
-            uint32_t w = (uint32_t)llround(bounds.size.width);
-            uint32_t h = (uint32_t)llround(bounds.size.height);
-            if (w < 120 || h < 80) continue;
-            BOOL onScreen = [info[(id)kCGWindowIsOnscreen] boolValue];
-            if (!onScreen && title.length == 0) continue;
+            NSString *owner = nil;
+            NSString *title = nil;
+            uint32_t w = 0, h = 0;
+            BOOL onScreen = NO;
+            if (!id_window_passes_share_filter(info, selfPid, regularCache, &owner, &title, &w, &h, &onScreen)) {
+                continue;
+            }
             [items addObject:@{
                 @"id": @(wid),
                 @"app": owner,
@@ -4159,37 +4213,21 @@ char *id_macos_get_shareable_window(uint32_t window_id) {
         NSDictionary *info = id_copy_window_info_by_id(window_id);
         if (!info) return NULL;
         pid_t selfPid = getpid();
-        NSDictionary *matched = nil;
-        NSNumber *layerNum = info[(id)kCGWindowLayer];
-        NSNumber *pidNum = info[(id)kCGWindowOwnerPID];
-        NSString *owner = info[(id)kCGWindowOwnerName];
-        NSString *title = info[(id)kCGWindowName];
-        if (![title isKindOfClass:[NSString class]]) title = @"";
-        title = [title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        CGRect bounds = CGRectZero;
-        CFDictionaryRef bDict = (__bridge CFDictionaryRef)info[(id)kCGWindowBounds];
-        if (layerNum && layerNum.intValue == 0
-            && (!pidNum || pidNum.intValue != (int)selfPid)
-            && [owner isKindOfClass:[NSString class]] && owner.length > 0
-            && !id_is_skipped_shareable_window(owner, title)
-            && bDict && CGRectMakeWithDictionaryRepresentation(bDict, &bounds)) {
-            uint32_t w = (uint32_t)llround(bounds.size.width);
-            uint32_t h = (uint32_t)llround(bounds.size.height);
-            if (w >= 120 && h >= 80) {
-                BOOL onScreen = [info[(id)kCGWindowIsOnscreen] boolValue];
-                if (onScreen || title.length > 0) {
-                    matched = @{
-                        @"id": @(window_id),
-                        @"app": owner,
-                        @"title": title,
-                        @"width": @(w),
-                        @"height": @(h),
-                        @"on_screen": @(onScreen),
-                    };
-                }
-            }
+        NSString *owner = nil;
+        NSString *title = nil;
+        uint32_t w = 0, h = 0;
+        BOOL onScreen = NO;
+        if (!id_window_passes_share_filter(info, selfPid, nil, &owner, &title, &w, &h, &onScreen)) {
+            return NULL;
         }
-        if (!matched) return NULL;
+        NSDictionary *matched = @{
+            @"id": @(window_id),
+            @"app": owner,
+            @"title": title,
+            @"width": @(w),
+            @"height": @(h),
+            @"on_screen": @(onScreen),
+        };
         NSError *jsonErr = nil;
         NSData *data = [NSJSONSerialization dataWithJSONObject:matched options:0 error:&jsonErr];
         if (!data || jsonErr) return NULL;
@@ -4198,6 +4236,136 @@ char *id_macos_get_shareable_window(uint32_t window_id) {
         memcpy(buf, data.bytes, data.length);
         buf[data.length] = '\0';
         return buf;
+    }
+}
+
+int32_t id_macos_activate_window(uint32_t window_id) {
+    @autoreleasepool {
+        if (window_id == 0) return -1;
+        NSDictionary *info = id_copy_window_info_by_id(window_id);
+        if (!info) return -1;
+        NSNumber *pidNum = info[(id)kCGWindowOwnerPID];
+        pid_t pid = pidNum ? (pid_t)pidNum.intValue : 0;
+        if (pid <= 0) return -1;
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        if (!app) return -1;
+        [app unhide];
+        // NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps (1 | 2 = 3)
+        // brings the app out of Stage Manager / background Spaces cleanly across macOS 12–15+.
+        [app activateWithOptions:(NSApplicationActivationOptions)(1u | 2u)];
+
+        if (AXIsProcessTrusted()) {
+            NSString *targetTitle = info[(id)kCGWindowName];
+            if (![targetTitle isKindOfClass:[NSString class]]) targetTitle = @"";
+            CGRect targetBounds = CGRectZero;
+            CFDictionaryRef bDict = (__bridge CFDictionaryRef)info[(id)kCGWindowBounds];
+            BOOL hasBounds = (bDict && CGRectMakeWithDictionaryRepresentation(bDict, &targetBounds));
+
+            AXUIElementRef appElem = AXUIElementCreateApplication(pid);
+            if (appElem) {
+                CFTypeRef winsRef = NULL;
+                if (AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess
+                    && winsRef && CFGetTypeID(winsRef) == CFArrayGetTypeID()) {
+                    CFArrayRef wins = (CFArrayRef)winsRef;
+                    CFIndex n = CFArrayGetCount(wins);
+                    AXUIElementRef bestWin = NULL;
+                    double bestScore = 1e18;
+                    for (CFIndex i = 0; i < n; i++) {
+                        AXUIElementRef wElem = (AXUIElementRef)CFArrayGetValueAtIndex(wins, i);
+                        if (!wElem) continue;
+                        if (targetTitle.length > 0) {
+                            CFTypeRef tRef = NULL;
+                            if (AXUIElementCopyAttributeValue(wElem, kAXTitleAttribute, &tRef) == kAXErrorSuccess && tRef) {
+                                BOOL titleMatch = (CFGetTypeID(tRef) == CFStringGetTypeID()
+                                    && [(__bridge NSString *)tRef isEqualToString:targetTitle]);
+                                CFRelease(tRef);
+                                if (titleMatch) {
+                                    bestWin = wElem;
+                                    break;
+                                }
+                            }
+                        }
+                        if (hasBounds) {
+                            CFTypeRef szRef = NULL;
+                            CGSize axSize = CGSizeZero;
+                            if (AXUIElementCopyAttributeValue(wElem, kAXSizeAttribute, &szRef) == kAXErrorSuccess && szRef) {
+                                if (CFGetTypeID(szRef) == AXValueGetTypeID()) {
+                                    AXValueGetValue((AXValueRef)szRef, kAXValueTypeCGSize, &axSize);
+                                }
+                                CFRelease(szRef);
+                            }
+                            double diff = fabs(axSize.width - targetBounds.size.width) + fabs(axSize.height - targetBounds.size.height);
+                            if (diff < bestScore) {
+                                bestScore = diff;
+                                bestWin = wElem;
+                            }
+                        } else if (!bestWin) {
+                            bestWin = wElem;
+                        }
+                    }
+                    if (!bestWin && n > 0) {
+                        bestWin = (AXUIElementRef)CFArrayGetValueAtIndex(wins, 0);
+                    }
+                    if (bestWin) {
+                        AXUIElementSetAttributeValue(bestWin, kAXMinimizedAttribute, kCFBooleanFalse);
+                        AXUIElementSetAttributeValue(bestWin, kAXMainAttribute, kCFBooleanTrue);
+                        AXUIElementPerformAction(bestWin, kAXRaiseAction);
+                    }
+                }
+                if (winsRef) CFRelease(winsRef);
+                CFRelease(appElem);
+            }
+        }
+        return 0;
+    }
+}
+
+char *id_macos_clipboard_read(void) {
+    @autoreleasepool {
+        CFDictionaryRef sess = CGSessionCopyCurrentDictionary();
+        if (!sess) return NULL;
+        CFRelease(sess);
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (!pb) return NULL;
+        NSString *text = [pb stringForType:NSPasteboardTypeString];
+        if (!text) return strdup("");
+        NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
+        if (!utf8) return strdup("");
+        size_t maxLen = 64u * 1024u;
+        size_t copyLen = utf8.length > maxLen ? maxLen : utf8.length;
+        // Trim any partial multi-byte UTF-8 sequence at the 64 KiB boundary.
+        const uint8_t *bytes = (const uint8_t *)utf8.bytes;
+        while (copyLen > 0 && (bytes[copyLen - 1] & 0xC0u) == 0x80u) {
+            copyLen--;
+        }
+        if (copyLen > 0 && (bytes[copyLen - 1] & 0x80u) != 0) {
+            uint8_t lead = bytes[copyLen - 1];
+            size_t seqLen = (lead & 0xE0u) == 0xC0u ? 2 : ((lead & 0xF0u) == 0xE0u ? 3 : 4);
+            if (seqLen > 1) copyLen--;
+        }
+        char *out = (char *)malloc(copyLen + 1);
+        if (!out) return NULL;
+        if (copyLen > 0) memcpy(out, bytes, copyLen);
+        out[copyLen] = '\0';
+        return out;
+    }
+}
+
+int32_t id_macos_clipboard_write(const char *utf8, size_t len) {
+    @autoreleasepool {
+        CFDictionaryRef sess = CGSessionCopyCurrentDictionary();
+        if (!sess) return -1;
+        CFRelease(sess);
+        if (!utf8 && len > 0) return -1;
+        if (len > 64u * 1024u) return -2;
+        NSString *str = len == 0
+            ? @""
+            : [[NSString alloc] initWithBytes:utf8 length:len encoding:NSUTF8StringEncoding];
+        if (!str) return -1;
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (!pb) return -1;
+        [pb clearContents];
+        return [pb setString:str forType:NSPasteboardTypeString] ? 0 : -1;
     }
 }
 

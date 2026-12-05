@@ -79,6 +79,9 @@ fn test_config() -> AppConfig {
         web_bind: "127.0.0.1:0".to_string(),
         web_admin_token: None,
         web_view_token: None,
+        tls_cert: None,
+        tls_key: None,
+        tls_tailscale: false,
         web_width: 1280,
         web_height: 720,
         web_fps: 30,
@@ -9052,4 +9055,319 @@ fn diagnostics_all_13_nodes_fault_injection_matrix_e2e() {
     assert!(has_node(&r, "root_cause_ids", "browser_player"), "browser_player must be root_cause: {r}");
     assert_eq!(r["analyzed_client_event_count"], 2);
     assert!(r["feedback_markdown"].as_str().unwrap().contains("前端事件 2 条"));
+}
+
+#[test]
+fn https_tls_redirect_window_activate_and_controller_clipboard_e2e() {
+    use std::io::{Read as _, Write as _};
+    use std::net::{SocketAddr, TcpStream};
+
+    // Ephemeral test CA + CA:FALSE ECDSA P-256 leaf cert for `localhost` / `127.0.0.1` (zero PII).
+    const TEST_CA_PEM: &[u8] = b"-----BEGIN CERTIFICATE-----\n\
+MIIBkjCCATmgAwIBAgIUJrs8vC+jBhkWIhIziBhb49unToAwCgYIKoZIzj0EAwIw\n\
+FjEUMBIGA1UEAwwLVGVzdExvY2FsQ0EwIBcNMjYxMjA1MTU1ODM4WhgPMjEyNjEx\n\
+MTExNTU4MzhaMBYxFDASBgNVBAMMC1Rlc3RMb2NhbENBMFkwEwYHKoZIzj0CAQYI\n\
+KoZIzj0DAQcDQgAEIYbQeZ1WrKeNeyBNOEZ4acUMZh48KBdyc+ebCEMp9GG0pDdd\n\
++FizeZu1cEBCMjHmKXeYmJMoVE1yZgZeJyMexqNjMGEwHQYDVR0OBBYEFLq0gKA1\n\
+5jC2a3jnas6xTarYR+XhMB8GA1UdIwQYMBaAFLq0gKA15jC2a3jnas6xTarYR+Xh\n\
+MA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgIEMAoGCCqGSM49BAMCA0cA\n\
+MEQCIDFDoJ3bv01sMewQ2IKixW/Gsc+EaOBl4te3XWVsw0B7AiA2qldLRtgO/UNz\n\
+uaikSOnOA9Q9gTr1rxTfSVku8TvZ1g==\n\
+-----END CERTIFICATE-----\n";
+    const TEST_CERT_PEM: &[u8] = b"-----BEGIN CERTIFICATE-----\n\
+MIIBwTCCAWegAwIBAgIUPt5Pg12GHKR6Tkx9Fdyd8ftnntQwCgYIKoZIzj0EAwIw\n\
+FjEUMBIGA1UEAwwLVGVzdExvY2FsQ0EwIBcNMjYxMjA1MTU1ODM4WhgPMjEyNjEx\n\
+MTExNTU4MzhaMBQxEjAQBgNVBAMMCWxvY2FsaG9zdDBZMBMGByqGSM49AgEGCCqG\n\
+SM49AwEHA0IABK2MdNXtrRM5CedMIyOMfmP3TEKa7v4TStVzTFQLugbG8O7kmPBz\n\
+S0f98ZJ4mqD6uHV3grNhrokNaoC6ezLo+bqjgZIwgY8wDAYDVR0TAQH/BAIwADAO\n\
+BgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwGgYDVR0RBBMwEYIJ\n\
+bG9jYWxob3N0hwR/AAABMB0GA1UdDgQWBBS4EbdCLW2yTDzI6u5lc7rGsNCMtzAf\n\
+BgNVHSMEGDAWgBS6tICgNeYwtmt452rOsU2q2Efl4TAKBggqhkjOPQQDAgNIADBF\n\
+AiEAhwVIIZdasaICzhy0zy+93/0FTl6wZEF7w22qDwQl010CIDRy4tC7dM8D5pXM\n\
+Id0Q5NbtTIGRq486W63kW9bu0Ch6\n\
+-----END CERTIFICATE-----\n";
+    const TEST_KEY_PEM: &[u8] = b"-----BEGIN PRIVATE KEY-----\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg3yHPuizbj9S1IvWG\n\
+PrtoNr2AMD4NSghH6GQd8PYOciChRANCAAStjHTV7a0TOQnnTCMjjH5j90xCmu7+\n\
+E0rVc0xUC7oGxvDu5Jjwc0tH/fGSeJqg+rh1d4KzYa6JDWqAunsy6Pm6\n\
+-----END PRIVATE KEY-----\n";
+
+    let backend = Arc::new(MockBackend::default());
+    *backend.shareable_windows.lock().unwrap() = vec![idis::platform::ShareableWindowInfo {
+        id: 505,
+        app: "iTerm2".to_string(),
+        title: String::new(),
+        width: 900,
+        height: 600,
+        on_screen: false,
+    }];
+    *backend.clipboard_text.lock().unwrap() = "initial-host-secret".to_string();
+
+    let mut cfg = test_config();
+    cfg.max_web_viewers = 2;
+    cfg.allow_input = true;
+    let reg = Arc::new(SessionRegistry::new(cfg, backend.clone()));
+    let logs = idis::web::LogBuffer::new();
+    let stop = Arc::new(AtomicBool::new(false));
+    let tls_rt = idis::web::tls::load_tls_from_pem_bytes(
+        TEST_CERT_PEM,
+        TEST_KEY_PEM,
+        "tailscale",
+        Some("demo-host.tail1234.ts.net".to_string()),
+    )
+    .expect("load test TLS cert");
+
+    let mut web = idis::web::start_web_server_with_options(
+        "127.0.0.1:0",
+        Some("adminpass123".to_string()),
+        Some("viewpass123".to_string()),
+        reg.clone(),
+        logs,
+        stop.clone(),
+        None,
+        Some(tls_rt),
+    )
+    .expect("start HTTPS web server");
+    let admin_addr = web.addr;
+    let viewer_addr = web.viewer_addr().expect("viewer HTTPS listener active");
+
+    // 1) Plain HTTP on HTTPS port must gracefully 301-redirect to https://
+    {
+        let mut raw = TcpStream::connect(admin_addr).expect("connect plain");
+        raw.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        raw.write_all(
+            format!("GET /admin HTTP/1.1\r\nHost: demo-host.tail1234.ts.net:{}\r\n\r\n", admin_addr.port())
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut resp = String::new();
+        let _ = raw.read_to_string(&mut resp);
+        assert!(resp.starts_with("HTTP/1.1 301"), "expected 301 redirect, got: {resp}");
+        assert!(
+            resp.contains(&format!("Location: https://demo-host.tail1234.ts.net:{}/admin", admin_addr.port())),
+            "expected https Location header, got: {resp}"
+        );
+    }
+
+    // Build rustls ClientConfig trusting TEST_CA_PEM
+    let mut root_store = rustls::RootCertStore::empty();
+    let mut rd = std::io::BufReader::new(std::io::Cursor::new(TEST_CA_PEM));
+    for cert in rustls_pemfile::certs(&mut rd) {
+        root_store.add(cert.unwrap()).unwrap();
+    }
+    let client_cfg = Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_no_client_auth(),
+    );
+
+    let https_req = |addr: SocketAddr, method: &str, path: &str, cookie: Option<&str>, body: Option<&str>| -> (u16, String, String) {
+        let tcp = TcpStream::connect(addr).expect("tcp connect");
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let sni = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let conn = rustls::ClientConnection::new(client_cfg.clone(), sni).unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, tcp);
+        let b = body.unwrap_or("");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost:{}\r\nOrigin: https://localhost:{}\r\nConnection: close\r\n",
+            addr.port(),
+            addr.port()
+        );
+        if let Some(c) = cookie {
+            req.push_str(&format!("Cookie: {c}\r\n"));
+        }
+        if !b.is_empty() {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(b);
+        tls.write_all(req.as_bytes()).unwrap();
+        tls.flush().unwrap();
+        let mut raw = Vec::new();
+        let _ = tls.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let (hdr, body_part) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let code: u16 = hdr
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        (code, hdr.to_string(), body_part.to_string())
+    };
+
+    // 2) HTTPS login sets `; Secure` cookie + `/api/admin/state` exposes TLS Tailscale metadata
+    let (code, hdr, _) = https_req(
+        admin_addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        Some(r#"{"token":"adminpass123"}"#),
+    );
+    assert_eq!(code, 200);
+    assert!(hdr.contains("; Secure"), "HTTPS Set-Cookie must include Secure attribute: {hdr}");
+    let admin_cookie = hdr
+        .lines()
+        .find_map(|l| l.strip_prefix("Set-Cookie: "))
+        .and_then(|v| v.split(';').next())
+        .unwrap()
+        .to_string();
+
+    let (code, _, st_body) = https_req(admin_addr, "GET", "/api/admin/state", Some(&admin_cookie), None);
+    assert_eq!(code, 200);
+    let st_json: serde_json::Value = serde_json::from_str(&st_body).unwrap();
+    assert_eq!(st_json["connection"]["tls_enabled"], true);
+    assert_eq!(st_json["connection"]["tls_mode"], "tailscale");
+    assert_eq!(st_json["connection"]["tls_dns_name"], "demo-host.tail1234.ts.net");
+    assert!(
+        st_json["connection"]["web_admin_urls"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("https://demo-host.tail1234.ts.net:"),
+        "primary admin URL must be Tailscale HTTPS: {}",
+        st_json["connection"]["web_admin_urls"]
+    );
+
+    // 3) POST /api/admin/windows/activate brings Stage Manager / off-screen window on_screen=true
+    let (code, _, act_body) = https_req(
+        admin_addr,
+        "POST",
+        "/api/admin/windows/activate",
+        Some(&admin_cookie),
+        Some(r#"{"window_id":505}"#),
+    );
+    assert_eq!(code, 200, "activate failed: {act_body}");
+    let act_json: serde_json::Value = serde_json::from_str(&act_body).unwrap();
+    assert_eq!(act_json["ok"], true);
+    assert_eq!(act_json["windows"][0]["on_screen"], true);
+    assert_eq!(*backend.activated_windows.lock().unwrap(), vec![505]);
+
+    // 4) Full-duplex WSS over TLS + 5-layer controller-only clipboard sync gate
+    let (code, vhdr, _) = https_req(
+        viewer_addr,
+        "POST",
+        "/api/view/login",
+        None,
+        Some(r#"{"token":"viewpass123"}"#),
+    );
+    assert_eq!(code, 200);
+    let viewer_cookie = vhdr
+        .lines()
+        .filter_map(|l| l.strip_prefix("Set-Cookie: "))
+        .filter_map(|v| v.split(';').next())
+        .collect::<Vec<_>>()
+        .join("; ");
+
+    let tcp = TcpStream::connect(viewer_addr).expect("connect wss");
+    tcp.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    tcp.set_write_timeout(Some(Duration::from_secs(4))).unwrap();
+    let sni = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let conn = rustls::ClientConnection::new(client_cfg.clone(), sni).unwrap();
+    let mut wss = rustls::StreamOwned::new(conn, tcp);
+    let ws_req = format!(
+        "GET /ws/stream HTTP/1.1\r\nHost: localhost:{}\r\nOrigin: https://localhost:{}\r\nCookie: {viewer_cookie}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        viewer_addr.port(),
+        viewer_addr.port()
+    );
+    wss.write_all(ws_req.as_bytes()).unwrap();
+    wss.flush().unwrap();
+    let mut upgrade_buf = Vec::new();
+    let mut b1 = [0u8; 1];
+    while !upgrade_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        wss.read_exact(&mut b1).unwrap();
+        upgrade_buf.push(b1[0]);
+    }
+    assert!(String::from_utf8_lossy(&upgrade_buf).starts_with("HTTP/1.1 101"));
+
+    let send_ws_text = |s: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>, txt: &str| {
+        let data = txt.as_bytes();
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut frame = Vec::with_capacity(data.len() + 14);
+        frame.push(0x81);
+        if data.len() < 126 {
+            frame.push(0x80 | (data.len() as u8));
+        } else {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, byte) in data.iter().enumerate() {
+            frame.push(byte ^ mask[i % 4]);
+        }
+        s.write_all(&frame).unwrap();
+        s.flush().unwrap();
+    };
+    let read_ws_json_of_type = |s: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>, want: &str| -> serde_json::Value {
+        for _ in 0..80 {
+            let mut h = [0u8; 2];
+            s.read_exact(&mut h).unwrap();
+            let opcode = h[0] & 0x0F;
+            let mut len = (h[1] & 0x7F) as usize;
+            if len == 126 {
+                let mut ext = [0u8; 2];
+                s.read_exact(&mut ext).unwrap();
+                len = u16::from_be_bytes(ext) as usize;
+            } else if len == 127 {
+                let mut ext = [0u8; 8];
+                s.read_exact(&mut ext).unwrap();
+                len = u64::from_be_bytes(ext) as usize;
+            }
+            let mut payload = vec![0u8; len];
+            if len > 0 {
+                s.read_exact(&mut payload).unwrap();
+            }
+            if opcode == 0x1 {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                    if v.get("type").and_then(|t| t.as_str()) == Some(want) {
+                        return v;
+                    }
+                }
+            }
+        }
+        panic!("did not receive WS JSON message of type {want}");
+    };
+
+    // 4a) Read-only viewer MUST be denied clipboard read & write
+    send_ws_text(&mut wss, r#"{"type":"clipboard_read"}"#);
+    let denied = read_ws_json_of_type(&mut wss, "clipboard_data");
+    assert_eq!(denied["ok"], false, "read-only viewer must not read host clipboard: {denied}");
+
+    // 4b) Grant active controller role -> clipboard write + read succeeds over WSS!
+    let vid = {
+        let (_, _, sbody) = https_req(admin_addr, "GET", "/api/admin/state", Some(&admin_cookie), None);
+        let sj: serde_json::Value = serde_json::from_str(&sbody).unwrap();
+        sj["web_viewers"][0]["id"].as_u64().expect("viewer id present")
+    };
+    let (code, _, _) = https_req(
+        admin_addr,
+        "POST",
+        "/api/admin/viewers/control",
+        Some(&admin_cookie),
+        Some(&format!(r#"{{"id":{vid},"grant":true}}"#)),
+    );
+    assert_eq!(code, 200);
+
+    send_ws_text(&mut wss, r#"{"type":"clipboard_write","text":"hello-controller-sync"}"#);
+    let ack = read_ws_json_of_type(&mut wss, "clipboard_ack");
+    assert_eq!(ack["ok"], true, "active controller clipboard_write failed: {ack}");
+    assert_eq!(*backend.clipboard_text.lock().unwrap(), "hello-controller-sync");
+
+    send_ws_text(&mut wss, r#"{"type":"clipboard_read"}"#);
+    let got = read_ws_json_of_type(&mut wss, "clipboard_data");
+    assert_eq!(got["ok"], true);
+    assert_eq!(got["text"], "hello-controller-sync");
+
+    // 4c) Host screen lock MUST immediately block controller clipboard read!
+    backend.screen_locked.store(true, Ordering::SeqCst);
+    reg.refresh_host_lock_state_now(true);
+    reg.set_lock_delay_secs(0);
+    reg.tick_host_lock_policy();
+    send_ws_text(&mut wss, r#"{"type":"clipboard_read"}"#);
+    let locked_resp = read_ws_json_of_type(&mut wss, "clipboard_data");
+    assert_eq!(locked_resp["ok"], false, "locked host must block clipboard read: {locked_resp}");
+
+    drop(wss);
+    web.stop();
 }

@@ -18,7 +18,7 @@ import { WebScreenCard } from './cards/WebScreenCard';
 import { WindowShareCard } from './cards/WindowShareCard';
 import { ToastProvider, useToast } from './components/Toast';
 import type { AdminState, AuthStatus } from './types';
-import { closeDirectPip } from './utils/directPip';
+import { closeDirectPip, useDirectPipState } from './utils/directPip';
 import { fmtUptime, openScreenPreviewPopup } from './utils/format';
 
 type WorkspaceTab = 'overview' | 'screens' | 'display' | 'system';
@@ -38,6 +38,8 @@ function parseInitialTab(): WorkspaceTab {
 
 function AdminAppInner() {
   const showToast = useToast();
+  const pip = useDirectPipState();
+  const hasGlobalPip = !!(pip.activeScreenId || pip.busyScreenId || pip.readyScreenId);
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [authError, setAuthError] = useState<string>('');
   const [state, setState] = useState<AdminState | null>(null);
@@ -227,6 +229,19 @@ function AdminAppInner() {
           <span class="badge info" id="hdrVersion">
             {state ? `v${state.host.version}` : 'Web 控制端'}
           </span>
+          {state?.connection?.tls_enabled && (
+            <span
+              class="badge ok"
+              id="hdrTlsBadge"
+              title={
+                state.connection.tls_mode === 'tailscale'
+                  ? `已启用 Tailscale 自动 HTTPS 证书${state.connection.tls_dns_name ? ` (${state.connection.tls_dns_name})` : ''}：支持 WakeLock 防熄屏、独立 Document PiP 与剪贴板 API`
+                  : '已启用 HTTPS / WSS 加密传输：支持 WakeLock 防熄屏、独立 Document PiP 与剪贴板 API'
+              }
+            >
+              {state.connection.tls_mode === 'tailscale' ? 'HTTPS · Tailscale' : 'HTTPS · TLS'}
+            </span>
+          )}
           {serviceMode && (
             <span class="badge ok" id="hdrServiceBadge" title="Windows 系统服务模式：支持锁屏界面观看与远程解锁">
               系统服务 · 锁屏解锁
@@ -298,6 +313,20 @@ function AdminAppInner() {
                 </span>
               </div>
               <div class="row" style={{ gap: '6px' }}>
+                {hasGlobalPip && (
+                  <button
+                    type="button"
+                    id="btnGlobalClosePip"
+                    class="pip-on"
+                    style={{ padding: '4px 10px', fontSize: '12px', fontWeight: 600 }}
+                    title={`立即关闭当前画中画${pip.label ? `（${pip.label}）` : ''}并停止推流`}
+                    onClick={() => {
+                      void closeDirectPip().then(() => showToast('画中画已关闭', 'info'));
+                    }}
+                  >
+                    {pip.busyScreenId && !pip.activeScreenId ? '✕ 取消画中画' : '✕ 关闭画中画'}
+                  </button>
+                )}
                 <button
                   type="button"
                   id="quickToggleInputBtn"

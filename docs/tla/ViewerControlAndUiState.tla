@@ -2,20 +2,27 @@
 (*
   Formal TLA+ model of the Web Viewer (`src/web/viewer.html`) remote-control vs.
   page-zoom/pan mutual exclusion state machine, single-window view-only guard,
-  mobile keyboard dock / fullscreen HUD non-overlap layout, and Escape key
-  behavior consistency.
+  mobile keyboard dock / fullscreen HUD non-overlap layout, Escape key behavior
+  consistency, 5-layer controller-only clipboard sync security gate, and
+  unconditional PiP close reachability.
 
   Code correspondence:
     - `src/web/viewer.html`:
-        `isRemoteControlActive()`, `syncControlUiState()`, `resetViewZoom()`,
+        `isRemoteControlActive()`, `updateControlUi()`, `resetViewZoom()`,
         `setMobileKbdDockPos()`, `applyFsHudDockAvoidance()`,
+        `toggleClipboardDock()`, `closeClipboardDock()`,
         `keydown` Escape handling, `pointerdown` / `wheel` / pinch guards
     - `src/session/web_screen.rs`:
-        Single-window sharing forces view-only (`can_control = false`)
+        Single-window sharing forces view-only (`can_control = false`);
+        `assert_web_viewer_clipboard_allowed()` enforces the 5-layer gate
+    - `web-ui/src/player/directPipController.mjs` & `web-ui/src/App.tsx`:
+        Unconditional close + persistent global `#btnGlobalClosePip`
     - `AGENTS.md` §1 (Mobile Viewer Soft Keyboard & Control/Page-Gesture Mutual Exclusion)
 
   Guards Invariants: UX-1 (Control/Zoom Mutual Exclusion), UX-2 (Single-Window View-Only),
-                     UX-3 (Mobile Keyboard Dock / HUD Non-Overlap), UX-4 (Honest Esc Behavior).
+                     UX-3 (Mobile Keyboard Dock / HUD Non-Overlap), UX-4 (Honest Esc Behavior),
+                     UX-5 (Clipboard Strictly Controller-Only & Unlocked),
+                     UX-6 (PiP Close Always Reachable).
 *)
 
 EXTENDS Naturals
@@ -25,6 +32,8 @@ DockPositions == {"bottom", "top"}
 
 VARIABLES
     host_allow_input,       \* Global host allow_input setting
+    host_locked,            \* Host screen lock state
+    is_preview_only,        \* Ephemeral local preview popup (always read-only)
     server_can_control,     \* This viewer session currently holds control permission
     pinned_controller,      \* Trusted device pinned auto-control flag
     local_control_paused,   \* User clicked "缩放浏览" to temporarily pause control
@@ -34,22 +43,36 @@ VARIABLES
     kbd_dock_open,          \* #mobileKbdDock visible
     kbd_dock_pos,           \* "bottom" | "top"
     hud_anchor,             \* Fullscreen #fsHud anchor ("top" | "bottom")
-    esc_hint_shown          \* Whether #fsBtnExit displays "(Esc)" shortcut hint
+    esc_hint_shown,         \* Whether #fsBtnExit displays "(Esc)" shortcut hint
+    clipboard_dock_open,    \* #clipboardDock visible
+    clipboard_sync_allowed, \* Whether backend 5-layer gate currently permits clipboard read/write
+    pip_active,             \* Admin/Viewer PiP active or starting
+    pip_close_btn_visible   \* Persistent close control (#btnGlobalClosePip / exit button) visible
 
 vars == <<
-    host_allow_input, server_can_control, pinned_controller, local_control_paused,
-    is_single_window, zoom_scale, pan_offset,
-    kbd_dock_open, kbd_dock_pos, hud_anchor, esc_hint_shown
+    host_allow_input, host_locked, is_preview_only, server_can_control,
+    pinned_controller, local_control_paused, is_single_window,
+    zoom_scale, pan_offset,
+    kbd_dock_open, kbd_dock_pos, hud_anchor, esc_hint_shown,
+    clipboard_dock_open, clipboard_sync_allowed, pip_active, pip_close_btn_visible
 >>
 
-IsRemoteControlActive(allow_in, can_ctrl, paused, single_win) ==
-    allow_in /\ can_ctrl /\ ~paused /\ ~single_win
+IsRemoteControlActive(allow_in, locked, preview, can_ctrl, paused, single_win) ==
+    allow_in /\ ~locked /\ ~preview /\ can_ctrl /\ ~paused /\ ~single_win
+
+IsClipboardGateOpen(allow_in, locked, preview, can_ctrl, single_win) ==
+    allow_in /\ ~locked /\ ~preview /\ can_ctrl /\ ~single_win
 
 CurrentControlActive ==
-    IsRemoteControlActive(host_allow_input, server_can_control, local_control_paused, is_single_window)
+    IsRemoteControlActive(
+        host_allow_input, host_locked, is_preview_only,
+        server_can_control, local_control_paused, is_single_window
+    )
 
 TypeOK ==
     /\ host_allow_input \in BOOLEAN
+    /\ host_locked \in BOOLEAN
+    /\ is_preview_only \in BOOLEAN
     /\ server_can_control \in BOOLEAN
     /\ pinned_controller \in BOOLEAN
     /\ local_control_paused \in BOOLEAN
@@ -60,9 +83,15 @@ TypeOK ==
     /\ kbd_dock_pos \in DockPositions
     /\ hud_anchor \in DockPositions
     /\ esc_hint_shown \in BOOLEAN
+    /\ clipboard_dock_open \in BOOLEAN
+    /\ clipboard_sync_allowed \in BOOLEAN
+    /\ pip_active \in BOOLEAN
+    /\ pip_close_btn_visible \in BOOLEAN
 
 Init ==
     /\ host_allow_input = FALSE
+    /\ host_locked = FALSE
+    /\ is_preview_only \in BOOLEAN
     /\ server_can_control = FALSE
     /\ pinned_controller \in BOOLEAN
     /\ local_control_paused = FALSE
@@ -73,107 +102,170 @@ Init ==
     /\ kbd_dock_pos = "bottom"
     /\ hud_anchor = "top"
     /\ esc_hint_shown = TRUE
+    /\ clipboard_dock_open = FALSE
+    /\ clipboard_sync_allowed = FALSE
+    /\ pip_active = FALSE
+    /\ pip_close_btn_visible = FALSE
 
-\* Helper: synchronize derived zoom reset & Escape hint whenever control activation changes.
-SyncControlSideEffects(next_allow, next_can, next_paused, next_single) ==
-    LET next_active == IsRemoteControlActive(next_allow, next_can, next_paused, next_single) IN
+\* Helper: synchronize derived zoom reset, Escape hint, and clipboard dock/gate whenever control changes.
+SyncControlSideEffects(next_allow, next_locked, next_preview, next_can, next_paused, next_single) ==
+    LET next_active == IsRemoteControlActive(next_allow, next_locked, next_preview, next_can, next_paused, next_single)
+        next_clip_gate == IsClipboardGateOpen(next_allow, next_locked, next_preview, next_can, next_single)
+    IN
     /\ IF next_active THEN
            /\ zoom_scale' = 100
            /\ pan_offset' = 0
        ELSE
            /\ UNCHANGED <<zoom_scale, pan_offset>>
     /\ esc_hint_shown' = ~next_active
+    /\ clipboard_sync_allowed' = next_clip_gate
+    /\ IF ~next_active THEN
+           clipboard_dock_open' = FALSE
+       ELSE
+           UNCHANGED clipboard_dock_open
 
 \* 1. Host toggles global allow_input.
 ToggleHostAllowInput ==
     /\ LET next_allow == ~host_allow_input IN
        /\ host_allow_input' = next_allow
-       /\ SyncControlSideEffects(next_allow, server_can_control, local_control_paused, is_single_window)
-    /\ UNCHANGED <<server_can_control, pinned_controller, local_control_paused,
+       /\ SyncControlSideEffects(next_allow, host_locked, is_preview_only, server_can_control, local_control_paused, is_single_window)
+    /\ UNCHANGED <<host_locked, is_preview_only, server_can_control, pinned_controller, local_control_paused,
+                   is_single_window, kbd_dock_open, kbd_dock_pos, hud_anchor, pip_active, pip_close_btn_visible>>
+
+\* 2. Host locks or unlocks screen (lock immediately shuts down clipboard sync & closes PiP).
+ToggleHostLock ==
+    /\ LET next_locked == ~host_locked IN
+       /\ host_locked' = next_locked
+       /\ SyncControlSideEffects(host_allow_input, next_locked, is_preview_only, server_can_control, local_control_paused, is_single_window)
+       /\ IF next_locked THEN
+              /\ pip_active' = FALSE
+              /\ pip_close_btn_visible' = FALSE
+          ELSE
+              /\ UNCHANGED <<pip_active, pip_close_btn_visible>>
+    /\ UNCHANGED <<host_allow_input, is_preview_only, server_can_control, pinned_controller, local_control_paused,
                    is_single_window, kbd_dock_open, kbd_dock_pos, hud_anchor>>
 
-\* 2. Admin grants remote control (rejected when viewing a single window).
+\* 3. Admin grants remote control (rejected when viewing a single window or preview-only).
 GrantServerControl ==
     /\ ~is_single_window
+    /\ ~is_preview_only
     /\ ~server_can_control
     /\ server_can_control' = TRUE
     /\ local_control_paused' = FALSE
-    /\ SyncControlSideEffects(host_allow_input, TRUE, FALSE, is_single_window)
-    /\ UNCHANGED <<host_allow_input, pinned_controller, is_single_window,
-                   kbd_dock_open, kbd_dock_pos, hud_anchor>>
+    /\ SyncControlSideEffects(host_allow_input, host_locked, is_preview_only, TRUE, FALSE, is_single_window)
+    /\ UNCHANGED <<host_allow_input, host_locked, is_preview_only, pinned_controller, is_single_window,
+                   kbd_dock_open, kbd_dock_pos, hud_anchor, pip_active, pip_close_btn_visible>>
 
-\* 3. Admin or viewer revokes control.
+\* 4. Admin or viewer revokes control.
 RevokeServerControl ==
     /\ server_can_control
     /\ server_can_control' = FALSE
     /\ local_control_paused' = FALSE
-    /\ SyncControlSideEffects(host_allow_input, FALSE, FALSE, is_single_window)
-    /\ UNCHANGED <<host_allow_input, pinned_controller, is_single_window,
-                   kbd_dock_open, kbd_dock_pos, hud_anchor>>
+    /\ SyncControlSideEffects(host_allow_input, host_locked, is_preview_only, FALSE, FALSE, is_single_window)
+    /\ UNCHANGED <<host_allow_input, host_locked, is_preview_only, pinned_controller, is_single_window,
+                   kbd_dock_open, kbd_dock_pos, hud_anchor, pip_active, pip_close_btn_visible>>
 
-\* 4. Viewer switches segmented mode switch ("缩放浏览" <-> "远程控屏").
+\* 5. Viewer switches segmented mode switch ("缩放浏览" <-> "远程控屏").
 ViewerToggleModeSwitch ==
     /\ host_allow_input
+    /\ ~host_locked
+    /\ ~is_preview_only
     /\ ~is_single_window
     /\ IF pinned_controller THEN
-           \* Pinned controller toggles server_can_control directly via WS.
            LET next_can == ~server_can_control IN
            /\ server_can_control' = next_can
            /\ local_control_paused' = FALSE
-           /\ SyncControlSideEffects(host_allow_input, next_can, FALSE, is_single_window)
+           /\ SyncControlSideEffects(host_allow_input, host_locked, is_preview_only, next_can, FALSE, is_single_window)
        ELSE
-           \* Temporary controller toggles local pause without losing server grant.
            /\ server_can_control
            /\ LET next_paused == ~local_control_paused IN
               /\ local_control_paused' = next_paused
               /\ server_can_control' = server_can_control
-              /\ SyncControlSideEffects(host_allow_input, server_can_control, next_paused, is_single_window)
-    /\ UNCHANGED <<host_allow_input, pinned_controller, is_single_window,
-                   kbd_dock_open, kbd_dock_pos, hud_anchor>>
+              /\ SyncControlSideEffects(host_allow_input, host_locked, is_preview_only, server_can_control, next_paused, is_single_window)
+    /\ UNCHANGED <<host_allow_input, host_locked, is_preview_only, pinned_controller, is_single_window,
+                   kbd_dock_open, kbd_dock_pos, hud_anchor, pip_active, pip_close_btn_visible>>
 
-\* 5. Admin pushes a single window to this viewer: forces view-only & revokes control.
+\* 6. Admin pushes a single window to this viewer: forces view-only & revokes control & closes clipboard.
 SwitchToSingleWindow ==
     /\ ~is_single_window
     /\ is_single_window' = TRUE
     /\ server_can_control' = FALSE
     /\ local_control_paused' = FALSE
-    /\ SyncControlSideEffects(host_allow_input, FALSE, FALSE, TRUE)
-    /\ UNCHANGED <<host_allow_input, pinned_controller, kbd_dock_open, kbd_dock_pos, hud_anchor>>
+    /\ SyncControlSideEffects(host_allow_input, host_locked, is_preview_only, FALSE, FALSE, TRUE)
+    /\ UNCHANGED <<host_allow_input, host_locked, is_preview_only, pinned_controller,
+                   kbd_dock_open, kbd_dock_pos, hud_anchor, pip_active, pip_close_btn_visible>>
 
-\* 6. Admin restores viewer from single window back to display screen.
+\* 7. Admin restores viewer from single window back to display screen.
 SwitchToDisplayScreen ==
     /\ is_single_window
     /\ is_single_window' = FALSE
-    /\ SyncControlSideEffects(host_allow_input, server_can_control, local_control_paused, FALSE)
-    /\ UNCHANGED <<host_allow_input, server_can_control, pinned_controller, local_control_paused,
-                   kbd_dock_open, kbd_dock_pos, hud_anchor>>
+    /\ SyncControlSideEffects(host_allow_input, host_locked, is_preview_only, server_can_control, local_control_paused, FALSE)
+    /\ UNCHANGED <<host_allow_input, host_locked, is_preview_only, server_can_control, pinned_controller,
+                   local_control_paused, kbd_dock_open, kbd_dock_pos, hud_anchor, pip_active, pip_close_btn_visible>>
 
-\* 7. Page zoom / pan gesture (strictly gated on ~CurrentControlActive).
+\* 8. Page zoom / pan gesture (strictly gated on ~CurrentControlActive).
 UserZoomOrPan ==
     /\ ~CurrentControlActive
     /\ zoom_scale' \in ZoomLevels
     /\ pan_offset' = IF zoom_scale' = 100 THEN 0 ELSE 1
-    /\ UNCHANGED <<host_allow_input, server_can_control, pinned_controller, local_control_paused,
-                   is_single_window, kbd_dock_open, kbd_dock_pos, hud_anchor, esc_hint_shown>>
+    /\ UNCHANGED <<host_allow_input, host_locked, is_preview_only, server_can_control, pinned_controller,
+                   local_control_paused, is_single_window, kbd_dock_open, kbd_dock_pos, hud_anchor,
+                   esc_hint_shown, clipboard_dock_open, clipboard_sync_allowed, pip_active, pip_close_btn_visible>>
 
-\* 8. Mobile keyboard dock open/close and top/bottom reposition with automatic HUD avoidance.
+\* 9. Mobile keyboard dock open/close and top/bottom reposition with automatic HUD avoidance.
 ToggleKbdDock ==
     /\ LET next_open == ~kbd_dock_open IN
        /\ kbd_dock_open' = next_open
        /\ hud_anchor' = IF next_open /\ kbd_dock_pos = "top" THEN "bottom" ELSE "top"
-    /\ UNCHANGED <<host_allow_input, server_can_control, pinned_controller, local_control_paused,
-                   is_single_window, zoom_scale, pan_offset, kbd_dock_pos, esc_hint_shown>>
+    /\ UNCHANGED <<host_allow_input, host_locked, is_preview_only, server_can_control, pinned_controller,
+                   local_control_paused, is_single_window, zoom_scale, pan_offset, kbd_dock_pos,
+                   esc_hint_shown, clipboard_dock_open, clipboard_sync_allowed, pip_active, pip_close_btn_visible>>
 
 MoveKbdDock ==
     /\ kbd_dock_open
     /\ LET next_pos == IF kbd_dock_pos = "bottom" THEN "top" ELSE "bottom" IN
        /\ kbd_dock_pos' = next_pos
        /\ hud_anchor' = IF next_pos = "top" THEN "bottom" ELSE "top"
-    /\ UNCHANGED <<host_allow_input, server_can_control, pinned_controller, local_control_paused,
-                   is_single_window, zoom_scale, pan_offset, kbd_dock_open, esc_hint_shown>>
+    /\ UNCHANGED <<host_allow_input, host_locked, is_preview_only, server_can_control, pinned_controller,
+                   local_control_paused, is_single_window, zoom_scale, pan_offset, kbd_dock_open,
+                   esc_hint_shown, clipboard_dock_open, clipboard_sync_allowed, pip_active, pip_close_btn_visible>>
+
+\* 10. Controller-only explicit clipboard dock toggle.
+ToggleClipboardDock ==
+    /\ IF clipboard_dock_open THEN
+           clipboard_dock_open' = FALSE
+       ELSE
+           /\ CurrentControlActive
+           /\ clipboard_sync_allowed
+           /\ clipboard_dock_open' = TRUE
+    /\ UNCHANGED <<host_allow_input, host_locked, is_preview_only, server_can_control, pinned_controller,
+                   local_control_paused, is_single_window, zoom_scale, pan_offset,
+                   kbd_dock_open, kbd_dock_pos, hud_anchor, esc_hint_shown,
+                   clipboard_sync_allowed, pip_active, pip_close_btn_visible>>
+
+\* 11. PiP start/open & unconditional close (global top-bar close button always visible while active).
+OpenPip ==
+    /\ ~host_locked
+    /\ ~pip_active
+    /\ pip_active' = TRUE
+    /\ pip_close_btn_visible' = TRUE
+    /\ UNCHANGED <<host_allow_input, host_locked, is_preview_only, server_can_control, pinned_controller,
+                   local_control_paused, is_single_window, zoom_scale, pan_offset,
+                   kbd_dock_open, kbd_dock_pos, hud_anchor, esc_hint_shown,
+                   clipboard_dock_open, clipboard_sync_allowed>>
+
+ClosePipUnconditional ==
+    /\ pip_active
+    /\ pip_active' = FALSE
+    /\ pip_close_btn_visible' = FALSE
+    /\ UNCHANGED <<host_allow_input, host_locked, is_preview_only, server_can_control, pinned_controller,
+                   local_control_paused, is_single_window, zoom_scale, pan_offset,
+                   kbd_dock_open, kbd_dock_pos, hud_anchor, esc_hint_shown,
+                   clipboard_dock_open, clipboard_sync_allowed>>
 
 Next ==
     \/ ToggleHostAllowInput
+    \/ ToggleHostLock
     \/ GrantServerControl
     \/ RevokeServerControl
     \/ ViewerToggleModeSwitch
@@ -182,6 +274,9 @@ Next ==
     \/ UserZoomOrPan
     \/ ToggleKbdDock
     \/ MoveKbdDock
+    \/ ToggleClipboardDock
+    \/ OpenPip
+    \/ ClosePipUnconditional
 
 Spec == Init /\ [][Next]_vars
 
@@ -204,5 +299,17 @@ HudAndKbdDockNeverOverlap ==
 \* fullscreen locally (never misleadingly shown when remote control forwards Escape to the host).
 EscHintMatchesLocalExitBehavior ==
     esc_hint_shown <=> ~CurrentControlActive
+
+\* UX-5: Clipboard sync UI and backend gate are STRICTLY limited to the unlocked active remote controller
+\* (never permitted for read-only viewers, single-window viewers, preview popups, or locked hosts).
+ClipboardStrictlyControllerOnly ==
+    /\ (clipboard_dock_open => (CurrentControlActive /\ clipboard_sync_allowed))
+    /\ (clipboard_sync_allowed => (host_allow_input /\ ~host_locked /\ ~is_preview_only /\ server_can_control /\ ~is_single_window))
+
+\* UX-6: Whenever PiP is active/starting, a persistent close control is ALWAYS visible,
+\* and host lock guarantees PiP is closed.
+PipCloseAlwaysReachable ==
+    /\ (pip_active => pip_close_btn_visible)
+    /\ (host_locked => ~pip_active)
 
 =============================================================================

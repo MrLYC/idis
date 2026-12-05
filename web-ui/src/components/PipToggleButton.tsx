@@ -51,22 +51,25 @@ export function PipToggleButton({
     );
   }
 
-  const label = busy ? '启动中…' : active ? '关闭画中画' : ready ? '弹出画中画' : '画中画';
-  const tip = active
-    ? '关闭系统画中画浮窗（关闭后自动停止推流）'
-    : ready
-      ? '画面已就绪，点击弹出系统画中画浮窗'
-      : '弹出系统置顶画中画浮窗：仅画面、只读观看，关闭浮窗即自动停止推流';
+  const label = busy ? '取消启动…' : active ? '关闭画中画' : ready ? '弹出画中画' : '画中画';
+  const tip = busy
+    ? '画中画正在连接首帧，点击可立即取消'
+    : active
+      ? '关闭系统画中画浮窗（关闭后自动停止推流）'
+      : ready
+        ? '画面已就绪，点击弹出系统画中画浮窗'
+        : '弹出系统置顶画中画浮窗：仅画面、只读观看，关闭浮窗即自动停止推流';
 
   const baseCls = variant === 'secondary' ? '' : 'primary';
   return (
     <button
       type="button"
       id={id}
-      class={active ? 'pip-on' : ready ? `${baseCls || 'primary'} pip-ready`.trim() : baseCls || undefined}
+      class={active || busy ? 'pip-on' : ready ? `${baseCls || 'primary'} pip-ready`.trim() : baseCls || undefined}
       style={style}
       aria-pressed={active ? 'true' : 'false'}
-      disabled={disabled || (anyBusy && !busy) || busy}
+      aria-busy={busy ? 'true' : undefined}
+      disabled={(disabled && !active && !busy) || (anyBusy && !busy && !active)}
       title={tip}
       onClick={() => {
         // Must stay synchronous up to toggleDirectScreenPip(): the ready-state branch calls

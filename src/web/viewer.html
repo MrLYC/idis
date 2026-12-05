@@ -264,6 +264,17 @@
     -webkit-overflow-scrolling: touch;
   }
   .mobile-kbd-keys button { padding: 5px 9px; font-size: 12px; white-space: nowrap; flex: 0 0 auto; }
+  .clipboard-dock {
+    position: absolute; right: 12px; top: 52px; z-index: 44; width: min(360px, calc(100vw - 24px));
+    background: rgba(22, 27, 34, .96); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px; box-shadow: 0 12px 32px rgba(0,0,0,.55); display: flex; flex-direction: column; gap: 8px;
+    backdrop-filter: blur(8px);
+  }
+  .clipboard-dock.hidden { display: none !important; }
+  .clipboard-dock textarea {
+    width: 100%; min-height: 84px; max-height: 180px; resize: vertical; font-family: inherit; font-size: 12px;
+    background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px;
+  }
   body.page-fullscreen, body.popup-mode { overflow: hidden; overscroll-behavior: none; background: #000; }
   body.page-fullscreen header, body.popup-mode header { display: none !important; }
   body.page-fullscreen main, body.popup-mode main { max-width: none; margin: 0; padding: 0; }
@@ -407,6 +418,7 @@
           <button class="hidden" id="btnToggleControlPause" onclick="toggleRemoteControlActive()">暂停控制</button>
           <span class="row hidden" id="controlQuickKeys" style="gap:4px">
             <button type="button" class="primary" id="btnMobileKeyboard" onclick="toggleMobileKeyboard()" title="呼出移动端软键盘与常用功能键">⌨️ 键盘</button>
+            <button type="button" id="btnClipboardSync" onclick="toggleClipboardDock()" title="主控专属剪贴板同步（手动读取或写入主机纯文本剪贴板）">📋 剪贴板</button>
             <button type="button" onclick="sendQuickKeySpecial(0x35)" title="发送 Esc">Esc</button>
             <button type="button" onclick="sendQuickKeySpecial(0x30)" title="发送 Tab">Tab</button>
             <button type="button" onclick="sendQuickKeySpecial(0x33)" title="发送退格">⌫</button>
@@ -443,6 +455,7 @@
           <span id="fsStreamMeta" style="color:var(--muted);font-size:12px"></span>
           <button class="hidden" id="fsBtnToggleControl" onclick="toggleRemoteControlActive()">控制权</button>
           <button class="primary hidden" id="fsBtnMobileKeyboard" onclick="toggleMobileKeyboard()" title="呼出软键盘">⌨️ 键盘</button>
+          <button class="hidden" id="fsBtnClipboardSync" onclick="toggleClipboardDock()" title="主控专属剪贴板同步">📋 剪贴板</button>
           <span class="zoom-group" id="fsZoomGroup">
             <button aria-label="缩小" onclick="stepViewZoom(-0.25)">−</button>
             <button id="fsBtnZoomReset" aria-label="重置缩放" onclick="resetViewZoom()">100%</button>
@@ -454,6 +467,18 @@
           <button class="primary" id="fsBtnFullscreen" aria-pressed="true" onclick="togglePageFullscreen()">退出全屏 (Esc)</button>
         </div>
         <button type="button" class="fs-hud-pull" id="fsHudPull" onclick="event.stopPropagation(); wakeFsHud(true)" onpointerdown="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation(); wakeFsHud(true)" title="展开顶部控制条">⋯ 控制栏</button>
+        <div class="clipboard-dock hidden" id="clipboardDock" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()" onpointerdown="event.stopPropagation()" onpointermove="event.stopPropagation()" onpointerup="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()" onkeydown="event.stopPropagation()" onkeyup="event.stopPropagation()">
+          <div class="row" style="justify-content:space-between;align-items:center">
+            <strong style="font-size:13px">主控剪贴板同步</strong>
+            <button type="button" onclick="closeClipboardDock()">关闭</button>
+          </div>
+          <textarea id="clipboardTextArea" placeholder="在此粘贴文本后点击「写入主机」，或点「读取主机」拉取主机剪贴板（仅纯文本，上限 64 KiB）"></textarea>
+          <div class="row" style="gap:6px;flex-wrap:wrap">
+            <button type="button" class="primary" id="btnClipboardPull" onclick="pullHostClipboard()">读取主机</button>
+            <button type="button" class="ok" id="btnClipboardPush" onclick="pushHostClipboard()">写入主机</button>
+            <button type="button" id="btnClipboardCopyLocal" onclick="copyClipboardBoxToLocal()">复制本机</button>
+          </div>
+        </div>
         <div class="mobile-kbd-dock hidden" id="mobileKbdDock" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()" onpointerdown="event.stopPropagation()" onpointermove="event.stopPropagation()" onpointerup="event.stopPropagation()" onpointercancel="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()" ontouchmove="event.stopPropagation()" ontouchend="event.stopPropagation()" ontouchcancel="event.stopPropagation()">
           <div class="mobile-kbd-head">
             <div class="mobile-kbd-drag" id="mobileKbdDragHandle" title="上下拖动软键盘位置">⋮⋮ 拖动移动软键盘</div>
@@ -1011,11 +1036,12 @@ function tryRecoverMediaSource(reason) {
 }
 
 function exitVideoPipSafe(video) {
-  if (!video || !isVideoPipActive()) return;
+  if (!isVideoPipActive()) return;
   try {
-    if (document.pictureInPictureElement === video && typeof document.exitPictureInPicture === 'function') {
+    if (document.pictureInPictureElement && typeof document.exitPictureInPicture === 'function') {
       document.exitPictureInPicture().catch(() => {});
-    } else if (video.webkitPresentationMode === 'picture-in-picture' && typeof video.webkitSetPresentationMode === 'function') {
+    }
+    if (video && video.webkitPresentationMode === 'picture-in-picture' && typeof video.webkitSetPresentationMode === 'function') {
       video.webkitSetPresentationMode('inline');
     }
   } catch (_) {}
@@ -1233,15 +1259,26 @@ function trimAndChaseLive(video) {
   if (!sourceBuffer || sourceBuffer.updating) return;
   if (video.buffered.length > 0) {
     const start = video.buffered.start(0);
-    const end = video.buffered.end(video.buffered.length - 1);
+    const lastIdx = video.buffered.length - 1;
+    const lastRangeStart = video.buffered.start(lastIdx);
+    const end = video.buffered.end(lastIdx);
     const lag = end - video.currentTime;
     const forceSeek = pendingSeekAfterReset;
     if (forceSeek) pendingSeekAfterReset = false;
     // 4-stage smooth live catch-up: use gentle playbackRate ramps up to 1.0s so mobile/Android
-    // MediaCodec never stutters on hard seeks mid-GOP; hard-seek only on >1.0s drift, underrun, or soft-reset.
-    if (forceSeek || video.currentTime < start || video.currentTime > end + 0.3 || lag > 1.0) {
+    // MediaCodec never stutters on hard seeks mid-GOP; hard-seek immediately across multi-range
+    // gaps (currentTime < lastRangeStart), static-screen clock runaway (> end + 0.12), >1.0s lag, or soft-reset.
+    if (!forceSeek && ((video.buffered.length > 1 && video.currentTime < lastRangeStart) || video.currentTime > end + 0.5)) {
+      reportViewerFault('mse_stall', {
+        ranges: video.buffered.length,
+        ct: Number(video.currentTime.toFixed(2)),
+        range_start: Number(lastRangeStart.toFixed(2)),
+        end: Number(end.toFixed(2)),
+      });
+    }
+    if (forceSeek || video.currentTime < lastRangeStart || video.currentTime > end + 0.12 || lag > 1.0) {
       video.playbackRate = 1.0;
-      video.currentTime = Math.max(start, end - 0.05);
+      video.currentTime = Math.max(lastRangeStart, end - 0.05);
       if (lag > 1.0) requestStreamIdr();
     } else if (lag > 0.45) {
       if (video.playbackRate !== 1.25) video.playbackRate = 1.25;
@@ -1255,9 +1292,14 @@ function trimAndChaseLive(video) {
     if (video.paused && !isViewerHidden() && !pipUserPaused) {
       video.play().catch(() => {});
     }
-    // Evict old history only up to the latest safely-buffered IDR boundary so 2s and 8s GOP IPPP
-    // streams never orphan active P-frames and trigger Chrome/Android re-decode stalls.
-    if (end - start > 9.5 && video.currentTime - start > 3.0) {
+    // Evict dead pre-gap ranges first; otherwise evict old history only up to the latest safely-buffered
+    // IDR boundary so 2s and 8s GOP IPPP streams never orphan active P-frames.
+    if (lastRangeStart > start + 0.5 && video.currentTime >= lastRangeStart) {
+      const gapEvictEnd = Math.min(lastRangeStart - 0.05, video.currentTime - 0.05);
+      if (gapEvictEnd > start + 0.1) {
+        try { sourceBuffer.remove(start, gapEvictEnd); } catch (_) {}
+      }
+    } else if (end - start > 9.5 && video.currentTime - start > 3.0) {
       const idrGuard = (lastIdrBufferedTime > start + 0.1 && lastIdrBufferedTime <= video.currentTime)
         ? (lastIdrBufferedTime - 0.05)
         : (video.currentTime - 1.2);
@@ -1924,6 +1966,8 @@ function startStream() {
           sendWsJson({ type: 'viewer_visibility', visible: false });
         }
       }, 3000);
+    } else {
+      void requestViewerWakeLock();
     }
     if (wsWatchdogTimer) clearInterval(wsWatchdogTimer);
     wsWatchdogTimer = setInterval(() => {
@@ -2027,6 +2071,36 @@ function startStream() {
             }
           }
           updateControlUi();
+          return;
+        }
+        if (meta.type === 'clipboard_data') {
+          if (meta.ok) {
+            const txt = String(meta.text || '');
+            const area = document.getElementById('clipboardTextArea');
+            if (area) area.value = txt;
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function' && window.isSecureContext) {
+              navigator.clipboard.writeText(txt)
+                .then(() => showToast('已读取主机剪贴板并复制到本机', 'ok'))
+                .catch(() => showToast('已读取主机剪贴板，请点「复制本机」', 'info'));
+            } else {
+              showToast('已读取主机剪贴板，请点「复制本机」', 'info');
+            }
+          } else {
+            showToast(meta.error || '读取主机剪贴板失败', 'warn');
+          }
+          return;
+        }
+        if (meta.type === 'clipboard_ack') {
+          if (meta.ok) {
+            showToast('已写入主机剪贴板', 'ok');
+          } else {
+            showToast(meta.error || '写入主机剪贴板失败', 'warn');
+          }
+          return;
+        }
+        if (meta.type === 'capture_hint' && meta.message) {
+          setStreamStatus(String(meta.message), 'warn');
+          showToast(String(meta.message), 'warn');
           return;
         }
         if (meta.type === 'host_lock') {
@@ -2145,6 +2219,7 @@ function startStream() {
 
 function stopStream(preserveMseCounter = false) {
   streamGen++;
+  releaseViewerWakeLock();
   teardownP2p();
   remoteControlGranted = false;
   remoteControlActive = false;
@@ -2256,6 +2331,7 @@ function updateControlUi() {
   const mobileBtnSas = document.getElementById('mobileBtnSendSas');
   const fsBtnCtrl = document.getElementById('fsBtnToggleControl');
   const fsBtnKbd = document.getElementById('fsBtnMobileKeyboard');
+  const fsBtnClip = document.getElementById('fsBtnClipboardSync');
   const stage = document.getElementById('viewerStage');
   const activeCtrl = isRemoteControlActive();
   document.body.classList.toggle('remote-control-active', activeCtrl);
@@ -2287,10 +2363,12 @@ function updateControlUi() {
       fsBtnCtrl.textContent = remoteControlActive ? '👁 缩放浏览' : '🖱 远程控屏';
     }
     if (fsBtnKbd) fsBtnKbd.classList.toggle('hidden', !remoteControlActive);
+    if (fsBtnClip) fsBtnClip.classList.toggle('hidden', !remoteControlActive);
     if (quick) quick.classList.toggle('hidden', !remoteControlActive);
     if (btnSas) btnSas.classList.toggle('hidden', !(remoteControlActive && hostCanSendSas));
     if (mobileBtnSas) mobileBtnSas.classList.toggle('hidden', !(remoteControlActive && hostCanSendSas));
     if (!remoteControlActive && mobileKeyboardOpen) closeMobileKeyboard();
+    if (!remoteControlActive) closeClipboardDock();
     if (badge) {
       badge.className = remoteControlActive ? 'badge ok' : 'badge warn';
       badge.textContent = remoteControlActive
@@ -2324,10 +2402,12 @@ function updateControlUi() {
       }
     }
     if (fsBtnKbd) fsBtnKbd.classList.add('hidden');
+    if (fsBtnClip) fsBtnClip.classList.add('hidden');
     if (quick) quick.classList.add('hidden');
     if (btnSas) btnSas.classList.add('hidden');
     if (mobileBtnSas) mobileBtnSas.classList.add('hidden');
     if (mobileKeyboardOpen) closeMobileKeyboard();
+    closeClipboardDock();
     if (badge) {
       const isSingleWin = String(currentTargetScreen || '').startsWith('window:');
       badge.className = 'badge info';
@@ -2930,7 +3010,7 @@ function initViewerPanZoom() {
     video.addEventListener('resize', () => applyViewTransform());
   }
 
-  const isStageOverlayTarget = (target) => !!(target && target.closest && target.closest('#fsHud, #fsHudPull, #mobileKbdDock, #stageOverlay'));
+  const isStageOverlayTarget = (target) => !!(target && target.closest && target.closest('#fsHud, #fsHudPull, #mobileKbdDock, #clipboardDock, #stageOverlay'));
 
   // Mouse wheel & trackpad pinch zoom (centered on cursor)
   stage.addEventListener('contextmenu', (e) => {
@@ -3392,6 +3472,98 @@ function updateFullscreenButton() {
   }
 }
 
+function toggleClipboardDock() {
+  if (!isRemoteControlActive()) {
+    showToast('剪贴板同步仅限当前主控观众使用', 'warn');
+    return;
+  }
+  const dock = document.getElementById('clipboardDock');
+  if (!dock) return;
+  const opening = dock.classList.contains('hidden');
+  dock.classList.toggle('hidden', !opening);
+  if (opening) {
+    const area = document.getElementById('clipboardTextArea');
+    if (area) area.focus();
+  }
+}
+
+function closeClipboardDock() {
+  const dock = document.getElementById('clipboardDock');
+  if (dock) dock.classList.add('hidden');
+}
+
+function pullHostClipboard() {
+  if (!isRemoteControlActive()) {
+    showToast('剪贴板同步仅限当前主控观众使用', 'warn');
+    return;
+  }
+  sendWsJson({ type: 'clipboard_read' });
+}
+
+async function pushHostClipboard() {
+  if (!isRemoteControlActive()) {
+    showToast('剪贴板同步仅限当前主控观众使用', 'warn');
+    return;
+  }
+  const area = document.getElementById('clipboardTextArea');
+  let text = area ? area.value : '';
+  if (!text && navigator.clipboard && typeof navigator.clipboard.readText === 'function' && window.isSecureContext) {
+    try {
+      text = await navigator.clipboard.readText();
+      if (area && text) area.value = text;
+    } catch (_) {}
+  }
+  if (new TextEncoder().encode(text).length > 64 * 1024) {
+    showToast('剪贴板文本超出 64 KiB 上限', 'warn');
+    return;
+  }
+  sendWsJson({ type: 'clipboard_write', text });
+}
+
+function copyClipboardBoxToLocal() {
+  const area = document.getElementById('clipboardTextArea');
+  if (!area) return;
+  const text = area.value || '';
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function' && window.isSecureContext) {
+    navigator.clipboard.writeText(text)
+      .then(() => showToast('已复制到本机剪贴板', 'ok'))
+      .catch(() => {
+        area.select();
+        try { document.execCommand('copy'); showToast('已复制到本机剪贴板', 'ok'); } catch (_) {}
+      });
+  } else {
+    area.select();
+    try {
+      document.execCommand('copy');
+      showToast('已复制到本机剪贴板', 'ok');
+    } catch (_) {
+      showToast('请长按或按 Ctrl/Cmd+C 手动复制', 'info');
+    }
+  }
+}
+
+// Screen WakeLock (auto-active under HTTPS / Tailscale cert / localhost to prevent mobile/iPad sleep)
+let viewerWakeLock = null;
+async function requestViewerWakeLock() {
+  try {
+    if (document.hidden || !navigator.wakeLock || typeof navigator.wakeLock.request !== 'function') return;
+    if (viewerWakeLock && !viewerWakeLock.released) return;
+    viewerWakeLock = await navigator.wakeLock.request('screen');
+    viewerWakeLock.addEventListener('release', () => { viewerWakeLock = null; });
+  } catch (_) {
+    viewerWakeLock = null;
+  }
+}
+function releaseViewerWakeLock() {
+  try {
+    if (viewerWakeLock) {
+      const s = viewerWakeLock;
+      viewerWakeLock = null;
+      s.release().catch(() => {});
+    }
+  } catch (_) {}
+}
+
 function updateVideoPipButtons(active) {
   const label = active ? '退出画中画' : '画中画';
   for (const id of ['btnVideoPip', 'fsBtnVideoPip']) {
@@ -3415,22 +3587,53 @@ async function toggleVideoPip() {
   const video = document.getElementById('screenVideo');
   if (!video) return;
   try {
-    if (document.pictureInPictureElement) {
-      await document.exitPictureInPicture();
+    // Check BOTH standard and WebKit PiP states BEFORE entering, so Safari never gets stuck
+    // trying to re-enter PiP when `webkitPresentationMode === 'picture-in-picture'`.
+    if (document.pictureInPictureElement || video.webkitPresentationMode === 'picture-in-picture') {
+      let exitErr = '';
+      if (document.pictureInPictureElement && typeof document.exitPictureInPicture === 'function') {
+        let timedOut = false;
+        try {
+          await Promise.race([
+            document.exitPictureInPicture(),
+            new Promise((resolve) => setTimeout(() => { timedOut = true; resolve(); }, 800)),
+          ]);
+          if (timedOut && document.pictureInPictureElement) {
+            exitErr = 'exitPictureInPicture_timeout';
+          }
+        } catch (err) {
+          exitErr = String(err && err.message || err || 'exit_error');
+        }
+      }
+      if (video.webkitPresentationMode === 'picture-in-picture' && typeof video.webkitSetPresentationMode === 'function') {
+        try {
+          video.webkitSetPresentationMode('inline');
+        } catch (err) {
+          exitErr = exitErr || String(err && err.message || err || 'webkit_exit_error');
+        }
+      }
+      if (exitErr || isVideoPipActive()) {
+        reportViewerFault('pip_close_failed', { reason: (exitErr || 'pip_still_active').slice(0, 100) });
+      }
       updateVideoPipButtons(false);
       syncViewerVisibilityState();
       return;
     }
+    if (video.readyState < 2 || !video.videoWidth) {
+      showToast('画面尚未就绪，请等待首帧显示后再打开画中画', 'warn');
+      return;
+    }
     if (typeof video.requestPictureInPicture === 'function' && document.pictureInPictureEnabled !== false) {
+      if (video.paused && !pipUserPaused) video.play().catch(() => {});
       await video.requestPictureInPicture();
       updateVideoPipButtons(true);
       syncViewerVisibilityState();
       return;
     }
     if (typeof video.webkitSupportsPresentationMode === 'function' && video.webkitSupportsPresentationMode('picture-in-picture')) {
-      const next = video.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture';
-      video.webkitSetPresentationMode(next);
-      updateVideoPipButtons(next === 'picture-in-picture');
+      if (video.paused && !pipUserPaused) video.play().catch(() => {});
+      video.webkitSetPresentationMode('picture-in-picture');
+      updateVideoPipButtons(true);
       syncViewerVisibilityState();
       return;
     }
@@ -3447,7 +3650,16 @@ async function toggleVideoPip() {
   if (video && video.addEventListener) {
     video.addEventListener('enterpictureinpicture', () => {
       updateVideoPipButtons(true);
+      pendingSeekAfterReset = true;
+      trimAndChaseLive(video);
+      requestStreamIdr();
       syncViewerVisibilityState();
+      setTimeout(() => {
+        if (isVideoPipActive() && !pipUserPaused && (video.readyState < 2 || !video.videoWidth)) {
+          reportViewerFault('pip_black_frame', { rs: video.readyState, w: video.videoWidth });
+          requestStreamIdr();
+        }
+      }, 2000);
     });
     video.addEventListener('leavepictureinpicture', () => {
       pipUserPaused = false;
@@ -3462,7 +3674,11 @@ async function toggleVideoPip() {
     });
     video.addEventListener('webkitpresentationmodechanged', () => {
       const active = video.webkitPresentationMode === 'picture-in-picture';
-      if (!active) {
+      if (active) {
+        pendingSeekAfterReset = true;
+        trimAndChaseLive(video);
+        requestStreamIdr();
+      } else {
         pipUserPaused = false;
         if (pipPausedSent && !isViewerHidden()) {
           pipPausedSent = false;
@@ -3691,6 +3907,9 @@ function syncViewerVisibilityState() {
       }
     }
     onViewerForegroundOrOnline();
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      void requestViewerWakeLock();
+    }
   }
 }
 
@@ -3698,6 +3917,7 @@ document.addEventListener('visibilitychange', syncViewerVisibilityState);
 window.addEventListener('online', onViewerForegroundOrOnline);
 window.addEventListener('pageshow', onViewerForegroundOrOnline);
 window.addEventListener('pagehide', () => {
+  releaseViewerWakeLock();
   teardownP2p();
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   if (tabHidePauseTimer) { clearTimeout(tabHidePauseTimer); tabHidePauseTimer = null; }

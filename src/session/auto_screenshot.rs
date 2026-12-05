@@ -26,6 +26,8 @@ pub struct AutoScreenshotStatus {
     pub screen_label: String,
     pub mode: AutoScreenshotMode,
     pub interval_secs: u64,
+    pub min_change_percent: u8,
+    pub last_change_percent: Option<f32>,
     pub duration_secs: u64,
     pub remaining_secs: Option<u64>,
     pub max_count: u32,
@@ -49,6 +51,7 @@ struct AutoScreenshotInner {
     screen_label: String,
     captured_count: u64,
     skipped_unchanged: u64,
+    last_change_percent: Option<f32>,
     waiting_for_change: bool,
     started_at: Option<Instant>,
     started_at_unix: Option<u64>,
@@ -144,6 +147,8 @@ impl AutoScreenshotManager {
                     screen_label: g.screen_label.clone(),
                     mode: g.config.mode,
                     interval_secs: g.config.interval_secs,
+                    min_change_percent: g.config.min_change_percent,
+                    last_change_percent: g.last_change_percent,
                     duration_secs: g.config.duration_secs,
                     remaining_secs,
                     max_count: g.config.max_count,
@@ -287,6 +292,7 @@ impl SessionRegistry {
                 g.screen_label = target.label.clone();
                 g.captured_count = 0;
                 g.skipped_unchanged = 0;
+                g.last_change_percent = None;
                 g.waiting_for_change = false;
                 g.started_at = Some(now);
                 g.started_at_unix = Some(now_unix);
@@ -335,10 +341,11 @@ impl SessionRegistry {
                 })?;
             *self.auto_screenshot.worker.lock().unwrap() = Some(handle);
             info!(
-                "Started continuous screenshot (gen={gen_id}, screen={}, mode={:?}, interval={}s, duration={}s, max_count={})",
+                "Started continuous screenshot (gen={gen_id}, screen={}, mode={:?}, interval={}s, min_change={}%, duration={}s, max_count={})",
                 target.label,
                 cfg_log.mode,
                 cfg_log.interval_secs,
+                cfg_log.min_change_percent,
                 cfg_log.duration_secs,
                 cfg_log.max_count,
             );
@@ -490,7 +497,7 @@ fn run_auto_screenshot_worker(
     let interval = Duration::from_secs(cfg.interval_secs.max(1));
     let mut next_capture_at = started_at;
     let mut last_capture_at: Option<Instant> = None;
-    let mut last_png_hash: Option<[u8; 32]> = None;
+    let mut onchange_state = OnChangeVisualState::default();
     let mut last_stream_key: Option<(usize, u64)> = None;
     let mut stream_idle_paused = false;
     let mut temp_seq: u64 = 0;
@@ -555,7 +562,7 @@ fn run_auto_screenshot_worker(
         }
 
         if cfg.mode == AutoScreenshotMode::OnChange
-            && last_png_hash.is_some()
+            && onchange_state.has_saved_frame()
             && cur_stream_key.is_some()
             && cur_stream_key == last_stream_key
         {
@@ -626,17 +633,20 @@ fn run_auto_screenshot_worker(
             continue;
         }
 
+        let mut pending_commit: Option<PendingOnChangeCommit> = None;
         if cfg.mode == AutoScreenshotMode::OnChange {
             match std::fs::read(&tmp_path) {
-                Ok(bytes) => {
-                    let hash = crate::trust::sha256(&bytes);
-                    if last_png_hash == Some(hash) {
+                Ok(bytes) => match onchange_state.evaluate(&bytes, cfg.min_change_percent) {
+                    OnChangeDecision::Skip { diff_percent } => {
                         let _ = std::fs::remove_file(&tmp_path);
                         last_stream_key = cur_stream_key;
                         if let Ok(mut g) = ctx.manager.inner.lock() {
                             if g.generation == gen_id {
                                 g.waiting_for_change = true;
                                 g.skipped_unchanged = g.skipped_unchanged.saturating_add(1);
+                                if let Some(pct) = diff_percent {
+                                    g.last_change_percent = Some(pct);
+                                }
                                 g.last_error = None;
                                 // Keep `waiting_for_change_hint` false for flowing identical streams
                                 // so constant-FPS encoders (Linux/Windows/--all-intra) never wake-spin.
@@ -648,8 +658,10 @@ fn run_auto_screenshot_worker(
                         next_capture_at = Instant::now() + interval;
                         continue;
                     }
-                    last_png_hash = Some(hash);
-                }
+                    OnChangeDecision::Save(commit) => {
+                        pending_commit = Some(commit);
+                    }
+                },
                 Err(e) => {
                     let _ = std::fs::remove_file(&tmp_path);
                     set_worker_error(&ctx.manager, gen_id, format!("读取临时截屏失败: {e}"));
@@ -688,6 +700,10 @@ fn run_auto_screenshot_worker(
             continue;
         }
 
+        let saved_diff_pct = pending_commit.as_ref().and_then(|c| c.diff_percent);
+        if let Some(commit) = pending_commit.take() {
+            onchange_state.commit(commit);
+        }
         last_stream_key = cur_stream_key;
         last_capture_at = Some(Instant::now());
         let saved_str = dest_path.to_string_lossy().into_owned();
@@ -697,6 +713,9 @@ fn run_auto_screenshot_worker(
                 return;
             }
             g.captured_count = g.captured_count.saturating_add(1);
+            if let Some(pct) = saved_diff_pct {
+                g.last_change_percent = Some(pct);
+            }
             g.waiting_for_change = false;
             ctx.manager
                 .waiting_for_change_hint
@@ -741,4 +760,475 @@ fn wait_for_worker_budget(mgr: &AutoScreenshotManager, gen_id: u64, timeout: Dur
         return;
     };
     g2.woken = false;
+}
+
+const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+const MAX_PNG_DIM: usize = 16_384;
+const MAX_PNG_IDAT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PNG_RAW_BYTES: usize = 128 * 1024 * 1024;
+const THUMB_GRID_EDGE: usize = 64;
+const THUMB_SAMPLE_EDGE: usize = 256;
+/// Sum of |dR| + |dG| + |dB| per 64x64 cell to count as visually changed (~8/255 per channel),
+/// filtering out subpixel/codec jitter while detecting real text, UI, or slide changes.
+const THUMB_CELL_DIFF_L1_THRESHOLD: u16 = 24;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PngThumb {
+    width: u32,
+    height: u32,
+    grid_w: usize,
+    grid_h: usize,
+    cells: Vec<[u8; 3]>,
+}
+
+struct PendingOnChangeCommit {
+    hash: [u8; 32],
+    thumb: Option<PngThumb>,
+    diff_percent: Option<f32>,
+}
+
+enum OnChangeDecision {
+    Skip { diff_percent: Option<f32> },
+    Save(PendingOnChangeCommit),
+}
+
+#[derive(Default)]
+struct OnChangeVisualState {
+    last_saved_hash: Option<[u8; 32]>,
+    last_saved_thumb: Option<PngThumb>,
+    last_skipped_hash: Option<[u8; 32]>,
+    last_skipped_diff: Option<f32>,
+}
+
+impl OnChangeVisualState {
+    fn has_saved_frame(&self) -> bool {
+        self.last_saved_hash.is_some()
+    }
+
+    fn evaluate(&mut self, png_bytes: &[u8], min_change_percent: u8) -> OnChangeDecision {
+        let hash = crate::trust::sha256(png_bytes);
+        if self.last_saved_hash == Some(hash) {
+            return OnChangeDecision::Skip {
+                diff_percent: Some(0.0),
+            };
+        }
+        if min_change_percent == 0 {
+            return OnChangeDecision::Save(PendingOnChangeCommit {
+                hash,
+                thumb: None,
+                diff_percent: None,
+            });
+        }
+        if self.last_skipped_hash == Some(hash) {
+            return OnChangeDecision::Skip {
+                diff_percent: self.last_skipped_diff,
+            };
+        }
+
+        let curr_thumb = extract_png_thumb_64x64(png_bytes);
+        if let (Some(prev), Some(curr)) = (&self.last_saved_thumb, &curr_thumb) {
+            let diff_pct = compute_thumb_change_percent(prev, curr);
+            let rounded = (diff_pct * 10.0).round() / 10.0;
+            if diff_pct < min_change_percent as f32 {
+                // Remember this skipped hash to avoid redundant PNG decompression while static,
+                // WITHOUT overwriting `last_saved_thumb` so cumulative edits still cross the threshold.
+                self.last_skipped_hash = Some(hash);
+                self.last_skipped_diff = Some(rounded);
+                return OnChangeDecision::Skip {
+                    diff_percent: Some(rounded),
+                };
+            }
+            return OnChangeDecision::Save(PendingOnChangeCommit {
+                hash,
+                thumb: curr_thumb,
+                diff_percent: Some(rounded),
+            });
+        }
+
+        OnChangeDecision::Save(PendingOnChangeCommit {
+            hash,
+            thumb: curr_thumb,
+            diff_percent: None,
+        })
+    }
+
+    fn commit(&mut self, pending: PendingOnChangeCommit) {
+        self.last_saved_hash = Some(pending.hash);
+        self.last_saved_thumb = pending.thumb;
+        self.last_skipped_hash = None;
+        self.last_skipped_diff = None;
+    }
+}
+
+#[inline]
+fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let a = a as i32;
+    let b = b as i32;
+    let c = c as i32;
+    let p = a + b - c;
+    let pa = (p - a).abs();
+    let pb = (p - b).abs();
+    let pc = (p - c).abs();
+    if pa <= pb && pa <= pc {
+        a as u8
+    } else if pb <= pc {
+        b as u8
+    } else {
+        c as u8
+    }
+}
+
+/// Pure-Rust 8-bit PNG decoder -> compact `<= 64x64` RGB area-averaged thumbnail for visual diff.
+/// Supports Gray (0), RGB (2), GrayA (4), and RGBA (6) non-interlaced PNGs (all 5 scanline filters).
+/// Returns `None` on malformed, oversized, or exotic PNGs so callers safely fall back to SHA-256.
+fn extract_png_thumb_64x64(png_bytes: &[u8]) -> Option<PngThumb> {
+    if png_bytes.len() < 33 || png_bytes[..8] != PNG_SIGNATURE {
+        return None;
+    }
+
+    let mut pos = 8usize;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut color_type = 0u8;
+    let mut saw_ihdr = false;
+    let mut idat = Vec::new();
+
+    while pos + 12 <= png_bytes.len() {
+        let len = u32::from_be_bytes([
+            png_bytes[pos],
+            png_bytes[pos + 1],
+            png_bytes[pos + 2],
+            png_bytes[pos + 3],
+        ]) as usize;
+        let chunk_type = &png_bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let data_end = data_start.checked_add(len)?;
+        let next_pos = data_end.checked_add(4)?;
+        if next_pos > png_bytes.len() {
+            return None;
+        }
+        let data = &png_bytes[data_start..data_end];
+        match chunk_type {
+            b"IHDR" => {
+                if saw_ihdr || len != 13 {
+                    return None;
+                }
+                width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+                height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+                let bit_depth = data[8];
+                color_type = data[9];
+                let compression = data[10];
+                let filter = data[11];
+                let interlace = data[12];
+                if width == 0
+                    || height == 0
+                    || (width as usize) > MAX_PNG_DIM
+                    || (height as usize) > MAX_PNG_DIM
+                    || bit_depth != 8
+                    || compression != 0
+                    || filter != 0
+                    || interlace != 0
+                {
+                    return None;
+                }
+                saw_ihdr = true;
+            }
+            b"IDAT" => {
+                if !saw_ihdr || idat.len().saturating_add(len) > MAX_PNG_IDAT_BYTES {
+                    return None;
+                }
+                idat.extend_from_slice(data);
+            }
+            b"IEND" => break,
+            _ => {}
+        }
+        pos = next_pos;
+    }
+
+    if !saw_ihdr || idat.is_empty() {
+        return None;
+    }
+
+    let bpp: usize = match color_type {
+        0 => 1, // Grayscale
+        2 => 3, // RGB
+        4 => 2, // Grayscale + Alpha
+        6 => 4, // RGBA
+        _ => return None,
+    };
+
+    let w = width as usize;
+    let h = height as usize;
+    let row_bytes = w.checked_mul(bpp)?;
+    let stride = row_bytes.checked_add(1)?;
+    let expected_raw = h.checked_mul(stride)?;
+    if expected_raw > MAX_PNG_RAW_BYTES {
+        return None;
+    }
+
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&idat, expected_raw).ok()?;
+    if raw.len() < expected_raw {
+        return None;
+    }
+
+    let grid_w = w.min(THUMB_GRID_EDGE);
+    let grid_h = h.min(THUMB_GRID_EDGE);
+    let x_step = (w / THUMB_SAMPLE_EDGE).max(1);
+    let y_step = (h / THUMB_SAMPLE_EDGE).max(1);
+
+    let mut sums = vec![[0u64; 3]; grid_w * grid_h];
+    let mut counts = vec![0u32; grid_w * grid_h];
+    let mut prev_row = vec![0u8; row_bytes];
+    let mut curr_row = vec![0u8; row_bytes];
+
+    for y in 0..h {
+        let row_slice = &raw[y * stride..(y + 1) * stride];
+        let filter = row_slice[0];
+        let src = &row_slice[1..];
+        match filter {
+            0 => curr_row.copy_from_slice(src),
+            1 => {
+                for i in 0..row_bytes {
+                    let a = if i >= bpp { curr_row[i - bpp] } else { 0 };
+                    curr_row[i] = src[i].wrapping_add(a);
+                }
+            }
+            2 => {
+                for i in 0..row_bytes {
+                    curr_row[i] = src[i].wrapping_add(prev_row[i]);
+                }
+            }
+            3 => {
+                for i in 0..row_bytes {
+                    let a = if i >= bpp { curr_row[i - bpp] as u16 } else { 0 };
+                    let b = prev_row[i] as u16;
+                    curr_row[i] = src[i].wrapping_add(((a + b) / 2) as u8);
+                }
+            }
+            4 => {
+                for i in 0..row_bytes {
+                    let a = if i >= bpp { curr_row[i - bpp] } else { 0 };
+                    let b = prev_row[i];
+                    let c = if i >= bpp { prev_row[i - bpp] } else { 0 };
+                    curr_row[i] = src[i].wrapping_add(paeth_predictor(a, b, c));
+                }
+            }
+            _ => return None,
+        }
+
+        if y % y_step == 0 || y + 1 == h {
+            let gy = (y * grid_h) / h;
+            let row_offset = gy * grid_w;
+            let mut x = 0usize;
+            while x < w {
+                let gx = (x * grid_w) / w;
+                let px = x * bpp;
+                let (r, g, b) = match bpp {
+                    1 | 2 => {
+                        let v = curr_row[px];
+                        (v, v, v)
+                    }
+                    _ => (curr_row[px], curr_row[px + 1], curr_row[px + 2]),
+                };
+                let idx = row_offset + gx;
+                sums[idx][0] += r as u64;
+                sums[idx][1] += g as u64;
+                sums[idx][2] += b as u64;
+                counts[idx] += 1;
+                x += x_step;
+            }
+        }
+        std::mem::swap(&mut prev_row, &mut curr_row);
+    }
+
+    let mut cells = Vec::with_capacity(grid_w * grid_h);
+    for i in 0..(grid_w * grid_h) {
+        let c = counts[i].max(1) as u64;
+        cells.push([
+            (sums[i][0] / c) as u8,
+            (sums[i][1] / c) as u8,
+            (sums[i][2] / c) as u8,
+        ]);
+    }
+
+    Some(PngThumb {
+        width,
+        height,
+        grid_w,
+        grid_h,
+        cells,
+    })
+}
+
+fn compute_thumb_change_percent(prev: &PngThumb, curr: &PngThumb) -> f32 {
+    if prev.width != curr.width
+        || prev.height != curr.height
+        || prev.grid_w != curr.grid_w
+        || prev.grid_h != curr.grid_h
+        || prev.cells.len() != curr.cells.len()
+        || prev.cells.is_empty()
+    {
+        return 100.0;
+    }
+    let mut changed = 0usize;
+    for (a, b) in prev.cells.iter().zip(curr.cells.iter()) {
+        let l1 = (a[0] as i16 - b[0] as i16).unsigned_abs()
+            + (a[1] as i16 - b[1] as i16).unsigned_abs()
+            + (a[2] as i16 - b[2] as i16).unsigned_abs();
+        if l1 >= THUMB_CELL_DIFF_L1_THRESHOLD {
+            changed += 1;
+        }
+    }
+    (changed as f32) * 100.0 / (prev.cells.len() as f32)
+}
+
+#[cfg(test)]
+mod visual_diff_tests {
+    use super::*;
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
+
+    fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        let mut crc_buf = Vec::with_capacity(4 + data.len());
+        crc_buf.extend_from_slice(kind);
+        crc_buf.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_buf).to_be_bytes());
+    }
+
+    fn encode_test_png_rgba(w: u32, h: u32, pixels: &[[u8; 4]], filter_mode: u8) -> Vec<u8> {
+        let mut raw = Vec::with_capacity((h as usize) * (1 + (w as usize) * 4));
+        let row_bytes = (w as usize) * 4;
+        let mut prev_row = vec![0u8; row_bytes];
+        for y in 0..(h as usize) {
+            let mut cur_row = vec![0u8; row_bytes];
+            for x in 0..(w as usize) {
+                let p = pixels[y * (w as usize) + x];
+                cur_row[x * 4..x * 4 + 4].copy_from_slice(&p);
+            }
+            raw.push(filter_mode);
+            match filter_mode {
+                0 => raw.extend_from_slice(&cur_row),
+                1 => {
+                    for i in 0..row_bytes {
+                        let a = if i >= 4 { cur_row[i - 4] } else { 0 };
+                        raw.push(cur_row[i].wrapping_sub(a));
+                    }
+                }
+                2 => {
+                    for i in 0..row_bytes {
+                        raw.push(cur_row[i].wrapping_sub(prev_row[i]));
+                    }
+                }
+                4 => {
+                    for i in 0..row_bytes {
+                        let a = if i >= 4 { cur_row[i - 4] } else { 0 };
+                        let b = prev_row[i];
+                        let c = if i >= 4 { prev_row[i - 4] } else { 0 };
+                        raw.push(cur_row[i].wrapping_sub(paeth_predictor(a, b, c)));
+                    }
+                }
+                _ => raw.extend_from_slice(&cur_row),
+            }
+            prev_row = cur_row;
+        }
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 1);
+        let mut png = Vec::new();
+        png.extend_from_slice(&PNG_SIGNATURE);
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&w.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&h.to_be_bytes());
+        ihdr[8] = 8; // bit depth
+        ihdr[9] = 6; // RGBA
+        push_png_chunk(&mut png, b"IHDR", &ihdr);
+        push_png_chunk(&mut png, b"IDAT", &compressed);
+        push_png_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    #[test]
+    fn png_visual_diff_handles_all_filters_and_cumulative_threshold() {
+        let w = 64u32;
+        let h = 64u32;
+        let base_pixels = vec![[20, 30, 40, 255]; (w * h) as usize];
+        let png_base = encode_test_png_rgba(w, h, &base_pixels, 4); // Paeth filter
+
+        // Frame 1 (initial): always saved.
+        let mut state = OnChangeVisualState::default();
+        let OnChangeDecision::Save(c1) = state.evaluate(&png_base, 5) else {
+            panic!("first frame must be saved");
+        };
+        state.commit(c1);
+
+        // Identical frame with different PNG filter (different bytes/hash, identical pixels): 0% diff -> skipped.
+        let png_same_sub = encode_test_png_rgba(w, h, &base_pixels, 1);
+        assert_ne!(png_base, png_same_sub);
+        match state.evaluate(&png_same_sub, 5) {
+            OnChangeDecision::Skip { diff_percent } => {
+                assert_eq!(diff_percent, Some(0.0));
+            }
+            OnChangeDecision::Save(_) => panic!("visually identical PNG should be skipped"),
+        }
+
+        // Tiny change (1.5% of cells = 64 pixels out of 4096, simulating clock/cursor blink):
+        // must be SKIPPED when min_change_percent = 5.
+        let mut minor_pixels = base_pixels.clone();
+        for p in minor_pixels.iter_mut().take(64) {
+            *p = [240, 240, 240, 255];
+        }
+        let png_minor = encode_test_png_rgba(w, h, &minor_pixels, 2);
+        match state.evaluate(&png_minor, 5) {
+            OnChangeDecision::Skip { diff_percent } => {
+                let pct = diff_percent.expect("diff_percent should be reported");
+                assert!(
+                    (pct - 1.6).abs() < 0.3,
+                    "expected ~1.6% diff, got {pct}%"
+                );
+            }
+            OnChangeDecision::Save(_) => panic!("1.6% minor change must be skipped at 5% threshold"),
+        }
+
+        // Cumulative edit: add another 4% changed pixels (total ~5.5% vs last SAVED frame):
+        // because skipped frames never overwrite `last_saved_thumb`, this MUST now save!
+        let mut cum_pixels = minor_pixels.clone();
+        for p in cum_pixels.iter_mut().skip(64).take(164) {
+            *p = [240, 240, 240, 255];
+        }
+        let png_cum = encode_test_png_rgba(w, h, &cum_pixels, 0);
+        match state.evaluate(&png_cum, 5) {
+            OnChangeDecision::Save(commit) => {
+                let pct = commit.diff_percent.expect("diff_percent should be reported");
+                assert!(pct >= 5.0, "expected >=5% cumulative diff, got {pct}%");
+                state.commit(commit);
+            }
+            OnChangeDecision::Skip { diff_percent } => {
+                panic!("cumulative 5.5% diff vs last saved frame must save, got Skip({diff_percent:?})");
+            }
+        }
+
+        // Dimension change -> 100% diff -> always saved even at threshold 100%.
+        let resized_pixels = vec![[20, 30, 40, 255]; (32 * 32) as usize];
+        let png_resized = encode_test_png_rgba(32, 32, &resized_pixels, 0);
+        match state.evaluate(&png_resized, 100) {
+            OnChangeDecision::Save(commit) => {
+                assert_eq!(commit.diff_percent, Some(100.0));
+            }
+            OnChangeDecision::Skip { .. } => panic!("dimension change must be 100% diff"),
+        }
+    }
 }

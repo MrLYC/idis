@@ -8,7 +8,19 @@ import { recordClientFault } from './clientDiagnostics';
 
 export type { DirectPipState };
 
-const defaultController = createDirectPipController();
+const defaultController = createDirectPipController({
+  onFault: (kind: string, summary: string, detail = '') => {
+    if (kind === 'pip_black_frame') {
+      recordClientFault('pip_black_frame', summary, detail);
+    } else if (kind === 'pip_close_failed') {
+      recordClientFault('pip_close_failed', summary, detail);
+    } else if (kind === 'mse_stall') {
+      recordClientFault('mse_stall', summary, detail);
+    } else {
+      recordClientFault('pip_error', summary, detail);
+    }
+  },
+});
 
 export function getDirectPipState(): DirectPipState {
   return defaultController.getState();

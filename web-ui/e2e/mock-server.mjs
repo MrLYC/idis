@@ -201,7 +201,7 @@ export function createInitialMockState() {
     ],
     windows: [
       { id: 777, app: 'Safari', title: 'Docs', width: 800, height: 600, on_screen: true },
-      { id: 778, app: 'Notes', title: 'Memo', width: 420, height: 320, on_screen: true },
+      { id: 778, app: 'Notes', title: 'Memo', width: 420, height: 320, on_screen: false },
     ],
     sessions: [],
     web_viewers: [
@@ -305,6 +305,8 @@ export function createInitialMockState() {
       mode: 'on_change',
       screen_id: 'main',
       interval_secs: 5,
+      min_change_percent: 0,
+      last_change_percent: null,
       duration_secs: 0,
       max_count: 100,
       stop_on_lock: true,
@@ -424,6 +426,14 @@ export async function startMockAdminServer() {
         browserFaults.push({ ts_ms: Date.now(), event: body.event, data: body.data || {} });
       }
       return sendJson(res, 200, { ok: true });
+    }
+
+    if (req.method === 'POST' && p === '/api/admin/windows/activate') {
+      const wid = Number(body?.window_id || 0);
+      const target = state.windows.find((w) => w.id === wid);
+      if (!target) return sendJson(res, 400, { error: 'window not found' });
+      target.on_screen = true;
+      return sendJson(res, 200, { ok: true, windows: state.windows });
     }
 
     if (req.method === 'POST' && p === '/api/admin/qr') {

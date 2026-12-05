@@ -57,6 +57,7 @@ export function decideInitAction(meta, cur) {
 export function computeChasePlan({
   start,
   end,
+  lastRangeStart = start,
   currentTime,
   playbackRate = 1.0,
   lastIdrBufferedTime = 0,
@@ -64,16 +65,20 @@ export function computeChasePlan({
   userPaused = false,
   forceSeek = false,
 }) {
+  const effRangeStart = typeof lastRangeStart === 'number' && lastRangeStart >= start ? lastRangeStart : start;
   const lag = end - currentTime;
   let nextRate = playbackRate;
   let seekTo = null;
   let needIdr = false;
 
-  // `forceSeek` handles the `(end, end + 0.3]` dead zone right after a soft reset on a static screen
+  // `forceSeek` handles the `(end, end + 0.12]` dead zone right after a soft reset on a static screen
   // where `tfdt=0` has only one IDR frame (`[0, 0.033]`) and `currentTime` was e.g. `0.15s`.
-  if (forceSeek || currentTime < start || currentTime > end + 0.3 || lag > 1.0) {
+  // `currentTime < effRangeStart` jumps cleanly across multi-range MSE gaps (e.g. `[[0, 0.22], [0.95, 1.15]]`)
+  // instead of stalling inside an empty hole between ranges; `currentTime > end + 0.12` clamps static-screen
+  // clock runaway on macOS ScreenCaptureKit before the compositor blanks out.
+  if (forceSeek || currentTime < effRangeStart || currentTime > end + 0.12 || lag > 1.0) {
     nextRate = 1.0;
-    seekTo = Math.max(start, end - 0.05);
+    seekTo = Math.max(effRangeStart, end - 0.05);
     if (lag > 1.0) needIdr = true;
   } else if (lag > 0.45) {
     nextRate = 1.25;
@@ -87,7 +92,12 @@ export function computeChasePlan({
 
   const effTime = seekTo !== null ? seekTo : currentTime;
   let evictRange = null;
-  if (end - start > 9.5 && effTime - start > 3.0) {
+  if (effRangeStart > start + 0.5 && effTime >= effRangeStart) {
+    const gapEvictEnd = Math.min(effRangeStart - 0.05, effTime - 0.05);
+    if (gapEvictEnd > start + 0.1) {
+      evictRange = [start, gapEvictEnd];
+    }
+  } else if (end - start > 9.5 && effTime - start > 3.0) {
     const idrGuard =
       lastIdrBufferedTime > start + 0.1 && lastIdrBufferedTime <= effTime
         ? lastIdrBufferedTime - 0.05

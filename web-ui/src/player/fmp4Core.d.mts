@@ -29,11 +29,13 @@ export interface InitDecision {
 export interface ChasePlanInput {
   start: number;
   end: number;
+  lastRangeStart?: number;
   currentTime: number;
   playbackRate?: number;
   lastIdrBufferedTime?: number;
   paused?: boolean;
   userPaused?: boolean;
+  forceSeek?: boolean;
 }
 
 export interface ChasePlan {

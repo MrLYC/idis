@@ -2,11 +2,12 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createDirectPipController } from '../src/player/directPipController.mjs';
 
-function makeHarness({ activationActive = true, pipSupported = true, asyncSourceOpen = false } = {}) {
+function makeHarness({ activationActive = true, pipSupported = true, asyncSourceOpen = false, onFault = null } = {}) {
   const wsList = [];
   const msList = [];
   const timers = new Map();
   let nextTimerId = 1;
+  let nowMs = 1000;
   let videoEl = null;
 
   class FakeSourceBuffer {
@@ -201,7 +202,8 @@ function makeHarness({ activationActive = true, pipSupported = true, asyncSource
     clearTimeout: (id) => {
       timers.delete(id);
     },
-    now: () => 1000,
+    now: () => nowMs,
+    onFault,
   });
 
   return {
@@ -212,6 +214,7 @@ function makeHarness({ activationActive = true, pipSupported = true, asyncSource
     timers,
     getVideo: () => videoEl,
     setActivation: (v) => { uaActive = v; },
+    advanceNow: (delta) => { nowMs += delta; },
     flushTimers: (msFilter) => {
       for (const [id, t] of [...timers.entries()]) {
         if (msFilter === undefined || t.ms === msFilter) {
@@ -367,5 +370,119 @@ describe('directPipController', () => {
     assert.equal(h.ctrl.getState().activeScreenId, 'window:20');
     assert.equal(h.doc.pictureInPictureElement, h.getVideo());
     assert.ok(msgs.some(([k, t]) => k === 'ok' && t.includes('已切换至')));
+  });
+
+  it('unconditionally closes when UI activeScreenId matches even if browser PiP element desynced', async () => {
+    const h = makeHarness({ activationActive: true });
+    const p1 = h.ctrl.toggleDirectScreenPip('window:10', 'Editor');
+    sendInitAndIdr(h.wsList[0], 'Editor');
+    h.getVideo().emit('loadeddata');
+    await p1;
+    assert.equal(h.ctrl.getState().activeScreenId, 'window:10');
+
+    // Simulate browser PiP state desync (pictureInPictureElement cleared without leave event)
+    h.doc.pictureInPictureElement = null;
+    const msgs = [];
+    await h.ctrl.toggleDirectScreenPip('window:10', 'Editor', (t, k) => msgs.push([k, t]));
+    assert.equal(h.wsList.length, 1, 'clicking 关闭画中画 must NEVER open a new WS');
+    assert.equal(h.wsList[0].closed, true);
+    assert.equal(h.ctrl.getState().activeScreenId, null);
+    assert.ok(msgs.some(([, t]) => t.includes('已关闭')));
+  });
+
+  it('cancels immediately when clicking a busy screen button instead of locking out for 6s', async () => {
+    const h = makeHarness({ activationActive: true });
+    const p1 = h.ctrl.toggleDirectScreenPip('window:99', 'OffscreenWin');
+    assert.equal(h.ctrl.getState().busyScreenId, 'window:99');
+    const msgs = [];
+    await h.ctrl.toggleDirectScreenPip('window:99', 'OffscreenWin', (t, k) => msgs.push([k, t]));
+    await p1;
+    assert.equal(h.ctrl.getState().busyScreenId, null);
+    assert.equal(h.ctrl.getState().activeScreenId, null);
+    assert.equal(h.wsList[0].closed, true);
+    assert.ok(msgs.some(([, t]) => t.includes('已取消')));
+  });
+
+  it('surfaces backend capture_hint immediately instead of waiting for 6s timeout', async () => {
+    const h = makeHarness({ activationActive: true });
+    const msgs = [];
+    const p1 = h.ctrl.toggleDirectScreenPip('window:42', 'HiddenWin', (t, k) => msgs.push([k, t]));
+    h.wsList[0].onmessage({
+      data: JSON.stringify({
+        type: 'capture_hint',
+        code: 'window_offscreen',
+        message: '目标窗口已最小化或位于其他桌面，macOS 无法采集隐藏窗口画面，请先在 Mac 上切回前台',
+      }),
+    });
+    await p1;
+    assert.equal(h.ctrl.getState().busyScreenId, null);
+    assert.equal(h.ctrl.getState().activeScreenId, null);
+    assert.equal(h.wsList[0].closed, true);
+    assert.ok(msgs.some(([k, t]) => k === 'warn' && t.includes('最小化')));
+  });
+
+  it('waits for non-zero videoWidth before entering PiP and exits both standard + webkit PiP', async () => {
+    const h = makeHarness({ activationActive: true });
+    const p1 = h.ctrl.toggleDirectScreenPip('window:10', 'Editor');
+    const v = h.getVideo();
+    v.videoWidth = 0;
+    v.webkitPresentationMode = 'inline';
+    v.webkitSetPresentationMode = (m) => { v.webkitPresentationMode = m; };
+    sendInitAndIdr(h.wsList[0], 'Editor');
+    v.emit('loadeddata');
+    // Should still be busy because videoWidth === 0 (no decoded frame yet)
+    assert.equal(h.ctrl.getState().busyScreenId, 'window:10');
+    v.videoWidth = 1024;
+    v.emit('resize');
+    await p1;
+    assert.equal(h.ctrl.getState().activeScreenId, 'window:10');
+
+    // Simulate Safari dual API where both pictureInPictureElement and webkitPresentationMode are set
+    v.webkitPresentationMode = 'picture-in-picture';
+    await h.ctrl.closeDirectPip();
+    assert.equal(h.doc.pictureInPictureElement, null);
+    assert.equal(v.webkitPresentationMode, 'inline');
+  });
+
+  it('reports pip_close_failed, mse_stall, and pip_black_frame to self-check onFault probe', async () => {
+    const faults = [];
+    const h = makeHarness({
+      activationActive: true,
+      onFault: (kind, summary, detail) => faults.push({ kind, summary, detail }),
+    });
+    const p1 = h.ctrl.toggleDirectScreenPip('window:10', 'Editor');
+    sendInitAndIdr(h.wsList[0], 'Editor');
+    const v = h.getVideo();
+    v.videoWidth = 1024;
+    v.emit('loadeddata');
+    await p1;
+
+    // 1) Multi-range MSE gap triggers mse_stall probe
+    h.advanceNow(6000);
+    v.buffered = {
+      length: 2,
+      start: (i) => (i === 0 ? 0 : 0.95),
+      end: (i) => (i === 0 ? 0.21 : 1.15),
+    };
+    v.currentTime = 0.21;
+    h.wsList[0].onmessage({ data: new Uint8Array([3, 0x6d, 0x6f, 0x6f, 0x66]).buffer });
+    assert.ok(faults.some((f) => f.kind === 'mse_stall'), 'must emit mse_stall on multi-range gap');
+
+    // 2) Active PiP with 0px decoded frame across 3 live-guard ticks (1.5s) triggers pip_black_frame
+    h.advanceNow(11000);
+    v.videoWidth = 0;
+    v.readyState = 1;
+    h.flushTimers(500);
+    h.flushTimers(500);
+    h.flushTimers(500);
+    assert.ok(faults.some((f) => f.kind === 'pip_black_frame'), 'must emit pip_black_frame when active PiP has no decoded frame');
+
+    // 3) Wedged exitPictureInPicture that throws & leaves PiP active triggers pip_close_failed + force-detach
+    let removed = false;
+    v.remove = () => { removed = true; };
+    h.doc.exitPictureInPicture = async () => { throw new Error('blocked_exit'); };
+    await h.ctrl.closeDirectPip();
+    assert.ok(faults.some((f) => f.kind === 'pip_close_failed'), 'must emit pip_close_failed when exit fails');
+    assert.equal(removed, true, 'must forcibly detach wedged video element when exit fails');
   });
 });

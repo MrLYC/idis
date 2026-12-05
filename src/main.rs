@@ -265,7 +265,44 @@ fn main() -> Result<()> {
     }
 
     let mut web_handle = if enable_web {
-        match web::start_web_server_with_listener(
+        let yaml_cfg = registry.export_user_config();
+        let eff_tls_cert = config
+            .tls_cert
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!yaml_cfg.tls_cert.trim().is_empty()).then_some(yaml_cfg.tls_cert.trim()))
+            .map(std::path::PathBuf::from);
+        let eff_tls_key = config
+            .tls_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| (!yaml_cfg.tls_key.trim().is_empty()).then_some(yaml_cfg.tls_key.trim()))
+            .map(std::path::PathBuf::from);
+        let eff_tls_tailscale = config.tls_tailscale || yaml_cfg.tls_tailscale;
+        let tls_cache_dir = registry
+            .config_path()
+            .and_then(|p| p.parent().map(|d| d.join("tls")))
+            .unwrap_or_else(|| std::env::temp_dir().join("idis-tls"));
+        let tls_opts = web::tls::TlsOptions {
+            cert_path: eff_tls_cert,
+            key_path: eff_tls_key,
+            tailscale: eff_tls_tailscale,
+            cache_dir: tls_cache_dir,
+        };
+        let tls_runtime = if tls_opts.is_requested() {
+            match web::tls::resolve_tls_runtime(&tls_opts) {
+                Ok(rt) => rt,
+                Err(e) => {
+                    warn!("TLS initialization failed (falling back to plain HTTP): {e:#}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        match web::start_web_server_with_options(
             &config.web_bind,
             config.web_admin_token.clone(),
             config.web_view_token.clone(),
@@ -273,20 +310,31 @@ fn main() -> Result<()> {
             log_buffer.clone(),
             stop.clone(),
             activated.web.take(),
+            tls_runtime,
         ) {
             Ok(h) => {
+                let tls_st = h.tls_status();
+                let scheme = if tls_st.enabled { "https" } else { "http" };
                 let local_host = if h.addr.is_ipv6() { "[::1]" } else { "127.0.0.1" };
+                if let Some(ref dns) = tls_st.dns_name {
+                    info!(
+                        "Web Admin Console HTTPS ({}) listening on https://{}:{}/",
+                        tls_st.mode,
+                        dns,
+                        h.addr.port()
+                    );
+                }
                 if h.addr.ip().is_unspecified() {
                     info!(
-                        "Web Admin Console listening on http://{}/ (Local: http://{}:{}/)",
+                        "Web Admin Console listening on {scheme}://{}/ (Local: {scheme}://{}:{}/)",
                         h.addr, local_host, h.addr.port()
                     );
                 } else {
-                    info!("Web Admin Console listening on http://{}/", h.addr);
+                    info!("Web Admin Console listening on {scheme}://{}/", h.addr);
                 }
                 if let Some(vaddr) = h.viewer_addr() {
                     info!(
-                        "Web Extended-Screen Viewer listening on http://{vaddr}/view (0.0.0.0 random port)"
+                        "Web Extended-Screen Viewer listening on {scheme}://{vaddr}/view (0.0.0.0 random port)"
                     );
                 } else {
                     info!("Web Extended-Screen Viewer port is closed (opens automatically on 0.0.0.0:<random> when Web viewing is enabled)");
@@ -387,13 +435,22 @@ fn main() -> Result<()> {
 
     let lan_ips = netinfo::detect_lan_ipv4s();
     let wifi_addrs_now = wifi_ctrl.addrs();
-    let conn_info = HostConnectionInfo::build_with_viewer(
+    let mut conn_info = HostConnectionInfo::build_with_viewer(
         lan_ips,
         wifi_addrs_now.map(|(tel, _)| tel.ip()),
         wifi_addrs_now.map(|(tel, data)| (tel.port(), data.port())),
         web_handle.as_ref().map(|h| h.addr),
         web_handle.as_ref().and_then(|h| h.viewer_addr()),
     );
+    if let Some(ref wh) = web_handle {
+        let ts = wh.tls_status();
+        conn_info.apply_tls(
+            ts.enabled,
+            ts.dns_name.as_deref(),
+            Some(wh.addr.port()),
+            wh.viewer_addr().map(|a| a.port()),
+        );
+    }
     let eff_video = registry.video_settings();
     let eff_allow_input = registry.is_input_allowed();
     let eff_low_power = registry.is_low_power();

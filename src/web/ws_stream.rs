@@ -1,14 +1,14 @@
 use super::http::{
-    compute_ws_accept, read_ws_control_frame_deadline, send_json, send_response,
-    write_ws_frame_tcp_deadline,
+    compute_ws_accept, read_ws_control_frame_web_deadline, send_json, send_response,
+    write_ws_frame_web_deadline,
 };
 use super::p2p::{self, MAX_SIGNAL_PAYLOAD_BYTES};
+use super::tls::{WebStream, WebWriteHalf};
 use super::{unix_now_secs, WebState, SESSION_TTL};
 use crate::platform::RecvFrameError;
-use crate::protocol::framing::write_tcp_vectored_with_deadline;
 use anyhow::Result;
 use std::collections::HashMap;
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -29,7 +29,7 @@ pub(super) enum WsAuth {
 /// Upgrade HTTP/1.1 connection to RFC 6455 WebSocket and stream extended display fMP4 frames.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_ws_stream(
-    mut stream: TcpStream,
+    mut stream: WebStream,
     peer: SocketAddr,
     headers: &HashMap<String, String>,
     ws_auth: WsAuth,
@@ -175,8 +175,7 @@ pub(super) fn handle_ws_stream(
          Connection: Upgrade\r\n\
          Sec-WebSocket-Accept: {accept}\r\n\r\n"
     );
-    write_tcp_vectored_with_deadline(
-        &mut stream,
+    stream.write_vectored_with_deadline(
         &[upgrade_resp.as_bytes()],
         Instant::now() + Duration::from_secs(5),
     )?;
@@ -188,8 +187,9 @@ pub(super) fn handle_ws_stream(
 
     let closed = Arc::new(AtomicBool::new(false));
     let kicked_io = Arc::new(AtomicBool::new(false));
-    let shutdown_sock = Arc::new(stream.try_clone()?);
-    let shared_writer = Arc::new(Mutex::new(stream.try_clone()?));
+    let (mut ws_reader, ws_writer, raw_shutdown_sock) = stream.into_ws_split()?;
+    let shutdown_sock = Arc::new(raw_shutdown_sock);
+    let shared_writer = Arc::new(Mutex::new(ws_writer));
     // Register a lock-free kick hook that marks `kicked_io` and immediately shuts down the TCP
     // socket ONLY if a thread is currently wedged inside `shared_writer.lock()` (e.g. zero-window
     // slow reader), while allowing healthy idle viewers to deliver a clean RFC 6455 4001/4002 Close frame.
@@ -213,7 +213,7 @@ pub(super) fn handle_ws_stream(
             };
             drop(sub);
             if let Ok(mut w) = shared_writer.try_lock() {
-                let _ = write_ws_frame_tcp_deadline(
+                let _ = write_ws_frame_web_deadline(
                     &mut w,
                     0x8,
                     &close_code.to_be_bytes(),
@@ -256,7 +256,6 @@ pub(super) fn handle_ws_stream(
     let reader_registry = state.registry.clone();
     let reader_tab_hidden = tab_hidden.clone();
     let reader_needs_idr = viewer_needs_idr.clone();
-    let mut ws_reader = stream;
     let _ = ws_reader.set_read_timeout(Some(Duration::from_secs(2)));
     let reader_handle = thread::spawn(move || {
         let mut ctrl_win_start = Instant::now();
@@ -268,7 +267,7 @@ pub(super) fn handle_ws_stream(
         let mut last_idr_req = Instant::now() - Duration::from_secs(1);
         let mut last_vis_req = Instant::now() - Duration::from_secs(1);
         while !reader_closed.load(Ordering::Relaxed) {
-            match read_ws_control_frame_deadline(
+            match read_ws_control_frame_web_deadline(
                 &mut ws_reader,
                 Duration::from_secs(2),
                 Duration::from_secs(5),
@@ -278,7 +277,9 @@ pub(super) fn handle_ws_stream(
                     match opcode {
                         0x1 => {
                             reader_pong.store(now_ms, Ordering::Release);
-                            if payload.len() <= MAX_SIGNAL_PAYLOAD_BYTES {
+                            const MAX_CLIPBOARD_WS_PAYLOAD: usize =
+                                crate::platform::MAX_CLIPBOARD_BYTES + 4096;
+                            if payload.len() <= MAX_CLIPBOARD_WS_PAYLOAD {
                                 if ctrl_win_start.elapsed() >= Duration::from_secs(1) {
                                     ctrl_win_start = Instant::now();
                                     ctrl_win_count = 0;
@@ -288,6 +289,11 @@ pub(super) fn handle_ws_stream(
                                 if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&payload)
                                 {
                                     let msg_type = val.get("type").and_then(|v| v.as_str());
+                                    if msg_type != Some("clipboard_write")
+                                        && payload.len() > MAX_SIGNAL_PAYLOAD_BYTES
+                                    {
+                                        continue;
+                                    }
                                     if msg_type == Some("p2p_signal") {
                                         sig_win_count = sig_win_count.saturating_add(1);
                                         if sig_win_count > 200 {
@@ -479,6 +485,79 @@ pub(super) fn handle_ws_stream(
                                                 );
                                             }
                                         }
+                                        Some("clipboard_read") => {
+                                            let resp = match reader_registry
+                                                .read_host_clipboard_for_viewer(viewer_id)
+                                            {
+                                                Ok(text) => serde_json::json!({
+                                                    "type": "clipboard_data",
+                                                    "ok": true,
+                                                    "text": text,
+                                                }),
+                                                Err(e) => serde_json::json!({
+                                                    "type": "clipboard_data",
+                                                    "ok": false,
+                                                    "error": format!("{e:#}"),
+                                                }),
+                                            }
+                                            .to_string();
+                                            if !reader_kicked.load(Ordering::Acquire) {
+                                                if let Ok(mut w) = reader_writer.lock() {
+                                                    if !reader_write_failed.load(Ordering::Acquire)
+                                                        && !reader_close_sent.load(Ordering::Acquire)
+                                                        && write_ws_frame_web_deadline(
+                                                            &mut w,
+                                                            0x1,
+                                                            resp.as_bytes(),
+                                                            Instant::now() + Duration::from_secs(5),
+                                                        )
+                                                        .is_err()
+                                                    {
+                                                        reader_write_failed
+                                                            .store(true, Ordering::Release);
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Some("clipboard_write") => {
+                                            let text = val
+                                                .get("text")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("");
+                                            let resp = match reader_registry
+                                                .write_host_clipboard_for_viewer(viewer_id, text)
+                                            {
+                                                Ok(()) => serde_json::json!({
+                                                    "type": "clipboard_ack",
+                                                    "ok": true,
+                                                }),
+                                                Err(e) => serde_json::json!({
+                                                    "type": "clipboard_ack",
+                                                    "ok": false,
+                                                    "error": format!("{e:#}"),
+                                                }),
+                                            }
+                                            .to_string();
+                                            if !reader_kicked.load(Ordering::Acquire) {
+                                                if let Ok(mut w) = reader_writer.lock() {
+                                                    if !reader_write_failed.load(Ordering::Acquire)
+                                                        && !reader_close_sent.load(Ordering::Acquire)
+                                                        && write_ws_frame_web_deadline(
+                                                            &mut w,
+                                                            0x1,
+                                                            resp.as_bytes(),
+                                                            Instant::now() + Duration::from_secs(5),
+                                                        )
+                                                        .is_err()
+                                                    {
+                                                        reader_write_failed
+                                                            .store(true, Ordering::Release);
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
                                         _ => {}
                                     }
                                 }
@@ -489,7 +568,7 @@ pub(super) fn handle_ws_stream(
                                 if let Ok(mut w) = reader_writer.lock() {
                                     if !reader_write_failed.load(Ordering::Acquire)
                                         && !reader_close_sent.swap(true, Ordering::AcqRel)
-                                        && write_ws_frame_tcp_deadline(
+                                        && write_ws_frame_web_deadline(
                                             &mut w,
                                             0x8,
                                             &[],
@@ -515,7 +594,7 @@ pub(super) fn handle_ws_stream(
                                 if let Ok(mut w) = reader_writer.lock() {
                                     if reader_write_failed.load(Ordering::Acquire)
                                         || reader_close_sent.load(Ordering::Acquire)
-                                        || write_ws_frame_tcp_deadline(
+                                        || write_ws_frame_web_deadline(
                                             &mut w,
                                             0xA,
                                             &payload,
@@ -566,7 +645,12 @@ pub(super) fn handle_ws_stream(
     let mut local_init_ws_frame: Option<Vec<u8>> = None;
     let mut local_mux_epoch: u64 = 1;
     let mut local_init_sent = false;
+    let mut first_frame_sent = false;
+    let mut screen_started_at = Instant::now();
+    let mut offscreen_hint_sent = false;
+    let mut zero_frame_warn_sent = false;
     let mut was_ws_paused = false;
+    let mut had_frame_gap = false;
     let mut initial_seed_done = false;
     let mut viewer_awaiting_idr = true;
     let mut last_kf_req = Instant::now() - Duration::from_secs(1);
@@ -574,19 +658,23 @@ pub(super) fn handle_ws_stream(
     let mut kicked_by_lock = false;
     let mut write_failed = false;
 
-    let write_shared_pkt = |writer: &mut TcpStream,
+    let write_shared_pkt = |writer: &mut WebWriteHalf,
                             pkt: &p2p::MuxedWsPacket,
                             cur_source: &'static str,
                             is_indep: bool,
                             last_src: &mut Option<(&'static str, bool)>,
                             last_epoch: &mut u64,
                             last_init_gen: &mut u64,
-                            force_init: bool|
+                            force_init: bool,
+                            force_reset: bool|
      -> std::io::Result<()> {
         let first_init = last_src.is_none();
         let epoch_changed = !first_init && *last_epoch != pkt.epoch;
-        let need_init =
-            first_init || epoch_changed || *last_init_gen != pkt.init_gen || force_init;
+        let need_init = first_init
+            || epoch_changed
+            || *last_init_gen != pkt.init_gen
+            || force_init
+            || force_reset;
         let deadline = Instant::now() + Duration::from_secs(5);
         if need_init {
             let meta = serde_json::json!({
@@ -598,18 +686,14 @@ pub(super) fn handle_ws_stream(
                 "source": cur_source,
                 "independent": is_indep,
                 "epoch": pkt.epoch,
-                "reset": first_init || epoch_changed,
+                "reset": first_init || epoch_changed || force_reset,
             })
             .to_string();
             *last_src = Some((cur_source, is_indep));
             *last_epoch = pkt.epoch;
             *last_init_gen = pkt.init_gen;
-            write_ws_frame_tcp_deadline(writer, 0x1, meta.as_bytes(), deadline)?;
-            write_tcp_vectored_with_deadline(
-                writer,
-                &[&pkt.init_ws_frame, &pkt.media_ws_frame],
-                deadline,
-            )
+            write_ws_frame_web_deadline(writer, 0x1, meta.as_bytes(), deadline)?;
+            writer.write_vectored_with_deadline(&[&pkt.init_ws_frame, &pkt.media_ws_frame], deadline)
         } else if *last_src != Some((cur_source, is_indep)) {
             let meta = serde_json::json!({
                 "type": "source",
@@ -618,10 +702,10 @@ pub(super) fn handle_ws_stream(
             })
             .to_string();
             *last_src = Some((cur_source, is_indep));
-            write_ws_frame_tcp_deadline(writer, 0x1, meta.as_bytes(), deadline)?;
-            write_tcp_vectored_with_deadline(writer, &[&pkt.media_ws_frame], deadline)
+            write_ws_frame_web_deadline(writer, 0x1, meta.as_bytes(), deadline)?;
+            writer.write_vectored_with_deadline(&[&pkt.media_ws_frame], deadline)
         } else {
-            write_tcp_vectored_with_deadline(writer, &[&pkt.media_ws_frame], deadline)
+            writer.write_vectored_with_deadline(&[&pkt.media_ws_frame], deadline)
         }
     };
 
@@ -644,7 +728,7 @@ pub(super) fn handle_ws_stream(
                 break;
             }
             if main_write_failed.load(Ordering::Acquire)
-                || write_ws_frame_tcp_deadline(
+                || write_ws_frame_web_deadline(
                     &mut w,
                     0x1,
                     sig_msg.as_bytes(),
@@ -679,7 +763,7 @@ pub(super) fn handle_ws_stream(
                 break;
             }
             if main_write_failed.load(Ordering::Acquire)
-                || write_ws_frame_tcp_deadline(
+                || write_ws_frame_web_deadline(
                     &mut w,
                     0x1,
                     meta.as_bytes(),
@@ -713,6 +797,10 @@ pub(super) fn handle_ws_stream(
             local_init_ws_frame = None;
             local_mux_epoch = local_mux_epoch.wrapping_add(1).max(1);
             local_init_sent = false;
+            first_frame_sent = false;
+            screen_started_at = Instant::now();
+            offscreen_hint_sent = false;
+            zero_frame_warn_sent = false;
             if cur_target_screen.is_some() && p2p_registered {
                 let _ = state.p2p.unregister_and_maybe_reset(viewer_id, || {});
                 ws_direct_paused.store(false, Ordering::Release);
@@ -745,7 +833,7 @@ pub(super) fn handle_ws_stream(
                     break;
                 }
                 if main_write_failed.load(Ordering::Acquire)
-                    || write_ws_frame_tcp_deadline(
+                    || write_ws_frame_web_deadline(
                         &mut w,
                         0x1,
                         meta.as_bytes(),
@@ -795,7 +883,7 @@ pub(super) fn handle_ws_stream(
                 break;
             }
             if main_write_failed.load(Ordering::Acquire)
-                || write_ws_frame_tcp_deadline(
+                || write_ws_frame_web_deadline(
                     &mut w,
                     0x1,
                     meta.as_bytes(),
@@ -887,19 +975,16 @@ pub(super) fn handle_ws_stream(
                                 break;
                             }
                             let dl = Instant::now() + Duration::from_secs(5);
-                            if write_ws_frame_tcp_deadline(&mut w, 0x1, meta.as_bytes(), dl)
+                            if write_ws_frame_web_deadline(&mut w, 0x1, meta.as_bytes(), dl)
                                 .is_err()
-                                || write_tcp_vectored_with_deadline(
-                                    &mut w,
-                                    &[init_ws, &media_ws],
-                                    dl,
-                                )
-                                .is_err()
+                                || w.write_vectored_with_deadline(&[init_ws, &media_ws], dl)
+                                    .is_err()
                             {
                                 write_failed = true;
                                 main_write_failed.store(true, Ordering::Release);
                                 break;
                             }
+                            first_frame_sent = true;
                         }
                     }
                 }
@@ -938,6 +1023,7 @@ pub(super) fn handle_ws_stream(
                         &mut last_sent_epoch,
                         &mut last_sent_init_gen,
                         true,
+                        true,
                     )
                     .is_err()
                     {
@@ -945,6 +1031,8 @@ pub(super) fn handle_ws_stream(
                         main_write_failed.store(true, Ordering::Release);
                         break;
                     }
+                    first_frame_sent = true;
+                    had_frame_gap = true;
                 }
             }
             state.registry.request_keyframe_for_viewer(viewer_id);
@@ -959,6 +1047,7 @@ pub(super) fn handle_ws_stream(
                     continue;
                 }
                 if ov > 0 {
+                    had_frame_gap = true;
                     let got_fresh_idr = frame.is_keyframe
                         && crate::protocol::annexb::is_self_contained_idr(&frame.annex_b);
                     if !got_fresh_idr {
@@ -1056,14 +1145,14 @@ pub(super) fn handle_ws_stream(
                             })
                             .to_string();
                             local_init_sent = true;
-                            write_ws_frame_tcp_deadline(&mut w, 0x1, meta.as_bytes(), dl).and_then(
-                                |_| write_tcp_vectored_with_deadline(&mut w, &[init_ws, &media_ws], dl),
+                            write_ws_frame_web_deadline(&mut w, 0x1, meta.as_bytes(), dl).and_then(
+                                |_| w.write_vectored_with_deadline(&[init_ws, &media_ws], dl),
                             )
                         } else {
                             Ok(())
                         }
                     } else {
-                        write_tcp_vectored_with_deadline(&mut w, &[&media_ws], dl)
+                        w.write_vectored_with_deadline(&[&media_ws], dl)
                     };
                     drop(w);
                     if write_res.is_err() {
@@ -1071,6 +1160,7 @@ pub(super) fn handle_ws_stream(
                         main_write_failed.store(true, Ordering::Release);
                         break;
                     }
+                    first_frame_sent = true;
                     if chunk.is_keyframe {
                         viewer_awaiting_idr = false;
                     }
@@ -1102,11 +1192,13 @@ pub(super) fn handle_ws_stream(
                 }
                 if tab_hidden.load(Ordering::Acquire) {
                     viewer_awaiting_idr = true;
+                    had_frame_gap = true;
                     continue;
                 }
                 if ws_direct_paused.load(Ordering::Acquire) {
                     was_ws_paused = true;
                     viewer_awaiting_idr = true;
+                    had_frame_gap = true;
                     continue;
                 }
                 if viewer_awaiting_idr && !frame.is_keyframe {
@@ -1179,6 +1271,7 @@ pub(super) fn handle_ws_stream(
                         }
                         break;
                     }
+                    let force_reset = had_frame_gap && pkt.is_keyframe;
                     if write_shared_pkt(
                         &mut w,
                         &pkt,
@@ -1188,6 +1281,7 @@ pub(super) fn handle_ws_stream(
                         &mut last_sent_epoch,
                         &mut last_sent_init_gen,
                         force_init,
+                        force_reset,
                     )
                     .is_err()
                     {
@@ -1196,8 +1290,10 @@ pub(super) fn handle_ws_stream(
                         break;
                     }
                     drop(w);
+                    first_frame_sent = true;
                     if pkt.is_keyframe {
                         viewer_awaiting_idr = false;
+                        had_frame_gap = false;
                     }
                     if matches!(cur_source, "standalone" | "main") {
                         let write_ms = send_t0.elapsed().as_millis() as u64;
@@ -1221,6 +1317,70 @@ pub(super) fn handle_ws_stream(
                     last_kf_req = Instant::now();
                     state.registry.request_keyframe_for_viewer(viewer_id);
                 }
+                if !local_init_sent
+                    && !offscreen_hint_sent
+                    && screen_started_at.elapsed() >= Duration::from_millis(1200)
+                    && !tab_hidden.load(Ordering::Acquire)
+                    && !state.registry.is_host_lock_paused_web()
+                    && !state.registry.is_web_lock_disconnect_blocking()
+                {
+                    if let Some(ref target) = sub.target_screen() {
+                        if target.starts_with("window:")
+                            && state.registry.is_target_window_offscreen(target)
+                        {
+                            offscreen_hint_sent = true;
+                            zero_frame_warn_sent = true;
+                            warn!(
+                                "[web-screen:{target}] Target window is off-screen or minimized (on_screen=false) — macOS ScreenCaptureKit cannot deliver frames until restored"
+                            );
+                            let hint = serde_json::json!({
+                                "type": "capture_hint",
+                                "code": "window_offscreen",
+                                "message": "目标窗口已最小化或位于其他桌面，macOS 无法采集隐藏窗口画面，请先在 Mac 上切回前台",
+                            })
+                            .to_string();
+                            let mut w = shared_writer.lock().unwrap();
+                            if kicked_io.load(Ordering::Acquire) {
+                                if state.registry.is_web_lock_disconnect_blocking() {
+                                    kicked_by_lock = true;
+                                } else {
+                                    kicked_by_admin = true;
+                                }
+                                break;
+                            }
+                            if main_write_failed.load(Ordering::Acquire)
+                                || write_ws_frame_web_deadline(
+                                    &mut w,
+                                    0x1,
+                                    hint.as_bytes(),
+                                    Instant::now() + Duration::from_secs(5),
+                                )
+                                .is_err()
+                            {
+                                write_failed = true;
+                                main_write_failed.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !first_frame_sent
+                    && !zero_frame_warn_sent
+                    && !cur_ws_p
+                    && screen_started_at.elapsed() >= Duration::from_secs(3)
+                    && !tab_hidden.load(Ordering::Acquire)
+                    && !state.registry.is_host_lock_paused_web()
+                    && !state.registry.is_web_lock_disconnect_blocking()
+                {
+                    zero_frame_warn_sent = true;
+                    let cur_target_desc = sub
+                        .target_screen()
+                        .unwrap_or_else(|| state.registry.current_web_stream_source().to_string());
+                    warn!(
+                        "[web-stream] WebSocket viewer #{} received zero video frames after 3s (target={})",
+                        sub.id, cur_target_desc
+                    );
+                }
                 if sub.target_screen().is_none() {
                     let cur_source = state.registry.current_web_stream_source();
                     let is_indep = state.registry.is_web_independent_screen();
@@ -1243,7 +1403,7 @@ pub(super) fn handle_ws_stream(
                             break;
                         }
                         if main_write_failed.load(Ordering::Acquire)
-                            || write_ws_frame_tcp_deadline(
+                            || write_ws_frame_web_deadline(
                                 &mut w,
                                 0x1,
                                 meta.as_bytes(),
@@ -1330,8 +1490,8 @@ pub(super) fn handle_ws_stream(
                     break;
                 }
                 if main_write_failed.load(Ordering::Acquire)
-                    || write_ws_frame_tcp_deadline(&mut w, 0x9, b"ping", ping_dl).is_err()
-                    || write_ws_frame_tcp_deadline(&mut w, 0x1, br#"{"type":"hb"}"#, ping_dl)
+                    || write_ws_frame_web_deadline(&mut w, 0x9, b"ping", ping_dl).is_err()
+                    || write_ws_frame_web_deadline(&mut w, 0x1, br#"{"type":"hb"}"#, ping_dl)
                         .is_err()
                 {
                     write_failed = true;
@@ -1367,7 +1527,7 @@ pub(super) fn handle_ws_stream(
                 } else {
                     &[]
                 };
-                let _ = write_ws_frame_tcp_deadline(
+                let _ = write_ws_frame_web_deadline(
                     &mut w,
                     0x8,
                     close_payload,

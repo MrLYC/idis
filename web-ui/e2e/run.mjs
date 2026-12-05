@@ -211,6 +211,14 @@ async function main() {
     assert.equal(await page.locator('#shareWindowChips .win-chip.selected').count(), 0, 'no window auto-selected initially');
     await page.locator('#shareWindowChips .win-chip[data-win-id="778"]').click();
     assert.equal(await page.locator('#shareWindowChips .win-chip[data-win-id="778"].selected').count(), 1);
+    // Activate off-screen window (e.g. docked in macOS Stage Manager) -> POST /api/admin/windows/activate
+    assert.equal(await page.locator('#btnActivateWindow').isVisible(), true);
+    await page.locator('#btnActivateWindow').click();
+    await page.waitForTimeout(150);
+    assert.ok(
+      srv.requests.some((r) => r.path === '/api/admin/windows/activate' && r.body.window_id === 778),
+      'clicking #btnActivateWindow must POST /api/admin/windows/activate with window_id'
+    );
     const pollsBefore = srv.getPollCount();
     await page.waitForTimeout(1500);
     assert.ok(srv.getPollCount() > pollsBefore, 'background poll must have fired');
@@ -590,6 +598,28 @@ async function main() {
     await page.waitForTimeout(200);
     assert.equal(srv.getOpenWsCount('/api/admin/screens/ws'), 0, 'closing Admin PiP must close WS with zero leaks');
 
+    // Global top-bar PiP close button works even after switching away to another workspace tab,
+    // and adminDirectPipVideo is never occluded at z-index:-1.
+    await page.locator('#virtualDisplayCard button:has-text("画中画")').first().click();
+    await page.waitForFunction(() => {
+      const v = document.getElementById('adminDirectPipVideo');
+      return document.pictureInPictureElement === v && v.videoWidth === 400 && !v.error;
+    }, undefined, { timeout: 6000 });
+    const pipStyleOk = await page.evaluate(() => {
+      const v = document.getElementById('adminDirectPipVideo');
+      const cs = v ? getComputedStyle(v) : null;
+      return !!cs && cs.zIndex !== '-1' && parseFloat(cs.width) >= 16 && parseFloat(cs.height) >= 16;
+    });
+    assert.equal(pipStyleOk, true, 'adminDirectPipVideo must not be occluded at z-index:-1 or 2x2');
+    await switchTab(page, 'overview');
+    await page.locator('#btnGlobalClosePip').waitFor({ state: 'visible', timeout: 3000 });
+    await page.locator('#btnGlobalClosePip').click();
+    await page.waitForFunction(() => document.pictureInPictureElement === null, undefined, { timeout: 3000 });
+    await page.locator('#btnGlobalClosePip').waitFor({ state: 'detached', timeout: 3000 });
+    await page.waitForTimeout(200);
+    assert.equal(srv.getOpenWsCount('/api/admin/screens/ws'), 0, 'closing via global PiP button must close WS cleanly');
+    await switchTab(page, 'screens');
+
     // /view real H.264 MSE decoding + real PiP + mid-PiP cross-profile switches + WS drop recovery
     const pipViewPage = await context.newPage();
     const pipViewPageErrors = [];
@@ -671,27 +701,58 @@ async function main() {
       `viewer.html must report codec_unsupported even with --debug OFF, got: ${JSON.stringify(srv.browserFaults)}`
     );
 
-    // 11d. Click 🩺 异常自检 -> verify client_events contains BOTH api_error & pip_error,
-    //      browser_player renders as root_cause in SVG, and #btnClearCrashRecord clears crash!
+    // 11d. Reload Admin page BEFORE running self-check to prove sessionStorage preserves
+    //      frontend fault evidence across refreshes, then click 🩺 异常自检!
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.waitForSelector('#btnQuickSelfCheck', { timeout: 6000 });
     srv.requests.length = 0;
     await page.locator('#btnQuickSelfCheck').click();
     await page.waitForSelector('#btnClearCrashRecord');
     const diagReq = srv.requests.find((r) => r.path === '/api/admin/diagnostics/analyze');
     assert.ok(diagReq && Array.isArray(diagReq.body.client_events), 'analyze request must carry client_events');
     const ceKinds = new Set(diagReq.body.client_events.map((e) => e.kind));
-    assert.ok(ceKinds.has('api_error'), `client_events must capture real api_error, got: ${JSON.stringify([...ceKinds])}`);
-    assert.ok(ceKinds.has('pip_error'), `client_events must capture real pip_error, got: ${JSON.stringify([...ceKinds])}`);
+    assert.ok(ceKinds.has('api_error'), `client_events must preserve api_error across reload, got: ${JSON.stringify([...ceKinds])}`);
+    assert.ok(ceKinds.has('pip_error'), `client_events must preserve pip_error across reload, got: ${JSON.stringify([...ceKinds])}`);
     assert.equal(await page.locator('#diagOverallBadge').innerText(), '发现异常');
     assert.ok(
       (await page.locator('[data-scope-node="browser_player"]').innerText()).includes('根因嫌疑'),
       'browser_player scope item must be highlighted as 根因嫌疑'
     );
 
+    // Verify #hdrTlsBadge renders dynamically when Tailscale HTTPS is active
+    srv.state.connection.tls_enabled = true;
+    srv.state.connection.tls_mode = 'tailscale';
+    srv.state.connection.tls_dns_name = 'demo-host.tail1234.ts.net';
+    await page.locator('#slimStatusBar button:has-text("刷新")').click();
+    await page.locator('#hdrTlsBadge').waitFor({ state: 'visible', timeout: 3000 });
+    assert.equal(await page.locator('#hdrTlsBadge').innerText(), 'HTTPS · Tailscale');
+    srv.state.connection.tls_enabled = false;
+    srv.state.connection.tls_mode = 'none';
+    srv.state.connection.tls_dns_name = null;
+
     // Clear crash marker via UI button -> verify button disappears after re-analysis
     await page.locator('#btnClearCrashRecord').click();
     await page.waitForSelector('#btnClearCrashRecord', { state: 'detached', timeout: 4000 });
     assert.equal(srv.state.hasCrashRecord, false, 'clicking #btnClearCrashRecord must clear server crash record');
-    console.log('PASS [E2E 11/11]: Fault-injection self-check loop (api_error + pip_error + viewer codec_unsupported + crash clear)');
+
+    // Verify AutoScreenshot visual change threshold chips & API contract
+    await switchTab(page, 'screens');
+    await page.locator('#autoShotThresholdChips').waitFor({ state: 'visible', timeout: 3000 });
+    await page.locator('#autoShotModeChips .sku-chip:has-text("固定定时保存")').click();
+    assert.equal(await page.locator('#autoShotThresholdChips').count(), 0, 'threshold chips should hide in fixed interval mode');
+    await page.locator('#autoShotModeChips .sku-chip:has-text("画面变化时保存")').click();
+    await page.locator('#autoShotThresholdChips .sku-chip:has-text("5% · 明显变化")').click();
+    srv.requests.length = 0;
+    await page.locator('#btnStartAutoShot').click();
+    await page.locator('#btnStopAutoShot').waitFor({ state: 'visible', timeout: 3000 });
+    assert.ok(
+      srv.requests.some((r) => r.path === '/api/admin/auto-screenshot/start' && r.body.min_change_percent === 5),
+      'starting continuous screenshot must POST selected min_change_percent=5'
+    );
+    await page.locator('#btnStopAutoShot').click();
+    await page.locator('#btnStartAutoShot').waitFor({ state: 'visible', timeout: 3000 });
+
+    console.log('PASS [E2E 11/11]: Fault-injection self-check loop + TLS badge + AutoScreenshot threshold');
   } finally {
     await browser.close();
     await srv.close();

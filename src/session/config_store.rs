@@ -141,6 +141,10 @@ pub(super) fn save_persisted_settings(path: &std::path::Path, settings: &Persist
 impl SessionRegistry {
     pub fn export_user_config(&self) -> UserConfigFile {
         let v = self.video_settings();
+        let (tls_cert, tls_key, tls_tailscale) = {
+            let base = self.persisted_baseline.lock().unwrap();
+            (base.tls_cert.clone(), base.tls_key.clone(), base.tls_tailscale)
+        };
         UserConfigFile {
             low_power: self.is_low_power(),
             allow_input: self.is_input_allowed(),
@@ -189,6 +193,9 @@ impl SessionRegistry {
             auto_screenshot: self.auto_screenshot.config(),
             ffmpeg_path: crate::user_config::normalize_ffmpeg_path(&self.ffmpeg_path())
                 .unwrap_or_default(),
+            tls_cert,
+            tls_key,
+            tls_tailscale,
             trusted_devices: self.trust_store.list(),
         }
     }

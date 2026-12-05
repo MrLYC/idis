@@ -25,6 +25,8 @@ pub mod windows_service_args;
 pub const IPAD_MAX_PIXEL_EDGE: u32 = 2048;
 /// Maximum encoded long-edge pixel dimension for standalone Web viewers.
 pub const WEB_MAX_PIXEL_EDGE: u32 = 3840;
+/// Maximum plain UTF-8 clipboard payload size synchronized between host and active remote controller.
+pub const MAX_CLIPBOARD_BYTES: usize = 64 * 1024;
 
 /// An encoded H.264 Annex-B video frame ready to be packetized for legacy iDisplay.
 #[derive(Debug, Clone)]
@@ -651,6 +653,21 @@ pub trait DisplayBackend: Send + Sync {
             .find(|w| w.id == window_id)
     }
 
+    /// Bring a shareable desktop window (e.g. minimized or docked in macOS Stage Manager) to the foreground.
+    fn activate_shareable_window(&self, _window_id: u32) -> Result<()> {
+        anyhow::bail!("当前平台暂不支持唤起单窗口到前台（仅 macOS 支持）")
+    }
+
+    /// Read plain UTF-8 text from the host clipboard (capped at 64 KiB).
+    fn read_clipboard_text(&self) -> Result<String> {
+        read_host_clipboard_fallback()
+    }
+
+    /// Write plain UTF-8 text (<= 64 KiB) to the host clipboard.
+    fn write_clipboard_text(&self, text: &str) -> Result<()> {
+        write_host_clipboard_fallback(text)
+    }
+
     /// Capture a lossless PNG screenshot of an arbitrary OS display (`display_id == 0` -> primary)
     /// without requiring an active H.264 streaming session.
     fn save_display_screenshot_png(
@@ -686,6 +703,122 @@ pub trait DisplayBackend: Send + Sync {
         &self,
         params: &CaptureParams,
     ) -> Result<(Box<dyn CaptureHandle>, FrameReceiver)>;
+}
+
+/// Cross-platform CLI fallback for host clipboard read (used on Linux/Windows; macOS uses native `NSPasteboard`).
+pub fn read_host_clipboard_fallback() -> Result<String> {
+    #[cfg(target_os = "linux")]
+    {
+        for (bin, args) in [
+            ("wl-paste", &["--no-newline"][..]),
+            ("xclip", &["-o", "-selection", "clipboard"][..]),
+            ("xsel", &["--clipboard", "--output"][..]),
+        ] {
+            if let Ok(out) = std::process::Command::new(bin).args(args).output() {
+                if out.status.success() {
+                    let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
+                    truncate_utf8_bytes(&mut s, MAX_CLIPBOARD_BYTES);
+                    return Ok(s);
+                }
+            }
+        }
+        anyhow::bail!("Linux 读取剪贴板失败（请安装 wl-clipboard / xclip / xsel）")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw",
+            ])
+            .output()?;
+        if !out.status.success() {
+            anyhow::bail!("Windows 读取剪贴板失败");
+        }
+        let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
+        truncate_utf8_bytes(&mut s, MAX_CLIPBOARD_BYTES);
+        Ok(s)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        anyhow::bail!("当前平台暂不支持剪贴板同步")
+    }
+}
+
+/// Cross-platform CLI fallback for host clipboard write (used on Linux/Windows; macOS uses native `NSPasteboard`).
+pub fn write_host_clipboard_fallback(text: &str) -> Result<()> {
+    if text.len() > MAX_CLIPBOARD_BYTES {
+        anyhow::bail!("剪贴板文本超出 64 KiB 上限");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Write as _;
+        use std::process::Stdio;
+        for (bin, args) in [
+            ("wl-copy", &[][..]),
+            ("xclip", &["-i", "-selection", "clipboard"][..]),
+            ("xsel", &["--clipboard", "--input"][..]),
+        ] {
+            if let Ok(mut child) = std::process::Command::new(bin)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                if child.wait().is_ok_and(|st| st.success()) {
+                    return Ok(());
+                }
+            }
+        }
+        anyhow::bail!("Linux 写入剪贴板失败（请安装 wl-clipboard / xclip / xsel）")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::io::Write as _;
+        use std::process::Stdio;
+        let mut child = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(text.as_bytes())?;
+        }
+        if child.wait()?.success() {
+            Ok(())
+        } else {
+            anyhow::bail!("Windows 写入剪贴板失败")
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = text;
+        anyhow::bail!("当前平台暂不支持剪贴板同步")
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn truncate_utf8_bytes(s: &mut String, max_bytes: usize) {
+    if s.len() <= max_bytes {
+        return;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
 }
 
 /// Returns `true` while the host OS console screen is locked (native on macOS & Windows).

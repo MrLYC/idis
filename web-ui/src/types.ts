@@ -146,6 +146,9 @@ export interface ConnectionInfo {
   port_idle_close_secs?: number;
   wifi_idle_remaining_secs?: number | null;
   web_viewer_idle_remaining_secs?: number | null;
+  tls_enabled?: boolean;
+  tls_mode?: 'none' | 'custom' | 'tailscale' | string;
+  tls_dns_name?: string | null;
 }
 
 export interface VideoSettings {
@@ -399,6 +402,8 @@ export interface AutoScreenshotStatus {
   mode: 'interval' | 'on_change';
   screen_id: string;
   interval_secs: number;
+  min_change_percent?: number;
+  last_change_percent?: number | null;
   duration_secs: number;
   max_count: number;
   stop_on_lock: boolean;

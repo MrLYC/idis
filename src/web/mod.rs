@@ -17,6 +17,7 @@ mod http;
 mod log_buffer;
 mod p2p;
 mod routes;
+pub mod tls;
 mod ws_stream;
 
 use crate::session::{ConfirmDecision, PendingDevice, SessionRegistry};
@@ -212,6 +213,7 @@ struct WebState {
     per_ip_conns: Mutex<HashMap<IpAddr, usize>>,
     mux_cache: Arc<SharedWebMuxer>,
     p2p: Arc<P2pRelayHub>,
+    tls: Option<tls::TlsRuntime>,
 }
 
 /// Wall-clock Unix epoch seconds (used for 12h session cookie TTLs so multi-day host sleep
@@ -224,6 +226,25 @@ fn unix_now_secs() -> u64 {
 }
 
 impl WebState {
+    fn tls_enabled(&self) -> bool {
+        self.tls.is_some()
+    }
+
+    fn tls_status(&self) -> tls::TlsStatusInfo {
+        self.tls
+            .as_ref()
+            .map(|t| t.status.clone())
+            .unwrap_or_else(|| tls::TlsStatusInfo {
+                enabled: false,
+                mode: "none".to_string(),
+                dns_name: None,
+            })
+    }
+
+    fn tls_server_config(&self) -> Option<&Arc<rustls::ServerConfig>> {
+        self.tls.as_ref().map(|t| &t.server_config)
+    }
+
     fn check_debug_event_rate(&self, ip: IpAddr) -> bool {
         let mut map = self.debug_event_rates.lock().unwrap();
         let now = Instant::now();
@@ -1232,6 +1253,11 @@ impl WebServerHandle {
         self.state.viewer_addr()
     }
 
+    /// Active TLS/HTTPS status (`enabled`, `mode`, optional Tailscale `dns_name`).
+    pub fn tls_status(&self) -> tls::TlsStatusInfo {
+        self.state.tls_status()
+    }
+
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         self.state.registry.notify_lifecycle_wakeup();
@@ -1290,6 +1316,30 @@ pub fn start_web_server_with_listener(
     logs: LogBuffer,
     global_stop: Arc<AtomicBool>,
     prebound_listener: Option<TcpListener>,
+) -> Result<WebServerHandle> {
+    start_web_server_with_options(
+        bind_addr,
+        admin_token_opt,
+        view_token_opt,
+        registry,
+        logs,
+        global_stop,
+        prebound_listener,
+        None,
+    )
+}
+
+/// Start the Web Admin Console & Extended-Screen Viewer server with optional TLS (`rustls` / Tailscale cert).
+#[allow(clippy::too_many_arguments)]
+pub fn start_web_server_with_options(
+    bind_addr: &str,
+    admin_token_opt: Option<String>,
+    view_token_opt: Option<String>,
+    registry: Arc<SessionRegistry>,
+    logs: LogBuffer,
+    global_stop: Arc<AtomicBool>,
+    prebound_listener: Option<TcpListener>,
+    tls_runtime: Option<tls::TlsRuntime>,
 ) -> Result<WebServerHandle> {
     let listener = match prebound_listener {
         Some(l) => l,
@@ -1359,6 +1409,7 @@ pub fn start_web_server_with_listener(
         active_conns: AtomicUsize::new(0),
         mux_cache: Arc::new(SharedWebMuxer::new()),
         p2p: Arc::new(P2pRelayHub::new(registry.is_p2p_relay_enabled())),
+        tls: tls_runtime,
     });
 
     // Wire Web Admin approval queue, cancellation hook & dynamic Viewer listener lifecycle hook into SessionRegistry
@@ -1610,8 +1661,56 @@ fn run_web_accept_loop(
                         }
                     }
                     let _guard = ConnGuard(st_c.clone(), peer.ip());
-                    if let Err(e) = handle_connection(stream, peer, st_c, stop_c, stop_gc, scope) {
-                        debug!("[web {peer}] connection ended: {e:#}");
+                    let tls_cfg = st_c.tls_server_config().cloned();
+                    match tls::WebStream::accept(
+                        stream,
+                        tls_cfg.as_ref(),
+                        Instant::now() + HTTP_REQUEST_DEADLINE,
+                    ) {
+                        Ok(tls::AcceptOutcome::Ready(web_stream)) => {
+                            if let Err(e) =
+                                handle_connection(web_stream, peer, st_c, stop_c, stop_gc, scope)
+                            {
+                                debug!("[web {peer}] connection ended: {e:#}");
+                            }
+                        }
+                        Ok(tls::AcceptOutcome::PlainHttpOnHttpsPort(mut raw_tcp)) => {
+                            // Gracefully redirect accidental `http://` visits on an HTTPS listener to `https://`.
+                            let mut redirect_host = st_c
+                                .tls_status()
+                                .dns_name
+                                .map(|d| format!("{d}:{}", st_c.web_addr.port()));
+                            let mut req_path = "/".to_string();
+                            if let Ok(Some(req)) = http::read_http_request(&raw_tcp) {
+                                if !req.path.is_empty() && req.path.starts_with('/') {
+                                    req_path = match req.query {
+                                        Some(q) if !q.is_empty() => format!("{}?{q}", req.path),
+                                        _ => req.path,
+                                    };
+                                }
+                                if let Some(h) = req.headers.get("host").map(|s| s.trim()) {
+                                    let safe_host = !h.is_empty()
+                                        && h.len() <= 255
+                                        && !h.contains('\r')
+                                        && !h.contains('\n')
+                                        && !h.contains('/');
+                                    if safe_host {
+                                        redirect_host = Some(h.to_string());
+                                    }
+                                }
+                            }
+                            if let Some(host_val) = redirect_host {
+                                let loc = format!("https://{host_val}{req_path}");
+                                let resp = format!(
+                                    "HTTP/1.1 301 Moved Permanently\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = raw_tcp.write_all(resp.as_bytes());
+                            }
+                            let _ = raw_tcp.shutdown(Shutdown::Both);
+                        }
+                        Err(e) => {
+                            debug!("[web {peer}] TLS accept failed: {e:#}");
+                        }
                     }
                 });
             }

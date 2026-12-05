@@ -494,6 +494,11 @@ pub struct AutoScreenshotConfig {
     /// Capture interval in seconds (`1..=3600`, default `5`).
     #[serde(default = "default_auto_screenshot_interval_secs")]
     pub interval_secs: u64,
+    /// Minimum visual change percentage (`0..=100`, default `0`) required to save a new frame in
+    /// `OnChange` mode. `0` saves on any pixel/byte change (exact SHA-256 dedup); `1..=100`
+    /// computes visual diff against the last saved screenshot and skips minor jitter below the threshold.
+    #[serde(default)]
+    pub min_change_percent: u8,
     /// Automatic stop delay in seconds (`0` = unlimited, up to `86400`).
     #[serde(default)]
     pub duration_secs: u64,
@@ -514,6 +519,7 @@ impl Default for AutoScreenshotConfig {
             screen_id: default_auto_screenshot_screen(),
             mode: AutoScreenshotMode::OnChange,
             interval_secs: default_auto_screenshot_interval_secs(),
+            min_change_percent: 0,
             duration_secs: 0,
             max_count: 0,
             stop_on_lock: true,
@@ -552,6 +558,7 @@ impl AutoScreenshotConfig {
             cleaned
         };
         self.interval_secs = self.interval_secs.clamp(1, 3600);
+        self.min_change_percent = self.min_change_percent.min(100);
         self.duration_secs = self.duration_secs.min(86_400);
         self.max_count = self.max_count.min(10_000);
     }
@@ -1100,6 +1107,15 @@ pub struct UserConfigFile {
     /// Optional custom FFmpeg executable path for Linux/Windows capture & encoding (empty = `"ffmpeg"` from `PATH`).
     #[serde(default, skip_serializing_if = "is_default_ffmpeg_path")]
     pub ffmpeg_path: String,
+    /// Optional PEM certificate path for HTTPS/WSS Web serving.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tls_cert: String,
+    /// Optional PEM private key path for HTTPS/WSS Web serving.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tls_key: String,
+    /// Auto-provision & renew HTTPS certificate via `tailscale cert`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tls_tailscale: bool,
     #[serde(default)]
     pub trusted_devices: Vec<TrustedDevice>,
 }
@@ -1135,6 +1151,9 @@ impl Default for UserConfigFile {
             screenshot_dir: String::new(),
             auto_screenshot: AutoScreenshotConfig::default(),
             ffmpeg_path: String::new(),
+            tls_cert: String::new(),
+            tls_key: String::new(),
+            tls_tailscale: false,
             trusted_devices: Vec::new(),
         }
     }

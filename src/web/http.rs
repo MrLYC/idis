@@ -1,3 +1,4 @@
+use super::tls::{WebReadHalf, WebStream, WebWriteHalf};
 use super::{HTTP_REQUEST_DEADLINE, MAX_HTTP_REQUEST_BYTES, MAX_WS_CONTROL_PAYLOAD};
 use anyhow::Result;
 use base64::Engine as _;
@@ -50,6 +51,31 @@ fn read_line_unbuffered<R: Read>(
     String::from_utf8(buf)
         .map(Some)
         .map_err(|_| anyhow::anyhow!("non-UTF-8 HTTP header"))
+}
+
+pub(super) fn read_http_request_web(stream: &mut WebStream) -> Result<Option<HttpRequest>> {
+    let deadline = Instant::now() + HTTP_REQUEST_DEADLINE;
+    let mut reader = WebDeadlineReader { stream, deadline };
+    read_http_request_from(&mut reader, deadline, |_| Ok(()))
+}
+
+struct WebDeadlineReader<'a> {
+    stream: &'a mut WebStream,
+    deadline: Instant,
+}
+
+impl Read for WebDeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let rem = self.deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "HTTP request deadline exceeded",
+            ));
+        }
+        self.stream.set_read_timeout(Some(rem))?;
+        self.stream.read(buf)
+    }
 }
 
 pub(super) fn read_http_request_with_deadline(
@@ -379,7 +405,7 @@ pub(super) fn is_json_content_type(headers: &HashMap<String, String>) -> bool {
 }
 
 pub(super) fn send_response(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     status: &str,
     content_type: &str,
     extra_headers: &[String],
@@ -437,7 +463,7 @@ pub(super) fn csp_frame_src_for_host(headers: &HashMap<String, String>) -> Strin
     "'self'".to_string()
 }
 
-pub(super) fn send_svg_response(stream: &mut TcpStream, body: &[u8]) -> Result<()> {
+pub(super) fn send_svg_response(stream: &mut WebStream, body: &[u8]) -> Result<()> {
     send_response_with_csp(
         stream,
         "200 OK",
@@ -449,7 +475,7 @@ pub(super) fn send_svg_response(stream: &mut TcpStream, body: &[u8]) -> Result<(
 }
 
 pub(super) fn send_admin_html_response(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     body: &[u8],
     connect_src: &str,
     frame_src: &str,
@@ -461,7 +487,7 @@ pub(super) fn send_admin_html_response(
 }
 
 pub(super) fn send_viewer_html_response(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     extra_headers: &[String],
     body: &[u8],
     frame_ancestors: Option<&str>,
@@ -483,7 +509,7 @@ pub(super) fn send_viewer_html_response(
 }
 
 fn send_response_with_csp(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     status: &str,
     content_type: &str,
     csp: &str,
@@ -494,7 +520,7 @@ fn send_response_with_csp(
 }
 
 fn send_response_with_csp_and_framing(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     status: &str,
     content_type: &str,
     csp: &str,
@@ -524,8 +550,7 @@ fn send_response_with_csp_and_framing(
         hdr.push_str("\r\n");
     }
     hdr.push_str("\r\n");
-    crate::protocol::framing::write_tcp_vectored_with_deadline(
-        stream,
+    stream.write_vectored_with_deadline(
         &[hdr.as_bytes(), body],
         Instant::now() + HTTP_REQUEST_DEADLINE,
     )?;
@@ -533,7 +558,7 @@ fn send_response_with_csp_and_framing(
 }
 
 pub(super) fn send_json<T: Serialize>(
-    stream: &mut TcpStream,
+    stream: &mut WebStream,
     status: &str,
     extra_headers: &[String],
     value: &T,
@@ -580,6 +605,126 @@ pub(super) fn write_ws_frame_with_deadline<W: Write>(
         deadline,
     )
     .map_err(|e| std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{e:#}")))
+}
+
+pub(super) fn write_ws_frame_web_deadline(
+    writer: &mut WebWriteHalf,
+    opcode: u8,
+    payload: &[u8],
+    deadline: Instant,
+) -> std::io::Result<()> {
+    let (hdr, hdr_len) = encode_ws_server_header(opcode, payload.len());
+    writer.write_vectored_with_deadline(&[&hdr[..hdr_len], payload], deadline)
+}
+
+pub(super) fn read_ws_control_frame_web_deadline(
+    reader: &mut WebReadHalf,
+    idle_timeout: std::time::Duration,
+    frame_deadline: std::time::Duration,
+) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+    let _ = reader.set_read_timeout(Some(idle_timeout));
+    let mut hdr = [0u8; 2];
+    loop {
+        match reader.read(&mut hdr[0..1]) {
+            Ok(0) => return Ok(None),
+            Ok(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let deadline = Instant::now() + frame_deadline;
+    let mut wrapped = WebHalfDeadlineReader { reader, deadline };
+    let res = read_ws_control_frame_after_first_byte(&mut wrapped, hdr[0]);
+    let _ = reader.set_read_timeout(Some(idle_timeout));
+    res
+}
+
+struct WebHalfDeadlineReader<'a> {
+    reader: &'a mut WebReadHalf,
+    deadline: Instant,
+}
+
+impl Read for WebHalfDeadlineReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let rem = self.deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "websocket client frame read deadline exceeded",
+            ));
+        }
+        self.reader.set_read_timeout(Some(rem))?;
+        self.reader.read(buf)
+    }
+}
+
+fn read_ws_control_frame_after_first_byte<R: Read>(
+    reader: &mut R,
+    first_byte: u8,
+) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+    let mut second = [0u8; 1];
+    read_exact_with_deadline(reader, &mut second, None, &mut |_| Ok(())).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("incomplete websocket frame header: {e}"),
+        )
+    })?;
+    let fin = (first_byte & 0x80) != 0;
+    let rsv = first_byte & 0x70;
+    let opcode = first_byte & 0x0F;
+    let masked = (second[0] & 0x80) != 0;
+    if rsv != 0 || !masked || (opcode >= 0x8 && !fin) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid RFC 6455 client websocket frame flags",
+        ));
+    }
+    let mut len = (second[0] & 0x7F) as u64;
+    if len == 126 {
+        let mut ext = [0u8; 2];
+        read_exact_with_deadline(reader, &mut ext, None, &mut |_| Ok(())).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("ws ext16: {e}"))
+        })?;
+        len = u16::from_be_bytes(ext) as u64;
+    } else if len == 127 {
+        let mut ext = [0u8; 8];
+        read_exact_with_deadline(reader, &mut ext, None, &mut |_| Ok(())).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("ws ext64: {e}"))
+        })?;
+        len = u64::from_be_bytes(ext);
+    }
+    let max_len = if opcode >= 0x8 {
+        MAX_WS_CONTROL_PAYLOAD
+    } else {
+        96 * 1024
+    };
+    if len > max_len {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "websocket client frame too large",
+        ));
+    }
+    let mut mask_key = [0u8; 4];
+    if masked {
+        read_exact_with_deadline(reader, &mut mask_key, None, &mut |_| Ok(())).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("ws mask: {e}"))
+        })?;
+    }
+    let mut payload = vec![0u8; len as usize];
+    if len > 0 {
+        read_exact_with_deadline(reader, &mut payload, None, &mut |_| Ok(())).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("ws payload: {e}"),
+            )
+        })?;
+    }
+    if masked {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask_key[i % 4];
+        }
+    }
+    Ok(Some((opcode, payload)))
 }
 
 /// Write a single unmasked server->client RFC 6455 WebSocket frame to a `TcpStream` under a strict
@@ -703,7 +848,7 @@ fn read_ws_control_frame_inner<R: Read>(
     let max_len = if opcode >= 0x8 {
         MAX_WS_CONTROL_PAYLOAD
     } else {
-        MAX_HTTP_REQUEST_BYTES as u64
+        96 * 1024
     };
     if len > max_len {
         return Err(std::io::Error::new(

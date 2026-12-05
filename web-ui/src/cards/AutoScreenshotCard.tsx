@@ -20,6 +20,15 @@ const INTERVAL_PRESETS = [
   { value: 'custom', label: '自定义' },
 ];
 
+const THRESHOLD_PRESETS = [
+  { value: '0', label: '0% · 任何变化' },
+  { value: '1', label: '1% · 忽略光标/时钟', okStyle: true },
+  { value: '3', label: '3% · 轻微变化' },
+  { value: '5', label: '5% · 明显变化' },
+  { value: '10', label: '10% · 大幅切屏' },
+  { value: 'custom', label: '自定义' },
+];
+
 const DURATION_PRESETS = [
   { value: '0', label: '不限时长' },
   { value: '600', label: '10 分钟' },
@@ -38,10 +47,16 @@ const COUNT_PRESETS = [
 
 const STOP_REASON_ZH: Record<string, string> = {
   manual: '手动停止',
+  gesture_toggle: 'iPad 手势停止',
+  restarted: '已重启任务',
   host_locked: '主机锁屏已自动停止',
+  host_screen_locked: '主机锁屏已自动停止',
   screen_gone: '目标屏幕已断开',
+  target_screen_removed: '目标屏幕已断开',
   duration_reached: '已达最长运行时间',
+  duration_elapsed: '已达最长运行时间',
   max_count_reached: '已达最多保存张数',
+  safety_limit_reached: '已达安全保存上限',
   shutdown: '服务已停止',
 };
 
@@ -52,6 +67,8 @@ export function AutoScreenshotCard({ state, syncGen = 0, onRefresh }: AutoScreen
     mode: 'on_change' as const,
     screen_id: 'main',
     interval_secs: 5,
+    min_change_percent: 0,
+    last_change_percent: null,
     duration_secs: 0,
     max_count: 0,
     stop_on_lock: true,
@@ -67,14 +84,18 @@ export function AutoScreenshotCard({ state, syncGen = 0, onRefresh }: AutoScreen
   ];
 
   const ivKeyOf = (v: number) => (INTERVAL_PRESETS.some((p) => p.value === String(v)) ? String(v) : 'custom');
+  const thrKeyOf = (v: number) => (THRESHOLD_PRESETS.some((p) => p.value === String(v)) ? String(v) : 'custom');
   const durKeyOf = (v: number) => (DURATION_PRESETS.some((p) => p.value === String(v)) ? String(v) : 'custom');
   const cntKeyOf = (v: number) => (COUNT_PRESETS.some((p) => p.value === String(v)) ? String(v) : 'custom');
 
+  const serverThr = Math.max(0, Math.min(100, Math.round(Number(a.min_change_percent ?? 0) || 0)));
   const serverDraft = {
     screenId: a.screen_id || 'main',
     mode: a.mode || 'on_change',
     ivKey: ivKeyOf(a.interval_secs || 5),
     intervalSecs: String(a.interval_secs || 5),
+    thrKey: thrKeyOf(serverThr),
+    minChangePercent: String(serverThr),
     durKey: durKeyOf(a.duration_secs || 0),
     durationSecs: String(a.duration_secs || 0),
     cntKey: cntKeyOf(a.max_count || 0),
@@ -88,10 +109,15 @@ export function AutoScreenshotCard({ state, syncGen = 0, onRefresh }: AutoScreen
 
   const startCapture = async () => {
     const iv = Number(draft.intervalSecs);
+    const thr = Number(draft.minChangePercent);
     const dur = Number(draft.durationSecs);
     const cnt = Number(draft.maxCount);
     if (!Number.isInteger(iv) || iv < 1 || iv > 3600) {
       setMsg({ text: '截屏间隔需在 1 ~ 3600 秒之间', kind: 'err' });
+      return;
+    }
+    if (!Number.isInteger(thr) || thr < 0 || thr > 100) {
+      setMsg({ text: '最小变化阈值需在 0 ~ 100% 之间', kind: 'err' });
       return;
     }
     if (!Number.isInteger(dur) || dur < 0 || dur > 86400) {
@@ -106,6 +132,7 @@ export function AutoScreenshotCard({ state, syncGen = 0, onRefresh }: AutoScreen
       screen_id: draft.screenId,
       mode: draft.mode,
       interval_secs: iv,
+      min_change_percent: thr,
       duration_secs: dur,
       max_count: cnt,
       stop_on_lock: draft.stopOnLock,
@@ -188,6 +215,42 @@ export function AutoScreenshotCard({ state, syncGen = 0, onRefresh }: AutoScreen
             />
           </div>
         </div>
+
+        {draft.mode === 'on_change' && (
+          <div class="sku-row" id="autoShotThresholdRow">
+            <div class="sku-label">最小变化阈值</div>
+            <div class="sku-body">
+              <SkuChips
+                id="autoShotThresholdChips"
+                disabled={locked}
+                options={THRESHOLD_PRESETS}
+                selected={draft.thrKey}
+                onSelect={(val) => {
+                  if (val === 'custom') patchDraft({ thrKey: 'custom' });
+                  else patchDraft({ thrKey: String(val), minChangePercent: String(val) });
+                }}
+              />
+              {draft.thrKey === 'custom' && (
+                <div class="sku-custom">
+                  <input
+                    id="autoShotThresholdInput"
+                    type="number"
+                    min={0}
+                    max={100}
+                    disabled={locked}
+                    style={{ width: '84px' }}
+                    value={draft.minChangePercent}
+                    onInput={(e) => patchDraft({ minChangePercent: (e.currentTarget as HTMLInputElement).value })}
+                  />
+                  <span style={{ fontSize: '12px', color: 'var(--muted)' }}>%（0=任何像素变化都保存）</span>
+                </div>
+              )}
+              <div style={{ fontSize: '12px', color: 'var(--muted)', marginTop: '4px' }}>
+                对比上一张已保存图片，变化比例低于阈值时自动跳过，避免存下时钟/光标等重复截屏。
+              </div>
+            </div>
+          </div>
+        )}
 
         <div class="sku-row">
           <div class="sku-label">检测 / 截屏间隔</div>
@@ -312,7 +375,7 @@ export function AutoScreenshotCard({ state, syncGen = 0, onRefresh }: AutoScreen
             {a.last_error
               ? `最近异常：${a.last_error}`
               : a.running
-                ? `已保存 ${a.captured_count ?? a.saved_count ?? 0} 张 · 去重跳过 ${a.skipped_unchanged ?? 0} 次${a.waiting_for_change ? ' · 画面静止等待变化' : ''}${typeof a.remaining_secs === 'number' ? ` · 剩余 ${a.remaining_secs}s` : ''}${(a.last_saved_path || a.last_file) ? ` · 最近：${a.last_saved_path || a.last_file}` : ''}`
+                ? `已保存 ${a.captured_count ?? a.saved_count ?? 0} 张 · 去重跳过 ${a.skipped_unchanged ?? 0} 次${a.mode === 'on_change' && (a.min_change_percent ?? 0) > 0 ? ` · 阈值 ≥${a.min_change_percent}%` : ''}${typeof a.last_change_percent === 'number' ? `（最近变化 ${a.last_change_percent.toFixed(1)}%）` : ''}${a.waiting_for_change ? ' · 画面静止等待变化' : ''}${typeof a.remaining_secs === 'number' ? ` · 剩余 ${a.remaining_secs}s` : ''}${(a.last_saved_path || a.last_file) ? ` · 最近：${a.last_saved_path || a.last_file}` : ''}`
                 : `${stopReasonText ? `${stopReasonText} · ` : ''}保存目录：${a.output_dir || state.settings.screenshot_dir || state.settings.default_screenshot_dir || '系统默认图片目录'}${(a.last_saved_path || a.last_file) ? ` · 上次保存：${a.last_saved_path || a.last_file}` : ''}`}
           </span>
           <span class="row">

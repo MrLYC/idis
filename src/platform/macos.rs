@@ -119,6 +119,9 @@ extern "C" {
     ) -> *mut c_void;
     fn id_macos_list_shareable_windows() -> *mut c_char;
     fn id_macos_get_shareable_window(window_id: u32) -> *mut c_char;
+    fn id_macos_activate_window(window_id: u32) -> i32;
+    fn id_macos_clipboard_read() -> *mut c_char;
+    fn id_macos_clipboard_write(utf8: *const u8, len: usize) -> i32;
     fn id_macos_move_cursor_to_display(handle: *mut c_void);
     fn id_macos_inject_mouse(
         handle: *mut c_void,
@@ -931,6 +934,39 @@ impl DisplayBackend for MacOsBackend {
         parsed
     }
 
+    fn activate_shareable_window(&self, window_id: u32) -> Result<()> {
+        let rc = unsafe { id_macos_activate_window(window_id) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            anyhow::bail!("无法唤起目标窗口（窗口可能已关闭或无权限）")
+        }
+    }
+
+    fn read_clipboard_text(&self) -> Result<String> {
+        let raw = unsafe { id_macos_clipboard_read() };
+        if raw.is_null() {
+            anyhow::bail!("无法读取主机剪贴板（当前可能处于无图形会话状态）");
+        }
+        let text = unsafe { std::ffi::CStr::from_ptr(raw).to_string_lossy().into_owned() };
+        unsafe { id_macos_free_bytes(raw as *mut u8) };
+        Ok(text)
+    }
+
+    fn write_clipboard_text(&self, text: &str) -> Result<()> {
+        if text.len() > crate::platform::MAX_CLIPBOARD_BYTES {
+            anyhow::bail!("剪贴板文本超出 64 KiB 上限");
+        }
+        let rc = unsafe { id_macos_clipboard_write(text.as_ptr(), text.len()) };
+        if rc == 0 {
+            Ok(())
+        } else if rc == -2 {
+            anyhow::bail!("剪贴板文本超出 64 KiB 上限")
+        } else {
+            anyhow::bail!("写入主机剪贴板失败")
+        }
+    }
+
     fn find_shareable_window(&self, window_id: u32) -> Option<crate::platform::ShareableWindowInfo> {
         let raw = unsafe { id_macos_get_shareable_window(window_id) };
         if raw.is_null() {
@@ -942,6 +978,39 @@ impl DisplayBackend for MacOsBackend {
         };
         unsafe { id_macos_free_bytes(raw as *mut u8) };
         parsed
+    }
+
+    fn activate_shareable_window(&self, window_id: u32) -> Result<()> {
+        let rc = unsafe { id_macos_activate_window(window_id) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            anyhow::bail!("无法唤起目标窗口（窗口可能已关闭或无权限）")
+        }
+    }
+
+    fn read_clipboard_text(&self) -> Result<String> {
+        let raw = unsafe { id_macos_clipboard_read() };
+        if raw.is_null() {
+            anyhow::bail!("无法读取主机剪贴板（当前可能处于无图形会话状态）");
+        }
+        let text = unsafe { std::ffi::CStr::from_ptr(raw).to_string_lossy().into_owned() };
+        unsafe { id_macos_free_bytes(raw as *mut u8) };
+        Ok(text)
+    }
+
+    fn write_clipboard_text(&self, text: &str) -> Result<()> {
+        if text.len() > crate::platform::MAX_CLIPBOARD_BYTES {
+            anyhow::bail!("剪贴板文本超出 64 KiB 上限");
+        }
+        let rc = unsafe { id_macos_clipboard_write(text.as_ptr(), text.len()) };
+        if rc == 0 {
+            Ok(())
+        } else if rc == -2 {
+            anyhow::bail!("剪贴板文本超出 64 KiB 上限")
+        } else {
+            anyhow::bail!("写入主机剪贴板失败")
+        }
     }
 
     fn start_capture(

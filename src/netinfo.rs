@@ -96,9 +96,47 @@ impl HostConnectionInfo {
         self.wifi_endpoints.first().map(String::as_str)
     }
 
-    /// Preferred Web Viewer URL (`http://<IP>:<port>/view`) for QR code / quick-connect display.
+    /// Preferred Web Viewer URL (`http://<IP>:<port>/view` or `https://...`) for QR code / quick-connect display.
     pub fn primary_web_viewer_url(&self) -> Option<&str> {
         self.web_viewer_urls.first().map(String::as_str)
+    }
+
+    /// Upgrade Web Admin & Viewer URLs to `https://` when TLS is active, and prepend the verified
+    /// Tailscale MagicDNS URL as the primary endpoint when available.
+    pub fn apply_tls(
+        &mut self,
+        tls_enabled: bool,
+        tls_dns_name: Option<&str>,
+        admin_port: Option<u16>,
+        viewer_port: Option<u16>,
+    ) {
+        if !tls_enabled {
+            return;
+        }
+        for u in &mut self.web_admin_urls {
+            if let Some(rest) = u.strip_prefix("http://") {
+                *u = format!("https://{rest}");
+            }
+        }
+        for u in &mut self.web_viewer_urls {
+            if let Some(rest) = u.strip_prefix("http://") {
+                *u = format!("https://{rest}");
+            }
+        }
+        if let Some(dns) = tls_dns_name.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(port) = admin_port {
+                let primary_admin = format!("https://{dns}:{port}/");
+                if !self.web_admin_urls.contains(&primary_admin) {
+                    self.web_admin_urls.insert(0, primary_admin);
+                }
+            }
+            if let Some(port) = viewer_port {
+                let primary_viewer = format!("https://{dns}:{port}/view");
+                if !self.web_viewer_urls.contains(&primary_viewer) {
+                    self.web_viewer_urls.insert(0, primary_viewer);
+                }
+            }
+        }
     }
 }
 

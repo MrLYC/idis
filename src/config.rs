@@ -515,6 +515,18 @@ pub struct AppConfig {
     #[arg(long, env = "IDIS_WEB_VIEW_TOKEN", help_heading = "Web Console & P2P")]
     pub web_view_token: Option<String>,
 
+    /// Optional PEM certificate file path to serve Web Admin & Viewer over HTTPS/WSS (must pair with --tls-key)
+    #[arg(long, env = "IDIS_TLS_CERT", help_heading = "Web Console & P2P")]
+    pub tls_cert: Option<String>,
+
+    /// Optional PEM private key file path to serve Web Admin & Viewer over HTTPS/WSS (must pair with --tls-cert)
+    #[arg(long, env = "IDIS_TLS_KEY", help_heading = "Web Console & P2P")]
+    pub tls_key: Option<String>,
+
+    /// Automatically provision & renew a valid HTTPS certificate via `tailscale cert` (unlocks WakeLock, Document PiP & Clipboard API)
+    #[arg(long, default_value_t = false, env = "IDIS_TLS_TAILSCALE", help_heading = "Web Console & P2P")]
+    pub tls_tailscale: bool,
+
     /// Default virtual/main display width for Web secondary screen (0 = auto match host main display / iPad; default: 1280)
     #[arg(long, default_value_t = 1280, help_heading = "Web Console & P2P")]
     pub web_width: u32,

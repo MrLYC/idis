@@ -37,6 +37,7 @@ export function createDirectPipController(deps = {}) {
   const firstFrameTimeoutMs = deps.firstFrameTimeoutMs ?? FIRST_FRAME_TIMEOUT_MS;
   const readyIdleTimeoutMs = deps.readyIdleTimeoutMs ?? READY_IDLE_TIMEOUT_MS;
   const webkitVerifyMs = deps.webkitVerifyMs ?? 600;
+  const onFault = typeof deps.onFault === 'function' ? deps.onFault : null;
 
   const listeners = new Set();
   let state = { activeScreenId: null, busyScreenId: null, readyScreenId: null, label: '' };
@@ -66,9 +67,26 @@ export function createDirectPipController(deps = {}) {
   let userPaused = false;
   let readyExpiryTimer = 0;
   let wsWatchdogTimer = 0;
+  let liveGuardTimer = 0;
   let lastWsActivityAt = 0;
+  let lastStallFaultAt = 0;
+  let lastBlackFrameFaultAt = 0;
+  let mediaAppendsSincePip = 0;
+  let noFrameTicks = 0;
+  let frozenDecodeTicks = 0;
+  let lastObservedDecoded = -1;
+  let lastObservedAppends = 0;
   let statusCb = null;
   let pageHideBound = false;
+
+  function emitFault(kind, summary, detail = '') {
+    if (!onFault) return;
+    try {
+      onFault(kind, summary, detail);
+    } catch {
+      // ignore fault reporter error
+    }
+  }
 
   function emitState(next) {
     state = { ...state, ...next };
@@ -100,6 +118,76 @@ export function createDirectPipController(deps = {}) {
     if (!v || !doc) return false;
     if (doc.pictureInPictureElement === v) return true;
     return v.webkitPresentationMode === 'picture-in-picture';
+  }
+
+  function hasDecodedFrame(v) {
+    if (!v) return false;
+    if (v.readyState < 2) return false;
+    return v.videoWidth === undefined || v.videoWidth > 0;
+  }
+
+  function clearLiveGuard() {
+    if (liveGuardTimer) {
+      clearTimer(liveGuardTimer);
+      liveGuardTimer = 0;
+    }
+    noFrameTicks = 0;
+    frozenDecodeTicks = 0;
+    lastObservedDecoded = -1;
+    lastObservedAppends = 0;
+  }
+
+  function armLiveGuard(v, gen) {
+    clearLiveGuard();
+    if (!v) return;
+    const scheduleTick = () => {
+      liveGuardTimer = setTimer(() => {
+        liveGuardTimer = 0;
+        if (streamGen !== gen || !ws || videoEl !== v) return;
+        if (!userPaused && isPipActiveOnVideo(v)) {
+          trimAndChaseLive(v);
+          const now = nowFn();
+          if (!hasDecodedFrame(v)) {
+            noFrameTicks++;
+            if (noFrameTicks >= 3 && now - lastBlackFrameFaultAt >= 10000) {
+              lastBlackFrameFaultAt = now;
+              emitFault(
+                'pip_black_frame',
+                '画中画已弹出但无可用解码帧',
+                `readyState=${v.readyState} videoWidth=${v.videoWidth ?? 'n/a'}`,
+              );
+              sendNeedIdr();
+            }
+          } else {
+            noFrameTicks = 0;
+            const q = typeof v.getVideoPlaybackQuality === 'function' ? v.getVideoPlaybackQuality() : null;
+            const decoded = q && typeof q.totalVideoFrames === 'number' ? q.totalVideoFrames : -1;
+            if (decoded >= 0) {
+              if (mediaAppendsSincePip > lastObservedAppends + 4 && decoded === lastObservedDecoded) {
+                frozenDecodeTicks++;
+                if (frozenDecodeTicks >= 4 && now - lastBlackFrameFaultAt >= 10000) {
+                  lastBlackFrameFaultAt = now;
+                  emitFault(
+                    'pip_black_frame',
+                    '画中画持续收到视频帧但解码停滞',
+                    `decoded=${decoded} appends=${mediaAppendsSincePip}`,
+                  );
+                  sendNeedIdr();
+                }
+              } else {
+                frozenDecodeTicks = 0;
+              }
+              lastObservedDecoded = decoded;
+              lastObservedAppends = mediaAppendsSincePip;
+            }
+          }
+        }
+        if (isPipActiveOnVideo(v)) {
+          scheduleTick();
+        }
+      }, 500);
+    };
+    scheduleTick();
   }
 
   function clearReadyExpiry() {
@@ -150,6 +238,7 @@ export function createDirectPipController(deps = {}) {
   function closeWsOnly() {
     cancelPending();
     clearWsWatchdog();
+    clearLiveGuard();
     streamGen++;
     const oldWs = ws;
     ws = null;
@@ -225,27 +314,74 @@ export function createDirectPipController(deps = {}) {
   }
 
   async function exitPipIfActive(v) {
-    if (!v || !isPipActiveOnVideo(v)) return;
-    try {
-      if (doc.pictureInPictureElement === v && typeof doc.exitPictureInPicture === 'function') {
-        await doc.exitPictureInPicture();
-      } else if (v.webkitPresentationMode === 'picture-in-picture' && typeof v.webkitSetPresentationMode === 'function') {
-        v.webkitSetPresentationMode('inline');
+    const hasDocPip = !!(doc && doc.pictureInPictureElement && typeof doc.exitPictureInPicture === 'function');
+    const hasWebkitPip = !!(
+      v &&
+      v.webkitPresentationMode === 'picture-in-picture' &&
+      typeof v.webkitSetPresentationMode === 'function'
+    );
+    if (!hasDocPip && !hasWebkitPip) return null;
+    let exitErr = null;
+    if (hasDocPip) {
+      try {
+        let timedOut = false;
+        await Promise.race([
+          doc.exitPictureInPicture(),
+          new Promise((resolve) => {
+            setTimer(() => {
+              timedOut = true;
+              resolve();
+            }, 800);
+          }),
+        ]);
+        if (timedOut && doc.pictureInPictureElement) {
+          exitErr = 'exitPictureInPicture_timeout';
+        }
+      } catch (e) {
+        exitErr = String(e?.message || e || 'exitPictureInPicture_error');
       }
-    } catch {
-      // ignore exit error
     }
+    if (
+      v &&
+      v.webkitPresentationMode === 'picture-in-picture' &&
+      typeof v.webkitSetPresentationMode === 'function'
+    ) {
+      try {
+        v.webkitSetPresentationMode('inline');
+      } catch (e) {
+        exitErr = exitErr || String(e?.message || e || 'webkit_exit_error');
+      }
+    }
+    return exitErr;
   }
 
   async function closeDirectPip() {
     const v = videoEl;
-    const wasInPip = isPipActiveOnVideo(v);
+    const wasInPip = isPipActiveOnVideo(v) || !!(doc && doc.pictureInPictureElement);
     switchingScreen = false;
     userClosedDuringSwitch = false;
     pendingScreenKey = null;
     pendingLabel = '';
-    await exitPipIfActive(v);
-    stopDirectStream(true, wasInPip);
+    const exitErr = await exitPipIfActive(v);
+    const stillStuckInPip = !!(v && isPipActiveOnVideo(v)) || !!(doc && doc.pictureInPictureElement);
+    if (exitErr || stillStuckInPip) {
+      emitFault(
+        'pip_close_failed',
+        '关闭画中画时浏览器退出失败或超时，已触发强制拆除',
+        exitErr || 'pip_still_active_after_exit',
+      );
+    }
+    // If the browser refused to exit PiP cleanly, tear down src & detach synchronously so
+    // the OS PiP window cannot remain wedged open. Otherwise keep the safe deferred clear.
+    stopDirectStream(true, wasInPip && !stillStuckInPip);
+    if (stillStuckInPip && v) {
+      try {
+        v.remove?.();
+      } catch {
+        // ignore
+      }
+      if (videoEl === v) videoEl = null;
+    }
     resetUiState();
   }
 
@@ -289,19 +425,34 @@ export function createDirectPipController(deps = {}) {
     v.setAttribute?.('aria-hidden', 'true');
     try { v.disableRemotePlayback = true; } catch { /* ignore */ }
     if (v.style) {
-      v.style.cssText = 'position:fixed;right:0;bottom:0;width:2px;height:2px;opacity:0.01;pointer-events:none;z-index:-1;';
+      // Keep z-index >= 0 and non-degenerate 16x16 dimensions so macOS Chrome/Safari
+      // occlusion tracking never culls the video compositor layer before PiP attaches.
+      v.style.cssText = 'position:fixed;right:0;bottom:0;width:16px;height:16px;opacity:0.01;pointer-events:none;z-index:0;';
     }
-    v.addEventListener('enterpictureinpicture', () => {
+    const onEnteredPip = () => {
+      mediaAppendsSincePip = 0;
       emitState({ activeScreenId: pendingScreenKey || state.activeScreenId, readyScreenId: null, label: pendingLabel || state.label });
-    });
+      pendingSeekAfterReset = true;
+      trimAndChaseLive(v);
+      if (v.paused && !userPaused) v.play().catch(() => {});
+      sendNeedIdr();
+      if (ws) armLiveGuard(v, streamGen);
+    };
+    v.addEventListener('enterpictureinpicture', onEnteredPip);
     v.addEventListener('leavepictureinpicture', onPipClosedByUser);
     v.addEventListener('webkitpresentationmodechanged', () => {
       if (v.webkitPresentationMode === 'picture-in-picture') {
-        emitState({ activeScreenId: pendingScreenKey || state.activeScreenId, readyScreenId: null, label: pendingLabel || state.label });
+        onEnteredPip();
       } else if (state.activeScreenId) {
         onPipClosedByUser();
       }
     });
+    const onPlaybackStall = () => {
+      if (!ws || userPaused) return;
+      trimAndChaseLive(v);
+    };
+    v.addEventListener('waiting', onPlaybackStall);
+    v.addEventListener('stalled', onPlaybackStall);
     v.addEventListener('pause', () => {
       if (!isPipActiveOnVideo(v) || !ws) return;
       userPaused = true;
@@ -337,9 +488,27 @@ export function createDirectPipController(deps = {}) {
   function trimAndChaseLive(v) {
     if (!sourceBuffer || sourceBuffer.updating || !v.buffered || v.buffered.length === 0) return;
     const forceSeek = pendingSeekAfterReset;
+    const lastIdx = v.buffered.length - 1;
+    const start = v.buffered.start(0);
+    const lastRangeStart = v.buffered.start(lastIdx);
+    const end = v.buffered.end(lastIdx);
+    const hasGapStall = !forceSeek && v.buffered.length > 1 && v.currentTime < lastRangeStart;
+    const hasSevereDrift = !forceSeek && v.currentTime > end + 0.5;
+    if (hasGapStall || hasSevereDrift) {
+      const now = nowFn();
+      if (now - lastStallFaultAt >= 5000) {
+        lastStallFaultAt = now;
+        emitFault(
+          'mse_stall',
+          hasGapStall ? '画中画缓冲出现多段空洞，已自动跳帧恢复' : '画中画播放时钟超出缓冲末尾，已自动追平',
+          `ranges=${v.buffered.length} ct=${Number(v.currentTime).toFixed(2)} rangeStart=${Number(lastRangeStart).toFixed(2)} end=${Number(end).toFixed(2)}`,
+        );
+      }
+    }
     const plan = computeChasePlan({
-      start: v.buffered.start(0),
-      end: v.buffered.end(v.buffered.length - 1),
+      start,
+      end,
+      lastRangeStart,
       currentTime: v.currentTime,
       playbackRate: v.playbackRate || 1.0,
       lastIdrBufferedTime,
@@ -457,6 +626,9 @@ export function createDirectPipController(deps = {}) {
         return;
       }
       const finishedKind = lastAppendedKind;
+      if (finishedKind === 2 || finishedKind === 3) {
+        mediaAppendsSincePip++;
+      }
       if (finishedKind === 2 && v.buffered && v.buffered.length > 0) {
         lastIdrBufferedTime = v.buffered.end(v.buffered.length - 1);
       }
@@ -636,10 +808,13 @@ export function createDirectPipController(deps = {}) {
 
     const onFrameReady = () => {
       if (streamGen !== myGen) return;
+      if (!hasDecodedFrame(v)) return;
       settlePending(myGen, { ok: true });
     };
-    v.addEventListener('loadeddata', onFrameReady, { once: true });
-    v.addEventListener('canplay', onFrameReady, { once: true });
+    v.addEventListener('loadeddata', onFrameReady);
+    v.addEventListener('canplay', onFrameReady);
+    v.addEventListener('playing', onFrameReady);
+    v.addEventListener('resize', onFrameReady);
 
     const loc = getLocation();
     const wsProto = loc.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -659,6 +834,12 @@ export function createDirectPipController(deps = {}) {
           handleInitMeta(v, myGen, meta);
         } else if (meta.type === 'host_lock' && meta.locked) {
           void failAndClose('主机已锁屏，画中画预览已暂停并自动关闭');
+        } else if (meta.type === 'capture_hint' && meta.message) {
+          if (pendingAttempt && pendingAttempt.gen === myGen) {
+            settlePending(myGen, { ok: false, reason: String(meta.message) });
+          } else {
+            onStatus?.(String(meta.message), 'warn');
+          }
         }
         return;
       }
@@ -698,6 +879,8 @@ export function createDirectPipController(deps = {}) {
     return result.finally(() => {
       v.removeEventListener('loadeddata', onFrameReady);
       v.removeEventListener('canplay', onFrameReady);
+      v.removeEventListener('playing', onFrameReady);
+      v.removeEventListener('resize', onFrameReady);
     });
   }
 
@@ -706,7 +889,7 @@ export function createDirectPipController(deps = {}) {
     const screenKey = normalizeKey(screenId);
     const v0 = videoEl;
 
-    if (state.readyScreenId === screenKey && !state.busyScreenId && v0 && v0.readyState >= 1 && ws && ws.readyState === 1) {
+    if (state.readyScreenId === screenKey && !state.busyScreenId && v0 && hasDecodedFrame(v0) && ws && ws.readyState === 1) {
       const readyGen = streamGen;
       clearReadyExpiry();
       emitState({ busyScreenId: screenKey, readyScreenId: null });
@@ -723,14 +906,24 @@ export function createDirectPipController(deps = {}) {
       return;
     }
 
-    if (state.activeScreenId === screenKey && isPipActiveOnVideo(v0)) {
+    // If the user clicks a currently busy button (or an active button while switching),
+    // immediately cancel & close instead of trapping them behind a disabled button.
+    if (state.busyScreenId === screenKey || (state.activeScreenId === screenKey && state.busyScreenId)) {
+      await closeDirectPip();
+      onStatus?.('已取消画中画', 'info');
+      return;
+    }
+
+    // Unconditionally close when the UI says this screen's PiP is active, even if the browser's
+    // pictureInPictureElement / webkitPresentationMode state drifted out of sync.
+    if (state.activeScreenId === screenKey) {
       await closeDirectPip();
       onStatus?.('画中画已关闭', 'info');
       return;
     }
 
     if (state.busyScreenId) {
-      onStatus?.('画中画正在启动，请稍候', 'info');
+      onStatus?.('画中画正在启动，请稍候（或点顶部「取消画中画」）', 'info');
       return;
     }
 

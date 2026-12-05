@@ -42,6 +42,8 @@ pub struct MockBackend {
     pub recorded_capture_display_ids: Arc<Mutex<Vec<u32>>>,
     pub recorded_capture_window_ids: Arc<Mutex<Vec<u32>>>,
     pub shareable_windows: Arc<Mutex<Vec<crate::platform::ShareableWindowInfo>>>,
+    pub activated_windows: Arc<Mutex<Vec<u32>>>,
+    pub clipboard_text: Arc<Mutex<String>>,
     pub list_windows_calls: Arc<AtomicUsize>,
     pub recorded_pauses: Arc<Mutex<Vec<bool>>>,
     pub keyframe_requests: Arc<AtomicUsize>,
@@ -88,6 +90,8 @@ impl Default for MockBackend {
             recorded_capture_display_ids: Arc::new(Mutex::new(Vec::new())),
             recorded_capture_window_ids: Arc::new(Mutex::new(Vec::new())),
             shareable_windows: Arc::new(Mutex::new(Vec::new())),
+            activated_windows: Arc::new(Mutex::new(Vec::new())),
+            clipboard_text: Arc::new(Mutex::new(String::new())),
             list_windows_calls: Arc::new(AtomicUsize::new(0)),
             recorded_pauses: Arc::new(Mutex::new(Vec::new())),
             keyframe_requests: Arc::new(AtomicUsize::new(0)),
@@ -399,6 +403,28 @@ impl DisplayBackend for MockBackend {
     fn list_shareable_windows(&self) -> Vec<crate::platform::ShareableWindowInfo> {
         self.list_windows_calls.fetch_add(1, Ordering::AcqRel);
         self.shareable_windows.lock().unwrap().clone()
+    }
+
+    fn activate_shareable_window(&self, window_id: u32) -> Result<()> {
+        let mut wins = self.shareable_windows.lock().unwrap();
+        let Some(w) = wins.iter_mut().find(|w| w.id == window_id) else {
+            return Err(anyhow!("目标窗口 #{window_id} 不存在或已关闭"));
+        };
+        w.on_screen = true;
+        self.activated_windows.lock().unwrap().push(window_id);
+        Ok(())
+    }
+
+    fn read_clipboard_text(&self) -> Result<String> {
+        Ok(self.clipboard_text.lock().unwrap().clone())
+    }
+
+    fn write_clipboard_text(&self, text: &str) -> Result<()> {
+        if text.len() > crate::platform::MAX_CLIPBOARD_BYTES {
+            return Err(anyhow!("剪贴板文本超出 64 KiB 上限"));
+        }
+        *self.clipboard_text.lock().unwrap() = text.to_string();
+        Ok(())
     }
 
     fn save_display_screenshot_png(

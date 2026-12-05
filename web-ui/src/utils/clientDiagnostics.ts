@@ -2,9 +2,55 @@ import type { ClientDiagnosticEvent } from '../types';
 
 const MAX_CLIENT_EVENTS = 50;
 const DEDUP_WINDOW_MS = 2000;
+const STORAGE_KEY = 'idis_client_diag_v1';
+const PERSIST_TTL_MS = 10 * 60 * 1000;
 
 const ring: ClientDiagnosticEvent[] = [];
+let hydrated = false;
 let installed = false;
+
+function hydrateFromSession(): void {
+  if (hydrated) return;
+  hydrated = true;
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    const raw = sessionStorage.getItem(STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return;
+    const cutoff = Date.now() - PERSIST_TTL_MS;
+    for (const item of parsed) {
+      if (
+        item &&
+        typeof item === 'object' &&
+        typeof item.ts_ms === 'number' &&
+        item.ts_ms >= cutoff &&
+        typeof item.kind === 'string'
+      ) {
+        ring.push({
+          ts_ms: item.ts_ms,
+          kind: cleanText(item.kind, 40) || 'js_error',
+          summary: cleanText(String(item.summary || ''), 100),
+          detail: cleanText(String(item.detail || ''), 180),
+        });
+      }
+    }
+    if (ring.length > MAX_CLIENT_EVENTS) {
+      ring.splice(0, ring.length - MAX_CLIENT_EVENTS);
+    }
+  } catch {
+    // ignore private-mode or corrupt sessionStorage
+  }
+}
+
+function persistToSession(): void {
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    sessionStorage.setItem(STORAGE_KEY, JSON.stringify(ring));
+  } catch {
+    // ignore quota or private-mode error
+  }
+}
 
 function cleanText(raw: string, maxLen: number): string {
   const s = String(raw || '')
@@ -17,6 +63,7 @@ function cleanText(raw: string, maxLen: number): string {
 }
 
 export function recordClientFault(kind: string, summary: string, detail = ''): void {
+  hydrateFromSession();
   const now = Date.now();
   const cleanKind = cleanText(kind, 40) || 'js_error';
   const cleanSummary = cleanText(summary, 100);
@@ -30,6 +77,7 @@ export function recordClientFault(kind: string, summary: string, detail = ''): v
     now - last.ts_ms < DEDUP_WINDOW_MS
   ) {
     last.ts_ms = now;
+    persistToSession();
     return;
   }
 
@@ -42,14 +90,24 @@ export function recordClientFault(kind: string, summary: string, detail = ''): v
   if (ring.length > MAX_CLIENT_EVENTS) {
     ring.splice(0, ring.length - MAX_CLIENT_EVENTS);
   }
+  persistToSession();
 }
 
 export function getClientDiagnosticEvents(): ClientDiagnosticEvent[] {
+  hydrateFromSession();
   return ring.slice();
 }
 
 export function clearClientDiagnosticEvents(): void {
+  hydrated = true;
   ring.length = 0;
+  if (typeof sessionStorage !== 'undefined') {
+    try {
+      sessionStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }
 }
 
 export function installClientDiagnostics(): void {

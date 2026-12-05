@@ -68,6 +68,31 @@ describe('fmp4Core', () => {
       lastIdrBufferedTime: 10.0,
     });
     assert.deepEqual(evict.evictRange, [0, 9.95]);
+
+    // Multi-range MSE gap (`[[0, 0.217], [0.954, 1.154]]`): must jump across the dead gap immediately
+    // and schedule eviction of the stale pre-gap range instead of stalling at 0.217.
+    const gapJump = computeChasePlan({
+      start: 0,
+      lastRangeStart: 0.954,
+      end: 1.154,
+      currentTime: 0.217,
+      paused: false,
+      userPaused: false,
+    });
+    assert.equal(gapJump.nextRate, 1.0);
+    assert.ok(gapJump.seekTo !== null && gapJump.seekTo >= 0.954 && gapJump.seekTo <= 1.154);
+    assert.ok(Array.isArray(gapJump.evictRange) && gapJump.evictRange[0] === 0 && gapJump.evictRange[1] < 0.954);
+
+    // Static macOS ScreenCaptureKit runaway: currentTime drifted +0.22s past a single-frame buffer.
+    const staticDrift = computeChasePlan({
+      start: 0,
+      lastRangeStart: 0,
+      end: 0.033,
+      currentTime: 0.25,
+      paused: false,
+      userPaused: false,
+    });
+    assert.equal(staticDrift.seekTo, 0);
   });
 
   it('enqueueMediaSegment gates P-frames until IDR, preserves init segments, and caps backlog', () => {

@@ -344,4 +344,28 @@ describe('directPipController', () => {
     assert.equal(h.wsList.length, 0);
     assert.ok(msgs.some(([k, t]) => k === 'warn' && t.includes('不支持')));
   });
+
+  it('settles mid-PiP screen switch on a static window even when sb.updating defers softReset', async () => {
+    const h = makeHarness({ activationActive: true });
+    const p1 = h.ctrl.toggleDirectScreenPip('window:10', 'Editor');
+    sendInitAndIdr(h.wsList[0], 'Editor');
+    h.getVideo().emit('loadeddata');
+    await p1;
+
+    // Simulate SourceBuffer mid-append (updating=true) right when user switches to a static window
+    const sb = h.msList[0].sbs[0];
+    sb.updating = true;
+    const msgs = [];
+    const p2 = h.ctrl.toggleDirectScreenPip('window:20', 'StaticDoc', (t, k) => msgs.push([k, t]));
+    // Static window sends init + its ONLY IDR while sb.updating is still true
+    sendInitAndIdr(h.wsList[1], 'StaticDoc', 480, 270, true);
+    // Previous append finishes -> deferredSoftReset runs -> queued init + IDR append & finish
+    sb.updating = false;
+    sb.emit('updateend');
+    await p2;
+
+    assert.equal(h.ctrl.getState().activeScreenId, 'window:20');
+    assert.equal(h.doc.pictureInPictureElement, h.getVideo());
+    assert.ok(msgs.some(([k, t]) => k === 'ok' && t.includes('已切换至')));
+  });
 });

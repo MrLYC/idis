@@ -3,6 +3,73 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildLiveFragment, getStreamFixture } from './fmp4-fixture.mjs';
+
+function writeWsFrame(socket, opcode, payloadBuf) {
+  if (socket.destroyed || !socket.writable) return false;
+  const payload = Buffer.isBuffer(payloadBuf) ? payloadBuf : Buffer.from(payloadBuf);
+  const len = payload.length;
+  let hdr;
+  if (len < 126) {
+    hdr = Buffer.alloc(2);
+    hdr[0] = 0x80 | (opcode & 0x0f);
+    hdr[1] = len;
+  } else if (len < 65536) {
+    hdr = Buffer.alloc(4);
+    hdr[0] = 0x80 | (opcode & 0x0f);
+    hdr[1] = 126;
+    hdr.writeUInt16BE(len, 2);
+  } else {
+    hdr = Buffer.alloc(10);
+    hdr[0] = 0x80 | (opcode & 0x0f);
+    hdr[1] = 127;
+    hdr.writeBigUInt64BE(BigInt(len), 2);
+  }
+  try {
+    socket.write(Buffer.concat([hdr, payload]));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function sendWsTaggedBin(socket, kind, payloadBuf) {
+  const frame = Buffer.allocUnsafe(1 + payloadBuf.length);
+  frame[0] = kind;
+  payloadBuf.copy(frame, 1);
+  return writeWsFrame(socket, 0x2, frame);
+}
+
+function createWsClientParser(onMessage) {
+  let buf = Buffer.alloc(0);
+  return (chunk) => {
+    buf = Buffer.concat([buf, chunk]);
+    while (buf.length >= 2) {
+      const opcode = buf[0] & 0x0f;
+      const masked = (buf[1] & 0x80) !== 0;
+      let len = buf[1] & 0x7f;
+      let off = 2;
+      if (len === 126) {
+        if (buf.length < 4) return;
+        len = buf.readUInt16BE(2);
+        off = 4;
+      } else if (len === 127) {
+        if (buf.length < 10) return;
+        len = Number(buf.readBigUInt64BE(2));
+        off = 10;
+      }
+      const maskLen = masked ? 4 : 0;
+      if (buf.length < off + maskLen + len) return;
+      const mask = masked ? buf.subarray(off, off + 4) : null;
+      const raw = Buffer.from(buf.subarray(off + maskLen, off + maskLen + len));
+      buf = buf.subarray(off + maskLen + len);
+      if (mask) {
+        for (let i = 0; i < raw.length; i++) raw[i] ^= mask[i & 3];
+      }
+      onMessage(opcode, raw);
+    }
+  };
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..', '..');
@@ -263,7 +330,11 @@ export function createInitialMockState() {
 
 export async function startMockAdminServer() {
   const state = createInitialMockState();
+  state.hasCrashRecord = false;
   const requests = [];
+  const browserFaults = [];
+  let failNextApiPath = null;
+  let failNextPipWs = false;
   let pollCount = 0;
 
   const readJson = (req) => new Promise((resolve) => {
@@ -344,6 +415,17 @@ export async function startMockAdminServer() {
     const body = req.method === 'POST' ? await readJson(req) : {};
     requests.push({ method: req.method, path: p, body });
 
+    if (failNextApiPath && p === failNextApiPath) {
+      failNextApiPath = null;
+      return sendJson(res, 500, { error: 'injected_backend_500' });
+    }
+    if (p === '/api/debug/event') {
+      if (body && typeof body.event === 'string') {
+        browserFaults.push({ ts_ms: Date.now(), event: body.event, data: body.data || {} });
+      }
+      return sendJson(res, 200, { ok: true });
+    }
+
     if (req.method === 'POST' && p === '/api/admin/qr') {
       const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="120" height="120" viewBox="0 0 10 10"><rect width="10" height="10" fill="#fff"/></svg>';
       return sendJson(res, 200, { ok: true, svg });
@@ -351,9 +433,34 @@ export async function startMockAdminServer() {
 
     if (p === '/api/admin/diagnostics/analyze') {
       const symptom = typeof body.symptom === 'string' ? body.symptom : 'auto';
+      const clientEvents = Array.isArray(body.client_events) ? body.client_events : [];
+      const browserEvs = [
+        ...browserFaults.map((bf) => ({
+          kind: 'trace_event',
+          severity: bf.event === 'codec_unsupported' || bf.event === 'mse_error' || bf.event === 'js_error' ? 'error' : 'warn',
+          summary: `浏览器上报 ${bf.event}`,
+          detail: JSON.stringify(bf.data),
+          remediation: '请刷新页面或提交 Issue。',
+          source_hint: 'src/web/viewer.html',
+          count: 1,
+        })),
+        ...clientEvents.map((ce) => ({
+          kind: 'client_event',
+          severity: ce.kind === 'js_error' ? 'error' : 'warn',
+          summary: ce.summary || ce.kind,
+          detail: ce.detail || '',
+          remediation: '请刷新页面或提交 Issue。',
+          source_hint: 'web-ui/src/utils/clientDiagnostics.ts',
+          count: 1,
+        })),
+      ];
+      const browserHasErr = browserEvs.some((e) => e.severity === 'error');
+      const browserStatus = browserHasErr ? 'error' : (browserEvs.length > 0 ? 'warn' : 'ok');
+      const crashActive = !!state.hasCrashRecord;
+
       const nodes = [
         { id: 'permissions', label: '系统权限门禁', short_label: '系统权限', layer: 0, status: 'warn', role: 'root_cause', score: 25, symptom_relevant: true, caused_by: [], source_files: ['src/platform/macos.rs', 'macos/bridge.m'], remediation: '前往系统设置开启辅助功能授权。', evidence: [{ kind: 'live_state', severity: 'warn', summary: '未授予 macOS「辅助功能」权限', detail: '远程键鼠输入将被系统丢弃', remediation: '前往系统设置开启辅助功能授权。', source_hint: 'src/platform/macos.rs', count: 1 }] },
-        { id: 'config_lifecycle', label: '配置持久化与省电周期', short_label: '配置/周期', layer: 0, status: 'ok', role: 'healthy', score: 0, symptom_relevant: true, caused_by: [], source_files: ['src/session/config_store.rs'], remediation: '配置正常。', evidence: [] },
+        { id: 'config_lifecycle', label: '配置持久化与省电周期', short_label: '配置/周期', layer: 0, status: crashActive ? 'error' : 'ok', role: crashActive ? 'root_cause' : 'healthy', score: crashActive ? 45 : 0, symptom_relevant: true, caused_by: [], source_files: ['src/session/config_store.rs'], remediation: crashActive ? '请反馈崩溃日志后清除崩溃标记。' : '配置正常。', evidence: crashActive ? [{ kind: 'live_state', severity: 'error', summary: '检测到上次运行发生进程崩溃', detail: 'panic @ src/main.rs:10', remediation: '清除崩溃标记', source_hint: 'src/main.rs', count: 1 }] : [] },
         { id: 'auth_lock', label: '审批、鉴权与主机锁屏', short_label: '审批/锁屏', layer: 0, status: 'ok', role: 'healthy', score: 0, symptom_relevant: true, caused_by: [], source_files: ['src/session/lock_policy.rs'], remediation: '锁屏策略正常。', evidence: [] },
         { id: 'virtual_display', label: '虚拟屏与分辨率拓扑', short_label: '虚拟屏拓扑', layer: 1, status: 'ok', role: 'healthy', score: 0, symptom_relevant: true, caused_by: [], source_files: ['macos/bridge.m'], remediation: '虚拟屏正常。', evidence: [] },
         { id: 'window_share', label: '单窗口采集与屏幕路由', short_label: '单窗/路由', layer: 1, status: 'ok', role: 'healthy', score: 0, symptom_relevant: true, caused_by: [], source_files: ['src/session/web_screen.rs'], remediation: '单窗口正常。', evidence: [] },
@@ -364,30 +471,32 @@ export async function startMockAdminServer() {
         { id: 'web_stream', label: '网页端口、WS 与视频流', short_label: '网页画面流', layer: 2, status: 'ok', role: 'healthy', score: 0, symptom_relevant: true, caused_by: [], source_files: ['src/web/ws_stream.rs'], remediation: '网页流正常。', evidence: [] },
         { id: 'p2p_relay', label: '局域网 WebRTC P2P 接力', short_label: 'P2P 接力', layer: 2, status: 'ok', role: 'healthy', score: 0, symptom_relevant: true, caused_by: [], source_files: ['src/web/p2p.rs'], remediation: 'P2P 正常。', evidence: [] },
         { id: 'input_gestures', label: '远程键鼠控屏与手势', short_label: '控屏/手势', layer: 2, status: 'warn', role: 'downstream', score: 10, symptom_relevant: true, caused_by: ['permissions'], source_files: ['src/session/data_channel.rs'], remediation: '请先授予系统辅助功能权限。', evidence: [{ kind: 'live_state', severity: 'warn', summary: '远程输入因缺少权限被丢弃', detail: 'dropped_no_permission=2', remediation: '授予辅助功能权限', source_hint: 'src/session/data_channel.rs', count: 2 }] },
-        { id: 'browser_player', label: '浏览器渲染 / MSE / PiP', short_label: '浏览器播放', layer: 2, status: 'ok', role: 'healthy', score: 0, symptom_relevant: true, caused_by: [], source_files: ['src/web/viewer.html', 'web-ui/src/player/directPipController.mjs'], remediation: '浏览器播放正常。', evidence: [] },
+        { id: 'browser_player', label: '浏览器渲染 / MSE / PiP', short_label: '浏览器播放', layer: 2, status: browserStatus, role: browserEvs.length > 0 ? 'root_cause' : 'healthy', score: browserHasErr ? 45 : (browserEvs.length > 0 ? 20 : 0), symptom_relevant: true, caused_by: [], source_files: ['src/web/viewer.html', 'web-ui/src/player/directPipController.mjs'], remediation: browserEvs.length > 0 ? '尝试刷新或重连画面。' : '浏览器播放正常。', evidence: browserEvs },
       ];
+      const rootCauseIds = nodes.filter((n) => n.role === 'root_cause').map((n) => n.id);
+      const overallStatus = nodes.some((n) => n.status === 'error') ? 'error' : 'warn';
       const edges = [
         { from: 'permissions', to: 'capture_macos', reason: '缺少录屏权限会阻断采集', active: false },
         { from: 'permissions', to: 'input_gestures', reason: '缺少辅助功能权限会丢弃键鼠输入', active: true },
         { from: 'capture_macos', to: 'web_stream', reason: '采集异常会导致网页断流', active: false },
         { from: 'web_stream', to: 'browser_player', reason: '服务端流中断会引发浏览器播放报错', active: false },
       ];
-      const md = `### 问题现象\n- 反馈分类：${symptom}\n- 疑似根因：系统权限门禁\n`;
-      const title = `[自检反馈] ${symptom} — 疑似根因：系统权限门禁 (v0.5.3)`;
+      const md = `### 问题现象\n- 反馈分类：${symptom}\n- 疑似根因：${rootCauseIds.join(', ')}\n`;
+      const title = `[自检反馈] ${symptom} — 疑似根因：${rootCauseIds[0]} (v0.5.4)`;
       return sendJson(res, 200, {
         generated_at: Math.floor(Date.now() / 1000),
         symptom,
         symptom_label: symptom,
-        overall_status: 'warn',
-        summary: '定位到 1 处疑似根因（系统权限门禁），并连带影响 1 个下游模块',
-        root_cause_ids: ['permissions'],
+        overall_status: overallStatus,
+        summary: `定位到 ${rootCauseIds.length} 处疑似根因，并连带影响 1 个下游模块`,
+        root_cause_ids: rootCauseIds,
         downstream_ids: ['input_gestures'],
         nodes,
         edges,
         analyzed_log_count: 1,
-        analyzed_event_count: 0,
-        analyzed_client_event_count: Array.isArray(body.client_events) ? body.client_events.length : 0,
-        has_crash_record: false,
+        analyzed_event_count: browserFaults.length,
+        analyzed_client_event_count: clientEvents.length,
+        has_crash_record: crashActive,
         recent_window_secs: 300,
         feedback_markdown: md,
         issue_title: title,
@@ -395,6 +504,7 @@ export async function startMockAdminServer() {
       });
     }
     if (p === '/api/admin/diagnostics/clear-crash') {
+      state.hasCrashRecord = false;
       return sendJson(res, 200, { ok: true });
     }
 
@@ -620,11 +730,118 @@ export async function startMockAdminServer() {
   });
 
   const openSockets = new Set();
+  const wsSessions = new Set();
+  let epochCounter = 1;
+
+  const startLiveSession = (socket, pathname, screenId) => {
+    let curScreen = screenId || 'default';
+    let fix = getStreamFixture(curScreen);
+    let seqNum = 1;
+    let decodeTime = 0;
+    let fragIdx = 0;
+    const frameDur = Math.round(fix.timescale / 15); // 1024 ticks @ 15360Hz = 1/15s
+
+    const sendInitAndIdr = (reset = true) => {
+      fix = getStreamFixture(curScreen);
+      const epoch = ++epochCounter;
+      const label = curScreen === 'default' ? '网页副屏默认画面' : `画面 · ${curScreen}`;
+      writeWsFrame(
+        socket,
+        0x1,
+        Buffer.from(
+          JSON.stringify({
+            type: 'init',
+            codec: fix.codec,
+            width: fix.width,
+            height: fix.height,
+            epoch,
+            reset,
+            screen_label: label,
+          }),
+          'utf8',
+        ),
+      );
+      sendWsTaggedBin(socket, 1, fix.init);
+      if (reset) {
+        seqNum = 1;
+        decodeTime = 0;
+        fragIdx = 0;
+      }
+      const idr = buildLiveFragment(fix.frags[0], seqNum++, decodeTime);
+      decodeTime += frameDur;
+      fragIdx = 1 % fix.frags.length;
+      sendWsTaggedBin(socket, 2, idr);
+    };
+
+    const sendNextFrame = (forceIdr = false) => {
+      if (socket.destroyed) return;
+      const isIdr = forceIdr || fragIdx === 0;
+      const tpl = isIdr ? fix.frags[0] : fix.frags[fragIdx];
+      const frag = buildLiveFragment(tpl, seqNum++, decodeTime);
+      decodeTime += frameDur;
+      fragIdx = isIdr ? (1 % fix.frags.length) : ((fragIdx + 1) % fix.frags.length);
+      sendWsTaggedBin(socket, isIdr ? 2 : 3, frag);
+    };
+
+    sendInitAndIdr(true);
+    const timer = setInterval(() => sendNextFrame(false), 66);
+
+    const session = {
+      socket,
+      pathname,
+      switchScreen: (nextScreen) => {
+        curScreen = nextScreen || 'default';
+        sendInitAndIdr(true);
+      },
+      sendIdr: () => sendNextFrame(true),
+      stop: () => clearInterval(timer),
+    };
+    wsSessions.add(session);
+
+    socket.on(
+      'data',
+      createWsClientParser((opcode, raw) => {
+        if (opcode === 0x8) {
+          // Client Close frame -> echo close & destroy cleanly
+          writeWsFrame(socket, 0x8, Buffer.alloc(0));
+          socket.end();
+          return;
+        }
+        if (opcode === 0x9) {
+          writeWsFrame(socket, 0xa, raw);
+          return;
+        }
+        if (opcode === 0x1) {
+          try {
+            const msg = JSON.parse(raw.toString('utf8'));
+            if (msg.type === 'need_idr') session.sendIdr();
+          } catch {
+            // ignore non-json
+          }
+        }
+      }),
+    );
+
+    const cleanup = () => {
+      clearInterval(timer);
+      wsSessions.delete(session);
+      openSockets.delete(socket);
+    };
+    socket.on('close', cleanup);
+    socket.on('error', cleanup);
+  };
+
   server.on('upgrade', (req, socket) => {
     const u = new URL(req.url, 'http://127.0.0.1');
     const key = req.headers['sec-websocket-key'];
     if (!key || (u.pathname !== '/ws/stream' && u.pathname !== '/api/admin/screens/ws')) {
       socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    if (u.pathname === '/api/admin/screens/ws' && failNextPipWs) {
+      failNextPipWs = false;
+      socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');
       socket.destroy();
       return;
     }
@@ -636,8 +853,7 @@ export async function startMockAdminServer() {
       `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`
     );
     openSockets.add(socket);
-    socket.on('close', () => openSockets.delete(socket));
-    socket.on('error', () => openSockets.delete(socket));
+    startLiveSession(socket, u.pathname, u.searchParams.get('screen'));
   });
 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -646,8 +862,35 @@ export async function startMockAdminServer() {
     url: `http://127.0.0.1:${port}`,
     state,
     requests,
+    browserFaults,
     getPollCount: () => pollCount,
+    injectNextApiError: (path) => { failNextApiPath = path; },
+    failNextPipWs: () => { failNextPipWs = true; },
+    pushUnsupportedCodecToViewers: () => {
+      for (const s of wsSessions) {
+        if (s.pathname === '/ws/stream') {
+          writeWsFrame(
+            s.socket,
+            0x1,
+            Buffer.from(JSON.stringify({ type: 'init', codec: 'avc1.deadbeef', width: 320, height: 180, epoch: ++epochCounter, reset: true }), 'utf8'),
+          );
+        }
+      }
+    },
+    getOpenWsCount: (pathname) =>
+      Array.from(wsSessions).filter((s) => !pathname || s.pathname === pathname).length,
+    pushScreenSwitchToViewers: (screenId) => {
+      for (const s of wsSessions) {
+        if (s.pathname === '/ws/stream') s.switchScreen(screenId);
+      }
+    },
+    dropViewerSockets: () => {
+      for (const s of Array.from(wsSessions)) {
+        if (s.pathname === '/ws/stream') s.socket.destroy();
+      }
+    },
     close: () => {
+      for (const s of Array.from(wsSessions)) s.stop();
       for (const s of openSockets) s.destroy();
       return new Promise((resolve) => server.close(resolve));
     },

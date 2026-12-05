@@ -110,7 +110,15 @@ fn main() -> Result<()> {
         idis::transport::socket_activation::take_activated_sockets(config.web, config.wifi);
     let enable_web = config.web || activated.web.is_some();
     let enable_wifi = config.wifi || activated.has_wifi();
-    idis::diagnostics::install_panic_hook(idis::diagnostics::default_crash_log_path());
+    let crash_path = match config.config_file.as_deref().map(str::trim) {
+        Some(p) if p.is_empty() || p.eq_ignore_ascii_case("none") => None,
+        Some(p) => idis::diagnostics::crash_log_path_for(Some(std::path::Path::new(p)))
+            .or_else(|| Some(idis::diagnostics::default_crash_log_path())),
+        None => Some(idis::diagnostics::default_crash_log_path()),
+    };
+    if let Some(cp) = crash_path {
+        idis::diagnostics::install_panic_hook(cp);
+    }
 
     let debug_recorder = if let Some(raw_path) = config
         .debug_log

@@ -35,7 +35,8 @@ export function toggleDirectScreenPip(
   onStatus?: DirectPipStatusCb,
 ): Promise<void> {
   const wrappedStatus: DirectPipStatusCb = (text, kind) => {
-    if (kind === 'err') {
+    // directPipController reports failure states (decode/SourceBuffer/WS/unsupported) with 'warn' or 'err'.
+    if (kind === 'err' || kind === 'warn') {
       recordClientFault('pip_error', '管理端画中画启动或推流失败', text);
     }
     onStatus?.(text, kind);

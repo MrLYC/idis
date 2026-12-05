@@ -456,11 +456,15 @@ export function createDirectPipController(deps = {}) {
         pumpQueue();
         return;
       }
-      if (lastAppendedKind === 2 && v.buffered && v.buffered.length > 0) {
+      const finishedKind = lastAppendedKind;
+      if (finishedKind === 2 && v.buffered && v.buffered.length > 0) {
         lastIdrBufferedTime = v.buffered.end(v.buffered.length - 1);
       }
       lastAppendedKind = 0;
       trimAndChaseLive(v);
+      if (finishedKind === 2 && pendingAttempt && !deferredSoftResetCodec && isPipActiveOnVideo(v)) {
+        settlePending(streamGen, { ok: true });
+      }
       pumpQueue();
     });
     mySb.addEventListener('error', () => {

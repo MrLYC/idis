@@ -127,7 +127,7 @@ async function main() {
     }
     assert.notEqual(chipStyles.selBg, chipStyles.unselBg, 'selected .sku-chip must have distinct background');
     assert.notEqual(chipStyles.selBorder, chipStyles.unselBorder, 'selected .sku-chip must have distinct border');
-    console.log('PASS [E2E 1/9]: 4-tab workspace, copy discipline & computed .sku-chip.selected CSS');
+    console.log('PASS [E2E 1/11]: 4-tab workspace, copy discipline & computed .sku-chip.selected CSS');
 
     // =========================================================================
     // [2] Preset card single-row button geometry & double-click inline rename
@@ -169,7 +169,7 @@ async function main() {
       srv.requests.some((r) => r.path === '/api/admin/screens/browse' && r.body.screen_id === null),
       '本地预览 button must POST /api/admin/screens/browse with screen_id: null'
     );
-    console.log('PASS [E2E 2/9]: Preset single-row geometry (0 wrap), inline rename & WebScreenCard browse/PiP');
+    console.log('PASS [E2E 2/11]: Preset single-row geometry (0 wrap), inline rename & WebScreenCard browse/PiP');
 
     // =========================================================================
     // [3] Screens & Sharing tab: Virtual display rename + 2-step destroy
@@ -200,7 +200,7 @@ async function main() {
       const armedClass = await armedDestroy.getAttribute('class');
       assert.ok(armedClass && armedClass.includes('danger'), `armed danger button must stay danger red, got: ${armedClass}`);
     }
-    console.log('PASS [E2E 3/9]: Virtual display double-click inline rename & red-escalated destroy confirmation');
+    console.log('PASS [E2E 3/11]: Virtual display double-click inline rename & red-escalated destroy confirmation');
 
     // =========================================================================
     // [4] Single-window share: highlight survival across 2s poll, privacy on close,
@@ -240,7 +240,7 @@ async function main() {
     srv.state.windows = [{ id: 999, app: '1Password', title: 'Vault', width: 640, height: 480, on_screen: true }];
     await page.waitForTimeout(1500);
     assert.equal(await page.locator('#shareWindowChips .win-chip.selected').count(), 0, 'closed window must never auto-select 1Password');
-    console.log('PASS [E2E 4/9]: Single-window share highlight, privacy on close, 2-step push & preview sync');
+    console.log('PASS [E2E 4/11]: Single-window share highlight, privacy on close, 2-step push & preview sync');
 
     // =========================================================================
     // [5] Global Config & System tab: Trusted devices rename + anti-clobber & shrink confirm
@@ -305,7 +305,7 @@ async function main() {
         'unified GlobalConfig save must POST both port_idle_close_secs and flat main_loop_ms in one request'
       );
     }
-    console.log('PASS [E2E 5/9]: Trusted policy anti-clobber & shrink confirm + unified GlobalConfig save');
+    console.log('PASS [E2E 5/11]: Trusted policy anti-clobber & shrink confirm + unified GlobalConfig save');
 
     // =========================================================================
     // [6] Edge gestures 4-corner grid invariant & instant top switch
@@ -347,7 +347,7 @@ async function main() {
       const webPrevText = await page.locator('#webDraftPreview').innerText();
       assert.ok(!webPrevText.includes('follow_ipad'), `webDraftPreview must not leak raw enum: ${webPrevText}`);
     }
-    console.log('PASS [E2E 6/9]: Edge gestures layout invariant, toggle_auto_screenshot & clean preview copy');
+    console.log('PASS [E2E 6/11]: Edge gestures layout invariant, toggle_auto_screenshot & clean preview copy');
 
     // =========================================================================
     // [7] Strict Rust API Contracts: Real QR, Unified Web Sharing Pause/Resume/Clear,
@@ -465,7 +465,7 @@ async function main() {
         openedIssueUrls[0].startsWith('https://github.com/MrLYC/idis/issues/new?'),
         `unexpected GitHub Issue URL: ${openedIssueUrls[0]}`
       );
-      console.log('PASS [E2E 7/9]: Strict Rust API contracts, unified QR flow, YAML editor & causal self-check + GitHub Issue');
+      console.log('PASS [E2E 7/11]: Strict Rust API contracts, unified QR flow, YAML editor & causal self-check + GitHub Issue');
     }
 
     // =========================================================================
@@ -482,7 +482,7 @@ async function main() {
     assert.deepEqual(badHttpResponses, [], `unexpected HTTP >=400 responses: ${badHttpResponses.join('; ')}`);
     assert.deepEqual(pageErrors, [], `unexpected pageerror: ${pageErrors.join('; ')}`);
     assert.deepEqual(consoleErrors, [], `unexpected console.error: ${consoleErrors.join('; ')}`);
-    console.log('PASS [E2E 8/9]: Mobile 390px viewport (0 overflow across all 4 tabs) & zero HTTP/console/page errors');
+    console.log('PASS [E2E 8/11]: Mobile 390px viewport (0 overflow across all 4 tabs) & zero HTTP/console/page errors');
 
     // =========================================================================
     // [9] Real-browser /view smoke test (desktop + mobile 390x844, a11y & #mobileKbdDock)
@@ -508,7 +508,190 @@ async function main() {
     assert.deepEqual(viewPageErrors, [], `unexpected /view pageerror: ${viewPageErrors.join('; ')}`);
     assert.deepEqual(viewConsoleErrors, [], `unexpected /view console.error: ${viewConsoleErrors.join('; ')}`);
     await viewPage.close();
-    console.log('PASS [E2E 9/9]: Real Chromium /view mobile smoke test, a11y labels & zero errors');
+    console.log('PASS [E2E 9/11]: Real Chromium /view mobile smoke test, a11y labels & zero errors');
+
+    // =========================================================================
+    // [10] Real-Chromium H.264 fMP4 MSE decoding + Real PiP cross-profile/cross-res
+    //      switching, rapid toggle spam stress & /view mid-PiP WS drop recovery
+    // =========================================================================
+    // Restore mock windows & virtual display mutated by E2E [3] & [4]
+    srv.state.windows = [
+      { id: 777, app: 'Safari', title: 'Docs', width: 800, height: 600, on_screen: true },
+      { id: 778, app: 'Notes', title: 'Memo', width: 420, height: 320, on_screen: true },
+    ];
+    srv.state.virtual_displays = [
+      { id: 5, name: '隐藏屏A', width: 800, height: 600, display_id: 501 },
+    ];
+    srv.state.settings.low_power = false;
+    srv.state.settings.max_web_viewers = 4;
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.locator('#btnQuickSelfCheck ~ button:has-text("刷新")').click();
+    await page.waitForTimeout(200);
+    await switchTab(page, 'display');
+    await page.locator('#btnPipDefaultWebScreen').click();
+    await page.waitForFunction(() => {
+      const v = document.getElementById('adminDirectPipVideo');
+      return document.pictureInPictureElement === v && v.videoWidth === 320 && v.videoHeight === 180 && !v.error;
+    }, undefined, { timeout: 6000 });
+    assert.equal(srv.getOpenWsCount('/api/admin/screens/ws'), 1, 'Admin PiP must open exactly 1 WS stream');
+
+    // Switch mid-PiP across 3 different H.264 profiles & resolutions without closing PiP:
+    // Baseline 320x180 -> High 480x270 (window:777) -> High 640x360 (window:778) -> Main 400x240 (vd:5)
+    await switchTab(page, 'screens');
+    await page.locator('#shareWindowChips .win-chip[data-win-id="777"]').click();
+    await page.locator('#btnPipWindow').click();
+    await page.waitForFunction(() => {
+      const v = document.getElementById('adminDirectPipVideo');
+      return document.pictureInPictureElement === v && v.videoWidth === 480 && v.videoHeight === 270 && !v.error;
+    }, undefined, { timeout: 6000 });
+
+    await page.locator('#shareWindowChips .win-chip[data-win-id="778"]').click();
+    await page.locator('#btnPipWindow').click();
+    await page.waitForFunction(() => {
+      const v = document.getElementById('adminDirectPipVideo');
+      return document.pictureInPictureElement === v && v.videoWidth === 640 && v.videoHeight === 360 && !v.error;
+    }, undefined, { timeout: 6000 });
+
+    await page.locator('#virtualDisplayCard button:has-text("画中画")').first().click();
+    await page.waitForFunction(() => {
+      const v = document.getElementById('adminDirectPipVideo');
+      return document.pictureInPictureElement === v && v.videoWidth === 400 && v.videoHeight === 240 && !v.error;
+    }, undefined, { timeout: 6000 });
+
+    // Rapid 12x mid-PiP switch stress (catches SourceBuffer.updating / MediaSource teardown races)
+    for (let i = 0; i < 6; i++) {
+      const winId = i % 2 === 0 ? '777' : '778';
+      await page.locator(`#shareWindowChips .win-chip[data-win-id="${winId}"]`).click();
+      await page.locator('#btnPipWindow').click();
+      await page.waitForTimeout(100);
+      await page.locator('#virtualDisplayCard button:has-text("画中画")').first().click();
+      await page.waitForTimeout(100);
+    }
+    await page.waitForFunction(() => {
+      const v = document.getElementById('adminDirectPipVideo');
+      return document.pictureInPictureElement === v && v.videoWidth > 0 && !v.error;
+    }, undefined, { timeout: 6000 });
+
+    // 3x open/close lifecycle & zero WS leak check
+    for (let i = 0; i < 3; i++) {
+      const closeBtn = page.locator('#panel-screens button:has-text("关闭画中画")').first();
+      if (await closeBtn.isVisible()) {
+        await closeBtn.click();
+        await page.waitForTimeout(150);
+      }
+      await page.locator('#virtualDisplayCard button:has-text("画中画")').first().click();
+      await page.waitForFunction(() => {
+        const v = document.getElementById('adminDirectPipVideo');
+        return document.pictureInPictureElement === v && v.videoWidth === 400 && !v.error;
+      }, undefined, { timeout: 6000 });
+    }
+    await page.locator('#virtualDisplayCard button:has-text("关闭画中画")').first().click();
+    await page.waitForFunction(() => document.pictureInPictureElement === null, undefined, { timeout: 3000 });
+    await page.waitForTimeout(200);
+    assert.equal(srv.getOpenWsCount('/api/admin/screens/ws'), 0, 'closing Admin PiP must close WS with zero leaks');
+
+    // /view real H.264 MSE decoding + real PiP + mid-PiP cross-profile switches + WS drop recovery
+    const pipViewPage = await context.newPage();
+    const pipViewPageErrors = [];
+    const pipViewConsoleErrors = [];
+    pipViewPage.on('pageerror', (e) => pipViewPageErrors.push(e.message));
+    pipViewPage.on('console', (m) => { if (m.type() === 'error') pipViewConsoleErrors.push(m.text()); });
+    await pipViewPage.setViewportSize({ width: 1280, height: 900 });
+    await pipViewPage.goto(`${srv.url}/view`, { waitUntil: 'domcontentloaded' });
+    await pipViewPage.waitForFunction(() => {
+      const v = document.getElementById('screenVideo');
+      return v && v.videoWidth === 320 && v.videoHeight === 180 && v.readyState >= 2 && !v.error;
+    }, undefined, { timeout: 6000 });
+
+    await pipViewPage.locator('#btnVideoPip').click();
+    await pipViewPage.waitForFunction(() => document.pictureInPictureElement?.id === 'screenVideo', undefined, { timeout: 4000 });
+
+    srv.pushScreenSwitchToViewers('window:777');
+    await pipViewPage.waitForFunction(() => {
+      const v = document.getElementById('screenVideo');
+      return document.pictureInPictureElement === v && v.videoWidth === 480 && v.videoHeight === 270 && !v.error;
+    }, undefined, { timeout: 6000 });
+
+    srv.pushScreenSwitchToViewers('vd:5');
+    await pipViewPage.waitForFunction(() => {
+      const v = document.getElementById('screenVideo');
+      return document.pictureInPictureElement === v && v.videoWidth === 400 && v.videoHeight === 240 && !v.error;
+    }, undefined, { timeout: 6000 });
+
+    // Drop viewer WS mid-PiP and assert clean auto-reconnect recovery without losing PiP or crashing
+    srv.dropViewerSockets();
+    await pipViewPage.waitForFunction(() => {
+      const v = document.getElementById('screenVideo');
+      return document.pictureInPictureElement === v && v.videoWidth === 320 && v.readyState >= 2 && !v.error;
+    }, undefined, { timeout: 8000 });
+
+    await pipViewPage.locator('#btnVideoPip').click();
+    await pipViewPage.waitForFunction(() => document.pictureInPictureElement === null, undefined, { timeout: 3000 });
+    assert.deepEqual(pipViewPageErrors, [], `unexpected /view PiP pageerror: ${pipViewPageErrors.join('; ')}`);
+    assert.deepEqual(pipViewConsoleErrors, [], `unexpected /view PiP console.error: ${pipViewConsoleErrors.join('; ')}`);
+    await pipViewPage.close();
+
+    assert.deepEqual(badHttpResponses, [], `unexpected HTTP >=400 responses after PiP stress: ${badHttpResponses.join('; ')}`);
+    assert.deepEqual(pageErrors, [], `unexpected pageerror after PiP stress: ${pageErrors.join('; ')}`);
+    assert.deepEqual(consoleErrors, [], `unexpected console.error after PiP stress: ${consoleErrors.join('; ')}`);
+    console.log('PASS [E2E 10/11]: Real Chromium H.264 MSE + Admin/Viewer PiP cross-profile switch, 12x spam stress & WS drop recovery');
+
+    // =========================================================================
+    // [11] Fault-Injection Self-Check Loop (api_error + pip_error + viewer codec_unsupported
+    //      with --debug OFF + crash record clear button)
+    // =========================================================================
+    srv.browserFaults.length = 0;
+    srv.state.hasCrashRecord = true;
+
+    // 11a. Inject real Admin API 500 -> verify clientDiagnostics captures `api_error`
+    srv.injectNextApiError('/api/admin/settings');
+    await switchTab(page, 'display');
+    await page.locator('#webViewerLimitChips .sku-chip:has-text("8 人")').click();
+    await page.locator('#btnApplyWeb').click();
+    await page.waitForTimeout(150);
+
+    // 11b. Inject real Admin PiP WS failure -> verify directPip.ts captures `pip_error` (kind='warn' fix!)
+    srv.failNextPipWs();
+    await page.locator('#btnPipDefaultWebScreen').click();
+    await page.waitForTimeout(500);
+
+    // 11c. Open /view with debug_enabled=false & inject unsupported codec -> verify viewer.html
+    //      reports `codec_unsupported` to /api/debug/event even when --debug is OFF!
+    const faultView = await context.newPage();
+    await faultView.goto(`${srv.url}/view`, { waitUntil: 'domcontentloaded' });
+    await faultView.waitForFunction(() => {
+      const v = document.getElementById('screenVideo');
+      return v && v.videoWidth === 320 && v.readyState >= 2;
+    }, undefined, { timeout: 6000 });
+    srv.pushUnsupportedCodecToViewers();
+    await faultView.waitForTimeout(400);
+    await faultView.close();
+    assert.ok(
+      srv.browserFaults.some((f) => f.event === 'codec_unsupported'),
+      `viewer.html must report codec_unsupported even with --debug OFF, got: ${JSON.stringify(srv.browserFaults)}`
+    );
+
+    // 11d. Click 🩺 异常自检 -> verify client_events contains BOTH api_error & pip_error,
+    //      browser_player renders as root_cause in SVG, and #btnClearCrashRecord clears crash!
+    srv.requests.length = 0;
+    await page.locator('#btnQuickSelfCheck').click();
+    await page.waitForSelector('#btnClearCrashRecord');
+    const diagReq = srv.requests.find((r) => r.path === '/api/admin/diagnostics/analyze');
+    assert.ok(diagReq && Array.isArray(diagReq.body.client_events), 'analyze request must carry client_events');
+    const ceKinds = new Set(diagReq.body.client_events.map((e) => e.kind));
+    assert.ok(ceKinds.has('api_error'), `client_events must capture real api_error, got: ${JSON.stringify([...ceKinds])}`);
+    assert.ok(ceKinds.has('pip_error'), `client_events must capture real pip_error, got: ${JSON.stringify([...ceKinds])}`);
+    assert.equal(await page.locator('#diagOverallBadge').innerText(), '发现异常');
+    assert.ok(
+      (await page.locator('[data-scope-node="browser_player"]').innerText()).includes('根因嫌疑'),
+      'browser_player scope item must be highlighted as 根因嫌疑'
+    );
+
+    // Clear crash marker via UI button -> verify button disappears after re-analysis
+    await page.locator('#btnClearCrashRecord').click();
+    await page.waitForSelector('#btnClearCrashRecord', { state: 'detached', timeout: 4000 });
+    assert.equal(srv.state.hasCrashRecord, false, 'clicking #btnClearCrashRecord must clear server crash record');
+    console.log('PASS [E2E 11/11]: Fault-injection self-check loop (api_error + pip_error + viewer codec_unsupported + crash clear)');
   } finally {
     await browser.close();
     await srv.close();

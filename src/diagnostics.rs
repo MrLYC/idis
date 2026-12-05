@@ -67,9 +67,16 @@ pub struct ClientDiagnosticEvent {
 pub fn default_crash_log_path() -> PathBuf {
     crate::user_config::default_config_path()
         .as_deref()
-        .and_then(|p| p.parent())
-        .map(|p| p.join("idis-last-crash.log"))
+        .and_then(|p| crash_log_path_for(Some(p)))
         .unwrap_or_else(|| std::env::temp_dir().join("idis-last-crash.log"))
+}
+
+/// Resolve crash log path alongside the active `idis.yaml` config file (returns `None` in memory-only mode).
+pub fn crash_log_path_for(config_path: Option<&Path>) -> Option<PathBuf> {
+    config_path
+        .and_then(|p| p.parent())
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(|d| d.join("idis-last-crash.log"))
 }
 
 pub fn write_crash_record_to(path: &Path, location: &str, message: &str) {
@@ -1261,7 +1268,21 @@ pub fn analyze_at_with_client_events(
             },
         );
     }
-    if !rt.low_power
+    if !rt.low_power && rt.view_token_enabled && rt.max_web_viewers > 0 && !rt.viewer_listener_active {
+        push_evidence(
+            &mut evidence_map,
+            "web_stream",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Error,
+                summary: "对外浏览器观看已启用但观看端口未在监听".into(),
+                detail: format!("上限={} · 口令=已设置 · 端口监听=关", rt.max_web_viewers),
+                remediation: "前往「连接与总览」尝试先暂停再恢复观看，或重启 idis 重新绑定端口。".into(),
+                source_hint: "src/web/mod.rs".into(),
+                count: 1,
+            },
+        );
+    } else if !rt.low_power
         && (!rt.view_token_enabled || rt.max_web_viewers == 0 || !rt.viewer_listener_active)
         && symptom == DiagnosticSymptom::CannotConnect
     {
@@ -1672,6 +1693,7 @@ pub fn analyze_at_with_client_events(
         &downstream_ids,
         logs.len(),
         trace_events.len(),
+        client_events.len(),
     );
 
     DiagnosticReport {
@@ -1795,6 +1817,7 @@ fn build_feedback_and_issue_url(
     downstream_ids: &[String],
     log_count: usize,
     event_count: usize,
+    client_event_count: usize,
 ) -> (String, String, String) {
     let node_by_id: HashMap<&str, &DiagnosticNodeResult> =
         nodes.iter().map(|n| (n.id.as_str(), n)).collect();
@@ -1839,8 +1862,8 @@ fn build_feedback_and_issue_url(
         if rt.host_screen_locked { "是" } else { "否" },
     ));
     md.push_str(&format!(
-        "- 分析范围：近期 {} 秒（扫描日志 {} 条 / 结构化事件 {} 条）\n\n",
-        RECENT_WINDOW_SECS, log_count, event_count
+        "- 分析范围：近期 {} 秒（扫描日志 {} 条 / 运行事件 {} 条 / 前端事件 {} 条）\n\n",
+        RECENT_WINDOW_SECS, log_count, event_count, client_event_count
     ));
 
     if !root_cause_ids.is_empty() {

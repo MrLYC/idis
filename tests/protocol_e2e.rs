@@ -8741,3 +8741,315 @@ fn diagnostics_knowledge_graph_analyze_and_bundle_e2e() {
     reg.close_all();
     web.stop();
 }
+
+#[test]
+fn diagnostics_all_13_nodes_fault_injection_matrix_e2e() {
+    use idis::diagnostics::{crash_log_path_for, write_crash_record_to};
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+
+    fn http_req(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let b = body.unwrap_or("");
+        let ck = cookie.map(|c| format!("Cookie: {c}\r\n")).unwrap_or_default();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{ck}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+            b.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, body_out) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, body_out.to_string())
+    }
+
+    // Helper: spin up a fresh isolated real WebServer with its own temp config dir & LogBuffer
+    // and run `POST /api/admin/diagnostics/analyze` after injecting a real fault.
+    let run_case = |label: &str,
+                    symptom: &str,
+                    setup: &dyn Fn(&SessionRegistry, &LogBuffer, &std::path::Path, std::net::SocketAddr, &str),
+                    client_events: serde_json::Value|
+     -> serde_json::Value {
+        let dir = std::env::temp_dir().join(format!(
+            "idis-diag13-{}-{}-{}",
+            std::process::id(),
+            label,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("idis.yaml");
+        std::fs::write(&cfg_path, "version: 1\nallow_input: true\n").unwrap();
+
+        let mut cfg = test_config();
+        cfg.web = true;
+        cfg.no_confirm = true;
+        cfg.config_file = Some(cfg_path.to_string_lossy().to_string());
+
+        let mock = Arc::new(MockBackend::new());
+        let reg = Arc::new(SessionRegistry::new(cfg, mock));
+        let logs = LogBuffer::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut web = start_web_server(
+            "127.0.0.1:0",
+            Some("diagpass99".into()),
+            Some("viewpass99".into()),
+            reg.clone(),
+            logs.clone(),
+            stop.clone(),
+        )
+        .unwrap();
+        let addr = web.addr;
+
+        // Login as Admin to get session cookie
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let lb = r#"{"token":"diagpass99"}"#;
+        let lreq = format!(
+            "POST /api/admin/login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{lb}",
+            lb.len()
+        );
+        s.write_all(lreq.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let cookie = String::from_utf8_lossy(&raw)
+            .lines()
+            .find_map(|l| {
+                if l.to_ascii_lowercase().starts_with("set-cookie:") && l.contains("idis_admin=") {
+                    l.split_once(':').map(|(_, v)| v.trim().split(';').next().unwrap_or("").to_string())
+                } else {
+                    None
+                }
+            })
+            .expect("admin cookie");
+
+        setup(&reg, &logs, &cfg_path, addr, &cookie);
+
+        let payload = serde_json::json!({
+            "symptom": symptom,
+            "client_events": client_events,
+        })
+        .to_string();
+        let (code, body) = http_req(
+            addr,
+            "POST",
+            "/api/admin/diagnostics/analyze",
+            Some(&cookie),
+            Some(&payload),
+        );
+        assert_eq!(code, 200, "[{label}] analyze failed: {body}");
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["nodes"].as_array().unwrap().len(), 13, "[{label}] must always return 13 nodes");
+
+        stop.store(true, Ordering::SeqCst);
+        reg.close_all();
+        web.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+        json
+    };
+
+    let has_node = |report: &serde_json::Value, key: &str, node_id: &str| -> bool {
+        report[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some(node_id))
+    };
+
+    // 1. permissions -> root_cause, capture_macos -> downstream
+    let r = run_case(
+        "permissions",
+        "black_screen",
+        &|_, logs, _, _, _| {
+            logs.push("WARN".into(), "idis::platform::macos".into(), "macOS Screen Recording permission is NOT granted".into());
+            logs.push("ERROR".into(), "idis::session::data_channel".into(), "failed to start display capture/encoder: denied".into());
+        },
+        serde_json::json!([]),
+    );
+    assert!(has_node(&r, "root_cause_ids", "permissions"), "permissions must be root_cause: {r}");
+    assert!(has_node(&r, "downstream_ids", "capture_macos"), "capture_macos must be downstream: {r}");
+
+    // 2. config_lifecycle (real crash file isolated to temp config dir + clear-crash + low_power!)
+    let r = run_case(
+        "config_crash",
+        "black_screen",
+        &|_, _, cfg_path, addr, cookie| {
+            let cp = crash_log_path_for(Some(cfg_path)).unwrap();
+            write_crash_record_to(&cp, "/Users/e2euser/src/main.rs:88", "fatal panic token=xyz999 192.168.42.7");
+            assert!(cp.exists());
+            let (c1, b1) = http_req(addr, "POST", "/api/admin/diagnostics/analyze", Some(cookie), Some(r#"{"symptom":"auto"}"#));
+            assert_eq!(c1, 200);
+            let j1: serde_json::Value = serde_json::from_str(&b1).unwrap();
+            assert_eq!(j1["has_crash_record"], true);
+            assert!(j1["root_cause_ids"].as_array().unwrap().iter().any(|v| v == "config_lifecycle"));
+            let md1 = j1["feedback_markdown"].as_str().unwrap();
+            assert!(!md1.contains("e2euser") && !md1.contains("xyz999") && !md1.contains("192.168.42.7"));
+            let (c2, _) = http_req(addr, "POST", "/api/admin/diagnostics/clear-crash", Some(cookie), Some("{}"));
+            assert_eq!(c2, 200);
+            assert!(!cp.exists(), "clear-crash must delete isolated idis-last-crash.log");
+            let (c3, _) = http_req(addr, "POST", "/api/admin/settings", Some(cookie), Some(r#"{"low_power":true}"#));
+            assert_eq!(c3, 200);
+        },
+        serde_json::json!([]),
+    );
+    assert_eq!(r["has_crash_record"], false);
+    assert!(has_node(&r, "root_cause_ids", "config_lifecycle"), "low_power must flag config_lifecycle: {r}");
+
+    // 3. auth_lock (host screen locked with immediate enforcement)
+    let r = run_case(
+        "auth_lock",
+        "black_screen",
+        &|reg, _, _, addr, cookie| {
+            let (c, _) = http_req(addr, "POST", "/api/admin/settings", Some(cookie), Some(r#"{"lock_delay_secs":0}"#));
+            assert_eq!(c, 200);
+            reg.on_host_screen_lock_changed(true);
+        },
+        serde_json::json!([]),
+    );
+    assert!(has_node(&r, "root_cause_ids", "auth_lock"), "host lock must flag auth_lock: {r}");
+
+    // 4. virtual_display
+    let r = run_case(
+        "virtual_display",
+        "window_or_vd",
+        &|_, logs, _, _, _| {
+            logs.push("ERROR".into(), "idis::platform::macos".into(), "vd_create_failed: max virtual displays".into());
+        },
+        serde_json::json!([]),
+    );
+    assert!(has_node(&r, "root_cause_ids", "virtual_display"), "virtual_display must be root_cause: {r}");
+
+    // 5. window_share -> web_stream
+    let r = run_case(
+        "window_share",
+        "window_or_vd",
+        &|_, logs, _, _, _| {
+            logs.push("WARN".into(), "idis::platform::macos".into(), "sc_window_gone_in_stream: window closed".into());
+            logs.push("WARN".into(), "idis::web::ws_stream".into(), "no Pong received for >45s".into());
+        },
+        serde_json::json!([]),
+    );
+    assert!(has_node(&r, "root_cause_ids", "window_share"), "window_share must be root_cause: {r}");
+    assert!(has_node(&r, "downstream_ids", "web_stream"), "web_stream must be downstream: {r}");
+
+    // 6. capture_macos (standalone, permissions OK)
+    let r = run_case(
+        "capture_macos",
+        "black_screen",
+        &|_, logs, _, _, _| {
+            logs.push("ERROR".into(), "idis::session::data_channel".into(), "failed to start display capture/encoder: timeout".into());
+        },
+        serde_json::json!([]),
+    );
+    assert!(has_node(&r, "root_cause_ids", "capture_macos"), "capture_macos must be root_cause: {r}");
+
+    // 7. capture_ffmpeg
+    let r = run_case(
+        "capture_ffmpeg",
+        "black_screen",
+        &|_, logs, _, _, _| {
+            logs.push("ERROR".into(), "idis::platform::ffmpeg_capture".into(), "FFmpeg capture process exited unexpectedly".into());
+        },
+        serde_json::json!([]),
+    );
+    assert!(has_node(&r, "root_cause_ids", "capture_ffmpeg"), "capture_ffmpeg must be root_cause: {r}");
+
+    // 8. usb_transport
+    let r = run_case(
+        "usb_transport",
+        "cannot_connect",
+        &|_, logs, _, _, _| {
+            logs.push("WARN".into(), "idis::transport::usbmux".into(), "USB PeerTalk pre-auth deadline exceeded".into());
+        },
+        serde_json::json!([]),
+    );
+    assert!(has_node(&r, "root_cause_ids", "usb_transport"), "usb_transport must be root_cause: {r}");
+
+    // 9. wifi_transport
+    let r = run_case(
+        "wifi_transport",
+        "cannot_connect",
+        &|_, logs, _, _, _| {
+            logs.push("WARN".into(), "idis::transport::wifi".into(), "Bonjour advertisement unavailable: socket failed".into());
+        },
+        serde_json::json!([]),
+    );
+    assert!(has_node(&r, "root_cause_ids", "wifi_transport"), "wifi_transport must be root_cause: {r}");
+
+    // 10. web_stream (paused web viewing under cannot_connect)
+    let r = run_case(
+        "web_stream",
+        "cannot_connect",
+        &|_, _, _, addr, cookie| {
+            let (c, _) = http_req(addr, "POST", "/api/admin/settings", Some(cookie), Some(r#"{"max_web_viewers":0}"#));
+            assert_eq!(c, 200);
+        },
+        serde_json::json!([]),
+    );
+    assert!(has_node(&r, "root_cause_ids", "web_stream"), "paused web viewing must flag web_stream: {r}");
+
+    // 11. p2p_relay
+    let r = run_case(
+        "p2p_relay",
+        "lag_stutter",
+        &|_, logs, _, _, _| {
+            logs.push("WARN".into(), "idis::web::p2p".into(), "P2P child viewer fell back to WS direct".into());
+        },
+        serde_json::json!([]),
+    );
+    assert!(has_node(&r, "root_cause_ids", "p2p_relay"), "p2p_relay must be root_cause: {r}");
+
+    // 12. input_gestures (global allow_input=false under input_failed)
+    let r = run_case(
+        "input_gestures",
+        "input_failed",
+        &|_, _, _, addr, cookie| {
+            let (c, _) = http_req(addr, "POST", "/api/admin/settings", Some(cookie), Some(r#"{"allow_input":false}"#));
+            assert_eq!(c, 200);
+        },
+        serde_json::json!([]),
+    );
+    assert!(has_node(&r, "root_cause_ids", "input_gestures"), "allow_input=false must flag input_gestures: {r}");
+
+    // 13. browser_player (standalone client_events + viewer fault with --debug OFF)
+    let r = run_case(
+        "browser_player",
+        "black_screen",
+        &|_, _, _, addr, cookie| {
+            let (c, _) = http_req(
+                addr,
+                "POST",
+                "/api/debug/event",
+                Some(cookie),
+                Some(r#"{"event":"codec_unsupported","data":{"codec":"avc1.deadbeef"}}"#),
+            );
+            assert_eq!(c, 200);
+        },
+        serde_json::json!([
+            { "ts_ms": 0, "kind": "pip_error", "summary": "管理端画中画失败", "detail": "NotAllowedError" },
+            { "ts_ms": 0, "kind": "api_error", "summary": "API 500: /api/admin/test", "detail": "internal" }
+        ]),
+    );
+    assert!(has_node(&r, "root_cause_ids", "browser_player"), "browser_player must be root_cause: {r}");
+    assert_eq!(r["analyzed_client_event_count"], 2);
+    assert!(r["feedback_markdown"].as_str().unwrap().contains("前端事件 2 条"));
+}

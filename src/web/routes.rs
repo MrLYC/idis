@@ -1579,7 +1579,11 @@ pub(super) fn handle_connection(
             handle_admin_diagnostics_analyze(&mut stream, &state, &req.body)
         }
         ("POST", "/api/admin/diagnostics/clear-crash") => {
-            crate::diagnostics::clear_last_crash_record(&crate::diagnostics::default_crash_log_path());
+            if let Some(cp) =
+                crate::diagnostics::crash_log_path_for(state.registry.config_path())
+            {
+                crate::diagnostics::clear_last_crash_record(&cp);
+            }
             send_json(&mut stream, "200 OK", &[], &serde_json::json!({ "ok": true }))
         }
         ("POST", "/api/admin/config") => {
@@ -2510,9 +2514,8 @@ fn build_diagnostic_report(
         p2p_fallback_viewers,
         p2p_inactive_reason: web_p2p.inactive_reason,
         auto_screenshot_error: auto_shot.last_error,
-        last_crash: crate::diagnostics::read_last_crash_record(
-            &crate::diagnostics::default_crash_log_path(),
-        ),
+        last_crash: crate::diagnostics::crash_log_path_for(state.registry.config_path())
+            .and_then(|cp| crate::diagnostics::read_last_crash_record(&cp)),
     };
 
     let logs = state.logs.snapshot();

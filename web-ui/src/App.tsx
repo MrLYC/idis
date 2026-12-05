@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
-import { api } from './api';
+import { api, apiPost } from './api';
 import { ActiveConnectionsCard } from './cards/ActiveConnectionsCard';
 import { AutoScreenshotCard } from './cards/AutoScreenshotCard';
 import { BannersAndPending } from './cards/BannersAndPending';
@@ -15,14 +15,32 @@ import { TrustedDevicesCard } from './cards/TrustedDevicesCard';
 import { VirtualDisplaysCard } from './cards/VirtualDisplaysCard';
 import { WebScreenCard } from './cards/WebScreenCard';
 import { WindowShareCard } from './cards/WindowShareCard';
-import { ToastProvider } from './components/Toast';
+import { ToastProvider, useToast } from './components/Toast';
 import type { AdminState, AuthStatus } from './types';
 import { closeDirectPip } from './utils/directPip';
+import { fmtUptime, openScreenPreviewPopup } from './utils/format';
+
+type WorkspaceTab = 'overview' | 'screens' | 'display' | 'system';
+
+const WORKSPACE_TABS: { id: WorkspaceTab; label: string }[] = [
+  { id: 'overview', label: '连接与总览' },
+  { id: 'screens', label: '画面与共享' },
+  { id: 'display', label: '显示与手势' },
+  { id: 'system', label: '全局配置' },
+];
+
+function parseInitialTab(): WorkspaceTab {
+  if (typeof location === 'undefined') return 'overview';
+  const m = location.hash.match(/tab=(overview|screens|display|system)/);
+  return (m ? m[1] : 'overview') as WorkspaceTab;
+}
 
 function AdminAppInner() {
+  const showToast = useToast();
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [authError, setAuthError] = useState<string>('');
   const [state, setState] = useState<AdminState | null>(null);
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>(parseInitialTab);
   const [configCardOpen, setConfigCardOpen] = useState(false);
   const [syncGen, setSyncGen] = useState(0);
   const pollMsRef = useRef(2000);
@@ -31,13 +49,22 @@ function AdminAppInner() {
   const lastStateJsonRef = useRef('');
   const authGenRef = useRef(0);
 
+  const selectTab = useCallback((tab: WorkspaceTab) => {
+    setActiveTab(tab);
+    if (typeof history !== 'undefined' && typeof location !== 'undefined') {
+      const nextHash = `#tab=${tab}`;
+      if (location.hash !== nextHash) {
+        try { history.replaceState(null, '', nextHash); } catch { /* ignore */ }
+      }
+    }
+  }, []);
+
   const bumpSyncGen = useCallback(() => {
     setSyncGen((g) => g + 1);
   }, []);
 
   const refreshAdmin = useCallback(async () => {
     if (refreshBusyRef.current) {
-      // Queue one follow-up refresh so post-mutation onRefresh() is never silently dropped.
       refreshQueuedRef.current = true;
       return;
     }
@@ -60,9 +87,9 @@ function AdminAppInner() {
           lastStateJsonRef.current = serialized;
           setState(r.data);
         }
-        const ms = Number(r.data.polling?.admin_poll_ms || r.data.settings?.polling?.admin_poll_ms || 2000);
-        if (Number.isFinite(ms) && ms >= 500 && ms <= 30000) {
-          pollMsRef.current = ms;
+        const pollMs = Number(r.data.polling?.admin_poll_ms || r.data.settings?.polling?.admin_poll_ms || 2000);
+        if (Number.isFinite(pollMs) && pollMs >= 500 && pollMs <= 30000) {
+          pollMsRef.current = pollMs;
         }
       }
     } finally {
@@ -93,25 +120,25 @@ function AdminAppInner() {
 
   useEffect(() => {
     if (auth !== null || !authError) return;
-    const t = window.setTimeout(() => { void checkAuth(); }, 3000);
-    return () => window.clearTimeout(t);
+    const timer = window.setTimeout(() => {
+      void checkAuth();
+    }, 3000);
+    return () => window.clearTimeout(timer);
   }, [auth, authError, checkAuth]);
 
   useEffect(() => {
     if (!auth?.admin_logged_in) return;
     let cancelled = false;
-    let timerId: number | null = null;
-
+    let timer: number | null = null;
     const schedule = () => {
       if (cancelled) return;
-      timerId = window.setTimeout(async () => {
+      timer = window.setTimeout(async () => {
         if (!document.hidden && !cancelled) {
           await refreshAdmin();
         }
         schedule();
       }, pollMsRef.current);
     };
-
     schedule();
     const onVis = () => {
       if (!document.hidden) void refreshAdmin();
@@ -119,26 +146,68 @@ function AdminAppInner() {
     document.addEventListener('visibilitychange', onVis);
     return () => {
       cancelled = true;
-      if (timerId !== null) window.clearTimeout(timerId);
+      if (timer !== null) window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', onVis);
     };
   }, [auth?.admin_logged_in, refreshAdmin]);
 
   const debugOn = !!(state?.host.debug_logging_enabled ?? state?.host.debug_enabled ?? auth?.debug_logging_enabled);
-  const serviceMode = !!(
-    state?.host.capabilities?.secure_desktop_capture
-    ?? state?.host.capabilities?.windows_service_mode
-  );
+  const serviceMode = !!(state?.host.capabilities?.secure_desktop_capture ?? state?.host.capabilities?.windows_service_mode);
   const viewerPort = state?.connection?.web_viewer_port || state?.connection?.viewer_port;
-  const viewerPublicReady = !!(
-    state?.settings?.view_token_enabled
-    && (state?.settings?.max_web_viewers ?? 0) > 0
-    && !state?.settings?.low_power
-    && viewerPort
+  const viewerActive = !!(
+    state?.settings?.view_token_enabled &&
+    (state?.settings?.max_web_viewers ?? 0) > 0 &&
+    !state?.settings?.low_power &&
+    viewerPort
   );
-  const viewerHref = viewerPublicReady
+  const viewerHref = viewerActive
     ? `${location.protocol}//${location.hostname}:${viewerPort}/view${state?.settings?.view_token ? `#token=${encodeURIComponent(state.settings.view_token)}` : ''}`
     : undefined;
+
+  const openLocalPreview = async () => {
+    if (state?.settings.low_power) {
+      showToast('当前处于省电模式，退出省电后可预览画面', 'warn');
+      return;
+    }
+    const ws = state?.web_screen;
+    await openScreenPreviewPopup(null, ws?.logical_width || ws?.width || 1280, ws?.logical_height || ws?.height || 720, '本机预览画面', (t, k) => showToast(t, k));
+  };
+
+  const quickToggleInput = async () => {
+    if (!state) return;
+    const next = !state.settings.allow_input;
+    const r = await apiPost('/api/admin/settings', { allow_input: next });
+    if (!r.ok) { showToast(r.data?.error || '切换远程控屏失败', 'err'); return; }
+    showToast(next ? '已允许远程键鼠控屏' : '已切换为仅观看模式', 'ok');
+    await refreshAdmin();
+  };
+
+  const quickToggleLowPower = async () => {
+    if (!state) return;
+    const next = !state.settings.low_power;
+    const r = await apiPost('/api/admin/settings', { low_power: next });
+    if (!r.ok) { showToast(r.data?.error || '切换省电模式失败', 'err'); return; }
+    showToast(next ? '已开启极简省电模式' : '已关闭省电模式', 'ok');
+    await refreshAdmin();
+  };
+
+  const handleLoggedOut = () => {
+    authGenRef.current += 1;
+    lastStateJsonRef.current = '';
+    void closeDirectPip();
+    setState(null);
+    setAuth((prev) => ({ ...(prev || { admin_auth_required: true }), admin_logged_in: false }));
+  };
+
+  const quickLogout = async () => {
+    await apiPost('/api/admin/logout', {});
+    handleLoggedOut();
+  };
+
+  const authSessions = (state?.sessions || []).filter((x) => x.authorized).length;
+  const onlineViewers = (state?.web_viewers || []).length;
+  const vdCount = (state?.virtual_displays || []).length;
+  const winCount = (state?.windows || []).length;
 
   return (
     <>
@@ -149,11 +218,7 @@ function AdminAppInner() {
             {state ? `v${state.host.version}` : 'Web 控制端'}
           </span>
           {serviceMode && (
-            <span
-              class="badge ok"
-              id="hdrServiceBadge"
-              title="Windows LocalSystem 系统服务模式：支持锁屏 Winlogon / UAC 界面观看与远程解锁"
-            >
+            <span class="badge ok" id="hdrServiceBadge" title="Windows 系统服务模式：支持锁屏界面观看与远程解锁">
               系统服务 · 锁屏解锁
             </span>
           )}
@@ -164,18 +229,30 @@ function AdminAppInner() {
           )}
         </div>
         <div class="tabs">
-          <button type="button" class="tab active" id="tabAdmin">管理后台</button>
-          {viewerHref && (
-            <a
-              class="tab"
-              id="tabView"
-              href={viewerHref}
-              target="_blank"
-              rel="noopener noreferrer"
-              style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}
-            >
-              网页副屏观看 ↗
-            </a>
+          {state && (
+            viewerHref ? (
+              <a
+                class="tab"
+                id="tabView"
+                href={viewerHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}
+              >
+                网页副屏观看 ↗
+              </a>
+            ) : (
+              <button
+                type="button"
+                class="tab"
+                id="tabLocalPreview"
+                disabled={!!state.settings.low_power}
+                title={state.settings.low_power ? '省电模式下已暂停本地预览' : '在本机小窗预览默认网页副屏画面（不对外开放端口）'}
+                onClick={() => void openLocalPreview()}
+              >
+                本机预览 ↗
+              </button>
+            )
           )}
         </div>
       </header>
@@ -198,43 +275,137 @@ function AdminAppInner() {
           <div class="card" style={{ color: 'var(--muted)' }}>正在加载主机状态...</div>
         ) : (
           <section id="secAdminDash">
+            {/* Slim persistent status & 1-click quick controls bar */}
+            <div class="slim-status-bar" id="slimStatusBar">
+              <div class="row" style={{ gap: '8px' }}>
+                <span style={{ color: 'var(--text)', fontWeight: 600 }}>
+                  {state.host.host_name || `${state.host.os}/${state.host.arch}`}
+                </span>
+                <span class="badge info">iPad {authSessions}</span>
+                <span class={`badge ${onlineViewers > 0 ? 'ok' : 'info'}`}>网页 {onlineViewers}</span>
+                <span style={{ color: 'var(--muted)', fontSize: '12px' }}>
+                  已运行 {fmtUptime(state.host.uptime_secs)}
+                </span>
+              </div>
+              <div class="row" style={{ gap: '6px' }}>
+                <button
+                  type="button"
+                  id="quickToggleInputBtn"
+                  class={`switch-btn ${state.settings.allow_input ? 'warn' : ''}`}
+                  title="全局允许或禁止远程键鼠控制"
+                  onClick={() => void quickToggleInput()}
+                >
+                  <span class="switch-dot" />
+                  远程控屏：{state.settings.allow_input ? '开' : '关'}
+                </button>
+                <button
+                  type="button"
+                  id="quickToggleLowPowerBtn"
+                  class={`switch-btn ${state.settings.low_power ? 'on ok' : ''}`}
+                  title="极简省电模式：暂停外部网页观看并切至 15fps 省电规格"
+                  onClick={() => void quickToggleLowPower()}
+                >
+                  <span class="switch-dot" />
+                  省电模式：{state.settings.low_power ? '开' : '关'}
+                </button>
+                <button type="button" style={{ padding: '4px 9px', fontSize: '12px' }} onClick={() => void refreshAdmin()}>
+                  刷新
+                </button>
+                {auth.admin_auth_required && (
+                  <button type="button" style={{ padding: '4px 9px', fontSize: '12px' }} onClick={() => void quickLogout()}>
+                    退出
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Pinned banners & pending approvals stay visible across all tabs */}
             <BannersAndPending
               state={state}
               onRefresh={refreshAdmin}
               onOpenConfigCard={() => {
+                selectTab('system');
                 setConfigCardOpen(true);
-                document.getElementById('configCard')?.scrollIntoView({ behavior: 'smooth' });
+                requestAnimationFrame(() => {
+                  document.getElementById('configCard')?.scrollIntoView({ behavior: 'smooth' });
+                });
               }}
             />
-            <HostStatusCard
-              state={state}
-              showLogout={!!auth.admin_auth_required}
-              onRefresh={refreshAdmin}
-              onLoggedOut={() => {
-                authGenRef.current += 1;
-                lastStateJsonRef.current = '';
-                void closeDirectPip();
-                setState(null);
-                setAuth((prev) => ({ ...(prev || { admin_auth_required: true }), admin_logged_in: false }));
-              }}
-            />
-            <PortsAndQrCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
-            <ActiveConnectionsCard state={state} onRefresh={refreshAdmin} />
-            <PresetsCard state={state} onRefresh={async () => { bumpSyncGen(); await refreshAdmin(); }} />
-            <GlobalConfigCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
-            <IpadScreenCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
-            <EdgeGesturesCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
-            <WebScreenCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
-            <VirtualDisplaysCard state={state} onRefresh={refreshAdmin} />
-            <WindowShareCard state={state} onRefresh={refreshAdmin} />
-            <AutoScreenshotCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
-            <CliYamlLogsCards
-              state={state}
-              configCardOpen={configCardOpen}
-              onConfigCardToggle={setConfigCardOpen}
-              onRefresh={async () => { bumpSyncGen(); await refreshAdmin(); }}
-            />
-            <TrustedDevicesCard state={state} onRefresh={refreshAdmin} />
+
+            {/* 4 Task-Oriented Workspace Tabs */}
+            <nav class="workspace-tabs" id="workspaceTabs" role="tablist" aria-label="功能分区">
+              {WORKSPACE_TABS.map((t) => {
+                const isAct = activeTab === t.id;
+                const badgeText = t.id === 'overview' && (authSessions + onlineViewers) > 0
+                  ? `${authSessions + onlineViewers}`
+                  : t.id === 'screens' && (vdCount + winCount) > 0
+                    ? `${vdCount + winCount}`
+                    : '';
+                return (
+                  <button
+                    key={t.id}
+                    type="button"
+                    role="tab"
+                    id={`wsTab-${t.id}`}
+                    data-tab={t.id}
+                    class={`workspace-tab${isAct ? ' active' : ''}`}
+                    aria-selected={isAct ? 'true' : 'false'}
+                    onClick={() => selectTab(t.id)}
+                  >
+                    <span>{t.label}</span>
+                    {badgeText && <span class="badge info">{badgeText}</span>}
+                  </button>
+                );
+              })}
+            </nav>
+
+            {/* Tab 1: Connections & Overview */}
+            <div role="tabpanel" id="panel-overview" hidden={activeTab !== 'overview'}>
+              <PortsAndQrCard state={state} onRefresh={refreshAdmin} />
+              <ActiveConnectionsCard state={state} onRefresh={refreshAdmin} />
+            </div>
+
+            {/* Tab 2: Screens & Sharing (Window Share + Virtual Displays + Auto Screenshot) */}
+            <div role="tabpanel" id="panel-screens" hidden={activeTab !== 'screens'}>
+              <WindowShareCard state={state} onRefresh={refreshAdmin} />
+              <VirtualDisplaysCard state={state} onRefresh={refreshAdmin} />
+              <AutoScreenshotCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
+            </div>
+
+            {/* Tab 3: Display & Gestures (Presets + iPad + Web Screen + Edge Gestures) */}
+            <div role="tabpanel" id="panel-display" hidden={activeTab !== 'display'}>
+              <PresetsCard
+                state={state}
+                onRefresh={async () => {
+                  await refreshAdmin();
+                  bumpSyncGen();
+                }}
+              />
+              <IpadScreenCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
+              <WebScreenCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
+              <EdgeGesturesCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
+            </div>
+
+            {/* Tab 4: Global Config, Security & Diagnostics */}
+            <div role="tabpanel" id="panel-system" hidden={activeTab !== 'system'}>
+              <GlobalConfigCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
+              <TrustedDevicesCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
+              <HostStatusCard
+                state={state}
+                showLogout={!!auth.admin_auth_required}
+                onRefresh={refreshAdmin}
+                onLoggedOut={handleLoggedOut}
+              />
+              <CliYamlLogsCards
+                state={state}
+                configCardOpen={configCardOpen}
+                onConfigCardToggle={setConfigCardOpen}
+                onRefresh={async () => {
+                  await refreshAdmin();
+                  bumpSyncGen();
+                }}
+              />
+            </div>
           </section>
         )}
       </main>

@@ -37,6 +37,7 @@ VARIABLES
     runtime_allow_input,    \* Live allow_input
     runtime_low_power,      \* Live low_power
     runtime_max_web,        \* Live max_web_viewers (runtime-only changes preserve disk baseline)
+    web_mode_custom,        \* TRUE when web_screen_mode is independent/main (vs default follow_ipad)
     viewer_port_open,       \* Dedicated 0.0.0.0:<random_port> Viewer listener open
     admin_pip_active,       \* Local Admin `/api/admin/screens/ws` PiP stream active (is_admin_pip)
     preview_state,          \* Ephemeral preview popup lifecycle ("none" | "attached" | "detached_grace")
@@ -53,7 +54,7 @@ VARIABLES
 vars == <<
     disk_corrupt, disk_fps, disk_allow_input, disk_low_power, disk_max_web,
     baseline_fps, baseline_allow_input, baseline_low_power, baseline_max_web,
-    runtime_fps, runtime_allow_input, runtime_low_power, runtime_max_web,
+    runtime_fps, runtime_allow_input, runtime_low_power, runtime_max_web, web_mode_custom,
     viewer_port_open, admin_pip_active, preview_state,
     cli_override_fps, has_lp_snapshot, snap_fps,
     trusted_fps, dev_pref_fps, dev_pref_abr,
@@ -74,6 +75,7 @@ TypeOK ==
     /\ runtime_allow_input \in BOOLEAN
     /\ runtime_low_power \in BOOLEAN
     /\ runtime_max_web \in MaxWebValues
+    /\ web_mode_custom \in BOOLEAN
     /\ viewer_port_open \in BOOLEAN
     /\ admin_pip_active \in BOOLEAN
     /\ preview_state \in PreviewStates
@@ -103,6 +105,7 @@ Init ==
     /\ runtime_allow_input = FALSE
     /\ runtime_low_power = FALSE
     /\ runtime_max_web = 0
+    /\ web_mode_custom = FALSE
     /\ viewer_port_open = FALSE
     /\ admin_pip_active = FALSE
     /\ preview_state = "none"
@@ -134,7 +137,7 @@ ToggleAllowInput ==
        /\ corrupt_overwritten' = (corrupt_overwritten \/ (disk_corrupt /\ did_write))
     /\ UNCHANGED <<disk_corrupt, disk_fps, disk_low_power, disk_max_web,
                    baseline_fps, baseline_low_power, baseline_max_web,
-                   runtime_fps, runtime_low_power, runtime_max_web,
+                   runtime_fps, runtime_low_power, runtime_max_web, web_mode_custom,
                    viewer_port_open, admin_pip_active, preview_state,
                    cli_override_fps, has_lp_snapshot, snap_fps,
                    trusted_fps, dev_pref_fps, dev_pref_abr, custom_preset_fps, active_preset>>
@@ -160,7 +163,7 @@ EnableLowPower ==
        /\ corrupt_overwritten' = (corrupt_overwritten \/ (disk_corrupt /\ did_write))
     /\ UNCHANGED <<disk_corrupt, disk_fps, disk_allow_input, disk_max_web,
                    baseline_fps, baseline_allow_input, baseline_max_web,
-                   runtime_allow_input, cli_override_fps, trusted_fps, dev_pref_fps, dev_pref_abr,
+                   runtime_allow_input, web_mode_custom, cli_override_fps, trusted_fps, dev_pref_fps, dev_pref_abr,
                    custom_preset_fps, active_preset>>
 
 DisableLowPower ==
@@ -178,7 +181,7 @@ DisableLowPower ==
        /\ corrupt_overwritten' = (corrupt_overwritten \/ (disk_corrupt /\ did_write))
     /\ UNCHANGED <<disk_corrupt, disk_fps, disk_allow_input, disk_max_web,
                    baseline_fps, baseline_allow_input, baseline_max_web,
-                   runtime_allow_input, runtime_max_web, admin_pip_active, preview_state,
+                   runtime_allow_input, runtime_max_web, web_mode_custom, admin_pip_active, preview_state,
                    cli_override_fps, snap_fps, trusted_fps, dev_pref_fps,
                    dev_pref_abr, custom_preset_fps, active_preset>>
 
@@ -193,7 +196,7 @@ IdleCloseViewerPort ==
     /\ SyncViewerListener(runtime_low_power, 0, "none")
     /\ UNCHANGED <<disk_corrupt, disk_fps, disk_allow_input, disk_low_power, disk_max_web,
                    baseline_fps, baseline_allow_input, baseline_low_power, baseline_max_web,
-                   runtime_fps, runtime_allow_input, runtime_low_power,
+                   runtime_fps, runtime_allow_input, runtime_low_power, web_mode_custom,
                    admin_pip_active, preview_state,
                    cli_override_fps, has_lp_snapshot, snap_fps,
                    trusted_fps, dev_pref_fps, dev_pref_abr, custom_preset_fps, active_preset,
@@ -209,8 +212,50 @@ QuickAutoOpenWebViewers ==
        /\ SyncViewerListener(FALSE, next_max, preview_state)
     /\ UNCHANGED <<disk_corrupt, disk_fps, disk_allow_input, disk_low_power, disk_max_web,
                    baseline_fps, baseline_allow_input, baseline_low_power, baseline_max_web,
-                   runtime_fps, runtime_allow_input, runtime_low_power,
+                   runtime_fps, runtime_allow_input, runtime_low_power, web_mode_custom,
                    admin_pip_active, preview_state,
+                   cli_override_fps, has_lp_snapshot, snap_fps,
+                   trusted_fps, dev_pref_fps, dev_pref_abr, custom_preset_fps, active_preset,
+                   corrupt_overwritten>>
+
+\* 2c-2. Unified UI toggle PAUSE (`pause_web_viewers: true`, CFG-3 + SEC-4):
+\*       Pauses external Web viewing at runtime (`runtime_max_web' = 0`) and closes external
+\*       Viewer listener when no preview popup is active, WITHOUT clobbering `disk_max_web`
+\*       or `baseline_max_web`.
+PauseWebSharingRuntime ==
+    /\ ~runtime_low_power
+    /\ runtime_max_web > 0
+    /\ runtime_max_web' = 0
+    /\ SyncViewerListener(FALSE, 0, preview_state)
+    /\ UNCHANGED <<disk_corrupt, disk_fps, disk_allow_input, disk_low_power, disk_max_web,
+                   baseline_fps, baseline_allow_input, baseline_low_power, baseline_max_web,
+                   runtime_fps, runtime_allow_input, runtime_low_power, web_mode_custom,
+                   admin_pip_active, preview_state,
+                   cli_override_fps, has_lp_snapshot, snap_fps,
+                   trusted_fps, dev_pref_fps, dev_pref_abr, custom_preset_fps, active_preset,
+                   corrupt_overwritten>>
+
+\* 2c-3. Switch web screen mode or reset web video (`reset_web_video: true`):
+\*       Resetting web video quality/mode returns `web_mode_custom` to FALSE (`follow_ipad`)
+\*       WITHOUT closing the external Viewer port, clobbering `max_web_viewers`, or dropping `trusted_fps`.
+SwitchWebScreenModeCustom ==
+    /\ ~web_mode_custom
+    /\ web_mode_custom' = TRUE
+    /\ UNCHANGED <<disk_corrupt, disk_fps, disk_allow_input, disk_low_power, disk_max_web,
+                   baseline_fps, baseline_allow_input, baseline_low_power, baseline_max_web,
+                   runtime_fps, runtime_allow_input, runtime_low_power, runtime_max_web,
+                   viewer_port_open, admin_pip_active, preview_state,
+                   cli_override_fps, has_lp_snapshot, snap_fps,
+                   trusted_fps, dev_pref_fps, dev_pref_abr, custom_preset_fps, active_preset,
+                   corrupt_overwritten>>
+
+ResetWebVideoOnly ==
+    /\ web_mode_custom
+    /\ web_mode_custom' = FALSE
+    /\ UNCHANGED <<disk_corrupt, disk_fps, disk_allow_input, disk_low_power, disk_max_web,
+                   baseline_fps, baseline_allow_input, baseline_low_power, baseline_max_web,
+                   runtime_fps, runtime_allow_input, runtime_low_power, runtime_max_web,
+                   viewer_port_open, admin_pip_active, preview_state,
                    cli_override_fps, has_lp_snapshot, snap_fps,
                    trusted_fps, dev_pref_fps, dev_pref_abr, custom_preset_fps, active_preset,
                    corrupt_overwritten>>
@@ -222,7 +267,7 @@ ToggleAdminPip ==
     /\ admin_pip_active' = ~admin_pip_active
     /\ UNCHANGED <<disk_corrupt, disk_fps, disk_allow_input, disk_low_power, disk_max_web,
                    baseline_fps, baseline_allow_input, baseline_low_power, baseline_max_web,
-                   runtime_fps, runtime_allow_input, runtime_low_power, runtime_max_web,
+                   runtime_fps, runtime_allow_input, runtime_low_power, runtime_max_web, web_mode_custom,
                    viewer_port_open, preview_state,
                    cli_override_fps, has_lp_snapshot, snap_fps,
                    trusted_fps, dev_pref_fps, dev_pref_abr, custom_preset_fps, active_preset,
@@ -236,7 +281,7 @@ PreviewPopupOpen ==
     /\ SyncViewerListener(FALSE, runtime_max_web, "attached")
     /\ UNCHANGED <<disk_corrupt, disk_fps, disk_allow_input, disk_low_power, disk_max_web,
                    baseline_fps, baseline_allow_input, baseline_low_power, baseline_max_web,
-                   runtime_fps, runtime_allow_input, runtime_low_power, runtime_max_web,
+                   runtime_fps, runtime_allow_input, runtime_low_power, runtime_max_web, web_mode_custom,
                    admin_pip_active, cli_override_fps, has_lp_snapshot, snap_fps,
                    trusted_fps, dev_pref_fps, dev_pref_abr, custom_preset_fps, active_preset,
                    corrupt_overwritten>>
@@ -246,7 +291,7 @@ PreviewPopupDetach ==
     /\ preview_state' = "detached_grace"
     /\ UNCHANGED <<disk_corrupt, disk_fps, disk_allow_input, disk_low_power, disk_max_web,
                    baseline_fps, baseline_allow_input, baseline_low_power, baseline_max_web,
-                   runtime_fps, runtime_allow_input, runtime_low_power, runtime_max_web,
+                   runtime_fps, runtime_allow_input, runtime_low_power, runtime_max_web, web_mode_custom,
                    viewer_port_open, admin_pip_active,
                    cli_override_fps, has_lp_snapshot, snap_fps,
                    trusted_fps, dev_pref_fps, dev_pref_abr, custom_preset_fps, active_preset,
@@ -258,7 +303,7 @@ PreviewReapOrAdminLogout ==
     /\ SyncViewerListener(runtime_low_power, runtime_max_web, "none")
     /\ UNCHANGED <<disk_corrupt, disk_fps, disk_allow_input, disk_low_power, disk_max_web,
                    baseline_fps, baseline_allow_input, baseline_low_power, baseline_max_web,
-                   runtime_fps, runtime_allow_input, runtime_low_power, runtime_max_web,
+                   runtime_fps, runtime_allow_input, runtime_low_power, runtime_max_web, web_mode_custom,
                    admin_pip_active, cli_override_fps, has_lp_snapshot, snap_fps,
                    trusted_fps, dev_pref_fps, dev_pref_abr, custom_preset_fps, active_preset,
                    corrupt_overwritten>>
@@ -270,7 +315,7 @@ SavePresetP1 ==
     /\ active_preset' = "p1"
     /\ UNCHANGED <<disk_corrupt, disk_fps, disk_allow_input, disk_low_power, disk_max_web,
                    baseline_fps, baseline_allow_input, baseline_low_power, baseline_max_web,
-                   runtime_fps, runtime_allow_input, runtime_low_power, runtime_max_web,
+                   runtime_fps, runtime_allow_input, runtime_low_power, runtime_max_web, web_mode_custom,
                    viewer_port_open, admin_pip_active, preview_state,
                    cli_override_fps, has_lp_snapshot, snap_fps,
                    trusted_fps, dev_pref_fps, dev_pref_abr, corrupt_overwritten>>
@@ -294,7 +339,7 @@ ApplyBuiltInEcoPreset ==
     /\ dev_pref_fps' = "none"
     /\ active_preset' = "eco"
     /\ UNCHANGED <<disk_corrupt, disk_allow_input, disk_max_web,
-                   baseline_allow_input, baseline_max_web, runtime_allow_input,
+                   baseline_allow_input, baseline_max_web, runtime_allow_input, web_mode_custom,
                    snap_fps, trusted_fps, dev_pref_abr, custom_preset_fps,
                    corrupt_overwritten>>
 
@@ -315,7 +360,7 @@ ApplyCustomPresetP1 ==
        /\ active_preset' = "p1"
     /\ UNCHANGED <<disk_corrupt, disk_allow_input, disk_max_web,
                    baseline_allow_input, baseline_max_web, runtime_allow_input,
-                   runtime_max_web, admin_pip_active, preview_state,
+                   runtime_max_web, web_mode_custom, admin_pip_active, preview_state,
                    snap_fps, trusted_fps, dev_pref_abr, custom_preset_fps,
                    corrupt_overwritten>>
 
@@ -326,7 +371,7 @@ DeletePresetP1 ==
     /\ active_preset' = IF active_preset = "p1" THEN "none" ELSE active_preset
     /\ UNCHANGED <<disk_corrupt, disk_fps, disk_allow_input, disk_low_power, disk_max_web,
                    baseline_fps, baseline_allow_input, baseline_low_power, baseline_max_web,
-                   runtime_fps, runtime_allow_input, runtime_low_power, runtime_max_web,
+                   runtime_fps, runtime_allow_input, runtime_low_power, runtime_max_web, web_mode_custom,
                    viewer_port_open, admin_pip_active, preview_state,
                    cli_override_fps, has_lp_snapshot, snap_fps,
                    trusted_fps, dev_pref_fps, dev_pref_abr, corrupt_overwritten>>
@@ -337,7 +382,7 @@ PartialDevicePrefToggleAbr ==
     /\ dev_pref_abr' = IF dev_pref_abr = "on" THEN "off" ELSE "on"
     /\ UNCHANGED <<disk_corrupt, disk_fps, disk_allow_input, disk_low_power, disk_max_web,
                    baseline_fps, baseline_allow_input, baseline_low_power, baseline_max_web,
-                   runtime_fps, runtime_allow_input, runtime_low_power, runtime_max_web,
+                   runtime_fps, runtime_allow_input, runtime_low_power, runtime_max_web, web_mode_custom,
                    viewer_port_open, admin_pip_active, preview_state,
                    cli_override_fps, has_lp_snapshot, snap_fps,
                    trusted_fps, dev_pref_fps, custom_preset_fps, active_preset,
@@ -362,7 +407,7 @@ RepairCorruptYaml ==
     /\ SyncViewerListener(FALSE, 4, preview_state)
     /\ cli_override_fps' = FALSE
     /\ has_lp_snapshot' = FALSE
-    /\ UNCHANGED <<admin_pip_active, preview_state, snap_fps, trusted_fps, dev_pref_fps, dev_pref_abr,
+    /\ UNCHANGED <<web_mode_custom, admin_pip_active, preview_state, snap_fps, trusted_fps, dev_pref_fps, dev_pref_abr,
                    custom_preset_fps, active_preset, corrupt_overwritten>>
 
 Next ==
@@ -371,6 +416,9 @@ Next ==
     \/ DisableLowPower
     \/ IdleCloseViewerPort
     \/ QuickAutoOpenWebViewers
+    \/ PauseWebSharingRuntime
+    \/ SwitchWebScreenModeCustom
+    \/ ResetWebVideoOnly
     \/ ToggleAdminPip
     \/ PreviewPopupOpen
     \/ PreviewPopupDetach

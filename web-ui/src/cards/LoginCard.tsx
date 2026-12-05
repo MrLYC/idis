@@ -32,7 +32,7 @@ export function LoginCard({ onLoggedIn }: LoginCardProps) {
       <div class="card">
         <h2>管理员登录</h2>
         <p style={{ color: 'var(--muted)', marginTop: 0 }}>
-          请输入启动参数 <code>--web-admin-token</code> 指定的口令（或启动日志中自动生成的随机管理员口令）。
+          请输入主机启动时显示的管理员口令（或自定义的管理员密码）。
         </p>
         <div class="row">
           <input

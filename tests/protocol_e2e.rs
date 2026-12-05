@@ -8444,3 +8444,116 @@ fn qr_svg_permissions_csp_and_ws_single_close_contract() {
     reg.close_all();
     web.stop();
 }
+
+#[test]
+fn pause_web_viewers_and_non_destructive_reset_web_video_e2e() {
+    use idis::config::WebScreenMode;
+    use idis::user_config::UserConfigFile;
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+
+    fn http_json(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let b = body.unwrap_or("");
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+            b.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, body_out) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, body_out.to_string())
+    }
+
+    let cfg_path = std::env::temp_dir().join(format!(
+        "idis_pause_reset_e2e_{}_{}.yaml",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::remove_file(&cfg_path);
+
+    let mut cfg = test_config();
+    cfg.wifi = false;
+    cfg.max_web_viewers = 0;
+    cfg.port_idle_close_secs = 0;
+    cfg.config_file = Some(cfg_path.display().to_string());
+
+    let mock = Arc::new(MockBackend::new());
+    let reg = Arc::new(SessionRegistry::new(cfg, mock));
+    // Persist baseline max_web_viewers = 4 explicitly (0 -> 4 writes idis.yaml).
+    reg.set_max_web_viewers(4);
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        None,
+        Some("keepme99".into()),
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .unwrap();
+    let addr = web.addr;
+
+    // Viewer port should start open with max_web_viewers = 4 and token "keepme99".
+    assert!(web.viewer_addr().is_some(), "viewer port should start open");
+    assert_eq!(reg.max_web_viewers(), 4);
+
+    // 1. Unified UI Pause (`pause_web_viewers: true`): closes external port at runtime,
+    //    preserves `view_token` AND preserves persisted `max_web_viewers = 4` on disk (CFG-3 + SEC-4).
+    let (st, _) = http_json(addr, "POST", "/api/admin/settings", Some(r#"{"pause_web_viewers":true}"#));
+    assert_eq!(st, 200);
+    assert_eq!(reg.max_web_viewers(), 0, "runtime max_web_viewers must drop to 0 on pause");
+    assert!(web.viewer_addr().is_none(), "viewer port must close on runtime pause");
+    let raw_disk = std::fs::read_to_string(&cfg_path).unwrap();
+    let persisted = UserConfigFile::from_yaml_str(&raw_disk).unwrap();
+    assert_eq!(persisted.max_web_viewers, 4, "pause_web_viewers MUST NOT overwrite disk max_web_viewers baseline");
+
+    let (st, state_body) = http_json(addr, "GET", "/api/admin/state", None);
+    assert_eq!(st, 200);
+    let state_json: serde_json::Value = serde_json::from_str(&state_body).unwrap();
+    assert_eq!(state_json["settings"]["view_token_enabled"], true, "pause must preserve view_token");
+    assert_eq!(state_json["settings"]["view_token"], "keepme99");
+
+    // 2. Resume via `auto_open_web_viewers: true`: restores baseline (4) & re-opens viewer port.
+    let (st, _) = http_json(addr, "POST", "/api/admin/settings", Some(r#"{"auto_open_web_viewers":true}"#));
+    assert_eq!(st, 200);
+    assert_eq!(reg.max_web_viewers(), 4, "auto_open_web_viewers must restore persisted baseline 4");
+    assert!(web.viewer_addr().is_some(), "viewer port must reopen cleanly on resume");
+
+    // 3. Switch web screen mode to `main`, then call `reset_web_video: true`:
+    //    must reset mode to `follow_ipad` WITHOUT closing viewer port or clobbering max_web_viewers!
+    let (st, _) = http_json(addr, "POST", "/api/admin/settings", Some(r#"{"web_screen_mode":"main"}"#));
+    assert_eq!(st, 200);
+    assert_eq!(reg.web_screen_mode(), WebScreenMode::Main);
+
+    let (st, _) = http_json(addr, "POST", "/api/admin/settings", Some(r#"{"reset_web_video":true}"#));
+    assert_eq!(st, 200);
+    assert_eq!(reg.web_screen_mode(), WebScreenMode::FollowIpad, "reset_web_video must reset web_screen_mode");
+    assert_eq!(reg.max_web_viewers(), 4, "reset_web_video MUST NOT clobber max_web_viewers to 0");
+    assert!(web.viewer_addr().is_some(), "reset_web_video MUST NOT close external viewer port");
+
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+    let _ = std::fs::remove_file(&cfg_path);
+}

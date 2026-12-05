@@ -1,25 +1,14 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { apiPost } from '../api';
 import { ConfirmButton } from '../components/ConfirmButton';
-import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
-import { useServerDraft } from '../hooks/useServerDraft';
 import type { AdminState } from '../types';
 import { copyText, fmtIdleCountdown } from '../utils/format';
 
 interface PortsAndQrCardProps {
   state: AdminState;
-  syncGen?: number;
   onRefresh: () => Promise<void>;
 }
-
-const IDLE_PRESETS = [
-  { value: 0, label: '关闭' },
-  { value: 300, label: '5 分钟' },
-  { value: 900, label: '15 分钟' },
-  { value: 1800, label: '30 分钟' },
-  { value: 3600, label: '1 小时' },
-];
 
 /**
  * Renders a QR code as an `<img>` without leaking secrets in GET URL query strings:
@@ -59,40 +48,21 @@ function QrImage({ text, preRenderedSvg, alt }: { text: string; preRenderedSvg?:
   );
 }
 
-export function PortsAndQrCard({ state, syncGen = 0, onRefresh }: PortsAndQrCardProps) {
+export function PortsAndQrCard({ state, onRefresh }: PortsAndQrCardProps) {
   const showToast = useToast();
   const c = state.connection || {};
   const s = state.settings;
 
-  const idleDraft = useServerDraft({
-    secs: String(s.port_idle_close_secs ?? c.port_idle_close_secs ?? 0),
-  }, syncGen);
   const [newToken, setNewToken] = useState('');
   const [tokenMsg, setTokenMsg] = useState<{ text: string; kind: 'ok' | 'err' | '' }>({ text: '', kind: '' });
   const [includeTokenInQr, setIncludeTokenInQr] = useState(true);
   const [selectedWebIdx, setSelectedWebIdx] = useState(0);
   const [selectedWifiIdx, setSelectedWifiIdx] = useState(0);
 
-  const parsedIdleSecs = Number(idleDraft.draft.secs);
-  const activeIdleChip = Number.isInteger(parsedIdleSecs) && IDLE_PRESETS.some((p) => p.value === parsedIdleSecs)
-    ? parsedIdleSecs
-    : -1;
-
-  const savePortIdleClose = async () => {
-    const val = Number(idleDraft.draft.secs);
-    if (!Number.isInteger(val) || val < 0 || val > 86400) {
-      showToast('端口空闲自动关闭需在 0 ~ 86400 秒之间', 'err');
-      return;
-    }
-    const r = await apiPost('/api/admin/settings', { port_idle_close_secs: val });
-    if (!r.ok) {
-      showToast(r.data?.error || '保存端口空闲自动关闭失败', 'err');
-      return;
-    }
-    idleDraft.markSaved({ secs: String(val) });
-    showToast(val === 0 ? '已关闭端口空闲自动关闭' : `端口空闲自动关闭已设为 ${fmtIdleCountdown(val)}`, 'ok');
-    await onRefresh();
-  };
+  const hasPublicWebToken = !!(s.view_token_enabled && s.view_token);
+  const webViewDisabled = s.low_power || s.max_web_viewers === 0;
+  const viewerListening = !!(c.web_viewer_listening ?? c.viewer_listener_active);
+  const showPublicWebQr = hasPublicWebToken && !webViewDisabled && viewerListening;
 
   const setViewToken = async () => {
     const tok = newToken.trim();
@@ -111,8 +81,8 @@ export function PortsAndQrCard({ state, syncGen = 0, onRefresh }: PortsAndQrCard
     setNewToken('');
     const openedNow = autoOpen && (r.data?.max_web_viewers ?? 0) > 0;
     const msg = openedNow
-      ? `观看口令已更新（已自动开启随机端口，上限 ${r.data?.max_web_viewers} 人）`
-      : '观看口令已更新';
+      ? `观看口令已更新并开放连接（上限 ${r.data?.max_web_viewers} 人）`
+      : '观看口令已更新（已刷新旧会话）';
     setTokenMsg({ text: msg, kind: 'ok' });
     showToast(msg, 'ok');
     await onRefresh();
@@ -120,7 +90,7 @@ export function PortsAndQrCard({ state, syncGen = 0, onRefresh }: PortsAndQrCard
 
   const rotateViewToken = async () => {
     if (s.low_power) {
-      showToast('当前处于低电量模式，退出低电量模式后即可开启网页观看', 'warn');
+      showToast('当前处于省电模式，退出省电后即可开启浏览器观看', 'warn');
       return;
     }
     const autoOpen = s.max_web_viewers === 0;
@@ -128,13 +98,13 @@ export function PortsAndQrCard({ state, syncGen = 0, onRefresh }: PortsAndQrCard
     if (autoOpen) payload.auto_open_web_viewers = true;
     const r = await apiPost<{ view_token?: string; max_web_viewers?: number }>('/api/admin/settings', payload);
     if (!r.ok) {
-      setTokenMsg({ text: r.data?.error || '随机生成口令失败', kind: 'err' });
+      setTokenMsg({ text: r.data?.error || '生成口令失败', kind: 'err' });
       return;
     }
     const openedNow = autoOpen && (r.data?.max_web_viewers ?? 0) > 0;
     const msg = openedNow
-      ? `已生成随机观看口令（已自动开启随机端口，上限 ${r.data?.max_web_viewers} 人）`
-      : '已生成新的随机观看口令';
+      ? `已开启浏览器观看并生成新口令（上限 ${r.data?.max_web_viewers} 人）`
+      : '已更换新口令（旧口令已失效）';
     setTokenMsg({ text: msg, kind: 'ok' });
     showToast(msg, 'ok');
     await onRefresh();
@@ -142,43 +112,55 @@ export function PortsAndQrCard({ state, syncGen = 0, onRefresh }: PortsAndQrCard
 
   const enableWebViewingQuick = async () => {
     if (s.low_power) {
-      showToast('当前处于低电量模式，退出低电量模式后即可开启网页观看', 'warn');
+      showToast('当前处于省电模式，退出省电后即可开启浏览器观看', 'warn');
       return;
     }
     const payload: Record<string, unknown> = { auto_open_web_viewers: true };
     if (!s.view_token_enabled) payload.rotate_view_token = true;
     const r = await apiPost<{ max_web_viewers?: number }>('/api/admin/settings', payload);
     if (!r.ok) {
-      showToast(r.data?.error || '开启网页观看失败', 'err');
+      showToast(r.data?.error || '开启浏览器观看失败', 'err');
       return;
     }
     const limit = r.data?.max_web_viewers ?? 1;
     showToast(
-      s.view_token_enabled ? `已恢复外部网页观看（上限 ${limit} 人）` : `已允许网页观看并自动生成口令（上限 ${limit} 人）`,
+      s.view_token_enabled ? `已恢复浏览器观看（沿用原口令，上限 ${limit} 人）` : `已开启浏览器观看并生成口令（上限 ${limit} 人）`,
       'ok',
     );
     await onRefresh();
   };
 
-  const closeWebPortOnly = async () => {
-    const r = await apiPost('/api/admin/settings', { max_web_viewers: 0 });
+  // Runtime-only pause: closes external viewer port & kicks regular viewers while preserving
+  // both the passcode AND persisted max_web_viewers baseline in idis.yaml (CFG-3 + SEC-4).
+  const pauseWebViewing = async () => {
+    const r = await apiPost('/api/admin/settings', { pause_web_viewers: true });
     if (!r.ok) {
-      setTokenMsg({ text: r.data?.error || '关闭观看端口失败', kind: 'err' });
+      setTokenMsg({ text: r.data?.error || '暂停浏览器观看失败', kind: 'err' });
       return;
     }
-    setTokenMsg({ text: '已停止对外网页观看端口（已保留观看口令）', kind: 'ok' });
-    showToast('已关闭网页观看端口', 'warn');
+    setTokenMsg({ text: '已暂停对外浏览器观看（原口令已保留，下次一键恢复）', kind: 'ok' });
+    showToast('已暂停浏览器观看（口令已保留）', 'warn');
     await onRefresh();
   };
 
   const disableViewToken = async () => {
     const r = await apiPost('/api/admin/settings', { disable_view_token: true });
     if (!r.ok) {
-      setTokenMsg({ text: r.data?.error || '关闭观看口令失败', kind: 'err' });
+      setTokenMsg({ text: r.data?.error || '清空口令失败', kind: 'err' });
       return;
     }
-    setTokenMsg({ text: '已关闭网页观看口令并停止对外观看端口', kind: 'ok' });
-    showToast('已关闭网页观看口令', 'warn');
+    setTokenMsg({ text: '已清空口令并作废所有已登录网页会话', kind: 'ok' });
+    showToast('已清空观看口令', 'warn');
+    await onRefresh();
+  };
+
+  const exitLowPower = async () => {
+    const r = await apiPost('/api/admin/settings', { low_power: false });
+    if (!r.ok) {
+      showToast(r.data?.error || '退出省电模式失败', 'err');
+      return;
+    }
+    showToast('已退出省电模式', 'ok');
     await onRefresh();
   };
 
@@ -186,19 +168,12 @@ export function PortsAndQrCard({ state, syncGen = 0, onRefresh }: PortsAndQrCard
     const next = typeof forceNext === 'boolean' ? forceNext : !c.wifi_enabled;
     const r = await apiPost('/api/admin/settings', { wifi_enabled: next });
     if (!r.ok) {
-      showToast(r.data?.error || '切换 Wi-Fi 端口失败', 'err');
+      showToast(r.data?.error || '切换 iPad Wi-Fi 失败', 'err');
       return;
     }
-    showToast(next ? '已开启 iPad Wi-Fi 监听端口' : '已关闭 iPad Wi-Fi 监听端口', 'ok');
+    showToast(next ? '已开启 iPad Wi-Fi 连接' : '已关闭 iPad Wi-Fi 连接', 'ok');
     await onRefresh();
   };
-
-  // Strictly gate public viewer URLs and QR codes on an active viewer passcode + non-zero limit
-  // so local preview-only popups never expose a broken public QR code when passcode is disabled.
-  const hasPublicWebToken = !!(s.view_token_enabled && s.view_token);
-  const webViewDisabled = s.low_power || s.max_web_viewers === 0;
-  const viewerListening = !!(c.web_viewer_listening ?? c.viewer_listener_active);
-  const showPublicWebQr = hasPublicWebToken && !webViewDisabled && viewerListening;
 
   const webBaseUrls = useMemo(() => {
     if (!showPublicWebQr) return [];
@@ -254,7 +229,15 @@ export function PortsAndQrCard({ state, syncGen = 0, onRefresh }: PortsAndQrCard
   const lanIps = c.lan_ips || [];
   const webIdleRem = Number(c.web_viewer_idle_remaining_secs || 0);
   const wifiIdleRem = Number(c.wifi_idle_remaining_secs || 0);
-  const portBindTxt = c.web_viewer_bind || (c.web_viewer_port ? `0.0.0.0:${c.web_viewer_port}` : '');
+  const webPortNum = c.web_viewer_port || c.viewer_port;
+
+  const webStatusBadge = showPublicWebQr
+    ? { cls: 'badge ok', text: '对外开放中' }
+    : s.low_power
+      ? { cls: 'badge warn', text: '省电已暂停' }
+      : hasPublicWebToken
+        ? { cls: 'badge warn', text: '已暂停 · 口令保留' }
+        : { cls: 'badge err', text: '未开启' };
 
   const onQuickWebAction = () => {
     if (hasPublicWebToken && s.max_web_viewers === 0) {
@@ -267,64 +250,11 @@ export function PortsAndQrCard({ state, syncGen = 0, onRefresh }: PortsAndQrCard
   return (
     <div class="card">
       <h2>
-        <span>接入端口与连接二维码</span>
+        <span>设备连接与二维码</span>
         <span style={{ color: 'var(--muted)', fontSize: '12px' }} id="lanIpsSummary">
-          {lanIps.length > 0 ? `本机局域网 IP：${lanIps.join(' / ')}` : '未检测到局域网 IPv4（仅本机/USB）'}
+          {lanIps.length > 0 ? `局域网地址：${lanIps.join(' / ')}` : '仅本机与 USB 可用（未检测到局域网 IP）'}
         </span>
       </h2>
-
-      <div
-        class="row"
-        style={{
-          justifyContent: 'space-between',
-          gap: '8px',
-          padding: '8px 12px',
-          marginBottom: '10px',
-          border: '1px solid var(--border)',
-          borderRadius: '10px',
-          background: 'rgba(15,23,42,0.45)',
-        }}
-      >
-        <div class="row" style={{ gap: '8px' }}>
-          <span style={{ fontSize: '12px', color: 'var(--text)', fontWeight: 600 }}>端口空闲自动关闭</span>
-          <SkuChips
-            id="portIdleChips"
-            options={IDLE_PRESETS}
-            selected={activeIdleChip}
-            onSelect={(v) => idleDraft.patchDraft({ secs: String(v) })}
-          />
-          <input
-            id="portIdleCloseInput"
-            type="number"
-            min={0}
-            max={86400}
-            style={{ width: '76px', minWidth: '74px', padding: '4px 8px', fontSize: '12px' }}
-            value={idleDraft.draft.secs}
-            title="网页副屏与 iPad Wi-Fi 端口无连接超时秒数，0 表示不自动关闭"
-            onInput={(e) => idleDraft.patchDraft({ secs: (e.currentTarget as HTMLInputElement).value })}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') void savePortIdleClose();
-            }}
-          />
-          <span style={{ color: 'var(--muted)', fontSize: '12px' }}>秒</span>
-          <button
-            type="button"
-            class={`primary${idleDraft.dirty ? ' pulse' : ''}`}
-            style={{ padding: '4px 10px', fontSize: '12px' }}
-            onClick={() => void savePortIdleClose()}
-          >
-            保存
-          </button>
-          {idleDraft.dirty && (
-            <button type="button" style={{ padding: '4px 8px', fontSize: '12px' }} onClick={idleDraft.reset}>
-              放弃
-            </button>
-          )}
-        </div>
-        <span style={{ color: 'var(--muted)', fontSize: '12px' }}>
-          无活跃连接超时后自动关闭网页与 iPad Wi-Fi 监听端口（0 = 不自动关闭）
-        </span>
-      </div>
 
       <div class="conn-grid">
         {/* Web Viewer Card */}
@@ -332,82 +262,57 @@ export function PortsAndQrCard({ state, syncGen = 0, onRefresh }: PortsAndQrCard
           <div class="conn-meta">
             <div class="conn-head">
               <div class="row" style={{ gap: '6px' }}>
-                <span class="conn-title">网页观看口令</span>
-                <span id="viewTokenBadge" class={`badge ${s.view_token_enabled ? 'ok' : 'err'}`}>
-                  {s.view_token_enabled ? `已开启 · ${s.view_token || '已隐藏'}` : '未配置'}
-                </span>
-                {viewerListening && portBindTxt && (
-                  <span class="badge ok" title="与管理端严格端口隔离">
-                    {hasPublicWebToken && !webViewDisabled ? `观看端口 ${portBindTxt}` : `本地预览端口 ${portBindTxt}`}
-                  </span>
+                <span class="conn-title">浏览器观看（网页副屏）</span>
+                <span id="viewTokenBadge" class={webStatusBadge.cls}>{webStatusBadge.text}</span>
+                {showPublicWebQr && webPortNum && (
+                  <span class="badge info" title="与管理后台隔离的独立观看端口">端口 :{webPortNum}</span>
                 )}
-                {viewerListening && webIdleRem > 0 && (
-                  <span class="badge info" title="当前无观看连接，超时将自动关闭端口">
-                    空闲 {fmtIdleCountdown(webIdleRem)} 后关闭
+                {showPublicWebQr && webIdleRem > 0 && (
+                  <span class="badge info" title="当前无观看连接，超时将自动暂停">
+                    空闲 {fmtIdleCountdown(webIdleRem)} 后暂停
                   </span>
                 )}
               </div>
               <div class="row" style={{ gap: '6px' }}>
-                {showPublicWebQr && (
-                  <ConfirmButton
-                    label="关闭端口"
-                    confirmLabel="确认关闭端口？"
-                    className="warn"
-                    style={{ padding: '4px 9px', fontSize: '12px' }}
-                    onConfirm={closeWebPortOnly}
-                  />
-                )}
-                {hasPublicWebToken && (
-                  <ConfirmButton
-                    label="关闭观看"
-                    confirmLabel="确认关闭观看？"
-                    style={{ padding: '4px 9px', fontSize: '12px' }}
-                    onConfirm={disableViewToken}
-                  />
-                )}
-              </div>
-            </div>
-
-            {webViewDisabled && (
-              <div
-                style={{
-                  background: 'rgba(245,158,11,0.12)',
-                  border: '1px solid rgba(245,158,11,0.35)',
-                  borderRadius: '8px',
-                  padding: '7px 10px',
-                  fontSize: '12px',
-                  color: 'var(--warn)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: '8px',
-                  flexWrap: 'wrap',
-                }}
-              >
-                <span>
-                  {s.low_power
-                    ? '当前处于低电量模式，外部网页观看已暂停（退出低电量模式后自动恢复）。'
-                    : '网页观看上限为 0（仅本地预览可用，设置口令或点右侧快捷入口会自动恢复开放）。'}
-                </span>
-                {!s.low_power && (
+                {s.low_power ? (
                   <button
                     type="button"
                     class="ok"
                     style={{ padding: '4px 10px', fontSize: '12px' }}
-                    onClick={() => void enableWebViewingQuick()}
+                    onClick={() => void exitLowPower()}
                   >
-                    一键允许观看
+                    退出省电
+                  </button>
+                ) : showPublicWebQr ? (
+                  <ConfirmButton
+                    id="btnPauseWebShare"
+                    label="暂停观看"
+                    confirmLabel="确认暂停观看？"
+                    className="warn"
+                    title="立即断开外部网页观众并关闭端口，但保留当前口令以便下次一键恢复"
+                    style={{ padding: '4px 10px', fontSize: '12px' }}
+                    onConfirm={pauseWebViewing}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    id="btnEnableWebShare"
+                    class="ok"
+                    style={{ padding: '4px 10px', fontSize: '12px' }}
+                    onClick={onQuickWebAction}
+                  >
+                    {hasPublicWebToken ? '恢复观看' : '开启观看'}
                   </button>
                 )}
               </div>
-            )}
+            </div>
 
             <div id="viewerLinksBox">
               {showPublicWebQr && activeWebUrl ? (
                 <>
                   {webBaseUrls.length > 1 && (
                     <div class="row" style={{ marginBottom: '6px' }}>
-                      <span style={{ color: 'var(--muted)', fontSize: '12px' }}>显示地址：</span>
+                      <span style={{ color: 'var(--muted)', fontSize: '12px' }}>选择网络：</span>
                       <select
                         value={String(selectedWebIdx)}
                         style={{ fontSize: '12px', padding: '4px 8px', maxWidth: '100%' }}
@@ -429,26 +334,50 @@ export function PortsAndQrCard({ state, syncGen = 0, onRefresh }: PortsAndQrCard
                     >
                       复制链接
                     </button>
-                    <a class="btn-link" href={activeWebUrl} target="_blank" rel="noopener noreferrer" style={{ padding: '4px 9px', fontSize: '12px' }}>
+                    <a
+                      class="btn-link"
+                      href={activeWebUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      style={{ padding: '4px 9px', fontSize: '12px' }}
+                    >
                       打开 ↗
                     </a>
                   </div>
                 </>
               ) : (
                 <div style={{ color: 'var(--muted)', fontSize: '12px' }}>
-                  {hasPublicWebToken && s.max_web_viewers === 0
-                    ? '观看口令已保留，点击「一键允许观看」或右侧快捷入口即可重新开启随机端口。'
-                    : '设置观看口令或点击右侧「一键生成」后，将自动开启独立观看端口并生成扫码直达二维码。'}
+                  {s.low_power
+                    ? '省电模式已暂停外部浏览器观看；退出省电后即可恢复。'
+                    : hasPublicWebToken
+                      ? '当前已暂停对外开放，原口令已保留；点「恢复观看」即可重新生成扫码链接。'
+                      : '点击「开启观看」或在下方自定义口令，即可用手机或电脑浏览器扫码看屏。'}
                 </div>
               )}
             </div>
 
             <div class="conn-subbox">
+              <div class="row" style={{ justifyContent: 'space-between', gap: '6px' }}>
+                <span style={{ fontSize: '12px', color: 'var(--muted)' }}>
+                  观看口令：{hasPublicWebToken ? <code>{s.view_token}</code> : '未设置'}
+                </span>
+                {hasPublicWebToken && (
+                  <ConfirmButton
+                    id="btnClearWebToken"
+                    label="清空口令"
+                    confirmLabel="确认清空口令？"
+                    className="danger"
+                    title="彻底销毁口令并作废所有已登录的网页会话"
+                    style={{ padding: '2px 8px', fontSize: '11px' }}
+                    onConfirm={disableViewToken}
+                  />
+                )}
+              </div>
               <div class="row" style={{ gap: '6px' }}>
                 <input
                   id="newViewToken"
                   type="text"
-                  placeholder="自定义口令（至少 4 位）"
+                  placeholder="输入自定义口令（至少 4 位）"
                   style={{ minWidth: '130px', flex: 1, padding: '5px 8px', fontSize: '12px' }}
                   value={newToken}
                   onInput={(e) => setNewToken((e.currentTarget as HTMLInputElement).value)}
@@ -460,7 +389,7 @@ export function PortsAndQrCard({ state, syncGen = 0, onRefresh }: PortsAndQrCard
                   保存口令
                 </button>
                 <button type="button" class="ok" style={{ padding: '5px 9px', fontSize: '12px' }} onClick={() => void rotateViewToken()}>
-                  随机生成
+                  换新口令
                 </button>
               </div>
               {tokenMsg.text && <div id="viewTokenMsg" class={`msg ${tokenMsg.kind}`} style={{ marginTop: 0 }}>{tokenMsg.text}</div>}
@@ -470,11 +399,11 @@ export function PortsAndQrCard({ state, syncGen = 0, onRefresh }: PortsAndQrCard
           <div id="viewerQrSlot" class="qr-col">
             {showPublicWebQr && activeWebUrl ? (
               <>
-                <div class="qr-box" title={includeTokenInQr ? '扫码免输口令直接观看网页副屏' : '扫码打开网页观看端（需手动输入口令）'}>
+                <div class="qr-box" title={includeTokenInQr ? '扫码免输口令直接观看网页副屏' : '扫码打开观看页（需手动输入口令）'}>
                   <QrImage text={activeWebUrl} preRenderedSvg={matchedWebSvg} alt="网页观看二维码" />
                 </div>
                 <div class="qr-caption">
-                  {includeTokenInQr ? '扫码直达观看（免输口令）' : '扫码打开 /view（需输口令）'}
+                  {includeTokenInQr ? '扫码免密直达观看' : '扫码打开（需输入口令）'}
                 </div>
                 <button
                   type="button"
@@ -486,30 +415,23 @@ export function PortsAndQrCard({ state, syncGen = 0, onRefresh }: PortsAndQrCard
               </>
             ) : s.low_power ? (
               <div class="qr-box empty">
-                <span>低电量模式已暂停<br />独立观看端口已关闭</span>
+                <span>省电模式已暂停<br />外部观看已关闭</span>
               </div>
             ) : (
-              <div
-                class="qr-box empty qr-box-action"
-                onClick={onQuickWebAction}
-                title={hasPublicWebToken && s.max_web_viewers === 0 ? '点击重新开启随机观看端口并显示二维码' : '点击一键生成观看口令并开启随机观看端口'}
-              >
+              <div class="qr-box empty">
                 <span>
-                  {hasPublicWebToken && s.max_web_viewers === 0
-                    ? (<>端口已空闲关闭<br />点击一键恢复观看端口</>)
-                    : (<>配置观看口令后<br />开启随机端口并生成二维码</>)}
+                  {hasPublicWebToken
+                    ? (<>对外观看已暂停<br />原口令已保留</>)
+                    : (<>未开启浏览器观看<br />一键生成扫码链接</>)}
                 </span>
                 <button
                   type="button"
                   id="btnQuickGenWebQr"
                   class="ok"
                   style={{ fontSize: '12px', padding: '5px 10px' }}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onQuickWebAction();
-                  }}
+                  onClick={onQuickWebAction}
                 >
-                  {hasPublicWebToken && s.max_web_viewers === 0 ? '一键开启' : '一键生成'}
+                  {hasPublicWebToken ? '一键恢复' : '一键开启'}
                 </button>
               </div>
             )}
@@ -521,29 +443,41 @@ export function PortsAndQrCard({ state, syncGen = 0, onRefresh }: PortsAndQrCard
           <div class="conn-meta">
             <div class="conn-head">
               <div class="row" style={{ gap: '6px' }}>
-                <span class="conn-title">iPad Wi-Fi 接入端口</span>
-                <span class={`badge ${c.wifi_enabled ? 'ok' : 'warn'}`}>
-                  {c.wifi_enabled ? '端口已开启' : '端口已关闭'}
+                <span class="conn-title">iPad 无线连接（Wi-Fi）</span>
+                <span class={`badge ${c.wifi_enabled ? 'ok' : 'info'}`}>
+                  {c.wifi_enabled ? '已开启' : '仅 USB'}
                 </span>
                 {c.wifi_enabled && wifiIdleRem > 0 && (
                   <span class="badge info">空闲 {fmtIdleCountdown(wifiIdleRem)} 后关闭</span>
                 )}
               </div>
-              <button
-                type="button"
-                class={c.wifi_enabled ? 'danger' : 'ok'}
-                style={{ padding: '4px 10px', fontSize: '12px' }}
-                onClick={() => void toggleWifi()}
-              >
-                {c.wifi_enabled ? '关闭端口' : '开启 Wi-Fi 端口'}
-              </button>
+              {c.wifi_enabled ? (
+                <ConfirmButton
+                  id="btnDisableWifi"
+                  label="关闭 Wi-Fi"
+                  confirmLabel="确认关闭 Wi-Fi？"
+                  className="danger"
+                  style={{ padding: '4px 10px', fontSize: '12px' }}
+                  onConfirm={() => toggleWifi(false)}
+                />
+              ) : (
+                <button
+                  type="button"
+                  id="btnEnableWifi"
+                  class="ok"
+                  style={{ padding: '4px 10px', fontSize: '12px' }}
+                  onClick={() => void toggleWifi(true)}
+                >
+                  开启 Wi-Fi
+                </button>
+              )}
             </div>
 
             {c.wifi_enabled && activeWifiEp ? (
               <>
                 {wifiEndpoints.length > 1 && (
                   <div class="row">
-                    <span style={{ color: 'var(--muted)', fontSize: '12px' }}>显示地址：</span>
+                    <span style={{ color: 'var(--muted)', fontSize: '12px' }}>选择网络：</span>
                     <select
                       value={String(selectedWifiIdx)}
                       style={{ fontSize: '12px', padding: '4px 8px', maxWidth: '100%' }}
@@ -567,16 +501,16 @@ export function PortsAndQrCard({ state, syncGen = 0, onRefresh }: PortsAndQrCard
                   </button>
                 </div>
                 <div style={{ color: 'var(--muted)', fontSize: '12px' }}>
-                  在兼容客户端中选择 Bonjour 主机或填入上方地址（数据端口 <code>{c.wifi_data_port || '-'}</code> 自动下发）。
+                  在 iPad 端选择发现的本机名称，或扫码 / 填入上方地址连接。
                 </div>
               </>
             ) : c.wifi_enabled ? (
               <div style={{ color: 'var(--warn)', fontSize: '12px' }}>
-                Wi-Fi 监听端口已开启（数据端口 <code>{c.wifi_data_port || '-'}</code>），但当前未检测到可用局域网 IPv4 地址。
+                Wi-Fi 连接已开启，但当前未检测到可用局域网 IP，请检查电脑是否已连入同一 Wi-Fi。
               </div>
             ) : (
               <div style={{ color: 'var(--muted)', fontSize: '12px' }}>
-                当前仅使用 USB 数据线连接；开启后支持局域网 Wi-Fi 接入并自动生成连接二维码（超时空闲将自动关闭）。
+                插入 USB 数据线即可直连 iPad；如需局域网无线连接，点击右侧「开启 Wi-Fi」生成连接码。
               </div>
             )}
           </div>
@@ -591,26 +525,19 @@ export function PortsAndQrCard({ state, syncGen = 0, onRefresh }: PortsAndQrCard
               </>
             ) : c.wifi_enabled ? (
               <div class="qr-box empty">
-                <span>Wi-Fi 端口已开启<br />未检测到局域网 IPv4</span>
+                <span>Wi-Fi 已开启<br />未检测到局域网 IP</span>
               </div>
             ) : (
-              <div
-                class="qr-box empty qr-box-action"
-                onClick={() => void toggleWifi(true)}
-                title="点击开启 iPad Wi-Fi 端口并生成局域网连接二维码"
-              >
-                <span>开启 Wi-Fi 端口后<br />生成局域网连接二维码</span>
+              <div class="qr-box empty">
+                <span>当前仅 USB 直连<br />按需开启无线连接</span>
                 <button
                   type="button"
                   id="btnQuickEnableWifiQr"
                   class="ok"
                   style={{ fontSize: '12px', padding: '5px 10px' }}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    void toggleWifi(true);
-                  }}
+                  onClick={() => void toggleWifi(true)}
                 >
-                  一键生成
+                  开启 Wi-Fi
                 </button>
               </div>
             )}

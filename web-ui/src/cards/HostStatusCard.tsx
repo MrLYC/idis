@@ -58,9 +58,9 @@ export function HostStatusCard({ state, showLogout, onRefresh, onLoggedOut }: Ho
     .join(' + ') || '仅网页';
 
   return (
-    <div class="card">
+    <div class="card" id="hostStatusCard">
       <h2>
-        <span>主机状态</span>
+        <span>系统信息与诊断</span>
         <div class="row">
           <button
             type="button"

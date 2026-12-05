@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { api, apiPost } from '../api';
+import { ConfirmButton } from '../components/ConfirmButton';
 import { PipToggleButton } from '../components/PipToggleButton';
 import { useToast } from '../components/Toast';
 import type { AdminState, ShareableWindowInfo } from '../types';
@@ -39,8 +40,11 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
   const allViewers = state.web_viewers || [];
   const remoteIds = allViewers.filter((v) => !v.is_preview_only).map((v) => v.id);
   const previewIds = allViewers.filter((v) => !!v.is_preview_only).map((v) => v.id);
+  const windowViewerIds = allViewers.filter((v) => (v.target_screen || '').startsWith('window:')).map((v) => v.id);
+  const hasControllingTarget = allViewers.some((v) => !v.is_preview_only && v.can_control);
   const hasBoth = remoteIds.length > 0 && previewIds.length > 0;
   const maxWebViewers = state.settings.max_web_viewers ?? 0;
+  const lowPower = !!state.settings.low_power;
   const selWin = windows.find((w) => w.id === selectedId) || null;
   const pushTargetIds = remoteIds.length > 0
     ? (hasBoth && includePreview ? [...remoteIds, ...previewIds] : remoteIds)
@@ -90,10 +94,6 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
         ? `${remoteIds.length} 位在线网页观众及 ${previewIds.length} 个本地预览窗`
         : `${remoteIds.length} 位在线网页观众`)
       : `${previewIds.length} 个在线预览窗`;
-    if (typeof window.confirm === 'function') {
-      const ok = window.confirm(`确认将窗口「${winLabel}」推送给当前 ${targetDesc}（仅观看模式）吗？`);
-      if (!ok) return;
-    }
     const sid = `window:${selWin.id}`;
     let okCount = 0;
     let lastErr = '';
@@ -110,6 +110,21 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
       const err = lastErr || '推送单窗口失败';
       setMsg({ text: err, kind: 'err' });
       showToast(err, 'err');
+    }
+    await onRefresh();
+  };
+
+  const restoreDefaultForWindowViewers = async () => {
+    if (windowViewerIds.length === 0) return;
+    let okCount = 0;
+    for (const vid of windowViewerIds) {
+      const r = await apiPost('/api/admin/viewers/screen', { id: vid, screen_id: null });
+      if (r.ok) okCount++;
+    }
+    if (okCount > 0) {
+      const txt = `已为 ${okCount} 位观众恢复默认网页画面`;
+      setMsg({ text: txt, kind: 'ok' });
+      showToast(txt, 'ok');
     }
     await onRefresh();
   };
@@ -144,15 +159,29 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
 
   return (
     <div class="card" id="windowShareCard">
-      <div class="row" style={{ justifyContent: 'space-between', marginBottom: '8px' }}>
-        <h3 style={{ margin: 0 }}>
-          单窗口共享 <span class="badge info">仅 macOS · 仅观看</span>{' '}
+      <h2>
+        <span class="row">
+          <span>单窗口共享</span>
+          <span class="badge info">仅 macOS · 仅观看</span>
           <span id="shareWindowCountBadge" class="badge info">{windows.length} 个窗口</span>
-        </h3>
-        <button type="button" onClick={() => void refreshWindows()}>刷新窗口列表</button>
-      </div>
+        </span>
+        <span class="row">
+          {windowViewerIds.length > 0 && (
+            <button
+              type="button"
+              id="btnRestoreWindowViewers"
+              class="warn"
+              style={{ padding: '4px 10px', fontSize: '12px' }}
+              onClick={() => void restoreDefaultForWindowViewers()}
+            >
+              恢复默认屏幕 ({windowViewerIds.length})
+            </button>
+          )}
+          <button type="button" onClick={() => void refreshWindows()}>刷新窗口列表</button>
+        </span>
+      </h2>
       <div style={{ color: 'var(--muted)', fontSize: '12px', marginBottom: '10px' }}>
-        直接采集单个应用窗口（即使被其他窗口遮挡），仅支持观看、不支持远程键鼠主控；拖动缩放窗口时画面短暂冻结，停手约 200ms 后自动重配分辨率。
+        选中单个应用窗口后，可在本机开画中画/预览窗，或推送给在线浏览器观看（仅观看，支持遮挡采集）。
       </div>
       <div class="win-chips" id="shareWindowChips">
         {windows.length === 0 ? (
@@ -221,7 +250,7 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
             screenId={selWin ? `window:${selWin.id}` : '__none__'}
             title={selWin ? formatWindowOptionLabel(selWin) : '所选窗口'}
             variant="secondary"
-            disabled={!selWin}
+            disabled={!selWin || lowPower}
             onStatus={(text, kind) => {
               setMsg({ text, kind: kind === 'info' ? '' : kind });
               if (kind === 'warn' || kind === 'err' || kind === 'info') showToast(text, kind);
@@ -230,22 +259,21 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
           <button
             type="button"
             id="btnBrowseWindow"
-            disabled={!selWin}
-            title="打开可缩放/全屏的预览观看页（画中画为系统纯视频浮窗）"
+            disabled={!selWin || lowPower}
+            title={lowPower ? '省电模式下已暂停本地预览' : '在本机打开可缩放/全屏的独立预览窗口'}
             onClick={() => void browseSelected()}
           >
             预览窗
           </button>
-          <button
-            type="button"
-            class="ok"
+          <ConfirmButton
             id="btnPushWindowToViewers"
+            label={pushBtnText}
+            confirmLabel={hasControllingTarget ? '确认推送（将收回控屏）？' : '确认推送该窗口？'}
+            className="ok"
             disabled={!selWin || pushTargetIds.length === 0}
             title={pushBtnTitle}
-            onClick={() => void pushToViewers()}
-          >
-            {pushBtnText}
-          </button>
+            onConfirm={pushToViewers}
+          />
         </span>
       </div>
       {msg.text && <div id="windowShareMsg" class={`msg ${msg.kind}`}>{msg.text}</div>}

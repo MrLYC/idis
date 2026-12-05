@@ -1039,6 +1039,8 @@ console.log('PASS [1/6]: Static DOM ID, Preact single-file integrity & zero-CDN 
   assert.equal(kbdDock.classList.contains('dock-top'), true, 'toggleMobileKeyboardPosition must switch mobileKbdDock to top');
   assert.equal(kbdDock.style.bottom, 'auto', 'top-docked mobileKbdDock must release bottom anchor');
   assert.equal(envQ.elements.get('btnMobileKbdPos').textContent, '⬇ 移至底部', 'top-docked keyboard must offer ⬇ 移至底部');
+  // UX-3 (TLA+ HudAndKbdDockNeverOverlap): top-docked keyboard moves #fsHud to bottom so dock never covers HUD
+  assert.equal(envQ.elements.get('fsHud').classList.contains('hud-bottom'), true, 'top-docked mobileKbdDock must move fsHud to bottom');
   // Custom mid-screen drag must switch to floating mode, clamp safely, and preserve page-fullscreen even if native fullscreen drops
   envQ.ctx.setMobileKeyboardCustomTop(320, false);
   assert.equal(kbdDock.classList.contains('dock-floating'), true, 'dragging mid-screen must place mobileKbdDock in floating mode');
@@ -1052,9 +1054,14 @@ console.log('PASS [1/6]: Static DOM ID, Preact single-file integrity & zero-CDN 
   // Edge snap near top snaps cleanly back to top dock; toggling again returns to bottom
   envQ.ctx.setMobileKeyboardCustomTop(4, true);
   assert.equal(kbdDock.classList.contains('dock-top'), true, 'dragging near top edge must snap to dock-top');
+  assert.equal(envQ.elements.get('fsHud').classList.contains('hud-bottom'), true, 'snapping dock to top must keep fsHud at bottom');
   envQ.ctx.toggleMobileKeyboardPosition();
   assert.equal(kbdDock.classList.contains('dock-top'), false, 'toggling from dock-top must return to bottom dock');
   assert.equal(kbdDock.classList.contains('dock-floating'), false, 'bottom dock must clear dock-floating');
+  assert.equal(envQ.elements.get('fsHud').classList.contains('hud-bottom'), false, 'bottom dock must restore fsHud to top');
+  // UX-4 (TLA+ EscHintMatchesLocalExitBehavior): while controlling, #fsBtnFullscreen must NOT mislead with "(Esc)"
+  assert.equal(envQ.ctx.document.body.classList.contains('remote-control-active'), true, 'body must have remote-control-active class while controlling');
+  assert.equal(envQ.elements.get('fsBtnFullscreen').textContent, '退出全屏', 'fsBtnFullscreen must hide (Esc) hint while remote control forwards Esc');
   // Mutual exclusion: while remote control is active, zoom & fit controls are hidden, pinch/step/dblclick/fit are blocked,
   // and mid-screen pointer events do NOT pop up #fsHud over the remote desktop.
   assert.equal(envQ.elements.get('viewerZoomGroup').classList.contains('hidden'), true, 'viewerZoomGroup must hide while controlling');
@@ -1091,6 +1098,8 @@ console.log('PASS [1/6]: Static DOM ID, Preact single-file integrity & zero-CDN 
   assert.equal(envQ.elements.get('btnZoomReset').textContent, '100%', '2-finger pinch zoom must be mutually exclusive with remote control');
   // Pause/exit remote control -> page zoom/fit controls & 2-finger pinch immediately become available
   wsQuota.onmessage({ data: JSON.stringify({ type: 'control_state', granted: false, can_self_toggle: true }) });
+  assert.equal(envQ.ctx.document.body.classList.contains('remote-control-active'), false, 'body must clear remote-control-active when control is exited');
+  assert.equal(envQ.elements.get('fsBtnFullscreen').textContent, '退出全屏 (Esc)', 'fsBtnFullscreen must restore (Esc) hint when control is exited');
   assert.equal(envQ.elements.get('viewerZoomGroup').classList.contains('hidden'), false, 'viewerZoomGroup must reappear when control is exited');
   assert.equal(envQ.elements.get('btnToggleFit').classList.contains('hidden'), false, 'btnToggleFit must reappear when control is exited');
   for (const fn of tsListeners) {

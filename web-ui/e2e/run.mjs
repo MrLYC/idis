@@ -20,6 +20,11 @@ function resolveChromeExecutable() {
 
 const strictPostMigration = process.env.E2E_STRICT_TRUST_POLICY !== '0';
 
+async function switchTab(page, tabId) {
+  await page.locator(`#wsTab-${tabId}`).click();
+  await page.locator(`#panel-${tabId}`).waitFor({ state: 'visible' });
+}
+
 async function main() {
   const srv = await startMockAdminServer();
   const executablePath = resolveChromeExecutable();
@@ -77,23 +82,32 @@ async function main() {
     });
 
     await page.goto(srv.url, { waitUntil: 'networkidle' });
-    await page.waitForSelector('#presetsGrid .preset-actions button');
+    await page.waitForSelector('#workspaceTabs #wsTab-overview');
 
     // =========================================================================
-    // [1] Copy & AGENTS.md visual highlight invariants in REAL Chromium CSS
+    // [1] Workspace Tabs, Copy Discipline & AGENTS.md Computed CSS Invariants
     // =========================================================================
-    const bodyText = await page.locator('body').innerText();
-    assert.ok(bodyText.includes('网页副屏'), 'must use 网页副屏 copy');
-    assert.ok(bodyText.includes('全局配置'), 'must use 全局配置 copy');
-    assert.ok(bodyText.includes('持续截屏'), 'must use 持续截屏 copy');
-    assert.ok(!bodyText.includes('网页扩展屏'), 'must never use 网页扩展屏');
-    assert.ok(!bodyText.includes('安全与策略'), 'must never use 安全与策略');
-    assert.ok(!bodyText.includes('定时 / 变化持续截屏'), 'must never use 定时 / 变化持续截屏');
+    const tabCount = await page.locator('#workspaceTabs [role="tab"]').count();
+    assert.equal(tabCount, 4, 'must render 4 task-oriented workspace tabs');
 
-    // Verify computed CSS of .sku-chip.selected vs unselected .sku-chip
+    // Inspect copy across all 4 tabs
+    let allTabText = '';
+    for (const t of ['overview', 'screens', 'display', 'system']) {
+      await switchTab(page, t);
+      allTabText += '\n' + (await page.locator('body').innerText());
+    }
+    assert.ok(allTabText.includes('网页副屏'), 'must use 网页副屏 copy');
+    assert.ok(allTabText.includes('全局配置'), 'must use 全局配置 copy');
+    assert.ok(allTabText.includes('持续截屏'), 'must use 持续截屏 copy');
+    assert.ok(!allTabText.includes('网页扩展屏'), 'must never use 网页扩展屏');
+    assert.ok(!allTabText.includes('安全与策略'), 'must never use 安全与策略');
+    assert.ok(!allTabText.includes('定时 / 变化持续截屏'), 'must never use 定时 / 变化持续截屏');
+
+    // Verify computed CSS of .sku-chip.selected vs unselected .sku-chip on display tab
+    await switchTab(page, 'display');
     const chipStyles = await page.evaluate(() => {
-      const sel = document.querySelector('.sku-chip.selected, .sku-chip.selected-ok');
-      const unsel = document.querySelector('.sku-chip:not(.selected):not(.selected-ok)');
+      const sel = document.querySelector('#panel-display .sku-chip.selected, #panel-display .sku-chip.selected-ok');
+      const unsel = document.querySelector('#panel-display .sku-chip:not(.selected):not(.selected-ok)');
       if (!sel || !unsel) return null;
       const cs1 = getComputedStyle(sel);
       const cs2 = getComputedStyle(unsel);
@@ -113,7 +127,7 @@ async function main() {
     }
     assert.notEqual(chipStyles.selBg, chipStyles.unselBg, 'selected .sku-chip must have distinct background');
     assert.notEqual(chipStyles.selBorder, chipStyles.unselBorder, 'selected .sku-chip must have distinct border');
-    console.log('PASS [E2E 1/9]: Real Chromium render, copy discipline & computed .sku-chip.selected CSS');
+    console.log('PASS [E2E 1/9]: 4-tab workspace, copy discipline & computed .sku-chip.selected CSS');
 
     // =========================================================================
     // [2] Preset card single-row button geometry & double-click inline rename
@@ -144,11 +158,23 @@ async function main() {
       srv.requests.some((r) => r.path === '/api/admin/presets/rename' && r.body.new_name === '重命名预设'),
       'double-click preset rename must POST /api/admin/presets/rename'
     );
-    console.log('PASS [E2E 2/9]: Preset single-row geometry (0 wrap) & double-click inline rename');
+
+    // Default web screen preview + PiP button check on display tab
+    assert.equal(await page.locator('#btnPipDefaultWebScreen').isVisible(), true, 'WebScreenCard must render #btnPipDefaultWebScreen');
+    assert.equal(await page.locator('#btnPipDefaultWebScreen').getAttribute('aria-pressed'), 'false', '#btnPipDefaultWebScreen must expose aria-pressed');
+    srv.requests.length = 0;
+    await page.locator('#btnPreviewDefaultWebScreen').click();
+    await page.waitForTimeout(200);
+    assert.ok(
+      srv.requests.some((r) => r.path === '/api/admin/screens/browse' && r.body.screen_id === null),
+      '本地预览 button must POST /api/admin/screens/browse with screen_id: null'
+    );
+    console.log('PASS [E2E 2/9]: Preset single-row geometry (0 wrap), inline rename & WebScreenCard browse/PiP');
 
     // =========================================================================
-    // [3] Virtual display double-click rename
+    // [3] Screens & Sharing tab: Virtual display rename + 2-step destroy
     // =========================================================================
+    await switchTab(page, 'screens');
     await page.locator('#vdListBox .vd-name-slot.editable-name').dblclick();
     const vdInput = page.locator('#vdListBox [data-vd-rename-input="1"]');
     await vdInput.waitFor({ state: 'visible' });
@@ -160,7 +186,6 @@ async function main() {
       'double-click VD rename must POST /api/admin/virtual-displays/rename'
     );
     if (strictPostMigration) {
-      // Virtual display destroy MUST require 2-step ConfirmButton (first click arms confirm, no POST!)
       srv.requests.length = 0;
       const destroyBtn = page.locator('#vdListBox [data-vd-row="5"] button:has-text("销毁")');
       await destroyBtn.click();
@@ -170,23 +195,23 @@ async function main() {
         0,
         'first click on VD 销毁 must NOT immediately POST /remove'
       );
-      assert.equal(
-        await page.locator('#vdListBox [data-vd-row="5"] button:has-text("确认销毁？")').isVisible(),
-        true,
-        'first click on VD 销毁 must arm ConfirmButton'
-      );
+      const armedDestroy = page.locator('#vdListBox [data-vd-row="5"] button:has-text("确认销毁？")');
+      assert.equal(await armedDestroy.isVisible(), true, 'first click on VD 销毁 must arm ConfirmButton');
+      const armedClass = await armedDestroy.getAttribute('class');
+      assert.ok(armedClass && armedClass.includes('danger'), `armed danger button must stay danger red, got: ${armedClass}`);
     }
-    console.log('PASS [E2E 3/9]: Virtual display double-click inline rename & destroy confirmation');
+    console.log('PASS [E2E 3/9]: Virtual display double-click inline rename & red-escalated destroy confirmation');
 
     // =========================================================================
     // [4] Single-window share: highlight survival across 2s poll, privacy on close,
-    //     preview sync checkbox, and local preview buttons
+    //     preview sync checkbox, 2-step ConfirmButton push (no window.confirm!)
     // =========================================================================
+    assert.equal(await page.locator('#btnPipWindow').isVisible(), true, 'WindowShareCard must render #btnPipWindow');
+    assert.equal(await page.locator('#btnPipWindow').getAttribute('aria-pressed'), 'false', '#btnPipWindow must expose aria-pressed');
     assert.equal(await page.locator('#shareWindowChips .win-chip.selected').count(), 0, 'no window auto-selected initially');
     await page.locator('#shareWindowChips .win-chip[data-win-id="778"]').click();
     assert.equal(await page.locator('#shareWindowChips .win-chip[data-win-id="778"].selected').count(), 1);
     const pollsBefore = srv.getPollCount();
-    await page.waitForFunction((p0) => window.__pollWaitDone || true, pollsBefore);
     await page.waitForTimeout(1500);
     assert.ok(srv.getPollCount() > pollsBefore, 'background poll must have fired');
     assert.equal(
@@ -195,35 +220,32 @@ async function main() {
       'selected .win-chip highlight must survive background poll'
     );
 
-    // Push with 同步本地预览窗 checked pushes to BOTH remote #42 and preview #88
+    // Push with 同步本地预览窗 checked uses inline 2-step ConfirmButton (zero native window.confirm!)
     assert.equal(await page.locator('#pushIncludePreviewWrap').isVisible(), true);
     srv.requests.length = 0;
-    await page.locator('#btnPushWindowToViewers').click();
+    await page.evaluate(() => { window.__confirmPrompts = []; });
+    await page.locator('#btnPushWindowToViewers').click(); // arm confirm
+    await page.waitForTimeout(100);
+    assert.equal(srv.requests.filter((r) => r.path === '/api/admin/viewers/screen').length, 0, 'first click must arm ConfirmButton');
+    await page.locator('#btnPushWindowToViewers').click(); // confirm push
     await page.waitForTimeout(200);
+    assert.equal((await page.evaluate(() => window.__confirmPrompts)).length, 0, 'window push must use inline ConfirmButton instead of window.confirm');
     const pushIds = srv.requests
       .filter((r) => r.path === '/api/admin/viewers/screen')
       .map((r) => r.body.id)
       .sort((a, b) => a - b);
     assert.deepEqual(pushIds, [42, 88], 'push with sync-preview checked must update both remote and preview viewers');
 
-    // Default web screen local preview button
-    srv.requests.length = 0;
-    await page.locator('#btnPreviewDefaultWebScreen').click();
-    await page.waitForTimeout(200);
-    assert.ok(
-      srv.requests.some((r) => r.path === '/api/admin/screens/browse' && r.body.screen_id === null),
-      '本地预览 button must POST /api/admin/screens/browse with screen_id: null'
-    );
-
     // Selected window disappears on next poll -> must clear selection (NEVER auto-select list[0])
     srv.state.windows = [{ id: 999, app: '1Password', title: 'Vault', width: 640, height: 480, on_screen: true }];
     await page.waitForTimeout(1500);
     assert.equal(await page.locator('#shareWindowChips .win-chip.selected').count(), 0, 'closed window must never auto-select 1Password');
-    console.log('PASS [E2E 4/9]: Single-window share highlight, privacy on close, preview sync & default browse');
+    console.log('PASS [E2E 4/9]: Single-window share highlight, privacy on close, 2-step push & preview sync');
 
     // =========================================================================
-    // [5] Trusted devices: double-click rename + Trust Policy anti-clobber & shrink confirm
+    // [5] Global Config & System tab: Trusted devices rename + anti-clobber & shrink confirm
     // =========================================================================
+    await switchTab(page, 'system');
     const trustedDetails = page.locator('details:has(#trustedBody)');
     if (!(await trustedDetails.evaluate((el) => el.open))) {
       await trustedDetails.locator('summary').click();
@@ -236,20 +258,17 @@ async function main() {
     await page.waitForFunction(() => document.querySelector('#trustedBody')?.textContent?.includes('书房 iPad'));
 
     if (strictPostMigration) {
-      // Verify trust TTL uses .sku-chips with .selected highlight, does NOT fire on single chip click,
-      // survives 2s background poll after blur, and prompts confirm when shrinking TTL would prune offline devices!
       assert.ok((await page.locator('#trustTtlChips .sku-chip.selected').count()) === 1, 'trustTtlChips must have 1 selected chip');
       srv.requests.length = 0;
-      // Select "自定义", type 48, blur to cleanup input, wait across a 1.5s poll -> MUST NOT reset to 72!
       await page.locator('#trustTtlChips .sku-chip:has-text("自定义")').click();
       await page.locator('#trustTtlInput').fill('48');
       await page.locator('#trustCleanupInput').click();
       await page.locator('#trustCleanupInput').fill('60');
-      await page.locator('h1').click(); // blur BOTH inputs!
-      await page.waitForTimeout(1600); // wait across background poll!
+      await page.locator('h1').click();
+      await page.waitForTimeout(1600);
       assert.equal(await page.locator('#trustTtlInput').inputValue(), '48', '2s poll MUST NOT clobber blurred #trustTtlInput draft');
       assert.equal(await page.locator('#trustCleanupInput').inputValue(), '60', '2s poll MUST NOT clobber blurred #trustCleanupInput draft');
-      // Shrinking from 72h to 24h when offline device last_seen_at is 48h ago MUST prompt confirmation!
+
       await page.locator('#trustTtlChips .sku-chip:has-text("1天")').click();
       assert.equal(srv.requests.filter((r) => r.path === '/api/admin/settings').length, 0, 'clicking chip must NOT auto-POST without Save');
       await page.evaluate(() => { window.__confirmPrompts = []; window.__nextConfirmResult = false; });
@@ -264,15 +283,34 @@ async function main() {
         srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.trust_ttl_hours === 24 && r.body.trust_cleanup_mins === 60),
         'confirming trust policy save must POST both trust_ttl_hours and trust_cleanup_mins'
       );
-      // Selecting 永不过期 hides/disables cleanup interval cleanly
       await page.locator('#trustTtlChips .sku-chip:has-text("永不过期")').click();
       assert.equal(await page.locator('#trustCleanupInput').isDisabled(), true, '永不过期 should disable cleanup interval input');
+
+      // Unified GlobalConfigCard anti-clobber (#portIdleCloseInput) + collapsible polling save
+      await page.locator('#portIdleCloseInput').fill('600');
+      await page.locator('h1').click();
+      await page.waitForTimeout(1600);
+      assert.equal(await page.locator('#portIdleCloseInput').inputValue(), '600', '2s poll MUST NOT clobber #portIdleCloseInput draft');
+
+      srv.requests.length = 0;
+      const advDetails = page.locator('#globalAdvSection');
+      if (!(await advDetails.evaluate((el) => el.open))) {
+        await advDetails.locator('summary').click();
+      }
+      await page.locator('#pollingPresetChips .sku-chip:has-text("极速响应")').click();
+      await page.locator('#btnSaveGlobalConfig').click();
+      await page.waitForTimeout(150);
+      assert.ok(
+        srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.main_loop_ms === 100 && r.body.port_idle_close_secs === 600 && !('polling' in r.body)),
+        'unified GlobalConfig save must POST both port_idle_close_secs and flat main_loop_ms in one request'
+      );
     }
-    console.log(`PASS [E2E 5/9]: Trusted double-click rename${strictPostMigration ? ' + Trust TTL chips, anti-clobber & shrink confirm' : ''}`);
+    console.log('PASS [E2E 5/9]: Trusted policy anti-clobber & shrink confirm + unified GlobalConfig save');
 
     // =========================================================================
-    // [6] Edge gestures 4-corner grid invariant + Global config anti-clobber
+    // [6] Edge gestures 4-corner grid invariant & instant top switch
     // =========================================================================
+    await switchTab(page, 'display');
     const gestureCheck = await page.evaluate(() => {
       const bars = Array.from(document.querySelectorAll('.gesture-screen-bar')).map((b) => b.textContent);
       const slots = Array.from(document.querySelectorAll('.gesture-slot')).map((s) => s.textContent);
@@ -285,23 +323,33 @@ async function main() {
     assert.equal(gestureCheck.slotsRepeatHints, false, 'individual gesture-slot must NEVER repeat directional swipe hints');
 
     if (strictPostMigration) {
-      // Verify direct Admin one-click PiP buttons exist with aria-pressed and clean state
-      assert.equal(await page.locator('#btnPipDefaultWebScreen').isVisible(), true, 'WebScreenCard must render #btnPipDefaultWebScreen');
-      assert.equal(await page.locator('#btnPipWindow').isVisible(), true, 'WindowShareCard must render #btnPipWindow');
-      assert.equal(await page.locator('#btnPipDefaultWebScreen').getAttribute('aria-pressed'), 'false', '#btnPipDefaultWebScreen must expose aria-pressed');
-      assert.equal(await page.locator('#btnPipWindow').getAttribute('aria-pressed'), 'false', '#btnPipWindow must expose aria-pressed');
-      // Verify previously-clobbered inputs (portIdleCloseInput, lockDelayInput) also survive 2s poll after blur!
-      await page.locator('#portIdleCloseInput').fill('600');
-      await page.locator('h1').click();
-      await page.waitForTimeout(1600);
-      assert.equal(await page.locator('#portIdleCloseInput').inputValue(), '600', '2s poll MUST NOT clobber #portIdleCloseInput draft');
+      srv.requests.length = 0;
+      await page.locator('#gesturesCard .gesture-slot select').first().selectOption('toggle_auto_screenshot');
+      await page.locator('#btnApplyGestures').click();
+      await page.waitForTimeout(150);
+      assert.ok(
+        srv.requests.some(
+          (r) => r.path === '/api/admin/settings' && r.body.gestures?.left_top_swipe_right?.kind === 'toggle_auto_screenshot'
+        ),
+        'edge gesture save must use Rust kind "toggle_auto_screenshot"'
+      );
+      assert.equal(await page.locator('#gestureEdgeZoneChips .sku-chip').count(), 4, 'edge zone must use sku-chips');
+      assert.equal(await page.locator('#gestureMinSwipeChips .sku-chip').count(), 4, 'min swipe must use sku-chips');
+      assert.equal(await page.locator('#gestureMoveCursorChips .sku-chip').count(), 2, 'move cursor must use sku-chips');
+      const gestText = await page.locator('#gesturesCard').innerText();
+      assert.ok(gestText.includes('左边缘上半屏') && gestText.includes('右边缘上半屏'), 'gesture slots must describe screen edges (上半屏/下半屏)');
+      assert.ok(!gestText.includes('左上角'), 'gesture slots must NOT say 左上角');
+      const webPrevText = await page.locator('#webDraftPreview').innerText();
+      assert.ok(!webPrevText.includes('follow_ipad'), `webDraftPreview must not leak raw enum: ${webPrevText}`);
     }
-    console.log('PASS [E2E 6/9]: Edge gestures layout invariant & global draft anti-clobber');
+    console.log('PASS [E2E 6/9]: Edge gestures layout invariant, toggle_auto_screenshot & clean preview copy');
 
     // =========================================================================
-    // [7] Strict Rust API Contract & Real QR Image Checks
+    // [7] Strict Rust API Contracts: Real QR, Unified Web Sharing Pause/Resume/Clear,
+    //     Permissions & YAML Config
     // =========================================================================
     if (strictPostMigration) {
+      await switchTab(page, 'overview');
       // 7a. Both QR <img> elements must decode as real images (naturalWidth > 0)
       const qrImgs = await page.evaluate(() =>
         Array.from(document.querySelectorAll('.qr-box img')).map((img) => ({
@@ -326,7 +374,46 @@ async function main() {
         'accessibility button must POST { kind: "accessibility" }'
       );
 
-      // 7c. YAML config editor must load from `yaml` and save via `{ yaml }`
+      // 7c. Unified Browser Sharing Pause -> Resume (keeps token!)
+      srv.requests.length = 0;
+      await page.locator('#btnPauseWebShare').click();
+      await page.locator('#viewerConnCard button:has-text("确认暂停观看？")').click();
+      await page.waitForSelector('#btnQuickGenWebQr');
+      assert.ok(
+        srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.pause_web_viewers === true),
+        'pausing web share must POST { pause_web_viewers: true } preserving token & baseline'
+      );
+      assert.equal(await page.locator('#viewerQrSlot img').count(), 0, 'paused web share must hide QR image');
+
+      srv.requests.length = 0;
+      await page.locator('#btnQuickGenWebQr').click();
+      await page.waitForSelector('#viewerQrSlot img');
+      assert.ok(
+        srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.auto_open_web_viewers === true && !('rotate_view_token' in r.body)),
+        'resuming paused web share must POST { auto_open_web_viewers: true } without rotating preserved token'
+      );
+
+      // 7d. Clear token (`清空口令`) -> POST { disable_view_token: true }, hide QR, then quick-gen rotates token!
+      srv.requests.length = 0;
+      await page.locator('#btnClearWebToken').click();
+      await page.locator('#viewerConnCard button:has-text("确认清空口令？")').click();
+      await page.waitForSelector('#btnQuickGenWebQr');
+      assert.ok(
+        srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.disable_view_token === true),
+        'clearing view token must POST { disable_view_token: true }'
+      );
+      assert.equal(await page.locator('#viewerQrSlot img').count(), 0, 'cleared view token must hide QR');
+
+      srv.requests.length = 0;
+      await page.locator('#btnQuickGenWebQr').click();
+      await page.waitForSelector('#viewerQrSlot img');
+      assert.ok(
+        srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.rotate_view_token === true),
+        're-opening after token clear must POST { rotate_view_token: true }'
+      );
+
+      // 7e. YAML config editor on system tab
+      await switchTab(page, 'system');
       srv.requests.length = 0;
       const cfgDetails = page.locator('#configCard');
       if (!(await cfgDetails.evaluate((el) => el.open))) {
@@ -339,79 +426,27 @@ async function main() {
         srv.requests.some((r) => r.path === '/api/admin/config' && typeof r.body.yaml === 'string' && r.body.yaml.length > 0),
         'YAML save must POST { yaml: "..." }'
       );
-
-      // 7d. Polling save must send flat main_loop_ms/cursor_poll_ms/usb_retry_ms/admin_poll_ms
-      srv.requests.length = 0;
-      await page.locator('#pollingPresetChips .sku-chip:has-text("极速响应")').click();
-      await page.locator('#globalConfigCard button:has-text("保存")').last().click();
-      await page.waitForTimeout(150);
-      assert.ok(
-        srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.main_loop_ms === 100 && !('polling' in r.body)),
-        'polling save must POST flat main_loop_ms/cursor_poll_ms/usb_retry_ms/admin_poll_ms'
-      );
-
-      // 7e. Edge gesture `toggle_auto_screenshot` must save cleanly
-      srv.requests.length = 0;
-      await page.locator('#gesturesCard .gesture-slot select').first().selectOption('toggle_auto_screenshot');
-      await page.locator('#btnApplyGestures').click();
-      await page.waitForTimeout(150);
-      assert.ok(
-        srv.requests.some(
-          (r) => r.path === '/api/admin/settings' && r.body.gestures?.left_top_swipe_right?.kind === 'toggle_auto_screenshot'
-        ),
-        'edge gesture save must use Rust kind "toggle_auto_screenshot"'
-      );
-
-      // 7f. Disable view token must POST { disable_view_token: true }, hide QR, and expose clickable empty QR quick-gen shortcut!
-      srv.requests.length = 0;
-      await page.locator('#viewerConnCard button:has-text("关闭观看")').click();
-      await page.locator('#viewerConnCard button:has-text("确认关闭观看？")').click();
-      await page.waitForSelector('#btnQuickGenWebQr');
-      assert.ok(
-        srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.disable_view_token === true),
-        'disable view token must POST { disable_view_token: true }'
-      );
-      assert.equal(
-        await page.locator('#viewerQrSlot img').count(),
-        0,
-        'disabling view token must NOT display a fake public QR image'
-      );
-      // Clicking the empty QR placeholder shortcut must rotate token and restore QR
-      srv.requests.length = 0;
-      await page.locator('#btnQuickGenWebQr').click();
-      await page.waitForSelector('#viewerQrSlot img');
-      assert.ok(
-        srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.rotate_view_token === true),
-        'clicking empty Web QR placeholder shortcut must POST { rotate_view_token: true }'
-      );
-
-      // 7g. Edge gestures must use 3 sku-chip groups + screen-edge labels (no 左上角) + no raw follow_ipad enum
-      assert.equal(await page.locator('#gestureEdgeZoneChips .sku-chip').count(), 4, 'edge zone must use sku-chips');
-      assert.equal(await page.locator('#gestureMinSwipeChips .sku-chip').count(), 4, 'min swipe must use sku-chips');
-      assert.equal(await page.locator('#gestureMoveCursorChips .sku-chip').count(), 2, 'move cursor must use sku-chips');
-      const gestText = await page.locator('#gesturesCard').innerText();
-      assert.ok(gestText.includes('左边缘上半屏') && gestText.includes('右边缘上半屏'), 'gesture slots must describe screen edges (上半屏/下半屏)');
-      assert.ok(!gestText.includes('左上角'), 'gesture slots must NOT say 左上角');
-      const webPrevText = await page.locator('#webDraftPreview').innerText();
-      assert.ok(!webPrevText.includes('follow_ipad'), `webDraftPreview must not leak raw enum: ${webPrevText}`);
-      console.log('PASS [E2E 7/9]: Strict Rust API contracts, QR empty-slot shortcuts & restored v0.4.3 UX');
+      console.log('PASS [E2E 7/9]: Strict Rust API contracts, unified pause/resume/clear QR flow & YAML editor');
     }
 
     // =========================================================================
-    // [8] Narrow / Mobile viewport (390x844) layout & zero errors
+    // [8] Narrow / Mobile viewport (390x844) layout & zero errors across all tabs
     // =========================================================================
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.waitForTimeout(200);
-    const overflowPx = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
-    assert.ok(overflowPx <= 2, `mobile 390px viewport must not have horizontal page overflow (got +${overflowPx}px)`);
+    for (const t of ['overview', 'screens', 'display', 'system']) {
+      await switchTab(page, t);
+      await page.waitForTimeout(100);
+      const overflowPx = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+      assert.ok(overflowPx <= 2, `mobile 390px viewport tab=${t} must not have horizontal overflow (got +${overflowPx}px)`);
+    }
 
     assert.deepEqual(badHttpResponses, [], `unexpected HTTP >=400 responses: ${badHttpResponses.join('; ')}`);
     assert.deepEqual(pageErrors, [], `unexpected pageerror: ${pageErrors.join('; ')}`);
     assert.deepEqual(consoleErrors, [], `unexpected console.error: ${consoleErrors.join('; ')}`);
-    console.log('PASS [E2E 8/9]: Mobile 390px viewport (0 overflow) & zero HTTP 4xx/5xx/console/page errors');
+    console.log('PASS [E2E 8/9]: Mobile 390px viewport (0 overflow across all 4 tabs) & zero HTTP/console/page errors');
 
     // =========================================================================
-    // [8] Real-browser /view smoke test (desktop + mobile 390x844, a11y & #mobileKbdDock)
+    // [9] Real-browser /view smoke test (desktop + mobile 390x844, a11y & #mobileKbdDock)
     // =========================================================================
     const viewPage = await context.newPage();
     const viewPageErrors = [];

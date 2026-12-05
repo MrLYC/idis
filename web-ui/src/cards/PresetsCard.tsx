@@ -87,8 +87,12 @@ export function PresetsCard({ state, onRefresh }: PresetsCardProps) {
         {merged.map((p) => {
           const isActive = state.active_preset === p.name;
           const ipadTxt = `${p.ipad.fps}fps / ${p.ipad.bitrate_mbps}M · ${p.ipad.hidpi}x`;
-          const webTxt = p.max_web_viewers === 0 ? '网页禁止' : `网页${p.max_web_viewers}人`;
-          const pollTxt = `轮询 ${p.polling.main_loop_ms}/${p.polling.cursor_poll_ms}/${p.polling.usb_retry_ms}/${p.polling.admin_poll_ms}ms`;
+          const webTxt = p.max_web_viewers === 0 ? '网页暂停' : `网页最多 ${p.max_web_viewers} 人`;
+          const pollTier = p.polling.main_loop_ms <= 120
+            ? '响应优先'
+            : p.polling.main_loop_ms >= 400
+              ? '省电低频'
+              : '日常均衡';
           return (
             <div
               key={`${p._custom ? 'c' : 'b'}:${p.name}`}
@@ -121,9 +125,7 @@ export function PresetsCard({ state, onRefresh }: PresetsCardProps) {
                   </span>
                 </div>
                 <div style={{ color: 'var(--muted)', fontSize: '12px', marginTop: '6px', lineHeight: 1.5 }}>
-                  iPad {ipadTxt} · {webTxt}
-                  <br />
-                  {pollTxt}
+                  iPad {ipadTxt} · {webTxt} · {pollTier}
                 </div>
               </div>
               <div class="preset-actions">
@@ -135,14 +137,13 @@ export function PresetsCard({ state, onRefresh }: PresetsCardProps) {
                   应用
                 </button>
                 {p._custom && (
-                  <button
-                    type="button"
-                    class="btn-update-preset"
-                    title="用当前配置覆盖更新此预设"
-                    onClick={() => void savePreset(p.name, true)}
-                  >
-                    更新
-                  </button>
+                  <ConfirmButton
+                    label="更新"
+                    confirmLabel="确认覆盖？"
+                    className="warn"
+                    title="用当前已生效配置覆盖此预设"
+                    onConfirm={() => savePreset(p.name, true)}
+                  />
                 )}
                 {p._custom && (
                   <ConfirmButton

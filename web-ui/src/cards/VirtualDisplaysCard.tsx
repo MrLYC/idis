@@ -15,7 +15,10 @@ interface VirtualDisplaysCardProps {
 export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardProps) {
   const showToast = useToast();
   const supportsVd = state.host.supports_virtual_display !== false && state.host.capabilities?.virtual_display !== false;
+  const lowPower = !!state.settings.low_power;
   const vds = state.virtual_displays || [];
+  const sessions = state.sessions || [];
+  const remoteViewers = (state.web_viewers || []).filter((vw) => !vw.is_preview_only);
 
   const [name, setName] = useState('');
   const [sizeOpt, setSizeOpt] = useState('0x0');
@@ -98,19 +101,38 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
     });
   };
 
+  const pushVdToViewers = async (vd: VirtualDisplayInfo) => {
+    if (remoteViewers.length === 0) {
+      showToast('当前没有在线网页观众', 'warn');
+      return;
+    }
+    const sid = `vd:${vd.id}`;
+    let okCount = 0;
+    for (const vw of remoteViewers) {
+      const r = await apiPost('/api/admin/viewers/screen', { id: vw.id, screen_id: sid });
+      if (r.ok) okCount++;
+    }
+    if (okCount > 0) {
+      const txt = `已将虚拟屏「${vd.name}」推送给 ${okCount} 位在线网页观众`;
+      setMsg({ text: txt, kind: 'ok' });
+      showToast(txt, 'ok');
+    }
+    await onRefresh();
+  };
+
   return (
     <div class="card" id="virtualDisplayCard">
-      <div class="row" style={{ justifyContent: 'space-between', marginBottom: '8px' }}>
-        <h3 style={{ margin: 0 }}>
-          独立虚拟屏{' '}
+      <h2>
+        <span class="row">
+          <span>独立虚拟屏</span>
           <span id="vdCountBadge" class={`badge ${vds.length > 0 ? 'ok' : 'info'}`}>
             {vds.length} 块虚拟屏
           </span>
-        </h3>
-        <span style={{ color: 'var(--muted)', fontSize: '12px' }}>
-          当次有效，平时零编码开销；「画中画」为系统纯视频浮窗，「预览窗」为可缩放/全屏观看页
         </span>
-      </div>
+        <span style={{ color: 'var(--muted)', fontSize: '12px', fontWeight: 400 }}>
+          临时按需创建，可单独用画中画/预览窗查看或分配给 iPad / 网页观众
+        </span>
+      </h2>
 
       <div style={{ borderTop: '1px solid var(--border)', paddingTop: '10px' }}>
         <div class="row" style={{ marginBottom: '8px' }}>
@@ -183,7 +205,11 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
                 : '当前平台不支持原生虚拟屏创建（如需扩展屏可外接显示器或安装系统级虚拟显示驱动）。'}
             </span>
           ) : (
-            vds.map((v) => (
+            vds.map((v) => {
+              const vdScreenId = `vd:${v.id}`;
+              const usedByIpads = sessions.filter((x) => x.target_screen === vdScreenId).length;
+              const usedByWeb = (state.web_viewers || []).filter((x) => x.target_screen === vdScreenId).length;
+              return (
               <div
                 key={v.id}
                 class="row"
@@ -208,12 +234,17 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
                     onSave={(next) => renameVd(v.id, next)}
                   />{' '}
                   <span class="badge info">{v.width}×{v.height}</span>{' '}
-                  <span style={{ color: 'var(--muted)' }}>ID {v.display_id}</span>
+                  {(usedByIpads > 0 || usedByWeb > 0) && (
+                    <span class="badge ok">
+                      正在观看：{usedByIpads > 0 ? `${usedByIpads} iPad` : ''}{usedByIpads > 0 && usedByWeb > 0 ? ' · ' : ''}{usedByWeb > 0 ? `${usedByWeb} 网页` : ''}
+                    </span>
+                  )}
                 </span>
                 <span class="row">
                   <PipToggleButton
-                    screenId={`vd:${v.id}`}
+                    screenId={vdScreenId}
                     title={v.name || `虚拟屏 #${v.id}`}
+                    disabled={lowPower}
                     onStatus={(text, kind) => {
                       setMsg({ text, kind: kind === 'info' ? '' : kind });
                       if (kind === 'warn' || kind === 'err' || kind === 'info') showToast(text, kind);
@@ -221,11 +252,22 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
                   />
                   <button
                     type="button"
-                    title="打开可缩放/全屏的预览观看页"
+                    disabled={lowPower}
+                    title={lowPower ? '省电模式下已暂停本地预览' : '在本机打开独立预览窗口'}
                     onClick={() => void browseVd(v)}
                   >
                     预览窗
                   </button>
+                  {remoteViewers.length > 0 && (
+                    <button
+                      type="button"
+                      class="ok"
+                      title="将此虚拟屏推送给当前所有在线网页观众"
+                      onClick={() => void pushVdToViewers(v)}
+                    >
+                      推给网页 ({remoteViewers.length})
+                    </button>
+                  )}
                   <ConfirmButton
                     label="销毁"
                     confirmLabel="确认销毁？"
@@ -233,7 +275,8 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
                   />
                 </span>
               </div>
-            ))
+              );
+            })
           )}
         </div>
         {msg.text && <div id="vdActionMsg" class={`msg ${msg.kind}`}>{msg.text}</div>}

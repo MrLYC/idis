@@ -140,6 +140,7 @@ struct UpdateSettingsReq {
     max_extended_screens: Option<usize>,
     max_web_viewers: Option<usize>,
     auto_open_web_viewers: Option<bool>,
+    pause_web_viewers: Option<bool>,
     view_token: Option<String>,
     disable_view_token: Option<bool>,
     rotate_view_token: Option<bool>,
@@ -2143,6 +2144,8 @@ fn handle_admin_settings(
     }
     if let Some(max_web) = payload.max_web_viewers {
         state.registry.set_max_web_viewers(max_web);
+    } else if payload.pause_web_viewers == Some(true) {
+        state.registry.set_max_web_viewers_runtime(0);
     } else if payload.auto_open_web_viewers == Some(true) {
         state.registry.auto_open_web_viewers_runtime();
     }
@@ -2279,7 +2282,6 @@ fn handle_admin_settings(
         state.registry.set_p2p_relay_enabled(true);
         state.p2p.set_enabled(state.registry.is_p2p_relay_enabled());
         let _ = state.registry.set_web_screen_mode(WebScreenMode::FollowIpad);
-        state.registry.set_max_web_viewers(0);
     }
     if payload.reset_video != Some(true)
         && payload.reset_web_video != Some(true)

@@ -10,6 +10,7 @@ import { formatLocalDateTime } from '../utils/format';
 
 interface TrustedDevicesCardProps {
   state: AdminState;
+  syncGen?: number;
   onRefresh: () => Promise<void>;
 }
 
@@ -22,7 +23,7 @@ const TRUST_TTL_PRESETS = [
   { value: 'custom', label: '自定义' },
 ];
 
-export function TrustedDevicesCard({ state, onRefresh }: TrustedDevicesCardProps) {
+export function TrustedDevicesCard({ state, syncGen = 0, onRefresh }: TrustedDevicesCardProps) {
   const showToast = useToast();
   const s = state.settings;
   const devices = state.trusted_devices || [];
@@ -37,7 +38,7 @@ export function TrustedDevicesCard({ state, onRefresh }: TrustedDevicesCardProps
   };
 
   // Unified draft hook: 2s background polling NEVER overwrites unsaved edits!
-  const policyDraft = useServerDraft(serverPolicy);
+  const policyDraft = useServerDraft(serverPolicy, syncGen);
   const [policyMsg, setPolicyMsg] = useState<{ text: string; kind: '' | 'ok' | 'err' | 'warn' }>({ text: '', kind: '' });
 
   const [addFp, setAddFp] = useState('');

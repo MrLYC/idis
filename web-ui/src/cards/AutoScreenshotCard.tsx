@@ -154,6 +154,11 @@ export function AutoScreenshotCard({ state, syncGen = 0, onRefresh }: AutoScreen
           </span>
         </span>
       </h2>
+      {locked && (
+        <div style={{ color: 'var(--warn)', fontSize: '12px', marginBottom: '10px' }}>
+          任务运行中，参数已锁定；如需修改请先点击下方「停止持续截屏」。
+        </div>
+      )}
       <div class="sku-form">
         <div class="sku-row">
           <div class="sku-label">目标屏幕</div>

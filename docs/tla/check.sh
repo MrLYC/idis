@@ -52,6 +52,7 @@ if [[ ${#SPECS[@]} -eq 0 ]]; then
     "SessionLockAndIdle"
     "VideoDpbAndPause"
     "ConfigAndPresets"
+    "ViewerControlAndUiState"
   )
 fi
 

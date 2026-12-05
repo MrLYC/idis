@@ -33,7 +33,7 @@ export function CliYamlLogsCards({
 
   const cliCmd = buildCliCommand(state, { includeToken, showAll, multiline });
 
-  const loadConfigYaml = async (notify: boolean) => {
+  const loadConfigYaml = async (notify: boolean, source: 'sync' | 'reload' = 'sync') => {
     const r = await api<{
       yaml?: string;
       content?: string;
@@ -56,9 +56,17 @@ export function CliYamlLogsCards({
     if (r.data?.config_corrupt && r.data?.parse_error) {
       setYamlMsg({ text: `YAML 解析失败：${r.data.parse_error}`, kind: 'err' });
     } else if (notify) {
-      setYamlMsg({ text: '已从磁盘重新加载配置文件', kind: 'ok' });
-      showToast('已重载配置文件', 'ok');
+      const okTxt = source === 'reload' ? '已从磁盘重新加载配置文件' : '已同步当前生效配置';
+      setYamlMsg({ text: okTxt, kind: 'ok' });
+      showToast(source === 'reload' ? '已从磁盘重载配置' : '已同步当前生效配置', 'ok');
     }
+  };
+
+  const syncCurrentYaml = async () => {
+    if (yamlDirty && typeof window.confirm === 'function') {
+      if (!window.confirm('当前编辑器有未保存修改，确定放弃并同步当前生效配置吗？')) return;
+    }
+    await loadConfigYaml(true, 'sync');
   };
 
   useEffect(() => {
@@ -95,7 +103,7 @@ export function CliYamlLogsCards({
       showToast(err, 'err');
       return;
     }
-    await loadConfigYaml(true);
+    await loadConfigYaml(true, 'reload');
     await onRefresh();
   };
 
@@ -216,7 +224,7 @@ export function CliYamlLogsCards({
             <button type="button" class={`primary${yamlDirty ? ' pulse' : ''}`} onClick={() => void saveConfigYaml()}>
               保存并应用
             </button>
-            <button type="button" onClick={() => void loadConfigYaml(true)}>同步当前配置</button>
+            <button type="button" onClick={() => void syncCurrentYaml()}>同步当前配置</button>
             <button type="button" onClick={() => void reloadFromDisk()}>从磁盘重载</button>
             <button type="button" onClick={downloadYaml}>导出 YAML</button>
             <button type="button" onClick={() => fileInputRef.current?.click()}>导入 YAML</button>

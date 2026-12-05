@@ -384,8 +384,14 @@ export async function startMockAdminServer() {
       if ('ipad_screen_mode' in body && body.ipad_screen_mode !== 'extend' && body.ipad_screen_mode !== 'main') {
         return sendJson(res, 400, { error: 'invalid json' });
       }
-      if (body.auto_open_web_viewers === true && !('max_web_viewers' in body) && state.settings.max_web_viewers === 0) {
-        state.settings.max_web_viewers = 1;
+      if (body.pause_web_viewers === true && !('max_web_viewers' in body)) {
+        state.settings.max_web_viewers = 0;
+        state.connection.web_viewer_listening = false;
+        state.connection.viewer_listener_active = false;
+      } else if (body.auto_open_web_viewers === true && !('max_web_viewers' in body) && state.settings.max_web_viewers === 0) {
+        state.settings.max_web_viewers = 4;
+        state.connection.web_viewer_listening = true;
+        state.connection.viewer_listener_active = true;
       }
       if (body.disable_view_token === true) {
         state.settings.view_token_enabled = false;

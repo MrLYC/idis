@@ -1,5 +1,6 @@
 import { useState } from 'preact/hooks';
 import { apiPost } from '../api';
+import { ConfirmButton } from '../components/ConfirmButton';
 import { PipToggleButton } from '../components/PipToggleButton';
 import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
@@ -14,7 +15,6 @@ interface WebScreenCardProps {
 }
 
 const VIEWER_LIMIT_PRESETS = [
-  { value: '0', label: '0（禁止外部观看）' },
   { value: '1', label: '1 人' },
   { value: '2', label: '2 人' },
   { value: '4', label: '4 人' },
@@ -53,7 +53,10 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
   const supportsIndep = !!state.host.supports_independent_web_screen;
   const supportsHidpi = state.host.supports_hidpi !== false;
 
-  const limitKeyOf = (n: number) => (VIEWER_LIMIT_PRESETS.some((p) => p.value === String(n)) ? String(n) : 'custom');
+  const limitKeyOf = (n: number) => {
+    if (n <= 0) return 'paused';
+    return VIEWER_LIMIT_PRESETS.some((p) => p.value === String(n)) ? String(n) : 'custom';
+  };
   const qualKeyOf = (fps: number, mbps: number) =>
     WEB_QUALITY_PRESETS.some((p) => p.value === `${fps}:${mbps}`) ? `${fps}:${mbps}` : 'custom';
   const resKeyOf = (w: number, h: number) =>
@@ -89,8 +92,8 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
     const h = draft.resKey === '0x0' ? 0 : Number(draft.webH);
     const edge = draft.edgeKey === '0' ? 0 : Number(draft.webEdge);
 
-    if (!Number.isInteger(maxViewers) || maxViewers < 0 || maxViewers > 128) {
-      setMsg({ text: '观看人数上限需在 0 ~ 128 之间', kind: 'err' });
+    if (draft.limitKey !== 'paused' && (!Number.isInteger(maxViewers) || maxViewers < 1 || maxViewers > 128)) {
+      setMsg({ text: '观看人数上限需在 1 ~ 128 之间（暂停观看请使用「连接与总览」开关）', kind: 'err' });
       return;
     }
     if (!Number.isInteger(webFps) || webFps < 5 || webFps > 120) {
@@ -197,6 +200,7 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
             screenId={null}
             title="网页副屏默认画面"
             compact
+            disabled={!!s.low_power}
             onStatus={(text, kind) => {
               setMsg({ text, kind: kind === 'info' ? '' : kind });
               if (kind === 'warn' || kind === 'err' || kind === 'info') showToast(text, kind);
@@ -205,8 +209,9 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
           <button
             type="button"
             id="btnPreviewDefaultWebScreen"
+            disabled={!!s.low_power}
             style={{ padding: '4px 10px', fontSize: '12px' }}
-            title="打开可缩放/全屏/控屏的预览观看页，核对远程网页观众默认看到的画面"
+            title={s.low_power ? '省电模式下已暂停本地预览' : '在本机打开可缩放/全屏的预览窗口，核对网页观众看到的默认画面'}
             onClick={() => void browseDefault()}
           >
             预览窗
@@ -229,8 +234,8 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
             />
             <div id="webScreenModeHint" style={{ color: 'var(--muted)', fontSize: '12px' }}>
               {s.max_web_viewers === 0
-                ? '当前外部网页观看上限为 0（仅管理员「本地预览」可用），调大下方观看上限即可允许外部浏览器连入。'
-                : '外部网页观众默认观看此屏幕来源，也可在「活跃连接」中为单名观众切换任意屏幕或窗口。'}
+                ? '对外浏览器观看当前已暂停（可在「连接与总览」一键开启）；此处可提前配好默认画面与画质。'
+                : '外部网页观众默认看到此画面；也可在「在线连接」中为单名观众切换任意屏幕或窗口。'}
             </div>
           </div>
         </div>
@@ -258,7 +263,7 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
               options={VIEWER_LIMIT_PRESETS}
               selected={draft.limitKey}
               onSelect={(val) => {
-                if (val === 'custom') patchDraft({ limitKey: 'custom' });
+                if (val === 'custom') patchDraft({ limitKey: 'custom', maxViewers: Number(draft.maxViewers) > 0 ? draft.maxViewers : '4' });
                 else patchDraft({ limitKey: String(val), maxViewers: String(val) });
               }}
             />
@@ -267,13 +272,13 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
                 <input
                   id="webCustomViewerLimit"
                   type="number"
-                  min={0}
+                  min={1}
                   max={128}
                   style={{ width: '84px', minWidth: '78px' }}
                   value={draft.maxViewers}
                   onInput={(e) => patchDraft({ maxViewers: (e.currentTarget as HTMLInputElement).value })}
                 />
-                <span style={{ fontSize: '12px', color: 'var(--muted)' }}>人，0 为禁止观看</span>
+                <span style={{ fontSize: '12px', color: 'var(--muted)' }}>人（暂停对外观看请用「连接与总览」开关）</span>
               </div>
             )}
           </div>
@@ -377,68 +382,78 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
           </div>
         </div>
 
-        <div class="sku-row">
-          <div class="sku-label">推流长边上限</div>
-          <div class="sku-body">
-            <SkuChips
-              id="webEdgeChips"
-              options={WEB_EDGE_PRESETS}
-              selected={draft.edgeKey}
-              onSelect={(val) => {
-                if (val === 'custom') patchDraft({ edgeKey: 'custom', webEdge: draft.webEdge === '0' ? '1920' : draft.webEdge });
-                else patchDraft({ edgeKey: String(val), webEdge: String(val) });
-              }}
-            />
-            {draft.edgeKey === 'custom' && (
-              <div class="sku-custom">
-                <input
-                  type="number"
-                  min={640}
-                  max={3840}
-                  step={2}
-                  style={{ width: '100px', minWidth: '90px' }}
-                  value={draft.webEdge}
-                  onInput={(e) => patchDraft({ webEdge: (e.currentTarget as HTMLInputElement).value })}
+        <details class="adv-section">
+          <summary>
+            <span>进阶画质与传输调优</span>
+            <span style={{ fontWeight: 400, fontSize: '11px' }}>
+              长边上限 {draft.edgeKey === '0' ? '不限' : `${draft.webEdge}px`} · {draft.p2pEnabled ? '多人 P2P 加速' : '纯直连'}
+            </span>
+          </summary>
+          <div class="adv-section-body">
+            <div class="sku-row">
+              <div class="sku-label">推流长边上限</div>
+              <div class="sku-body">
+                <SkuChips
+                  id="webEdgeChips"
+                  options={WEB_EDGE_PRESETS}
+                  selected={draft.edgeKey}
+                  onSelect={(val) => {
+                    if (val === 'custom') patchDraft({ edgeKey: 'custom', webEdge: draft.webEdge === '0' ? '1920' : draft.webEdge });
+                    else patchDraft({ edgeKey: String(val), webEdge: String(val) });
+                  }}
                 />
-                <span style={{ fontSize: '12px', color: 'var(--muted)' }}>px</span>
+                {draft.edgeKey === 'custom' && (
+                  <div class="sku-custom">
+                    <input
+                      type="number"
+                      min={640}
+                      max={3840}
+                      step={2}
+                      style={{ width: '100px', minWidth: '90px' }}
+                      value={draft.webEdge}
+                      onInput={(e) => patchDraft({ webEdge: (e.currentTarget as HTMLInputElement).value })}
+                    />
+                    <span style={{ fontSize: '12px', color: 'var(--muted)' }}>px</span>
+                  </div>
+                )}
               </div>
-            )}
-          </div>
-        </div>
+            </div>
 
-        <div class="sku-row">
-          <div class="sku-label">局域网 P2P 加速</div>
-          <div class="sku-body">
-            <SkuChips
-              id="webP2pChips"
-              options={[
-                { value: 'on', label: '开启自动接力（≥2 人省上行）', okStyle: true },
-                { value: 'off', label: '关闭（纯 WS 直推）' },
-              ]}
-              selected={draft.p2pEnabled ? 'on' : 'off'}
-              onSelect={(val) => patchDraft({ p2pEnabled: val === 'on' })}
-            />
+            <div class="sku-row">
+              <div class="sku-label">多人局域网加速</div>
+              <div class="sku-body">
+                <SkuChips
+                  id="webP2pChips"
+                  options={[
+                    { value: 'on', label: '自动接力（≥2 人省上行）', okStyle: true },
+                    { value: 'off', label: '关闭（仅主机直推）' },
+                  ]}
+                  selected={draft.p2pEnabled ? 'on' : 'off'}
+                  onSelect={(val) => patchDraft({ p2pEnabled: val === 'on' })}
+                />
+              </div>
+            </div>
           </div>
-        </div>
+        </details>
 
         <div class="sku-actions">
           <span class="sku-preview" id="webDraftPreview">
-            {draftModeLabel} · 最多 {draft.maxViewers} 人 · {draft.webFps}fps / {draft.webBitrate}Mbps
+            {draftModeLabel} · {Number(draft.maxViewers) > 0 ? `最多 ${draft.maxViewers} 人` : '对外已暂停'} · {draft.webFps}fps / {draft.webBitrate}Mbps
           </span>
           <span class="row">
             <button type="button" class={`primary${dirty ? ' pulse' : ''}`} id="btnApplyWeb" onClick={() => void apply()}>
               应用设置
             </button>
-            {dirty && (
-              <button type="button" id="btnDiscardWeb" onClick={reset}>放弃修改</button>
-            )}
-            <button
-              type="button"
-              class="warn"
-              onClick={() => void resetDefaults()}
-            >
-              重置默认
+            <button type="button" id="btnDiscardWeb" disabled={!dirty} onClick={reset}>
+              放弃修改
             </button>
+            <ConfirmButton
+              label="重置画质"
+              confirmLabel="确认重置网页画质？"
+              className="warn"
+              title="恢复网页副屏默认画质与来源（不会关闭当前外部观看）"
+              onConfirm={resetDefaults}
+            />
           </span>
         </div>
       </div>

@@ -192,7 +192,7 @@ export async function openScreenPreviewPopup(
         pipWin.document.title = `idis · ${label}`;
         const sep = url.includes('?') ? '&' : '?';
         pipIframe.src = `${url}${sep}doc_pip=1`;
-        onStatus?.(`已打开「${label}」无工具栏置顶小窗（Document PiP）。`, 'ok');
+        onStatus?.(`已打开「${label}」独立置顶预览窗。`, 'ok');
       } catch {
         onStatus?.('预览小窗已关闭，请重新打开。', 'info');
       }

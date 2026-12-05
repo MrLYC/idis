@@ -1,5 +1,6 @@
 import { useState } from 'preact/hooks';
 import { apiPost } from '../api';
+import { ConfirmButton } from '../components/ConfirmButton';
 import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
 import { useServerDraft } from '../hooks/useServerDraft';
@@ -184,6 +185,28 @@ export function EdgeGesturesCard({ state, syncGen = 0, onRefresh }: EdgeGestures
     await onRefresh();
   };
 
+  const toggleEnabledInstant = async (nextEnabled: boolean) => {
+    const nextCfg: GesturesConfig = { ...draft, enabled: nextEnabled };
+    patchDraft({ enabled: nextEnabled });
+    const r = await apiPost('/api/admin/settings', {
+      gestures: {
+        ...nextCfg,
+        left_top_swipe_right: sanitizeSlotAction(nextCfg.left_top_swipe_right),
+        left_bottom_swipe_right: sanitizeSlotAction(nextCfg.left_bottom_swipe_right),
+        right_top_swipe_left: sanitizeSlotAction(nextCfg.right_top_swipe_left),
+        right_bottom_swipe_left: sanitizeSlotAction(nextCfg.right_bottom_swipe_left),
+      },
+    });
+    if (!r.ok) {
+      patchDraft({ enabled: serverGestures.enabled });
+      showToast(r.data?.error || '切换边缘手势开关失败', 'err');
+      return;
+    }
+    markSaved(nextCfg);
+    showToast(nextEnabled ? '已开启 iPad 边缘手势' : '已关闭 iPad 边缘手势', 'ok');
+    await onRefresh();
+  };
+
   const lastG = state.settings.last_gesture;
   const edgeZoneSel = EDGE_ZONE_PRESETS.some((p) => p.value === draft.edge_zone_pct) ? draft.edge_zone_pct : -1;
   const minSwipeSel = MIN_SWIPE_PRESETS.some((p) => p.value === draft.min_swipe_pct) ? draft.min_swipe_pct : -1;
@@ -210,7 +233,7 @@ export function EdgeGesturesCard({ state, syncGen = 0, onRefresh }: EdgeGestures
                 { value: 'on', label: '开启边缘手势', okStyle: true },
               ]}
               selected={draft.enabled ? 'on' : 'off'}
-              onSelect={(v) => patchDraft({ enabled: v === 'on' })}
+              onSelect={(v) => void toggleEnabledInstant(v === 'on')}
             />
           </div>
         </div>
@@ -252,22 +275,13 @@ export function EdgeGesturesCard({ state, syncGen = 0, onRefresh }: EdgeGestures
               onSelect={(v) => patchDraft({ move_cursor_on_hotkey: v === 'on' })}
             />
             <div style={{ color: 'var(--muted)', fontSize: '12px' }}>
-              触发「快捷键」类手势（如 Ctrl+←/→ 切桌面）前，是否先将主机鼠标切换到当前 iPad 屏幕；单个手势槽位可独立覆盖。
-            </div>
-          </div>
-        </div>
-
-        <div class="sku-row">
-          <div class="sku-label">截屏保存路径</div>
-          <div class="sku-body">
-            <div id="gestureScreenshotDirHint" style={{ color: 'var(--muted)', fontSize: '12px', paddingTop: '6px' }}>
-              已统一迁移至「全局配置 → 截屏保存路径」，手势截屏与持续截屏共用同一目录。
+              触发「快捷键」类手势前，是否先将鼠标移至当前 iPad 屏幕（单槽位可独立覆盖）。
             </div>
           </div>
         </div>
 
         {/* 4-zone grid: directional swipe hints ONLY in .gesture-screen-bar header (AGENTS.md invariant!) */}
-        <div class="gesture-screen-frame">
+        <div class="gesture-screen-frame" style={draft.enabled ? undefined : { opacity: 0.78 }}>
           <div class="gesture-screen-bar">
             <span style={{ color: '#79c0ff' }}>▌ 左侧边缘（向右短滑 →）</span>
             <span class="bar-center">iPad 屏幕四区布局（按实际位置排布）</span>
@@ -382,14 +396,60 @@ export function EdgeGesturesCard({ state, syncGen = 0, onRefresh }: EdgeGestures
                     const rawDelta = deltaInputs[slot.key] ?? String(cfg.delta ?? -180);
                     const numDelta = Number(rawDelta);
                     const effDelta = Number.isFinite(numDelta) && numDelta !== 0 ? numDelta : (cfg.delta ?? -180);
+                    const dirSign = effDelta > 0 ? 1 : -1;
+                    const mag = Math.abs(effDelta);
                     return (
                       <div class="gesture-extra">
+                        <button
+                          type="button"
+                          class={`gesture-quick-chip${effDelta > 0 ? ' selected' : ''}`}
+                          aria-pressed={effDelta > 0 ? 'true' : 'false'}
+                          onClick={() => {
+                            const next = Math.max(20, mag || 180);
+                            setDeltaInputs((prev) => ({ ...prev, [slot.key]: String(next) }));
+                            updateSlot(slot.key, { delta: next });
+                          }}
+                        >
+                          向上滚
+                        </button>
+                        <button
+                          type="button"
+                          class={`gesture-quick-chip${effDelta < 0 ? ' selected' : ''}`}
+                          aria-pressed={effDelta < 0 ? 'true' : 'false'}
+                          onClick={() => {
+                            const next = -Math.max(20, mag || 180);
+                            setDeltaInputs((prev) => ({ ...prev, [slot.key]: String(next) }));
+                            updateSlot(slot.key, { delta: next });
+                          }}
+                        >
+                          向下滚
+                        </button>
+                        {([
+                          { label: '轻', val: 100 },
+                          { label: '中', val: 180 },
+                          { label: '快', val: 360 },
+                        ] as const).map((sp) => (
+                          <button
+                            key={sp.label}
+                            type="button"
+                            class={`gesture-quick-chip${mag === sp.val ? ' selected-ok' : ''}`}
+                            aria-pressed={mag === sp.val ? 'true' : 'false'}
+                            onClick={() => {
+                              const next = dirSign * sp.val;
+                              setDeltaInputs((prev) => ({ ...prev, [slot.key]: String(next) }));
+                              updateSlot(slot.key, { delta: next });
+                            }}
+                          >
+                            {sp.label}
+                          </button>
+                        ))}
                         <input
                           type="number"
                           min={-1000}
                           max={1000}
                           step={20}
-                          style={{ width: '92px', padding: '4px 8px', fontSize: '12px' }}
+                          style={{ width: '78px', padding: '4px 6px', fontSize: '12px' }}
+                          title="滚轮幅度（正数向上，负数向下）"
                           value={rawDelta}
                           onInput={(e) => {
                             const str = (e.currentTarget as HTMLInputElement).value;
@@ -400,28 +460,6 @@ export function EdgeGesturesCard({ state, syncGen = 0, onRefresh }: EdgeGestures
                             }
                           }}
                         />
-                        <button
-                          type="button"
-                          class={`gesture-quick-chip${effDelta > 0 ? ' selected' : ''}`}
-                          aria-pressed={effDelta > 0 ? 'true' : 'false'}
-                          onClick={() => {
-                            setDeltaInputs((prev) => ({ ...prev, [slot.key]: '180' }));
-                            updateSlot(slot.key, { delta: 180 });
-                          }}
-                        >
-                          向上滚
-                        </button>
-                        <button
-                          type="button"
-                          class={`gesture-quick-chip${effDelta < 0 ? ' selected' : ''}`}
-                          aria-pressed={effDelta < 0 ? 'true' : 'false'}
-                          onClick={() => {
-                            setDeltaInputs((prev) => ({ ...prev, [slot.key]: '-180' }));
-                            updateSlot(slot.key, { delta: -180 });
-                          }}
-                        >
-                          向下滚
-                        </button>
                       </div>
                     );
                   })()}
@@ -453,12 +491,20 @@ export function EdgeGesturesCard({ state, syncGen = 0, onRefresh }: EdgeGestures
             <button type="button" class={`primary${dirty ? ' pulse' : ''}`} id="btnApplyGestures" onClick={() => void apply()}>
               应用设置
             </button>
-            {dirty && (
-              <button type="button" id="btnDiscardGestures" onClick={() => { setDeltaInputs({}); reset(); }}>放弃修改</button>
-            )}
-            <button type="button" class="warn" onClick={() => void resetToDefaults()}>
-              恢复默认
+            <button
+              type="button"
+              id="btnDiscardGestures"
+              disabled={!dirty}
+              onClick={() => { setDeltaInputs({}); reset(); }}
+            >
+              放弃修改
             </button>
+            <ConfirmButton
+              label="恢复默认"
+              confirmLabel="确认恢复默认？"
+              className="warn"
+              onConfirm={resetToDefaults}
+            />
           </span>
         </div>
       </div>

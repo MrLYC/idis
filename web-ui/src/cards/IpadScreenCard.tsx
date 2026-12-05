@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'preact/hooks';
 import { apiPost } from '../api';
+import { ConfirmButton } from '../components/ConfirmButton';
 import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
 import { useServerDraft } from '../hooks/useServerDraft';
@@ -328,135 +329,149 @@ export function IpadScreenCard({ state, syncGen = 0, onRefresh }: IpadScreenCard
         <div class="sku-row">
           <div class="sku-label">Retina HiDPI</div>
           <div class="sku-body">
-            <div class="row" style={{ gap: '8px' }}>
-              <SkuChips
-                id="ipadHidpiChips"
-                options={[
-                  { value: 1, label: '1x 标准' },
-                  { value: 2, label: '2x Retina 锐利', disabled: !supportsHidpi },
-                ]}
-                selected={draft.hidpi}
-                onSelect={(val) => patchDraft({ hidpi: Number(val) })}
-              />
-              <SkuChips
-                id="ipadIntScaleChips"
-                options={[
-                  { value: 'off', label: '常规缩放' },
-                  { value: 'on', label: '整数像素对齐', okStyle: true },
-                ]}
-                selected={draft.integerScale ? 'on' : 'off'}
-                onSelect={(val) => patchDraft({ integerScale: val === 'on' })}
-              />
-            </div>
-          </div>
-        </div>
-
-        <div class="sku-row">
-          <div class="sku-label">推流长边上限</div>
-          <div class="sku-body">
             <SkuChips
-              id="ipadEdgeChips"
-              options={EDGE_PRESETS}
-              selected={draft.edgeKey}
-              onSelect={(val) => {
-                if (val === 'custom') patchDraft({ edgeKey: 'custom', maxPixelEdge: draft.maxPixelEdge === '0' ? '1920' : draft.maxPixelEdge });
-                else patchDraft({ edgeKey: String(val), maxPixelEdge: String(val) });
-              }}
+              id="ipadHidpiChips"
+              options={[
+                { value: 1, label: '1x 标准' },
+                { value: 2, label: '2x Retina 锐利', disabled: !supportsHidpi },
+              ]}
+              selected={draft.hidpi}
+              onSelect={(val) => patchDraft({ hidpi: Number(val) })}
             />
-            {draft.edgeKey === 'custom' && (
-              <div class="sku-custom">
-                <input
-                  type="number"
-                  min={640}
-                  max={3840}
-                  step={2}
-                  style={{ width: '100px', minWidth: '90px' }}
-                  value={draft.maxPixelEdge}
-                  onInput={(e) => patchDraft({ maxPixelEdge: (e.currentTarget as HTMLInputElement).value })}
+          </div>
+        </div>
+
+        <details class="adv-section">
+          <summary>
+            <span>进阶画质与传输调优</span>
+            <span style={{ fontWeight: 400, fontSize: '11px' }}>
+              {draft.integerScale ? '整数对齐' : '常规缩放'} · {draft.adaptiveQuality ? '弱网自适应开' : '固定画质'} · {draft.autoInFlight ? '缓冲自动' : `缓冲 ${draft.maxInFlight} 帧`}
+            </span>
+          </summary>
+          <div class="adv-section-body">
+            <div class="sku-row">
+              <div class="sku-label">像素缩放对齐</div>
+              <div class="sku-body">
+                <SkuChips
+                  id="ipadIntScaleChips"
+                  options={[
+                    { value: 'off', label: '常规缩放' },
+                    { value: 'on', label: '整数像素对齐', okStyle: true },
+                  ]}
+                  selected={draft.integerScale ? 'on' : 'off'}
+                  onSelect={(val) => patchDraft({ integerScale: val === 'on' })}
                 />
-                <span style={{ fontSize: '12px', color: 'var(--muted)' }}>px</span>
               </div>
-            )}
-          </div>
-        </div>
-
-        <div class="sku-row">
-          <div class="sku-label">弱网 ABR / 失焦</div>
-          <div class="sku-body">
-            <div class="row" style={{ gap: '8px' }}>
-              <SkuChips
-                id="ipadAbrChips"
-                disabled={!supportsLiveAbr}
-                options={[
-                  { value: 'off', label: '关闭 ABR' },
-                  { value: 'conservative', label: '保守 ABR', okStyle: true },
-                  { value: 'balanced', label: '均衡 ABR', okStyle: true },
-                  { value: 'aggressive', label: '激进 ABR', okStyle: true },
-                ]}
-                selected={draft.adaptiveQuality ? draft.abrSensitivity : 'off'}
-                onSelect={(val) => {
-                  if (val === 'off') patchDraft({ adaptiveQuality: false });
-                  else patchDraft({ adaptiveQuality: true, abrSensitivity: val as AbrSensitivity });
-                }}
-              />
-              <SkuChips
-                id="ipadFocusChips"
-                disabled={!supportsLiveAbr}
-                options={[
-                  { value: 'off', label: '失焦保持原帧率' },
-                  { value: 'on', label: '失焦自动降半帧', okStyle: true },
-                ]}
-                selected={draft.halfFpsUnfocused ? 'on' : 'off'}
-                onSelect={(val) => patchDraft({ halfFpsUnfocused: val === 'on' })}
-              />
             </div>
-          </div>
-        </div>
 
-        <div class="sku-row">
-          <div class="sku-label">在途缓冲 / 光标</div>
-          <div class="sku-body">
-            <div class="row" style={{ gap: '8px' }}>
-              <SkuChips
-                id="ipadInFlightChips"
-                options={IN_FLIGHT_PRESETS}
-                selected={draft.inFlightKey}
-                onSelect={(val) => {
-                  if (val === 'auto') patchDraft({ inFlightKey: 'auto', autoInFlight: true });
-                  else if (val === 'custom') patchDraft({ inFlightKey: 'custom', autoInFlight: false });
-                  else patchDraft({ inFlightKey: String(val), autoInFlight: false, maxInFlight: String(val) });
-                }}
-              />
-              {draft.inFlightKey === 'custom' && (
-                <div class="sku-custom" style={{ marginTop: 0 }}>
-                  <input
-                    type="number"
-                    min={0}
-                    max={12}
-                    style={{ width: '68px', minWidth: '64px' }}
-                    value={draft.maxInFlight}
-                    onInput={(e) => patchDraft({ autoInFlight: false, maxInFlight: (e.currentTarget as HTMLInputElement).value })}
+            <div class="sku-row">
+              <div class="sku-label">推流长边上限</div>
+              <div class="sku-body">
+                <SkuChips
+                  id="ipadEdgeChips"
+                  options={EDGE_PRESETS}
+                  selected={draft.edgeKey}
+                  onSelect={(val) => {
+                    if (val === 'custom') patchDraft({ edgeKey: 'custom', maxPixelEdge: draft.maxPixelEdge === '0' ? '1920' : draft.maxPixelEdge });
+                    else patchDraft({ edgeKey: String(val), maxPixelEdge: String(val) });
+                  }}
+                />
+                {draft.edgeKey === 'custom' && (
+                  <div class="sku-custom">
+                    <input
+                      type="number"
+                      min={640}
+                      max={3840}
+                      step={2}
+                      style={{ width: '100px', minWidth: '90px' }}
+                      value={draft.maxPixelEdge}
+                      onInput={(e) => patchDraft({ maxPixelEdge: (e.currentTarget as HTMLInputElement).value })}
+                    />
+                    <span style={{ fontSize: '12px', color: 'var(--muted)' }}>px</span>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div class="sku-row">
+              <div class="sku-label">弱网自适应 / 失焦</div>
+              <div class="sku-body">
+                <div class="row" style={{ gap: '8px' }}>
+                  <SkuChips
+                    id="ipadAbrChips"
+                    disabled={!supportsLiveAbr}
+                    options={[
+                      { value: 'off', label: '关闭自适应' },
+                      { value: 'conservative', label: '保守自适应', okStyle: true },
+                      { value: 'balanced', label: '均衡自适应', okStyle: true },
+                      { value: 'aggressive', label: '激进自适应', okStyle: true },
+                    ]}
+                    selected={draft.adaptiveQuality ? draft.abrSensitivity : 'off'}
+                    onSelect={(val) => {
+                      if (val === 'off') patchDraft({ adaptiveQuality: false });
+                      else patchDraft({ adaptiveQuality: true, abrSensitivity: val as AbrSensitivity });
+                    }}
                   />
-                  <span style={{ fontSize: '12px', color: 'var(--muted)' }}>帧</span>
+                  <SkuChips
+                    id="ipadFocusChips"
+                    disabled={!supportsLiveAbr}
+                    options={[
+                      { value: 'off', label: '失焦保持原帧率' },
+                      { value: 'on', label: '失焦自动降半帧', okStyle: true },
+                    ]}
+                    selected={draft.halfFpsUnfocused ? 'on' : 'off'}
+                    onSelect={(val) => patchDraft({ halfFpsUnfocused: val === 'on' })}
+                  />
                 </div>
-              )}
-              <SkuChips
-                id="ipadCursorChips"
-                options={[
-                  { value: 'host', label: '画面内嵌鼠标' },
-                  { value: 'client', label: '客户端独立光标', okStyle: true },
-                ]}
-                selected={draft.clientCursor ? 'client' : 'host'}
-                onSelect={(val) => patchDraft({ clientCursor: val === 'client' })}
-              />
-            </div>
-            {hasWifiNoUdpCursor && (
-              <div id="ipadCursorWarn" class="sku-note">
-                当前 Wi-Fi 会话未建立 UDP 光标通道，已自动降级通过 Telemetry TCP 同步光标位置。
               </div>
-            )}
+            </div>
+
+            <div class="sku-row">
+              <div class="sku-label">缓冲帧数 / 光标</div>
+              <div class="sku-body">
+                <div class="row" style={{ gap: '8px' }}>
+                  <SkuChips
+                    id="ipadInFlightChips"
+                    options={IN_FLIGHT_PRESETS}
+                    selected={draft.inFlightKey}
+                    onSelect={(val) => {
+                      if (val === 'auto') patchDraft({ inFlightKey: 'auto', autoInFlight: true });
+                      else if (val === 'custom') patchDraft({ inFlightKey: 'custom', autoInFlight: false });
+                      else patchDraft({ inFlightKey: String(val), autoInFlight: false, maxInFlight: String(val) });
+                    }}
+                  />
+                  {draft.inFlightKey === 'custom' && (
+                    <div class="sku-custom" style={{ marginTop: 0 }}>
+                      <input
+                        type="number"
+                        min={0}
+                        max={12}
+                        style={{ width: '68px', minWidth: '64px' }}
+                        value={draft.maxInFlight}
+                        onInput={(e) => patchDraft({ autoInFlight: false, maxInFlight: (e.currentTarget as HTMLInputElement).value })}
+                      />
+                      <span style={{ fontSize: '12px', color: 'var(--muted)' }}>帧</span>
+                    </div>
+                  )}
+                  <SkuChips
+                    id="ipadCursorChips"
+                    options={[
+                      { value: 'host', label: '画面内嵌鼠标' },
+                      { value: 'client', label: '客户端独立光标', okStyle: true },
+                    ]}
+                    selected={draft.clientCursor ? 'client' : 'host'}
+                    onSelect={(val) => patchDraft({ clientCursor: val === 'client' })}
+                  />
+                </div>
+                {hasWifiNoUdpCursor && (
+                  <div id="ipadCursorWarn" class="sku-note">
+                    当前 Wi-Fi 连接未建立独立光标通道，已自动降级同步光标位置。
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
-        </div>
+        </details>
 
         <div class="sku-actions">
           <span class="sku-preview">
@@ -466,10 +481,16 @@ export function IpadScreenCard({ state, syncGen = 0, onRefresh }: IpadScreenCard
             <button type="button" class={`primary${dirty ? ' pulse' : ''}`} id="btnApplyIpad" onClick={() => void applySettings()}>
               应用设置
             </button>
-            {dirty && (
-              <button type="button" id="btnDiscardIpad" onClick={reset}>放弃修改</button>
-            )}
-            <button type="button" class="warn" onClick={() => void resetDefaults()}>重置默认</button>
+            <button type="button" id="btnDiscardIpad" disabled={!dirty} onClick={reset}>
+              放弃修改
+            </button>
+            <ConfirmButton
+              label="重置默认"
+              confirmLabel="确认重置并清设备偏好？"
+              className="warn"
+              title="恢复 iPad 扩展屏默认设置，并清空各受信设备保存的独立画质偏好"
+              onConfirm={resetDefaults}
+            />
           </span>
         </div>
       </div>

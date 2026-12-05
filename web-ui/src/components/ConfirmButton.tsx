@@ -2,6 +2,7 @@ import type { JSX } from 'preact';
 import { useEffect, useRef, useState } from 'preact/hooks';
 
 interface ConfirmButtonProps {
+  id?: string;
   label: string;
   confirmLabel: string;
   className?: string;
@@ -13,6 +14,7 @@ interface ConfirmButtonProps {
 
 /** Two-step armed confirmation button (auto-disarms after 3.5s) with async busy guard. */
 export function ConfirmButton({
+  id,
   label,
   confirmLabel,
   className = 'danger',
@@ -55,10 +57,12 @@ export function ConfirmButton({
     }
   };
 
-  const armedClass = className === 'warn' ? 'danger' : 'warn';
+  // Never downgrade a red danger button to yellow warn when armed; always escalate danger emphasis.
+  const armedClass = className === 'danger' ? 'danger armed-confirm' : 'danger armed-confirm';
 
   return (
     <button
+      id={id}
       type="button"
       class={armed ? armedClass : className}
       disabled={disabled || busy}

@@ -1,14 +1,24 @@
 import { apiPost } from '../api';
+import { ConfirmButton } from '../components/ConfirmButton';
 import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
 import { useServerDraft } from '../hooks/useServerDraft';
 import type { AdminState, LockAction } from '../types';
+import { fmtIdleCountdown } from '../utils/format';
 
 interface GlobalConfigCardProps {
   state: AdminState;
   syncGen?: number;
   onRefresh: () => Promise<void>;
 }
+
+const IDLE_PRESETS = [
+  { value: 0, label: '关闭' },
+  { value: 300, label: '5 分钟' },
+  { value: 900, label: '15 分钟' },
+  { value: 1800, label: '30 分钟' },
+  { value: 3600, label: '1 小时' },
+];
 
 const POLLING_PRESETS = [
   { key: 'responsive', label: '极速响应', main: 100, cursor: 8, usb: 500, admin: 1000 },
@@ -19,73 +29,53 @@ const POLLING_PRESETS = [
 export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfigCardProps) {
   const showToast = useToast();
   const s = state.settings;
+  const c = state.connection || {};
   const caps = state.host.capabilities || {};
+  const isMac = state.host.os === 'macos';
   const p = state.polling || s.polling || { main_loop_ms: 250, cursor_poll_ms: 8, usb_retry_ms: 1000, admin_poll_ms: 2000 };
 
-  const extDraft = useServerDraft({ maxExt: String(s.max_extended_screens ?? 2) }, syncGen);
-  const ffmpegDraft = useServerDraft({ path: s.ffmpeg_path || '' }, syncGen);
-  const shotDirDraft = useServerDraft({ dir: s.screenshot_dir || '' }, syncGen);
-  const lockDelayDraft = useServerDraft({ delay: String(s.lock_delay_secs ?? 10) }, syncGen);
-  const autoLockDraft = useServerDraft({ autoLock: String(s.auto_lock_on_disconnect_secs ?? 0) }, syncGen);
-  const pollDraft = useServerDraft({
-    main: String(p.main_loop_ms ?? 250),
-    cursor: String(p.cursor_poll_ms ?? 8),
-    usb: String(p.usb_retry_ms ?? 1000),
-    admin: String(p.admin_poll_ms ?? 2000),
-  }, syncGen);
+  const serverDraft = {
+    portIdleSecs: String(s.port_idle_close_secs ?? c.port_idle_close_secs ?? 0),
+    maxExt: String(s.max_extended_screens ?? 2),
+    ffmpegPath: s.ffmpeg_path || '',
+    shotDir: s.screenshot_dir || '',
+    lockDelay: String(s.lock_delay_secs ?? 10),
+    autoLock: String(s.auto_lock_on_disconnect_secs ?? 0),
+    pollMain: String(p.main_loop_ms ?? 250),
+    pollCursor: String(p.cursor_poll_ms ?? 8),
+    pollUsb: String(p.usb_retry_ms ?? 1000),
+    pollAdmin: String(p.admin_poll_ms ?? 2000),
+  };
+
+  // Single unified draft for all editable fields in Global Config (eliminates 6 scattered Save buttons!)
+  const { draft, dirty, patchDraft, reset, markSaved } = useServerDraft(serverDraft, syncGen);
+
+  const parsedIdleSecs = Number(draft.portIdleSecs);
+  const activeIdleChip = Number.isInteger(parsedIdleSecs) && IDLE_PRESETS.some((pr) => pr.value === parsedIdleSecs)
+    ? parsedIdleSecs
+    : -1;
 
   const activePollPreset = POLLING_PRESETS.find(
     (pr) =>
-      String(pr.main) === pollDraft.draft.main &&
-      String(pr.cursor) === pollDraft.draft.cursor &&
-      String(pr.usb) === pollDraft.draft.usb &&
-      String(pr.admin) === pollDraft.draft.admin,
+      String(pr.main) === draft.pollMain &&
+      String(pr.cursor) === draft.pollCursor &&
+      String(pr.usb) === draft.pollUsb &&
+      String(pr.admin) === draft.pollAdmin,
   )?.key;
 
   const toggleAllowInput = async () => {
     const next = !s.allow_input;
     const r = await apiPost('/api/admin/settings', { allow_input: next });
-    if (!r.ok) { showToast(r.data?.error || '切换远程输入失败', 'err'); return; }
-    showToast(next ? '已允许远程键鼠输入' : '已切换为仅显示模式', 'ok');
+    if (!r.ok) { showToast(r.data?.error || '切换远程控屏失败', 'err'); return; }
+    showToast(next ? '已允许远程键鼠控屏' : '已切换为仅观看模式', 'ok');
     await onRefresh();
   };
 
   const toggleLowPower = async () => {
     const next = !s.low_power;
     const r = await apiPost('/api/admin/settings', { low_power: next });
-    if (!r.ok) { showToast(r.data?.error || '切换低电量模式失败', 'err'); return; }
-    showToast(next ? '已开启低电量省电模式' : '已关闭低电量模式', 'ok');
-    await onRefresh();
-  };
-
-  const saveMaxExt = async () => {
-    const val = Number(extDraft.draft.maxExt);
-    if (!Number.isInteger(val) || val < 0 || val > 32) {
-      showToast('扩展屏上限需在 0 ~ 32 之间', 'err');
-      return;
-    }
-    const r = await apiPost('/api/admin/settings', { max_extended_screens: val });
-    if (!r.ok) { showToast(r.data?.error || '更新扩展屏上限失败', 'err'); return; }
-    extDraft.markSaved({ maxExt: String(val) });
-    showToast(`扩展屏上限已更新为 ${val === 0 ? '不限' : val}`, 'ok');
-    await onRefresh();
-  };
-
-  const saveFfmpeg = async () => {
-    const val = ffmpegDraft.draft.path.trim();
-    const r = await apiPost('/api/admin/settings', { ffmpeg_path: val });
-    if (!r.ok) { showToast(r.data?.error || '更新 FFmpeg 路径失败', 'err'); return; }
-    ffmpegDraft.markSaved({ path: val });
-    showToast('FFmpeg 路径已保存', 'ok');
-    await onRefresh();
-  };
-
-  const saveScreenshotDir = async () => {
-    const val = shotDirDraft.draft.dir.trim();
-    const r = await apiPost('/api/admin/settings', { screenshot_dir: val });
-    if (!r.ok) { showToast(r.data?.error || '更新截屏路径失败', 'err'); return; }
-    shotDirDraft.markSaved({ dir: val });
-    showToast(val ? `截屏保存路径已设为 ${val}` : '已恢复系统默认截屏目录', 'ok');
+    if (!r.ok) { showToast(r.data?.error || '切换省电模式失败', 'err'); return; }
+    showToast(next ? '已开启极简省电模式' : '已关闭省电模式', 'ok');
     await onRefresh();
   };
 
@@ -100,45 +90,46 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
     await onRefresh();
   };
 
-  const saveLockDelay = async () => {
-    const val = Number(lockDelayDraft.draft.delay);
-    if (!Number.isInteger(val) || val < 0 || val > 3600) {
-      showToast('延迟执行秒数需在 0 ~ 3600 之间', 'err');
-      return;
-    }
-    const r = await apiPost('/api/admin/settings', { lock_delay_secs: val });
-    if (!r.ok) { showToast(r.data?.error || '保存延迟秒数失败', 'err'); return; }
-    lockDelayDraft.markSaved({ delay: String(val) });
-    showToast(val === 0 ? '锁屏策略已设为立即执行' : `锁屏延迟执行已设为 ${val} 秒`, 'ok');
-    await onRefresh();
-  };
-
-  const saveAutoLock = async () => {
-    const val = Number(autoLockDraft.draft.autoLock);
-    if (!Number.isInteger(val) || val < 0 || val > 3600) {
-      showToast('退出自动锁屏需在 0 ~ 3600 秒之间', 'err');
-      return;
-    }
-    const r = await apiPost('/api/admin/settings', { auto_lock_on_disconnect_secs: val });
-    if (!r.ok) { showToast(r.data?.error || '保存退出自动锁屏失败', 'err'); return; }
-    autoLockDraft.markSaved({ autoLock: String(val) });
-    showToast(val === 0 ? '已关闭退出自动锁屏' : `退出自动锁屏已设为 ${val} 秒`, 'ok');
-    await onRefresh();
-  };
-
   const resetPollingDefaults = async () => {
     const r = await apiPost('/api/admin/settings', { reset_polling: true });
     if (!r.ok) { showToast(r.data?.error || '重置轮询策略失败', 'err'); return; }
-    pollDraft.markSaved({ main: '250', cursor: '8', usb: '1000', admin: '2000' });
+    markSaved({
+      ...draft,
+      pollMain: '250',
+      pollCursor: '8',
+      pollUsb: '1000',
+      pollAdmin: '2000',
+    });
     showToast('已恢复默认轮询策略', 'ok');
     await onRefresh();
   };
 
-  const savePolling = async (override?: { main: number; cursor: number; usb: number; admin: number }) => {
-    const main = override ? override.main : Number(pollDraft.draft.main);
-    const cursor = override ? override.cursor : Number(pollDraft.draft.cursor);
-    const usb = override ? override.usb : Number(pollDraft.draft.usb);
-    const admin = override ? override.admin : Number(pollDraft.draft.admin);
+  const saveAllGlobalConfig = async () => {
+    const portIdle = Number(draft.portIdleSecs);
+    const maxExt = Number(draft.maxExt);
+    const lockDelay = Number(draft.lockDelay);
+    const autoLock = Number(draft.autoLock);
+    const main = Number(draft.pollMain);
+    const cursor = Number(draft.pollCursor);
+    const usb = Number(draft.pollUsb);
+    const admin = Number(draft.pollAdmin);
+
+    if (!Number.isInteger(portIdle) || portIdle < 0 || portIdle > 86400) {
+      showToast('端口空闲自动关闭需在 0 ~ 86400 秒之间', 'err');
+      return;
+    }
+    if (!Number.isInteger(maxExt) || maxExt < 0 || maxExt > 32) {
+      showToast('扩展屏上限需在 0 ~ 32 之间', 'err');
+      return;
+    }
+    if (!Number.isInteger(lockDelay) || lockDelay < 0 || lockDelay > 3600) {
+      showToast('锁屏延迟执行需在 0 ~ 3600 秒之间', 'err');
+      return;
+    }
+    if (!Number.isInteger(autoLock) || autoLock < 0 || autoLock > 3600) {
+      showToast('退出自动锁屏需在 0 ~ 3600 秒之间', 'err');
+      return;
+    }
     if (
       !Number.isInteger(main) || main < 100 || main > 5000 ||
       !Number.isInteger(cursor) || cursor < 8 || cursor > 200 ||
@@ -148,20 +139,54 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
       showToast('轮询参数超出允许范围', 'err');
       return;
     }
-    const r = await apiPost('/api/admin/settings', {
-      main_loop_ms: main,
-      cursor_poll_ms: cursor,
-      usb_retry_ms: usb,
-      admin_poll_ms: admin,
+
+    const payload: Record<string, unknown> = {};
+    if (portIdle !== Number(serverDraft.portIdleSecs)) payload.port_idle_close_secs = portIdle;
+    if (maxExt !== Number(serverDraft.maxExt)) payload.max_extended_screens = maxExt;
+    if (draft.ffmpegPath.trim() !== serverDraft.ffmpegPath.trim()) payload.ffmpeg_path = draft.ffmpegPath.trim();
+    if (draft.shotDir.trim() !== serverDraft.shotDir.trim()) payload.screenshot_dir = draft.shotDir.trim();
+    if (lockDelay !== Number(serverDraft.lockDelay)) payload.lock_delay_secs = lockDelay;
+    if (autoLock !== Number(serverDraft.autoLock)) payload.auto_lock_on_disconnect_secs = autoLock;
+    if (
+      main !== Number(serverDraft.pollMain) ||
+      cursor !== Number(serverDraft.pollCursor) ||
+      usb !== Number(serverDraft.pollUsb) ||
+      admin !== Number(serverDraft.pollAdmin)
+    ) {
+      payload.main_loop_ms = main;
+      payload.cursor_poll_ms = cursor;
+      payload.usb_retry_ms = usb;
+      payload.admin_poll_ms = admin;
+    }
+
+    if (Object.keys(payload).length === 0) {
+      markSaved(draft);
+      showToast('全局配置未发生变化', 'ok');
+      return;
+    }
+
+    const r = await apiPost('/api/admin/settings', payload);
+    if (!r.ok) {
+      showToast(r.data?.error || '保存全局配置失败', 'err');
+      return;
+    }
+    markSaved({
+      ...draft,
+      portIdleSecs: String(portIdle),
+      maxExt: String(maxExt),
+      ffmpegPath: draft.ffmpegPath.trim(),
+      shotDir: draft.shotDir.trim(),
+      lockDelay: String(lockDelay),
+      autoLock: String(autoLock),
+      pollMain: String(main),
+      pollCursor: String(cursor),
+      pollUsb: String(usb),
+      pollAdmin: String(admin),
     });
-    if (!r.ok) { showToast(r.data?.error || '保存轮询策略失败', 'err'); return; }
-    pollDraft.markSaved({
-      main: String(main),
-      cursor: String(cursor),
-      usb: String(usb),
-      admin: String(admin),
-    });
-    showToast('活跃轮询策略已更新', 'ok');
+    const extra = payload.port_idle_close_secs !== undefined
+      ? `（空闲关闭：${portIdle === 0 ? '已关闭' : fmtIdleCountdown(portIdle)}）`
+      : '';
+    showToast(`全局配置已保存并生效${extra}`, 'ok');
     await onRefresh();
   };
 
@@ -180,85 +205,68 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
     return '';
   })();
   const todayStr = new Date().toISOString().slice(0, 10);
-  const effectiveShotBase = shotDirDraft.draft.dir.trim() || s.default_screenshot_dir || '~/Pictures/idis';
+  const effectiveShotBase = draft.shotDir.trim() || s.default_screenshot_dir || '~/Pictures/idis';
 
   return (
     <div class="card" id="globalConfigCard">
       <h2>
-        <span>全局配置</span>
+        <span class="row">
+          <span>全局配置</span>
+          {dirty && <span class="badge warn" id="globalDirtyBadge">待保存</span>}
+        </span>
         {s.host_screen_locked && (
           <span id="hostLockBadge" class={`badge ${s.host_lock_enforced ? 'err' : 'warn'}`}>
             {s.host_lock_enforced ? '主机已锁屏 · 策略已生效' : '主机已锁屏（延迟计时中）'}
           </span>
         )}
       </h2>
+
       <div class="grid">
-        {/* Column 1: Permissions, paths & modes */}
+        {/* Column 1: Permissions, power & limits */}
         <div class="stat">
-          <div class="label">权限、路径与运行模式</div>
+          <div class="label">权限与运行模式</div>
           <div class="row" style={{ marginTop: '10px' }}>
-            <span>远程键鼠输入：</span>
+            <span>远程键鼠控屏：</span>
             <span id="inputBadge" class={`badge ${s.allow_input ? 'warn' : 'ok'}`}>
-              {s.allow_input ? '允许控制' : '仅显示'}
+              {s.allow_input ? '允许控制' : '仅观看'}
             </span>
-            <button type="button" id="toggleInputBtn" onClick={() => void toggleAllowInput()}>切换</button>
+            <button type="button" id="toggleInputBtn" onClick={() => void toggleAllowInput()}>
+              {s.allow_input ? '关闭控制' : '允许控制'}
+            </button>
           </div>
           {inputDiagHint && (
             <div id="inputDiagHint" style={{ color: 'var(--warn)', fontSize: '12px', marginTop: '4px' }}>
               {inputDiagHint}
             </div>
           )}
-          {s.input_stats && (s.input_stats.received || 0) > 0 && (
-            <div style={{ color: 'var(--muted)', fontSize: '11px', marginTop: '4px' }}>
-              输入统计：收到 {s.input_stats.received ?? 0} · 注入 {s.input_stats.injected ?? 0}
-              {(s.input_stats.dropped_no_permission || 0) > 0 && ` · 无权限丢弃 ${s.input_stats.dropped_no_permission}`}
-              {(s.input_stats.gestures_triggered || 0) > 0 && ` · 手势 ${s.input_stats.gestures_triggered}`}
-            </div>
-          )}
           <div class="row" style={{ marginTop: '10px' }}>
-            <span>低电量模式：</span>
+            <span>极简省电模式：</span>
             <span id="lowPowerBadge" class={`badge ${s.low_power ? 'ok' : 'info'}`}>
-              {s.low_power ? '开启' : '关闭'}
+              {s.low_power ? '开启中' : '关闭'}
             </span>
-            <button type="button" id="toggleLowPowerBtn" onClick={() => void toggleLowPower()}>切换</button>
+            <button type="button" id="toggleLowPowerBtn" onClick={() => void toggleLowPower()}>
+              {s.low_power ? '退出省电' : '开启省电'}
+            </button>
           </div>
-          <div style={{ color: 'var(--muted)', fontSize: '12px', marginTop: '6px' }}>
-            开启后仅允许已受信设备自动连接，关闭网页观看与 P2P，切换 4M/15fps 省电规格并降低后台轮询
+          <div style={{ color: 'var(--muted)', fontSize: '12px', marginTop: '4px' }}>
+            开启后暂停网页观看，仅保留受信设备低功耗连接（15fps / 4Mbps）。
           </div>
-          <div class="row" style={{ marginTop: '10px' }}>
-            <span>扩展屏上限：</span>
+
+          <div class="row" style={{ marginTop: '12px' }}>
+            <span>iPad 扩展屏上限：</span>
             <input
               id="maxExtInput"
               type="number"
               min={0}
               max={32}
               style={{ width: '74px', minWidth: '74px' }}
-              value={extDraft.draft.maxExt}
-              onInput={(e) => extDraft.patchDraft({ maxExt: (e.currentTarget as HTMLInputElement).value })}
-              onKeyDown={(e) => { if (e.key === 'Enter') void saveMaxExt(); }}
+              value={draft.maxExt}
+              onInput={(e) => patchDraft({ maxExt: (e.currentTarget as HTMLInputElement).value })}
+              onKeyDown={(e) => { if (e.key === 'Enter') void saveAllGlobalConfig(); }}
             />
-            <button type="button" class={extDraft.dirty ? 'primary' : undefined} onClick={() => void saveMaxExt()}>保存</button>
             <span style={{ color: 'var(--muted)', fontSize: '12px' }}>0 表示不限</span>
           </div>
-          <div class="row" style={{ marginTop: '10px' }}>
-            <span>FFmpeg 路径：</span>
-            <input
-              id="ffmpegPathInput"
-              type="text"
-              placeholder="ffmpeg（留空从 PATH 查找）"
-              style={{ width: '190px', minWidth: '120px', flex: 1 }}
-              value={ffmpegDraft.draft.path}
-              onInput={(e) => ffmpegDraft.patchDraft({ path: (e.currentTarget as HTMLInputElement).value })}
-              onKeyDown={(e) => { if (e.key === 'Enter') void saveFfmpeg(); }}
-            />
-            <button type="button" class={ffmpegDraft.dirty ? 'primary' : undefined} onClick={() => void saveFfmpeg()}>保存</button>
-          </div>
-          <div style={{ color: 'var(--muted)', fontSize: '12px', marginTop: '4px' }}>
-            Linux / Windows 采集与编码可执行文件路径（留空默认 ffmpeg，新建连接时生效）
-            {state.host.capabilities?.ffmpeg_resolved_path && (
-              <> · 当前解析：<code>{String(state.host.capabilities.ffmpeg_resolved_path)}</code></>
-            )}
-          </div>
+
           <div class="row" style={{ marginTop: '10px' }}>
             <span>截屏保存路径：</span>
             <input
@@ -266,28 +274,27 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
               type="text"
               placeholder={s.default_screenshot_dir || '留空使用系统默认图片目录'}
               style={{ width: '190px', minWidth: '120px', flex: 1 }}
-              value={shotDirDraft.draft.dir}
-              onInput={(e) => shotDirDraft.patchDraft({ dir: (e.currentTarget as HTMLInputElement).value })}
-              onKeyDown={(e) => { if (e.key === 'Enter') void saveScreenshotDir(); }}
+              value={draft.shotDir}
+              onInput={(e) => patchDraft({ shotDir: (e.currentTarget as HTMLInputElement).value })}
+              onKeyDown={(e) => { if (e.key === 'Enter') void saveAllGlobalConfig(); }}
             />
-            <button type="button" class={shotDirDraft.dirty ? 'primary' : undefined} onClick={() => void saveScreenshotDir()}>保存</button>
           </div>
           <div id="globalScreenshotDirHint" style={{ color: 'var(--muted)', fontSize: '12px', marginTop: '4px' }}>
-            手势截屏与持续截屏共用此路径，保存示例：<code>{`${effectiveShotBase}/idis-${todayStr}`}</code>
+            保存示例：<code>{`${effectiveShotBase}/idis-${todayStr}`}</code>
           </div>
         </div>
 
-        {/* Column 2: Lock Policy */}
+        {/* Column 2: Lock & Idle Auto-Close Policy */}
         <div class="stat" id="lockPolicyStat">
-          <div class="label">锁屏后策略</div>
-          {state.host.capabilities?.screen_lock_detection === false && (
+          <div class="label">锁屏与端口空闲安全策略</div>
+          {caps.screen_lock_detection === false && (
             <div id="lockPolicyUnsupportedHint" style={{ color: 'var(--warn)', fontSize: '12px', marginTop: '6px' }}>
-              当前系统环境暂不支持自动检测锁屏状态（以下锁屏联动策略不会自动触发）。
+              当前系统暂不支持自动检测锁屏状态。
             </div>
           )}
           <div id="lockPolicyControls" class={caps.screen_lock_detection === false ? 'hidden' : undefined}>
             <div class="row" style={{ marginTop: '10px' }}>
-              <span>iPad：</span>
+              <span>锁屏时 iPad：</span>
               <select
                 id="lockActionIpadSel"
                 style={{ minWidth: '175px' }}
@@ -303,7 +310,7 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
               </select>
             </div>
             <div class="row" style={{ marginTop: '8px' }}>
-              <span>网页端：</span>
+              <span>锁屏时网页：</span>
               <select
                 id="lockActionWebSel"
                 style={{ minWidth: '175px' }}
@@ -328,16 +335,15 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
                   max={3600}
                   style={{ width: '68px', minWidth: '68px' }}
                   title="锁屏后延迟多少秒执行，0 为立即"
-                  value={lockDelayDraft.draft.delay}
-                  onInput={(e) => lockDelayDraft.patchDraft({ delay: (e.currentTarget as HTMLInputElement).value })}
-                  onKeyDown={(e) => { if (e.key === 'Enter') void saveLockDelay(); }}
+                  value={draft.lockDelay}
+                  onInput={(e) => patchDraft({ lockDelay: (e.currentTarget as HTMLInputElement).value })}
+                  onKeyDown={(e) => { if (e.key === 'Enter') void saveAllGlobalConfig(); }}
                 />
-                <span style={{ color: 'var(--muted)', fontSize: '12px' }}>秒</span>
-                <button type="button" class={lockDelayDraft.dirty ? 'primary' : undefined} onClick={() => void saveLockDelay()}>保存</button>
+                <span style={{ color: 'var(--muted)', fontSize: '12px' }}>秒（0 立即执行）</span>
               </div>
             )}
             <div class="row" style={{ marginTop: '8px', paddingTop: '8px', borderTop: '1px dashed var(--border)' }}>
-              <span title="网页主控端和 iPad 全部退出后，延迟指定秒数自动锁定主机屏幕（0 表示关闭）">退出自动锁屏：</span>
+              <span>全部退出后自动锁屏：</span>
               <input
                 id="autoLockDisconnectInput"
                 type="number"
@@ -345,28 +351,61 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
                 max={3600}
                 style={{ width: '68px', minWidth: '68px' }}
                 title="网页主控和 iPad 全部退出后延迟多少秒自动锁屏，0 为关闭"
-                value={autoLockDraft.draft.autoLock}
-                onInput={(e) => autoLockDraft.patchDraft({ autoLock: (e.currentTarget as HTMLInputElement).value })}
-                onKeyDown={(e) => { if (e.key === 'Enter') void saveAutoLock(); }}
+                value={draft.autoLock}
+                onInput={(e) => patchDraft({ autoLock: (e.currentTarget as HTMLInputElement).value })}
+                onKeyDown={(e) => { if (e.key === 'Enter') void saveAllGlobalConfig(); }}
               />
-              <span style={{ color: 'var(--muted)', fontSize: '12px' }}>秒</span>
-              <button type="button" class={autoLockDraft.dirty ? 'primary' : undefined} onClick={() => void saveAutoLock()}>保存</button>
+              <span style={{ color: 'var(--muted)', fontSize: '12px' }}>秒（0 关闭）</span>
               {typeof s.auto_lock_remaining_secs === 'number' && s.auto_lock_remaining_secs > 0 && (
                 <span class="badge warn" id="autoLockCountdownBadge">
                   将在 {s.auto_lock_remaining_secs}s 后锁屏
                 </span>
               )}
             </div>
-            <div style={{ color: 'var(--muted)', fontSize: '11px', marginTop: '4px' }}>
-              网页主控与 iPad 均退出后延迟自动锁屏（0 为关闭，重新连接即取消）
+          </div>
+
+          <div style={{ marginTop: '10px', paddingTop: '10px', borderTop: '1px dashed var(--border)' }}>
+            <div class="label" style={{ marginBottom: '6px' }}>无连接超时自动关闭对外端口</div>
+            <div class="row" style={{ gap: '6px' }}>
+              <SkuChips
+                id="portIdleChips"
+                options={IDLE_PRESETS}
+                selected={activeIdleChip}
+                onSelect={(v) => patchDraft({ portIdleSecs: String(v) })}
+              />
+              <input
+                id="portIdleCloseInput"
+                type="number"
+                min={0}
+                max={86400}
+                style={{ width: '74px', minWidth: '72px', padding: '4px 8px', fontSize: '12px' }}
+                title="无活跃连接超时秒数，0 表示不自动关闭"
+                value={draft.portIdleSecs}
+                onInput={(e) => patchDraft({ portIdleSecs: (e.currentTarget as HTMLInputElement).value })}
+                onKeyDown={(e) => { if (e.key === 'Enter') void saveAllGlobalConfig(); }}
+              />
+              <span style={{ color: 'var(--muted)', fontSize: '12px' }}>秒</span>
             </div>
           </div>
         </div>
+      </div>
 
-        {/* Column 3: Active Polling */}
-        <div class="stat">
-          <div class="label">活跃轮询策略</div>
-          <div class="row" style={{ marginTop: '8px' }}>
+      {/* Collapsible Advanced / Expert Settings (Active Polling + FFmpeg Path) */}
+      <details class="adv-section" id="globalAdvSection" style={{ marginTop: '12px' }}>
+        <summary>
+          <span>进阶参数（活跃轮询策略{!isMac ? ' / FFmpeg 路径' : ''}）</span>
+          <span style={{ fontWeight: 400, fontSize: '11px' }}>
+            {activePollPreset === 'responsive'
+              ? '极速响应'
+              : activePollPreset === 'eco'
+                ? '省电低频'
+                : activePollPreset === 'balanced'
+                  ? '默认均衡'
+                  : '自定义轮询'}
+          </span>
+        </summary>
+        <div class="adv-section-body">
+          <div class="row" style={{ gap: '8px' }}>
             <SkuChips
               id="pollingPresetChips"
               options={POLLING_PRESETS.map((pr) => ({ value: pr.key, label: pr.label }))}
@@ -374,83 +413,116 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
               onSelect={(k) => {
                 const pr = POLLING_PRESETS.find((x) => x.key === k);
                 if (pr) {
-                  pollDraft.setDraft({
-                    main: String(pr.main),
-                    cursor: String(pr.cursor),
-                    usb: String(pr.usb),
-                    admin: String(pr.admin),
+                  patchDraft({
+                    pollMain: String(pr.main),
+                    pollCursor: String(pr.cursor),
+                    pollUsb: String(pr.usb),
+                    pollAdmin: String(pr.admin),
                   });
                 }
               }}
             />
-            <button
-              type="button"
-              onClick={() => void resetPollingDefaults()}
-            >
-              重置默认
-            </button>
-          </div>
-          <div class="row" style={{ marginTop: '8px' }}>
-            <span style={{ minWidth: '92px' }}>主循环检查：</span>
-            <input
-              id="pollMainLoopInput"
-              type="number"
-              min={100}
-              max={5000}
-              style={{ width: '76px', minWidth: '74px' }}
-              value={pollDraft.draft.main}
-              onInput={(e) => pollDraft.patchDraft({ main: (e.currentTarget as HTMLInputElement).value })}
-              onKeyDown={(e) => { if (e.key === 'Enter') void savePolling(); }}
+            <ConfirmButton
+              label="恢复默认轮询"
+              confirmLabel="确认恢复默认？"
+              className="warn"
+              style={{ padding: '4px 10px', fontSize: '12px' }}
+              onConfirm={resetPollingDefaults}
             />
-            <span style={{ color: 'var(--muted)', fontSize: '12px' }}>ms</span>
           </div>
-          <div class="row" style={{ marginTop: '6px' }}>
-            <span style={{ minWidth: '92px' }}>远程光标采样：</span>
-            <input
-              id="pollCursorInput"
-              type="number"
-              min={8}
-              max={200}
-              style={{ width: '76px', minWidth: '74px' }}
-              value={pollDraft.draft.cursor}
-              onInput={(e) => pollDraft.patchDraft({ cursor: (e.currentTarget as HTMLInputElement).value })}
-              onKeyDown={(e) => { if (e.key === 'Enter') void savePolling(); }}
-            />
-            <span style={{ color: 'var(--muted)', fontSize: '12px' }}>ms</span>
+          <div class="row" style={{ gap: '12px' }}>
+            <label class="row" style={{ gap: '4px', fontSize: '12px' }}>
+              <span>主循环：</span>
+              <input
+                id="pollMainLoopInput"
+                type="number"
+                min={100}
+                max={5000}
+                style={{ width: '74px', minWidth: '72px' }}
+                value={draft.pollMain}
+                onInput={(e) => patchDraft({ pollMain: (e.currentTarget as HTMLInputElement).value })}
+              />
+              <span style={{ color: 'var(--muted)' }}>ms</span>
+            </label>
+            <label class="row" style={{ gap: '4px', fontSize: '12px' }}>
+              <span>光标采样：</span>
+              <input
+                id="pollCursorInput"
+                type="number"
+                min={8}
+                max={200}
+                style={{ width: '74px', minWidth: '72px' }}
+                value={draft.pollCursor}
+                onInput={(e) => patchDraft({ pollCursor: (e.currentTarget as HTMLInputElement).value })}
+              />
+              <span style={{ color: 'var(--muted)' }}>ms</span>
+            </label>
+            <label class="row" style={{ gap: '4px', fontSize: '12px' }}>
+              <span>USB 重试：</span>
+              <input
+                id="pollUsbRetryInput"
+                type="number"
+                min={250}
+                max={30000}
+                style={{ width: '74px', minWidth: '72px' }}
+                value={draft.pollUsb}
+                onInput={(e) => patchDraft({ pollUsb: (e.currentTarget as HTMLInputElement).value })}
+              />
+              <span style={{ color: 'var(--muted)' }}>ms</span>
+            </label>
+            <label class="row" style={{ gap: '4px', fontSize: '12px' }}>
+              <span>后台刷新：</span>
+              <input
+                id="pollAdminInput"
+                type="number"
+                min={500}
+                max={30000}
+                style={{ width: '74px', minWidth: '72px' }}
+                value={draft.pollAdmin}
+                onInput={(e) => patchDraft({ pollAdmin: (e.currentTarget as HTMLInputElement).value })}
+              />
+              <span style={{ color: 'var(--muted)' }}>ms</span>
+            </label>
           </div>
-          <div class="row" style={{ marginTop: '6px' }}>
-            <span style={{ minWidth: '92px' }}>USB 重试：</span>
-            <input
-              id="pollUsbRetryInput"
-              type="number"
-              min={250}
-              max={30000}
-              style={{ width: '76px', minWidth: '74px' }}
-              value={pollDraft.draft.usb}
-              onInput={(e) => pollDraft.patchDraft({ usb: (e.currentTarget as HTMLInputElement).value })}
-              onKeyDown={(e) => { if (e.key === 'Enter') void savePolling(); }}
-            />
-            <span style={{ color: 'var(--muted)', fontSize: '12px' }}>ms</span>
-          </div>
-          <div class="row" style={{ marginTop: '6px' }}>
-            <span style={{ minWidth: '92px' }}>网页后台刷新：</span>
-            <input
-              id="pollAdminInput"
-              type="number"
-              min={500}
-              max={30000}
-              style={{ width: '76px', minWidth: '74px' }}
-              value={pollDraft.draft.admin}
-              onInput={(e) => pollDraft.patchDraft({ admin: (e.currentTarget as HTMLInputElement).value })}
-              onKeyDown={(e) => { if (e.key === 'Enter') void savePolling(); }}
-            />
-            <span style={{ color: 'var(--muted)', fontSize: '12px' }}>ms</span>
-            <button type="button" class={`primary${pollDraft.dirty ? ' pulse' : ''}`} onClick={() => void savePolling()}>保存</button>
-          </div>
-          <div style={{ color: 'var(--muted)', fontSize: '12px', marginTop: '6px' }}>
-            仅在有活跃连接或打开后台时生效；零连接待机自动进入零唤醒深睡。
-          </div>
+          {!isMac && (
+            <div class="row" style={{ gap: '8px' }}>
+              <span style={{ fontSize: '12px' }}>FFmpeg 路径：</span>
+              <input
+                id="ffmpegPathInput"
+                type="text"
+                placeholder="ffmpeg（留空自动查找）"
+                style={{ width: '220px', minWidth: '140px', flex: 1 }}
+                value={draft.ffmpegPath}
+                onInput={(e) => patchDraft({ ffmpegPath: (e.currentTarget as HTMLInputElement).value })}
+              />
+              {caps.ffmpeg_resolved_path && (
+                <span style={{ color: 'var(--muted)', fontSize: '11px' }}>
+                  当前：<code>{String(caps.ffmpeg_resolved_path)}</code>
+                </span>
+              )}
+            </div>
+          )}
         </div>
+      </details>
+
+      {/* Single unified Save / Discard footer for GlobalConfigCard */}
+      <div class="sku-actions" style={{ marginTop: '12px' }}>
+        <span class="sku-preview">
+          {dirty ? '有未保存的全局配置修改' : '上方开关与下拉即时生效，数值与路径修改点右侧按钮统一保存'}
+        </span>
+        <span class="row">
+          <button
+            type="button"
+            id="btnSaveGlobalConfig"
+            class={`primary${dirty ? ' pulse' : ''}`}
+            onClick={() => void saveAllGlobalConfig()}
+          >
+            保存全局配置
+          </button>
+          <button type="button" id="btnDiscardGlobalConfig" disabled={!dirty} onClick={reset}>
+            放弃修改
+          </button>
+        </span>
       </div>
     </div>
   );

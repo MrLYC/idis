@@ -213,7 +213,11 @@ export function DiagnosticsCard({ state, autoRunTrigger = 0, onSettingsApplied }
     const beforeStatus = report?.overall_status || 'warn';
     setApplyingCat(rec.category);
     try {
-      const r = await apiPost('/api/admin/settings', rec.settings_patch);
+      const r = await apiPost('/api/admin/settings', {
+        ...rec.settings_patch,
+        tuning_action: 'apply',
+        tuning_category: rec.category,
+      });
       if (!r.ok) {
         showToast(r.data.error || '应用建议配置失败', 'err');
         return;
@@ -242,7 +246,11 @@ export function DiagnosticsCard({ state, autoRunTrigger = 0, onSettingsApplied }
     if (!lastApplied || Object.keys(lastApplied.undoPatch).length === 0) return;
     setUndoing(true);
     try {
-      const r = await apiPost('/api/admin/settings', lastApplied.undoPatch);
+      const r = await apiPost('/api/admin/settings', {
+        ...lastApplied.undoPatch,
+        tuning_action: 'undo',
+        tuning_category: lastApplied.category,
+      });
       if (!r.ok) {
         showToast(r.data.error || '撤销上次调优失败', 'err');
         return;

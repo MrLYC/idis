@@ -188,6 +188,8 @@ const DIAG_TUNING_CATEGORIES: [&str; 5] = [
     "other",
 ];
 static DIAG_TUNING_TOTAL: [AtomicU64; 5] = [ZERO_U64; 5];
+static DIAG_TUNING_APPLIED_TOTAL: [AtomicU64; 5] = [ZERO_U64; 5];
+static DIAG_TUNING_UNDONE_TOTAL: [AtomicU64; 5] = [ZERO_U64; 5];
 
 /// Increment process-lifetime monotonic sent-frame counter (`channel`: `"ipad"` or `"web"`).
 #[inline]
@@ -258,6 +260,23 @@ pub fn record_diagnostics_report(report: &crate::diagnostics::DiagnosticReport) 
             .position(|&cat| cat == rec.category.as_str())
             .unwrap_or(DIAG_TUNING_CATEGORIES.len() - 1);
         DIAG_TUNING_TOTAL[pos].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Record whether the user applied or reverted (undid) a self-check tuning recommendation.
+pub fn inc_diagnostics_tuning_action(category: &str, action: &str) {
+    let pos = DIAG_TUNING_CATEGORIES
+        .iter()
+        .position(|&cat| cat == category)
+        .unwrap_or(DIAG_TUNING_CATEGORIES.len() - 1);
+    match action {
+        "apply" => {
+            DIAG_TUNING_APPLIED_TOTAL[pos].fetch_add(1, Ordering::Relaxed);
+        }
+        "undo" => {
+            DIAG_TUNING_UNDONE_TOTAL[pos].fetch_add(1, Ordering::Relaxed);
+        }
+        _ => {}
     }
 }
 
@@ -672,6 +691,24 @@ pub fn render_prometheus(snap: &MetricsRuntimeSnapshot) -> String {
         );
     }
 
+    let _ = writeln!(
+        out,
+        "# HELP idis_diagnostics_tuning_actions_total Process-lifetime user apply/undo actions on self-check tuning recommendations."
+    );
+    let _ = writeln!(out, "# TYPE idis_diagnostics_tuning_actions_total counter");
+    for (idx, cat) in DIAG_TUNING_CATEGORIES.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "idis_diagnostics_tuning_actions_total{{category=\"{cat}\",action=\"apply\"}} {}",
+            DIAG_TUNING_APPLIED_TOTAL[idx].load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "idis_diagnostics_tuning_actions_total{{category=\"{cat}\",action=\"undo\"}} {}",
+            DIAG_TUNING_UNDONE_TOTAL[idx].load(Ordering::Relaxed)
+        );
+    }
+
     // 5. Lock-free Histograms (tail latency, frame interval jank, frame size & RunLoop responsiveness)
     let _ = writeln!(
         out,
@@ -760,6 +797,9 @@ mod tests {
         inc_mux_cache_miss();
         inc_browser_fault("tab_crash");
         inc_browser_fault("unknown_noise_from_untrusted_client");
+        inc_diagnostics_tuning_action("network_congestion", "apply");
+        inc_diagnostics_tuning_action("network_congestion", "undo");
+        inc_diagnostics_tuning_action("untrusted_cat", "invalid_act");
         observe_ack_rtt_ms(14.0);
         observe_frame_interval("ipad", Duration::from_millis(16));
         observe_frame_interval("ipad", Duration::from_secs(5)); // idle gap skipped
@@ -788,6 +828,10 @@ mod tests {
         assert!(body.contains("# TYPE idis_diagnostics_runs_total counter\n"));
         assert!(body.contains("# TYPE idis_diagnostics_root_causes_total counter\n"));
         assert!(body.contains("# TYPE idis_diagnostics_tuning_recommendations_total counter\n"));
+        assert!(body.contains("# TYPE idis_diagnostics_tuning_actions_total counter\n"));
+        assert!(body.contains("idis_diagnostics_tuning_actions_total{category=\"network_congestion\",action=\"apply\"} "));
+        assert!(body.contains("idis_diagnostics_tuning_actions_total{category=\"network_congestion\",action=\"undo\"} "));
+        assert!(!body.contains("untrusted_cat") && !body.contains("invalid_act"));
         // Guard parity between DIAG_NODE_IDS and diagnostics::GRAPH_NODES
         assert_eq!(DIAG_NODE_IDS.len(), crate::diagnostics::GRAPH_NODES.len());
         for spec in crate::diagnostics::GRAPH_NODES {

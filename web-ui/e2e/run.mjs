@@ -854,7 +854,9 @@ async function main() {
         (r) =>
           r.path === '/api/admin/settings' &&
           r.body.web_bitrate_mbps === 8 &&
-          r.body.web_max_pixel_edge === 1600
+          r.body.web_max_pixel_edge === 1600 &&
+          r.body.tuning_action === 'apply' &&
+          r.body.tuning_category === 'browser_decode_pressure'
       ),
       'clicking #btnApplyTuning-browser_decode_pressure must POST recommended settings_patch to /api/admin/settings'
     );
@@ -867,7 +869,9 @@ async function main() {
       srv.requests.some(
         (r) =>
           r.path === '/api/admin/settings' &&
-          r.body.web_max_pixel_edge === 1920
+          r.body.web_max_pixel_edge === 1920 &&
+          r.body.tuning_action === 'undo' &&
+          r.body.tuning_category === 'browser_decode_pressure'
       ),
       'clicking #btnUndoTuning must restore prior web_max_pixel_edge=1920 via /api/admin/settings'
     );

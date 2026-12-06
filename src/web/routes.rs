@@ -190,6 +190,10 @@ struct UpdateSettingsReq {
     gestures: Option<EdgeGesturesConfig>,
     screenshot_dir: Option<String>,
     ffmpeg_path: Option<String>,
+    #[serde(default)]
+    tuning_action: Option<String>,
+    #[serde(default)]
+    tuning_category: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2430,6 +2434,10 @@ fn handle_admin_settings(
         }
         state.set_view_token(Some(trimmed));
         info!("[web {peer}] Admin updated web extended-screen viewer passcode");
+    }
+    if let Some(action) = payload.tuning_action.as_deref() {
+        let cat = payload.tuning_category.as_deref().unwrap_or("other");
+        crate::metrics::inc_diagnostics_tuning_action(cat, action);
     }
     let active_view_token = state.view_token.lock().unwrap().clone();
     let viewer_addr = state.viewer_addr();

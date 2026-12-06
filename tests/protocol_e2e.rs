@@ -10157,6 +10157,20 @@ fn prometheus_metrics_endpoint_admin_only_and_histograms_e2e() {
         r#"{"symptom":"lag_stutter"}"#,
     );
     assert_eq!(diag_code, 200);
+    let (apply_code, _, _) = http_post(
+        admin_addr,
+        "/api/admin/settings",
+        Some(&cookie),
+        r#"{"web_bitrate_mbps":6,"web_max_pixel_edge":1600,"tuning_action":"apply","tuning_category":"browser_decode_pressure"}"#,
+    );
+    assert_eq!(apply_code, 200);
+    let (undo_code, _, _) = http_post(
+        admin_addr,
+        "/api/admin/settings",
+        Some(&cookie),
+        r#"{"web_bitrate_mbps":16,"web_max_pixel_edge":0,"tuning_action":"undo","tuning_category":"browser_decode_pressure"}"#,
+    );
+    assert_eq!(undo_code, 200);
 
     let (mcode, mhead, mbody) = http_get(admin_addr, "/metrics", Some(&cookie));
     assert_eq!(mcode, 200, "Admin /metrics must return 200");
@@ -10203,6 +10217,20 @@ fn prometheus_metrics_endpoint_admin_only_and_histograms_e2e() {
             "idis_diagnostics_tuning_recommendations_total{category=\"browser_decode_pressure\"} "
         ) >= 1,
         "expected >=1 diagnostics tuning category counter for browser_decode_pressure:\n{mbody}"
+    );
+    assert!(
+        parse_metric(
+            &mbody,
+            "idis_diagnostics_tuning_actions_total{category=\"browser_decode_pressure\",action=\"apply\"} "
+        ) >= 1,
+        "expected >=1 tuning apply action counter:\n{mbody}"
+    );
+    assert!(
+        parse_metric(
+            &mbody,
+            "idis_diagnostics_tuning_actions_total{category=\"browser_decode_pressure\",action=\"undo\"} "
+        ) >= 1,
+        "expected >=1 tuning undo action counter:\n{mbody}"
     );
 
     // 4) Disconnect USB iPad and prove process-lifetime counters stay strictly monotonic (never reset to 0!)

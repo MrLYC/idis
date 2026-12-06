@@ -140,6 +140,127 @@ static HIST_MAIN_RUNLOOP_TICK_MS: AtomicHistogram<8> = AtomicHistogram::new(
     1000.0,
 );
 
+static FRAMES_SENT_IPAD_TOTAL: AtomicU64 = AtomicU64::new(0);
+static FRAMES_SENT_WEB_TOTAL: AtomicU64 = AtomicU64::new(0);
+static FRAMES_DROPPED_IPAD_TOTAL: AtomicU64 = AtomicU64::new(0);
+static MUX_CACHE_HITS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static MUX_CACHE_MISSES_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+const BROWSER_FAULT_KINDS: [&str; 8] = [
+    "mse_error",
+    "mse_stall",
+    "quota_exceeded",
+    "tab_crash",
+    "pip_black_frame",
+    "ws_drop",
+    "js_error",
+    "other",
+];
+#[allow(clippy::declare_interior_mutable_const)]
+const ZERO_U64: AtomicU64 = AtomicU64::new(0);
+static BROWSER_FAULTS_TOTAL: [AtomicU64; 8] = [ZERO_U64; 8];
+
+const DIAG_OVERALL_STATUSES: [&str; 4] = ["ok", "info", "warn", "error"];
+static DIAG_RUNS_TOTAL: [AtomicU64; 4] = [ZERO_U64; 4];
+
+const DIAG_NODE_IDS: [&str; 13] = [
+    "permissions",
+    "config_lifecycle",
+    "auth_lock",
+    "virtual_display",
+    "window_share",
+    "capture_macos",
+    "capture_ffmpeg",
+    "usb_transport",
+    "wifi_transport",
+    "web_stream",
+    "p2p_relay",
+    "browser_player",
+    "input_gestures",
+];
+static DIAG_ROOT_CAUSES_TOTAL: [AtomicU64; 13] = [ZERO_U64; 13];
+
+const DIAG_TUNING_CATEGORIES: [&str; 5] = [
+    "resolution_mismatch",
+    "client_decode_slow",
+    "network_congestion",
+    "browser_decode_pressure",
+    "other",
+];
+static DIAG_TUNING_TOTAL: [AtomicU64; 5] = [ZERO_U64; 5];
+
+/// Increment process-lifetime monotonic sent-frame counter (`channel`: `"ipad"` or `"web"`).
+#[inline]
+pub fn inc_frames_sent(channel: &str) {
+    if channel == "web" {
+        FRAMES_SENT_WEB_TOTAL.fetch_add(1, Ordering::Relaxed);
+    } else {
+        FRAMES_SENT_IPAD_TOTAL.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Increment process-lifetime monotonic dropped-frame counter (`channel`: `"ipad"`).
+#[inline]
+pub fn inc_frames_dropped(channel: &str, count: u64) {
+    if count == 0 {
+        return;
+    }
+    if channel != "web" {
+        FRAMES_DROPPED_IPAD_TOTAL.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+/// Increment process-lifetime monotonic shared-fMP4 mux cache hit counter.
+#[inline]
+pub fn inc_mux_cache_hit() {
+    MUX_CACHE_HITS_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment process-lifetime monotonic shared-fMP4 mux cache miss counter.
+#[inline]
+pub fn inc_mux_cache_miss() {
+    MUX_CACHE_MISSES_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Increment process-lifetime monotonic browser fault counter using bounded static labels.
+pub fn inc_browser_fault(raw_event: &str) {
+    let idx = match raw_event {
+        "mse_error" | "sb_error" | "video_error" => 0,
+        "mse_stall" => 1,
+        "quota_exceeded" => 2,
+        "tab_crash" => 3,
+        "pip_black_frame" => 4,
+        "ws_drop" | "ws_error" | "ws_close_unexpected" => 5,
+        "js_error" | "unhandledrejection" => 6,
+        _ => 7,
+    };
+    BROWSER_FAULTS_TOTAL[idx].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Record self-check outcome, root-cause subsystem modules, and quantitative tuning categories.
+pub fn record_diagnostics_report(report: &crate::diagnostics::DiagnosticReport) {
+    let overall_idx = match report.overall_status {
+        crate::diagnostics::Severity::Ok => 0,
+        crate::diagnostics::Severity::Info => 1,
+        crate::diagnostics::Severity::Warn => 2,
+        crate::diagnostics::Severity::Error => 3,
+    };
+    DIAG_RUNS_TOTAL[overall_idx].fetch_add(1, Ordering::Relaxed);
+
+    for rc in &report.root_cause_ids {
+        if let Some(pos) = DIAG_NODE_IDS.iter().position(|&id| id == rc.as_str()) {
+            DIAG_ROOT_CAUSES_TOTAL[pos].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    for rec in &report.recommended_tuning {
+        let pos = DIAG_TUNING_CATEGORIES
+            .iter()
+            .position(|&cat| cat == rec.category.as_str())
+            .unwrap_or(DIAG_TUNING_CATEGORIES.len() - 1);
+        DIAG_TUNING_TOTAL[pos].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Observe a single iPad frame-to-ACK RTT sample (milliseconds).
 #[inline]
 pub fn observe_ack_rtt_ms(rtt_ms: f64) {
@@ -270,15 +391,11 @@ pub struct MetricsRuntimeSnapshot {
     pub low_power: bool,
     pub capture_error_active: bool,
     pub has_crash_record: bool,
-    pub frames_sent_total: u64,
-    pub frames_dropped_total: u64,
     pub min_actual_fps: Option<f32>,
     pub max_rtt_ms: Option<u32>,
     pub max_in_flight: u32,
     pub max_abr_tier: u32,
     pub p2p_fallback_viewers: usize,
-    pub mux_cache_hits: u64,
-    pub mux_cache_misses: u64,
     pub input_dropped_no_permission: u64,
     pub input_dropped_view_only: u64,
     pub input_decode_errors: u64,
@@ -372,23 +489,32 @@ pub fn render_prometheus(snap: &MetricsRuntimeSnapshot) -> String {
         u8::from(snap.has_crash_record)
     );
 
-    // 3. Stream quality counters & gauges
+    // 3. Stream quality counters (strictly process-lifetime monotonic) & gauges
     let _ = writeln!(
         out,
-        "# HELP idis_frames_sent_total Total frames sent across active iPad sessions."
+        "# HELP idis_frames_sent_total Process-lifetime monotonic total frames sent by channel."
     );
     let _ = writeln!(out, "# TYPE idis_frames_sent_total counter");
-    let _ = writeln!(out, "idis_frames_sent_total {}", snap.frames_sent_total);
+    let _ = writeln!(
+        out,
+        "idis_frames_sent_total{{channel=\"ipad\"}} {}",
+        FRAMES_SENT_IPAD_TOTAL.load(Ordering::Relaxed)
+    );
+    let _ = writeln!(
+        out,
+        "idis_frames_sent_total{{channel=\"web\"}} {}",
+        FRAMES_SENT_WEB_TOTAL.load(Ordering::Relaxed)
+    );
 
     let _ = writeln!(
         out,
-        "# HELP idis_frames_dropped_total Total frames dropped across active iPad sessions."
+        "# HELP idis_frames_dropped_total Process-lifetime monotonic total frames dropped by channel."
     );
     let _ = writeln!(out, "# TYPE idis_frames_dropped_total counter");
     let _ = writeln!(
         out,
-        "idis_frames_dropped_total {}",
-        snap.frames_dropped_total
+        "idis_frames_dropped_total{{channel=\"ipad\"}} {}",
+        FRAMES_DROPPED_IPAD_TOTAL.load(Ordering::Relaxed)
     );
 
     let _ = writeln!(
@@ -433,17 +559,25 @@ pub fn render_prometheus(snap: &MetricsRuntimeSnapshot) -> String {
 
     let _ = writeln!(
         out,
-        "# HELP idis_mux_cache_hits_total Shared fMP4 mux cache hits."
+        "# HELP idis_mux_cache_hits_total Process-lifetime monotonic shared fMP4 mux cache hits."
     );
     let _ = writeln!(out, "# TYPE idis_mux_cache_hits_total counter");
-    let _ = writeln!(out, "idis_mux_cache_hits_total {}", snap.mux_cache_hits);
+    let _ = writeln!(
+        out,
+        "idis_mux_cache_hits_total {}",
+        MUX_CACHE_HITS_TOTAL.load(Ordering::Relaxed)
+    );
 
     let _ = writeln!(
         out,
-        "# HELP idis_mux_cache_misses_total Shared fMP4 mux cache misses."
+        "# HELP idis_mux_cache_misses_total Process-lifetime monotonic shared fMP4 mux cache misses."
     );
     let _ = writeln!(out, "# TYPE idis_mux_cache_misses_total counter");
-    let _ = writeln!(out, "idis_mux_cache_misses_total {}", snap.mux_cache_misses);
+    let _ = writeln!(
+        out,
+        "idis_mux_cache_misses_total {}",
+        MUX_CACHE_MISSES_TOTAL.load(Ordering::Relaxed)
+    );
 
     let _ = writeln!(
         out,
@@ -482,6 +616,61 @@ pub fn render_prometheus(snap: &MetricsRuntimeSnapshot) -> String {
         "idis_browser_fault_events_recent {}",
         snap.browser_fault_events
     );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_browser_faults_total Process-lifetime monotonic browser faults by kind."
+    );
+    let _ = writeln!(out, "# TYPE idis_browser_faults_total counter");
+    for (idx, kind) in BROWSER_FAULT_KINDS.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "idis_browser_faults_total{{kind=\"{kind}\"}} {}",
+            BROWSER_FAULTS_TOTAL[idx].load(Ordering::Relaxed)
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_diagnostics_runs_total Process-lifetime self-check runs by overall status."
+    );
+    let _ = writeln!(out, "# TYPE idis_diagnostics_runs_total counter");
+    for (idx, overall) in DIAG_OVERALL_STATUSES.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "idis_diagnostics_runs_total{{overall=\"{overall}\"}} {}",
+            DIAG_RUNS_TOTAL[idx].load(Ordering::Relaxed)
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_diagnostics_root_causes_total Process-lifetime self-check root-cause hits by subsystem node."
+    );
+    let _ = writeln!(out, "# TYPE idis_diagnostics_root_causes_total counter");
+    for (idx, node) in DIAG_NODE_IDS.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "idis_diagnostics_root_causes_total{{node=\"{node}\"}} {}",
+            DIAG_ROOT_CAUSES_TOTAL[idx].load(Ordering::Relaxed)
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_diagnostics_tuning_recommendations_total Process-lifetime quantitative tuning recommendations by category."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE idis_diagnostics_tuning_recommendations_total counter"
+    );
+    for (idx, cat) in DIAG_TUNING_CATEGORIES.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "idis_diagnostics_tuning_recommendations_total{{category=\"{cat}\"}} {}",
+            DIAG_TUNING_TOTAL[idx].load(Ordering::Relaxed)
+        );
+    }
 
     // 5. Lock-free Histograms (tail latency, frame interval jank, frame size & RunLoop responsiveness)
     let _ = writeln!(
@@ -564,6 +753,13 @@ mod tests {
 
     #[test]
     fn prometheus_exposition_renders_valid_help_type_and_cumulative_buckets() {
+        inc_frames_sent("ipad");
+        inc_frames_sent("web");
+        inc_frames_dropped("ipad", 2);
+        inc_mux_cache_hit();
+        inc_mux_cache_miss();
+        inc_browser_fault("tab_crash");
+        inc_browser_fault("unknown_noise_from_untrusted_client");
         observe_ack_rtt_ms(14.0);
         observe_frame_interval("ipad", Duration::from_millis(16));
         observe_frame_interval("ipad", Duration::from_secs(5)); // idle gap skipped
@@ -576,8 +772,6 @@ mod tests {
             ipad_sessions_usb: 1,
             web_viewers: 2,
             virtual_displays: 1,
-            frames_sent_total: 100,
-            frames_dropped_total: 2,
             min_actual_fps: Some(59.5),
             max_rtt_ms: Some(14),
             process: sample_process_resources(),
@@ -585,6 +779,24 @@ mod tests {
         };
         let body = render_prometheus(&snap);
         assert!(body.contains("# TYPE idis_uptime_seconds gauge\nidis_uptime_seconds 42\n"));
+        assert!(body.contains("idis_frames_sent_total{channel=\"ipad\"} "));
+        assert!(body.contains("idis_frames_sent_total{channel=\"web\"} "));
+        assert!(body.contains("idis_frames_dropped_total{channel=\"ipad\"} "));
+        assert!(body.contains("idis_browser_faults_total{kind=\"tab_crash\"} "));
+        assert!(body.contains("idis_browser_faults_total{kind=\"other\"} "));
+        assert!(!body.contains("unknown_noise_from_untrusted_client"));
+        assert!(body.contains("# TYPE idis_diagnostics_runs_total counter\n"));
+        assert!(body.contains("# TYPE idis_diagnostics_root_causes_total counter\n"));
+        assert!(body.contains("# TYPE idis_diagnostics_tuning_recommendations_total counter\n"));
+        // Guard parity between DIAG_NODE_IDS and diagnostics::GRAPH_NODES
+        assert_eq!(DIAG_NODE_IDS.len(), crate::diagnostics::GRAPH_NODES.len());
+        for spec in crate::diagnostics::GRAPH_NODES {
+            assert!(
+                DIAG_NODE_IDS.contains(&spec.id),
+                "metrics DIAG_NODE_IDS missing graph node {}",
+                spec.id
+            );
+        }
         assert!(body.contains("# TYPE idis_frame_ack_rtt_ms histogram\n"));
         assert!(body.contains("idis_frame_ack_rtt_ms_bucket{le=\"+Inf\"} "));
         assert!(body.contains("idis_frame_interval_ms_bucket{channel=\"ipad\",le=\"18\"} "));

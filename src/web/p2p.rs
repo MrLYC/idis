@@ -148,6 +148,7 @@ impl SharedWebMuxer {
             .find(|p| p.source == source && p.source_epoch == source_epoch && p.seq == frame_seq)
         {
             self.hits.fetch_add(1, Ordering::Relaxed);
+            crate::metrics::inc_mux_cache_hit();
             return Some(hit.clone());
         }
         // Strictly reject frames from an older source_epoch so late pre-switch/pre-lock frames
@@ -217,6 +218,7 @@ impl SharedWebMuxer {
         }
         g.recent_packets.push_back(pkt.clone());
         self.misses.fetch_add(1, Ordering::Relaxed);
+        crate::metrics::inc_mux_cache_miss();
         Some(pkt)
     }
 
@@ -282,6 +284,7 @@ impl SharedWebMuxer {
         g.last_idr_packet = Some(pkt.clone());
         g.recent_packets.push_back(pkt.clone());
         self.misses.fetch_add(1, Ordering::Relaxed);
+        crate::metrics::inc_mux_cache_miss();
         Some(pkt)
     }
 

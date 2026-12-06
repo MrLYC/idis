@@ -178,6 +178,7 @@ impl FlowControl {
         }
         if count_drop {
             self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+            crate::metrics::inc_frames_dropped("ipad", 1);
         }
         false
     }
@@ -236,6 +237,7 @@ impl FlowControl {
     pub fn record_drops(&self, n: u64) {
         if n > 0 {
             self.dropped_frames.fetch_add(n, Ordering::Relaxed);
+            crate::metrics::inc_frames_dropped("ipad", n);
         }
     }
 

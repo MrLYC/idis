@@ -1015,6 +1015,7 @@ impl SessionRegistry {
                         crate::metrics::observe_frame_interval("ipad", now_sent.saturating_duration_since(prev));
                     }
                     last_sent_frame_at = Some(now_sent);
+                    crate::metrics::inc_frames_sent("ipad");
                     crate::metrics::observe_frame_bytes(frame.is_keyframe, frame_len);
                     crate::metrics::observe_frame_write_duration("ipad", send_elapsed);
                     abr_win_sent += 1;

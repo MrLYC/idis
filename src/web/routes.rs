@@ -726,6 +726,7 @@ pub(super) fn handle_connection(
                 // sanitized in-memory trace ring (`browser_fault`) so self-check catches them even
                 // without `--debug`. Routine viewer telemetry still uses `"log"` category only.
                 if is_critical_fault {
+                    crate::metrics::inc_browser_fault(&ev_name);
                     crate::debug_trace::record("browser_fault", &ev_name, clean_payload);
                 } else if is_admin {
                     crate::debug_trace::record(
@@ -2520,7 +2521,6 @@ fn handle_admin_metrics(stream: &mut WebStream, state: &WebState) -> Result<()> 
     let web_viewers = state.registry.list_web_viewers();
     let vds = state.registry.list_standalone_virtual_displays();
     let input_stats = state.registry.input_stats();
-    let (mux_hits, mux_misses) = state.mux_cache.stats();
     let p2p_fallback_viewers = web_viewers
         .iter()
         .filter(|v| !v.is_admin_pip && state.p2p.viewer_snapshot(v.id).p2p_fallback_count > 0)
@@ -2570,15 +2570,11 @@ fn handle_admin_metrics(stream: &mut WebStream, state: &WebState) -> Result<()> 
         low_power: state.registry.is_low_power(),
         capture_error_active: state.registry.last_capture_error().is_some(),
         has_crash_record,
-        frames_sent_total: authorized.iter().map(|s| s.frames_sent).sum(),
-        frames_dropped_total: authorized.iter().map(|s| s.dropped_frames).sum(),
         min_actual_fps,
         max_rtt_ms,
         max_in_flight,
         max_abr_tier,
         p2p_fallback_viewers,
-        mux_cache_hits: mux_hits,
-        mux_cache_misses: mux_misses,
         input_dropped_no_permission: input_stats.dropped_no_permission,
         input_dropped_view_only: input_stats.dropped_view_only,
         input_decode_errors: input_stats.decode_errors,
@@ -2732,6 +2728,7 @@ fn handle_admin_diagnostics_analyze(
         .map(crate::diagnostics::DiagnosticSymptom::from_str_loose)
         .unwrap_or_default();
     let report = build_diagnostic_report(state, symptom, &req.client_events);
+    crate::metrics::record_diagnostics_report(&report);
     send_json(stream, "200 OK", &[], &report)
 }
 

@@ -1171,6 +1171,7 @@ pub(super) fn handle_ws_stream(
                         crate::metrics::observe_frame_interval("web", now_sent.saturating_duration_since(prev));
                     }
                     last_sent_media_at = Some(now_sent);
+                    crate::metrics::inc_frames_sent("web");
                     crate::metrics::observe_frame_bytes(chunk.is_keyframe, chunk.media_segment.len());
                     crate::metrics::observe_frame_write_duration("web", send_t0.elapsed());
                     first_frame_sent = true;
@@ -1309,6 +1310,7 @@ pub(super) fn handle_ws_stream(
                         crate::metrics::observe_frame_interval("web", now_sent.saturating_duration_since(prev));
                     }
                     last_sent_media_at = Some(now_sent);
+                    crate::metrics::inc_frames_sent("web");
                     crate::metrics::observe_frame_bytes(pkt.is_keyframe, frame.annex_b.len());
                     crate::metrics::observe_frame_write_duration("web", write_elapsed);
                     first_frame_sent = true;

@@ -10007,11 +10007,17 @@ fn prometheus_metrics_endpoint_admin_only_and_histograms_e2e() {
         (status, head.to_string(), body_out.to_string())
     }
 
-    fn http_post(addr: SocketAddr, path: &str, body: &str) -> (u16, String, String) {
+    fn http_post(
+        addr: SocketAddr,
+        path: &str,
+        cookie: Option<&str>,
+        body: &str,
+    ) -> (u16, String, String) {
         let mut s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let ck = cookie.map(|c| format!("Cookie: {c}\r\n")).unwrap_or_default();
         let req = format!(
-            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{ck}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         s.write_all(req.as_bytes()).unwrap();
@@ -10122,8 +10128,8 @@ fn prometheus_metrics_endpoint_admin_only_and_histograms_e2e() {
     }
     thread::sleep(Duration::from_millis(40));
 
-    // 3) Login as Admin and scrape GET /metrics
-    let (lcode, lhead, _) = http_post(admin_addr, "/api/admin/login", r#"{"token":"metricpass9"}"#);
+    // 3) Login as Admin, report a browser fault + run self-check, then scrape GET /metrics
+    let (lcode, lhead, _) = http_post(admin_addr, "/api/admin/login", None, r#"{"token":"metricpass9"}"#);
     assert_eq!(lcode, 200);
     let cookie = lhead
         .lines()
@@ -10136,6 +10142,21 @@ fn prometheus_metrics_endpoint_admin_only_and_histograms_e2e() {
             }
         })
         .expect("admin cookie");
+
+    let (ev_code, _, _) = http_post(
+        admin_addr,
+        "/api/debug/event",
+        Some(&cookie),
+        r#"{"event":"tab_crash","data":{"page":"viewer"}}"#,
+    );
+    assert_eq!(ev_code, 200);
+    let (diag_code, _, _) = http_post(
+        admin_addr,
+        "/api/admin/diagnostics/analyze",
+        Some(&cookie),
+        r#"{"symptom":"lag_stutter"}"#,
+    );
+    assert_eq!(diag_code, 200);
 
     let (mcode, mhead, mbody) = http_get(admin_addr, "/metrics", Some(&cookie));
     assert_eq!(mcode, 200, "Admin /metrics must return 200");
@@ -10150,26 +10171,64 @@ fn prometheus_metrics_endpoint_admin_only_and_histograms_e2e() {
     assert!(mbody.contains("# TYPE idis_frame_write_duration_ms histogram\n"));
     assert!(mbody.contains("# TYPE idis_main_runloop_tick_ms histogram\n"));
 
-    let parse_metric = |prefix: &str| -> u64 {
-        mbody
+    let parse_metric = |body: &str, prefix: &str| -> u64 {
+        body
             .lines()
             .find_map(|l| l.strip_prefix(prefix).and_then(|v| v.trim().parse::<u64>().ok()))
             .unwrap_or(0)
     };
-    assert!(parse_metric("idis_frame_ack_rtt_ms_count ") >= 2, "expected >=2 RTT samples:\n{mbody}");
-    assert!(parse_metric("idis_frame_bytes_count{kind=\"idr\"} ") >= 2, "expected >=2 IDR byte samples:\n{mbody}");
+    let sent_before = parse_metric(&mbody, "idis_frames_sent_total{channel=\"ipad\"} ");
+    assert!(sent_before >= 2, "expected >=2 process-monotonic iPad sent frames:\n{mbody}");
+    assert!(parse_metric(&mbody, "idis_frame_ack_rtt_ms_count ") >= 2, "expected >=2 RTT samples:\n{mbody}");
+    assert!(parse_metric(&mbody, "idis_frame_bytes_count{kind=\"idr\"} ") >= 2, "expected >=2 IDR byte samples:\n{mbody}");
     assert!(
-        parse_metric("idis_frame_write_duration_ms_count{channel=\"ipad\"} ") >= 2,
+        parse_metric(&mbody, "idis_frame_write_duration_ms_count{channel=\"ipad\"} ") >= 2,
         "expected >=2 iPad write latency samples:\n{mbody}"
     );
     assert!(
-        parse_metric("idis_frame_interval_ms_count{channel=\"ipad\"} ") >= 1,
+        parse_metric(&mbody, "idis_frame_interval_ms_count{channel=\"ipad\"} ") >= 1,
         "expected >=1 iPad frame interval sample:\n{mbody}"
     );
+    assert!(
+        parse_metric(&mbody, "idis_browser_faults_total{kind=\"tab_crash\"} ") >= 1,
+        "expected >=1 browser tab_crash counter:\n{mbody}"
+    );
+    assert!(
+        parse_metric(&mbody, "idis_diagnostics_root_causes_total{node=\"browser_player\"} ") >= 1,
+        "expected >=1 diagnostics root_cause counter for browser_player:\n{mbody}"
+    );
+    assert!(
+        parse_metric(
+            &mbody,
+            "idis_diagnostics_tuning_recommendations_total{category=\"browser_decode_pressure\"} "
+        ) >= 1,
+        "expected >=1 diagnostics tuning category counter for browser_decode_pressure:\n{mbody}"
+    );
 
+    // 4) Disconnect USB iPad and prove process-lifetime counters stay strictly monotonic (never reset to 0!)
     drop(client_sock);
+    let _ = srv_thread.join();
+    let mut disconnected_body = String::new();
+    for _ in 0..30 {
+        let (c2, _, b2) = http_get(admin_addr, "/metrics", Some(&cookie));
+        assert_eq!(c2, 200);
+        if b2.contains("idis_ipad_sessions{transport=\"usb\"} 0\n") {
+            disconnected_body = b2;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        disconnected_body.contains("idis_ipad_sessions{transport=\"usb\"} 0\n"),
+        "expected usb session gauge to drop to 0 after disconnect"
+    );
+    let sent_after = parse_metric(&disconnected_body, "idis_frames_sent_total{channel=\"ipad\"} ");
+    assert!(
+        sent_after >= sent_before,
+        "idis_frames_sent_total must remain strictly monotonic after disconnect ({sent_after} < {sent_before})"
+    );
+
     stop.store(true, Ordering::SeqCst);
     reg.close_all();
     web.stop();
-    let _ = srv_thread.join();
 }

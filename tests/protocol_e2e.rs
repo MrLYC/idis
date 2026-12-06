@@ -10052,7 +10052,8 @@ fn prometheus_metrics_endpoint_admin_only_and_histograms_e2e() {
     )
     .unwrap();
     let admin_addr = web.addr;
-    let viewer_addr = web.viewer_addr().expect("viewer listener must be active");
+    let viewer_port = web.viewer_addr().expect("viewer listener must be active").port();
+    let viewer_addr = SocketAddr::from(([127, 0, 0, 1], viewer_port));
 
     // 1) Unauthenticated Admin /metrics -> 401; Viewer port /metrics -> 404 (strict isolation!)
     let (unauth_code, _, _) = http_get(admin_addr, "/metrics", None);

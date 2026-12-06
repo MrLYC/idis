@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 
 fn base_config() -> AppConfig {
     AppConfig {
+        command: None,
         mode: CaptureMode::Extend,
         quality: None,
         fps: 30,
@@ -110,7 +111,6 @@ fn base_config() -> AppConfig {
         no_web_require_approval: false,
         qr: false,
         debug: false,
-        debug_log: None,
         mock: true,
         install_service: false,
         uninstall_service: false,

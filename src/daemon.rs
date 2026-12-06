@@ -1,0 +1,1625 @@
+//! Cross-platform background service management (`idis daemon` / `idis deamon`).
+//!
+//! Supports:
+//! - macOS: user `launchd` LaunchAgent (`~/Library/LaunchAgents/<label>.plist`)
+//! - Linux: `systemd --user` (`~/.config/systemd/user/<name>.service` + optional `.socket`)
+//! - Windows: native Windows Service via `crate::platform::windows_service` / `sc.exe`
+
+use anyhow::{anyhow, Context, Result};
+use clap::{Args, Subcommand};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+pub const DEFAULT_MACOS_LABEL: &str = "com.idis.agent";
+pub const DEFAULT_LINUX_UNIT: &str = "idis";
+pub const DEFAULT_WINDOWS_SERVICE: &str = "idis";
+
+#[derive(Debug, Clone, Args)]
+pub struct DaemonArgs {
+    #[command(subcommand)]
+    pub action: DaemonAction,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum DaemonAction {
+    /// Register and load the OS background service (`launchd` / `systemd --user` / Windows Service)
+    #[command(alias = "register")]
+    Install(DaemonInstallArgs),
+    /// Stop and remove the registered OS background service
+    #[command(alias = "remove")]
+    Uninstall(DaemonTargetArgs),
+    /// Show registration and live runtime status of the background service
+    Status(DaemonTargetArgs),
+    /// Reload service definition and restart the background service
+    #[command(alias = "restart")]
+    Reload(DaemonTargetArgs),
+    /// Migrate an existing registered service to the current binary (strip deprecated flags, refresh env & restart)
+    Migrate(DaemonMigrateArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct DaemonTargetArgs {
+    /// Service label / unit name (macOS default: com.idis.agent; Linux default: idis)
+    #[arg(long)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct DaemonMigrateArgs {
+    /// Service label / unit name (macOS default: com.idis.agent; Linux default: idis)
+    #[arg(long)]
+    pub label: Option<String>,
+    /// Preview the migrated configuration and removed deprecated flags without modifying or restarting the service
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct DaemonInstallArgs {
+    /// Service label / unit name (macOS default: com.idis.agent; Linux default: idis)
+    #[arg(long)]
+    pub label: Option<String>,
+    /// Keep idis running continuously instead of on-demand socket activation (recommended for --tls-tailscale or --wifi)
+    #[arg(long)]
+    pub keep_alive: bool,
+    /// Print generated service configuration without writing files or calling OS service managers
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Extra arguments passed to `idis` when started by the service (e.g. `-- --web --web-bind 0.0.0.0:8787 --tls-tailscale`)
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub args: Vec<String>,
+}
+
+/// Default runtime arguments when `idis daemon install` is invoked without explicit args.
+pub fn default_daemon_args(keep_alive: bool) -> Vec<String> {
+    if keep_alive {
+        vec![
+            "--web".to_string(),
+            "--no-usb".to_string(),
+            "--idle-exit-secs".to_string(),
+            "0".to_string(),
+        ]
+    } else {
+        vec![
+            "--web".to_string(),
+            "--no-usb".to_string(),
+            "--idle-exit-secs".to_string(),
+            "300".to_string(),
+            "--port-idle-close-secs".to_string(),
+            "300".to_string(),
+        ]
+    }
+}
+
+/// Extract `--web-bind <HOST:PORT>` from daemon args (defaulting to `127.0.0.1:8787`).
+pub fn extract_web_bind(args: &[String]) -> (String, u16) {
+    let mut raw: Option<&str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--web-bind" {
+            if let Some(v) = args.get(i + 1) {
+                raw = Some(v.as_str());
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(v) = args[i].strip_prefix("--web-bind=") {
+            raw = Some(v);
+        }
+        i += 1;
+    }
+    if let Some(bind) = raw {
+        if let Some((host, port_s)) = bind.rsplit_once(':') {
+            let clean_host = host.trim_matches(|c| c == '[' || c == ']');
+            if let Ok(port) = port_s.parse::<u16>() {
+                if !clean_host.is_empty() && port > 0 {
+                    return (clean_host.to_string(), port);
+                }
+            }
+        }
+    }
+    ("127.0.0.1".to_string(), 8787)
+}
+
+/// Detect whether daemon args explicitly disable idle exit (`--idle-exit-secs 0`) or enable
+/// continuous services (`--wifi` / `--tls-tailscale`) where always-on mode is preferred.
+pub fn should_use_keep_alive(explicit_keep_alive: bool, args: &[String]) -> bool {
+    if explicit_keep_alive {
+        return true;
+    }
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--idle-exit-secs" {
+            if args.get(i + 1).map(String::as_str) == Some("0") {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if args[i] == "--idle-exit-secs=0" {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Render a macOS `launchd` LaunchAgent XML plist.
+pub fn render_macos_plist(
+    label: &str,
+    exe_path: &Path,
+    args: &[String],
+    keep_alive: bool,
+    log_dir: &Path,
+) -> String {
+    let (host, port) = extract_web_bind(args);
+    let sock_family = if host.contains(':') { "IPv6" } else { "IPv4" };
+    let mut prog_args = String::new();
+    prog_args.push_str(&format!(
+        "    <string>{}</string>\n",
+        xml_escape(&exe_path.display().to_string())
+    ));
+    for a in args {
+        prog_args.push_str(&format!("    <string>{}</string>\n", xml_escape(a)));
+    }
+    let out_log = log_dir.join(format!("{label}.out.log"));
+    let err_log = log_dir.join(format!("{label}.err.log"));
+
+    let sockets_block = if keep_alive {
+        String::new()
+    } else {
+        format!(
+            "  <key>Sockets</key>\n  <dict>\n    <key>web</key>\n    <dict>\n      <key>SockNodeName</key>\n      <string>{}</string>\n      <key>SockServiceName</key>\n      <string>{}</string>\n      <key>SockType</key>\n      <string>stream</string>\n      <key>SockFamily</key>\n      <string>{}</string>\n    </dict>\n  </dict>\n\n",
+            xml_escape(&host),
+            port,
+            sock_family
+        )
+    };
+    let bool_tag = if keep_alive { "<true/>" } else { "<false/>" };
+
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{label}</string>
+
+  <key>ProgramArguments</key>
+  <array>
+{prog_args}  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>TERM</key>
+    <string>xterm-256color</string>
+  </dict>
+
+{sockets_block}  <key>RunAtLoad</key>
+  {bool_tag}
+  <key>KeepAlive</key>
+  {bool_tag}
+  <key>ProcessType</key>
+  <string>Adaptive</string>
+  <key>StandardOutPath</key>
+  <string>{out_log}</string>
+  <key>StandardErrorPath</key>
+  <string>{err_log}</string>
+</dict>
+</plist>
+"#,
+        label = xml_escape(label),
+        out_log = xml_escape(&out_log.display().to_string()),
+        err_log = xml_escape(&err_log.display().to_string()),
+    )
+}
+
+fn systemd_quote_arg(arg: &str) -> String {
+    if arg.is_empty()
+        || arg
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$' | '%'))
+    {
+        let escaped = arg
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('%', "%%");
+        format!("\"{escaped}\"")
+    } else {
+        arg.to_string()
+    }
+}
+
+/// Render Linux `systemd --user` `.service` and optional `.socket` unit contents.
+pub fn render_linux_systemd_units(
+    unit_name: &str,
+    exe_path: &Path,
+    args: &[String],
+    keep_alive: bool,
+    display_env: Option<&str>,
+    xauthority_env: Option<&str>,
+    wayland_env: Option<&str>,
+) -> (String, Option<String>) {
+    let mut exec_parts = Vec::with_capacity(1 + args.len());
+    exec_parts.push(systemd_quote_arg(&exe_path.display().to_string()));
+    for a in args {
+        exec_parts.push(systemd_quote_arg(a));
+    }
+    let exec_line = exec_parts.join(" ");
+
+    let mut env_lines = String::new();
+    if let Some(d) = display_env.filter(|s| !s.trim().is_empty()) {
+        env_lines.push_str(&format!("Environment=DISPLAY={}\n", systemd_quote_arg(d)));
+    }
+    if let Some(x) = xauthority_env.filter(|s| !s.trim().is_empty()) {
+        env_lines.push_str(&format!(
+            "Environment=XAUTHORITY={}\n",
+            systemd_quote_arg(x)
+        ));
+    }
+    if let Some(w) = wayland_env.filter(|s| !s.trim().is_empty()) {
+        env_lines.push_str(&format!(
+            "Environment=WAYLAND_DISPLAY={}\n",
+            systemd_quote_arg(w)
+        ));
+    }
+
+    if keep_alive {
+        let service = format!(
+            "[Unit]\n\
+             Description=idis Web Extended Screen Host\n\
+             After=graphical-session.target network-online.target\n\
+             \n\
+             [Service]\n\
+             Type=simple\n\
+             {env_lines}\
+             ExecStart={exec_line}\n\
+             Restart=on-failure\n\
+             RestartSec=3\n\
+             KillSignal=SIGTERM\n\
+             TimeoutStopSec=10\n\
+             \n\
+             [Install]\n\
+             WantedBy=default.target\n"
+        );
+        (service, None)
+    } else {
+        let (host, port) = extract_web_bind(args);
+        let listen = if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        let service = format!(
+            "[Unit]\n\
+             Description=idis Web Extended Screen Host\n\
+             Requires={unit_name}.socket\n\
+             After={unit_name}.socket graphical-session.target network-online.target\n\
+             \n\
+             [Service]\n\
+             Type=simple\n\
+             {env_lines}\
+             ExecStart={exec_line}\n\
+             KillSignal=SIGTERM\n\
+             TimeoutStopSec=10\n"
+        );
+        let socket = format!(
+            "[Unit]\n\
+             Description=idis Web Extended Screen Activation Socket\n\
+             \n\
+             [Socket]\n\
+             ListenStream={listen}\n\
+             FileDescriptorName=web\n\
+             ReusePort=true\n\
+             \n\
+             [Install]\n\
+             WantedBy=sockets.target\n"
+        );
+        (service, Some(socket))
+    }
+}
+
+fn validate_label(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 96 {
+        anyhow::bail!("服务名称长度需在 1 ~ 96 个字符之间");
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        anyhow::bail!("服务名称仅允许字母、数字及 . - _ 字符: {trimmed:?}");
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn run_daemon_command(daemon_args: DaemonArgs) -> Result<()> {
+    match daemon_args.action {
+        DaemonAction::Install(args) => run_install(args),
+        DaemonAction::Uninstall(target) => run_uninstall(target),
+        DaemonAction::Status(target) => run_status(target),
+        DaemonAction::Reload(target) => run_reload(target),
+        DaemonAction::Migrate(args) => run_migrate(args),
+    }
+}
+
+/// Summary of changes applied while migrating an existing OS service registration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationSummary {
+    pub old_exe: String,
+    pub new_exe: String,
+    pub removed_args: Vec<String>,
+    pub kept_args: Vec<String>,
+}
+
+const KNOWN_DEPRECATED_VALUE_FLAGS: &[&str] = &["--sentry-dsn", "--sentry-env", "--debug-log"];
+const KNOWN_DEPRECATED_BOOL_FLAGS: &[&str] = &[
+    "--no-sentry",
+    "--install-service",
+    "--uninstall-service",
+    "--service-status",
+];
+
+/// Strip deprecated or removed CLI flags from an old service's argument list, validating the
+/// result directly against the current binary's `AppConfig` clap parser so flags removed in any
+/// past or future release are cleanly eliminated while valid user flags are preserved verbatim.
+pub fn sanitize_migrated_cli_args(old_args: &[String]) -> (Vec<String>, Vec<String>) {
+    use clap::Parser;
+
+    let mut kept: Vec<String> = Vec::with_capacity(old_args.len());
+    let mut removed: Vec<String> = Vec::new();
+
+    // Pass 1: strip explicitly known deprecated flags (both `--flag value` and `--flag=value`).
+    let mut i = 0;
+    while i < old_args.len() {
+        let arg = &old_args[i];
+        if KNOWN_DEPRECATED_BOOL_FLAGS.contains(&arg.as_str()) {
+            removed.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        if let Some((flag, _)) = arg.split_once('=') {
+            if KNOWN_DEPRECATED_VALUE_FLAGS.contains(&flag)
+                || KNOWN_DEPRECATED_BOOL_FLAGS.contains(&flag)
+            {
+                removed.push(arg.clone());
+                i += 1;
+                continue;
+            }
+        }
+        if KNOWN_DEPRECATED_VALUE_FLAGS.contains(&arg.as_str()) {
+            removed.push(arg.clone());
+            if let Some(next) = old_args.get(i + 1) {
+                if !next.starts_with('-') {
+                    removed.push(next.clone());
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        kept.push(arg.clone());
+        i += 1;
+    }
+
+    // Pass 2: iteratively validate against current `AppConfig` clap parser and prune any
+    // remaining unknown flag (and its orphaned value argument if applicable).
+    for _ in 0..32 {
+        let mut argv = Vec::with_capacity(kept.len() + 1);
+        argv.push("idis".to_string());
+        argv.extend(kept.iter().cloned());
+        match crate::config::AppConfig::try_parse_from(&argv) {
+            Ok(_) => break,
+            Err(err) => {
+                let Some(bad) = extract_clap_unexpected_arg(&err) else {
+                    break;
+                };
+                if let Some(pos) = kept.iter().position(|a| {
+                    a == &bad || a.split_once('=').is_some_and(|(f, _)| f == bad)
+                }) {
+                    let item = kept.remove(pos);
+                    let had_eq = item.contains('=');
+                    removed.push(item);
+                    // If `--unknown-opt` was followed by a non-flag token and removing the flag
+                    // alone leaves an unexpected positional token, drop that value token too.
+                    if !had_eq && pos < kept.len() && !kept[pos].starts_with('-') {
+                        let mut probe = Vec::with_capacity(kept.len() + 1);
+                        probe.push("idis".to_string());
+                        probe.extend(kept.iter().cloned());
+                        if let Err(err2) = crate::config::AppConfig::try_parse_from(&probe) {
+                            if extract_clap_unexpected_arg(&err2).as_deref()
+                                == Some(kept[pos].as_str())
+                            {
+                                let orphan = kept.remove(pos);
+                                removed.push(orphan);
+                            }
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    (kept, removed)
+}
+
+fn extract_clap_unexpected_arg(err: &clap::Error) -> Option<String> {
+    if !matches!(
+        err.kind(),
+        clap::error::ErrorKind::UnknownArgument | clap::error::ErrorKind::InvalidSubcommand
+    ) {
+        return None;
+    }
+    let rendered = err.to_string();
+    for marker in [
+        "unexpected argument '",
+        "unexpected argument `",
+        "unrecognized subcommand '",
+        "unrecognized subcommand `",
+    ] {
+        if let Some(idx) = rendered.find(marker) {
+            let rest = &rendered[idx + marker.len()..];
+            let end_char = if marker.ends_with('\'') { '\'' } else { '`' };
+            if let Some(end) = rest.find(end_char) {
+                let tok = rest[..end].trim();
+                if !tok.is_empty() {
+                    return Some(tok.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Migrate an existing macOS LaunchAgent plist (XML or binary) in memory:
+/// - Replaces `ProgramArguments[0]` with `new_exe`
+/// - Strips deprecated/unknown CLI flags from `ProgramArguments[1..]`
+/// - Ensures `EnvironmentVariables` includes `TERM=xterm-256color` & `PATH` (for headless Tailscale CLI)
+/// - Preserves `Label`, `KeepAlive`, `RunAtLoad`, `Sockets`, and log paths.
+pub fn migrate_macos_plist_bytes(
+    plist_bytes: &[u8],
+    new_exe: &Path,
+) -> Result<(String, MigrationSummary)> {
+    let mut val = plist::Value::from_reader(std::io::Cursor::new(plist_bytes))
+        .context("解析现有 LaunchAgent plist 失败")?;
+    let dict = val
+        .as_dictionary_mut()
+        .ok_or_else(|| anyhow!("LaunchAgent plist 根节点不是 dictionary"))?;
+
+    let old_prog: Vec<String> = dict
+        .get("ProgramArguments")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| anyhow!("LaunchAgent plist 缺少 ProgramArguments"))?
+        .iter()
+        .filter_map(|v| v.as_string().map(str::to_string))
+        .collect();
+    if old_prog.is_empty() {
+        anyhow::bail!("LaunchAgent plist 中 ProgramArguments 为空");
+    }
+    let old_exe = old_prog[0].clone();
+    let old_args = &old_prog[1..];
+    let (kept_args, removed_args) = sanitize_migrated_cli_args(old_args);
+
+    let new_exe_str = new_exe.display().to_string();
+    let mut new_prog = Vec::with_capacity(1 + kept_args.len());
+    new_prog.push(plist::Value::String(new_exe_str.clone()));
+    for a in &kept_args {
+        new_prog.push(plist::Value::String(a.clone()));
+    }
+    dict.insert("ProgramArguments".to_string(), plist::Value::Array(new_prog));
+
+    // Ensure EnvironmentVariables includes TERM (prevents Tailscale.app CLIError 3 under launchd)
+    // and standard PATH entries without clobbering user-defined env vars.
+    if !dict.contains_key("EnvironmentVariables") {
+        dict.insert(
+            "EnvironmentVariables".to_string(),
+            plist::Value::Dictionary(plist::Dictionary::new()),
+        );
+    }
+    if let Some(env_dict) = dict
+        .get_mut("EnvironmentVariables")
+        .and_then(|v| v.as_dictionary_mut())
+    {
+        if !env_dict.contains_key("TERM") {
+            env_dict.insert(
+                "TERM".to_string(),
+                plist::Value::String("xterm-256color".to_string()),
+            );
+        }
+        if !env_dict.contains_key("PATH") {
+            env_dict.insert(
+                "PATH".to_string(),
+                plist::Value::String(
+                    "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin".to_string(),
+                ),
+            );
+        }
+    }
+
+    let mut xml_out = Vec::new();
+    val.to_writer_xml(&mut xml_out)
+        .context("序列化迁移后的 LaunchAgent plist 失败")?;
+    let xml_str = String::from_utf8(xml_out).context("plist XML 非 UTF-8")?;
+
+    Ok((
+        xml_str,
+        MigrationSummary {
+            old_exe,
+            new_exe: new_exe_str,
+            removed_args,
+            kept_args,
+        },
+    ))
+}
+
+/// Split a shell/systemd `ExecStart=` or Windows command line into argv tokens (respecting quotes).
+pub fn split_command_line(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == '\\' && q == '"' {
+                if let Some(&next) = chars.peek() {
+                    if next == '"' || next == '\\' {
+                        cur.push(chars.next().unwrap());
+                        continue;
+                    }
+                }
+            }
+            if c == q {
+                quote = None;
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+        } else if c.is_whitespace() {
+            if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Migrate an existing Linux `systemd --user` `.service` unit text to `new_exe` and cleaned args.
+pub fn migrate_linux_systemd_service(
+    service_text: &str,
+    unit_name: &str,
+    new_exe: &Path,
+    has_socket: bool,
+) -> Result<(String, Option<String>, MigrationSummary)> {
+    let mut exec_line: Option<String> = None;
+    let mut display_env: Option<String> = None;
+    let mut xauth_env: Option<String> = None;
+    let mut wayland_env: Option<String> = None;
+
+    for raw in service_text.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("ExecStart=") {
+            exec_line = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("Environment=") {
+            let unquoted = rest.trim().trim_matches('"');
+            if let Some(v) = unquoted.strip_prefix("DISPLAY=") {
+                display_env = Some(v.to_string());
+            } else if let Some(v) = unquoted.strip_prefix("XAUTHORITY=") {
+                xauth_env = Some(v.to_string());
+            } else if let Some(v) = unquoted.strip_prefix("WAYLAND_DISPLAY=") {
+                wayland_env = Some(v.to_string());
+            }
+        }
+    }
+
+    let exec_raw = exec_line.ok_or_else(|| anyhow!("systemd 服务文件中未找到 ExecStart="))?;
+    let tokens = split_command_line(&exec_raw);
+    if tokens.is_empty() {
+        anyhow::bail!("systemd 服务文件中 ExecStart 为空");
+    }
+    let old_exe = tokens[0].clone();
+    let (kept_args, removed_args) = sanitize_migrated_cli_args(&tokens[1..]);
+    let keep_alive = !has_socket || should_use_keep_alive(false, &kept_args);
+    let (svc, sock) = render_linux_systemd_units(
+        unit_name,
+        new_exe,
+        &kept_args,
+        keep_alive,
+        display_env.as_deref(),
+        xauth_env.as_deref(),
+        wayland_env.as_deref(),
+    );
+    Ok((
+        svc,
+        sock,
+        MigrationSummary {
+            old_exe,
+            new_exe: new_exe.display().to_string(),
+            removed_args,
+            kept_args,
+        },
+    ))
+}
+
+/// Extract `BINARY_PATH_NAME` from `sc.exe qc idis` stdout.
+pub fn parse_sc_qc_binary_path(sc_qc_output: &str) -> Option<String> {
+    for line in sc_qc_output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("BINARY_PATH_NAME") {
+            if let Some((_, val)) = rest.split_once(':') {
+                let cmd = val.trim();
+                if !cmd.is_empty() {
+                    return Some(cmd.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn print_migration_summary(summary: &MigrationSummary, dry_run: bool) {
+    let prefix = if dry_run { "[dry-run] " } else { "" };
+    println!("{prefix}可执行文件: {} -> {}", summary.old_exe, summary.new_exe);
+    if summary.removed_args.is_empty() {
+        println!("{prefix}废弃参数: 无");
+    } else {
+        println!("{prefix}已移除废弃参数: {}", summary.removed_args.join(" "));
+    }
+    println!("{prefix}保留参数: {}", summary.kept_args.join(" "));
+}
+
+fn current_exe_resolved() -> Result<PathBuf> {
+    let exe = std::env::current_exe().context("无法获取当前 idis 可执行文件路径")?;
+    Ok(exe.canonicalize().unwrap_or(exe))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_uid() -> Result<String> {
+    let out = Command::new("/usr/bin/id")
+        .arg("-u")
+        .output()
+        .context("获取当前用户 UID 失败")?;
+    if !out.status.success() {
+        anyhow::bail!("`id -u` 执行失败");
+    }
+    let uid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if uid.is_empty() {
+        anyhow::bail!("无法解析当前用户 UID");
+    }
+    Ok(uid)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_plist_path(label: &str) -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("未设置 HOME 环境变量"))?;
+    Ok(PathBuf::from(home)
+        .join("Library")
+        .join("LaunchAgents")
+        .join(format!("{label}.plist")))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_log_dir() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME") {
+        let p = PathBuf::from(home).join("Library").join("Logs");
+        if std::fs::create_dir_all(&p).is_ok() {
+            return p;
+        }
+    }
+    PathBuf::from("/tmp")
+}
+
+#[cfg(target_os = "linux")]
+fn linux_systemd_user_dir() -> Result<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(xdg).join("systemd").join("user"));
+    }
+    let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("未设置 HOME 环境变量"))?;
+    Ok(PathBuf::from(home)
+        .join(".config")
+        .join("systemd")
+        .join("user"))
+}
+
+fn run_install(args: DaemonInstallArgs) -> Result<()> {
+    let exe = current_exe_resolved()?;
+    let effective_args = if args.args.is_empty() {
+        default_daemon_args(args.keep_alive)
+    } else {
+        args.args.clone()
+    };
+    let keep_alive = should_use_keep_alive(args.keep_alive, &effective_args);
+
+    #[cfg(target_os = "macos")]
+    {
+        let label = validate_label(args.label.as_deref().unwrap_or(DEFAULT_MACOS_LABEL))?;
+        let plist_path = macos_plist_path(&label)?;
+        let log_dir = macos_log_dir();
+        let xml = render_macos_plist(&label, &exe, &effective_args, keep_alive, &log_dir);
+        if args.dry_run {
+            println!("# Target plist: {}\n{xml}", plist_path.display());
+            return Ok(());
+        }
+        if let Some(parent) = plist_path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("创建 LaunchAgents 目录失败: {}", parent.display()))?;
+        }
+        let uid = macos_uid()?;
+        let domain_target = format!("gui/{uid}/{label}");
+        let domain = format!("gui/{uid}");
+        // Unload previous registration cleanly before replacing plist.
+        let _ = Command::new("/bin/launchctl")
+            .args(["bootout", &domain_target])
+            .output();
+        std::fs::write(&plist_path, &xml)
+            .with_context(|| format!("写入 plist 失败: {}", plist_path.display()))?;
+        let boot = Command::new("/bin/launchctl")
+            .args(["bootstrap", &domain, &plist_path.display().to_string()])
+            .output()
+            .context("执行 launchctl bootstrap 失败")?;
+        if !boot.status.success() {
+            anyhow::bail!(
+                "launchctl bootstrap 失败: {}",
+                String::from_utf8_lossy(&boot.stderr).trim()
+            );
+        }
+        if keep_alive {
+            let _ = Command::new("/bin/launchctl")
+                .args(["kickstart", "-k", &domain_target])
+                .output();
+        }
+        println!(
+            "已注册并加载 macOS LaunchAgent「{label}」\n  配置文件: {}\n  启动模式: {}\n  可执行文件: {}",
+            plist_path.display(),
+            if keep_alive {
+                "常驻运行 (KeepAlive)"
+            } else {
+                "按需拉起 (Socket Activation)"
+            },
+            exe.display(),
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let unit = validate_label(args.label.as_deref().unwrap_or(DEFAULT_LINUX_UNIT))?;
+        let dir = linux_systemd_user_dir()?;
+        let display = std::env::var("DISPLAY").ok();
+        let xauth = std::env::var("XAUTHORITY").ok();
+        let wayland = std::env::var("WAYLAND_DISPLAY").ok();
+        let (svc_content, sock_content) = render_linux_systemd_units(
+            &unit,
+            &exe,
+            &effective_args,
+            keep_alive,
+            display.as_deref(),
+            xauth.as_deref(),
+            wayland.as_deref(),
+        );
+        let svc_path = dir.join(format!("{unit}.service"));
+        let sock_path = dir.join(format!("{unit}.socket"));
+        if args.dry_run {
+            println!("# Target service: {}\n{svc_content}", svc_path.display());
+            if let Some(ref sock) = sock_content {
+                println!("# Target socket: {}\n{sock}", sock_path.display());
+            }
+            return Ok(());
+        }
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("创建 systemd 用户目录失败: {}", dir.display()))?;
+        std::fs::write(&svc_path, svc_content)
+            .with_context(|| format!("写入 {} 失败", svc_path.display()))?;
+        if let Some(sock) = sock_content {
+            std::fs::write(&sock_path, sock)
+                .with_context(|| format!("写入 {} 失败", sock_path.display()))?;
+        } else if sock_path.exists() {
+            let _ = Command::new("systemctl")
+                .args(["--user", "disable", "--now", &format!("{unit}.socket")])
+                .output();
+            let _ = std::fs::remove_file(&sock_path);
+        }
+        let reload = Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .output()
+            .context("执行 systemctl --user daemon-reload 失败")?;
+        if !reload.status.success() {
+            anyhow::bail!(
+                "systemctl --user daemon-reload 失败: {}",
+                String::from_utf8_lossy(&reload.stderr).trim()
+            );
+        }
+        let enable_unit = if keep_alive {
+            format!("{unit}.service")
+        } else {
+            format!("{unit}.socket")
+        };
+        let en = Command::new("systemctl")
+            .args(["--user", "enable", "--now", &enable_unit])
+            .output()
+            .context("执行 systemctl --user enable --now 失败")?;
+        if !en.status.success() {
+            anyhow::bail!(
+                "systemctl --user enable --now {enable_unit} 失败: {}",
+                String::from_utf8_lossy(&en.stderr).trim()
+            );
+        }
+        println!(
+            "已注册并启用 Linux systemd 用户服务「{enable_unit}」\n  服务文件: {}\n  可执行文件: {}",
+            svc_path.display(),
+            exe.display()
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        // Pass user-supplied trailing args directly to `windows_service::install_service`
+        // (which applies Windows Service defaults `--web --idle-exit-secs 0 --on-lock-web keep`).
+        let (win_args, removed) = sanitize_migrated_cli_args(&args.args);
+        if !removed.is_empty() {
+            println!("已自动忽略废弃参数: {}", removed.join(" "));
+        }
+        let default_cfg = crate::user_config::default_config_path().map(|p| p.display().to_string());
+        let yaml_ffmpeg = default_cfg
+            .as_deref()
+            .map(Path::new)
+            .and_then(|p| crate::user_config::load_yaml_file(p).ok())
+            .map(|u| u.ffmpeg_path)
+            .filter(|s| !s.trim().is_empty());
+        if args.dry_run {
+            let preview = crate::platform::windows_service_args::build_service_bin_path(
+                &exe.display().to_string(),
+                &win_args,
+                default_cfg.as_deref(),
+                yaml_ffmpeg.as_deref(),
+            );
+            println!("# Windows Service ({DEFAULT_WINDOWS_SERVICE})\n  binPath: {preview}");
+            return Ok(());
+        }
+        crate::platform::windows_service::install_service(
+            &win_args,
+            default_cfg,
+            yaml_ffmpeg,
+        )
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (exe, effective_args, keep_alive);
+        anyhow::bail!("当前操作系统暂不支持 `idis daemon install`")
+    }
+}
+
+fn run_uninstall(target: DaemonTargetArgs) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let label = validate_label(target.label.as_deref().unwrap_or(DEFAULT_MACOS_LABEL))?;
+        let plist_path = macos_plist_path(&label)?;
+        let uid = macos_uid()?;
+        let domain_target = format!("gui/{uid}/{label}");
+        let _ = Command::new("/bin/launchctl")
+            .args(["bootout", &domain_target])
+            .output();
+        let removed = if plist_path.exists() {
+            std::fs::remove_file(&plist_path)
+                .with_context(|| format!("删除 plist 失败: {}", plist_path.display()))?;
+            true
+        } else {
+            false
+        };
+        if removed {
+            println!("已卸载并移除 macOS LaunchAgent「{label}」（{}）", plist_path.display());
+        } else {
+            println!("macOS LaunchAgent「{label}」未找到配置文件（已尝试停止运行中的任务）");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let unit = validate_label(target.label.as_deref().unwrap_or(DEFAULT_LINUX_UNIT))?;
+        let dir = linux_systemd_user_dir()?;
+        let svc_name = format!("{unit}.service");
+        let sock_name = format!("{unit}.socket");
+        let _ = Command::new("systemctl")
+            .args(["--user", "disable", "--now", &sock_name, &svc_name])
+            .output();
+        let svc_path = dir.join(&svc_name);
+        let sock_path = dir.join(&sock_name);
+        let mut removed = false;
+        for p in [&svc_path, &sock_path] {
+            if p.exists() {
+                std::fs::remove_file(p)
+                    .with_context(|| format!("删除 {} 失败", p.display()))?;
+                removed = true;
+            }
+        }
+        let _ = Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .output();
+        if removed {
+            println!("已卸载并移除 Linux systemd 用户服务「{unit}」");
+        } else {
+            println!("Linux systemd 用户服务「{unit}」未安装");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = target;
+        crate::platform::windows_service::uninstall_service()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = target;
+        anyhow::bail!("当前操作系统暂不支持 `idis daemon uninstall`")
+    }
+}
+
+fn run_status(target: DaemonTargetArgs) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let label = validate_label(target.label.as_deref().unwrap_or(DEFAULT_MACOS_LABEL))?;
+        let plist_path = macos_plist_path(&label)?;
+        let uid = macos_uid()?;
+        let domain_target = format!("gui/{uid}/{label}");
+        println!("服务名称: {label}");
+        println!(
+            "配置文件: {} ({})",
+            plist_path.display(),
+            if plist_path.exists() { "已存在" } else { "未安装" }
+        );
+        let out = Command::new("/bin/launchctl")
+            .args(["print", &domain_target])
+            .output()
+            .context("执行 launchctl print 失败")?;
+        if !out.status.success() {
+            println!("运行状态: 未加载 / 未运行");
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut state_line = None;
+        let mut pid_line = None;
+        let mut path_line = None;
+        for line in text.lines() {
+            let t = line.trim();
+            if state_line.is_none() && t.starts_with("state =") {
+                state_line = Some(t.to_string());
+            } else if pid_line.is_none() && t.starts_with("pid =") {
+                pid_line = Some(t.to_string());
+            } else if path_line.is_none() && t.starts_with("program =") {
+                path_line = Some(t.to_string());
+            }
+        }
+        println!("运行状态: 已加载 ({})", state_line.as_deref().unwrap_or("loaded"));
+        if let Some(p) = pid_line {
+            println!("进程信息: {p}");
+        }
+        if let Some(prog) = path_line {
+            println!("执行程序: {prog}");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let unit = validate_label(target.label.as_deref().unwrap_or(DEFAULT_LINUX_UNIT))?;
+        let dir = linux_systemd_user_dir()?;
+        let svc_path = dir.join(format!("{unit}.service"));
+        let sock_path = dir.join(format!("{unit}.socket"));
+        println!("服务名称: {unit}");
+        println!(
+            "服务单元: {} ({})",
+            svc_path.display(),
+            if svc_path.exists() { "已安装" } else { "未安装" }
+        );
+        if sock_path.exists() {
+            println!("Socket 单元: {} (已安装)", sock_path.display());
+        }
+        let mut units = vec![format!("{unit}.service")];
+        if sock_path.exists() {
+            units.push(format!("{unit}.socket"));
+        }
+        let out = Command::new("systemctl")
+            .arg("--user")
+            .arg("status")
+            .arg("--no-pager")
+            .args(&units)
+            .output()
+            .context("执行 systemctl --user status 失败")?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !stdout.trim().is_empty() {
+            print!("{stdout}");
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if !stderr.trim().is_empty() {
+                print!("{stderr}");
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = target;
+        crate::platform::windows_service::query_service_status()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = target;
+        anyhow::bail!("当前操作系统暂不支持 `idis daemon status`")
+    }
+}
+
+fn run_reload(target: DaemonTargetArgs) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let label = validate_label(target.label.as_deref().unwrap_or(DEFAULT_MACOS_LABEL))?;
+        let plist_path = macos_plist_path(&label)?;
+        if !plist_path.exists() {
+            anyhow::bail!(
+                "未找到 LaunchAgent 配置文件 {}，请先运行 `idis daemon install`",
+                plist_path.display()
+            );
+        }
+        let uid = macos_uid()?;
+        let domain = format!("gui/{uid}");
+        let domain_target = format!("gui/{uid}/{label}");
+        let _ = Command::new("/bin/launchctl")
+            .args(["bootout", &domain_target])
+            .output();
+        let boot = Command::new("/bin/launchctl")
+            .args(["bootstrap", &domain, &plist_path.display().to_string()])
+            .output()
+            .context("执行 launchctl bootstrap 失败")?;
+        if !boot.status.success() {
+            anyhow::bail!(
+                "重载 macOS LaunchAgent 失败: {}",
+                String::from_utf8_lossy(&boot.stderr).trim()
+            );
+        }
+        let kick = Command::new("/bin/launchctl")
+            .args(["kickstart", "-k", &domain_target])
+            .output()
+            .context("执行 launchctl kickstart 失败")?;
+        if !kick.status.success() {
+            anyhow::bail!(
+                "重启 macOS LaunchAgent 失败: {}",
+                String::from_utf8_lossy(&kick.stderr).trim()
+            );
+        }
+        println!("已重载并重启 macOS LaunchAgent「{label}」");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let unit = validate_label(target.label.as_deref().unwrap_or(DEFAULT_LINUX_UNIT))?;
+        let dir = linux_systemd_user_dir()?;
+        let svc_path = dir.join(format!("{unit}.service"));
+        if !svc_path.exists() {
+            anyhow::bail!(
+                "未找到 systemd 服务文件 {}，请先运行 `idis daemon install`",
+                svc_path.display()
+            );
+        }
+        let reload = Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .output()
+            .context("执行 systemctl --user daemon-reload 失败")?;
+        if !reload.status.success() {
+            anyhow::bail!(
+                "systemctl --user daemon-reload 失败: {}",
+                String::from_utf8_lossy(&reload.stderr).trim()
+            );
+        }
+        let sock_path = dir.join(format!("{unit}.socket"));
+        let target_unit = if sock_path.exists() {
+            // Restart socket + service if active so new binary/config takes effect immediately.
+            let _ = Command::new("systemctl")
+                .args(["--user", "restart", &format!("{unit}.socket")])
+                .output();
+            format!("{unit}.service")
+        } else {
+            format!("{unit}.service")
+        };
+        let rest = Command::new("systemctl")
+            .args(["--user", "restart", &target_unit])
+            .output()
+            .context("执行 systemctl --user restart 失败")?;
+        if !rest.status.success() {
+            anyhow::bail!(
+                "重载 Linux 服务 {target_unit} 失败: {}",
+                String::from_utf8_lossy(&rest.stderr).trim()
+            );
+        }
+        println!("已重载并重启 Linux systemd 用户服务「{unit}」");
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = target;
+        let _ = Command::new("sc.exe")
+            .args(["stop", DEFAULT_WINDOWS_SERVICE])
+            .output();
+        std::thread::sleep(std::time::Duration::from_millis(800));
+        let start = Command::new("sc.exe")
+            .args(["start", DEFAULT_WINDOWS_SERVICE])
+            .output()
+            .context("执行 sc.exe start idis 失败")?;
+        if !start.status.success() {
+            anyhow::bail!(
+                "重载 Windows 服务失败（可能需要管理员权限）: {}",
+                String::from_utf8_lossy(&start.stderr).trim()
+            );
+        }
+        println!("已重载并重启 Windows 服务「{DEFAULT_WINDOWS_SERVICE}」");
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = target;
+        anyhow::bail!("当前操作系统暂不支持 `idis daemon reload`")
+    }
+}
+
+/// Canonical OS service manager identifier for UI display and diagnostics.
+pub fn daemon_manager_name() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "launchd"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "systemd"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "windows_service"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        "unsupported"
+    }
+}
+
+/// Default OS service label / unit name for the current platform.
+pub fn default_daemon_label() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        DEFAULT_MACOS_LABEL
+    }
+    #[cfg(target_os = "linux")]
+    {
+        DEFAULT_LINUX_UNIT
+    }
+    #[cfg(target_os = "windows")]
+    {
+        DEFAULT_WINDOWS_SERVICE
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        "idis"
+    }
+}
+
+/// Spawn `<exe> daemon <reload|migrate>` in a detached process group so that when the OS
+/// service manager stops the currently running `idis` daemon (e.g. `launchctl bootout` or
+/// `systemctl --user restart`), the helper survives and finishes bootstrapping/starting the
+/// updated service cleanly.
+pub fn spawn_detached_daemon_subcommand(exe: &Path, subcommand: &str) -> Result<()> {
+    if !matches!(subcommand, "reload" | "migrate") {
+        anyhow::bail!("不支持的后台服务操作: {subcommand}");
+    }
+    let mut cmd = Command::new(exe);
+    cmd.args(["daemon", subcommand])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+    }
+    cmd.spawn()
+        .with_context(|| format!("启动后台服务命令 `daemon {subcommand}` 失败"))?;
+    Ok(())
+}
+
+/// Returns `true` if a registered OS daemon exists for the default (or given) label.
+pub fn is_daemon_installed(label: Option<&str>) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let l = label.unwrap_or(DEFAULT_MACOS_LABEL);
+        macos_plist_path(l).map(|p| p.exists()).unwrap_or(false)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let u = label.unwrap_or(DEFAULT_LINUX_UNIT);
+        linux_systemd_user_dir()
+            .map(|d| d.join(format!("{u}.service")).exists())
+            .unwrap_or(false)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = label;
+        Command::new("sc.exe")
+            .args(["qc", DEFAULT_WINDOWS_SERVICE])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = label;
+        false
+    }
+}
+
+fn run_migrate(args: DaemonMigrateArgs) -> Result<()> {
+    let new_exe = current_exe_resolved()?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let label = validate_label(args.label.as_deref().unwrap_or(DEFAULT_MACOS_LABEL))?;
+        let plist_path = macos_plist_path(&label)?;
+        if !plist_path.exists() {
+            anyhow::bail!(
+                "未找到已注册的 macOS LaunchAgent（{}），请先使用 `idis daemon install` 注册",
+                plist_path.display()
+            );
+        }
+        let raw = std::fs::read(&plist_path)
+            .with_context(|| format!("读取 {} 失败", plist_path.display()))?;
+        let (migrated_xml, summary) = migrate_macos_plist_bytes(&raw, &new_exe)?;
+        print_migration_summary(&summary, args.dry_run);
+        if args.dry_run {
+            println!("# Migrated plist ({}):\n{migrated_xml}", plist_path.display());
+            return Ok(());
+        }
+        let uid = macos_uid()?;
+        let domain = format!("gui/{uid}");
+        let domain_target = format!("gui/{uid}/{label}");
+        let _ = Command::new("/bin/launchctl")
+            .args(["bootout", &domain_target])
+            .output();
+        std::fs::write(&plist_path, &migrated_xml)
+            .with_context(|| format!("写入迁移后的 plist 失败: {}", plist_path.display()))?;
+        let boot = Command::new("/bin/launchctl")
+            .args(["bootstrap", &domain, &plist_path.display().to_string()])
+            .output()
+            .context("执行 launchctl bootstrap 失败")?;
+        if !boot.status.success() {
+            anyhow::bail!(
+                "迁移后加载 macOS LaunchAgent 失败: {}",
+                String::from_utf8_lossy(&boot.stderr).trim()
+            );
+        }
+        let _ = Command::new("/bin/launchctl")
+            .args(["kickstart", "-k", &domain_target])
+            .output();
+        println!("已完成 macOS LaunchAgent「{label}」迁移并重启");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let unit = validate_label(args.label.as_deref().unwrap_or(DEFAULT_LINUX_UNIT))?;
+        let dir = linux_systemd_user_dir()?;
+        let svc_path = dir.join(format!("{unit}.service"));
+        let sock_path = dir.join(format!("{unit}.socket"));
+        if !svc_path.exists() {
+            anyhow::bail!(
+                "未找到已注册的 Linux systemd 服务（{}），请先使用 `idis daemon install` 注册",
+                svc_path.display()
+            );
+        }
+        let old_text = std::fs::read_to_string(&svc_path)
+            .with_context(|| format!("读取 {} 失败", svc_path.display()))?;
+        let (new_svc, new_sock, summary) =
+            migrate_linux_systemd_service(&old_text, &unit, &new_exe, sock_path.exists())?;
+        print_migration_summary(&summary, args.dry_run);
+        if args.dry_run {
+            println!("# Migrated service ({}):\n{new_svc}", svc_path.display());
+            if let Some(ref s) = new_sock {
+                println!("# Migrated socket ({}):\n{s}", sock_path.display());
+            }
+            return Ok(());
+        }
+        std::fs::write(&svc_path, new_svc)
+            .with_context(|| format!("写入 {} 失败", svc_path.display()))?;
+        if let Some(sock) = new_sock {
+            std::fs::write(&sock_path, sock)
+                .with_context(|| format!("写入 {} 失败", sock_path.display()))?;
+        } else if sock_path.exists() {
+            let _ = Command::new("systemctl")
+                .args(["--user", "disable", "--now", &format!("{unit}.socket")])
+                .output();
+            let _ = std::fs::remove_file(&sock_path);
+        }
+        let reload = Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .output()
+            .context("执行 systemctl --user daemon-reload 失败")?;
+        if !reload.status.success() {
+            anyhow::bail!(
+                "systemctl --user daemon-reload 失败: {}",
+                String::from_utf8_lossy(&reload.stderr).trim()
+            );
+        }
+        if sock_path.exists() {
+            let _ = Command::new("systemctl")
+                .args(["--user", "restart", &format!("{unit}.socket")])
+                .output();
+        }
+        let rest = Command::new("systemctl")
+            .args(["--user", "restart", &format!("{unit}.service")])
+            .output()
+            .context("执行 systemctl --user restart 失败")?;
+        if !rest.status.success() {
+            anyhow::bail!(
+                "迁移后重启 Linux 服务失败: {}",
+                String::from_utf8_lossy(&rest.stderr).trim()
+            );
+        }
+        println!("已完成 Linux systemd 用户服务「{unit}」迁移并重启");
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let qc = Command::new("sc.exe")
+            .args(["qc", DEFAULT_WINDOWS_SERVICE])
+            .output()
+            .context("执行 sc.exe qc idis 失败")?;
+        if !qc.status.success() {
+            anyhow::bail!(
+                "未找到已注册的 Windows 服务「{DEFAULT_WINDOWS_SERVICE}」，请先使用 `idis daemon install` 注册"
+            );
+        }
+        let qc_text = String::from_utf8_lossy(&qc.stdout);
+        let bin_line = parse_sc_qc_binary_path(&qc_text)
+            .ok_or_else(|| anyhow!("无法解析现有 Windows 服务的 BINARY_PATH_NAME"))?;
+        let tokens = split_command_line(&bin_line);
+        if tokens.is_empty() {
+            anyhow::bail!("现有 Windows 服务的 BINARY_PATH_NAME 为空");
+        }
+        let old_exe = tokens[0].clone();
+        let filtered_old: Vec<String> = tokens[1..]
+            .iter()
+            .filter(|a| a.as_str() != "--windows-service")
+            .cloned()
+            .collect();
+        let (kept_args, removed_args) = sanitize_migrated_cli_args(&filtered_old);
+        let summary = MigrationSummary {
+            old_exe,
+            new_exe: new_exe.display().to_string(),
+            removed_args,
+            kept_args: kept_args.clone(),
+        };
+        print_migration_summary(&summary, args.dry_run);
+        let default_cfg = crate::user_config::default_config_path().map(|p| p.display().to_string());
+        let yaml_ffmpeg = default_cfg
+            .as_deref()
+            .map(Path::new)
+            .and_then(|p| crate::user_config::load_yaml_file(p).ok())
+            .map(|u| u.ffmpeg_path)
+            .filter(|s| !s.trim().is_empty());
+        if args.dry_run {
+            let preview = crate::platform::windows_service_args::build_service_bin_path(
+                &new_exe.display().to_string(),
+                &kept_args,
+                default_cfg.as_deref(),
+                yaml_ffmpeg.as_deref(),
+            );
+            println!("# Migrated Windows Service binPath:\n  {preview}");
+            return Ok(());
+        }
+        crate::platform::windows_service::install_service(
+            &kept_args,
+            default_cfg,
+            yaml_ffmpeg,
+        )
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (args, new_exe);
+        anyhow::bail!("当前操作系统暂不支持 `idis daemon migrate`")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_web_bind_handles_ipv4_ipv6_and_equals() {
+        assert_eq!(extract_web_bind(&[]), ("127.0.0.1".to_string(), 8787));
+        assert_eq!(
+            extract_web_bind(&["--web".into(), "--web-bind".into(), "0.0.0.0:9090".into()]),
+            ("0.0.0.0".to_string(), 9090)
+        );
+        assert_eq!(
+            extract_web_bind(&["--web-bind=[::1]:8888".into()]),
+            ("::1".to_string(), 8888)
+        );
+    }
+
+    #[test]
+    fn macos_plist_renders_socket_activation_and_keep_alive_modes() {
+        let exe = Path::new("/usr/local/bin/idis");
+        let log_dir = Path::new("/tmp");
+        let args = vec![
+            "--web".to_string(),
+            "--web-bind".to_string(),
+            "127.0.0.1:8787".to_string(),
+            "--tls-tailscale".to_string(),
+        ];
+
+        let sock_plist = render_macos_plist("com.idis.agent", exe, &args, false, log_dir);
+        assert!(sock_plist.contains("<key>Sockets</key>"));
+        assert!(sock_plist.contains("<string>8787</string>"));
+        assert!(sock_plist.contains("<key>TERM</key>"));
+        assert!(sock_plist.contains("<string>xterm-256color</string>"));
+        assert!(sock_plist.contains("<key>RunAtLoad</key>\n  <false/>"));
+
+        let ka_plist = render_macos_plist("com.idis.agent", exe, &args, true, log_dir);
+        assert!(!ka_plist.contains("<key>Sockets</key>"));
+        assert!(ka_plist.contains("<key>KeepAlive</key>\n  <true/>"));
+        assert!(ka_plist.contains("<string>--tls-tailscale</string>"));
+    }
+
+    #[test]
+    fn linux_systemd_units_render_socket_and_keep_alive_modes() {
+        let exe = Path::new("/usr/local/bin/idis");
+        let args = vec!["--web".to_string(), "--web-bind".to_string(), "127.0.0.1:8787".to_string()];
+
+        let (svc, sock) = render_linux_systemd_units("idis", exe, &args, false, Some(":0"), None, None);
+        assert!(svc.contains("Requires=idis.socket"));
+        assert!(svc.contains("Environment=DISPLAY=:0"));
+        let sock = sock.expect("socket unit expected in on-demand mode");
+        assert!(sock.contains("ListenStream=127.0.0.1:8787"));
+        assert!(sock.contains("FileDescriptorName=web"));
+
+        let (ka_svc, ka_sock) = render_linux_systemd_units("idis", exe, &args, true, None, None, None);
+        assert!(ka_sock.is_none());
+        assert!(ka_svc.contains("Restart=on-failure"));
+        assert!(ka_svc.contains("WantedBy=default.target"));
+    }
+
+    #[test]
+    fn validate_label_rejects_traversal_and_shell_chars() {
+        assert!(validate_label("com.idis.agent").is_ok());
+        assert!(validate_label("../evil").is_err());
+        assert!(validate_label("bad;rm -rf /").is_err());
+        assert!(validate_label("").is_err());
+    }
+
+    #[test]
+    fn sanitize_migrated_cli_args_strips_deprecated_and_unknown_flags() {
+        let old = vec![
+            "--web".to_string(),
+            "--sentry-dsn".to_string(),
+            "https://example.invalid/123".to_string(),
+            "--sentry-env=production".to_string(),
+            "--no-sentry".to_string(),
+            "--debug-log".to_string(),
+            "/tmp/old-trace.jsonl".to_string(),
+            "--legacy-removed-flag".to_string(),
+            "stale-val".to_string(),
+            "--web-bind".to_string(),
+            "0.0.0.0:8787".to_string(),
+            "--tls-tailscale".to_string(),
+        ];
+        let (kept, removed) = sanitize_migrated_cli_args(&old);
+        assert_eq!(
+            kept,
+            vec!["--web", "--web-bind", "0.0.0.0:8787", "--tls-tailscale"]
+        );
+        assert!(removed.contains(&"--sentry-dsn".to_string()));
+        assert!(removed.contains(&"--sentry-env=production".to_string()));
+        assert!(removed.contains(&"--no-sentry".to_string()));
+        assert!(removed.contains(&"--debug-log".to_string()));
+        assert!(removed.contains(&"/tmp/old-trace.jsonl".to_string()));
+        assert!(removed.contains(&"--legacy-removed-flag".to_string()));
+        assert!(removed.contains(&"stale-val".to_string()));
+    }
+
+    #[test]
+    fn migrate_macos_plist_updates_exe_strips_deprecated_and_injects_term() {
+        let old_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.idis.agent</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/old/path/idis</string>
+    <string>--web</string>
+    <string>--sentry-dsn</string>
+    <string>https://old.invalid/1</string>
+    <string>--tls-tailscale</string>
+  </array>
+  <key>KeepAlive</key>
+  <true/>
+</dict>
+</plist>"#;
+        let (xml, summary) =
+            migrate_macos_plist_bytes(old_plist.as_bytes(), Path::new("/new/path/idis")).unwrap();
+        assert_eq!(summary.old_exe, "/old/path/idis");
+        assert_eq!(summary.new_exe, "/new/path/idis");
+        assert_eq!(summary.kept_args, vec!["--web", "--tls-tailscale"]);
+        assert!(summary.removed_args.contains(&"--sentry-dsn".to_string()));
+        assert!(xml.contains("/new/path/idis"));
+        assert!(!xml.contains("sentry-dsn"));
+        assert!(xml.contains("xterm-256color"));
+    }
+
+    #[test]
+    fn migrate_linux_service_and_windows_sc_qc_parsing_work() {
+        let old_svc = "\
+[Unit]\n\
+Description=idis\n\
+[Service]\n\
+Environment=DISPLAY=:1\n\
+ExecStart=\"/opt/old/idis\" --web --sentry-env prod --web-bind 127.0.0.1:9000\n";
+        let (svc, sock, summary) =
+            migrate_linux_systemd_service(old_svc, "idis", Path::new("/opt/new/idis"), true)
+                .unwrap();
+        assert_eq!(summary.old_exe, "/opt/old/idis");
+        assert_eq!(summary.kept_args, vec!["--web", "--web-bind", "127.0.0.1:9000"]);
+        assert!(svc.contains("/opt/new/idis"));
+        assert!(!svc.contains("sentry-env"));
+        assert!(svc.contains("Environment=DISPLAY=:1"));
+        assert!(sock.unwrap().contains("ListenStream=127.0.0.1:9000"));
+
+        let qc = "\
+[SC] QueryServiceConfig SUCCESS\n\
+        SERVICE_NAME: idis\n\
+        BINARY_PATH_NAME   : \"C:\\Program Files\\idis\\idis.exe\" --windows-service --web --sentry-dsn foo\n";
+        let parsed = parse_sc_qc_binary_path(qc).unwrap();
+        let toks = split_command_line(&parsed);
+        assert_eq!(toks[0], r"C:\Program Files\idis\idis.exe");
+        assert_eq!(toks[1], "--windows-service");
+    }
+}

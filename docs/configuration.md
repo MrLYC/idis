@@ -136,7 +136,7 @@ trusted_devices: []
 | `--no-adaptive-quality` | `false` | 禁用自适应码率 |
 | `--ffmpeg-path <PATH>` | `ffmpeg` | 自定义 Linux / Windows 采集编码使用的 `ffmpeg` 可执行文件路径（也可在管理页「全局配置」或 `idis.yaml` 中配置） |
 | `--screenshot-dir <DIR>` | 系统图片目录 | 全局截屏保存根目录（手势单次截屏与持续截屏共用，自动创建按日目录 `idis-YYYY-MM-DD/`；旧版 `gestures.screenshot_dir` 会自动迁移） |
-| `--debug` / `--debug-log <PATH>` | `false` | 开启结构化 JSONL 诊断日志（管理端可一键导出已脱敏诊断包） |
+| `--debug` | `false` | 开启终端与 Web 控制台的 `DEBUG` 级别诊断日志（也可在管理端实时热切换，并一键导出已脱敏诊断包） |
 | `--config <PATH>` | `~/.config/idis.yaml` | 配置文件路径（`none` = 不读写磁盘） |
 
 > 完整参数列表（含可选传统 USB/Wi-Fi 兼容选项）请运行 `idis --help` 查看，也可在 Web 管理端底部使用「CLI 启动命令生成器」实时导出当前配置对应的命令行。

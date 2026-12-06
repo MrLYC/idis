@@ -338,14 +338,16 @@ impl SessionRegistry {
                     );
                 }
                 ReapReason::DataChannelNeverConnected(dp) => {
-                    warn!(
-                        "[{key}] Telemetry authorized but Wi-Fi data TCP port {dp} did not connect within 15s (check firewall/NAT) — closing half-connected session"
-                    );
+                    crate::log_events::emit(crate::log_events::LogEvent::WifiDataPortTimeout {
+                        session: crate::log_events::Sensitive(key.as_str()),
+                        data_port: crate::log_events::Public(dp),
+                    });
                 }
                 ReapReason::PingTimeout(secs) => {
-                    warn!(
-                        "[{key}] Client ping/activity timeout ({secs}s) — closing session and releasing virtual display"
-                    );
+                    crate::log_events::emit(crate::log_events::LogEvent::ClientActivityTimeout {
+                        session: crate::log_events::Sensitive(key.as_str()),
+                        timeout_secs: crate::log_events::Public(secs),
+                    });
                 }
             }
             self.close_session_if_id(&key, id);
@@ -523,7 +525,11 @@ impl SessionRegistry {
                         sess.udp_cursor_enabled.store(false, Ordering::Release);
                     }
                 }
-                debug!("[{key}] Client requested DisableUDPCursor — falling back to Telemetry cursor");
+                crate::log_events::emit(crate::log_events::LogEvent::UdpCursorFallbackTelemetry {
+                    session: crate::log_events::Sensitive(key),
+                    reason: crate::log_events::Scrubbed("DisableUDPCursor"),
+                    is_client_request: crate::log_events::Public(true),
+                });
                 Ok(())
             }
             (MessageType::Request, other) => {
@@ -769,21 +775,21 @@ impl SessionRegistry {
             sess.last_activity = Instant::now();
             (sess.id, sess.is_usb)
         };
-        info!(
-            "[{key}] Handshake from name={:?} (fp={}, uid={:?}, {}, iOS {}, app v{}), proto={}, res={}x{} (effective {}x{}), telemetryCursor={}",
-            hs.name,
-            fingerprint,
-            hs.uid,
-            hs.model,
-            hs.system_version,
-            hs.client_version,
-            hs.data_protocol_version,
-            hs.screen_width,
-            hs.screen_height,
-            eff_w,
-            eff_h,
-            hs.supports_telemetry_cursor
-        );
+        crate::log_events::emit(crate::log_events::LogEvent::HandshakeReceived {
+            session: crate::log_events::Sensitive(key),
+            device_name: crate::log_events::Sensitive(hs.name.as_str()),
+            fingerprint: crate::log_events::Sensitive(fingerprint.as_str()),
+            uid: crate::log_events::Sensitive(hs.uid.as_str()),
+            model: crate::log_events::Public(hs.model.as_str()),
+            os_version: crate::log_events::Public(hs.system_version.as_str()),
+            app_version: crate::log_events::Public(hs.client_version.as_str()),
+            proto: crate::log_events::Public(hs.data_protocol_version),
+            width: crate::log_events::Public(hs.screen_width),
+            height: crate::log_events::Public(hs.screen_height),
+            eff_width: crate::log_events::Public(eff_w),
+            eff_height: crate::log_events::Public(eff_h),
+            telemetry_cursor: crate::log_events::Public(hs.supports_telemetry_cursor),
+        });
         crate::debug_trace::record(
             "session",
             "handshake",
@@ -817,9 +823,9 @@ impl SessionRegistry {
             || (self.is_host_screen_locked()
                 && self.lock_action_ipad() == crate::config::LockAction::Disconnect)
         {
-            warn!(
-                "[{key}] Rejecting incoming handshake while host screen is locked (on_lock_ipad=disconnect)"
-            );
+            crate::log_events::emit(crate::log_events::LogEvent::HandshakeRejectedHostLocked {
+                session: crate::log_events::Sensitive(key),
+            });
             // IMPORTANT: Do NOT send `build_access_declined_packet(4)` here! Legacy iDisplay maps
             // reason=4 to "This device is blacklisted". Closing the socket cleanly reports a
             // temporary disconnect until the host is unlocked.

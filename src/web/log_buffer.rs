@@ -17,6 +17,8 @@ pub struct LogEntry {
     pub ts: u64,
     pub level: String,
     pub target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<String>,
     pub message: String,
 }
 
@@ -26,6 +28,18 @@ impl LogBuffer {
     }
 
     pub fn push(&self, level: String, target: String, message: String) {
+        let event_id =
+            crate::log_events::LogCode::extract_from_message(&message).map(|c| c.as_str().to_string());
+        self.push_with_event_id(level, target, event_id, message);
+    }
+
+    pub fn push_with_event_id(
+        &self,
+        level: String,
+        target: String,
+        event_id: Option<String>,
+        message: String,
+    ) {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -38,6 +52,7 @@ impl LogBuffer {
                 ts,
                 level,
                 target,
+                event_id,
                 message,
             });
         }
@@ -93,6 +108,16 @@ impl<S: tracing::Subscriber> Layer<S> for LogBufferLayer {
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
         let meta = event.metadata();
+        if let Some((code, pre_sanitized)) = crate::log_events::current_emitted_event() {
+            let sanitized = crate::debug_trace::sanitize_log_message(&pre_sanitized);
+            self.buffer.push_with_event_id(
+                meta.level().to_string(),
+                meta.target().to_string(),
+                Some(code.as_str().to_string()),
+                sanitized,
+            );
+            return;
+        }
         let mut visitor = MessageVisitor(String::new());
         event.record(&mut visitor);
         let sanitized = crate::debug_trace::sanitize_log_message(&visitor.0);

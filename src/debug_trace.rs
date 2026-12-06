@@ -1,167 +1,25 @@
-//! Opt-in structured JSONL debug recorder (`--debug` / `--debug-log <PATH>`).
+//! Runtime debug toggle (`--debug` / `POST /api/admin/debug`), in-memory structured trace ring,
+//! and privacy-sanitizing helpers for logs and exported diagnostic bundles.
 //!
-//! When enabled, records a chronological, privacy-sanitized timeline of:
-//! - Startup environment & configuration (tokens/passwords stripped)
-//! - All `idis` tracing logs down to `DEBUG` level
-//! - iPad Wi-Fi/USB handshakes, orientation/resolution changes, stream stats & drops
-//! - Web Admin actions & browser MSE viewer telemetry
-//!
-//! Disabled by default (zero disk writes, zero overhead).
+//! Records a bounded 200-entry sanitized timeline in memory (zero disk writes) and provides
+//! PII/network redaction utilities shared by Web logs and `/api/admin/debug/bundle`.
 
-use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
-use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tracing_subscriber::Layer;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-const MAX_DEBUG_LOG_BYTES: usize = 20 * 1024 * 1024; // 20 MiB cap
 const MAX_RECENT_EVENTS: usize = 200;
 
 type LogLevelToggler = Arc<dyn Fn(bool) + Send + Sync>;
 
-static GLOBAL_RECORDER: OnceLock<Arc<DebugRecorder>> = OnceLock::new();
 static DEBUG_LOG_ENABLED: AtomicBool = AtomicBool::new(false);
 static LOG_LEVEL_TOGGLER: OnceLock<LogLevelToggler> = OnceLock::new();
 static RECENT_EVENTS: OnceLock<Mutex<VecDeque<Value>>> = OnceLock::new();
 
 fn recent_events_buf() -> &'static Mutex<VecDeque<Value>> {
     RECENT_EVENTS.get_or_init(|| Mutex::new(VecDeque::with_capacity(MAX_RECENT_EVENTS)))
-}
-
-struct RecorderInner {
-    writer: BufWriter<File>,
-    bytes_written: usize,
-    truncated: bool,
-}
-
-pub struct DebugRecorder {
-    path: PathBuf,
-    started_at: Instant,
-    inner: Mutex<RecorderInner>,
-}
-
-impl DebugRecorder {
-    pub fn open(path: PathBuf) -> Result<Arc<Self>> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).with_context(|| {
-                    format!("failed to create debug log directory {}", parent.display())
-                })?;
-            }
-        }
-        // Preserve one previous non-empty debug trace across crash-restarts (`<path>.prev`)
-        // instead of unconditionally truncating pre-crash diagnostics.
-        if fs::metadata(&path).ok().is_some_and(|m| m.len() > 0) {
-            let prev_name = format!(
-                "{}.prev",
-                path.file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("debug.jsonl")
-            );
-            let _ = fs::rename(&path, path.with_file_name(prev_name));
-        }
-        let mut opts = OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let file = opts
-            .open(&path)
-            .with_context(|| format!("failed to open debug log file {}", path.display()))?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-        }
-
-        Ok(Arc::new(Self {
-            path,
-            started_at: Instant::now(),
-            inner: Mutex::new(RecorderInner {
-                writer: BufWriter::new(file),
-                bytes_written: 0,
-                truncated: false,
-            }),
-        }))
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn write_event(&self, category: &str, event: &str, data: Value) {
-        let ts_unix_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let elapsed_ms = self.started_at.elapsed().as_millis() as u64;
-        let clean_data = sanitize_json_value(data);
-        let line = json!({
-            "ts_unix_ms": ts_unix_ms,
-            "elapsed_ms": elapsed_ms,
-            "cat": category,
-            "event": event,
-            "data": clean_data,
-        });
-        let Ok(mut encoded) = serde_json::to_string(&line) else {
-            return;
-        };
-        encoded.push('\n');
-
-        let Ok(mut guard) = self.inner.lock() else {
-            return;
-        };
-        if guard.truncated {
-            return;
-        }
-        if guard.bytes_written + encoded.len() > MAX_DEBUG_LOG_BYTES {
-            guard.truncated = true;
-            let note = format!(
-                "{{\"ts_unix_ms\":{ts_unix_ms},\"elapsed_ms\":{elapsed_ms},\"cat\":\"debug\",\"event\":\"truncated\",\"data\":{{\"max_bytes\":{MAX_DEBUG_LOG_BYTES}}}}}\n"
-            );
-            let _ = guard.writer.write_all(note.as_bytes());
-            let _ = guard.writer.flush();
-            return;
-        }
-        if guard.writer.write_all(encoded.as_bytes()).is_ok()
-            && guard.writer.flush().is_ok()
-        {
-            guard.bytes_written += encoded.len();
-        }
-    }
-
-    pub fn flush(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
-            let _ = guard.writer.flush();
-        }
-    }
-}
-
-/// Generate a default timestamped debug log path in the current working directory.
-pub fn default_debug_log_path() -> PathBuf {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let (y, mo, d, h, mi, s) = unix_secs_to_utc_ymdhms(secs);
-    PathBuf::from(format!(
-        "idis-debug-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}Z.jsonl"
-    ))
-}
-
-/// Initialize the global debug recorder. Must be called once near process startup.
-pub fn init_global(path: PathBuf) -> Result<Arc<DebugRecorder>> {
-    let rec = DebugRecorder::open(path)?;
-    let _ = GLOBAL_RECORDER.set(rec.clone());
-    Ok(rec)
 }
 
 /// Register the live `tracing_subscriber::reload` callback so Web Admin can hot-toggle DEBUG logs.
@@ -193,23 +51,17 @@ pub fn recent_events() -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// Returns `true` if runtime DEBUG logging is enabled (reflects `--debug` and `POST /api/admin/debug`
-/// independently of `--debug-log` file recording so the Web Admin toggle never gets stuck).
+/// Returns `true` if runtime DEBUG logging is enabled (`--debug` or `POST /api/admin/debug`).
 pub fn is_debug_logging_enabled() -> bool {
     DEBUG_LOG_ENABLED.load(Ordering::Acquire)
 }
 
 pub fn is_enabled() -> bool {
-    DEBUG_LOG_ENABLED.load(Ordering::Acquire) || GLOBAL_RECORDER.get().is_some()
-}
-
-pub fn active_path() -> Option<PathBuf> {
-    GLOBAL_RECORDER.get().map(|r| r.path().to_path_buf())
+    DEBUG_LOG_ENABLED.load(Ordering::Acquire)
 }
 
 /// Record a structured debug event:
 /// - Appends sanitized event to the 200-entry in-memory ring buffer (always available for `/api/admin/debug/bundle`).
-/// - Writes sanitized JSONL event when `--debug-log <PATH>` is active.
 /// - Emits a standard `tracing::debug!` log entry when `--debug` or runtime debug is active.
 pub fn record(category: &str, event: &str, data: Value) {
     let clean_data = sanitize_json_value(data);
@@ -229,9 +81,6 @@ pub fn record(category: &str, event: &str, data: Value) {
                 "data": clean_data,
             }));
         }
-    }
-    if let Some(rec) = GLOBAL_RECORDER.get() {
-        rec.write_event(category, event, clean_data.clone());
     }
     if category != "log" && DEBUG_LOG_ENABLED.load(Ordering::Acquire) {
         tracing::debug!(target: "idis::debug", "[{category}] {event}: {clean_data}");
@@ -305,49 +154,8 @@ pub fn sanitize_json_value(val: Value) -> Value {
     sanitize_json_with_parent(val, None)
 }
 
-pub fn flush_global() {
-    if let Some(rec) = GLOBAL_RECORDER.get() {
-        rec.flush();
-    }
-}
-
-/// `tracing_subscriber::Layer` forwarding tracing events into the debug JSONL file.
-pub struct DebugTraceLayer {
-    recorder: Arc<DebugRecorder>,
-}
-
-impl DebugTraceLayer {
-    pub fn new(recorder: Arc<DebugRecorder>) -> Self {
-        Self { recorder }
-    }
-}
-
-struct TraceVisitor(String);
-
-impl tracing::field::Visit for TraceVisitor {
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            self.0 = format!("{value:?}");
-        } else if self.0.is_empty() {
-            self.0 = format!("{}={value:?}", field.name());
-        } else {
-            self.0.push_str(&format!(" {}={value:?}", field.name()));
-        }
-    }
-
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        if field.name() == "message" {
-            self.0 = value.to_string();
-        } else if self.0.is_empty() {
-            self.0 = format!("{}={value}", field.name());
-        } else {
-            self.0.push_str(&format!(" {}={value}", field.name()));
-        }
-    }
-}
-
 /// Redact PII (MAC addresses, UIDs, device names, tokens, Unix & Windows home usernames)
-/// from raw tracing strings before writing them to `--debug` JSONL or diagnostic reports.
+/// from raw tracing strings before displaying them in Web logs or exporting diagnostic bundles.
 pub fn sanitize_log_message(input: &str) -> String {
     if input.contains("Generated random Web Admin token") {
         return "Generated random Web Admin token: <redacted>".to_string();
@@ -758,73 +566,21 @@ pub fn sanitize_bundle_json(val: Value) -> Value {
     sanitize_bundle_value(sanitize_json_value(val))
 }
 
-impl<S: tracing::Subscriber> Layer<S> for DebugTraceLayer {
-    fn on_event(
-        &self,
-        event: &tracing::Event<'_>,
-        _ctx: tracing_subscriber::layer::Context<'_, S>,
-    ) {
-        let meta = event.metadata();
-        let mut visitor = TraceVisitor(String::new());
-        event.record(&mut visitor);
-        let msg = sanitize_log_message(&visitor.0);
-        self.recorder.write_event(
-            "log",
-            meta.level().as_str(),
-            json!({
-                "target": meta.target(),
-                "message": msg,
-            }),
-        );
-    }
-}
-
-/// Convert Unix epoch seconds to UTC (year, month, day, hour, minute, second) without extra crates.
-fn unix_secs_to_utc_ymdhms(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
-    let s = (secs % 60) as u32;
-    let total_mins = secs / 60;
-    let mi = (total_mins % 60) as u32;
-    let total_hours = total_mins / 60;
-    let h = (total_hours % 24) as u32;
-    let days = (total_hours / 24) as i64;
-
-    // Howard Hinnant's civil_from_days algorithm
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let mo = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-    let year = y + if mo <= 2 { 1 } else { 0 };
-    (year, mo, d, h, mi, s)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn converts_unix_timestamp_and_writes_valid_jsonl() {
-        assert_eq!(unix_secs_to_utc_ymdhms(0), (1970, 1, 1, 0, 0, 0));
-        assert_eq!(unix_secs_to_utc_ymdhms(1_700_000_000), (2023, 11, 14, 22, 13, 20));
-
-        let path = std::env::temp_dir().join(format!(
-            "idis_debug_trace_test_{}.jsonl",
-            std::process::id()
-        ));
-        let rec = DebugRecorder::open(path.clone()).unwrap();
-        rec.write_event("test", "hello", json!({"n": 42}));
-        rec.flush();
-
-        let content = fs::read_to_string(&path).unwrap();
-        let _ = fs::remove_file(&path);
-        let parsed: Value = serde_json::from_str(content.trim()).unwrap();
-        assert_eq!(parsed["cat"], "test");
-        assert_eq!(parsed["event"], "hello");
-        assert_eq!(parsed["data"]["n"], 42);
+    fn records_recent_events_and_sanitizes_pii() {
+        record("test", "hello", json!({"n": 42, "token": "secret-tok"}));
+        let events = recent_events();
+        let last = events
+            .iter()
+            .rev()
+            .find(|e| e["cat"] == "test" && e["event"] == "hello")
+            .expect("recorded test event should be present in recent_events");
+        assert_eq!(last["data"]["n"], 42);
+        assert_eq!(last["data"]["token"], "<redacted>");
 
         let sanitized = sanitize_log_message(
             r#"Handshake from /home/bob/x and C:\Users\Alice\idis (name="My Tablet", uid="0000 0001", fp=fp:11223344556677889900aabb, fingerprint=fp:aabbccddeeff001122334455, idis_vid=deadbeef01234567, peer=aa:bb:cc:dd:ee:ff) /view?token=secret123 view_token=false"#,

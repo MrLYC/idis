@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 impl SessionRegistry {
     pub fn attach_data_channel(&self, key: &str, data_writer: SharedFrameWriter) -> Result<(u64, u64)> {
@@ -402,7 +402,11 @@ impl SessionRegistry {
             }
             Err(e) => {
                 self.record_capture_error("ipad", &e);
-                error!("[{key}] failed to start display capture/encoder: {e:#}");
+                let err_msg = format!("{e:#}");
+                crate::log_events::emit(crate::log_events::LogEvent::DisplayCaptureStartFailed {
+                    session: crate::log_events::Sensitive(key),
+                    err: crate::log_events::Scrubbed(&err_msg),
+                });
                 // Clear & close the stored data_writer ONLY for new socket attachments (not live screen switches)
                 // so a failed live screen switch never kills the healthy iPad TCP/USB socket.
                 if close_prev_writer {
@@ -892,8 +896,11 @@ impl SessionRegistry {
                                 .unwrap_or_else(|| {
                                     "采集/编码进程意外退出，视频流已中断".to_string()
                                 });
-                            warn!(
-                                "[{key_v}] capture frame channel closed unexpectedly — closing data socket ({err_detail})"
+                            crate::log_events::emit(
+                                crate::log_events::LogEvent::CaptureFrameChannelClosed {
+                                    session: crate::log_events::Sensitive(key_v.as_str()),
+                                    detail: crate::log_events::Scrubbed(err_detail.as_str()),
+                                },
                             );
                             Self::record_capture_error_raw(
                                 &last_capture_err_v,
@@ -1319,7 +1326,13 @@ impl SessionRegistry {
                                     apply_t.bitrate_mbps,
                                     apply_t.max_pixel_edge,
                                 ) {
-                                    warn!("[{key_v}] ABR stream quality update failed (will retry): {e:#}");
+                                    let err_msg = format!("{e:#}");
+                                    crate::log_events::emit(
+                                        crate::log_events::LogEvent::AbrQualityUpdateFailed {
+                                            scope: crate::log_events::Sensitive(key_v.as_str()),
+                                            err: crate::log_events::Scrubbed(&err_msg),
+                                        },
+                                    );
                                 } else {
                                     last_applied_stream = Some((
                                         apply_fps,
@@ -1545,8 +1558,13 @@ impl SessionRegistry {
                                                     | io::ErrorKind::AddrNotAvailable
                                             );
                                             if fatal || udp_err_streak >= 5 {
-                                                warn!(
-                                                    "[{key_c}] UDP cursor send to {target} failed ({e}); falling back to Telemetry cursor"
+                                                let reason = format!("to {target}: {e}");
+                                                crate::log_events::emit(
+                                                    crate::log_events::LogEvent::UdpCursorFallbackTelemetry {
+                                                        session: crate::log_events::Sensitive(key_c.as_str()),
+                                                        reason: crate::log_events::Scrubbed(reason.as_str()),
+                                                        is_client_request: crate::log_events::Public(false),
+                                                    },
                                                 );
                                                 udp_flag.store(false, Ordering::Release);
                                             }
@@ -1877,8 +1895,10 @@ impl SessionRegistry {
                 .dropped_no_permission
                 .fetch_add(1, Ordering::Relaxed);
             if n == 0 || n == 20 {
-                warn!(
-                    "[{key}] Dropping incoming remote input because OS Accessibility permission is NOT granted (if you upgraded idis or switched to launchd, remove and re-add idis in System Settings -> Privacy & Security -> Accessibility)"
+                crate::log_events::emit(
+                    crate::log_events::LogEvent::RemoteInputDroppedNoPermission {
+                        session: crate::log_events::Sensitive(key),
+                    },
                 );
                 crate::debug_trace::record(
                     "input",
@@ -1932,9 +1952,14 @@ impl SessionRegistry {
                             .take(24)
                             .map(|b| format!("{b:02x}"))
                             .collect();
-                        warn!(
-                            "[{key}] Failed to decode input packet on Data channel (len={}, head={head_hex}): {e:#}",
-                            bytes.len()
+                        let err_msg = format!("{e:#}");
+                        crate::log_events::emit(
+                            crate::log_events::LogEvent::RemoteInputDecodeFailed {
+                                session: crate::log_events::Sensitive(key),
+                                len: crate::log_events::Public(bytes.len()),
+                                head_hex: crate::log_events::Public(head_hex.as_str()),
+                                err: crate::log_events::Scrubbed(&err_msg),
+                            },
                         );
                         crate::debug_trace::record(
                             "input",

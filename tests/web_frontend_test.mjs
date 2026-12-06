@@ -1536,8 +1536,23 @@ console.log('PASS [4/6]: Trust policy draft/confirm, copy discipline & gesture b
   );
   assert.ok(
     bridgeSrc.includes('int32_t id_macos_display_screenshot_png(')
-      && bridgeSrc.includes('CVPixelBufferRetain(strongSelf.lastPixelBuffer)'),
-    'macos/bridge.m must provide id_macos_display_screenshot_png and preserve lastPixelBuffer across refineTimer'
+      && bridgeSrc.includes('CVPixelBufferRetain(strongSelf.lastPixelBuffer)')
+      && bridgeSrc.includes('IDCGWindowListCreateImageFn')
+      && bridgeSrc.includes('IDAXUIElementGetWindowFn')
+      && bridgeSrc.includes('_AXUIElementGetWindow')
+      && bridgeSrc.includes('window_sc_screenshot')
+      && bridgeSrc.includes('window_cg_image')
+      && bridgeSrc.includes('frameSt.integerValue == 3'),
+    'macos/bridge.m must provide id_macos_display_screenshot_png, cross-Space single-window fallback, and _AXUIElementGetWindow activation'
+  );
+  // viewer.html fullscreen non-controller HUD drag & configurable control-toggle hotkey guardrails
+  assert.ok(
+    viewerHtml.includes('id="fsHudDragHandle"')
+      && viewerHtml.includes('idis_fs_hud_pos_v1')
+      && viewerHtml.includes('id="controlHotkeyPopover"')
+      && viewerHtml.includes('idis_ctrl_toggle_hotkey_v1')
+      && viewerHtml.includes('matchesControlToggleHotkey'),
+    'viewer.html must support non-controller fullscreen HUD dragging and configurable control/view toggle shortcut'
   );
 }
 console.log('PASS [5/6]: macos/bridge.m static Objective-C selector & main RunLoop anti-freeze guardrails verified');

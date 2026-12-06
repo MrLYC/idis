@@ -816,6 +816,13 @@ typedef CFTypeRef _Nullable (*IDCGDisplayStreamCreateWithDispatchQueueFn)(
 typedef CGError (*IDCGDisplayStreamStartFn)(CFTypeRef stream);
 typedef CGError (*IDCGDisplayStreamStopFn)(CFTypeRef stream);
 typedef CGImageRef _Nullable (*IDCGDisplayCreateImageFn)(CGDirectDisplayID displayID);
+typedef CGImageRef _Nullable (*IDCGWindowListCreateImageFn)(
+    CGRect screenBounds,
+    CGWindowListOption listOption,
+    CGWindowID windowID,
+    CGWindowImageOption imageOption
+);
+typedef AXError (*IDAXUIElementGetWindowFn)(AXUIElementRef element, CGWindowID *windowID);
 
 @protocol IDSCScreenshotManagerProto <NSObject>
 + (void)captureImageWithFilter:(id)contentFilter
@@ -915,6 +922,7 @@ static CVPixelBufferRef id_pixel_buffer_from_cgimage(CGImageRef image, uint32_t 
     _Atomic uint32_t _captureTier;
     _Atomic uint32_t _nullPbLogCount;
     _Atomic BOOL _fallbackBusy;
+    _Atomic BOOL _windowFallbackActive;
     // Active SCStream capture FPS; focus/ABR FPS drops below this pace raw frames before
     // VTCompressionSession instead of blocking on `[SCStream updateConfiguration:]`.
     _Atomic uint32_t _scConfiguredFps;
@@ -974,6 +982,8 @@ static CVPixelBufferRef id_pixel_buffer_from_cgimage(CGImageRef image, uint32_t 
 @property (nonatomic, strong) dispatch_source_t fallbackPollTimer;
 @property (nonatomic, strong) id fallbackScFilter;
 @property (nonatomic, strong) id fallbackScConfig;
+@property (nonatomic, assign) uint32_t fallbackWidth;
+@property (nonatomic, assign) uint32_t fallbackHeight;
 - (void)handleVTEncodeFailure:(OSStatus)status isRefine:(BOOL)isRefine;
 - (void)scheduleCaptureRestartAfterMs:(int64_t)delayMs targetW:(uint32_t)targetW targetH:(uint32_t)targetH attempt:(int)attempt;
 - (void)processFallbackPixelBuffer:(CVPixelBufferRef)pb sourceTag:(const char *)sourceTag;
@@ -1746,7 +1756,10 @@ static void id_configure_sc_capture_resolution(
     }
     self.fallbackScFilter = nil;
     self.fallbackScConfig = nil;
+    self.fallbackWidth = 0;
+    self.fallbackHeight = 0;
     atomic_store_explicit(&_fallbackBusy, NO, memory_order_release);
+    atomic_store_explicit(&_windowFallbackActive, NO, memory_order_release);
 
     if (self.cgDisplayStream) {
         CFTypeRef cgStream = self.cgDisplayStream;
@@ -1782,7 +1795,9 @@ static void id_configure_sc_capture_resolution(
     }
     uint32_t pbW = (uint32_t)CVPixelBufferGetWidth(pb) & ~1u;
     uint32_t pbH = (uint32_t)CVPixelBufferGetHeight(pb) & ~1u;
-    if (pbW < 320 || pbH < 240) return;
+    uint32_t minW = (self.windowID != 0) ? 128u : 320u;
+    uint32_t minH = (self.windowID != 0) ? 96u : 240u;
+    if (pbW < minW || pbH < minH) return;
 
     BOOL firstPb = !atomic_exchange_explicit(&_loggedFirstPb, YES, memory_order_acq_rel);
     if (firstPb) {
@@ -1814,24 +1829,37 @@ static void id_configure_sc_capture_resolution(
     }
     self.fallbackScFilter = filter;
     self.fallbackScConfig = cfg;
+    self.fallbackWidth = w;
+    self.fallbackHeight = h;
     atomic_store_explicit(&_fallbackBusy, NO, memory_order_release);
+    if (self.windowID != 0) {
+        atomic_store_explicit(&_windowFallbackActive, YES, memory_order_release);
+    }
 
     uint32_t pollFps = fps > 0 ? MIN(fps, 30u) : 15u;
     uint64_t intervalNs = (uint64_t)(1000000000ULL / (uint64_t)pollFps);
     CGDirectDisplayID targetID = self.displayID;
+    uint32_t targetWinID = self.windowID;
     uint64_t startGen = atomic_load_explicit(&_generation, memory_order_acquire);
     Class ssCls = NSClassFromString(@"SCScreenshotManager");
     BOOL canUseSCScreenshot = (ssCls != Nil && [ssCls respondsToSelector:@selector(captureImageWithFilter:configuration:completionHandler:)] && filter != nil && cfg != nil);
-    IDCGDisplayCreateImageFn cgCreateImage = (IDCGDisplayCreateImageFn)dlsym(RTLD_DEFAULT, "CGDisplayCreateImage");
+    IDCGDisplayCreateImageFn cgCreateImage = (targetWinID == 0)
+        ? (IDCGDisplayCreateImageFn)dlsym(RTLD_DEFAULT, "CGDisplayCreateImage")
+        : NULL;
+    IDCGWindowListCreateImageFn cgWinCreateImage = (targetWinID != 0)
+        ? (IDCGWindowListCreateImageFn)dlsym(RTLD_DEFAULT, "CGWindowListCreateImage")
+        : NULL;
     id_diag_log(
         "fallback_poll_start",
-        @"displayID=%u size=%ux%u pollFps=%u scScreenshot=%d cgCreateImage=%d",
+        @"displayID=%u windowID=%u size=%ux%u pollFps=%u scScreenshot=%d cgCreateImage=%d cgWinImage=%d",
         targetID,
+        targetWinID,
         w,
         h,
         pollFps,
         canUseSCScreenshot ? 1 : 0,
-        cgCreateImage != NULL ? 1 : 0
+        cgCreateImage != NULL ? 1 : 0,
+        cgWinCreateImage != NULL ? 1 : 0
     );
 
     __weak typeof(self) weakSelf = self;
@@ -1863,7 +1891,7 @@ static void id_configure_sc_capture_resolution(
                                     CVPixelBufferRef pb = id_pixel_buffer_from_cgimage(img, w, h);
                                     CGImageRelease(img);
                                     if (pb) {
-                                        [strongSelf processFallbackPixelBuffer:pb sourceTag:"sc_screenshot"];
+                                        [strongSelf processFallbackPixelBuffer:pb sourceTag:(targetWinID != 0 ? "window_sc_screenshot" : "sc_screenshot")];
                                         CVPixelBufferRelease(pb);
                                     }
                                     atomic_store_explicit(&strongSelf->_fallbackBusy, NO, memory_order_release);
@@ -1871,29 +1899,55 @@ static void id_configure_sc_capture_resolution(
                             });
                         } else {
                             if (err) {
-                                id_diag_log("fallback_sc_screenshot_err", @"err=%@", err.localizedDescription);
+                                id_diag_log("fallback_sc_screenshot_err", @"windowID=%u err=%@", targetWinID, err.localizedDescription);
                             }
-                            if (cgCreateImage) {
-                                CGImageRef cgImg = cgCreateImage(targetID);
-                                if (cgImg) {
-                                    dispatch_async(strongSelf.queue, ^{
-                                        @autoreleasepool {
-                                            CVPixelBufferRef pb = id_pixel_buffer_from_cgimage(cgImg, w, h);
-                                            CGImageRelease(cgImg);
-                                            if (pb) {
-                                                [strongSelf processFallbackPixelBuffer:pb sourceTag:"cg_image"];
-                                                CVPixelBufferRelease(pb);
-                                            }
-                                            atomic_store_explicit(&strongSelf->_fallbackBusy, NO, memory_order_release);
+                            CGImageRef cgImg = NULL;
+                            const char *cgTag = "cg_image";
+                            if (targetWinID != 0 && cgWinCreateImage) {
+                                cgImg = cgWinCreateImage(
+                                    CGRectNull,
+                                    kCGWindowListOptionIncludingWindow,
+                                    (CGWindowID)targetWinID,
+                                    kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution
+                                );
+                                cgTag = "window_cg_image";
+                            } else if (cgCreateImage) {
+                                cgImg = cgCreateImage(targetID);
+                            }
+                            if (cgImg) {
+                                dispatch_async(strongSelf.queue, ^{
+                                    @autoreleasepool {
+                                        CVPixelBufferRef pb = id_pixel_buffer_from_cgimage(cgImg, w, h);
+                                        CGImageRelease(cgImg);
+                                        if (pb) {
+                                            [strongSelf processFallbackPixelBuffer:pb sourceTag:cgTag];
+                                            CVPixelBufferRelease(pb);
                                         }
-                                    });
-                                    return;
-                                }
+                                        atomic_store_explicit(&strongSelf->_fallbackBusy, NO, memory_order_release);
+                                    }
+                                });
+                                return;
                             }
                             atomic_store_explicit(&strongSelf->_fallbackBusy, NO, memory_order_release);
                         }
                     }
                 }];
+            } else if (targetWinID != 0 && cgWinCreateImage) {
+                CGImageRef cgImg = cgWinCreateImage(
+                    CGRectNull,
+                    kCGWindowListOptionIncludingWindow,
+                    (CGWindowID)targetWinID,
+                    kCGWindowImageBoundsIgnoreFraming | kCGWindowImageBestResolution
+                );
+                if (cgImg) {
+                    CVPixelBufferRef pb = id_pixel_buffer_from_cgimage(cgImg, w, h);
+                    CGImageRelease(cgImg);
+                    if (pb) {
+                        [strongSelf processFallbackPixelBuffer:pb sourceTag:"window_cg_image"];
+                        CVPixelBufferRelease(pb);
+                    }
+                }
+                atomic_store_explicit(&strongSelf->_fallbackBusy, NO, memory_order_release);
             } else if (cgCreateImage) {
                 CGImageRef cgImg = cgCreateImage(targetID);
                 if (cgImg) {
@@ -2177,6 +2231,17 @@ static void id_configure_sc_capture_resolution(
                     cfg.width = cfgW;
                     cfg.height = cfgH;
                     cfg.scalesToFit = YES;
+                    if (isSingleWindow) {
+                        if ([cfg respondsToSelector:NSSelectorFromString(@"setPreservesAspectRatio:")]) {
+                            [cfg setValue:@(YES) forKey:@"preservesAspectRatio"];
+                        }
+                        if ([cfg respondsToSelector:NSSelectorFromString(@"setIgnoreShadowsSingleWindow:")]) {
+                            [cfg setValue:@(YES) forKey:@"ignoreShadowsSingleWindow"];
+                        }
+                        if ([cfg respondsToSelector:NSSelectorFromString(@"setIncludeChildWindows:")]) {
+                            [cfg setValue:@(NO) forKey:@"includeChildWindows"];
+                        }
+                    }
                     BOOL wantCursor = atomic_load_explicit(&self->_atomicShowCursor, memory_order_acquire);
                     cfg.showsCursor = wantCursor;
                     if (tier == 0) {
@@ -2215,6 +2280,19 @@ static void id_configure_sc_capture_resolution(
                         dispatch_semaphore_signal(sem);
                         return;
                     }
+                    // Reset first-frame tracking BEFORE startCaptureWithCompletionHandler: so a fast
+                    // initial frame arriving before the completion handler is NEVER wiped out (which
+                    // otherwise caused sc_first_frame_watchdog to falsely kill static cross-Space streams).
+                    atomic_store_explicit(&self->_loggedFirstPb, NO, memory_order_release);
+                    atomic_store_explicit(&self->_nullPbLogCount, 0, memory_order_release);
+                    atomic_store_explicit(&self->_windowResizePending, NO, memory_order_release);
+                    atomic_store_explicit(&self->_windowFallbackActive, NO, memory_order_release);
+                    if (isSingleWindow) {
+                        self.fallbackScFilter = filter;
+                        self.fallbackScConfig = cfg;
+                        self.fallbackWidth = cfgW;
+                        self.fallbackHeight = cfgH;
+                    }
                     [stream startCaptureWithCompletionHandler:^(NSError *startErr) {
                         @autoreleasepool {
                             BOOL stale = atomic_load_explicit(&timedOut, memory_order_acquire)
@@ -2222,9 +2300,6 @@ static void id_configure_sc_capture_resolution(
                                 || atomic_load_explicit(&self->_generation, memory_order_acquire) != startGen;
                             if (!startErr && !stale) {
                                 self.scStream = stream;
-                                atomic_store_explicit(&self->_loggedFirstPb, NO, memory_order_release);
-                                atomic_store_explicit(&self->_nullPbLogCount, 0, memory_order_release);
-                                atomic_store_explicit(&self->_windowResizePending, NO, memory_order_release);
                                 self.windowScaleRebuildPending = NO;
                                 ok = YES;
                             } else if (!startErr) {
@@ -2270,6 +2345,39 @@ static void id_configure_sc_capture_resolution(
                                                           showCursor:fallbackCursor];
             }
             if (ok) {
+                if (isSingleWindow) {
+                    // If a single window lives on another macOS Space and SCStream has not yet
+                    // delivered a live CVPixelBuffer after 450ms (e.g. SCFrameStatusSuspended),
+                    // start a 2fps SCScreenshotManager/CGWindowListCreateImage fallback alongside
+                    // SCStream so PiP opens immediately without switching Spaces.
+                    __weak typeof(self) weakWinFb = self;
+                    dispatch_after(
+                        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(450ULL * NSEC_PER_MSEC)),
+                        self.lifecycleQueue,
+                        ^{
+                            @autoreleasepool {
+                                IDCaptureController *strongWin = weakWinFb;
+                                if (!strongWin
+                                    || atomic_load_explicit(&strongWin->_stopped, memory_order_acquire)
+                                    || atomic_load_explicit(&strongWin->_sleeping, memory_order_acquire)
+                                    || atomic_load_explicit(&strongWin->_paused, memory_order_acquire)
+                                    || atomic_load_explicit(&strongWin->_generation, memory_order_acquire) != startGen
+                                    || atomic_load_explicit(&strongWin->_loggedFirstPb, memory_order_acquire)
+                                    || strongWin.fallbackPollTimer != nil) {
+                                    return;
+                                }
+                                if (strongWin.fallbackScFilter && strongWin.fallbackScConfig
+                                    && strongWin.fallbackWidth >= 128 && strongWin.fallbackHeight >= 96) {
+                                    [strongWin startFallbackPollLockedWithFilter:strongWin.fallbackScFilter
+                                                                          config:strongWin.fallbackScConfig
+                                                                           width:strongWin.fallbackWidth
+                                                                          height:strongWin.fallbackHeight
+                                                                             fps:2];
+                                }
+                            }
+                        }
+                    );
+                }
                 uint32_t maxWatchTier = isSingleWindow ? 1u : 2u;
                 if (tier < maxWatchTier) {
                     // First-frame watchdog with automatic escalation for Intel/AMD Macs where
@@ -2833,16 +2941,16 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
         || type != SCStreamOutputTypeScreen) return;
     CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!pb) {
+        NSNumber *frameSt = nil;
+        if (@available(macOS 12.3, *)) {
+            CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+            if (atts && CFArrayGetCount(atts) > 0) {
+                NSDictionary *att = (__bridge NSDictionary *)CFArrayGetValueAtIndex(atts, 0);
+                frameSt = att[SCStreamFrameInfoStatus];
+            }
+        }
         uint32_t nullCnt = atomic_fetch_add_explicit(&_nullPbLogCount, 1, memory_order_relaxed) + 1;
         if (nullCnt <= 5) {
-            NSNumber *frameSt = nil;
-            if (@available(macOS 12.3, *)) {
-                CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
-                if (atts && CFArrayGetCount(atts) > 0) {
-                    NSDictionary *att = (__bridge NSDictionary *)CFArrayGetValueAtIndex(atts, 0);
-                    frameSt = att[SCStreamFrameInfoStatus];
-                }
-            }
             id_diag_log(
                 "sc_null_pb",
                 @"displayID=%u count=%u status=%@ tier=%u",
@@ -2852,7 +2960,55 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
                 atomic_load_explicit(&_captureTier, memory_order_acquire)
             );
         }
+        // SCFrameStatusSuspended (3) on a single window means WindowServer suspended live SCStream
+        // delivery (typically because the window resides on another macOS Space). Kick off the 2fps
+        // cross-Space snapshot fallback immediately while keeping SCStream alive for Space return.
+        if (self.windowID != 0
+            && frameSt != nil
+            && frameSt.integerValue == 3
+            && !atomic_exchange_explicit(&_windowFallbackActive, YES, memory_order_acq_rel)) {
+            uint64_t curGen = atomic_load_explicit(&_generation, memory_order_acquire);
+            __weak typeof(self) weakSelf = self;
+            dispatch_async(self.lifecycleQueue, ^{
+                @autoreleasepool {
+                    IDCaptureController *strongSelf = weakSelf;
+                    if (!strongSelf
+                        || atomic_load_explicit(&strongSelf->_stopped, memory_order_acquire)
+                        || atomic_load_explicit(&strongSelf->_sleeping, memory_order_acquire)
+                        || atomic_load_explicit(&strongSelf->_paused, memory_order_acquire)
+                        || atomic_load_explicit(&strongSelf->_generation, memory_order_acquire) != curGen) {
+                        return;
+                    }
+                    if (!strongSelf.fallbackPollTimer
+                        && strongSelf.fallbackScFilter
+                        && strongSelf.fallbackScConfig
+                        && strongSelf.fallbackWidth >= 128
+                        && strongSelf.fallbackHeight >= 96) {
+                        [strongSelf startFallbackPollLockedWithFilter:strongSelf.fallbackScFilter
+                                                               config:strongSelf.fallbackScConfig
+                                                                width:strongSelf.fallbackWidth
+                                                               height:strongSelf.fallbackHeight
+                                                                  fps:2];
+                    }
+                }
+            });
+        }
         return;
+    }
+
+    // Native SCStream pixel buffer arrived on a single window: cancel cross-Space snapshot fallback
+    // so on-screen windows run at full native SCStream FPS with zero snapshot overhead.
+    if (self.windowID != 0 && atomic_exchange_explicit(&_windowFallbackActive, NO, memory_order_acq_rel)) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(self.lifecycleQueue, ^{
+            @autoreleasepool {
+                IDCaptureController *strongSelf = weakSelf;
+                if (strongSelf && strongSelf.fallbackPollTimer) {
+                    dispatch_source_cancel(strongSelf.fallbackPollTimer);
+                    strongSelf.fallbackPollTimer = nil;
+                }
+            }
+        });
     }
 
     uint32_t pbW = (uint32_t)CVPixelBufferGetWidth(pb) & ~1u;
@@ -4142,8 +4298,12 @@ static BOOL id_window_passes_share_filter(
     if (layer == 3 && !(isRegular && w >= 200 && h >= 140)) return NO;
     // Stage Manager / Minimal-titlebar apps (such as iTerm2) frequently report an empty
     // kCGWindowName while docked off-stage (onScreen == NO). Retain them when owned by a
-    // regular GUI application with non-trivial window dimensions so they never vanish.
-    if (!onScreen && title.length == 0 && !(isRegular && w >= 200 && h >= 140)) return NO;
+    // regular GUI application with non-trivial window dimensions, while skipping macOS's
+    // unmapped 500x500 default NSWindow backing stubs that carry no real window content.
+    if (!onScreen && title.length == 0) {
+        if (w == 500 && h == 500) return NO;
+        if (!(isRegular && w >= 200 && h >= 140)) return NO;
+    }
     if (outOwner) *outOwner = owner;
     if (outTitle) *outTitle = title;
     if (outW) *outW = w;
@@ -4263,6 +4423,9 @@ int32_t id_macos_activate_window(uint32_t window_id) {
 
             AXUIElementRef appElem = AXUIElementCreateApplication(pid);
             if (appElem) {
+                AXUIElementSetMessagingTimeout(appElem, 0.5f);
+                IDAXUIElementGetWindowFn axGetWin =
+                    (IDAXUIElementGetWindowFn)dlsym(RTLD_DEFAULT, "_AXUIElementGetWindow");
                 CFTypeRef winsRef = NULL;
                 if (AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess
                     && winsRef && CFGetTypeID(winsRef) == CFArrayGetTypeID()) {
@@ -4273,6 +4436,13 @@ int32_t id_macos_activate_window(uint32_t window_id) {
                     for (CFIndex i = 0; i < n; i++) {
                         AXUIElementRef wElem = (AXUIElementRef)CFArrayGetValueAtIndex(wins, i);
                         if (!wElem) continue;
+                        if (axGetWin) {
+                            CGWindowID axWid = 0;
+                            if (axGetWin(wElem, &axWid) == kAXErrorSuccess && axWid == (CGWindowID)window_id) {
+                                bestWin = wElem;
+                                break;
+                            }
+                        }
                         if (targetTitle.length > 0) {
                             CFTypeRef tRef = NULL;
                             if (AXUIElementCopyAttributeValue(wElem, kAXTitleAttribute, &tRef) == kAXErrorSuccess && tRef) {
@@ -4309,6 +4479,7 @@ int32_t id_macos_activate_window(uint32_t window_id) {
                     if (bestWin) {
                         AXUIElementSetAttributeValue(bestWin, kAXMinimizedAttribute, kCFBooleanFalse);
                         AXUIElementSetAttributeValue(bestWin, kAXMainAttribute, kCFBooleanTrue);
+                        AXUIElementSetAttributeValue(appElem, kAXFocusedWindowAttribute, bestWin);
                         AXUIElementPerformAction(bestWin, kAXRaiseAction);
                     }
                 }

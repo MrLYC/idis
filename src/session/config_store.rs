@@ -216,10 +216,10 @@ impl SessionRegistry {
             return;
         };
         if self.config_read_only_corrupt.load(Ordering::Acquire) {
-            warn!(
-                "Skipping automatic write to {} because the existing file failed to parse at startup (fix it and reload, or explicitly save valid YAML in Web Admin)",
-                path.display()
-            );
+            let path_str = path.display().to_string();
+            crate::log_events::emit(crate::log_events::LogEvent::ConfigSkipAutoWrite {
+                path: crate::log_events::Sensitive(&path_str),
+            });
             return;
         }
         let _guard = self.settings_save_lock.lock().unwrap();
@@ -233,7 +233,12 @@ impl SessionRegistry {
                 *self.persisted_baseline.lock().unwrap() = candidate;
             }
             Err(e) => {
-                warn!("Failed to persist config to {}: {e:#}", path.display());
+                let path_str = path.display().to_string();
+                let err_msg = format!("{e:#}");
+                crate::log_events::emit(crate::log_events::LogEvent::ConfigPersistFailed {
+                    path: crate::log_events::Sensitive(&path_str),
+                    err: crate::log_events::Scrubbed(&err_msg),
+                });
             }
         }
     }
@@ -569,7 +574,12 @@ impl SessionRegistry {
     pub(super) fn persist_current_settings(&self) {
         if let Err(e) = self.save_config_file() {
             if let Some(ref p) = self.config_path {
-                warn!("Failed to persist config to {}: {e:#}", p.display());
+                let path_str = p.display().to_string();
+                let err_msg = format!("{e:#}");
+                crate::log_events::emit(crate::log_events::LogEvent::ConfigPersistFailed {
+                    path: crate::log_events::Sensitive(&path_str),
+                    err: crate::log_events::Scrubbed(&err_msg),
+                });
             }
         }
     }
@@ -1075,7 +1085,13 @@ impl SessionRegistry {
                 self.notify_lifecycle_wakeup();
                 if let Ok(mut g) = t.hdl.lock() {
                     if let Err(e) = g.reconfigure(t.w, t.h, t.fps, t.br, t.eff_hidpi, t.eff_edge) {
-                        warn!("[{}] Live video reconfigure failed: {e:#}", t.key);
+                        let err_msg = format!("{e:#}");
+                        crate::log_events::emit(
+                            crate::log_events::LogEvent::LiveVideoReconfigureFailed {
+                                session: crate::log_events::Sensitive(t.key.as_str()),
+                                err: crate::log_events::Scrubbed(&err_msg),
+                            },
+                        );
                     }
                 }
                 self.notify_lifecycle_wakeup();
@@ -1788,9 +1804,9 @@ impl SessionRegistry {
         }
         let caps = self.backend.capabilities();
         if allowed && caps.accessibility_permission_required && !caps.accessibility_granted {
-            warn!(
-                "Remote input enabled, but OS Accessibility permission is NOT granted — iPad touch/keyboard events will be ignored until granted in System Settings -> Privacy & Security -> Accessibility."
-            );
+            crate::log_events::emit(crate::log_events::LogEvent::AccessibilityNotGranted {
+                context: crate::log_events::Public("Remote input enabled"),
+            });
         }
     }
 

@@ -1,8 +1,10 @@
 pub mod abr;
 pub mod config;
+pub mod daemon;
 pub mod debug_trace;
 pub mod diagnostics;
 pub mod fmp4;
+pub mod log_events;
 pub mod netinfo;
 pub mod platform;
 pub mod protocol;
@@ -11,5 +13,6 @@ pub mod qr;
 pub mod session;
 pub mod transport;
 pub mod trust;
+pub mod update;
 pub mod user_config;
 pub mod web;

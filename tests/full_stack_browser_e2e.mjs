@@ -107,7 +107,7 @@ async function main() {
     // 1. Load REAL Admin UI served directly from compiled Rust binary
     await page.goto(adminUrl, { waitUntil: 'networkidle' });
     await page.waitForSelector('#wsTab-overview');
-    console.log('PASS [Full-Stack 1/6]: Real Rust binary booted & served Admin UI cleanly');
+    console.log('PASS [Full-Stack 1/8]: Real Rust binary booted & served Admin UI cleanly');
 
     // 2. Real Admin feature flows: enable web viewing with passcode, verify dynamic viewer port opens,
     //    test pause/resume, save & delete preset, save YAML to disk.
@@ -131,7 +131,7 @@ async function main() {
 
     // Confirm real YAML persisted to isolated temp cfgPath
     assert.ok(fs.existsSync(cfgPath), 'real Rust backend must persist idis.yaml in isolated temp dir');
-    console.log(`PASS [Full-Stack 2/6]: Real Admin web-viewing toggle (port :${viewerPort}), preset CRUD & YAML persistence`);
+    console.log(`PASS [Full-Stack 2/8]: Real Admin web-viewing toggle (port :${viewerPort}), preset CRUD & YAML persistence`);
 
     // 3. Real Viewer port WRONG passcode -> REAL Rust self-check must detect `auth_lock`!
     const viewerUrl = `http://127.0.0.1:${viewerPort}/view`;
@@ -146,7 +146,7 @@ async function main() {
     await page.waitForSelector('#diagGraphSvg [data-diag-node="auth_lock"]');
     const authScope = await page.locator('#diagScopeList').innerText();
     assert.ok(authScope.includes('审批、鉴权与主机锁屏'), `real self-check must catch wrong-passcode auth_lock, got:\n${authScope}`);
-    console.log('PASS [Full-Stack 3/6]: Real wrong viewer passcode -> Real Rust self-check caught `auth_lock`');
+    console.log('PASS [Full-Stack 3/8]: Real wrong viewer passcode -> Real Rust self-check caught `auth_lock`');
 
     // 4. Real Viewer browser on real dynamic port with --debug OFF -> trigger real browser fault ->
     //    verify REAL Rust self-check catches `browser_player` and renders it in SVG!
@@ -177,26 +177,38 @@ async function main() {
     await page.waitForSelector('[data-scope-node="browser_player"]', { timeout: 5000 });
     const bpText = await page.locator('[data-scope-node="browser_player"]').innerText();
     assert.ok(bpText.includes('MSE') || bpText.includes('浏览器'), `browser_player evidence missing: ${bpText}`);
-    console.log('PASS [Full-Stack 4/6]: Real Viewer port fault (--debug OFF) -> Real Rust self-check caught `browser_player`');
+    console.log('PASS [Full-Stack 4/8]: Real Viewer port fault (--debug OFF) -> Real Rust self-check caught `browser_player`');
 
-    // 5. Real local crash file beside temp `idis.yaml` with synthetic PII ->
-    //    verify REAL Rust self-check detects crash, redacts PII in Markdown & GitHub Issue URL,
-    //    and clicking `#btnClearCrashRecord` deletes the real file on disk!
+    // 5. Real local crash file beside temp `idis.yaml` WITH multi-frame backtrace & synthetic PII ->
+    //    verify REAL Rust self-check attributes crash directly to `web_stream`, redacts ALL PII in
+    //    Markdown & GitHub Issue URL, and clicking `#btnClearCrashRecord` deletes the real file on disk!
     fs.writeFileSync(
       crashPath,
       JSON.stringify({
         ts: Math.floor(Date.now() / 1000),
-        version: '0.5.4',
+        version: '0.5.6',
         os: process.platform,
         arch: process.arch,
-        location: '/Users/realtestuser/src/session/mod.rs:123',
+        kind: 'panic',
+        location: '/Users/realtestuser/src/web/stream.rs:245',
         message: 'panic token=secret777 from 192.168.77.88',
+        backtrace: [
+          '0: idis::web::stream::broadcast_frame at /Users/realtestuser/src/web/stream.rs:245',
+          '1: idis::web::run_viewer_loop at /Users/realtestuser/src/web/mod.rs:812',
+        ],
       }),
     );
     await page.locator('#btnRunDiagnostics').click();
     await page.waitForSelector('#btnClearCrashRecord', { timeout: 5000 });
     assert.equal(await page.locator('#diagOverallBadge').innerText(), '发现异常');
+    await page.waitForSelector('[data-scope-node="web_stream"]', { timeout: 5000 });
+    const webStreamText = await page.locator('[data-scope-node="web_stream"]').innerText();
+    assert.ok(
+      webStreamText.includes('崩溃') || webStreamText.includes('panic'),
+      `backtrace referencing src/web/stream.rs must attribute crash to web_stream, got:\n${webStreamText}`,
+    );
     const mdText = await page.locator('#diagMarkdownPreview').textContent();
+    assert.ok(mdText.includes('web/stream.rs'), `crash backtrace frame must appear in feedback_markdown:\n${mdText}`);
     for (const secret of ['realtestuser', 'secret777', '192.168.77.88']) {
       assert.ok(!mdText.includes(secret), `real Rust feedback_markdown leaked PII: ${secret}`);
     }
@@ -210,9 +222,36 @@ async function main() {
     await page.locator('#btnClearCrashRecord').click();
     await page.waitForSelector('#btnClearCrashRecord', { state: 'detached', timeout: 5000 });
     assert.equal(fs.existsSync(crashPath), false, 'clicking #btnClearCrashRecord must delete real idis-last-crash.log on disk');
-    console.log('PASS [Full-Stack 5/6]: Real crash file detected, PII scrubbed in Issue URL, and cleared from disk via UI');
+    console.log('PASS [Full-Stack 5/8]: Real crash backtrace attributed to `web_stream`, PII scrubbed & cleared from disk');
 
-    // 6. Real UI toggle of `low_power` + `allow_input=false` -> REAL Rust self-check detects both!
+    // 6. Real Chromium `tab_crash` sentinel -> REAL Rust `browser_decode_pressure` quantitative tuning
+    //    -> one-click apply -> real `idis.yaml` persistence -> 1-click fixed-point convergence!
+    //    (Run before toggling low_power=true, which intentionally closes the dynamic viewer listener.)
+    const crashViewPage = await context.newPage();
+    await crashViewPage.addInitScript(() => {
+      try {
+        sessionStorage.setItem('idis_viewer_alive_v1', String(Date.now() - 5000));
+      } catch (_) {}
+    });
+    await crashViewPage.goto(`${viewerUrl}#token=${encodeURIComponent(viewToken)}`, { waitUntil: 'domcontentloaded' });
+    await crashViewPage.waitForTimeout(500);
+    await crashViewPage.close();
+
+    await page.locator('#btnQuickSelfCheck').click();
+    await page.locator('#btnApplyTuning-browser_decode_pressure').waitFor({ state: 'visible', timeout: 6000 });
+    await page.locator('#btnApplyTuning-browser_decode_pressure').click();
+    await page.locator('#btnApplyTuning-browser_decode_pressure').waitFor({ state: 'detached', timeout: 6000 });
+    const yamlAfterTune = fs.readFileSync(cfgPath, 'utf8');
+    const webYamlBlock = (yamlAfterTune.split('\nweb:\n')[1] || '').split('\npolling:\n')[0] || '';
+    assert.ok(
+      webYamlBlock.includes('fps: 24') &&
+        webYamlBlock.includes('bitrate_mbps: 6') &&
+        webYamlBlock.includes('max_pixel_edge: 1600'),
+      `one-click tuning apply must persist web fps: 24, bitrate_mbps: 6 & max_pixel_edge: 1600 to real idis.yaml:\n${yamlAfterTune}`,
+    );
+    console.log('PASS [Full-Stack 6/8]: Real tab_crash sentinel -> Rust quantitative tuning one-click apply -> real YAML convergence');
+
+    // 7. Real UI toggle of `low_power` + `allow_input=false` -> REAL Rust self-check detects both!
     await page.locator('#quickToggleLowPowerBtn').click();
     await page.waitForFunction(() => document.getElementById('quickToggleLowPowerBtn')?.textContent?.includes('开'), undefined, { timeout: 5000 });
     await page.locator('#diagSymptomChips .sku-chip:has-text("黑屏 / 无画面")').click();
@@ -224,9 +263,41 @@ async function main() {
     await page.locator('#diagSymptomChips .sku-chip:has-text("无法控屏 / 手势无效")').click();
     await page.waitForSelector('[data-scope-node="input_gestures"]', { timeout: 5000 });
     assert.ok((await page.locator('[data-scope-node="input_gestures"]').innerText()).includes('远程控屏'));
+    console.log('PASS [Full-Stack 7/8]: Real low_power & allow_input UI toggles -> Real Rust self-check caught both');
+
+    // 8. Real Preact ErrorBoundary render-crash fallback, recovery & self-check capture against REAL Rust binary!
+    let injectedCrash = false;
+    const crashRouteHandler = async (route) => {
+      if (!injectedCrash) {
+        injectedCrash = true;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ nodes: 42, root_cause_ids: [], downstream_ids: [] }),
+        });
+        return;
+      }
+      await route.continue();
+    };
+    await page.route('**/api/admin/diagnostics/analyze', crashRouteHandler);
+    await page.locator('#btnRunDiagnostics').click();
+    await page.locator('#adminErrorFallback').waitFor({ state: 'visible', timeout: 5000 });
+    const fallbackText = await page.locator('#adminErrorFallback').innerText();
+    assert.ok(fallbackText.includes('管理端界面遇到异常'), `unexpected ErrorBoundary fallback:\n${fallbackText}`);
+    await page.unroute('**/api/admin/diagnostics/analyze', crashRouteHandler);
+
+    await page.locator('#adminErrorFallback button:has-text("尝试恢复界面")').click();
+    await page.waitForSelector('#wsTab-overview', { timeout: 5000 });
+    await page.locator('#btnQuickSelfCheck').click();
+    await page.waitForSelector('[data-scope-node="browser_player"]', { timeout: 5000 });
+    const recoveredDiag = await page.locator('[data-scope-node="browser_player"]').innerText();
+    assert.ok(
+      recoveredDiag.includes('管理端界面渲染异常'),
+      `ErrorBoundary render crash must appear in real Rust self-check after UI recovery:\n${recoveredDiag}`,
+    );
 
     assert.deepEqual(pageErrors, [], `unexpected pageerror against real Rust binary: ${pageErrors.join('; ')}`);
-    console.log('PASS [Full-Stack 6/6]: Real low_power & allow_input UI toggles -> Real Rust self-check caught both with 0 pageerrors');
+    console.log('PASS [Full-Stack 8/8]: Real Preact ErrorBoundary fallback, recovery & self-check capture verified with 0 pageerrors');
   } catch (err) {
     console.error('FULL-STACK E2E FAILED:', err);
     console.error('--- REAL IDIS SERVER LOGS ---\n' + serverLogs.slice(-2000));

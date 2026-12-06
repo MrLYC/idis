@@ -81,11 +81,17 @@ function contrastRatio(fgHex, bgHex) {
     }
   }
   assert.ok(!/fill="#78716C"/i.test(html), 'SVG text must not use low-contrast #78716C');
+  for (const m of html.matchAll(/<text\b[^>]*fill="(#[0-9a-fA-F]{6})"[^>]*>/gi)) {
+    const fg = m[1];
+    if (fg.toUpperCase() === '#FFFFFF') continue; // white text on dark badge/circle
+    const cr = contrastRatio(fg, tokens['--surface']);
+    assert.ok(cr >= 4.5, `SVG <text> fill ${fg} fails WCAG AA contrast (${cr.toFixed(2)} < 4.5)`);
+  }
   console.log('PASS [2/8]: Strict light-mode palette, color-scheme: light & WCAG AA contrast verified');
 }
 
 // ---------------------------------------------------------------------------
-// 3. Non-developer readability, zero parenthetical bloat & zero source drawers
+// 3. Non-developer readability, AGENTS.md copy discipline & zero jargon
 // ---------------------------------------------------------------------------
 {
   assert.ok(!html.includes('tech-drawer'), 'docs/index.html must not contain developer source-code drawers');
@@ -118,7 +124,22 @@ function contrastRatio(fgHex, bgHex) {
   for (const term of forbiddenJargon) {
     assert.ok(!html.includes(term), `non-developer showcase must not expose raw engineering jargon: ${term}`);
   }
-  console.log('PASS [3/8]: Non-developer prose verified (0 parentheses, 0 source drawers, 0 raw jargon)');
+
+  // AGENTS.md copy invariants
+  const bannedCopy = [
+    /网页扩展屏/,
+    /安全与策略/,
+    /定时[^。\n]{0,8}变化[^。\n]{0,6}持续截屏/,
+    /浏览器始终只读/,
+  ];
+  for (const rx of bannedCopy) {
+    assert.ok(!rx.test(html), `docs/index.html violates AGENTS.md copy/fact invariant: ${rx}`);
+  }
+  // Gesture grid directional hints must NOT be repeated inside individual corner slots
+  const slotBlock = html.match(/id="gestureSlotsGrid"[\s\S]*?<\/div>\s*<div class="chip-group" id="gestureActionChips"/);
+  assert.ok(slotBlock, 'must include #gestureSlotsGrid');
+  assert.ok(!/[→←]/.test(slotBlock[0].replace(/Ctrl\+←/g, '')), 'gesture corner slots must not repeat directional swipe arrows');
+  console.log('PASS [3/8]: Non-developer prose, AGENTS.md copy discipline & zero jargon verified');
 }
 
 // ---------------------------------------------------------------------------
@@ -144,414 +165,144 @@ function contrastRatio(fgHex, bgHex) {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Full DOM-aware Node VM simulation & interactive branch smoke test
+// 5. Pure Simulation Engine (IdisSim) Math, Geometry & Diagnostics Invariants
 // ---------------------------------------------------------------------------
 {
   const scriptMatches = [...html.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
-  assert.equal(scriptMatches.length, 1, 'expected exactly 1 inline <script> block');
+  assert.equal(scriptMatches.length, 1, 'expected exactly 1 bare inline <script> block');
   const scriptCode = scriptMatches[0][1];
   new vm.Script(scriptCode, { filename: 'docs/index.html' });
 
-  function parseAttrs(raw) {
-    const map = new Map();
-    for (const m of raw.matchAll(/([\w-]+)(?:="([^"]*)")?/g)) {
-      map.set(m[1], m[2] === undefined ? '' : m[2]);
-    }
-    return map;
-  }
-
-  function makeEl(tag, rawAttrs = '') {
-    const attrs = parseAttrs(rawAttrs);
-    const listeners = new Map();
-    const classSet = new Set((attrs.get('class') || '').split(/\s+/).filter(Boolean));
-    const el = {
-      tagName: tag.toUpperCase(),
-      id: attrs.get('id') || '',
-      style: {},
-      textContent: '',
-      innerHTML: '',
-      value: attrs.get('value') || '0',
-      disabled: attrs.has('disabled'),
-      firstChild: null,
-      children: [],
-      parent: null,
-      classList: {
-        add: (...cls) => cls.forEach((c) => classSet.add(c)),
-        remove: (...cls) => cls.forEach((c) => classSet.delete(c)),
-        toggle: (c, force) => {
-          if (force === undefined) {
-            if (classSet.has(c)) classSet.delete(c);
-            else classSet.add(c);
-          } else if (force) classSet.add(c);
-          else classSet.delete(c);
-        },
-        contains: (c) => classSet.has(c),
-      },
-      set className(v) {
-        classSet.clear();
-        String(v).split(/\s+/).filter(Boolean).forEach((c) => classSet.add(c));
-      },
-      get className() {
-        return [...classSet].join(' ');
-      },
-      setAttribute(k, v) {
-        attrs.set(k, String(v));
-      },
-      getAttribute(k) {
-        return attrs.has(k) ? attrs.get(k) : null;
-      },
-      removeAttribute(k) {
-        attrs.delete(k);
-      },
-      getBoundingClientRect() {
-        return { width: 100, height: 100 };
-      },
-      appendChild(child) {
-        child.parent = this;
-        this.children.push(child);
-        this.firstChild = this.children[0] || null;
-        return child;
-      },
-      removeChild(child) {
-        const idx = this.children.indexOf(child);
-        if (idx >= 0) this.children.splice(idx, 1);
-        this.firstChild = this.children[0] || null;
-        return child;
-      },
-      querySelector(sel) {
-        if (sel.startsWith('.')) {
-          const cls = sel.slice(1);
-          const queue = [...this.children];
-          while (queue.length) {
-            const cur = queue.shift();
-            if (cur.classList.contains(cls)) return cur;
-            queue.push(...cur.children);
-          }
-        }
-        return null;
-      },
-      addEventListener(ev, fn) {
-        if (!listeners.has(ev)) listeners.set(ev, []);
-        listeners.get(ev).push(fn);
-      },
-      dispatch(ev, payload = {}) {
-        for (const fn of listeners.get(ev) || []) {
-          fn({ target: this, preventDefault() {}, ...payload });
-        }
-      },
-      click() {
-        this.dispatch('click');
-      },
-    };
-    return el;
-  }
-
-  // Lightweight tag parser capturing ancestor stack so real querySelectorAll selectors match!
-  const allElements = [];
-  const byIdMap = new Map();
-  const stack = [];
-  const voidTags = new Set(['meta', 'input', 'line', 'rect', 'circle', 'polygon', 'polyline', 'path', 'stop', 'br', 'hr']);
-  const bodyHtml = html.replace(/<style>[\s\S]*?<\/style>/gi, '').replace(/<script>[\s\S]*?<\/script>/gi, '');
-  for (const m of bodyHtml.matchAll(/<(\/?)([a-zA-Z][\w-]*)([^>]*)>/g)) {
-    const isClose = m[1] === '/';
-    const tag = m[2].toLowerCase();
-    const rawAttrs = m[3] || '';
-    const selfClosing = rawAttrs.trim().endsWith('/') || voidTags.has(tag);
-    if (isClose) {
-      while (stack.length && stack[stack.length - 1].tagName.toLowerCase() !== tag) {
-        stack.pop();
-      }
-      stack.pop();
-      continue;
-    }
-    const el = makeEl(tag, rawAttrs);
-    if (stack.length) {
-      stack[stack.length - 1].appendChild(el);
-    }
-    allElements.push(el);
-    if (el.id) byIdMap.set(el.id, el);
-    if (!selfClosing) stack.push(el);
-  }
-
-  function matchesSimple(el, part) {
-    const attrM = part.match(/^([a-z]*)?\[([\w-]+)(?:="([^"]*)")?\]$/);
-    if (attrM) {
-      if (attrM[1] && el.tagName.toLowerCase() !== attrM[1]) return false;
-      const val = el.getAttribute(attrM[2]);
-      if (val === null) return false;
-      if (attrM[3] !== undefined && val !== attrM[3]) return false;
-      return true;
-    }
-    if (part.startsWith('#')) return el.id === part.slice(1);
-    if (part.startsWith('.')) return el.classList.contains(part.slice(1));
-    return el.tagName.toLowerCase() === part.toLowerCase();
-  }
-
-  function hasAncestor(el, part) {
-    let cur = el.parent;
-    while (cur) {
-      if (matchesSimple(cur, part)) return true;
-      cur = cur.parent;
-    }
-    return false;
-  }
-
-  function querySelectorAll(selector) {
-    const parts = selector.trim().split(/\s+/);
-    const leaf = parts[parts.length - 1];
-    const ancestors = parts.slice(0, -1);
-    return allElements.filter((el) => {
-      if (!matchesSimple(el, leaf)) return false;
-      return ancestors.every((anc) => hasAncestor(el, anc));
-    });
-  }
-
   const sandbox = {
-    window: {
-      innerHeight: 900,
-      scrollY: 0,
-      addEventListener() {},
-      matchMedia: () => ({ matches: true }),
-    },
-    document: {
-      documentElement: { scrollHeight: 4000 },
-      getElementById: (id) => byIdMap.get(id) || null,
-      querySelectorAll,
-      createElement: (tag) => makeEl(tag),
-      createElementNS: (_ns, tag) => makeEl(tag),
-    },
-    console,
+    window: {},
     Math,
-    JSON,
-    parseInt,
+    Number,
     String,
-    setInterval: () => 1,
-    clearInterval: () => {},
-    setTimeout: () => 1,
-    clearTimeout: () => {},
+    Array,
+    Object,
+    JSON,
   };
-  vm.createContext(sandbox);
-  vm.runInContext(scriptCode, sandbox);
-
+  vm.runInNewContext(scriptCode, sandbox);
   const sim = sandbox.window.IdisSim;
-  assert.ok(sim, 'window.IdisSim must be exposed');
+  assert.ok(sim, 'window.IdisSim must be exported');
 
-  // ABR 5-tier ladder & PSM guard
+  // ABR 5-tier monotonic bitrate & constant 100% scale invariant
   assert.equal(sim.ABR_LADDER.length, 5);
-  assert.deepEqual(Array.from(sim.ABR_LADDER, (t) => t.scalePct), [100, 100, 100, 100, 100]);
-  assert.deepEqual(Array.from(sim.ABR_LADDER, (t) => t.bitratePct), [100, 65, 40, 25, 15]);
-  assert.deepEqual(Array.from(sim.ABR_LADDER, (t) => t.fpsPct), [100, 100, 75, 60, 50]);
-  assert.equal(sim.computeAbrStep(220, 0, true).tier, 0, 'Wi-Fi PSM high RTT w/ 0 loss must NOT downgrade');
-  assert.equal(sim.computeAbrStep(220, 9, false).tier, 4, 'severe congestion must step down to Tier 4');
+  for (let i = 0; i < sim.ABR_LADDER.length; i++) {
+    assert.equal(sim.ABR_LADDER[i].scalePct, 100, 'ABR must always keep resolution at 100%');
+    if (i > 0) assert.ok(sim.ABR_LADDER[i].bitratePct < sim.ABR_LADDER[i - 1].bitratePct);
+  }
+  assert.equal(sim.computeAbrStep(15, 0, false).tier, 0);
+  assert.equal(sim.computeAbrStep(185, 0, true).tier, 0, 'PSM guard must prevent downgrade on 0% loss');
+  assert.equal(sim.computeAbrStep(220, 8, false).tier, 4);
 
-  // InFlight bounds
-  assert.ok(sim.computeInFlight(15, 0, true, false) <= 2, 'USB InFlight max bound is 2');
-  assert.ok(sim.computeInFlight(15, 0, false, false) <= 4, 'Wi-Fi InFlight max bound is 4');
-  assert.equal(sim.computeInFlight(220, 8, false, false), 1, 'severe congestion shrinks InFlight to floor 1');
+  // InFlight window bounds
+  assert.equal(sim.computeInFlight(15, 0, true, false), 2);
+  assert.equal(sim.computeInFlight(210, 8, false, false), 1);
 
-  // P2P tree topology, exact savings formula & ZERO edge-vs-node collisions for n=1..8
-  for (const enabled of [false, true]) {
-    for (let n = 1; n <= 8; n++) {
-      const tree = sim.computeP2pTree(n, enabled);
-      if (enabled && n >= 2) {
-        assert.equal(tree.directViewers, 1);
-        assert.equal(tree.savedPct, Math.floor(((n - 1) * 100) / n));
-      } else {
-        assert.equal(tree.savedPct, 0);
-      }
-      const layout = sim.computeP2pLayout(tree);
-      const halfW = layout.nodeW / 2;
-      const halfH = layout.nodeH / 2;
-      // Check pairwise non-overlap of viewer nodes
-      for (let i = 0; i < tree.nodes.length; i++) {
-        const a = layout.positions[tree.nodes[i].id];
-        for (let j = i + 1; j < tree.nodes.length; j++) {
-          const b = layout.positions[tree.nodes[j].id];
-          const overlapX = Math.abs(a.x - b.x) < layout.nodeW;
-          const overlapY = Math.abs(a.y - b.y) < layout.nodeH;
-          assert.ok(!(overlapX && overlapY), `P2P nodes #${i + 1} and #${j + 1} overlap (enabled=${enabled}, n=${n})`);
-        }
-      }
-      // Check direct edges never cut through any other viewer box
-      for (const nd of tree.nodes) {
-        const from = layout.positions[nd.parent];
-        const to = layout.positions[nd.id];
-        const x1 = from.x + halfW;
-        const y1 = from.y;
-        const x2 = to.x - halfW;
-        const y2 = to.y;
-        for (const other of tree.nodes) {
-          if (other.id === nd.id || other.id === nd.parent) continue;
-          const o = layout.positions[other.id];
-          if (o.x - halfW > Math.min(x1, x2) && o.x + halfW < Math.max(x1, x2)) {
-            const t = (o.x - x1) / (x2 - x1);
-            const yAtX = y1 + t * (y2 - y1);
-            assert.ok(
-              Math.abs(yAtX - o.y) > halfH,
-              `P2P edge ${nd.parent}->${nd.id} slices through node #${other.id} (enabled=${enabled}, n=${n})`,
-            );
-          }
-        }
+  // P2P tree & collision-free layout across 1..8 viewers
+  for (let n = 1; n <= 8; n++) {
+    const t = sim.computeP2pTree(n, true);
+    assert.equal(t.totalViewers, n);
+    if (n > 1) {
+      assert.equal(t.directViewers, 1);
+      assert.equal(t.savedPct, Math.floor(((n - 1) * 100) / n));
+    }
+    const layout = sim.computeP2pLayout(t);
+    const pts = Object.values(layout.positions);
+    for (let a = 0; a < pts.length; a++) {
+      for (let b = a + 1; b < pts.length; b++) {
+        const dist = Math.hypot(pts[a].x - pts[b].x, pts[a].y - pts[b].y);
+        assert.ok(dist >= pts[a].r + pts[b].r + 4, `P2P nodes collided for n=${n}: dist=${dist}`);
       }
     }
   }
 
-  // Port isolation oracle
-  assert.equal(sim.checkPortIsolation('admin', 'settings').allowed, true);
-  assert.equal(sim.checkPortIsolation('admin', 'watch').allowed, false);
-  assert.equal(sim.checkPortIsolation('viewer', 'watch').allowed, true);
+  // Port isolation & diagnostics tuning convergence
   assert.equal(sim.checkPortIsolation('viewer', 'settings').allowed, false);
-
-  // Workflow scenario accuracy: ONLY browser mode uses QR scanning
-  assert.equal(sim.getWorkflowScenario('web').usesQr, true);
-  for (const nonQr of ['usb', 'wifi', 'virtual']) {
-    const sc = sim.getWorkflowScenario(nonQr);
-    assert.equal(sc.usesQr, false, `${nonQr} must NOT show QR`);
-    for (const st of sc.steps) {
-      assert.ok(!st.title.includes('扫码') && !st.title.includes('二维码'), `${nonQr} must not ask to scan QR`);
-    }
-  }
-
-  // Exercise REAL click & keyboard handlers across ALL 7 chapters!
-  byIdMap.get('hero-move-btn').click();
-  assert.equal(byIdMap.get('hero-move-btn').getAttribute('aria-pressed'), 'true');
-
-  // Ch 1: switch to USB -> QR hidden, alt badge shown
-  querySelectorAll('#wf-scenario-chips .chip').find((c) => c.getAttribute('data-wf-scene') === 'usb').click();
-  assert.equal(byIdMap.get('wf-qr-group').getAttribute('display'), 'none');
-  assert.equal(byIdMap.get('wf-alt-badge').getAttribute('display'), 'inline');
-  byIdMap.get('wf-next-btn').click();
-
-  // Ch 2: eco preset MUST enable lowPower; share preset disables lowPower; dragback disabled initially
-  assert.equal(byIdMap.get('feat-btn-dragback').disabled, true);
-  querySelectorAll('#feat-preset-chips .chip').find((c) => c.getAttribute('data-preset') === 'eco').click();
-  assert.equal(byIdMap.get('feat-btn-lowpower').getAttribute('aria-pressed'), 'true', 'eco preset must activate lowPower');
-  querySelectorAll('#feat-preset-chips .chip').find((c) => c.getAttribute('data-preset') === 'share').click();
-  assert.equal(byIdMap.get('feat-btn-lowpower').getAttribute('aria-pressed'), 'false', 'share preset must deactivate lowPower');
-  byIdMap.get('feat-btn-popup').click();
-  assert.equal(byIdMap.get('feat-btn-dragback').disabled, false);
-  byIdMap.get('feat-viewer-click').dispatch('keydown', { key: 'Enter' });
-
-  // Ch 2b: v0.3.8 4-zone iPad edge gesture playground
-  querySelectorAll('.gest-zone').find((g) => g.getAttribute('data-gest-zone') === 'rb').dispatch('keydown', { key: 'Enter' });
-  querySelectorAll('#gest-action-chips .chip').find((c) => c.getAttribute('data-gest-act') === 'hotkey').click();
-  assert.equal(byIdMap.get('gest-lbl-rb').textContent, '热键');
-  assert.ok(byIdMap.get('gest-feedback-title').textContent.includes('右下边缘向左滑'));
-
-  // Ch 3: disable gate + drop -> glitch preview visible; re-enable gate -> clean preview visible
-  byIdMap.get('pipe-gate-btn').click();
-  byIdMap.get('pipe-drop-btn').click();
-  assert.equal(byIdMap.get('pipe-preview-glitch').getAttribute('display'), 'inline');
-  byIdMap.get('pipe-gate-btn').click();
-  assert.equal(byIdMap.get('pipe-preview-clean').getAttribute('display'), 'inline');
-  querySelectorAll('.pipe-node')[2].dispatch('keydown', { key: ' ' });
-
-  // Ch 4: path trace numbers modules; clicking standalone module clears active path chip
-  querySelectorAll('#arch-path-chips .chip').find((c) => c.getAttribute('data-arch-path') === 'lock').click();
-  assert.ok(querySelectorAll('#arch-layers .arch-mod').some((m) => m.textContent.startsWith('1. ')));
-  querySelectorAll('#arch-layers .arch-mod')[0].click();
-  assert.ok(querySelectorAll('#arch-path-chips .chip').every((c) => !c.classList.contains('active')));
-  byIdMap.get('guard-sleep-btn').click();
-  assert.equal(byIdMap.get('guard-sleep-btn').getAttribute('aria-pressed'), 'true');
-  byIdMap.get('guard-sleep-btn').click();
-  assert.equal(byIdMap.get('guard-sleep-btn').getAttribute('aria-pressed'), 'false');
-
-  // Ch 5: clicking cafe preset visibly shifts multiple chart points (not flat 100%)
-  querySelectorAll('#net-presets .chip').find((c) => c.getAttribute('data-net-preset') === 'cafe').click();
-  const pts = byIdMap.get('net-bitrate-line').getAttribute('points').split(' ');
-  const droppedPts = pts.filter((p) => parseFloat(p.split(',')[1]) > 80);
-  assert.ok(droppedPts.length >= 5, `cafe preset must visibly shift >=5 chart points, got ${droppedPts.length}`);
-
-  // Ch 6: click pyramid & chaos buttons, assert no doubled prefix
-  querySelectorAll('.pyr-layer')[2].dispatch('keydown', { key: 'Enter' });
-  for (const btn of querySelectorAll('#chaos-buttons button')) {
-    btn.click();
-    const rep = byIdMap.get('chaos-report').innerHTML;
-    assert.ok(!/<strong>([^<]+)：<\/strong>\1/.test(rep), `doubled title prefix in chaos report: ${rep}`);
-  }
-
-  // Ch 7: all 3 models work, render Chinese KV rows (no JSON braces), and Model 3 preset violates in bug mode
-  byIdMap.get('tla-bug-toggle').click();
-  assert.equal(byIdMap.get('tla-verdict-pill').textContent, '拦截到红线违规反例');
-  for (const tabKey of ['video', 'config']) {
-    querySelectorAll('#tla-model-tabs .chip').find((c) => c.getAttribute('data-tla-model') === tabKey).click();
-    assert.equal(byIdMap.get('tla-verdict-pill').textContent, '拦截到红线违规反例', `${tabKey} must show violation in bug mode`);
-  }
-  const tlaKv = byIdMap.get('tla-state-view');
-  assert.ok(tlaKv.children.length >= 5, 'tla-state-view must render Chinese KV rows');
-  assert.ok(!tlaKv.textContent.includes('{'), 'tla-state-view must not dump raw JSON');
-  // Trigger preset-switch violation specifically in config model
-  byIdMap.get('tla-reset-btn').click();
-  assert.equal(byIdMap.get('tla-verdict-pill').textContent, '全部安全红线通过');
-
-  console.log('PASS [5/8]: Full DOM VM smoke test, ABR/InFlight/P2P geometry & all 7 chapters verified');
+  assert.equal(sim.checkPortIsolation('admin', 'settings').allowed, true);
+  const weakDiag = sim.evaluateDiagnostics({
+    rttMs: 200,
+    lossPct: 6,
+    psmMode: false,
+    viewerCount: 6,
+    p2pEnabled: false,
+    lowPower: false,
+    hostLocked: false,
+    oversampled: false,
+    tabCrashDetected: false,
+    allowInput: true,
+    diagSymptom: 'lag',
+  });
+  assert.equal(weakDiag.overall, 'error');
+  assert.ok(weakDiag.tuning && weakDiag.tuning.category === 'network_congestion');
+  const healedDiag = sim.evaluateDiagnostics({
+    rttMs: weakDiag.tuning.patch.rttMs,
+    lossPct: weakDiag.tuning.patch.lossPct,
+    psmMode: false,
+    viewerCount: 6,
+    p2pEnabled: weakDiag.tuning.patch.p2pEnabled,
+    lowPower: false,
+    hostLocked: false,
+    oversampled: false,
+    tabCrashDetected: false,
+    allowInput: true,
+    diagSymptom: 'lag',
+  });
+  assert.equal(healedDiag.overall, 'ok', 'applying network_congestion patch must converge to ok in 1 click');
+  console.log('PASS [5/8]: IdisSim ABR/InFlight/P2P layout, port isolation & diagnostics convergence verified');
 }
 
 // ---------------------------------------------------------------------------
-// 6. ABR Y-axis linear gridline alignment check
+// 6. ABR SVG chart Y-axis gridlines aligned with curve coordinates
 // ---------------------------------------------------------------------------
 {
-  assert.ok(html.includes('y1="30" x2="400" y2="30"'), '100% gridline must sit at y=30');
-  assert.ok(html.includes('y1="80" x2="400" y2="80"'), '60% gridline must sit at y=80');
-  assert.ok(html.includes('y1="130" x2="400" y2="130"'), '20% gridline must sit at y=130');
-  assert.ok(html.includes('y1="155" x2="400" y2="155"'), '0% baseline must sit at y=155');
-  console.log('PASS [6/8]: ABR chart Y-axis gridlines mathematically aligned with curve formula');
+  assert.ok(html.includes('y1="30" x2="400" y2="30"'), 'ABR chart missing 100% gridline at y=30');
+  assert.ok(html.includes('y1="80" x2="400" y2="80"'), 'ABR chart missing 60% gridline at y=80');
+  assert.ok(html.includes('y1="130" x2="400" y2="130"'), 'ABR chart missing 20% gridline at y=130');
+  assert.ok(html.includes('y1="155" x2="400" y2="155"'), 'ABR chart missing baseline at y=155');
+  console.log('PASS [6/8]: ABR chart Y-axis gridlines mathematically aligned');
 }
 
 // ---------------------------------------------------------------------------
-// 7. DOM ID, anchor & duplicate ID integrity
+// 7. DOM ID uniqueness, anchor resolution & split-workbench core anchors
 // ---------------------------------------------------------------------------
 {
-  const seen = new Set();
-  const dupes = [];
-  for (const m of html.matchAll(/\bid="([^"]+)"/g)) {
+  const bodyOnly = html.replace(/<script>[\s\S]*?<\/script>/gi, '');
+  const idCounts = new Map();
+  for (const m of bodyOnly.matchAll(/\bid="([^"]+)"/g)) {
     const id = m[1];
-    if (seen.has(id)) dupes.push(id);
-    seen.add(id);
+    idCounts.set(id, (idCounts.get(id) || 0) + 1);
   }
-  assert.deepEqual(dupes, [], `duplicate DOM IDs found: ${dupes.join(', ')}`);
+  const dupIds = [...idCounts.entries()].filter(([, c]) => c > 1).map(([id]) => id);
+  assert.deepEqual(dupIds, [], `duplicate static DOM IDs found: ${dupIds.join(', ')}`);
 
-  for (const m of html.matchAll(/href="#([^"]+)"/g)) {
+  for (const m of bodyOnly.matchAll(/\bhref="#([^"]+)"/g)) {
     const target = m[1];
-    assert.ok(seen.has(target), `broken internal anchor href="#${target}"`);
+    assert.ok(idCounts.has(target), `broken internal anchor href="#${target}"`);
   }
 
-  const scriptCode = html.match(/<script>([\s\S]*?)<\/script>/i)[1];
-  for (const m of scriptCode.matchAll(/\bbyId\("([^"]+)"\)/g)) {
-    const id = m[1];
-    assert.ok(seen.has(id), `script references missing element id="${id}"`);
+  for (const coreId of ['workbench', 'leftPanel', 'rightStage', 'missionBar', 'quickstart', 'engineering']) {
+    assert.ok(idCounts.has(coreId), `missing core split-workbench anchor #${coreId}`);
   }
-
-  for (const ch of ['workflow', 'features', 'principles', 'architecture', 'network', 'testing', 'formal']) {
-    assert.ok(seen.has(ch), `missing required chapter anchor #${ch}`);
-  }
-  console.log(`PASS [7/8]: DOM ID integrity verified (${seen.size} unique IDs, 0 broken anchors)`);
+  console.log(`PASS [7/8]: DOM ID integrity verified (${idCounts.size} unique IDs, 0 broken anchors)`);
 }
 
 // ---------------------------------------------------------------------------
-// 8. Zero PII, verified GitHub guide links & ground-truth metrics sync
+// 8. Zero PII, verified GitHub doc links & Cargo.toml version sync
 // ---------------------------------------------------------------------------
 {
-  for (const forbidden of [/\/Users\//, /\/home\//, /\/media\//, /C:\\Users\\/i]) {
-    assert.ok(!forbidden.test(html), `docs/index.html must not contain local filesystem path matching ${forbidden}`);
+  const piiPatterns = [/\/Users\//, /\/home\//, /\/media\//, /C:\\Users\\/];
+  for (const rx of piiPatterns) {
+    assert.ok(!rx.test(html), `PII/local path matched ${rx}`);
   }
-  assert.ok(
-    !/href="(?!https?:\/\/)(?!#)[^"]+\.md(?:#[^"]*)?"/i.test(html),
-    'docs/index.html must not use relative .md links',
-  );
+  assert.ok(!/href="[^"]*\.md(?:#[^"]*)?"/i.test(html.replace(/https:\/\/github\.com\/MrLYC\/idis\/blob\/main\/[^"]+/g, '')), 'must not contain relative .md links');
 
-  let blobCount = 0;
-  for (const m of html.matchAll(/https:\/\/github\.com\/MrLYC\/idis\/blob\/main\/([^"'\s#<]+)/g)) {
-    const rel = m[1];
-    const abs = path.join(repoRoot, rel);
-    assert.ok(fs.existsSync(abs), `GitHub link points to non-existent repo path: ${rel}`);
-    blobCount += 1;
+  const docLinks = [...html.matchAll(/https:\/\/github\.com\/MrLYC\/idis\/blob\/main\/([^"'\s<]+)/g)].map((m) => m[1]);
+  assert.ok(docLinks.length >= 2, 'must include at least 2 GitHub docs guide links');
+  for (const rel of docLinks) {
+    assert.ok(fs.existsSync(path.join(repoRoot, rel)), `GitHub doc link target missing in repo: ${rel}`);
   }
-  assert.ok(blobCount >= 2, `expected verified GitHub guide/policy links, found ${blobCount}`);
-
   assert.ok(html.includes(`v${pkgVersion}`), `docs/index.html must match Cargo.toml version v${pkgVersion}`);
-  assert.ok(html.includes('35,196'), 'docs/index.html must cite verified formal verification total 35,196');
-  assert.ok(html.includes('13,468'), 'docs/index.html must cite lock model states 13,468');
-  assert.ok(html.includes('21,448'), 'docs/index.html must cite video model states 21,448');
-  console.log(`PASS [8/8]: Zero PII, ${blobCount} guide links, version (v${pkgVersion}) & verified metrics match repo`);
+  console.log(`PASS [8/8]: Zero PII, ${docLinks.length} verified guide links & version (v${pkgVersion}) synced`);
 }

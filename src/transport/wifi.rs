@@ -430,7 +430,12 @@ pub fn start_wifi_server_with_listeners(
         match backend.publish_bonjour(&service_name, telemetry_addr.port(), data_addr.port()) {
             Ok(b) => Some(b),
             Err(e) => {
-                warn!("Bonjour advertisement unavailable: {e:#}");
+                let err_msg = format!("{e:#}");
+                crate::log_events::emit(
+                    crate::log_events::LogEvent::BonjourAdvertisementUnavailable {
+                        err: crate::log_events::Scrubbed(&err_msg),
+                    },
+                );
                 None
             }
         }

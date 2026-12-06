@@ -494,9 +494,12 @@ impl SessionRegistry {
                         }
                         Err(e) => {
                             let err_msg = format!("{e:#}");
-                            warn!(
-                                "Failed to parse config file {}: {err_msg}; entering read-only fallback mode to protect existing file from being overwritten",
-                                cp.display()
+                            let path_str = cp.display().to_string();
+                            crate::log_events::emit(
+                                crate::log_events::LogEvent::ConfigReadOnlyFallback {
+                                    path: crate::log_events::Sensitive(&path_str),
+                                    err: crate::log_events::Scrubbed(&err_msg),
+                                },
                             );
                             (None, false, true, Some(err_msg))
                         }

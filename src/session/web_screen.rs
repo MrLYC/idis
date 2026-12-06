@@ -1063,9 +1063,10 @@ impl SessionRegistry {
         }
         let caps = self.backend.capabilities();
         if caps.accessibility_permission_required && !caps.accessibility_granted {
-            warn!(
-                "Web viewer #{viewer_id} granted control, but macOS Accessibility permission is NOT granted — remote clicks/keys will be ignored until granted in System Settings -> Privacy & Security -> Accessibility."
-            );
+            let ctx = format!("Web viewer #{viewer_id} granted control");
+            crate::log_events::emit(crate::log_events::LogEvent::AccessibilityNotGranted {
+                context: crate::log_events::Public(ctx.as_str()),
+            });
         }
         self.cancel_auto_lock_on_disconnect("web_controller_granted");
         target_waker.wake();
@@ -2668,7 +2669,13 @@ impl SessionRegistry {
                                     apply_t.bitrate_mbps,
                                     apply_t.max_pixel_edge,
                                 ) {
-                                    warn!("[web-stream] ABR stream quality update failed (will retry): {e:#}");
+                                    let err_msg = format!("{e:#}");
+                                    crate::log_events::emit(
+                                        crate::log_events::LogEvent::AbrQualityUpdateFailed {
+                                            scope: crate::log_events::Sensitive("web-stream"),
+                                            err: crate::log_events::Scrubbed(&err_msg),
+                                        },
+                                    );
                                 } else {
                                     pending_abr_apply = None;
                                 }
@@ -2684,8 +2691,10 @@ impl SessionRegistry {
                     .ok()
                     .and_then(|h| h.last_runtime_error())
                     .unwrap_or_else(|| "网页独立采集进程意外退出".to_string());
-                warn!(
-                    "[web-stream] Standalone capture backend terminated unexpectedly — clearing stale handle ({err_detail})"
+                crate::log_events::emit(
+                    crate::log_events::LogEvent::StandaloneCaptureTerminated {
+                        detail: crate::log_events::Scrubbed(err_detail.as_str()),
+                    },
                 );
                 Self::record_capture_error_raw(&last_capture_err_v, "web", err_detail, false);
                 if let Ok(mut lf) = last_f.lock() {
@@ -2849,7 +2858,13 @@ impl SessionRegistry {
         };
         for tid in missing {
             if let Err(e) = self.ensure_custom_web_capture(&tid) {
-                warn!("Failed to resume custom Web capture for '{tid}' after unlock: {e:#}");
+                let err_msg = format!("{e:#}");
+                crate::log_events::emit(
+                    crate::log_events::LogEvent::CustomWebCaptureResumeFailed {
+                        target_id: crate::log_events::Scrubbed(tid.as_str()),
+                        err: crate::log_events::Scrubbed(&err_msg),
+                    },
+                );
             }
         }
     }

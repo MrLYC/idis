@@ -10,7 +10,6 @@ export interface AuthStatus {
   debug_enabled?: boolean;
   debug_logging_enabled?: boolean;
   debug_trace_active?: boolean;
-  debug_log_path?: string;
 }
 
 export type WebScreenMode = 'follow_ipad' | 'independent' | 'main';
@@ -427,6 +426,7 @@ export interface LogEntry {
   time?: string;
   level?: string;
   target?: string;
+  event_id?: string;
   message?: string;
 }
 
@@ -516,11 +516,29 @@ export interface ClientDiagnosticEvent {
 export interface DiagnosticEvidence {
   kind: 'live_state' | 'recent_log' | 'history_log' | 'trace_event' | 'client_event';
   severity: DiagnosticSeverity;
+  event_id?: string;
   summary: string;
   detail: string;
   remediation: string;
   source_hint: string;
   count: number;
+}
+
+export interface SystemOpStatus {
+  op_state: 'idle' | 'checking' | 'updating' | 'restarting' | 'done' | 'error';
+  message: string;
+  last_error?: string | null;
+  current_version: string;
+  latest_version?: string | null;
+  update_available: boolean;
+  release_url?: string | null;
+  mise_managed: boolean;
+  mise_tool?: string | null;
+  daemon_installed: boolean;
+  daemon_manager: string;
+  daemon_label: string;
+  checked_at?: number | null;
+  updated_at?: number;
 }
 
 export interface DiagnosticNodeResult {
@@ -545,6 +563,22 @@ export interface DiagnosticEdgeResult {
   active: boolean;
 }
 
+export interface TuningChange {
+  key: string;
+  label: string;
+  current: string;
+  recommended: string;
+  reason: string;
+}
+
+export interface TuningRecommendation {
+  category: 'resolution_mismatch' | 'client_decode_slow' | 'network_congestion' | 'browser_decode_pressure' | string;
+  title: string;
+  summary: string;
+  changes: TuningChange[];
+  settings_patch: Record<string, unknown>;
+}
+
 export interface DiagnosticReport {
   generated_at: number;
   symptom: DiagnosticSymptom;
@@ -560,6 +594,7 @@ export interface DiagnosticReport {
   analyzed_client_event_count?: number;
   has_crash_record?: boolean;
   recent_window_secs: number;
+  recommended_tuning?: TuningRecommendation[];
   feedback_markdown: string;
   issue_title: string;
   issue_url: string;

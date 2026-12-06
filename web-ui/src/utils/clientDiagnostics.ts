@@ -2,10 +2,14 @@ import type { ClientDiagnosticEvent } from '../types';
 
 const MAX_CLIENT_EVENTS = 50;
 const DEDUP_WINDOW_MS = 2000;
+const SERVER_MIRROR_COOLDOWN_MS = 5000;
 const STORAGE_KEY = 'idis_client_diag_v1';
+const CRASH_SENTINEL_KEY = 'idis_admin_alive_v1';
+const CRASH_SENTINEL_MAX_AGE_MS = 30 * 60 * 1000;
 const PERSIST_TTL_MS = 10 * 60 * 1000;
 
 const ring: ClientDiagnosticEvent[] = [];
+const serverLastSent: Record<string, number> = Object.create(null);
 let hydrated = false;
 let installed = false;
 
@@ -31,7 +35,7 @@ function hydrateFromSession(): void {
           ts_ms: item.ts_ms,
           kind: cleanText(item.kind, 40) || 'js_error',
           summary: cleanText(String(item.summary || ''), 100),
-          detail: cleanText(String(item.detail || ''), 180),
+          detail: cleanText(String(item.detail || ''), 240),
         });
       }
     }
@@ -54,6 +58,7 @@ function persistToSession(): void {
 
 function cleanText(raw: string, maxLen: number): string {
   const s = String(raw || '')
+    .replace(/https?:\/\/[^/\s"')]+/gi, '<origin>')
     .replace(/[?&](?:t|token|view_token|admin_token)=[^&\s#]+/gi, '')
     .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, '<ip>')
     .replace(/(?:\/Users\/|\/home\/|C:\\Users\\)[^/\\\s"')]+/g, '<home>')
@@ -62,12 +67,46 @@ function cleanText(raw: string, maxLen: number): string {
   return s.length > maxLen ? `${s.slice(0, maxLen - 1)}…` : s;
 }
 
+/** Extract up to 3 compact, PII-scrubbed stack frames from an Error object for diagnostics. */
+export function extractCompactStack(err: unknown): string {
+  if (!(err instanceof Error) || typeof err.stack !== 'string') return '';
+  const lines = err.stack
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  // Skip first line if it just repeats `Error: <message>`
+  const start = lines.length > 1 && !lines[0].startsWith('at ') && !lines[0].includes('@') ? 1 : 0;
+  const top = lines.slice(start, start + 3).join(' <- ');
+  return cleanText(top, 160);
+}
+
+function mirrorFaultToServer(kind: string, summary: string, detail: string): void {
+  if (typeof fetch !== 'function') return;
+  const now = Date.now();
+  if (serverLastSent[kind] && now - serverLastSent[kind] < SERVER_MIRROR_COOLDOWN_MS) return;
+  serverLastSent[kind] = now;
+  try {
+    fetch('/api/debug/event', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        event: kind,
+        data: { source: 'admin_ui', summary, detail },
+      }),
+      keepalive: true,
+    }).catch(() => {});
+  } catch {
+    // never throw from diagnostic mirror
+  }
+}
+
 export function recordClientFault(kind: string, summary: string, detail = ''): void {
   hydrateFromSession();
   const now = Date.now();
   const cleanKind = cleanText(kind, 40) || 'js_error';
   const cleanSummary = cleanText(summary, 100);
-  const cleanDetail = cleanText(detail, 180);
+  const cleanDetail = cleanText(detail, 240);
 
   const last = ring.length > 0 ? ring[ring.length - 1] : null;
   if (
@@ -91,6 +130,12 @@ export function recordClientFault(kind: string, summary: string, detail = ''): v
     ring.splice(0, ring.length - MAX_CLIENT_EVENTS);
   }
   persistToSession();
+
+  // Mirror JS/render/tab crashes to the backend diagnostic ring so faults survive white-screens
+  // and remain visible across devices even when --debug is off.
+  if (cleanKind === 'js_error' || cleanKind === 'tab_crash') {
+    mirrorFaultToServer(cleanKind, cleanSummary, cleanDetail);
+  }
 }
 
 export function getClientDiagnosticEvents(): ClientDiagnosticEvent[] {
@@ -116,8 +161,10 @@ export function installClientDiagnostics(): void {
 
   window.addEventListener('error', (ev: ErrorEvent) => {
     const msg = ev.message || (ev.error instanceof Error ? ev.error.message : '未知前端脚本错误');
-    const loc = ev.filename ? `${ev.filename.split('/').pop() || ''}:${ev.lineno || 0}` : '';
-    recordClientFault('js_error', '管理端页面出现 JavaScript 异常', loc ? `${msg} (${loc})` : msg);
+    const loc = ev.filename ? `${ev.filename.split('/').pop() || ''}:${ev.lineno || 0}:${ev.colno || 0}` : '';
+    const stack = extractCompactStack(ev.error);
+    const detail = [msg, loc ? `(${loc})` : '', stack ? `| ${stack}` : ''].filter(Boolean).join(' ');
+    recordClientFault('js_error', '管理端页面出现 JavaScript 异常', detail);
   });
 
   window.addEventListener('unhandledrejection', (ev: PromiseRejectionEvent) => {
@@ -127,6 +174,49 @@ export function installClientDiagnostics(): void {
       : typeof reason === 'string'
         ? reason
         : '未捕获的异步 Promise 异常';
-    recordClientFault('js_error', '管理端出现未处理的异步异常', msg);
+    const stack = extractCompactStack(reason);
+    const detail = stack ? `${msg} | ${stack}` : msg;
+    recordClientFault('js_error', '管理端出现未处理的异步异常', detail);
   });
+
+  // Session-crash sentinel: normal close/reload clears the key on pagehide/beforeunload,
+  // and closing the whole browser wipes sessionStorage. A leftover key on startup strongly
+  // indicates the previous tab renderer crashed or was OOM-reloaded by the OS.
+  if (typeof sessionStorage !== 'undefined') {
+    try {
+      const prevRaw = sessionStorage.getItem(CRASH_SENTINEL_KEY);
+      if (prevRaw) {
+        const prevTs = Number(prevRaw);
+        const ageMs = Number.isFinite(prevTs) ? Date.now() - prevTs : 0;
+        if (ageMs >= 0 && ageMs <= CRASH_SENTINEL_MAX_AGE_MS) {
+          recordClientFault(
+            'tab_crash',
+            '管理端标签页上次疑似异常崩溃或内存溢出重载',
+            `prev_alive_age=${Math.round(ageMs / 1000)}s`,
+          );
+        }
+      }
+      const touchSentinel = () => {
+        try {
+          sessionStorage.setItem(CRASH_SENTINEL_KEY, String(Date.now()));
+        } catch {
+          // ignore
+        }
+      };
+      const clearSentinel = () => {
+        try {
+          sessionStorage.removeItem(CRASH_SENTINEL_KEY);
+        } catch {
+          // ignore
+        }
+      };
+      touchSentinel();
+      window.setInterval(touchSentinel, 15_000);
+      window.addEventListener('pageshow', touchSentinel);
+      window.addEventListener('pagehide', clearSentinel);
+      window.addEventListener('beforeunload', clearSentinel);
+    } catch {
+      // ignore private-mode sessionStorage errors
+    }
+  }
 }

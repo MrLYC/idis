@@ -285,7 +285,11 @@ fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
         | ("POST", "/api/admin/windows/activate")
         | ("POST", "/api/admin/screens/browse")
         | ("GET", "/api/admin/screens/ws")
-        | ("POST", "/api/admin/permissions/request") => Some(ADMIN_AUTH),
+        | ("POST", "/api/admin/permissions/request")
+        | ("GET", "/api/admin/system/status")
+        | ("POST", "/api/admin/system/check-update")
+        | ("POST", "/api/admin/system/update")
+        | ("POST", "/api/admin/daemon/restart") => Some(ADMIN_AUTH),
         _ => None,
     }
 }
@@ -664,12 +668,6 @@ pub(super) fn handle_connection(
                 body["debug_trace_active"] = serde_json::json!(crate::debug_trace::is_enabled());
                 body["debug_logging_enabled"] =
                     serde_json::json!(crate::debug_trace::is_debug_logging_enabled());
-                // Only expose host filesystem path of debug log to authenticated admins.
-                if is_admin {
-                    if let Some(p) = crate::debug_trace::active_path() {
-                        body["debug_log_path"] = serde_json::json!(p.display().to_string());
-                    }
-                }
             }
             let extra: Vec<String> = vid_set_cookie.into_iter().collect();
             send_json(&mut stream, "200 OK", &extra, &body)
@@ -790,7 +788,9 @@ pub(super) fn handle_connection(
                 )
             } else {
                 state.record_login_failure(peer.ip(), true);
-                warn!("[web {peer}] Failed admin login attempt");
+                crate::log_events::emit(crate::log_events::LogEvent::AdminLoginFailed {
+                    peer: crate::log_events::Sensitive(&peer),
+                });
                 send_json(
                     &mut stream,
                     "401 Unauthorized",
@@ -863,7 +863,9 @@ pub(super) fn handle_connection(
                 )
             } else {
                 state.record_login_failure(peer.ip(), false);
-                warn!("[web {peer}] Failed viewer passcode attempt");
+                crate::log_events::emit(crate::log_events::LogEvent::ViewerPasscodeFailed {
+                    peer: crate::log_events::Sensitive(&peer),
+                });
                 send_json(
                     &mut stream,
                     "401 Unauthorized",
@@ -1751,6 +1753,19 @@ pub(super) fn handle_connection(
         ("POST", "/api/admin/permissions/request") => {
             handle_admin_permissions_request(&mut stream, peer, &state, &req.body)
         }
+        ("GET", "/api/admin/system/status") => {
+            let snap = state.system_status_snapshot();
+            send_json(&mut stream, "200 OK", &[], &serde_json::json!(snap))
+        }
+        ("POST", "/api/admin/system/check-update") => {
+            handle_admin_system_check_update(&mut stream, peer, &state)
+        }
+        ("POST", "/api/admin/system/update") => {
+            handle_admin_system_update(&mut stream, peer, &state, &req.body)
+        }
+        ("POST", "/api/admin/daemon/restart") => {
+            handle_admin_daemon_restart(&mut stream, peer, &state, &req.body)
+        }
         _ => send_json(
             &mut stream,
             "404 Not Found",
@@ -2513,10 +2528,34 @@ fn build_diagnostic_report(
         .filter(|v| !v.is_admin_pip && state.p2p.viewer_snapshot(v.id).p2p_fallback_count > 0)
         .count();
     let auto_shot = state.registry.auto_screenshot_status();
+    let video = state.registry.video_settings();
     let view_token_enabled = state.view_token.lock().unwrap().is_some();
     let lan_ip_count = state.cached_lan_ipv4s().len();
     let wifi_enabled = state.effective_wifi_addrs().is_some();
     let pending_approvals_count = state.list_pending_approvals().len();
+    let ipad_sessions: Vec<crate::diagnostics::SessionTelemetryInput> = sessions
+        .iter()
+        .filter(|s| s.authorized)
+        .map(|s| crate::diagnostics::SessionTelemetryInput {
+            transport: s.transport.clone(),
+            native_width: s.native_width,
+            native_height: s.native_height,
+            logical_width: s.logical_width,
+            logical_height: s.logical_height,
+            coded_width: s.width,
+            coded_height: s.height,
+            hidpi: s.hidpi,
+            frames_sent: s.frames_sent,
+            dropped_frames: s.dropped_frames,
+            actual_fps: s.actual_fps,
+            actual_bitrate_kbps: s.actual_bitrate_kbps,
+            in_flight: s.in_flight,
+            max_in_flight: s.max_in_flight,
+            auto_max_in_flight: s.auto_max_in_flight,
+            abr_tier: s.abr.as_ref().map(|a| a.tier as u32).unwrap_or(0),
+            rtt_ms: s.abr.as_ref().and_then(|a| a.rtt_ms),
+        })
+        .collect();
 
     let rt = crate::diagnostics::RuntimeDiagnosticInput {
         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -2558,8 +2597,26 @@ fn build_diagnostic_report(
         p2p_fallback_viewers,
         p2p_inactive_reason: web_p2p.inactive_reason,
         auto_screenshot_error: auto_shot.last_error,
-        last_crash: crate::diagnostics::crash_log_path_for(state.registry.config_path())
-            .and_then(|cp| crate::diagnostics::read_last_crash_record(&cp)),
+        last_crash: crate::diagnostics::load_latest_crash_record(
+            state.registry.config_path(),
+            !state.registry.config().mock,
+        ),
+        cfg_width: video.width,
+        cfg_height: video.height,
+        cfg_fps: video.fps,
+        cfg_bitrate_mbps: video.bitrate_mbps,
+        cfg_hidpi: video.hidpi,
+        cfg_max_pixel_edge: video.max_pixel_edge,
+        cfg_adaptive_quality: video.adaptive_quality,
+        cfg_auto_max_in_flight: state.registry.is_auto_max_in_flight(),
+        cfg_max_in_flight: state.registry.max_in_flight(),
+        cfg_web_width: video.web_width,
+        cfg_web_height: video.web_height,
+        cfg_web_fps: video.web_fps,
+        cfg_web_bitrate_mbps: video.web_bitrate_mbps,
+        cfg_web_hidpi: video.web_hidpi,
+        cfg_web_max_pixel_edge: video.web_max_pixel_edge,
+        ipad_sessions,
     };
 
     let logs = state.logs.snapshot();
@@ -3578,6 +3635,398 @@ fn handle_admin_permissions_request(
     }
 }
 
+fn handle_admin_system_check_update(
+    stream: &mut WebStream,
+    peer: SocketAddr,
+    state: &Arc<WebState>,
+) -> Result<()> {
+    {
+        let mut g = state.system_op.lock().unwrap();
+        if matches!(g.op_state.as_str(), "updating" | "restarting") {
+            return send_json(
+                stream,
+                "409 Conflict",
+                &[],
+                &serde_json::json!({ "error": "当前已有升级或重启任务正在进行，请稍候" }),
+            );
+        }
+        g.op_state = "checking".to_string();
+        g.message = "正在查询最新版本...".to_string();
+        g.last_error = None;
+        g.updated_at = unix_now_secs();
+    }
+
+    if state.registry.config().mock {
+        let mut g = state.system_op.lock().unwrap();
+        let cur = env!("CARGO_PKG_VERSION").to_string();
+        g.op_state = "idle".to_string();
+        g.latest_version = Some(cur.clone());
+        g.update_available = false;
+        g.message = format!("当前已是最新版本：v{cur}");
+        g.checked_at = Some(unix_now_secs());
+        g.updated_at = unix_now_secs();
+        let snap = g.clone();
+        drop(g);
+        return send_json(
+            stream,
+            "200 OK",
+            &[],
+            &serde_json::json!({ "ok": true, "status": snap }),
+        );
+    }
+
+    info!("[web {peer}] Admin triggered update check");
+    match crate::update::check_latest_release_info() {
+        Ok(res) => {
+            let now = unix_now_secs();
+            let mut g = state.system_op.lock().unwrap();
+            g.op_state = "idle".to_string();
+            g.current_version = res.current_version.clone();
+            g.latest_version = Some(res.latest_version.clone());
+            g.update_available = res.update_available;
+            g.release_url = res.release_url.clone();
+            g.mise_managed = res.mise_managed;
+            g.mise_tool = res.mise_tool.clone();
+            g.daemon_installed = crate::daemon::is_daemon_installed(None);
+            g.last_error = None;
+            g.checked_at = Some(now);
+            g.updated_at = now;
+            g.message = if res.update_available {
+                format!(
+                    "发现新版本 v{}（当前 v{}）",
+                    res.latest_version, res.current_version
+                )
+            } else {
+                format!("当前已是最新版本：v{}", res.current_version)
+            };
+            let snap = g.clone();
+            drop(g);
+            send_json(
+                stream,
+                "200 OK",
+                &[],
+                &serde_json::json!({ "ok": true, "status": snap }),
+            )
+        }
+        Err(e) => {
+            let clean_err = crate::debug_trace::sanitize_log_message(&format!("{e:#}"));
+            let now = unix_now_secs();
+            let mut g = state.system_op.lock().unwrap();
+            g.op_state = "error".to_string();
+            g.last_error = Some(clean_err.clone());
+            g.message = format!("检查更新失败：{clean_err}");
+            g.updated_at = now;
+            let snap = g.clone();
+            drop(g);
+            send_json(
+                stream,
+                "502 Bad Gateway",
+                &[],
+                &serde_json::json!({ "error": clean_err, "status": snap }),
+            )
+        }
+    }
+}
+
+fn handle_admin_system_update(
+    stream: &mut WebStream,
+    peer: SocketAddr,
+    state: &Arc<WebState>,
+    body: &[u8],
+) -> Result<()> {
+    #[derive(Deserialize, Default)]
+    struct SystemUpdateReq {
+        #[serde(default = "default_true_opt")]
+        migrate: bool,
+        #[serde(default = "default_true_opt")]
+        restart: bool,
+        #[serde(default)]
+        force: bool,
+    }
+    let req: SystemUpdateReq = if body.is_empty() {
+        SystemUpdateReq {
+            migrate: true,
+            restart: true,
+            force: false,
+        }
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(_) => {
+                return send_json(
+                    stream,
+                    "400 Bad Request",
+                    &[],
+                    &serde_json::json!({ "error": "invalid json" }),
+                );
+            }
+        }
+    };
+
+    let snap = {
+        let mut g = state.system_op.lock().unwrap();
+        if matches!(g.op_state.as_str(), "updating" | "restarting") {
+            return send_json(
+                stream,
+                "409 Conflict",
+                &[],
+                &serde_json::json!({ "error": "当前已有升级或重启任务正在进行，请稍候" }),
+            );
+        }
+        let now = unix_now_secs();
+        if state.registry.config().mock {
+            g.op_state = "done".to_string();
+            g.message = format!(
+                "模拟模式：升级任务已受理（当前 v{}，migrate={}, restart={}）",
+                g.current_version, req.migrate, req.restart
+            );
+            g.last_error = None;
+            g.updated_at = now;
+            let snap = g.clone();
+            drop(g);
+            return send_json(
+                stream,
+                "200 OK",
+                &[],
+                &serde_json::json!({ "ok": true, "mock": true, "status": snap }),
+            );
+        }
+        g.op_state = "updating".to_string();
+        g.message = "正在启动升级任务...".to_string();
+        g.last_error = None;
+        g.daemon_installed = crate::daemon::is_daemon_installed(None);
+        g.updated_at = now;
+        g.clone()
+    };
+
+    info!(
+        "[web {peer}] Admin triggered self-update (migrate={}, restart={}, force={})",
+        req.migrate, req.restart, req.force
+    );
+
+    let st_bg = state.clone();
+    std::thread::Builder::new()
+        .name("idis-web-update".to_string())
+        .spawn(move || {
+            let st_stage = st_bg.clone();
+            let res = crate::update::perform_self_update_structured(req.force, move |stage| {
+                if let Ok(mut g) = st_stage.system_op.lock() {
+                    g.op_state = "updating".to_string();
+                    g.message = stage.to_string();
+                    g.updated_at = unix_now_secs();
+                }
+            });
+            match res {
+                Ok(apply) => {
+                    let daemon_installed = crate::daemon::is_daemon_installed(None);
+                    let should_restart = apply.updated && req.restart && daemon_installed;
+                    if let Ok(mut g) = st_bg.system_op.lock() {
+                        g.latest_version = Some(apply.to_version.clone());
+                        g.update_available = false;
+                        g.daemon_installed = daemon_installed;
+                        g.last_error = None;
+                        g.updated_at = unix_now_secs();
+                        if should_restart {
+                            g.op_state = "restarting".to_string();
+                            g.message = format!(
+                                "{}，正在{}守护进程，管理页面将自动重连...",
+                                apply.message,
+                                if req.migrate { "迁移并重启" } else { "重启" }
+                            );
+                        } else if apply.updated {
+                            g.op_state = "done".to_string();
+                            g.message = format!(
+                                "{}（未检测到已注册的后台守护进程，请手动重启当前 idis 进程生效）",
+                                apply.message
+                            );
+                        } else {
+                            g.op_state = "done".to_string();
+                            g.message = apply.message.clone();
+                        }
+                    }
+                    if should_restart {
+                        // Give the frontend poll enough time to observe `"restarting"` before
+                        // the detached helper stops/restarts the daemon.
+                        std::thread::sleep(std::time::Duration::from_millis(700));
+                        let sub = if req.migrate { "migrate" } else { "reload" };
+                        if let Err(e) =
+                            crate::daemon::spawn_detached_daemon_subcommand(&apply.next_exe, sub)
+                        {
+                            let clean_err =
+                                crate::debug_trace::sanitize_log_message(&format!("{e:#}"));
+                            warn!("Post-update detached daemon {sub} spawn failed: {clean_err}");
+                            if let Ok(mut g) = st_bg.system_op.lock() {
+                                g.op_state = "error".to_string();
+                                g.last_error = Some(clean_err.clone());
+                                g.message = format!("升级已完成但自动重启守护进程失败：{clean_err}");
+                                g.updated_at = unix_now_secs();
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    let clean_err = crate::debug_trace::sanitize_log_message(&format!("{e:#}"));
+                    warn!("Web Admin self-update failed: {clean_err}");
+                    if let Ok(mut g) = st_bg.system_op.lock() {
+                        g.op_state = "error".to_string();
+                        g.last_error = Some(clean_err.clone());
+                        g.message = format!("升级失败：{clean_err}");
+                        g.updated_at = unix_now_secs();
+                    }
+                }
+            }
+        })
+        .ok();
+
+    send_json(
+        stream,
+        "200 OK",
+        &[],
+        &serde_json::json!({ "ok": true, "status": snap }),
+    )
+}
+
+fn handle_admin_daemon_restart(
+    stream: &mut WebStream,
+    peer: SocketAddr,
+    state: &Arc<WebState>,
+    body: &[u8],
+) -> Result<()> {
+    #[derive(Deserialize, Default)]
+    struct DaemonRestartReq {
+        #[serde(default)]
+        migrate: bool,
+    }
+    let req: DaemonRestartReq = if body.is_empty() {
+        DaemonRestartReq::default()
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(_) => {
+                return send_json(
+                    stream,
+                    "400 Bad Request",
+                    &[],
+                    &serde_json::json!({ "error": "invalid json" }),
+                );
+            }
+        }
+    };
+
+    if state.registry.config().mock {
+        let mut g = state.system_op.lock().unwrap();
+        g.op_state = "restarting".to_string();
+        g.message = "模拟模式：已受理守护进程重启请求".to_string();
+        g.last_error = None;
+        g.updated_at = unix_now_secs();
+        let snap = g.clone();
+        drop(g);
+        return send_json(
+            stream,
+            "200 OK",
+            &[],
+            &serde_json::json!({
+                "ok": true,
+                "mock": true,
+                "restarting": true,
+                "message": snap.message,
+                "status": snap,
+            }),
+        );
+    }
+
+    if !crate::daemon::is_daemon_installed(None) {
+        return send_json(
+            stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({
+                "error": "未检测到已注册的后台守护进程，请先在终端运行 `idis daemon install` 注册"
+            }),
+        );
+    }
+
+    let snap = {
+        let mut g = state.system_op.lock().unwrap();
+        if matches!(g.op_state.as_str(), "updating" | "restarting") {
+            return send_json(
+                stream,
+                "409 Conflict",
+                &[],
+                &serde_json::json!({ "error": "当前已有升级或重启任务正在进行，请稍候" }),
+            );
+        }
+        g.op_state = "restarting".to_string();
+        g.daemon_installed = true;
+        g.last_error = None;
+        g.message = if req.migrate {
+            "正在迁移并重启后台守护进程，管理页面将在数秒后自动重连...".to_string()
+        } else {
+            "正在重启后台守护进程，管理页面将在数秒后自动重连...".to_string()
+        };
+        g.updated_at = unix_now_secs();
+        g.clone()
+    };
+
+    let exe = match std::env::current_exe() {
+        Ok(p) => p.canonicalize().unwrap_or(p),
+        Err(e) => {
+            let clean_err = crate::debug_trace::sanitize_log_message(&format!("{e:#}"));
+            if let Ok(mut g) = state.system_op.lock() {
+                g.op_state = "error".to_string();
+                g.last_error = Some(clean_err.clone());
+                g.message = format!("无法获取当前程序路径：{clean_err}");
+                g.updated_at = unix_now_secs();
+            }
+            return send_json(
+                stream,
+                "500 Internal Server Error",
+                &[],
+                &serde_json::json!({ "error": clean_err }),
+            );
+        }
+    };
+
+    info!(
+        "[web {peer}] Admin triggered daemon restart (migrate={})",
+        req.migrate
+    );
+    let resp = send_json(
+        stream,
+        "200 OK",
+        &[],
+        &serde_json::json!({
+            "ok": true,
+            "restarting": true,
+            "message": snap.message,
+            "status": snap,
+        }),
+    );
+
+    let st_bg = state.clone();
+    let sub = if req.migrate { "migrate" } else { "reload" };
+    std::thread::Builder::new()
+        .name("idis-web-daemon-restart".to_string())
+        .spawn(move || {
+            // Delay briefly so the HTTP 200 response finishes flushing to the browser before
+            // the OS service manager sends SIGTERM to this daemon process.
+            std::thread::sleep(std::time::Duration::from_millis(450));
+            if let Err(e) = crate::daemon::spawn_detached_daemon_subcommand(&exe, sub) {
+                let clean_err = crate::debug_trace::sanitize_log_message(&format!("{e:#}"));
+                warn!("Detached daemon {sub} spawn failed: {clean_err}");
+                if let Ok(mut g) = st_bg.system_op.lock() {
+                    g.op_state = "error".to_string();
+                    g.last_error = Some(clean_err.clone());
+                    g.message = format!("重启守护进程失败：{clean_err}");
+                    g.updated_at = unix_now_secs();
+                }
+            }
+        })
+        .ok();
+
+    resp
+}
+
 #[cfg(test)]
 mod route_policy_tests {
     use super::*;
@@ -3613,6 +4062,18 @@ mod route_policy_tests {
         assert!(p_diag.allows_scope(ListenerScope::Admin));
         assert!(!p_diag.allows_scope(ListenerScope::Viewer));
         assert!(p_diag.require_admin);
+
+        for (m, path) in [
+            ("GET", "/api/admin/system/status"),
+            ("POST", "/api/admin/system/check-update"),
+            ("POST", "/api/admin/system/update"),
+            ("POST", "/api/admin/daemon/restart"),
+        ] {
+            let pol = route_policy(m, path).expect("system/daemon route must be in allowlist");
+            assert!(pol.allows_scope(ListenerScope::Admin));
+            assert!(!pol.allows_scope(ListenerScope::Viewer));
+            assert!(pol.require_admin);
+        }
 
         assert!(route_policy("POST", "/api/admin/window-rules/upsert").is_none());
         assert!(route_policy("DELETE", "/api/admin/state").is_none());

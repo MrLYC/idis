@@ -33,8 +33,18 @@ extern "C" fn diag_trampoline(event: *const c_char, detail: *const c_char) {
             .to_string_lossy()
             .into_owned()
     };
-    tracing::debug!("[macos] {ev}: {msg}");
-    crate::debug_trace::record("macos", &ev, serde_json::json!({ "detail": msg }));
+    let code = crate::log_events::LogCode::from_macos_trace_event(&ev);
+    if let Some(c) = code {
+        tracing::debug!("[{}] [macos] {ev}: {msg}", c.as_str());
+        crate::debug_trace::record(
+            "macos",
+            &ev,
+            serde_json::json!({ "event_id": c.as_str(), "detail": msg }),
+        );
+    } else {
+        tracing::debug!("[macos] {ev}: {msg}");
+        crate::debug_trace::record("macos", &ev, serde_json::json!({ "detail": msg }));
+    }
 }
 
 /// Enable native macOS Objective-C bridge diagnostics into `debug_trace` when `--debug` is active.
@@ -313,9 +323,7 @@ impl MacOsBackend {
         std::thread::spawn(|| {
             let granted = unsafe { id_macos_probe_screen_capture_permission() } != 0;
             if !granted {
-                tracing::warn!(
-                    "macOS Screen Recording permission is NOT granted — open System Settings -> Privacy & Security -> Screen Recording, enable your Terminal app or `idis` (after upgrading, toggle off & on), then restart `idis`."
-                );
+                crate::log_events::emit(crate::log_events::LogEvent::ScreenRecordingDenied);
             }
         });
         Self
@@ -516,9 +524,9 @@ impl CaptureHandle for MacCaptureHandle {
             std::sync::atomic::AtomicBool::new(false);
         if !is_accessibility_trusted() {
             if !WARNED_NO_AX.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                tracing::warn!(
-                    "macOS Accessibility permission is NOT granted — CGEventPost mouse/keyboard input from iPad is silently ignored by macOS! Grant permission in: System Settings -> Privacy & Security -> Accessibility (add your Terminal app / idis)."
-                );
+                crate::log_events::emit(crate::log_events::LogEvent::AccessibilityNotGranted {
+                    context: crate::log_events::Public("macOS CGEventPost mouse/keyboard injection attempted"),
+                });
             }
             return Ok(());
         }

@@ -505,19 +505,31 @@ impl SessionRegistry {
                 if let Ok(mut since) = self.host_locked_since.lock() {
                     *since = Some(Instant::now());
                 }
+                let ipad_pol = format!("{act_ipad:?}");
+                let web_pol = format!("{act_web:?}");
                 if act_ipad == LockAction::Keep && act_web == LockAction::Keep {
                     self.host_lock_enforced.store(false, Ordering::SeqCst);
-                    info!("Host screen locked — applying lock policies (ipad={act_ipad:?}, web={act_web:?})");
+                    crate::log_events::emit(crate::log_events::LogEvent::HostScreenLocked {
+                        ipad_policy: crate::log_events::Public(&ipad_pol),
+                        web_policy: crate::log_events::Public(&web_pol),
+                        grace_delay_secs: crate::log_events::Public(0),
+                    });
                     Some((false, ep))
                 } else if delay == 0 {
                     self.host_lock_enforced.store(true, Ordering::SeqCst);
-                    info!("Host screen locked — applying lock policies (ipad={act_ipad:?}, web={act_web:?})");
+                    crate::log_events::emit(crate::log_events::LogEvent::HostScreenLocked {
+                        ipad_policy: crate::log_events::Public(&ipad_pol),
+                        web_policy: crate::log_events::Public(&web_pol),
+                        grace_delay_secs: crate::log_events::Public(0),
+                    });
                     Some((true, ep))
                 } else {
                     self.host_lock_enforced.store(false, Ordering::SeqCst);
-                    info!(
-                        "Host screen locked — will apply lock policies (ipad={act_ipad:?}, web={act_web:?}) after {delay}s grace delay unless unlocked"
-                    );
+                    crate::log_events::emit(crate::log_events::LogEvent::HostScreenLocked {
+                        ipad_policy: crate::log_events::Public(&ipad_pol),
+                        web_policy: crate::log_events::Public(&web_pol),
+                        grace_delay_secs: crate::log_events::Public(delay),
+                    });
                     // Apply unenforced state for this epoch so any residual enforced flags from a
                     // superseded unlock (e.g. unlock -> rapid re-lock with grace) are cleared (P2-A3).
                     Some((false, ep))

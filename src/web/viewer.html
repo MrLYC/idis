@@ -207,6 +207,36 @@
     top: auto !important;
     bottom: max(14px, env(safe-area-inset-bottom, 0px));
   }
+  .fs-hud.hud-dragging {
+    border-color: var(--accent);
+    user-select: none; -webkit-user-select: none;
+    transition: none;
+  }
+  .fs-hud-drag {
+    display: inline-flex; align-items: center; justify-content: center;
+    padding: 2px 6px; margin-right: 2px; border-radius: 6px;
+    color: var(--muted); font-size: 13px; line-height: 1;
+    cursor: grab; touch-action: none;
+    user-select: none; -webkit-user-select: none;
+  }
+  .fs-hud-drag:hover { color: var(--text); background: rgba(255,255,255,0.08); }
+  .fs-hud-drag:active { cursor: grabbing; color: var(--text); background: rgba(88,166,255,0.2); }
+  body.remote-control-active .fs-hud-drag { display: none !important; }
+  .hotkey-popover {
+    position: fixed; top: max(60px, calc(env(safe-area-inset-top, 0px) + 56px)); right: 16px;
+    z-index: 10004; width: min(330px, calc(100vw - 24px));
+    background: rgba(22, 27, 34, 0.97); border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.6);
+    display: flex; flex-direction: column; gap: 8px; backdrop-filter: blur(8px);
+  }
+  .hotkey-popover.hidden { display: none !important; }
+  .hotkey-kbd {
+    display: inline-flex; align-items: center; padding: 3px 8px; border-radius: 6px;
+    background: var(--bg); border: 1px solid var(--border); font-family: ui-monospace, SFMono-Regular, monospace;
+    font-size: 12px; color: var(--accent);
+  }
+  .hotkey-presets { display: flex; gap: 6px; flex-wrap: wrap; }
+  .hotkey-presets button { padding: 4px 8px; font-size: 11px; }
   body.remote-control-active .viewer-stage {
     box-shadow: inset 0 0 0 2px rgba(63, 185, 80, 0.72);
   }
@@ -416,6 +446,7 @@
         </div>
         <div class="row">
           <button class="hidden" id="btnToggleControlPause" onclick="toggleRemoteControlActive()">暂停控制</button>
+          <button type="button" class="hidden" id="btnControlHotkeyCfg" onclick="toggleControlHotkeyPopover()" title="配置快速切换主控/观看模式的快捷键">⌨️ 切控热键</button>
           <span class="row hidden" id="controlQuickKeys" style="gap:4px">
             <button type="button" class="primary" id="btnMobileKeyboard" onclick="toggleMobileKeyboard()" title="呼出移动端软键盘与常用功能键">⌨️ 键盘</button>
             <button type="button" id="btnClipboardSync" onclick="toggleClipboardDock()" title="主控专属剪贴板同步（手动读取或写入主机纯文本剪贴板）">📋 剪贴板</button>
@@ -449,11 +480,13 @@
           <button class="primary hidden" id="stageOverlayBtn" onclick="reconnectStream()">重连画面</button>
         </div>
         <div class="fs-hud" id="fsHud" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()">
+          <span class="fs-hud-drag" id="fsHudDragHandle" title="非主控模式下按住拖动控制栏位置（双击恢复默认右上角）" aria-label="拖动全屏控制栏">⋮⋮</span>
           <span class="badge info" id="fsStreamStatus">未连接</span>
           <span class="badge info hidden" id="fsStreamSourceBadge"></span>
           <span class="badge ok hidden" id="fsStreamP2pBadge"></span>
           <span id="fsStreamMeta" style="color:var(--muted);font-size:12px"></span>
           <button class="hidden" id="fsBtnToggleControl" onclick="toggleRemoteControlActive()">控制权</button>
+          <button type="button" class="hidden" id="fsBtnControlHotkeyCfg" onclick="toggleControlHotkeyPopover()" title="配置快速切换主控/观看模式的快捷键">⌨️ 热键</button>
           <button class="primary hidden" id="fsBtnMobileKeyboard" onclick="toggleMobileKeyboard()" title="呼出软键盘">⌨️ 键盘</button>
           <button class="hidden" id="fsBtnClipboardSync" onclick="toggleClipboardDock()" title="主控专属剪贴板同步">📋 剪贴板</button>
           <span class="zoom-group" id="fsZoomGroup">
@@ -478,6 +511,24 @@
             <button type="button" class="ok" id="btnClipboardPush" onclick="pushHostClipboard()">写入主机</button>
             <button type="button" id="btnClipboardCopyLocal" onclick="copyClipboardBoxToLocal()">复制本机</button>
           </div>
+        </div>
+        <div class="hotkey-popover hidden" id="controlHotkeyPopover" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()" onpointerdown="event.stopPropagation()" onpointermove="event.stopPropagation()" onpointerup="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()">
+          <div class="row" style="justify-content:space-between;align-items:center">
+            <strong style="font-size:13px">主控 / 观看切换快捷键</strong>
+            <button type="button" onclick="closeControlHotkeyPopover()">关闭</button>
+          </div>
+          <div class="row" style="justify-content:space-between;align-items:center">
+            <span style="font-size:12px;color:var(--muted)">当前快捷键</span>
+            <span class="hotkey-kbd" id="controlHotkeyDisplay">Ctrl+Shift+M</span>
+          </div>
+          <button type="button" class="primary" id="btnRecordControlHotkey" onclick="toggleControlHotkeyRecording()">点击录入新快捷键</button>
+          <div class="hotkey-presets" id="controlHotkeyPresets">
+            <button type="button" onclick="applyControlHotkeyPreset('ctrl_shift_m')">Ctrl+Shift+M</button>
+            <button type="button" onclick="applyControlHotkeyPreset('alt_shift_c')">Alt+Shift+C</button>
+            <button type="button" onclick="applyControlHotkeyPreset('f8')">F8</button>
+            <button type="button" onclick="applyControlHotkeyPreset('none')">关闭快捷键</button>
+          </div>
+          <div style="font-size:11px;color:var(--muted)" id="controlHotkeyHint">支持 Ctrl/Alt/Cmd 组合键或 F1–F12，全屏与主控模式下均会优先本地拦截生效。</div>
         </div>
         <div class="mobile-kbd-dock hidden" id="mobileKbdDock" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()" onpointerdown="event.stopPropagation()" onpointermove="event.stopPropagation()" onpointerup="event.stopPropagation()" onpointercancel="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()" ontouchmove="event.stopPropagation()" ontouchend="event.stopPropagation()" ontouchcancel="event.stopPropagation()">
           <div class="mobile-kbd-head">
@@ -632,15 +683,52 @@ function reportViewerFault(event, data = {}) {
     }).catch(() => {});
   } catch (_) {}
 }
+function extractCompactViewerStack(err) {
+  if (!err || typeof err.stack !== 'string') return '';
+  const lines = err.stack.split('\n').map(l => l.trim()).filter(Boolean);
+  const start = lines.length > 1 && !lines[0].startsWith('at ') && !lines[0].includes('@') ? 1 : 0;
+  return lines.slice(start, start + 3).join(' <- ')
+    .replace(/https?:\/\/[^/\s"')]+/gi, '<origin>')
+    .replace(/[?&](?:t|token|view_token|admin_token)=[^&\s#]+/gi, '')
+    .slice(0, 160);
+}
 window.addEventListener('error', (ev) => {
   const msg = String(ev && (ev.message || (ev.error && ev.error.message)) || 'script_error').slice(0, 120);
-  reportViewerFault('js_error', { msg, line: ev && ev.lineno ? ev.lineno : 0 });
+  const stack = extractCompactViewerStack(ev && ev.error);
+  reportViewerFault('js_error', { msg, line: ev && ev.lineno ? ev.lineno : 0, ...(stack ? { stack } : {}) });
 });
 window.addEventListener('unhandledrejection', (ev) => {
   const r = ev && ev.reason;
   const msg = String(r && r.message ? r.message : r || 'unhandled_rejection').slice(0, 120);
-  reportViewerFault('js_error', { msg, kind: 'unhandledrejection' });
+  const stack = extractCompactViewerStack(r);
+  reportViewerFault('js_error', { msg, kind: 'unhandledrejection', ...(stack ? { stack } : {}) });
 });
+
+// Session-crash sentinel for mobile Safari OOM reloads & Chrome renderer crashes (`Aw, Snap!`):
+// normal refresh/close removes the key on pagehide/beforeunload; whole-browser exit wipes
+// sessionStorage. A leftover key on load means the previous tab died abnormally and reloaded.
+const VIEWER_CRASH_SENTINEL_KEY = 'idis_viewer_alive_v1';
+let pendingViewerTabCrash = null;
+(function initViewerCrashSentinel() {
+  if (typeof sessionStorage === 'undefined') return;
+  try {
+    const prevRaw = sessionStorage.getItem(VIEWER_CRASH_SENTINEL_KEY);
+    if (prevRaw) {
+      const prevTs = Number(prevRaw);
+      const ageMs = Number.isFinite(prevTs) ? Date.now() - prevTs : 0;
+      if (ageMs >= 0 && ageMs <= 30 * 60 * 1000) {
+        pendingViewerTabCrash = { page: 'viewer', age_secs: Math.round(ageMs / 1000) };
+      }
+    }
+    const touch = () => { try { sessionStorage.setItem(VIEWER_CRASH_SENTINEL_KEY, String(Date.now())); } catch (_) {} };
+    const clear = () => { try { sessionStorage.removeItem(VIEWER_CRASH_SENTINEL_KEY); } catch (_) {} };
+    touch();
+    setInterval(touch, 15000);
+    window.addEventListener('pageshow', touch);
+    window.addEventListener('pagehide', clear);
+    window.addEventListener('beforeunload', clear);
+  } catch (_) {}
+})();
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -681,6 +769,10 @@ async function checkAuth() {
   reconnectAttempt = 0;
   if (r.ok) {
     authStatus = r.data;
+    if (pendingViewerTabCrash && (authStatus.viewer_logged_in || authStatus.admin_logged_in)) {
+      reportViewerFault('tab_crash', pendingViewerTabCrash);
+      pendingViewerTabCrash = null;
+    }
     if (typeof authStatus.web_screen_mode === 'string') {
       lastWebScreenMode = authStatus.web_screen_mode;
     }
@@ -2318,6 +2410,13 @@ let pinchPrevMidX = 0;
 let pinchPrevMidY = 0;
 let hostCanSendSas = false;
 let canSelfToggleControl = false;
+const FS_HUD_POS_STORAGE_KEY = 'idis_fs_hud_pos_v1';
+let fsHudCustomPos = null; // { rx: 0..1, ry: 0..1 } normalized viewport coordinates
+let fsHudDragState = null;
+const CTRL_TOGGLE_HOTKEY_STORAGE_KEY = 'idis_ctrl_toggle_hotkey_v1';
+const DEFAULT_CTRL_TOGGLE_HOTKEY = { ctrl: true, shift: true, alt: false, meta: false, code: 'KeyM', key: 'M' };
+let controlToggleHotkey = { ...DEFAULT_CTRL_TOGGLE_HOTKEY };
+let controlHotkeyRecording = false;
 
 function isRemoteControlActive() {
   return !!(remoteControlGranted && remoteControlActive && ws && ws.readyState === WebSocket.OPEN);
@@ -2330,11 +2429,32 @@ function updateControlUi() {
   const btnSas = document.getElementById('btnSendSas');
   const mobileBtnSas = document.getElementById('mobileBtnSendSas');
   const fsBtnCtrl = document.getElementById('fsBtnToggleControl');
+  const btnHotkeyCfg = document.getElementById('btnControlHotkeyCfg');
+  const fsBtnHotkeyCfg = document.getElementById('fsBtnControlHotkeyCfg');
   const fsBtnKbd = document.getElementById('fsBtnMobileKeyboard');
   const fsBtnClip = document.getElementById('fsBtnClipboardSync');
   const stage = document.getElementById('viewerStage');
   const activeCtrl = isRemoteControlActive();
+  const canToggleCtrl = !!(remoteControlGranted || canSelfToggleControl);
+  const hkLabel = formatControlHotkey(controlToggleHotkey);
+  const hkTitleSuffix = hkLabel ? `（快捷键 ${hkLabel}）` : '';
   document.body.classList.toggle('remote-control-active', activeCtrl);
+  if (btnHotkeyCfg) {
+    btnHotkeyCfg.classList.toggle('hidden', !canToggleCtrl);
+    btnHotkeyCfg.textContent = hkLabel ? `⌨️ ${hkLabel}` : '⌨️ 切控热键';
+    btnHotkeyCfg.title = hkLabel
+      ? `当前主控/观看切换快捷键：${hkLabel}（点击修改）`
+      : '点击配置主控/观看快速切换快捷键';
+  }
+  if (fsBtnHotkeyCfg) {
+    fsBtnHotkeyCfg.classList.toggle('hidden', !canToggleCtrl);
+    fsBtnHotkeyCfg.textContent = hkLabel ? `⌨️ ${hkLabel}` : '⌨️ 热键';
+    fsBtnHotkeyCfg.title = hkLabel
+      ? `当前主控/观看切换快捷键：${hkLabel}（点击修改）`
+      : '点击配置主控/观看快速切换快捷键';
+  }
+  if (!canToggleCtrl) closeControlHotkeyPopover();
+  syncFsHudCustomPosition();
   if (activeCtrl && viewScale > 1.001) {
     resetViewZoom();
   }
@@ -2348,19 +2468,20 @@ function updateControlUi() {
       if (canSelfToggleControl) {
         btnPause.className = 'warn';
         btnPause.textContent = '👁 切回缩放浏览';
-        btnPause.title = '关闭远程控屏并解锁页面缩放与拖拽';
+        btnPause.title = `关闭远程控屏并解锁页面缩放与拖拽${hkTitleSuffix}`;
       } else {
         btnPause.className = remoteControlActive ? 'warn' : 'ok';
         btnPause.textContent = remoteControlActive ? '👁 切回缩放浏览' : '🖱 切至远程控屏';
         btnPause.title = remoteControlActive
-          ? '暂停远程控屏以使用双指/滚轮缩放'
-          : '进入远程控屏（将自动还原 100% 缩放）';
+          ? `暂停远程控屏以使用双指/滚轮缩放${hkTitleSuffix}`
+          : `进入远程控屏（将自动还原 100% 缩放）${hkTitleSuffix}`;
       }
     }
     if (fsBtnCtrl) {
       fsBtnCtrl.classList.remove('hidden');
       fsBtnCtrl.className = remoteControlActive ? 'warn' : 'ok';
       fsBtnCtrl.textContent = remoteControlActive ? '👁 缩放浏览' : '🖱 远程控屏';
+      fsBtnCtrl.title = `${remoteControlActive ? '切回缩放浏览模式' : '切至远程控屏模式'}${hkTitleSuffix}`;
     }
     if (fsBtnKbd) fsBtnKbd.classList.toggle('hidden', !remoteControlActive);
     if (fsBtnClip) fsBtnClip.classList.toggle('hidden', !remoteControlActive);
@@ -3412,9 +3533,108 @@ function isPageFullscreen() {
 }
 
 let fsHudHovered = false;
-(function initFsHudHoverGuard() {
+
+function loadFsHudCustomPosition() {
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(FS_HUD_POS_STORAGE_KEY) : null;
+    if (!raw) return;
+    const p = JSON.parse(raw);
+    if (p && typeof p.rx === 'number' && typeof p.ry === 'number' && Number.isFinite(p.rx) && Number.isFinite(p.ry)) {
+      fsHudCustomPos = {
+        rx: Math.max(0, Math.min(1, p.rx)),
+        ry: Math.max(0, Math.min(1, p.ry)),
+      };
+    }
+  } catch (_) {}
+}
+
+function saveFsHudCustomPosition() {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (!fsHudCustomPos) {
+      localStorage.removeItem(FS_HUD_POS_STORAGE_KEY);
+    } else {
+      localStorage.setItem(
+        FS_HUD_POS_STORAGE_KEY,
+        JSON.stringify({ rx: Number(fsHudCustomPos.rx.toFixed(4)), ry: Number(fsHudCustomPos.ry.toFixed(4)) })
+      );
+    }
+  } catch (_) {}
+}
+
+function clearFsHudInlinePosition(hud) {
+  if (!hud) return;
+  hud.style.left = '';
+  hud.style.top = '';
+  hud.style.right = '';
+  hud.style.bottom = '';
+}
+
+function syncFsHudCustomPosition() {
   const hud = document.getElementById('fsHud');
+  if (!hud) return;
+  // Dragging & custom positioning apply ONLY in non-controller floating HUD mode;
+  // entering remote control mode restores default anchor & preserves mobile keyboard HUD avoidance.
+  if (!isFloatingHudMode() || isRemoteControlActive() || !fsHudCustomPos) {
+    if (fsHudDragState && isRemoteControlActive()) {
+      fsHudDragState = null;
+      hud.classList.remove('hud-dragging');
+    }
+    clearFsHudInlinePosition(hud);
+    return;
+  }
+  const winW = (typeof window !== 'undefined' && window.innerWidth) ? window.innerWidth : 1280;
+  const winH = (typeof window !== 'undefined' && window.innerHeight) ? window.innerHeight : 800;
+  const rect = hud.getBoundingClientRect ? hud.getBoundingClientRect() : { width: 320, height: 42 };
+  const hudW = Math.max(80, rect.width || 320);
+  const hudH = Math.max(30, rect.height || 42);
+  const pad = 8;
+  const maxLeft = Math.max(pad, winW - hudW - pad);
+  const maxTop = Math.max(pad, winH - hudH - pad);
+  const left = Math.round(pad + (maxLeft - pad) * fsHudCustomPos.rx);
+  const top = Math.round(pad + (maxTop - pad) * fsHudCustomPos.ry);
+  hud.style.left = `${left}px`;
+  hud.style.top = `${top}px`;
+  hud.style.right = 'auto';
+  hud.style.bottom = 'auto';
+}
+
+function resetFsHudPosition() {
+  fsHudCustomPos = null;
+  saveFsHudCustomPosition();
+  syncFsHudCustomPosition();
+  showToast('已恢复全屏控制栏默认位置', 'info');
+}
+
+function setFsHudPositionPx(desiredLeft, desiredTop) {
+  const hud = document.getElementById('fsHud');
+  if (!hud) return;
+  const winW = (typeof window !== 'undefined' && window.innerWidth) ? window.innerWidth : 1280;
+  const winH = (typeof window !== 'undefined' && window.innerHeight) ? window.innerHeight : 800;
+  const rect = hud.getBoundingClientRect ? hud.getBoundingClientRect() : { width: 320, height: 42 };
+  const hudW = Math.max(80, rect.width || 320);
+  const hudH = Math.max(30, rect.height || 42);
+  const pad = 8;
+  const maxLeft = Math.max(pad, winW - hudW - pad);
+  const maxTop = Math.max(pad, winH - hudH - pad);
+  const clampedLeft = Math.max(pad, Math.min(maxLeft, desiredLeft));
+  const clampedTop = Math.max(pad, Math.min(maxTop, desiredTop));
+  fsHudCustomPos = {
+    rx: maxLeft > pad ? (clampedLeft - pad) / (maxLeft - pad) : 1,
+    ry: maxTop > pad ? (clampedTop - pad) / (maxTop - pad) : 0,
+  };
+  hud.style.left = `${Math.round(clampedLeft)}px`;
+  hud.style.top = `${Math.round(clampedTop)}px`;
+  hud.style.right = 'auto';
+  hud.style.bottom = 'auto';
+}
+
+(function initFsHudHoverAndDrag() {
+  loadFsHudCustomPosition();
+  const hud = document.getElementById('fsHud');
+  const handle = document.getElementById('fsHudDragHandle');
   if (!hud || !hud.addEventListener) return;
+
   hud.addEventListener('pointerenter', () => {
     fsHudHovered = true;
     if (fsHudTimer) {
@@ -3424,11 +3644,226 @@ let fsHudHovered = false;
   });
   hud.addEventListener('pointerleave', () => {
     fsHudHovered = false;
-    if (isFloatingHudMode() && !hud.classList.contains('idle')) {
+    if (isFloatingHudMode() && !fsHudDragState && !hud.classList.contains('idle')) {
       wakeFsHud(true);
     }
   });
+
+  if (handle) {
+    handle.addEventListener('dblclick', (e) => {
+      if (isRemoteControlActive()) return;
+      e.preventDefault();
+      e.stopPropagation();
+      resetFsHudPosition();
+    });
+  }
+
+  const canStartHudDrag = (target) => {
+    if (!isFloatingHudMode() || isRemoteControlActive()) return false;
+    if (handle && (target === handle || (handle.contains && handle.contains(target)))) return true;
+    if (!target || !target.closest) return false;
+    return !target.closest('button, input, select, textarea, a');
+  };
+
+  const startDrag = (clientX, clientY, pointerId) => {
+    const rect = hud.getBoundingClientRect ? hud.getBoundingClientRect() : { left: 16, top: 14 };
+    fsHudDragState = {
+      pointerId,
+      startX: clientX,
+      startY: clientY,
+      startLeft: rect.left,
+      startTop: rect.top,
+      moved: false,
+    };
+    hud.classList.add('hud-dragging');
+    hud.classList.remove('idle');
+    if (fsHudTimer) {
+      clearTimeout(fsHudTimer);
+      fsHudTimer = null;
+    }
+  };
+
+  const moveDrag = (clientX, clientY) => {
+    if (!fsHudDragState) return;
+    if (isRemoteControlActive()) {
+      endDrag();
+      return;
+    }
+    const dx = clientX - fsHudDragState.startX;
+    const dy = clientY - fsHudDragState.startY;
+    if (!fsHudDragState.moved && Math.hypot(dx, dy) < 3) return;
+    fsHudDragState.moved = true;
+    setFsHudPositionPx(fsHudDragState.startLeft + dx, fsHudDragState.startTop + dy);
+  };
+
+  const endDrag = () => {
+    if (!fsHudDragState) return;
+    const moved = fsHudDragState.moved;
+    fsHudDragState = null;
+    hud.classList.remove('hud-dragging');
+    if (moved) {
+      saveFsHudCustomPosition();
+    }
+    if (isFloatingHudMode() && !fsHudHovered) {
+      wakeFsHud(true);
+    }
+  };
+
+  hud.addEventListener('pointerdown', (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    if (!canStartHudDrag(e.target)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    startDrag(e.clientX, e.clientY, e.pointerId);
+    if (hud.setPointerCapture) {
+      try { hud.setPointerCapture(e.pointerId); } catch (_) {}
+    }
+  });
+  hud.addEventListener('pointermove', (e) => {
+    if (!fsHudDragState || fsHudDragState.pointerId !== e.pointerId) return;
+    e.preventDefault();
+    e.stopPropagation();
+    moveDrag(e.clientX, e.clientY);
+  });
+  hud.addEventListener('pointerup', (e) => {
+    if (!fsHudDragState || fsHudDragState.pointerId !== e.pointerId) return;
+    e.stopPropagation();
+    if (hud.releasePointerCapture) {
+      try { hud.releasePointerCapture(e.pointerId); } catch (_) {}
+    }
+    endDrag();
+  });
+  hud.addEventListener('pointercancel', (e) => {
+    if (!fsHudDragState || fsHudDragState.pointerId !== e.pointerId) return;
+    endDrag();
+  });
+
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('resize', syncFsHudCustomPosition);
+  }
 })();
+
+function normalizeControlHotkey(raw) {
+  if (raw === null) return null;
+  if (!raw || typeof raw !== 'object') return { ...DEFAULT_CTRL_TOGGLE_HOTKEY };
+  const code = typeof raw.code === 'string' ? raw.code.trim() : '';
+  const key = typeof raw.key === 'string' ? raw.key.trim() : '';
+  if (!code && !key) return null;
+  const ctrl = !!raw.ctrl;
+  const shift = !!raw.shift;
+  const alt = !!raw.alt;
+  const meta = !!raw.meta;
+  const isFn = /^F([1-9]|1[0-2])$/i.test(code || key);
+  if (!isFn && !ctrl && !alt && !meta) return { ...DEFAULT_CTRL_TOGGLE_HOTKEY };
+  return { ctrl, shift, alt, meta, code, key: key || code };
+}
+
+function loadControlToggleHotkey() {
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(CTRL_TOGGLE_HOTKEY_STORAGE_KEY) : null;
+    if (raw === null) return;
+    const parsed = JSON.parse(raw);
+    controlToggleHotkey = normalizeControlHotkey(parsed);
+  } catch (_) {}
+}
+
+function saveControlToggleHotkey() {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(CTRL_TOGGLE_HOTKEY_STORAGE_KEY, JSON.stringify(controlToggleHotkey));
+    }
+  } catch (_) {}
+}
+
+function formatControlHotkey(hk) {
+  if (!hk) return '';
+  const parts = [];
+  if (hk.ctrl) parts.push('Ctrl');
+  if (hk.alt) parts.push('Alt');
+  if (hk.shift) parts.push('Shift');
+  if (hk.meta) parts.push('Cmd');
+  let mainKey = hk.key || hk.code || '';
+  if (/^Key([A-Z])$/.test(hk.code || '')) mainKey = hk.code.slice(3);
+  else if (/^Digit([0-9])$/.test(hk.code || '')) mainKey = hk.code.slice(5);
+  else if (hk.code === 'Backquote') mainKey = '`';
+  else if (hk.code === 'Space') mainKey = 'Space';
+  else if (mainKey.length === 1) mainKey = mainKey.toUpperCase();
+  parts.push(mainKey);
+  return parts.join('+');
+}
+
+function matchesControlToggleHotkey(e) {
+  if (!controlToggleHotkey) return false;
+  if (e.isComposing || e.keyCode === 229) return false;
+  if (!!e.ctrlKey !== !!controlToggleHotkey.ctrl) return false;
+  if (!!e.shiftKey !== !!controlToggleHotkey.shift) return false;
+  if (!!e.altKey !== !!controlToggleHotkey.alt) return false;
+  if (!!e.metaKey !== !!controlToggleHotkey.meta) return false;
+  if (controlToggleHotkey.code && e.code && e.code === controlToggleHotkey.code) return true;
+  if (controlToggleHotkey.key && e.key && String(e.key).toUpperCase() === String(controlToggleHotkey.key).toUpperCase()) return true;
+  return false;
+}
+
+function updateControlHotkeyPopoverUi() {
+  const disp = document.getElementById('controlHotkeyDisplay');
+  const recBtn = document.getElementById('btnRecordControlHotkey');
+  const hint = document.getElementById('controlHotkeyHint');
+  const label = formatControlHotkey(controlToggleHotkey);
+  if (disp) disp.textContent = label || '已关闭';
+  if (recBtn) {
+    recBtn.className = controlHotkeyRecording ? 'warn' : 'primary';
+    recBtn.textContent = controlHotkeyRecording ? '请按下新的快捷键组合…（Esc 取消）' : '点击录入新快捷键';
+  }
+  if (hint && !controlHotkeyRecording) {
+    hint.textContent = '支持 Ctrl/Alt/Cmd 组合键或 F1–F12，全屏与主控模式下均会优先本地拦截生效。';
+  }
+}
+
+function toggleControlHotkeyPopover() {
+  const pop = document.getElementById('controlHotkeyPopover');
+  if (!pop) return;
+  const opening = pop.classList.contains('hidden');
+  pop.classList.toggle('hidden', !opening);
+  controlHotkeyRecording = false;
+  updateControlHotkeyPopoverUi();
+  if (opening) wakeFsHud(true);
+}
+
+function closeControlHotkeyPopover() {
+  controlHotkeyRecording = false;
+  const pop = document.getElementById('controlHotkeyPopover');
+  if (pop) pop.classList.add('hidden');
+  updateControlHotkeyPopoverUi();
+}
+
+function toggleControlHotkeyRecording() {
+  controlHotkeyRecording = !controlHotkeyRecording;
+  updateControlHotkeyPopoverUi();
+}
+
+function setControlToggleHotkey(nextHk, msgText) {
+  controlToggleHotkey = normalizeControlHotkey(nextHk);
+  controlHotkeyRecording = false;
+  saveControlToggleHotkey();
+  updateControlHotkeyPopoverUi();
+  updateControlUi();
+  if (msgText) showToast(msgText, 'ok');
+}
+
+function applyControlHotkeyPreset(preset) {
+  if (preset === 'ctrl_shift_m') {
+    setControlToggleHotkey({ ctrl: true, shift: true, alt: false, meta: false, code: 'KeyM', key: 'M' }, '切控快捷键已设为 Ctrl+Shift+M');
+  } else if (preset === 'alt_shift_c') {
+    setControlToggleHotkey({ ctrl: false, shift: true, alt: true, meta: false, code: 'KeyC', key: 'C' }, '切控快捷键已设为 Alt+Shift+C');
+  } else if (preset === 'f8') {
+    setControlToggleHotkey({ ctrl: false, shift: false, alt: false, meta: false, code: 'F8', key: 'F8' }, '切控快捷键已设为 F8');
+  } else if (preset === 'none') {
+    setControlToggleHotkey(null, '已关闭主控/观看切换快捷键');
+  }
+}
+
+loadControlToggleHotkey();
+updateControlHotkeyPopoverUi();
 
 function wakeFsHud(evOrForce) {
   if (!isFloatingHudMode()) return;
@@ -3448,9 +3883,9 @@ function wakeFsHud(evOrForce) {
   }
   hud.classList.remove('idle');
   if (fsHudTimer) clearTimeout(fsHudTimer);
-  if (fsHudHovered) return;
+  if (fsHudHovered || fsHudDragState) return;
   fsHudTimer = setTimeout(() => {
-    if (isFloatingHudMode() && !fsHudHovered) {
+    if (isFloatingHudMode() && !fsHudHovered && !fsHudDragState) {
       hud.classList.add('idle');
     }
   }, 2500);
@@ -3722,7 +4157,8 @@ function enterPageFullscreen() {
   document.body.classList.add('page-fullscreen');
   updateFullscreenButton();
   wakeFsHud(true);
-  setTimeout(applyViewTransform, 60);
+  syncFsHudCustomPosition();
+  setTimeout(() => { applyViewTransform(); syncFsHudCustomPosition(); }, 60);
   const root = document.documentElement;
   if (root.requestFullscreen) {
     root.requestFullscreen().catch(() => {});
@@ -3735,7 +4171,12 @@ function exitPageFullscreen() {
   document.body.classList.remove('page-fullscreen');
   if (fsHudTimer) { clearTimeout(fsHudTimer); fsHudTimer = null; }
   const hud = document.getElementById('fsHud');
-  if (hud) hud.classList.remove('idle');
+  if (hud) {
+    hud.classList.remove('idle');
+    hud.classList.remove('hud-dragging');
+    clearFsHudInlinePosition(hud);
+  }
+  fsHudDragState = null;
   updateFullscreenButton();
   if (document.body.classList.contains('popup-mode')) wakeFsHud(true);
   setTimeout(applyViewTransform, 60);
@@ -3773,7 +4214,12 @@ function onNativeFullscreenChange() {
       document.body.classList.remove('page-fullscreen');
       if (fsHudTimer) { clearTimeout(fsHudTimer); fsHudTimer = null; }
       const hud = document.getElementById('fsHud');
-      if (hud) hud.classList.remove('idle');
+      if (hud) {
+        hud.classList.remove('idle');
+        hud.classList.remove('hud-dragging');
+        clearFsHudInlinePosition(hud);
+      }
+      fsHudDragState = null;
     } else {
       positionMobileKeyboardDock();
     }
@@ -3795,12 +4241,53 @@ document.addEventListener('keydown', (e) => {
   const stageEl = document.getElementById('secViewStage');
   if (stageEl && stageEl.classList.contains('hidden')) return;
   const tag = (e.target && e.target.tagName || '').toLowerCase();
+  if (controlHotkeyRecording) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === 'Shift' || e.key === 'Control' || e.key === 'Alt' || e.key === 'Meta' || e.key === 'CapsLock') return;
+    if (e.key === 'Escape') {
+      controlHotkeyRecording = false;
+      updateControlHotkeyPopoverUi();
+      return;
+    }
+    const isFn = /^F([1-9]|1[0-2])$/i.test(e.code || e.key || '');
+    const hasNonShiftMod = !!(e.ctrlKey || e.altKey || e.metaKey);
+    if (!isFn && !hasNonShiftMod) {
+      const hint = document.getElementById('controlHotkeyHint');
+      if (hint) hint.textContent = '请搭配 Ctrl / Alt / Cmd 修饰键，或直接按 F1–F12，避免与远程打字冲突。';
+      return;
+    }
+    const nextHk = {
+      ctrl: !!e.ctrlKey,
+      shift: !!e.shiftKey,
+      alt: !!e.altKey,
+      meta: !!e.metaKey,
+      code: e.code || '',
+      key: e.key || e.code || '',
+    };
+    setControlToggleHotkey(nextHk, `切控快捷键已更新为 ${formatControlHotkey(nextHk)}`);
+    return;
+  }
   if (tag === 'input' || tag === 'textarea' || tag === 'select') {
     if (e.key === 'Escape' && e.target && e.target.id === 'mobileKbdInput' && isPageFullscreen() && !isRemoteControlActive()) {
       e.preventDefault();
       closeMobileKeyboard();
       exitPageFullscreen();
     }
+    return;
+  }
+  if ((remoteControlGranted || canSelfToggleControl) && matchesControlToggleHotkey(e)) {
+    e.preventDefault();
+    e.stopPropagation();
+    const wasActive = isRemoteControlActive();
+    toggleRemoteControlActive();
+    const label = formatControlHotkey(controlToggleHotkey);
+    showToast(
+      wasActive
+        ? `已切回缩放浏览模式（按 ${label} 切回远程控屏）`
+        : `正在切换至远程控屏模式（按 ${label} 切回缩放浏览）`,
+      'info'
+    );
     return;
   }
   if (isRemoteControlActive()) {

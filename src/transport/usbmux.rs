@@ -393,7 +393,9 @@ fn serve_peertalk_stream_with_guard(
         data_writer,
         PEERTALK_USB_PORT,
     ) else {
-        warn!("[{session_key}] USB connection rejected: max connection limit reached");
+        crate::log_events::emit(crate::log_events::LogEvent::UsbMaxConnectionsReached {
+            session: crate::log_events::Sensitive(session_key.as_str()),
+        });
         return Ok(());
     };
 
@@ -440,7 +442,9 @@ fn serve_peertalk_stream_with_guard(
         } else {
             let rem = preauth_deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
-                warn!("[{session_key}] USB PeerTalk pre-auth deadline exceeded; closing");
+                crate::log_events::emit(crate::log_events::LogEvent::UsbPreAuthDeadlineExceeded {
+                    session: crate::log_events::Sensitive(session_key.as_str()),
+                });
                 break;
             }
             match &mut reader {
@@ -468,7 +472,13 @@ fn serve_peertalk_stream_with_guard(
                         Some(session_id),
                         &frame.payload,
                     ) {
-                        warn!("[{session_key}] USB telemetry packet error: {e:#}");
+                        let err_msg = format!("{e:#}");
+                        crate::log_events::emit(
+                            crate::log_events::LogEvent::UsbTelemetryPacketError {
+                                session: crate::log_events::Sensitive(session_key.as_str()),
+                                err: crate::log_events::Scrubbed(&err_msg),
+                            },
+                        );
                         if !is_authed || !registry.has_session_id(&session_key, session_id) {
                             break;
                         }

@@ -394,6 +394,24 @@ export async function startMockAdminServer() {
     if (req.method === 'GET' && p === '/api/admin/windows') {
       return sendJson(res, 200, { supported: state.host.supports_window_capture, windows: state.windows });
     }
+    if (req.method === 'GET' && p === '/api/admin/system/status') {
+      return sendJson(res, 200, {
+        op_state: 'idle',
+        message: '',
+        last_error: null,
+        current_version: state.host.version,
+        latest_version: null,
+        update_available: false,
+        release_url: null,
+        mise_managed: false,
+        mise_tool: null,
+        daemon_installed: true,
+        daemon_manager: 'launchd',
+        daemon_label: 'com.idis.agent',
+        checked_at: null,
+        updated_at: Math.floor(Date.now() / 1000),
+      });
+    }
     if (req.method === 'GET' && p === '/api/admin/config') {
       return sendJson(res, 200, {
         path: state.host.config_path,
@@ -417,6 +435,73 @@ export async function startMockAdminServer() {
     const body = req.method === 'POST' ? await readJson(req) : {};
     requests.push({ method: req.method, path: p, body });
 
+    if (req.method === 'POST' && p === '/api/admin/system/check-update') {
+      return sendJson(res, 200, {
+        ok: true,
+        status: {
+          op_state: 'idle',
+          message: `发现新版本 v0.5.6（当前 v${state.host.version}）`,
+          last_error: null,
+          current_version: state.host.version,
+          latest_version: '0.5.6',
+          update_available: true,
+          release_url: 'https://github.com/MrLYC/idis/releases/tag/v0.5.6',
+          mise_managed: false,
+          mise_tool: null,
+          daemon_installed: true,
+          daemon_manager: 'launchd',
+          daemon_label: 'com.idis.agent',
+          checked_at: Math.floor(Date.now() / 1000),
+          updated_at: Math.floor(Date.now() / 1000),
+        },
+      });
+    }
+    if (req.method === 'POST' && p === '/api/admin/system/update') {
+      return sendJson(res, 200, {
+        ok: true,
+        mock: true,
+        status: {
+          op_state: 'done',
+          message: '模拟模式：升级任务已受理',
+          last_error: null,
+          current_version: state.host.version,
+          latest_version: '0.5.6',
+          update_available: false,
+          release_url: null,
+          mise_managed: false,
+          mise_tool: null,
+          daemon_installed: true,
+          daemon_manager: 'launchd',
+          daemon_label: 'com.idis.agent',
+          checked_at: Math.floor(Date.now() / 1000),
+          updated_at: Math.floor(Date.now() / 1000),
+        },
+      });
+    }
+    if (req.method === 'POST' && p === '/api/admin/daemon/restart') {
+      return sendJson(res, 200, {
+        ok: true,
+        mock: true,
+        restarting: true,
+        message: '模拟模式：已受理守护进程重启请求',
+        status: {
+          op_state: 'restarting',
+          message: '模拟模式：已受理守护进程重启请求',
+          last_error: null,
+          current_version: state.host.version,
+          latest_version: null,
+          update_available: false,
+          release_url: null,
+          mise_managed: false,
+          mise_tool: null,
+          daemon_installed: true,
+          daemon_manager: 'launchd',
+          daemon_label: 'com.idis.agent',
+          checked_at: null,
+          updated_at: Math.floor(Date.now() / 1000),
+        },
+      });
+    }
     if (failNextApiPath && p === failNextApiPath) {
       failNextApiPath = null;
       return sendJson(res, 500, { error: 'injected_backend_500' });
@@ -491,6 +576,22 @@ export async function startMockAdminServer() {
         { from: 'capture_macos', to: 'web_stream', reason: '采集异常会导致网页断流', active: false },
         { from: 'web_stream', to: 'browser_player', reason: '服务端流中断会引发浏览器播放报错', active: false },
       ];
+      const hasTabCrash =
+        browserFaults.some((bf) => bf.event === 'tab_crash' || bf.event === 'quota_exceeded') ||
+        clientEvents.some((ce) => ce.kind === 'tab_crash' || ce.kind === 'quota_exceeded');
+      const recommendedTuning = [];
+      if (hasTabCrash && (state.video.web_bitrate_mbps > 8 || state.video.web_max_pixel_edge === 0 || state.video.web_max_pixel_edge > 1600)) {
+        recommendedTuning.push({
+          category: 'browser_decode_pressure',
+          title: '浏览器解码 / 内存压力优化建议',
+          summary: '检测到浏览器缓冲区超限或标签页崩溃重载，建议降低网页副屏码率与分辨率上限',
+          changes: [
+            { key: 'web_bitrate_mbps', label: '网页副屏码率', current: `${state.video.web_bitrate_mbps} Mbps`, recommended: '8 Mbps', reason: '降低浏览器 MSE 缓冲占用' },
+            { key: 'web_max_pixel_edge', label: '网页最大编码边长', current: state.video.web_max_pixel_edge ? `${state.video.web_max_pixel_edge}px` : '无限制', recommended: '1600px', reason: '避免移动端内存溢出崩溃' },
+          ],
+          settings_patch: { web_bitrate_mbps: 8, web_max_pixel_edge: 1600 },
+        });
+      }
       const md = `### 问题现象\n- 反馈分类：${symptom}\n- 疑似根因：${rootCauseIds.join(', ')}\n`;
       const title = `[自检反馈] ${symptom} — 疑似根因：${rootCauseIds[0]} (v0.5.4)`;
       return sendJson(res, 200, {
@@ -508,6 +609,7 @@ export async function startMockAdminServer() {
         analyzed_client_event_count: clientEvents.length,
         has_crash_record: crashActive,
         recent_window_secs: 300,
+        recommended_tuning: recommendedTuning,
         feedback_markdown: md,
         issue_title: title,
         issue_url: `https://github.com/MrLYC/idis/issues/new?title=${encodeURIComponent(title)}&labels=bug%2Cdiagnostics&body=${encodeURIComponent(md)}`,
@@ -892,6 +994,17 @@ export async function startMockAdminServer() {
     pushScreenSwitchToViewers: (screenId) => {
       for (const s of wsSessions) {
         if (s.pathname === '/ws/stream') s.switchScreen(screenId);
+      }
+    },
+    pushControlGrantToViewers: (granted) => {
+      for (const s of wsSessions) {
+        if (s.pathname === '/ws/stream') {
+          writeWsFrame(
+            s.socket,
+            0x1,
+            Buffer.from(JSON.stringify({ type: 'control_state', granted: !!granted, can_self_toggle: false, can_send_sas: false }), 'utf8'),
+          );
+        }
       }
     },
     dropViewerSockets: () => {

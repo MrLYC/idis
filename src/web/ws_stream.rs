@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::info;
 
 /// Explicit WebSocket authentication provenance so 15s keepalive TTL checks validate
 /// against the exact session store that authorized the connection (preventing dual Admin+Viewer
@@ -85,7 +85,11 @@ pub(super) fn handle_ws_stream(
     ) {
         Ok(s) => s,
         Err(e) => {
-            warn!("[web {peer}] Rejected WebSocket viewer stream: {e:#}");
+            let err_msg = format!("{e:#}");
+            crate::log_events::emit(crate::log_events::LogEvent::WebWsStreamRejected {
+                peer: crate::log_events::Sensitive(&peer),
+                err: crate::log_events::Scrubbed(&err_msg),
+            });
             return send_json(
                 &mut stream,
                 "429 Too Many Requests",
@@ -1319,7 +1323,7 @@ pub(super) fn handle_ws_stream(
                 }
                 if !local_init_sent
                     && !offscreen_hint_sent
-                    && screen_started_at.elapsed() >= Duration::from_millis(1200)
+                    && screen_started_at.elapsed() >= Duration::from_millis(2500)
                     && !tab_hidden.load(Ordering::Acquire)
                     && !state.registry.is_host_lock_paused_web()
                     && !state.registry.is_web_lock_disconnect_blocking()
@@ -1330,8 +1334,10 @@ pub(super) fn handle_ws_stream(
                         {
                             offscreen_hint_sent = true;
                             zero_frame_warn_sent = true;
-                            warn!(
-                                "[web-screen:{target}] Target window is off-screen or minimized (on_screen=false) — macOS ScreenCaptureKit cannot deliver frames until restored"
+                            crate::log_events::emit(
+                                crate::log_events::LogEvent::WindowOffscreenOrMinimized {
+                                    target: crate::log_events::Public(target),
+                                },
                             );
                             let hint = serde_json::json!({
                                 "type": "capture_hint",
@@ -1376,9 +1382,11 @@ pub(super) fn handle_ws_stream(
                     let cur_target_desc = sub
                         .target_screen()
                         .unwrap_or_else(|| state.registry.current_web_stream_source().to_string());
-                    warn!(
-                        "[web-stream] WebSocket viewer #{} received zero video frames after 3s (target={})",
-                        sub.id, cur_target_desc
+                    crate::log_events::emit(
+                        crate::log_events::LogEvent::WebWsZeroFramesAfter3s {
+                            viewer_id: crate::log_events::Public(sub.id),
+                            target: crate::log_events::Public(cur_target_desc.as_str()),
+                        },
                     );
                 }
                 if sub.target_screen().is_none() {
@@ -1442,10 +1450,10 @@ pub(super) fn handle_ws_stream(
             let now_ms = ws_started_at.elapsed().as_millis() as u64;
             let last_p = last_pong_ms.load(Ordering::Acquire);
             if now_ms.saturating_sub(last_p) > 45_000 {
-                warn!(
-                    "[web {peer}] Closing half-open/frozen WebSocket (viewer_id={}): no Pong received for >45s",
-                    sub.id
-                );
+                crate::log_events::emit(crate::log_events::LogEvent::WebWsPongTimeout {
+                    peer: crate::log_events::Sensitive(&peer),
+                    viewer_id: crate::log_events::Public(sub.id),
+                });
                 write_failed = true;
                 break;
             }

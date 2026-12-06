@@ -195,6 +195,24 @@ pub(crate) fn parse_tailscale_cert_domain(status_json: &str) -> Result<String> {
     )
 }
 
+fn tailscale_command_with_env_check(ts_bin: &Path, has_term: bool) -> Command {
+    let mut cmd = Command::new(ts_bin);
+    // macOS `/Applications/Tailscale.app/Contents/MacOS/Tailscale` is a dual GUI/CLI binary:
+    // when invoked under launchd / LaunchAgent (no TTY, no TERM/TERM_PROGRAM), it attempts GUI
+    // launch and exits with empty stdout + `Tailscale.CLIError error 3`. Injecting TERM forces
+    // headless CLI mode cleanly across all launch contexts.
+    if !has_term {
+        cmd.env("TERM", "xterm-256color");
+    }
+    cmd
+}
+
+fn tailscale_command(ts_bin: &Path) -> Command {
+    let has_term = std::env::var_os("TERM").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("TERM_PROGRAM").is_some_and(|v| !v.is_empty());
+    tailscale_command_with_env_check(ts_bin, has_term)
+}
+
 /// Automatically discover the host's Tailscale DNS domain and provision/renew its Let's Encrypt cert.
 pub fn provision_tailscale_tls(cache_dir: &Path) -> Result<TlsRuntime> {
     let ts_bin = find_tailscale_cli().ok_or_else(|| {
@@ -202,7 +220,7 @@ pub fn provision_tailscale_tls(cache_dir: &Path) -> Result<TlsRuntime> {
             "未找到 tailscale 命令行工具（已检查 PATH 及默认安装路径），请先安装并登录 Tailscale"
         )
     })?;
-    let status_out = Command::new(&ts_bin)
+    let status_out = tailscale_command(&ts_bin)
         .args(["status", "--json"])
         .output()
         .with_context(|| format!("执行 `{} status --json` 失败", ts_bin.display()))?;
@@ -214,7 +232,15 @@ pub fn provision_tailscale_tls(cache_dir: &Path) -> Result<TlsRuntime> {
         );
     }
     let status_json = String::from_utf8_lossy(&status_out.stdout);
-    let dns_name = parse_tailscale_cert_domain(&status_json)?;
+    let dns_name = parse_tailscale_cert_domain(&status_json).map_err(|e| {
+        let stderr = String::from_utf8_lossy(&status_out.stderr);
+        let err_trim = stderr.trim();
+        if err_trim.is_empty() {
+            e
+        } else {
+            anyhow::anyhow!("{e} (stderr: {err_trim})")
+        }
+    })?;
 
     std::fs::create_dir_all(cache_dir)
         .with_context(|| format!("无法创建 TLS 证书缓存目录: {}", cache_dir.display()))?;
@@ -237,7 +263,7 @@ pub fn provision_tailscale_tls(cache_dir: &Path) -> Result<TlsRuntime> {
     let cert_path = cache_dir.join(format!("{safe_name}.crt"));
     let key_path = cache_dir.join(format!("{safe_name}.key"));
 
-    let cert_out = Command::new(&ts_bin)
+    let cert_out = tailscale_command(&ts_bin)
         .arg("cert")
         .arg("--cert-file")
         .arg(&cert_path)
@@ -308,6 +334,53 @@ pub(super) enum WebWriteHalf {
         tcp: TcpStream,
         conn: Arc<Mutex<ServerConnection>>,
     },
+}
+
+/// Encrypt and flush arbitrarily large plaintext slices over `rustls` while NEVER holding
+/// `conn`'s mutex across blocking TCP writes and draining `write_tls` whenever rustls's
+/// internal send buffer (default 64 KiB) fills up (preventing `ErrorKind::WriteZero` on
+/// >64 KiB responses such as `admin.html` or large H.264 IDR keyframes).
+fn write_tls_slices_unlocked(
+    tcp: &mut TcpStream,
+    conn: &Mutex<ServerConnection>,
+    slices: &[&[u8]],
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut out = Vec::with_capacity(16 * 1024);
+    for &slice in slices {
+        let mut rem = slice;
+        while !rem.is_empty() {
+            out.clear();
+            let written = {
+                let mut guard = conn
+                    .lock()
+                    .map_err(|_| io::Error::other("tls mutex poisoned"))?;
+                let n = guard.writer().write(rem)?;
+                while guard.wants_write() {
+                    guard.write_tls(&mut out)?;
+                }
+                n
+            };
+            if !out.is_empty() {
+                crate::protocol::framing::write_tcp_vectored_with_deadline(
+                    tcp,
+                    &[&out],
+                    deadline,
+                )?;
+            }
+            if written == 0 {
+                if out.is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "tls writer made no progress while flushing buffer",
+                    ));
+                }
+                continue;
+            }
+            rem = &rem[written..];
+        }
+    }
+    flush_tls_outbound(tcp, conn, deadline)
 }
 
 fn flush_tls_outbound(tcp: &mut TcpStream, conn: &Mutex<ServerConnection>, deadline: Instant) -> io::Result<()> {
@@ -460,31 +533,7 @@ impl WebStream {
             WebStream::Plain(tcp) => {
                 crate::protocol::framing::write_tcp_vectored_with_deadline(tcp, slices, deadline)
             }
-            WebStream::Tls(t) => {
-                let mut out = Vec::new();
-                {
-                    let mut guard = t
-                        .conn
-                        .lock()
-                        .map_err(|_| io::Error::other("tls mutex poisoned"))?;
-                    for s in slices {
-                        if !s.is_empty() {
-                            guard.writer().write_all(s)?;
-                        }
-                    }
-                    while guard.wants_write() {
-                        guard.write_tls(&mut out)?;
-                    }
-                }
-                if !out.is_empty() {
-                    crate::protocol::framing::write_tcp_vectored_with_deadline(
-                        &mut t.tcp,
-                        &[&out],
-                        deadline,
-                    )?;
-                }
-                Ok(())
-            }
+            WebStream::Tls(t) => write_tls_slices_unlocked(&mut t.tcp, &t.conn, slices, deadline),
         }
     }
 
@@ -573,28 +622,7 @@ impl WebWriteHalf {
                 crate::protocol::framing::write_tcp_vectored_with_deadline(tcp, slices, deadline)
             }
             WebWriteHalf::Tls { tcp, conn } => {
-                let mut out = Vec::new();
-                {
-                    let mut guard = conn
-                        .lock()
-                        .map_err(|_| io::Error::other("tls mutex poisoned"))?;
-                    for s in slices {
-                        if !s.is_empty() {
-                            guard.writer().write_all(s)?;
-                        }
-                    }
-                    while guard.wants_write() {
-                        guard.write_tls(&mut out)?;
-                    }
-                }
-                if !out.is_empty() {
-                    crate::protocol::framing::write_tcp_vectored_with_deadline(
-                        tcp,
-                        &[&out],
-                        deadline,
-                    )?;
-                }
-                Ok(())
+                write_tls_slices_unlocked(tcp, conn, slices, deadline)
             }
         }
     }
@@ -677,5 +705,20 @@ mod tests {
 
         let j3 = r#"{"CertDomains":[],"Self":{"DNSName":""}}"#;
         assert!(parse_tailscale_cert_domain(j3).is_err());
+    }
+
+    #[test]
+    fn tailscale_command_injects_term_when_missing() {
+        let cmd_no_term = tailscale_command_with_env_check(Path::new("/usr/bin/tailscale"), false);
+        let envs: Vec<_> = cmd_no_term.get_envs().collect();
+        assert!(
+            envs.iter().any(|(k, v)| *k == "TERM" && *v == Some(std::ffi::OsStr::new("xterm-256color"))),
+            "LaunchAgent headless mode must inject TERM=xterm-256color, got: {envs:?}"
+        );
+        let cmd_with_term = tailscale_command_with_env_check(Path::new("/usr/bin/tailscale"), true);
+        assert!(
+            cmd_with_term.get_envs().next().is_none(),
+            "existing TERM/TERM_PROGRAM should not be overridden"
+        );
     }
 }

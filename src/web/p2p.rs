@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 /// Number of viewers kept on direct server WebSocket video feed to act as the P2P tree root.
 /// Setting this to `1` allows P2P relaying to kick in immediately starting from 2 viewers (saving 50% host upload).
@@ -780,9 +780,12 @@ impl P2pRelayHub {
                     serde_json::json!({ "type": "p2p_remove_child", "child_id": viewer_id }),
                 );
             }
-            info!(
-                "[p2p] viewer #{viewer_id} fell back to WS direct (prev parent #{pid}, reason={reason:?})"
-            );
+            let reason_str = format!("{reason:?}");
+            crate::log_events::emit(crate::log_events::LogEvent::P2pFallbackWsDirect {
+                viewer_id: crate::log_events::Public(viewer_id),
+                prev_parent_id: crate::log_events::Public(pid),
+                reason: crate::log_events::Public(reason_str.as_str()),
+            });
         }
         Self::recompute_depths_locked(&mut nodes);
         if self.is_enabled() {
@@ -908,7 +911,9 @@ impl P2pRelayHub {
         let ok = match node.sig_tx.try_send(val.to_string()) {
             Ok(()) => true,
             Err(e) => {
-                warn!("[p2p] outbound signaling channel saturated/closed: {e}");
+                crate::log_events::emit(crate::log_events::LogEvent::P2pSignalingSaturated {
+                    err: crate::log_events::Scrubbed(&e),
+                });
                 false
             }
         };

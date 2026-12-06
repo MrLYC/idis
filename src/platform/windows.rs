@@ -357,8 +357,10 @@ fn probe_ddagrab(ffmpeg_path: &str, output_idx: u32) -> Option<Option<(u32, u32)
                     if let Some(h) = stderr_handle {
                         let _ = h.join();
                     }
-                    info!(
-                        "Windows ddagrab probe timed out (2500ms) for output_idx={output_idx}"
+                    crate::log_events::emit(
+                        crate::log_events::LogEvent::WinDdagrabProbeTimeout {
+                            output_idx: crate::log_events::Public(output_idx),
+                        },
                     );
                     return None;
                 }
@@ -1663,9 +1665,10 @@ impl DisplayBackend for WindowsBackend {
             preferred_output_idx = idx;
             WindowsCaptureSource::Ddagrab { output_idx: idx }
         } else {
-            info!(
-                "Windows ddagrab unavailable for output_idx={}, falling back to gdigrab",
-                preferred_output_idx
+            crate::log_events::emit(
+                crate::log_events::LogEvent::WinDdagrabFallbackGdigrab {
+                    output_idx: crate::log_events::Public(preferred_output_idx),
+                },
             );
             WindowsCaptureSource::Gdigrab
         };

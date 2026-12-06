@@ -19,6 +19,7 @@ use std::time::Duration;
 
 fn test_config() -> AppConfig {
     AppConfig {
+        command: None,
         mode: CaptureMode::Extend,
         quality: None,
         fps: 30,
@@ -94,7 +95,6 @@ fn test_config() -> AppConfig {
         no_web_require_approval: false,
         qr: false,
         debug: false,
-        debug_log: None,
         mock: true,
         install_service: false,
         uninstall_service: false,
@@ -1534,10 +1534,9 @@ fn yaml_config_persistence_web_admin_and_debug_mode() {
         (status, body_out.to_string())
     }
 
-    // 1) --debug logging toggle enables debug_trace without creating a JSONL file
+    // 1) --debug logging toggle enables debug_trace in-memory + runtime debug logging
     debug_trace::set_debug_logging(true);
     assert!(debug_trace::is_enabled());
-    assert!(debug_trace::active_path().is_none());
     debug_trace::record("test", "debug_mode_smoke", serde_json::json!({ "ok": true }));
     debug_trace::set_debug_logging(false);
 
@@ -3940,6 +3939,7 @@ fn iter3_ippp_dpb_stress_p2p_visibility_and_mode_switch_e2e() {
     web.stop();
 }
 
+
 #[test]
 fn iter3_live_abr_and_non_abr_focus_fps_matrix_e2e() {
     use idis::platform::mock::SYNTHETIC_H264_P_FRAME;
@@ -4647,6 +4647,7 @@ fn iter4_quiet_lock_pause_idr_clear_and_closed_tab_approval_eviction_e2e() {
     wifi.stop();
     web.stop();
 }
+
 
 #[test]
 fn iter5_web_logout_token_rotate_yaml_baseline_and_static_source_switch_e2e() {
@@ -5703,6 +5704,7 @@ fn web_admin_virtual_displays_browse_popup_and_per_viewer_screen_e2e() {
     web.stop();
 }
 
+
 #[test]
 fn web_admin_and_dynamic_viewer_port_separation_e2e() {
     use idis::web::{start_web_server, LogBuffer};
@@ -5879,6 +5881,7 @@ fn web_admin_and_dynamic_viewer_port_separation_e2e() {
     reg.close_all();
     web.stop();
 }
+
 
 #[test]
 fn wifi_port_dynamic_toggle_and_port_idle_auto_close_e2e() {
@@ -6075,6 +6078,7 @@ fn wifi_port_dynamic_toggle_and_port_idle_auto_close_e2e() {
     reg.close_all();
     web.stop();
 }
+
 
 #[test]
 fn macos_permission_guidance_and_capture_error_lifecycle_e2e() {
@@ -6363,6 +6367,7 @@ fn macos_permission_guidance_and_capture_error_lifecycle_e2e() {
     web.stop();
 }
 
+
 #[test]
 fn edge_gesture_lock_host_and_close_web_sharing_e2e() {
     use idis::user_config::{EdgeGesturesConfig, GestureAction};
@@ -6560,6 +6565,7 @@ fn edge_gesture_lock_host_and_close_web_sharing_e2e() {
     reg.close_all();
     web.stop();
 }
+
 
 #[test]
 fn web_viewer_remote_control_mvp_e2e() {
@@ -6843,6 +6849,7 @@ fn web_viewer_remote_control_mvp_e2e() {
     reg.close_all();
     web.stop();
 }
+
 
 #[test]
 fn trusted_device_global_ttl_renew_and_cleanup_e2e() {
@@ -7205,6 +7212,7 @@ fn web_viewer_idis_vid_samesite_lax_and_no_302_clobber_e2e() {
     reg.close_all();
     web.stop();
 }
+
 
 #[test]
 fn macos_single_window_share_view_only_and_browse_e2e() {
@@ -7703,6 +7711,7 @@ fn macos_single_window_share_view_only_and_browse_e2e() {
     web.stop();
 }
 
+
 #[test]
 fn preview_viewer_persists_default_screen_switch_when_max_viewers_zero_e2e() {
     use idis::web::{start_web_server, LogBuffer};
@@ -8032,6 +8041,7 @@ fn preview_viewer_persists_default_screen_switch_when_max_viewers_zero_e2e() {
     web.stop();
 }
 
+
 #[test]
 fn admin_logout_revokes_preview_sessions_and_kicks_pip_e2e() {
     use idis::web::{start_web_server, LogBuffer};
@@ -8259,6 +8269,7 @@ fn admin_logout_revokes_preview_sessions_and_kicks_pip_e2e() {
     web.stop();
 }
 
+
 #[test]
 fn qr_svg_permissions_csp_and_ws_single_close_contract() {
     use idis::web::{start_web_server, LogBuffer};
@@ -8446,6 +8457,7 @@ fn qr_svg_permissions_csp_and_ws_single_close_contract() {
     web.stop();
 }
 
+
 #[test]
 fn pause_web_viewers_and_non_destructive_reset_web_video_e2e() {
     use idis::config::WebScreenMode;
@@ -8607,13 +8619,13 @@ fn diagnostics_knowledge_graph_analyze_and_bundle_e2e() {
     // Seed a realistic causal chain in logs: Screen Recording permission denied -> capture start failed.
     logs.push(
         "WARN".into(),
-        "idis::platform::macos".into(),
-        "macOS Screen Recording permission is NOT granted for /Users/secretuser/idis".into(),
+        "idis::events".into(),
+        "[IDIS-1001] macOS Screen Recording permission is NOT granted for /Users/secretuser/idis".into(),
     );
     logs.push(
         "ERROR".into(),
-        "idis::session::data_channel".into(),
-        "failed to start display capture/encoder: denied from 192.168.50.99".into(),
+        "idis::events".into(),
+        "[IDIS-2202] failed to start display capture/encoder: denied from 192.168.50.99".into(),
     );
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -8744,6 +8756,7 @@ fn diagnostics_knowledge_graph_analyze_and_bundle_e2e() {
     reg.close_all();
     web.stop();
 }
+
 
 #[test]
 fn diagnostics_all_13_nodes_fault_injection_matrix_e2e() {
@@ -8883,8 +8896,8 @@ fn diagnostics_all_13_nodes_fault_injection_matrix_e2e() {
         "permissions",
         "black_screen",
         &|_, logs, _, _, _| {
-            logs.push("WARN".into(), "idis::platform::macos".into(), "macOS Screen Recording permission is NOT granted".into());
-            logs.push("ERROR".into(), "idis::session::data_channel".into(), "failed to start display capture/encoder: denied".into());
+            logs.push("WARN".into(), "idis::events".into(), "[IDIS-1001] Screen Recording permission denied".into());
+            logs.push("ERROR".into(), "idis::events".into(), "[IDIS-2202] capture/encoder start failed".into());
         },
         serde_json::json!([]),
     );
@@ -8935,7 +8948,7 @@ fn diagnostics_all_13_nodes_fault_injection_matrix_e2e() {
         "virtual_display",
         "window_or_vd",
         &|_, logs, _, _, _| {
-            logs.push("ERROR".into(), "idis::platform::macos".into(), "vd_create_failed: max virtual displays".into());
+            logs.push("ERROR".into(), "idis::events".into(), "[IDIS-2011] [macos] vd_create_failed: max virtual displays".into());
         },
         serde_json::json!([]),
     );
@@ -8946,8 +8959,8 @@ fn diagnostics_all_13_nodes_fault_injection_matrix_e2e() {
         "window_share",
         "window_or_vd",
         &|_, logs, _, _, _| {
-            logs.push("WARN".into(), "idis::platform::macos".into(), "sc_window_gone_in_stream: window closed".into());
-            logs.push("WARN".into(), "idis::web::ws_stream".into(), "no Pong received for >45s".into());
+            logs.push("WARN".into(), "idis::events".into(), "[IDIS-2112] [macos] sc_window_gone_in_stream: window closed".into());
+            logs.push("WARN".into(), "idis::events".into(), "[IDIS-3202] no Pong received for >45s".into());
         },
         serde_json::json!([]),
     );
@@ -8959,7 +8972,7 @@ fn diagnostics_all_13_nodes_fault_injection_matrix_e2e() {
         "capture_macos",
         "black_screen",
         &|_, logs, _, _, _| {
-            logs.push("ERROR".into(), "idis::session::data_channel".into(), "failed to start display capture/encoder: timeout".into());
+            logs.push("ERROR".into(), "idis::events".into(), "[IDIS-2202] display capture/encoder timeout".into());
         },
         serde_json::json!([]),
     );
@@ -8970,7 +8983,7 @@ fn diagnostics_all_13_nodes_fault_injection_matrix_e2e() {
         "capture_ffmpeg",
         "black_screen",
         &|_, logs, _, _, _| {
-            logs.push("ERROR".into(), "idis::platform::ffmpeg_capture".into(), "FFmpeg capture process exited unexpectedly".into());
+            logs.push("ERROR".into(), "idis::events".into(), "[IDIS-2301] FFmpeg capture exited".into());
         },
         serde_json::json!([]),
     );
@@ -8981,7 +8994,7 @@ fn diagnostics_all_13_nodes_fault_injection_matrix_e2e() {
         "usb_transport",
         "cannot_connect",
         &|_, logs, _, _, _| {
-            logs.push("WARN".into(), "idis::transport::usbmux".into(), "USB PeerTalk pre-auth deadline exceeded".into());
+            logs.push("WARN".into(), "idis::events".into(), "[IDIS-3001] USB pre-auth deadline exceeded".into());
         },
         serde_json::json!([]),
     );
@@ -8992,7 +9005,7 @@ fn diagnostics_all_13_nodes_fault_injection_matrix_e2e() {
         "wifi_transport",
         "cannot_connect",
         &|_, logs, _, _, _| {
-            logs.push("WARN".into(), "idis::transport::wifi".into(), "Bonjour advertisement unavailable: socket failed".into());
+            logs.push("WARN".into(), "idis::events".into(), "[IDIS-3105] Bonjour advertisement unavailable: socket failed".into());
         },
         serde_json::json!([]),
     );
@@ -9015,7 +9028,7 @@ fn diagnostics_all_13_nodes_fault_injection_matrix_e2e() {
         "p2p_relay",
         "lag_stutter",
         &|_, logs, _, _, _| {
-            logs.push("WARN".into(), "idis::web::p2p".into(), "P2P child viewer fell back to WS direct".into());
+            logs.push("WARN".into(), "idis::events".into(), "[IDIS-3301] P2P child viewer fell back to WS direct".into());
         },
         serde_json::json!([]),
     );
@@ -9201,7 +9214,16 @@ E0rVc0xUC7oGxvDu5Jjwc0tH/fGSeJqg+rh1d4KzYa6JDWqAunsy6Pm6\n\
         (code, hdr.to_string(), body_part.to_string())
     };
 
-    // 2) HTTPS login sets `; Secure` cookie + `/api/admin/state` exposes TLS Tailscale metadata
+    // 2) Large HTTPS response (>100 KiB GET / admin.html) MUST stream completely without WriteZero (Issue #1 Bug 2)
+    let (code, _, html_body) = https_req(admin_addr, "GET", "/", None, None);
+    assert_eq!(code, 200, "HTTPS GET / must succeed without WriteZero");
+    assert!(
+        html_body.len() > 100_000 && html_body.to_ascii_lowercase().contains("<!doctype html>"),
+        "HTTPS GET / must deliver full admin.html (>100 KiB), got {} bytes",
+        html_body.len()
+    );
+
+    // 2b) HTTPS login sets `; Secure` cookie + `/api/admin/state` exposes TLS Tailscale metadata
     let (code, hdr, _) = https_req(
         admin_addr,
         "POST",
@@ -9373,4 +9395,584 @@ E0rVc0xUC7oGxvDu5Jjwc0tH/fGSeJqg+rh1d4KzYa6JDWqAunsy6Pm6\n\
 
     drop(wss);
     web.stop();
+}
+
+#[test]
+fn admin_system_update_and_daemon_restart_e2e() {
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+
+    fn http_req(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let b = body.unwrap_or("");
+        let ck = cookie.map(|c| format!("Cookie: {c}\r\n")).unwrap_or_default();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{ck}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+            b.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, body_out) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, head.to_string(), body_out.to_string())
+    }
+
+    let mut cfg = test_config();
+    cfg.wifi = false;
+    cfg.max_web_viewers = 0;
+    cfg.port_idle_close_secs = 0;
+    let reg = Arc::new(SessionRegistry::new(cfg, Arc::new(MockBackend::new())));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("syspass99".into()),
+        None,
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .unwrap();
+    let addr = web.addr;
+
+    // 1) All 4 system/daemon endpoints MUST enforce Admin authentication (401 when unauthenticated).
+    for (method, path) in [
+        ("GET", "/api/admin/system/status"),
+        ("POST", "/api/admin/system/check-update"),
+        ("POST", "/api/admin/system/update"),
+        ("POST", "/api/admin/daemon/restart"),
+    ] {
+        let (code, _, _) = http_req(addr, method, path, None, Some("{}"));
+        assert_eq!(code, 401, "{method} {path} must require admin auth");
+    }
+
+    // 2) Login as Admin
+    let (lcode, lhead, _) = http_req(addr, "POST", "/api/admin/login", None, Some(r#"{"token":"syspass99"}"#));
+    assert_eq!(lcode, 200);
+    let admin_cookie = lhead
+        .lines()
+        .find_map(|l| {
+            if l.to_ascii_lowercase().starts_with("set-cookie:") && l.contains("idis_admin=") {
+                l.split_once(':').map(|(_, v)| v.trim().split(';').next().unwrap_or("").to_string())
+            } else {
+                None
+            }
+        })
+        .expect("admin cookie");
+
+    // 3) GET /api/admin/system/status returns structured metadata without leaking executable paths
+    let (c_st, _, b_st) = http_req(addr, "GET", "/api/admin/system/status", Some(&admin_cookie), None);
+    assert_eq!(c_st, 200, "system/status failed: {b_st}");
+    let j_st: serde_json::Value = serde_json::from_str(&b_st).unwrap();
+    assert_eq!(j_st["current_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(j_st["op_state"], "idle");
+    assert!(j_st.get("daemon_installed").and_then(|v| v.as_bool()).is_some());
+    assert!(j_st.get("mise_managed").and_then(|v| v.as_bool()).is_some());
+
+    // 4) POST /api/admin/system/check-update succeeds in mock mode
+    let (c_chk, _, b_chk) = http_req(
+        addr,
+        "POST",
+        "/api/admin/system/check-update",
+        Some(&admin_cookie),
+        Some("{}"),
+    );
+    assert_eq!(c_chk, 200, "check-update failed: {b_chk}");
+    let j_chk: serde_json::Value = serde_json::from_str(&b_chk).unwrap();
+    assert_eq!(j_chk["ok"], true);
+    assert_eq!(j_chk["status"]["latest_version"], env!("CARGO_PKG_VERSION"));
+
+    // 5) POST /api/admin/system/update succeeds safely in mock mode
+    let (c_upd, _, b_upd) = http_req(
+        addr,
+        "POST",
+        "/api/admin/system/update",
+        Some(&admin_cookie),
+        Some(r#"{"migrate":true,"restart":true}"#),
+    );
+    assert_eq!(c_upd, 200, "system/update failed: {b_upd}");
+    let j_upd: serde_json::Value = serde_json::from_str(&b_upd).unwrap();
+    assert_eq!(j_upd["ok"], true);
+    assert_eq!(j_upd["mock"], true);
+    assert_eq!(j_upd["status"]["op_state"], "done");
+
+    // 6) POST /api/admin/daemon/restart succeeds safely in mock mode
+    let (c_rst, _, b_rst) = http_req(
+        addr,
+        "POST",
+        "/api/admin/daemon/restart",
+        Some(&admin_cookie),
+        Some(r#"{"migrate":false}"#),
+    );
+    assert_eq!(c_rst, 200, "daemon/restart failed: {b_rst}");
+    let j_rst: serde_json::Value = serde_json::from_str(&b_rst).unwrap();
+    assert_eq!(j_rst["ok"], true);
+    assert_eq!(j_rst["restarting"], true);
+    assert_eq!(j_rst["status"]["op_state"], "restarting");
+
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+}
+
+#[test]
+fn ipad_simulated_client_diagnostics_tuning_and_apply_e2e() {
+    use idis::platform::mock::SYNTHETIC_H264_P_FRAME;
+    use idis::platform::EncodedFrame;
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+
+    fn http_req(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let b = body.unwrap_or("");
+        let ck = cookie.map(|c| format!("Cookie: {c}\r\n")).unwrap_or_default();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{ck}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+            b.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, body_out) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, head.to_string(), body_out.to_string())
+    }
+
+    // Deliberately misconfigured host: 2560x1440 @ HiDPI 2x (5120x2880 coded!) + 60fps + 24Mbps + max_in_flight=1
+    let mock = Arc::new(MockBackend::new());
+    mock.manual_frame_mode.store(true, Ordering::Release);
+    mock.live_abr_quality.store(true, Ordering::Release);
+    let mut cfg = test_config();
+    cfg.width = 2560;
+    cfg.height = 1440;
+    cfg.hidpi = 2;
+    cfg.fps = 60;
+    cfg.bitrate_mbps = 24;
+    cfg.max_in_flight = idis::config::MaxInFlight::Fixed(1);
+    cfg.max_web_viewers = 0;
+    let wifi_cfg = cfg.clone();
+
+    let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut wifi = start_wifi_server(wifi_cfg, mock.clone(), reg.clone(), stop.clone()).unwrap();
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("tunepass99".into()),
+        None,
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .unwrap();
+    let admin_addr = web.addr;
+
+    // 1) Connect a real simulated iPad TCP client with native 2048x1536 (4:3) screen
+    let mut tel = TcpStream::connect(wifi.telemetry_addr).unwrap();
+    tel.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    write_canal_block(
+        &mut tel,
+        &make_handshake_packet_custom("sim-tune-u1", "Sim iPad Pro", 2048, 1536, "5"),
+    )
+    .unwrap();
+    let _ = read_canal_block(&mut tel).unwrap().unwrap();
+    let _ = read_canal_block(&mut tel).unwrap().unwrap();
+    let mut data = TcpStream::connect(wifi.data_addr).unwrap();
+    data.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    for _ in 0..40 {
+        if !mock.frame_senders.lock().unwrap().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let make_f = |is_idr: bool| EncodedFrame {
+        width: 5120,
+        height: 2880,
+        bytes_per_row: 20480,
+        annex_b: if is_idr {
+            SYNTHETIC_H264_ANNEX_B.to_vec()
+        } else {
+            SYNTHETIC_H264_P_FRAME.to_vec()
+        },
+        is_keyframe: is_idr,
+    };
+
+    // Arm FlowControl with 1 ACK, then push bursts without ACKing so real dropped_frames & ABR T>=1 accumulate!
+    let ack = MessagePacket::new_send("FrameReceived", ArchivedValue::Null)
+        .encode()
+        .unwrap();
+    mock.push_frame_to(0, make_f(true));
+    let _ = read_canal_block(&mut data).unwrap().unwrap();
+    write_canal_block(&mut tel, &ack).unwrap();
+    thread::sleep(Duration::from_millis(60));
+
+    // Saturate max_in_flight=1 and push sustained IDR frames without ACKing until real ABR steps down to Tier >= 1!
+    mock.push_frame_to(0, make_f(true));
+    let _ = read_canal_block(&mut data).unwrap().unwrap();
+    let mut abr_stepped = false;
+    for _tick in 0..70 {
+        for _ in 0..6 {
+            mock.push_frame_to(0, make_f(true));
+            thread::sleep(Duration::from_millis(8));
+        }
+        thread::sleep(Duration::from_millis(45));
+        if let Some(s) = reg.list_sessions().first() {
+            if s.abr.as_ref().is_some_and(|a| a.tier >= 1) {
+                abr_stepped = true;
+                break;
+            }
+        }
+    }
+    assert!(abr_stepped, "simulated iPad congestion must drive live ABR to Tier >= 1");
+
+    // 2) Login as Admin and run POST /api/admin/diagnostics/analyze
+    let (lcode, lhead, _) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        Some(r#"{"token":"tunepass99"}"#),
+    );
+    assert_eq!(lcode, 200);
+    let cookie = lhead
+        .lines()
+        .find_map(|l| {
+            if l.to_ascii_lowercase().starts_with("set-cookie:") && l.contains("idis_admin=") {
+                l.split_once(':').map(|(_, v)| v.trim().split(';').next().unwrap_or("").to_string())
+            } else {
+                None
+            }
+        })
+        .expect("admin cookie");
+
+    let (acode, _, abody) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/diagnostics/analyze",
+        Some(&cookie),
+        Some(r#"{"symptom":"lag_stutter"}"#),
+    );
+    assert_eq!(acode, 200, "analyze failed: {abody}");
+    let report: serde_json::Value = serde_json::from_str(&abody).unwrap();
+    let recs = report["recommended_tuning"]
+        .as_array()
+        .expect("recommended_tuning must be populated for oversampled + congested iPad");
+
+    let res_rec = recs
+        .iter()
+        .find(|r| r["category"] == "resolution_mismatch")
+        .expect("must detect resolution_mismatch from live simulated iPad session");
+    assert_eq!(res_rec["settings_patch"]["hidpi"], 1);
+    assert_eq!(res_rec["settings_patch"]["max_pixel_edge"], 2048);
+    assert_eq!(res_rec["settings_patch"]["width"], 0);
+    assert_eq!(res_rec["settings_patch"]["height"], 0);
+
+    let net_rec = recs
+        .iter()
+        .find(|r| r["category"] == "network_congestion")
+        .expect("must detect network_congestion from real simulated iPad drops/ABR");
+    let rec_br = net_rec["settings_patch"]["bitrate_mbps"]
+        .as_u64()
+        .expect("must compute concrete bitrate_mbps");
+    assert!((2..24).contains(&rec_br), "recommended bitrate must drop below 24Mbps, got {rec_br}");
+
+    // 3) Closed-loop: apply the EXACT settings_patch returned by self-check to POST /api/admin/settings!
+    let patch_str = serde_json::to_string(&res_rec["settings_patch"]).unwrap();
+    let (scode, _, sbody) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&cookie),
+        Some(&patch_str),
+    );
+    assert_eq!(scode, 200, "applying settings_patch failed: {sbody}");
+
+    // 4) Re-run diagnostics and confirm resolution_mismatch is RESOLVED!
+    let (a2code, _, a2body) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/diagnostics/analyze",
+        Some(&cookie),
+        Some(r#"{"symptom":"lag_stutter"}"#),
+    );
+    assert_eq!(a2code, 200);
+    let report2: serde_json::Value = serde_json::from_str(&a2body).unwrap();
+    let still_mismatch = report2["recommended_tuning"]
+        .as_array()
+        .map(|arr| arr.iter().any(|r| r["category"] == "resolution_mismatch"))
+        .unwrap_or(false);
+    assert!(
+        !still_mismatch,
+        "resolution_mismatch must disappear after applying its settings_patch: {report2}"
+    );
+
+    drop(data);
+    drop(tel);
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    wifi.stop();
+    web.stop();
+}
+
+#[test]
+fn ipad_simulated_usb_slow_decode_tuning_and_apply_e2e() {
+    use idis::platform::EncodedFrame;
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+
+    fn http_req(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let b = body.unwrap_or("");
+        let ck = cookie.map(|c| format!("Cookie: {c}\r\n")).unwrap_or_default();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{ck}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+            b.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, body_out) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, head.to_string(), body_out.to_string())
+    }
+
+    let mock = Arc::new(MockBackend::new());
+    mock.manual_frame_mode.store(true, Ordering::Release);
+    let mut cfg = test_config();
+    cfg.width = 0;
+    cfg.height = 0;
+    cfg.hidpi = 2;
+    cfg.fps = 60;
+    cfg.bitrate_mbps = 16;
+    cfg.max_pixel_edge = 0;
+    cfg.max_in_flight = idis::config::MaxInFlight::Fixed(2);
+    cfg.max_web_viewers = 0;
+
+    let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("usbslow99".into()),
+        None,
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .unwrap();
+    let admin_addr = web.addr;
+
+    // 1) Connect a real simulated USB PeerTalk iPad client (2048x1536)
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let usb_addr = listener.local_addr().unwrap();
+    let mut client_sock = TcpStream::connect(usb_addr).unwrap();
+    let (server_sock, _) = listener.accept().unwrap();
+    client_sock
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+
+    let reg_bg = reg.clone();
+    let srv_thread = thread::spawn(move || {
+        let _ = serve_peertalk_stream(
+            UsbmuxStream::Tcp(server_sock),
+            "127.0.0.1:usb-slow-decode".to_string(),
+            reg_bg,
+        );
+    });
+
+    write_pt_frame(
+        &mut client_sock,
+        PT_FRAME_TYPE_TELEMETRY,
+        1,
+        &make_handshake_packet(2048, 1536, "5"),
+    )
+    .unwrap();
+    let _ = read_pt_frame(&mut client_sock).unwrap().unwrap();
+    let _ = read_pt_frame(&mut client_sock).unwrap().unwrap();
+
+    let ping_start = MessagePacket::new_request(
+        "Ping",
+        ArchivedValue::String("START".to_string()),
+        5.0,
+    );
+    write_pt_frame(
+        &mut client_sock,
+        PT_FRAME_TYPE_TELEMETRY,
+        2,
+        &ping_start.encode().unwrap(),
+    )
+    .unwrap();
+
+    for _ in 0..40 {
+        if !mock.frame_senders.lock().unwrap().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    let make_f = || EncodedFrame {
+        width: 2048,
+        height: 1536,
+        bytes_per_row: 8192,
+        annex_b: SYNTHETIC_H264_ANNEX_B.to_vec(),
+        is_keyframe: true,
+    };
+    let ack = MessagePacket::new_send("FrameReceived", ArchivedValue::Null)
+        .encode()
+        .unwrap();
+
+    // 2) Simulate a slow hardware decoder on USB: hold every received frame for 135ms before ACKing
+    //    until the live 1s stats publisher records real EWMA RTT >= 100ms!
+    let mut seq_tag = 10u32;
+    let mut rtt_observed = false;
+    for _ in 0..16 {
+        mock.push_frame_to(0, make_f());
+        // Drain until we get the video data frame (skip Ping response / telemetry)
+        for _ in 0..5 {
+            let f = read_pt_frame(&mut client_sock).unwrap().unwrap();
+            if f.frame_type == PT_FRAME_TYPE_DATA {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(135));
+        seq_tag += 1;
+        write_pt_frame(&mut client_sock, PT_FRAME_TYPE_TELEMETRY, seq_tag, &ack).unwrap();
+        if let Some(s) = reg.list_sessions().first() {
+            if s.transport == "usb" && s.abr.as_ref().and_then(|a| a.rtt_ms).is_some_and(|r| r >= 100) {
+                rtt_observed = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        rtt_observed,
+        "simulated slow-decode USB client must register real EWMA RTT >= 100ms; sessions={:?}",
+        reg.list_sessions()
+    );
+
+    // 3) Login as Admin and run POST /api/admin/diagnostics/analyze
+    let (lcode, lhead, _) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        Some(r#"{"token":"usbslow99"}"#),
+    );
+    assert_eq!(lcode, 200);
+    let cookie = lhead
+        .lines()
+        .find_map(|l| {
+            if l.to_ascii_lowercase().starts_with("set-cookie:") && l.contains("idis_admin=") {
+                l.split_once(':')
+                    .map(|(_, v)| v.trim().split(';').next().unwrap_or("").to_string())
+            } else {
+                None
+            }
+        })
+        .expect("admin cookie");
+
+    let (acode, _, abody) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/diagnostics/analyze",
+        Some(&cookie),
+        Some(r#"{"symptom":"lag_stutter"}"#),
+    );
+    assert_eq!(acode, 200, "analyze failed: {abody}");
+    let report: serde_json::Value = serde_json::from_str(&abody).unwrap();
+    let recs = report["recommended_tuning"]
+        .as_array()
+        .expect("recommended_tuning must be populated for slow-decode USB client");
+    let dec_rec = recs
+        .iter()
+        .find(|r| r["category"] == "client_decode_slow")
+        .expect("must detect client_decode_slow from real USB high-RTT telemetry");
+    assert_eq!(dec_rec["settings_patch"]["hidpi"], 1);
+    let rec_edge = dec_rec["settings_patch"]["max_pixel_edge"].as_u64().unwrap();
+    assert!((1600..=1920).contains(&rec_edge), "unexpected decode max_pixel_edge: {rec_edge}");
+    let rec_fps = dec_rec["settings_patch"]["fps"].as_u64().unwrap();
+    assert!((24..=30).contains(&rec_fps), "unexpected decode fps: {rec_fps}");
+    assert_eq!(dec_rec["settings_patch"]["auto_max_in_flight"], true);
+
+    // 4) Apply exact settings_patch via POST /api/admin/settings and verify 1-click convergence!
+    let patch_str = serde_json::to_string(&dec_rec["settings_patch"]).unwrap();
+    let (scode, _, sbody) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&cookie),
+        Some(&patch_str),
+    );
+    assert_eq!(scode, 200, "applying client_decode_slow settings_patch failed: {sbody}");
+
+    let (a2code, _, a2body) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/diagnostics/analyze",
+        Some(&cookie),
+        Some(r#"{"symptom":"lag_stutter"}"#),
+    );
+    assert_eq!(a2code, 200);
+    let report2: serde_json::Value = serde_json::from_str(&a2body).unwrap();
+    let still_slow = report2["recommended_tuning"]
+        .as_array()
+        .map(|arr| arr.iter().any(|r| r["category"] == "client_decode_slow"))
+        .unwrap_or(false);
+    assert!(
+        !still_slow,
+        "client_decode_slow must converge in 1 click after applying its settings_patch: {report2}"
+    );
+
+    drop(client_sock);
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+    let _ = srv_thread.join();
 }

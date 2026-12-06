@@ -2,13 +2,19 @@ import { useCallback, useEffect, useMemo, useState } from 'preact/hooks';
 import { apiPost } from '../api';
 import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
-import type { DiagnosticNodeResult, DiagnosticReport, DiagnosticSymptom } from '../types';
+import type {
+  DiagnosticNodeResult,
+  DiagnosticReport,
+  DiagnosticSymptom,
+  TuningRecommendation,
+} from '../types';
 import { copyText } from '../utils/format';
 import { getClientDiagnosticEvents } from '../utils/clientDiagnostics';
 
 interface DiagnosticsCardProps {
   /** Monotonic trigger bumped when user clicks top-bar "🩺 异常自检" to auto-run analysis. */
   autoRunTrigger?: number;
+  onSettingsApplied?: () => Promise<void>;
 }
 
 const SYMPTOM_OPTIONS: { value: DiagnosticSymptom; label: string }[] = [
@@ -46,10 +52,11 @@ function roleBadge(role: DiagnosticNodeResult['role']) {
   return { cls: 'badge ok', text: '正常' };
 }
 
-export function DiagnosticsCard({ autoRunTrigger = 0 }: DiagnosticsCardProps) {
+export function DiagnosticsCard({ autoRunTrigger = 0, onSettingsApplied }: DiagnosticsCardProps) {
   const showToast = useToast();
   const [symptom, setSymptom] = useState<DiagnosticSymptom>('auto');
   const [loading, setLoading] = useState(false);
+  const [applyingCat, setApplyingCat] = useState<string | null>(null);
   const [report, setReport] = useState<DiagnosticReport | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string>('');
   const [errMsg, setErrMsg] = useState('');
@@ -153,6 +160,25 @@ export function DiagnosticsCard({ autoRunTrigger = 0 }: DiagnosticsCardProps) {
     await runAnalysis(symptom);
   };
 
+  const handleApplyTuning = async (rec: TuningRecommendation) => {
+    if (!rec.settings_patch || Object.keys(rec.settings_patch).length === 0) return;
+    setApplyingCat(rec.category);
+    try {
+      const r = await apiPost('/api/admin/settings', rec.settings_patch);
+      if (!r.ok) {
+        showToast(r.data.error || '应用建议配置失败', 'err');
+        return;
+      }
+      showToast(`已应用「${rec.title}」并热生效`, 'ok');
+      if (onSettingsApplied) {
+        await onSettingsApplied();
+      }
+      await runAnalysis(symptom);
+    } finally {
+      setApplyingCat(null);
+    }
+  };
+
   const overallBadge = report
     ? report.overall_status === 'error'
       ? { cls: 'badge err', text: '发现异常' }
@@ -251,6 +277,54 @@ export function DiagnosticsCard({ autoRunTrigger = 0 }: DiagnosticsCardProps) {
               </button>
             </div>
           </div>
+
+          {/* Quantitative Resolution / Decode / Network Tuning Recommendations */}
+          {report.recommended_tuning && report.recommended_tuning.length > 0 && (
+            <div id="diagTuningBox" style={{ marginTop: '10px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+              {report.recommended_tuning.map((rec) => (
+                <div
+                  key={rec.category}
+                  class="sub-panel"
+                  style={{
+                    marginTop: 0,
+                    borderColor: 'rgba(210, 153, 34, 0.55)',
+                    background: 'rgba(210, 153, 34, 0.06)',
+                  }}
+                >
+                  <div class="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+                    <div style={{ flex: '1 1 260px', minWidth: 0 }}>
+                      <div style={{ fontWeight: 600, fontSize: '13px' }}>{rec.title}</div>
+                      <div style={{ color: 'var(--muted)', fontSize: '12px', marginTop: '2px' }}>
+                        {rec.summary}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      class="primary"
+                      id={`btnApplyTuning-${rec.category}`}
+                      disabled={applyingCat !== null}
+                      onClick={() => void handleApplyTuning(rec)}
+                    >
+                      {applyingCat === rec.category ? '应用中…' : '一键应用建议配置'}
+                    </button>
+                  </div>
+                  <div style={{ marginTop: '8px', display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12px' }}>
+                    {rec.changes.map((ch) => (
+                      <div key={ch.key} style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'baseline' }}>
+                        <span class="badge warn">{ch.label}</span>
+                        <span>
+                          <code style={{ color: 'var(--muted)' }}>{ch.current}</code>
+                          {' → '}
+                          <strong style={{ color: 'var(--ok)' }}>{ch.recommended}</strong>
+                        </span>
+                        <span style={{ color: 'var(--muted)' }}>（{ch.reason}）</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
 
           {/* Interactive 3-Layer SVG Causal Knowledge Graph */}
           <div class="diag-graph-wrap">

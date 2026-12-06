@@ -630,7 +630,7 @@ impl FfmpegProcess {
                             _ => {}
                         }
                     }
-                    warn!("FFmpeg capture process exited unexpectedly — closing frame stream");
+                    crate::log_events::emit(crate::log_events::LogEvent::FfmpegProcessExited);
                     tx.close();
                 }
             }

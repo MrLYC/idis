@@ -657,6 +657,40 @@ async function main() {
 
     await pipViewPage.locator('#btnVideoPip').click();
     await pipViewPage.waitForFunction(() => document.pictureInPictureElement === null, undefined, { timeout: 3000 });
+
+    // Fullscreen non-controller HUD drag + configurable control/view toggle hotkey verification
+    await pipViewPage.locator('#btnFullscreen').click();
+    await pipViewPage.waitForFunction(() => document.body.classList.contains('page-fullscreen'), undefined, { timeout: 3000 });
+    const hudBefore = await pipViewPage.locator('#fsHud').boundingBox();
+    const handleBox = await pipViewPage.locator('#fsHudDragHandle').boundingBox();
+    assert.ok(hudBefore && handleBox && handleBox.width > 4, 'fullscreen HUD drag handle must be visible in non-controller mode');
+    await pipViewPage.mouse.move(handleBox.x + handleBox.width / 2, handleBox.y + handleBox.height / 2);
+    await pipViewPage.mouse.down();
+    await pipViewPage.mouse.move(handleBox.x - 180, handleBox.y + 140, { steps: 6 });
+    await pipViewPage.mouse.up();
+    const hudAfter = await pipViewPage.locator('#fsHud').boundingBox();
+    assert.ok(
+      hudAfter && Math.abs(hudAfter.x - hudBefore.x) > 80 && Math.abs(hudAfter.y - hudBefore.y) > 60,
+      `dragging #fsHudDragHandle in non-controller mode must move #fsHud: before=${JSON.stringify(hudBefore)} after=${JSON.stringify(hudAfter)}`
+    );
+
+    // Grant remote control -> HUD drag handle hides, Ctrl+Shift+M toggles view-only <-> remote control,
+    // and changing shortcut to F8 via #controlHotkeyPopover works seamlessly in fullscreen!
+    srv.pushControlGrantToViewers(true);
+    await pipViewPage.waitForFunction(() => document.body.classList.contains('remote-control-active'), undefined, { timeout: 3000 });
+    assert.equal(await pipViewPage.locator('#fsHudDragHandle').isVisible(), false, 'HUD drag handle must hide during remote control');
+    await pipViewPage.keyboard.press('Control+Shift+KeyM');
+    await pipViewPage.waitForFunction(() => !document.body.classList.contains('remote-control-active'), undefined, { timeout: 3000 });
+    assert.equal(await pipViewPage.locator('#fsHudDragHandle').isVisible(), true, 'HUD drag handle must reappear when toggled back to view-only');
+    await pipViewPage.locator('#fsBtnControlHotkeyCfg').click();
+    await pipViewPage.locator('#controlHotkeyPresets button:has-text("F8")').click();
+    await pipViewPage.locator('#controlHotkeyPopover').getByRole('button', { name: '关闭', exact: true }).click();
+    await pipViewPage.keyboard.press('F8');
+    await pipViewPage.waitForFunction(() => document.body.classList.contains('remote-control-active'), undefined, { timeout: 3000 });
+    await pipViewPage.keyboard.press('F8');
+    await pipViewPage.waitForFunction(() => !document.body.classList.contains('remote-control-active'), undefined, { timeout: 3000 });
+    await pipViewPage.locator('#fsBtnFullscreen').click();
+
     assert.deepEqual(pipViewPageErrors, [], `unexpected /view PiP pageerror: ${pipViewPageErrors.join('; ')}`);
     assert.deepEqual(pipViewConsoleErrors, [], `unexpected /view PiP console.error: ${pipViewConsoleErrors.join('; ')}`);
     await pipViewPage.close();
@@ -752,7 +786,79 @@ async function main() {
     await page.locator('#btnStopAutoShot').click();
     await page.locator('#btnStartAutoShot').waitFor({ state: 'visible', timeout: 3000 });
 
-    console.log('PASS [E2E 11/11]: Fault-injection self-check loop + TLS badge + AutoScreenshot threshold');
+    console.log('PASS [E2E 11/12]: Fault-injection self-check loop + TLS badge + AutoScreenshot threshold');
+
+    // 12. System lifecycle UI: Check update, two-step ConfirmButton upgrade & daemon restart
+    await switchTab(page, 'system');
+    await page.locator('#systemLifecycleBox').waitFor({ state: 'visible', timeout: 3000 });
+    srv.requests.length = 0;
+    await page.locator('#btnCheckUpdate').click();
+    await page.waitForFunction(() => {
+      const box = document.getElementById('systemLifecycleBox');
+      return box && box.textContent && box.textContent.includes('发现新版本 v0.5.6');
+    }, undefined, { timeout: 4000 });
+    assert.ok(
+      srv.requests.some((r) => r.path === '/api/admin/system/check-update'),
+      'clicking #btnCheckUpdate must POST /api/admin/system/check-update'
+    );
+
+    // Two-step confirm for upgrade
+    await page.locator('#btnRunUpdate').click();
+    assert.equal(await page.locator('#btnRunUpdate').getAttribute('data-armed'), '1');
+    await page.locator('#btnRunUpdate').click();
+    await page.waitForFunction(() => {
+      const m = document.getElementById('systemOpMsg');
+      return m && m.textContent && m.textContent.includes('升级任务已受理');
+    }, undefined, { timeout: 4000 });
+    assert.ok(
+      srv.requests.some((r) => r.path === '/api/admin/system/update' && r.body.migrate === true && r.body.restart === true),
+      'confirming #btnRunUpdate must POST /api/admin/system/update with migrate=true & restart=true'
+    );
+
+    // Two-step confirm for daemon restart
+    await page.locator('#btnRestartDaemon').click();
+    assert.equal(await page.locator('#btnRestartDaemon').getAttribute('data-armed'), '1');
+    await page.locator('#btnRestartDaemon').click();
+    await page.waitForFunction(() => {
+      const m = document.getElementById('systemOpMsg');
+      return m && m.textContent && m.textContent.includes('守护进程重启');
+    }, undefined, { timeout: 4000 });
+    assert.ok(
+      srv.requests.some((r) => r.path === '/api/admin/daemon/restart'),
+      'confirming #btnRestartDaemon must POST /api/admin/daemon/restart'
+    );
+    console.log('PASS [E2E 12/13]: System upgrade check, two-step self-update & daemon restart UI verified');
+
+    // 13. Browser tab_crash sentinel + self-check quantitative tuning one-click apply closed-loop
+    const crashView = await context.newPage();
+    await crashView.addInitScript(() => {
+      try {
+        sessionStorage.setItem('idis_viewer_alive_v1', String(Date.now() - 4000));
+      } catch (_) {}
+    });
+    await crashView.goto(`${srv.url}/view`, { waitUntil: 'domcontentloaded' });
+    await crashView.waitForTimeout(400);
+    await crashView.close();
+    assert.ok(
+      srv.browserFaults.some((f) => f.event === 'tab_crash'),
+      `leftover sessionStorage sentinel must trigger viewer tab_crash report, got: ${JSON.stringify(srv.browserFaults)}`
+    );
+
+    srv.requests.length = 0;
+    await page.locator('#btnQuickSelfCheck').click();
+    await page.locator('#btnApplyTuning-browser_decode_pressure').waitFor({ state: 'visible', timeout: 4000 });
+    await page.locator('#btnApplyTuning-browser_decode_pressure').click();
+    await page.locator('#btnApplyTuning-browser_decode_pressure').waitFor({ state: 'detached', timeout: 4000 });
+    assert.ok(
+      srv.requests.some(
+        (r) =>
+          r.path === '/api/admin/settings' &&
+          r.body.web_bitrate_mbps === 8 &&
+          r.body.web_max_pixel_edge === 1600
+      ),
+      'clicking #btnApplyTuning-browser_decode_pressure must POST recommended settings_patch to /api/admin/settings'
+    );
+    console.log('PASS [E2E 13/13]: Browser tab_crash sentinel & self-check quantitative tuning one-click apply verified');
   } finally {
     await browser.close();
     await srv.close();

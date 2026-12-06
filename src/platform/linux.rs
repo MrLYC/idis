@@ -14,7 +14,7 @@ use crate::protocol::messages::{
 use anyhow::Result;
 use std::fs;
 use std::sync::Mutex;
-use tracing::{info, warn};
+use tracing::info;
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as RandrExt;
 use x11rb::protocol::xproto::{ConnectionExt as XprotoExt, Window};
@@ -745,7 +745,7 @@ impl DisplayBackend for LinuxBackend {
         } else if let Some(ref x) = x11 {
             x.resolve_monitor_rect(params.display_id)
         } else {
-            warn!("X11 connection unavailable (Wayland without XWayland?); defaulting to 1920x1080 capture");
+            crate::log_events::emit(crate::log_events::LogEvent::LinuxX11Unavailable);
             CaptureRect {
                 x: 0,
                 y: 0,

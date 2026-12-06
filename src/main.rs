@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::Parser;
 use idis::config::AppConfig;
-use idis::debug_trace::{self, DebugTraceLayer};
+use idis::debug_trace;
 use idis::netinfo::{self, HostConnectionInfo};
 use idis::platform::{self, default_backend};
 use idis::proxy;
@@ -9,7 +9,6 @@ use idis::qr::QrCode;
 use idis::session::SessionRegistry;
 use idis::transport::{usbmux, wifi};
 use idis::web::{self, LogBuffer, LogBufferLayer};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,6 +44,16 @@ fn main() -> Result<()> {
     platform::init_process_runtime();
     let raw_cli_args: Vec<String> = std::env::args().skip(1).collect();
     let config = AppConfig::parse();
+    if let Some(cmd) = config.command {
+        return match cmd {
+            idis::config::CliCommand::Daemon(daemon_args) => {
+                idis::daemon::run_daemon_command(daemon_args)
+            }
+            idis::config::CliCommand::Update(update_args) => {
+                idis::update::run_update_command(update_args)
+            }
+        };
+    }
     if config.windows_service {
         #[cfg(target_os = "windows")]
         {
@@ -57,46 +66,35 @@ fn main() -> Result<()> {
         }
     }
     if config.install_service {
-        #[cfg(target_os = "windows")]
-        {
-            let default_cfg = idis::user_config::default_config_path()
-                .map(|p| p.display().to_string());
-            let yaml_ffmpeg = default_cfg
-                .as_deref()
-                .map(std::path::Path::new)
-                .and_then(|p| idis::user_config::load_yaml_file(p).ok())
-                .map(|u| u.ffmpeg_path)
-                .filter(|s| !s.trim().is_empty());
-            return platform::windows_service::install_service(
-                &raw_cli_args,
-                default_cfg,
-                yaml_ffmpeg,
-            );
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            anyhow::bail!("`--install-service` 仅支持 Windows 平台");
-        }
+        eprintln!("提示：`--install-service` 已并入统一的 `idis daemon install` 子命令，后续建议直接使用 `idis daemon install`。");
+        let forwarded: Vec<String> = raw_cli_args
+            .into_iter()
+            .filter(|a| a != "--install-service")
+            .collect();
+        return idis::daemon::run_daemon_command(idis::daemon::DaemonArgs {
+            action: idis::daemon::DaemonAction::Install(idis::daemon::DaemonInstallArgs {
+                label: None,
+                keep_alive: true,
+                dry_run: false,
+                args: forwarded,
+            }),
+        });
     }
     if config.uninstall_service {
-        #[cfg(target_os = "windows")]
-        {
-            return platform::windows_service::uninstall_service();
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            anyhow::bail!("`--uninstall-service` 仅支持 Windows 平台");
-        }
+        eprintln!("提示：`--uninstall-service` 已并入 `idis daemon uninstall`，后续建议直接使用 `idis daemon uninstall`。");
+        return idis::daemon::run_daemon_command(idis::daemon::DaemonArgs {
+            action: idis::daemon::DaemonAction::Uninstall(idis::daemon::DaemonTargetArgs {
+                label: None,
+            }),
+        });
     }
     if config.service_status {
-        #[cfg(target_os = "windows")]
-        {
-            return platform::windows_service::query_service_status();
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            anyhow::bail!("`--service-status` 仅支持 Windows 平台");
-        }
+        eprintln!("提示：`--service-status` 已并入 `idis daemon status`，后续建议直接使用 `idis daemon status`。");
+        return idis::daemon::run_daemon_command(idis::daemon::DaemonArgs {
+            action: idis::daemon::DaemonAction::Status(idis::daemon::DaemonTargetArgs {
+                label: None,
+            }),
+        });
     }
     #[cfg(target_os = "windows")]
     if config.windows_service_worker {
@@ -120,16 +118,6 @@ fn main() -> Result<()> {
         idis::diagnostics::install_panic_hook(cp);
     }
 
-    let debug_recorder = if let Some(raw_path) = config
-        .debug_log
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(debug_trace::init_global(PathBuf::from(raw_path))?)
-    } else {
-        None
-    };
     if config.debug {
         debug_trace::set_debug_logging(true);
     }
@@ -168,25 +156,13 @@ fn main() -> Result<()> {
         };
         let _ = web_reload.reload(next_web);
     }));
-    let debug_layer = debug_recorder
-        .as_ref()
-        .map(|r| DebugTraceLayer::new(r.clone()).with_filter(EnvFilter::new("idis=debug,info")));
     let subscriber = tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer().with_filter(fmt_filter_layer))
-        .with(LogBufferLayer::new(log_buffer.clone()).with_filter(web_filter_layer))
-        .with(debug_layer);
+        .with(LogBufferLayer::new(log_buffer.clone()).with_filter(web_filter_layer));
     subscriber.init();
 
-    if config.debug || debug_recorder.is_some() {
+    if config.debug {
         idis::platform::enable_platform_diagnostics();
-    }
-    if let Some(ref rec) = debug_recorder {
-        println!("Debug log : {}", rec.path().display());
-        info!(
-            "Debug trace file enabled => {}",
-            rec.path().display()
-        );
-    } else if config.debug {
         info!("DEBUG log level enabled in terminal and Web console");
     }
 
@@ -295,7 +271,10 @@ fn main() -> Result<()> {
             match web::tls::resolve_tls_runtime(&tls_opts) {
                 Ok(rt) => rt,
                 Err(e) => {
-                    warn!("TLS initialization failed (falling back to plain HTTP): {e:#}");
+                    let err_msg = format!("{e:#}");
+                    idis::log_events::emit(idis::log_events::LogEvent::TlsInitFallbackHttp {
+                        err: idis::log_events::Scrubbed(&err_msg),
+                    });
                     None
                 }
             }
@@ -419,7 +398,10 @@ fn main() -> Result<()> {
             activated.wifi_telemetry.take(),
             activated.wifi_data.take(),
         ) {
-            error!("Failed to start Wi-Fi server: {e:#}");
+            let err_msg = format!("{e:#}");
+            idis::log_events::emit(idis::log_events::LogEvent::WifiServerStartFailed {
+                err: idis::log_events::Scrubbed(&err_msg),
+            });
             if let Some(mut wh) = web_handle.take() {
                 wh.stop();
             }
@@ -555,9 +537,9 @@ fn main() -> Result<()> {
     );
     let caps = backend.capabilities();
     if eff_allow_input && caps.accessibility_permission_required && !caps.accessibility_granted {
-        tracing::warn!(
-            "Remote input is enabled (CLI or ~/.config/idis.yaml), but OS Accessibility permission is NOT granted — iPad touch/keyboard input will be ignored until granted in System Settings -> Privacy & Security -> Accessibility (add your Terminal app / idis)."
-        );
+        idis::log_events::emit(idis::log_events::LogEvent::AccessibilityNotGranted {
+            context: idis::log_events::Public("Remote input is enabled (CLI or ~/.config/idis.yaml)"),
+        });
     }
 
     let mut last_reap = std::time::Instant::now();
@@ -739,11 +721,7 @@ fn main() -> Result<()> {
     }
     registry.close_all();
     debug_trace::record("lifecycle", "shutdown", serde_json::json!({}));
-    if let Some(ref rec) = debug_recorder {
-        info!("Debug trace saved to: {}", rec.path().display());
-    }
     info!("Shutdown complete.");
-    debug_trace::flush_global();
     Ok(())
 }
 

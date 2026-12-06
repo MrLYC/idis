@@ -16,6 +16,7 @@ import { TrustedDevicesCard } from './cards/TrustedDevicesCard';
 import { VirtualDisplaysCard } from './cards/VirtualDisplaysCard';
 import { WebScreenCard } from './cards/WebScreenCard';
 import { WindowShareCard } from './cards/WindowShareCard';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { ToastProvider, useToast } from './components/Toast';
 import type { AdminState, AuthStatus } from './types';
 import { closeDirectPip, useDirectPipState } from './utils/directPip';
@@ -436,7 +437,13 @@ function AdminAppInner() {
 
             {/* Tab 4: Global Config, Security & Diagnostics */}
             <div role="tabpanel" id="panel-system" hidden={activeTab !== 'system'}>
-              <DiagnosticsCard autoRunTrigger={diagRunTrigger} />
+              <DiagnosticsCard
+                autoRunTrigger={diagRunTrigger}
+                onSettingsApplied={async () => {
+                  await refreshAdmin();
+                  bumpSyncGen();
+                }}
+              />
               <GlobalConfigCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
               <TrustedDevicesCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
               <HostStatusCard
@@ -464,8 +471,10 @@ function AdminAppInner() {
 
 export function App() {
   return (
-    <ToastProvider>
-      <AdminAppInner />
-    </ToastProvider>
+    <ErrorBoundary>
+      <ToastProvider>
+        <AdminAppInner />
+      </ToastProvider>
+    </ErrorBoundary>
   );
 }

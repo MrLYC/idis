@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use clap::{Parser, ValueEnum};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
 /// Quality presets combining FPS and H.264 bitrate.
@@ -270,6 +270,16 @@ pub fn default_usbmuxd_addr() -> String {
     }
 }
 
+#[derive(Debug, Clone, Subcommand)]
+pub enum CliCommand {
+    /// Manage OS background daemon service (install / uninstall / status / reload)
+    #[command(alias = "deamon")]
+    Daemon(crate::daemon::DaemonArgs),
+    /// Update idis itself (auto-uses mise when mise-managed, otherwise replaces the current binary in place)
+    #[command(alias = "upgrade")]
+    Update(crate::update::UpdateArgs),
+}
+
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "idis",
@@ -277,6 +287,10 @@ pub fn default_usbmuxd_addr() -> String {
     about = "Cross-platform Web Extended Screen, macOS virtual display & window routing host (with optional legacy USB/Wi-Fi display client compatibility)"
 )]
 pub struct AppConfig {
+    /// Optional management subcommand (`daemon` / `deamon`, `update`)
+    #[command(subcommand)]
+    pub command: Option<CliCommand>,
+
     /// Display capture mode: extend, mirror, or main
     #[arg(long, value_enum, default_value_t = CaptureMode::Extend, help_heading = "Display & Capture")]
     pub mode: CaptureMode,
@@ -579,10 +593,6 @@ pub struct AppConfig {
     #[arg(long, default_value_t = false, help_heading = "Diagnostics & Runtime")]
     pub debug: bool,
 
-    /// Optional output path to also write a JSONL trace file (disabled unless explicitly provided)
-    #[arg(long, help_heading = "Diagnostics & Runtime")]
-    pub debug_log: Option<String>,
-
     /// Force legacy all-intra (every frame IDR) H.264 encoding instead of default IPPP temporal compression
     #[arg(long = "all-intra", default_value_t = false, help_heading = "Video & Quality")]
     pub all_intra: bool,
@@ -591,16 +601,16 @@ pub struct AppConfig {
     #[arg(long, default_value_t = false, help_heading = "Diagnostics & Runtime")]
     pub mock: bool,
 
-    /// [Windows] Install (or update) and start idis as a LocalSystem service supporting lock-screen (Winlogon) and UAC remote unlock (requires Administrator)
-    #[arg(long = "install-service", default_value_t = false, help_heading = "Windows Service")]
+    /// [Legacy Windows alias] Use `idis daemon install` instead
+    #[arg(long = "install-service", default_value_t = false, hide = true)]
     pub install_service: bool,
 
-    /// [Windows] Stop and uninstall the idis LocalSystem service (requires Administrator)
-    #[arg(long = "uninstall-service", default_value_t = false, help_heading = "Windows Service")]
+    /// [Legacy Windows alias] Use `idis daemon uninstall` instead
+    #[arg(long = "uninstall-service", default_value_t = false, hide = true)]
     pub uninstall_service: bool,
 
-    /// [Windows] Show idis Windows service status, active console session, and Ctrl+Alt+Del (SAS) policy
-    #[arg(long = "service-status", default_value_t = false, help_heading = "Windows Service")]
+    /// [Legacy Windows alias] Use `idis daemon status` instead
+    #[arg(long = "service-status", default_value_t = false, hide = true)]
     pub service_status: bool,
 
     /// Internal: run as Windows SCM Session 0 supervisor
@@ -652,8 +662,7 @@ mod tests {
         assert_eq!(cfg.web_bind, "127.0.0.1:8787", "Web panel must bind localhost by default");
         assert!(cfg.web_view_token.is_none(), "Web viewer passcode must be disabled by default");
         assert!(!cfg.qr, "terminal QR printing must be opt-in via --qr");
-        assert!(!cfg.debug, "debug disk recording must be disabled by default (opt-in via --debug)");
-        assert!(cfg.debug_log.is_none());
+        assert!(!cfg.debug, "debug logging must be disabled by default (opt-in via --debug)");
         assert!(!cfg.integer_scale);
         assert_eq!(cfg.max_pixel_edge, 0);
         assert!(!cfg.no_adaptive_quality);
@@ -676,15 +685,12 @@ mod tests {
             "http://127.0.0.1:7890",
             "--qr",
             "--debug",
-            "--debug-log",
-            "/tmp/idis-trace.jsonl",
         ])
         .unwrap();
         assert_eq!(cfg.proxy.as_deref(), Some("http://127.0.0.1:7890"));
         assert!(!cfg.use_system_proxy);
         assert!(cfg.qr);
         assert!(cfg.debug);
-        assert_eq!(cfg.debug_log.as_deref(), Some("/tmp/idis-trace.jsonl"));
 
         let sys_cfg = AppConfig::try_parse_from(["idis", "--use-system-proxy"]).unwrap();
         assert!(sys_cfg.proxy.is_none());
@@ -719,5 +725,69 @@ mod tests {
         assert!(AppConfig::try_parse_from(["idis", "--max-in-flight", "invalid"]).is_err());
         assert!(AppConfig::try_parse_from(["idis", "--max-in-flight", "-1"]).is_err());
         assert!(AppConfig::try_parse_from(["idis", "--max-in-flight", "999999999999"]).is_err());
+    }
+
+    #[test]
+    fn daemon_deamon_and_update_subcommands_parse() {
+        let d_install = AppConfig::try_parse_from([
+            "idis",
+            "daemon",
+            "install",
+            "--keep-alive",
+            "--",
+            "--web",
+            "--tls-tailscale",
+        ])
+        .unwrap();
+        match d_install.command {
+            Some(CliCommand::Daemon(d)) => match d.action {
+                crate::daemon::DaemonAction::Install(i) => {
+                    assert!(i.keep_alive);
+                    assert_eq!(i.args, vec!["--web", "--tls-tailscale"]);
+                }
+                other => panic!("expected Install, got {other:?}"),
+            },
+            other => panic!("expected Daemon, got {other:?}"),
+        }
+
+        // Alias `deamon` works identically for status / reload / uninstall / migrate
+        for sub in ["status", "reload", "uninstall", "migrate"] {
+            let parsed = AppConfig::try_parse_from(["idis", "deamon", sub]).unwrap();
+            assert!(
+                matches!(parsed.command, Some(CliCommand::Daemon(_))),
+                "deamon {sub} must parse as CliCommand::Daemon"
+            );
+        }
+
+        let mig_dry = AppConfig::try_parse_from(["idis", "daemon", "migrate", "--dry-run"]).unwrap();
+        assert!(matches!(
+            mig_dry.command,
+            Some(CliCommand::Daemon(crate::daemon::DaemonArgs {
+                action: crate::daemon::DaemonAction::Migrate(crate::daemon::DaemonMigrateArgs {
+                    dry_run: true,
+                    ..
+                })
+            }))
+        ));
+
+        let upd = AppConfig::try_parse_from([
+            "idis",
+            "update",
+            "--check",
+            "--version",
+            "v0.5.6",
+            "--migrate",
+            "--reload-daemon",
+        ])
+        .unwrap();
+        match upd.command {
+            Some(CliCommand::Update(u)) => {
+                assert!(u.check);
+                assert_eq!(u.version.as_deref(), Some("v0.5.6"));
+                assert!(u.migrate);
+                assert!(u.reload_daemon);
+            }
+            other => panic!("expected Update, got {other:?}"),
+        }
     }
 }

@@ -624,10 +624,11 @@ fn run_auto_screenshot_worker(
 
         if let Err(e) = cap_res {
             let _ = std::fs::remove_file(&tmp_path);
-            warn!(
-                "Continuous screenshot capture failed ({}): {e:#}",
-                cfg.screen_id
-            );
+            let err_msg = format!("{e:#}");
+            crate::log_events::emit(crate::log_events::LogEvent::AutoScreenshotCaptureFailed {
+                screen_id: crate::log_events::Public(cfg.screen_id.as_str()),
+                err: crate::log_events::Scrubbed(&err_msg),
+            });
             set_worker_error(&ctx.manager, gen_id, format!("截屏失败: {e}"));
             next_capture_at = Instant::now() + interval;
             continue;

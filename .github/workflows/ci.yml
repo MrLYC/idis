@@ -62,3 +62,6 @@ jobs:
           git diff --exit-code src/web/admin.html
           npx --prefix web-ui playwright-core install chromium-headless-shell
           npm --prefix web-ui run test:e2e
+          node tests/docs_pages_e2e.mjs
+          cargo build --locked --bin idis
+          IDIS_BIN=./target/debug/idis node tests/full_stack_browser_e2e.mjs

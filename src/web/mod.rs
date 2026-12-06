@@ -214,6 +214,49 @@ struct WebState {
     mux_cache: Arc<SharedWebMuxer>,
     p2p: Arc<P2pRelayHub>,
     tls: Option<tls::TlsRuntime>,
+    system_op: Mutex<SystemOpSnapshot>,
+}
+
+/// Live state of self-update & daemon restart operations exposed to Web Admin.
+#[derive(Debug, Clone, Serialize)]
+pub(super) struct SystemOpSnapshot {
+    /// `"idle"` | `"checking"` | `"updating"` | `"restarting"` | `"done"` | `"error"`
+    pub op_state: String,
+    pub message: String,
+    pub last_error: Option<String>,
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub release_url: Option<String>,
+    pub mise_managed: bool,
+    pub mise_tool: Option<String>,
+    pub daemon_installed: bool,
+    pub daemon_manager: String,
+    pub daemon_label: String,
+    pub checked_at: Option<u64>,
+    pub updated_at: u64,
+}
+
+impl SystemOpSnapshot {
+    fn initial() -> Self {
+        let env = crate::update::inspect_update_env();
+        Self {
+            op_state: "idle".to_string(),
+            message: String::new(),
+            last_error: None,
+            current_version: env.current_version,
+            latest_version: None,
+            update_available: false,
+            release_url: None,
+            mise_managed: env.mise_managed,
+            mise_tool: env.mise_tool,
+            daemon_installed: env.daemon_installed,
+            daemon_manager: env.daemon_manager.to_string(),
+            daemon_label: env.daemon_label.to_string(),
+            checked_at: None,
+            updated_at: unix_now_secs(),
+        }
+    }
 }
 
 /// Wall-clock Unix epoch seconds (used for 12h session cookie TTLs so multi-day host sleep
@@ -243,6 +286,14 @@ impl WebState {
 
     fn tls_server_config(&self) -> Option<&Arc<rustls::ServerConfig>> {
         self.tls.as_ref().map(|t| &t.server_config)
+    }
+
+    pub(super) fn system_status_snapshot(&self) -> SystemOpSnapshot {
+        let mut guard = self.system_op.lock().unwrap();
+        if !self.registry.config().mock {
+            guard.daemon_installed = crate::daemon::is_daemon_installed(None);
+        }
+        guard.clone()
     }
 
     fn check_debug_event_rate(&self, ip: IpAddr) -> bool {
@@ -799,7 +850,12 @@ impl WebState {
             let listener = match TcpListener::bind(bind_addr) {
                 Ok(l) => l,
                 Err(e) => {
-                    warn!("Failed to bind dynamic Web Viewer listener on {bind_addr}: {e}");
+                    crate::log_events::emit(
+                        crate::log_events::LogEvent::WebViewerListenerBindFailed {
+                            bind_addr: crate::log_events::Public(&bind_addr),
+                            err: crate::log_events::Scrubbed(&e),
+                        },
+                    );
                     return;
                 }
             };
@@ -1410,6 +1466,7 @@ pub fn start_web_server_with_options(
         mux_cache: Arc::new(SharedWebMuxer::new()),
         p2p: Arc::new(P2pRelayHub::new(registry.is_p2p_relay_enabled())),
         tls: tls_runtime,
+        system_op: Mutex::new(SystemOpSnapshot::initial()),
     });
 
     // Wire Web Admin approval queue, cancellation hook & dynamic Viewer listener lifecycle hook into SessionRegistry

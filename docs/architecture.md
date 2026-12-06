@@ -13,7 +13,8 @@ src/
 ├── user_config.rs          # ~/.config/idis.yaml 序列化、预设与窗口路由规则模型
 ├── netinfo.rs              # 局域网 IP 探测、网卡绑定解析与连接信息组装
 ├── qr.rs                   # 零依赖 QR Code 编码器（终端字符与内联 SVG）
-├── debug_trace.rs          # 结构化 JSONL 诊断日志与敏感字段脱敏
+├── debug_trace.rs          # 运行时 Debug 开关、内存事件环与敏感字段脱敏
+├── log_events.rs           # 关键诊断与敏感事件目录（IDIS-XXXX 编号、Public/Sensitive 参数分离）
 ├── fmp4.rs                 # H.264 Annex-B -> Fragmented MP4 实时封装器
 ├── abr.rs                  # 恒定分辨率自适应码率（ABR）与在途帧流控
 ├── trust.rs                # 设备信任列表存储与持久化管理

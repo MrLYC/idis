@@ -5,6 +5,7 @@ pub mod debug_trace;
 pub mod diagnostics;
 pub mod fmp4;
 pub mod log_events;
+pub mod metrics;
 pub mod netinfo;
 pub mod platform;
 pub mod protocol;

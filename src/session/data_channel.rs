@@ -496,6 +496,7 @@ impl SessionRegistry {
         let hs_v = hs.clone();
         let stream_thread = thread::spawn(move || {
             let mut sent_frames: u64 = 0;
+            let mut last_sent_frame_at: Option<Instant> = None;
             let mut last_logged_size = (0u32, 0u32);
             // Bounded consecutive-frame pacing queue for iPad:
             // - All-intra mode keeps cap=1 (latest independent IDR only, zero lag).
@@ -1007,7 +1008,15 @@ impl SessionRegistry {
                         send_failed = true;
                         break;
                     }
-                    let send_ms = send_t0.elapsed().as_millis() as u64;
+                    let send_elapsed = send_t0.elapsed();
+                    let send_ms = send_elapsed.as_millis() as u64;
+                    let now_sent = Instant::now();
+                    if let Some(prev) = last_sent_frame_at {
+                        crate::metrics::observe_frame_interval("ipad", now_sent.saturating_duration_since(prev));
+                    }
+                    last_sent_frame_at = Some(now_sent);
+                    crate::metrics::observe_frame_bytes(frame.is_keyframe, frame_len);
+                    crate::metrics::observe_frame_write_duration("ipad", send_elapsed);
                     abr_win_sent += 1;
                     abr_win_bytes += frame_len as u64;
                     abr_win_send_ms_sum += send_ms;

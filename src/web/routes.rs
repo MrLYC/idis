@@ -250,6 +250,7 @@ fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
         ("GET", "/api/admin/qr")
         | ("POST", "/api/admin/qr")
         | ("GET", "/api/admin/state")
+        | ("GET", "/metrics")
         | ("POST", "/api/admin/sessions/disconnect")
         | ("POST", "/api/admin/viewers/disconnect")
         | ("POST", "/api/admin/viewers/screen")
@@ -1252,6 +1253,9 @@ pub(super) fn handle_connection(
         }
         ("GET", "/api/admin/state") => {
             handle_admin_state(&mut stream, &state)
+        }
+        ("GET", "/metrics") => {
+            handle_admin_metrics(&mut stream, &state)
         }
         ("POST", "/api/admin/sessions/disconnect") => {
             let Ok(payload) = serde_json::from_slice::<DisconnectReq>(&req.body) else {
@@ -2508,6 +2512,87 @@ fn handle_admin_config_get(stream: &mut WebStream, state: &WebState) -> Result<(
             "yaml": yaml,
             "config": cfg,
         }),
+    )
+}
+
+fn handle_admin_metrics(stream: &mut WebStream, state: &WebState) -> Result<()> {
+    let sessions = state.registry.list_sessions();
+    let web_viewers = state.registry.list_web_viewers();
+    let vds = state.registry.list_standalone_virtual_displays();
+    let input_stats = state.registry.input_stats();
+    let (mux_hits, mux_misses) = state.mux_cache.stats();
+    let p2p_fallback_viewers = web_viewers
+        .iter()
+        .filter(|v| !v.is_admin_pip && state.p2p.viewer_snapshot(v.id).p2p_fallback_count > 0)
+        .count();
+    let browser_fault_events = crate::debug_trace::recent_events()
+        .iter()
+        .filter(|ev| {
+            let cat = ev.get("cat").and_then(serde_json::Value::as_str).unwrap_or("");
+            let name = ev.get("event").and_then(serde_json::Value::as_str).unwrap_or("");
+            cat == "browser_fault" || crate::diagnostics::is_critical_browser_fault(name)
+        })
+        .count();
+
+    let authorized: Vec<_> = sessions.iter().filter(|s| s.authorized).collect();
+    let ipad_sessions_usb = authorized.iter().filter(|s| s.transport == "usb").count();
+    let ipad_sessions_wifi = authorized.len().saturating_sub(ipad_sessions_usb);
+    let min_actual_fps = authorized
+        .iter()
+        .filter(|s| s.actual_fps > 0.0)
+        .map(|s| s.actual_fps)
+        .fold(None, |acc: Option<f32>, f| {
+            Some(acc.map_or(f, |prev| prev.min(f)))
+        });
+    let max_rtt_ms = authorized
+        .iter()
+        .filter_map(|s| s.abr.as_ref().and_then(|a| a.rtt_ms))
+        .max();
+    let max_in_flight = authorized.iter().map(|s| s.in_flight).max().unwrap_or(0);
+    let max_abr_tier = authorized
+        .iter()
+        .filter_map(|s| s.abr.as_ref().map(|a| a.tier as u32))
+        .max()
+        .unwrap_or(0);
+    let has_crash_record = crate::diagnostics::load_latest_crash_record(
+        state.registry.config_path(),
+        !state.registry.config().mock,
+    )
+    .is_some();
+
+    let snap = crate::metrics::MetricsRuntimeSnapshot {
+        uptime_secs: state.started_at.elapsed().as_secs(),
+        ipad_sessions_usb,
+        ipad_sessions_wifi,
+        web_viewers: web_viewers.iter().filter(|v| !v.is_admin_pip).count(),
+        virtual_displays: vds.len(),
+        host_locked: state.registry.is_host_screen_locked(),
+        low_power: state.registry.is_low_power(),
+        capture_error_active: state.registry.last_capture_error().is_some(),
+        has_crash_record,
+        frames_sent_total: authorized.iter().map(|s| s.frames_sent).sum(),
+        frames_dropped_total: authorized.iter().map(|s| s.dropped_frames).sum(),
+        min_actual_fps,
+        max_rtt_ms,
+        max_in_flight,
+        max_abr_tier,
+        p2p_fallback_viewers,
+        mux_cache_hits: mux_hits,
+        mux_cache_misses: mux_misses,
+        input_dropped_no_permission: input_stats.dropped_no_permission,
+        input_dropped_view_only: input_stats.dropped_view_only,
+        input_decode_errors: input_stats.decode_errors,
+        browser_fault_events,
+        process: crate::metrics::sample_process_resources(),
+    };
+
+    let body = crate::metrics::render_prometheus(&snap);
+    send_response(
+        stream,
+        "200 OK",
+        "text/plain; version=0.0.4; charset=utf-8",
+        &[],
+        body.as_bytes(),
     )
 }
 
@@ -4064,6 +4149,7 @@ mod route_policy_tests {
         assert!(p_diag.require_admin);
 
         for (m, path) in [
+            ("GET", "/metrics"),
             ("GET", "/api/admin/system/status"),
             ("POST", "/api/admin/system/check-update"),
             ("POST", "/api/admin/system/update"),

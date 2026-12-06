@@ -3,6 +3,7 @@ import { apiPost } from '../api';
 import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
 import type {
+  AdminState,
   DiagnosticNodeResult,
   DiagnosticReport,
   DiagnosticSymptom,
@@ -12,9 +13,52 @@ import { copyText } from '../utils/format';
 import { getClientDiagnosticEvents } from '../utils/clientDiagnostics';
 
 interface DiagnosticsCardProps {
+  state?: AdminState;
   /** Monotonic trigger bumped when user clicks top-bar "🩺 异常自检" to auto-run analysis. */
   autoRunTrigger?: number;
   onSettingsApplied?: () => Promise<void>;
+}
+
+interface AppliedTuningRecord {
+  title: string;
+  category: string;
+  appliedAt: number;
+  undoPatch: Record<string, unknown>;
+  beforeStatus: string;
+  beforeMaxRtt: number | null;
+  beforeDropped: number;
+  beforeMinFps: number | null;
+}
+
+function summarizeLiveTelemetry(state?: AdminState) {
+  const sessions = state?.sessions || [];
+  let maxRtt: number | null = null;
+  let totalDropped = 0;
+  let minFps: number | null = null;
+  for (const s of sessions) {
+    if (!s.authorized) continue;
+    totalDropped += s.dropped_frames || 0;
+    const rtt = s.abr?.rtt_ms ?? null;
+    if (rtt !== null && (maxRtt === null || rtt > maxRtt)) maxRtt = rtt;
+    const fps = s.actual_fps ?? 0;
+    if (fps > 0 && (minFps === null || fps < minFps)) minFps = fps;
+  }
+  return { maxRtt, totalDropped, minFps };
+}
+
+function captureUndoPatch(patch: Record<string, unknown>, state?: AdminState): Record<string, unknown> {
+  const undo: Record<string, unknown> = {};
+  if (!state) return undo;
+  const settingsMap = state.settings as unknown as Record<string, unknown>;
+  const videoMap = state.video as unknown as Record<string, unknown>;
+  for (const key of Object.keys(patch)) {
+    if (key in settingsMap && settingsMap[key] !== undefined) {
+      undo[key] = settingsMap[key];
+    } else if (key in videoMap && videoMap[key] !== undefined) {
+      undo[key] = videoMap[key];
+    }
+  }
+  return undo;
 }
 
 const SYMPTOM_OPTIONS: { value: DiagnosticSymptom; label: string }[] = [
@@ -52,11 +96,13 @@ function roleBadge(role: DiagnosticNodeResult['role']) {
   return { cls: 'badge ok', text: '正常' };
 }
 
-export function DiagnosticsCard({ autoRunTrigger = 0, onSettingsApplied }: DiagnosticsCardProps) {
+export function DiagnosticsCard({ state, autoRunTrigger = 0, onSettingsApplied }: DiagnosticsCardProps) {
   const showToast = useToast();
   const [symptom, setSymptom] = useState<DiagnosticSymptom>('auto');
   const [loading, setLoading] = useState(false);
   const [applyingCat, setApplyingCat] = useState<string | null>(null);
+  const [undoing, setUndoing] = useState(false);
+  const [lastApplied, setLastApplied] = useState<AppliedTuningRecord | null>(null);
   const [report, setReport] = useState<DiagnosticReport | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<string>('');
   const [errMsg, setErrMsg] = useState('');
@@ -162,6 +208,9 @@ export function DiagnosticsCard({ autoRunTrigger = 0, onSettingsApplied }: Diagn
 
   const handleApplyTuning = async (rec: TuningRecommendation) => {
     if (!rec.settings_patch || Object.keys(rec.settings_patch).length === 0) return;
+    const undoPatch = captureUndoPatch(rec.settings_patch, state);
+    const liveBefore = summarizeLiveTelemetry(state);
+    const beforeStatus = report?.overall_status || 'warn';
     setApplyingCat(rec.category);
     try {
       const r = await apiPost('/api/admin/settings', rec.settings_patch);
@@ -169,13 +218,43 @@ export function DiagnosticsCard({ autoRunTrigger = 0, onSettingsApplied }: Diagn
         showToast(r.data.error || '应用建议配置失败', 'err');
         return;
       }
-      showToast(`已应用「${rec.title}」并热生效`, 'ok');
+      setLastApplied({
+        title: rec.title,
+        category: rec.category,
+        appliedAt: Date.now(),
+        undoPatch,
+        beforeStatus,
+        beforeMaxRtt: liveBefore.maxRtt,
+        beforeDropped: liveBefore.totalDropped,
+        beforeMinFps: liveBefore.minFps,
+      });
+      showToast(`已应用「${rec.title}」并热生效，不满意可随时撤销`, 'ok');
       if (onSettingsApplied) {
         await onSettingsApplied();
       }
       await runAnalysis(symptom);
     } finally {
       setApplyingCat(null);
+    }
+  };
+
+  const handleUndoTuning = async () => {
+    if (!lastApplied || Object.keys(lastApplied.undoPatch).length === 0) return;
+    setUndoing(true);
+    try {
+      const r = await apiPost('/api/admin/settings', lastApplied.undoPatch);
+      if (!r.ok) {
+        showToast(r.data.error || '撤销上次调优失败', 'err');
+        return;
+      }
+      showToast(`已撤销「${lastApplied.title}」并恢复原配置`, 'ok');
+      setLastApplied(null);
+      if (onSettingsApplied) {
+        await onSettingsApplied();
+      }
+      await runAnalysis(symptom);
+    } finally {
+      setUndoing(false);
     }
   };
 
@@ -277,6 +356,70 @@ export function DiagnosticsCard({ autoRunTrigger = 0, onSettingsApplied }: Diagn
               </button>
             </div>
           </div>
+
+          {/* Before/After Effect Feedback & One-Click Undo for Last Applied Tuning */}
+          {lastApplied && (() => {
+            const liveNow = summarizeLiveTelemetry(state);
+            const deltaParts: string[] = [];
+            if (lastApplied.beforeMaxRtt !== null && liveNow.maxRtt !== null) {
+              deltaParts.push(`RTT ${lastApplied.beforeMaxRtt}ms → ${liveNow.maxRtt}ms`);
+            }
+            if (lastApplied.beforeMinFps !== null && liveNow.minFps !== null) {
+              deltaParts.push(`实测帧率 ${lastApplied.beforeMinFps.toFixed(1)} → ${liveNow.minFps.toFixed(1)} fps`);
+            }
+            const statusLabels: Record<string, string> = {
+              ok: '运行正常',
+              info: '常规提示',
+              warn: '存在风险',
+              error: '发现异常',
+            };
+            if (lastApplied.beforeStatus !== report.overall_status) {
+              deltaParts.push(
+                `自检状态 ${statusLabels[lastApplied.beforeStatus] || lastApplied.beforeStatus} → ${statusLabels[report.overall_status] || report.overall_status}`,
+              );
+            }
+            const hasUndo = Object.keys(lastApplied.undoPatch).length > 0;
+            return (
+              <div
+                id="diagTuningUndoBar"
+                class="sub-panel"
+                style={{
+                  marginTop: '10px',
+                  borderColor: 'rgba(63, 185, 80, 0.5)',
+                  background: 'rgba(63, 185, 80, 0.08)',
+                }}
+              >
+                <div class="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+                  <div style={{ flex: '1 1 240px', minWidth: 0, fontSize: '12px' }}>
+                    <strong style={{ color: 'var(--ok)' }}>已应用「{lastApplied.title}」</strong>
+                    <div style={{ color: 'var(--muted)', marginTop: '2px' }}>
+                      {deltaParts.length > 0
+                        ? `实时对比：${deltaParts.join(' · ')}（可继续观察 15 秒或随时撤销）`
+                        : '配置已热生效并持久化；若画面不符合预期，可随时一键恢复原参数。'}
+                    </div>
+                  </div>
+                  <div class="row" style={{ gap: '6px' }}>
+                    {hasUndo && (
+                      <button
+                        type="button"
+                        id="btnUndoTuning"
+                        disabled={undoing || applyingCat !== null}
+                        onClick={() => void handleUndoTuning()}
+                      >
+                        {undoing ? '恢复中…' : '↩ 撤销上次调优'}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setLastApplied(null)}
+                    >
+                      关闭提示
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
 
           {/* Quantitative Resolution / Decode / Network Tuning Recommendations */}
           {report.recommended_tuning && report.recommended_tuning.length > 0 && (

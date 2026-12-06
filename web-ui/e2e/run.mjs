@@ -858,7 +858,20 @@ async function main() {
       ),
       'clicking #btnApplyTuning-browser_decode_pressure must POST recommended settings_patch to /api/admin/settings'
     );
-    console.log('PASS [E2E 13/13]: Browser tab_crash sentinel & self-check quantitative tuning one-click apply verified');
+    // Verify before/after feedback bar + one-click undo restores original settings!
+    await page.locator('#diagTuningUndoBar').waitFor({ state: 'visible', timeout: 4000 });
+    srv.requests.length = 0;
+    await page.locator('#btnUndoTuning').click();
+    await page.locator('#diagTuningUndoBar').waitFor({ state: 'detached', timeout: 4000 });
+    assert.ok(
+      srv.requests.some(
+        (r) =>
+          r.path === '/api/admin/settings' &&
+          r.body.web_max_pixel_edge === 1920
+      ),
+      'clicking #btnUndoTuning must restore prior web_max_pixel_edge=1920 via /api/admin/settings'
+    );
+    console.log('PASS [E2E 13/13]: Browser tab_crash sentinel, quantitative tuning apply & one-click undo verified');
   } finally {
     await browser.close();
     await srv.close();

@@ -297,3 +297,80 @@ fn fuzz_annexb_parser_edges_and_overflow_reset() {
     assert_eq!(frames.len(), 1);
     assert!(!is_self_contained_idr(&frames[0]));
 }
+
+#[test]
+fn fuzz_crash_backtrace_and_macos_ips_parsers_never_panic_and_enforce_bounds() {
+    use idis::diagnostics::{parse_macos_ips_report, parse_scrubbed_rust_backtrace};
+
+    let valid_ips = concat!(
+        "{\"app_name\":\"idis\",\"app_version\":\"0.6.0\",\"bug_type\":\"309\"}\n",
+        "{\"procName\":\"idis\",\"procPath\":\"/Users/syntheticuser/bin/idis\",\"cpuType\":\"ARM-64\",",
+        "\"exception\":{\"type\":\"EXC_BAD_ACCESS\",\"signal\":\"SIGSEGV\"},",
+        "\"termination\":{\"indicator\":\"Namespace SIGNAL, Code 11\"},",
+        "\"faultingThread\":0,",
+        "\"usedImages\":[{\"name\":\"idis\",\"path\":\"/Users/syntheticuser/bin/idis\"}],",
+        "\"threads\":[{\"triggered\":true,\"frames\":[",
+        "{\"imageIndex\":0,\"symbol\":\"id_macos_capture_frame\",\"symbolLocation\":48},",
+        "{\"imageIndex\":0,\"symbol\":\"idis::platform::macos::start\",\"symbolLocation\":12}",
+        "]}]}"
+    );
+    let parsed_ips = parse_macos_ips_report(valid_ips, 1_700_000_000)
+        .expect("valid Apple .ips JSON must parse");
+    assert_eq!(parsed_ips.kind, "macos_ips");
+    assert!(parsed_ips.backtrace.len() <= 15);
+    assert!(
+        !parsed_ips.message.contains("syntheticuser")
+            && !parsed_ips.location.contains("syntheticuser")
+            && parsed_ips.backtrace.iter().all(|f| !f.contains("syntheticuser")),
+        "parsed .ips report must scrub home paths"
+    );
+
+    let valid_bt = "\
+   0: std::panicking::begin_panic_handler
+   1: idis::web::stream::broadcast_frame
+             at /Users/syntheticuser/src/web/stream.rs:245
+   2: idis::session::run_loop token=supersecret99 192.168.42.99
+             at /home/syntheticuser/src/session/mod.rs:88\n";
+    let bt_frames = parse_scrubbed_rust_backtrace(valid_bt);
+    assert!(!bt_frames.is_empty() && bt_frames.len() <= 20);
+    for f in &bt_frames {
+        assert!(!f.contains("syntheticuser") && !f.contains("supersecret99") && !f.contains("192.168.42.99"));
+    }
+
+    // Hostile/edge corpus: deeply nested JSON, huge inputs, non-idis procName, multibyte UTF-8
+    let huge_bt = "   1: idis::x at /Users/u/a.rs:1\n".repeat(400);
+    let corpus: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        valid_ips.as_bytes().to_vec(),
+        valid_bt.as_bytes().to_vec(),
+        huge_bt.into_bytes(),
+        b"{}\n{}".to_vec(),
+        b"{\"app_name\":\"idis\"}\n{\"procName\":\"idis\",\"threads\":\"bad\"}".to_vec(),
+        b"{\"app_name\":\"idis\"}\n{\"procName\":\"idis\",\"faultingThread\":999999,\"threads\":[{\"frames\":[{\"imageIndex\":999999}]}]}".to_vec(),
+        "{\"app_name\":\"idis\"}\n{\"procName\":\"idis\",\"exception\":{\"signal\":\"🔥中文💥\"}}".as_bytes().to_vec(),
+    ];
+
+    for raw in &corpus {
+        if let Ok(s) = std::str::from_utf8(raw) {
+            if let Some(rec) = parse_macos_ips_report(s, 1_700_000_000) {
+                assert!(rec.backtrace.len() <= 15);
+            }
+            let frames = parse_scrubbed_rust_backtrace(s);
+            assert!(frames.len() <= 20);
+        }
+    }
+
+    for seed in fuzz_seeds(0xA105, 64) {
+        let mut rng = FuzzRng::new(seed);
+        for _ in 0..16 {
+            let base = rng.pick(&corpus);
+            let m = mutate_bytes(&mut rng, base, 32 * 1024);
+            let s = String::from_utf8_lossy(&m);
+            if let Some(rec) = parse_macos_ips_report(&s, 1_700_000_000) {
+                assert!(rec.backtrace.len() <= 15);
+            }
+            let frames = parse_scrubbed_rust_backtrace(&s);
+            assert!(frames.len() <= 20);
+        }
+    }
+}

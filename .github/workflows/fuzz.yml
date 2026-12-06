@@ -33,6 +33,7 @@ jobs:
           - http_ws
           - annexb_fmp4
           - yaml_config
+          - crash_parsers
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

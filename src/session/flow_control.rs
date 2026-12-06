@@ -261,6 +261,7 @@ impl FlowControl {
             if let Some((sent_at, _)) = g.send_times_ms.pop_front() {
                 let sample_ms = now.saturating_sub(sent_at);
                 if sample_ms <= 2000 {
+                    crate::metrics::observe_ack_rtt_ms(sample_ms as f64);
                     let sample_x10 = sample_ms * 10;
                     let next = match g.ewma_rtt_ms_x10 {
                         None => sample_x10,

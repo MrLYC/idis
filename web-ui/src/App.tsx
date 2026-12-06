@@ -438,6 +438,7 @@ function AdminAppInner() {
             {/* Tab 4: Global Config, Security & Diagnostics */}
             <div role="tabpanel" id="panel-system" hidden={activeTab !== 'system'}>
               <DiagnosticsCard
+                state={state}
                 autoRunTrigger={diagRunTrigger}
                 onSettingsApplied={async () => {
                   await refreshAdmin();

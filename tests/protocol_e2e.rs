@@ -9976,3 +9976,200 @@ fn ipad_simulated_usb_slow_decode_tuning_and_apply_e2e() {
     web.stop();
     let _ = srv_thread.join();
 }
+
+#[test]
+fn prometheus_metrics_endpoint_admin_only_and_histograms_e2e() {
+    use idis::platform::EncodedFrame;
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+
+    fn http_get(addr: SocketAddr, path: &str, cookie: Option<&str>) -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let ck = cookie.map(|c| format!("Cookie: {c}\r\n")).unwrap_or_default();
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\n{ck}Connection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, body_out) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, head.to_string(), body_out.to_string())
+    }
+
+    fn http_post(addr: SocketAddr, path: &str, body: &str) -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, body_out) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, head.to_string(), body_out.to_string())
+    }
+
+    let mock = Arc::new(MockBackend::new());
+    mock.manual_frame_mode.store(true, Ordering::Release);
+    let mut cfg = test_config();
+    cfg.max_web_viewers = 2;
+    let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("metricpass9".into()),
+        Some("viewpass99".into()),
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .unwrap();
+    let admin_addr = web.addr;
+    let viewer_addr = web.viewer_addr().expect("viewer listener must be active");
+
+    // 1) Unauthenticated Admin /metrics -> 401; Viewer port /metrics -> 404 (strict isolation!)
+    let (unauth_code, _, _) = http_get(admin_addr, "/metrics", None);
+    assert_eq!(unauth_code, 401, "password-protected Admin /metrics must require auth");
+    let (viewer_code, _, _) = http_get(viewer_addr, "/metrics", None);
+    assert_eq!(viewer_code, 404, "Viewer port must strictly block /metrics with 404");
+
+    // 2) Connect a simulated USB client, stream 2 frames + ACKs so real histograms populate
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let usb_addr = listener.local_addr().unwrap();
+    let mut client_sock = TcpStream::connect(usb_addr).unwrap();
+    let (server_sock, _) = listener.accept().unwrap();
+    client_sock
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let reg_bg = reg.clone();
+    let srv_thread = thread::spawn(move || {
+        let _ = serve_peertalk_stream(
+            UsbmuxStream::Tcp(server_sock),
+            "127.0.0.1:usb-metrics".to_string(),
+            reg_bg,
+        );
+    });
+    write_pt_frame(
+        &mut client_sock,
+        PT_FRAME_TYPE_TELEMETRY,
+        1,
+        &make_handshake_packet(1024, 768, "5"),
+    )
+    .unwrap();
+    let _ = read_pt_frame(&mut client_sock).unwrap().unwrap();
+    let _ = read_pt_frame(&mut client_sock).unwrap().unwrap();
+    let ping_start = MessagePacket::new_request(
+        "Ping",
+        ArchivedValue::String("START".to_string()),
+        5.0,
+    );
+    write_pt_frame(
+        &mut client_sock,
+        PT_FRAME_TYPE_TELEMETRY,
+        2,
+        &ping_start.encode().unwrap(),
+    )
+    .unwrap();
+    for _ in 0..40 {
+        if !mock.frame_senders.lock().unwrap().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let ack = MessagePacket::new_send("FrameReceived", ArchivedValue::Null)
+        .encode()
+        .unwrap();
+    for seq in 0..2u32 {
+        mock.push_frame_to(
+            0,
+            EncodedFrame {
+                width: 1024,
+                height: 768,
+                bytes_per_row: 4096,
+                annex_b: SYNTHETIC_H264_ANNEX_B.to_vec(),
+                is_keyframe: true,
+            },
+        );
+        for _ in 0..5 {
+            let f = read_pt_frame(&mut client_sock).unwrap().unwrap();
+            if f.frame_type == PT_FRAME_TYPE_DATA {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(12));
+        write_pt_frame(&mut client_sock, PT_FRAME_TYPE_TELEMETRY, 10 + seq, &ack).unwrap();
+    }
+    thread::sleep(Duration::from_millis(40));
+
+    // 3) Login as Admin and scrape GET /metrics
+    let (lcode, lhead, _) = http_post(admin_addr, "/api/admin/login", r#"{"token":"metricpass9"}"#);
+    assert_eq!(lcode, 200);
+    let cookie = lhead
+        .lines()
+        .find_map(|l| {
+            if l.to_ascii_lowercase().starts_with("set-cookie:") && l.contains("idis_admin=") {
+                l.split_once(':')
+                    .map(|(_, v)| v.trim().split(';').next().unwrap_or("").to_string())
+            } else {
+                None
+            }
+        })
+        .expect("admin cookie");
+
+    let (mcode, mhead, mbody) = http_get(admin_addr, "/metrics", Some(&cookie));
+    assert_eq!(mcode, 200, "Admin /metrics must return 200");
+    assert!(
+        mhead.to_ascii_lowercase().contains("text/plain; version=0.0.4"),
+        "expected Prometheus text content-type, got: {mhead}"
+    );
+    assert!(mbody.contains("idis_ipad_sessions{transport=\"usb\"} 1\n"), "missing USB session gauge:\n{mbody}");
+    assert!(mbody.contains("# TYPE idis_frame_ack_rtt_ms histogram\n"));
+    assert!(mbody.contains("# TYPE idis_frame_interval_ms histogram\n"));
+    assert!(mbody.contains("# TYPE idis_frame_bytes histogram\n"));
+    assert!(mbody.contains("# TYPE idis_frame_write_duration_ms histogram\n"));
+    assert!(mbody.contains("# TYPE idis_main_runloop_tick_ms histogram\n"));
+
+    let parse_metric = |prefix: &str| -> u64 {
+        mbody
+            .lines()
+            .find_map(|l| l.strip_prefix(prefix).and_then(|v| v.trim().parse::<u64>().ok()))
+            .unwrap_or(0)
+    };
+    assert!(parse_metric("idis_frame_ack_rtt_ms_count ") >= 2, "expected >=2 RTT samples:\n{mbody}");
+    assert!(parse_metric("idis_frame_bytes_count{kind=\"idr\"} ") >= 2, "expected >=2 IDR byte samples:\n{mbody}");
+    assert!(
+        parse_metric("idis_frame_write_duration_ms_count{channel=\"ipad\"} ") >= 2,
+        "expected >=2 iPad write latency samples:\n{mbody}"
+    );
+    assert!(
+        parse_metric("idis_frame_interval_ms_count{channel=\"ipad\"} ") >= 1,
+        "expected >=1 iPad frame interval sample:\n{mbody}"
+    );
+
+    drop(client_sock);
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+    let _ = srv_thread.join();
+}

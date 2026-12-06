@@ -650,6 +650,7 @@ pub(super) fn handle_ws_stream(
     let mut local_mux_epoch: u64 = 1;
     let mut local_init_sent = false;
     let mut first_frame_sent = false;
+    let mut last_sent_media_at: Option<Instant> = None;
     let mut screen_started_at = Instant::now();
     let mut offscreen_hint_sent = false;
     let mut zero_frame_warn_sent = false;
@@ -1120,6 +1121,7 @@ pub(super) fn handle_ws_stream(
                         if chunk.is_keyframe { 0x02 } else { 0x03 },
                         &chunk.media_segment,
                     );
+                    let send_t0 = Instant::now();
                     let mut w = shared_writer.lock().unwrap();
                     if kicked_io.load(Ordering::Acquire) {
                         if state.registry.is_web_lock_disconnect_blocking() {
@@ -1164,6 +1166,13 @@ pub(super) fn handle_ws_stream(
                         main_write_failed.store(true, Ordering::Release);
                         break;
                     }
+                    let now_sent = Instant::now();
+                    if let Some(prev) = last_sent_media_at {
+                        crate::metrics::observe_frame_interval("web", now_sent.saturating_duration_since(prev));
+                    }
+                    last_sent_media_at = Some(now_sent);
+                    crate::metrics::observe_frame_bytes(chunk.is_keyframe, chunk.media_segment.len());
+                    crate::metrics::observe_frame_write_duration("web", send_t0.elapsed());
                     first_frame_sent = true;
                     if chunk.is_keyframe {
                         viewer_awaiting_idr = false;
@@ -1294,13 +1303,21 @@ pub(super) fn handle_ws_stream(
                         break;
                     }
                     drop(w);
+                    let write_elapsed = send_t0.elapsed();
+                    let now_sent = Instant::now();
+                    if let Some(prev) = last_sent_media_at {
+                        crate::metrics::observe_frame_interval("web", now_sent.saturating_duration_since(prev));
+                    }
+                    last_sent_media_at = Some(now_sent);
+                    crate::metrics::observe_frame_bytes(pkt.is_keyframe, frame.annex_b.len());
+                    crate::metrics::observe_frame_write_duration("web", write_elapsed);
                     first_frame_sent = true;
                     if pkt.is_keyframe {
                         viewer_awaiting_idr = false;
                         had_frame_gap = false;
                     }
                     if matches!(cur_source, "standalone" | "main") {
-                        let write_ms = send_t0.elapsed().as_millis() as u64;
+                        let write_ms = write_elapsed.as_millis() as u64;
                         state.registry.record_web_viewer_write_sample(write_ms, 0);
                     }
                 } else {

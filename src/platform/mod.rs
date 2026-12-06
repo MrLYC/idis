@@ -866,8 +866,10 @@ pub fn enable_platform_diagnostics() {
 /// On macOS, drains pending CoreGraphics display-reconfiguration notifications without ever
 /// adding idle wakeups (Invariant CON-3 / PWR-1 / PLT-2).
 pub fn pump_main_runloop() {
+    let t0 = std::time::Instant::now();
     #[cfg(target_os = "macos")]
     macos::pump_main_runloop();
+    crate::metrics::observe_main_runloop_tick(t0.elapsed());
 }
 
 pub fn default_backend(force_mock: bool) -> Arc<dyn DisplayBackend> {

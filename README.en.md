@@ -12,7 +12,7 @@ Turn any browser on your local network (tablet, laptop, phone, secondary PC) int
 - **Zero-Install Web Secondary Screen & Mirror Any Display (Web + iPad)**
   - Hardware-accelerated H.264 capture with MSE fMP4 streaming for Chrome, Safari, Edge, and iOS 17+ (`ManagedMediaSource`). Scan a QR code or enter a passcode to go fullscreen immediately.
   - **Mirror any screen on both Web & iPad**: beyond independent virtual displays (macOS), live-switch each connected Web viewer or iPad session to mirror any host screen — primary display, external physical monitors, standalone virtual displays, another iPad, or the independent Web display — without dropping the active iPad socket. Includes Auto resolution, Retina HiDPI, flicker-free constant-resolution ABR, jitter-aware flow control, and hostname-first multi-NIC address selectors with symmetric one-click QR generation.
-  - **Mobile remote control polish**: pixel-accurate touch coordinate mapping, tap/drag/long-press right-click/pinch-zoom gestures, and a floating soft-keyboard dock (`⌨️ Keyboard`) on phones and tablets.
+  - **Mobile remote control & anti-misoperation**: pixel-accurate touch coordinate mapping, tap/drag/long-press right-click, movable top/bottom soft-keyboard dock (`⌨️ Keyboard`), and controller-only clipboard sync; remote control and pinch-zoom are strictly mutually exclusive (entering control resets zoom to 100%, pausing control re-enables zoom).
   - Built-in **LAN WebRTC P2P Relay**: when multiple browsers watch simultaneously, viewers automatically form a shallow LAN relay tree to offload host bandwidth, with seamless WebSocket fallback.
 - **Scheduled & Change-Triggered Continuous Screenshots**
   - Continuously capture any display (primary, external physical monitor, standalone virtual display, iPad screen, or independent Web screen) either on a **fixed interval** or in **on-change mode** (captures at the configured interval while changing, pauses automatically when static until pixel content or stream keyframes update — zero duplicate PNGs).
@@ -33,6 +33,9 @@ Turn any browser on your local network (tablet, laptop, phone, secondary PC) int
   - Optional LAN viewer approval lets you allow once, trust, pin a trusted Web device as a **fixed remote controller** (auto-grants control on reconnect with an in-toolbar ON/OFF toggle), or revoke devices directly from the Admin Console or terminal.
 - **Optional Legacy Display Client Compatibility**
   - Optionally interoperates with legacy USB (`usbmuxd`) and LAN Wi-Fi display clients. See [Legacy Client Compatibility](docs/legacy-clients.md).
+- **Platform Scope**
+  - **macOS** is the primary full-featured platform (native `CGVirtualDisplay`, cross-Space single-window share + PiP, VideoToolbox hardware encoding, macOS `.ips` crash localization, `launchd` daemon management, and one-click self-update).
+  - **Linux (X11) & Windows (10 / 11)** provide solid baseline screen mirroring, Web Secondary Screen, remote control, self-check diagnostics, and background service hosting via FFmpeg capture.
 
 ---
 

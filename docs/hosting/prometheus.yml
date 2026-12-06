@@ -1,0 +1,25 @@
+# Minimal Prometheus scrape configuration for local `idis` soak testing.
+#
+# Usage (macOS / Linux):
+#   brew install prometheus
+#   prometheus --config.file=docs/hosting/prometheus.yml
+#
+# Then open http://127.0.0.1:9090 and query:
+#   - P95 / P99 frame ACK RTT:
+#       histogram_quantile(0.99, sum(rate(idis_frame_ack_rtt_ms_bucket[5m])) by (le))
+#   - Frame jank (>55ms inter-frame ratio):
+#       1 - (sum(rate(idis_frame_interval_ms_bucket{le="55"}[5m])) / sum(rate(idis_frame_interval_ms_count[5m])))
+#   - Memory leak slope (MB/hour over 2h window):
+#       deriv(idis_process_resident_memory_bytes[2h]) * 3600 / 1048576
+#   - Open file descriptor trend:
+#       idis_process_open_fds
+
+global:
+  scrape_interval: 10s
+  evaluation_interval: 10s
+
+scrape_configs:
+  - job_name: idis
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["127.0.0.1:8787"]

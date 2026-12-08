@@ -34,7 +34,6 @@ function makeMockElement(id = '') {
     value: '',
     checked: false,
     disabled: false,
-    textContent: '',
     innerHTML: '',
     src: '',
     style: {},
@@ -71,9 +70,26 @@ function makeMockElement(id = '') {
     querySelectorAll: () => [],
     closest: () => null,
     children: [],
-    firstChild: null,
-    appendChild: (c) => c,
-    removeChild: (c) => c,
+    get firstChild() {
+      return this.children[0] || null;
+    },
+    _text: '',
+    get textContent() {
+      return this._text;
+    },
+    set textContent(v) {
+      this._text = String(v ?? '');
+      if (this._text === '') this.children.length = 0;
+    },
+    appendChild(c) {
+      this.children.push(c);
+      return c;
+    },
+    removeChild(c) {
+      const idx = this.children.indexOf(c);
+      if (idx >= 0) this.children.splice(idx, 1);
+      return c;
+    },
     focus: () => {},
     play: () => Promise.resolve(),
     pause: () => {},
@@ -661,6 +677,131 @@ console.log('PASS [1/6]: Static DOM ID, Preact single-file integrity & zero-CDN 
     });
     await new Promise((r) => setImmediate(r));
     assert.equal(postedHashToken, 'frag-pass-999', '#token= fragment must POST /api/view/login');
+
+    // Web client-cursor overlay: positioning, double-cursor local hide in control mode,
+    // P2P direct WS passthrough, PNG shape scaling, and clean teardown
+    const envCur = createDomEnv(viewerHtml, {
+      fetchImpl: async (url) => {
+        if (url === '/api/auth/status') {
+          return { ok: true, status: 200, json: async () => ({ ...authReply, viewer_logged_in: true, viewer_approved: true }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      },
+    });
+    const curStage = envCur.elements.get('viewerStage');
+    const curVideo = envCur.elements.get('screenVideo');
+    const curOverlay = envCur.elements.get('remoteCursorOverlay');
+    assert.ok(
+      viewerHtml.includes('id="remoteCursorOverlay" class="remote-cursor-overlay hidden"'),
+      'viewer.html must render #remoteCursorOverlay hidden by default'
+    );
+    curOverlay.classList.add('hidden');
+    curStage.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1000, height: 600 });
+    curVideo.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1000, height: 600 });
+    curVideo.videoWidth = 1000;
+    curVideo.videoHeight = 500; // letterboxed: rw=1000, rh=500, left=0, top=50
+    await envCur.ctx.checkAuth();
+    const wsCur = envCur.wsInstances[envCur.wsInstances.length - 1];
+    assert.equal(curOverlay.classList.contains('hidden'), true, 'cursor overlay starts hidden');
+
+    // Simulate cursor_mode=true + 0x04 cursor position frame
+    wsCur.onmessage({ data: JSON.stringify({ type: 'cursor_mode', enabled: true }) });
+    const posBuf = new Uint8Array(10);
+    posBuf[0] = 0x04; // kind = cursor pos
+    posBuf[1] = 1; // visible
+    new DataView(posBuf.buffer).setUint16(2, 500, false); // x = 500 / 1000 -> px = 500
+    new DataView(posBuf.buffer).setUint16(4, 250, false); // y = 250 / 500  -> py = 50 + 250 = 300
+    new DataView(posBuf.buffer).setUint16(6, 1000, false);
+    new DataView(posBuf.buffer).setUint16(8, 500, false);
+    wsCur.onmessage({ data: posBuf.buffer });
+    assert.equal(curOverlay.classList.contains('hidden'), false, '0x04 cursor packet must show overlay');
+    assert.equal(curOverlay.style.transform, 'translate3d(500.0px, 300.0px, 0)', 'cursor overlay must align with letterboxed video rect');
+    assert.equal(curStage.classList.contains('client-cursor-hide-local'), false, 'read-only mode must keep local browser cursor visible');
+
+    // Grant remote control -> local cursor MUST hide to eliminate double-cursor lag
+    wsCur.onmessage({ data: JSON.stringify({ type: 'control_state', granted: true }) });
+    assert.equal(curStage.classList.contains('client-cursor-hide-local'), true, 'remote control + visible client cursor must hide local cursor');
+
+    // Cursor leaves display (visible=0) -> overlay hides AND local browser cursor restores immediately
+    posBuf[1] = 0;
+    wsCur.onmessage({ data: posBuf.buffer });
+    assert.equal(curOverlay.classList.contains('hidden'), true, 'visible=0 must hide cursor overlay');
+    assert.equal(curStage.classList.contains('client-cursor-hide-local'), false, 'visible=0 must restore local browser cursor');
+
+    // Disabling cursor_mode resets overlay cleanly
+    posBuf[1] = 1;
+    wsCur.onmessage({ data: posBuf.buffer });
+    assert.equal(curOverlay.classList.contains('hidden'), false);
+    wsCur.onmessage({ data: JSON.stringify({ type: 'cursor_mode', enabled: false }) });
+    assert.equal(curOverlay.classList.contains('hidden'), true, 'cursor_mode=false must hide overlay');
+    assert.equal(curStage.classList.contains('client-cursor-hide-local'), false, 'cursor_mode=false must restore local cursor');
+
+    // Unified viewer screen switcher: hidden for regular viewer, visible for preview/admin,
+    // deduplicates `independent`, and sends per-viewer `switch_screen` over WS (NEVER mutates global settings)
+    assert.equal(
+      envCur.elements.get('viewerScreenSelect').classList.contains('hidden'),
+      true,
+      'regular viewer must keep #viewerScreenSelect hidden'
+    );
+    let globalSettingsCalled = false;
+    const envPvSw = createDomEnv(viewerHtml, {
+      fetchImpl: async (url) => {
+        if (url === '/api/admin/settings') globalSettingsCalled = true;
+        if (url === '/api/auth/status') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ...authReply,
+              viewer_logged_in: true,
+              viewer_approved: true,
+              viewer_is_preview: true,
+              can_switch_screen: true,
+            }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ ok: true }) };
+      },
+    });
+    await envPvSw.ctx.checkAuth();
+    const wsPvSw = envPvSw.wsInstances[envPvSw.wsInstances.length - 1];
+    wsPvSw.onopen();
+    assert.ok(
+      wsPvSw.sent.some((s) => typeof s === 'string' && s.includes('"list_screens"')),
+      'preview/admin viewer must request list_screens on WS open'
+    );
+    wsPvSw.onmessage({
+      data: JSON.stringify({
+        type: 'screens_list',
+        supports_independent: true,
+        screens: [
+          { id: 'main', kind: 'main', name: '电脑主屏幕', width: 1920, height: 1080 },
+          { id: 'independent', kind: 'web', name: '独立网页副屏', width: 1280, height: 720 },
+          { id: 'display:2', kind: 'display', name: 'Studio Display', width: 2560, height: 1440 },
+          { id: 'vd:1', kind: 'virtual', name: '隐藏屏', width: 1280, height: 720 },
+        ],
+        windows: [{ id: 88, app: 'Safari', title: 'Docs', width: 1000, height: 700 }],
+      }),
+    });
+    const pvSel = envPvSw.elements.get('viewerScreenSelect');
+    assert.equal(pvSel.classList.contains('hidden'), false, 'preview viewer must show #viewerScreenSelect');
+    const allOptVals = [];
+    for (const og of pvSel.children) {
+      for (const opt of og.children) allOptVals.push(opt.value);
+    }
+    assert.equal(
+      allOptVals.filter((v) => v === 'independent').length,
+      1,
+      'viewer screen selector must NEVER duplicate `independent`'
+    );
+    assert.ok(allOptVals.includes('display:2') && allOptVals.includes('vd:1') && allOptVals.includes('window:88'));
+    pvSel.value = 'display:2';
+    envPvSw.ctx.onViewerScreenSelectChange(pvSel);
+    assert.ok(
+      wsPvSw.sent.some((s) => typeof s === 'string' && s.includes('"switch_screen"') && s.includes('"display:2"')),
+      'changing #viewerScreenSelect must send per-viewer WS switch_screen'
+    );
+    assert.equal(globalSettingsCalled, false, 'viewer screen switch must NEVER mutate global /api/admin/settings');
   }
 
   // P2-C5 regression: Pending mseRecoverTimer MUST be cancelled by terminal 4001/4002 close

@@ -13,6 +13,7 @@
 //! - Constant-time token verification, per-IP login brute-force rate limiting, `HttpOnly; SameSite=Strict`
 //!   session cookies, `Origin` CSRF validation, connection limits, and bounded frame/request sizes.
 
+mod auth_store;
 mod http;
 mod log_buffer;
 mod p2p;
@@ -197,7 +198,7 @@ struct WebState {
     /// Monotonic generation bumped on every `set_view_token` rotation/disable so in-flight
     /// `?token=` WebSockets and logins can never survive token rotation.
     view_token_gen: AtomicU64,
-    admin_sessions: Mutex<HashMap<String, u64>>,
+    auth_store: Mutex<auth_store::PersistentAuthStore>,
     viewer_sessions: Mutex<HashMap<String, u64>>,
     preview_tickets: Mutex<HashMap<String, PreviewTicket>>,
     preview_sessions: Mutex<HashMap<String, PreviewSession>>,
@@ -374,21 +375,21 @@ impl WebState {
         map.remove(&(ip, is_admin_scope));
     }
 
-    fn create_admin_session(&self) -> String {
-        let sid = generate_random_hex(24);
+    fn create_admin_session_with_ttl(&self) -> (String, u64) {
         let now = unix_now_secs();
-        let ttl = SESSION_TTL.as_secs();
-        let mut map = self.admin_sessions.lock().unwrap();
-        map.retain(|_, created| now.saturating_sub(*created) < ttl);
-        while map.len() >= MAX_ACTIVE_SESSIONS {
-            if let Some(oldest) = map.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone()) {
-                map.remove(&oldest);
-            } else {
-                break;
-            }
-        }
-        map.insert(sid.clone(), now);
-        sid
+        let ttl = self.registry.admin_cookie_ttl_secs().max(3600);
+        let sid = self.auth_store.lock().unwrap().issue_admin_cookie(
+            now,
+            ttl,
+            self.admin_token.as_deref(),
+            self.admin_token_explicit,
+        );
+        (sid, ttl)
+    }
+
+    #[cfg(test)]
+    fn create_admin_session(&self) -> String {
+        self.create_admin_session_with_ttl().0
     }
 
     #[cfg(test)]
@@ -409,15 +410,22 @@ impl WebState {
         sid
     }
 
-    fn verify_admin_cookie(&self, token: Option<&str>) -> bool {
+    fn verify_admin_cookie_at(&self, token: Option<&str>, now: u64) -> bool {
         let Some(tok) = token else {
             return false;
         };
-        let now = unix_now_secs();
-        let ttl = SESSION_TTL.as_secs();
-        let mut map = self.admin_sessions.lock().unwrap();
-        map.retain(|_, created| now.saturating_sub(*created) < ttl);
-        map.contains_key(tok)
+        let max_ttl = self.registry.admin_cookie_ttl_secs().max(3600);
+        self.auth_store.lock().unwrap().verify_admin_cookie(
+            tok,
+            now,
+            max_ttl,
+            self.admin_token.as_deref(),
+            self.admin_token_explicit,
+        )
+    }
+
+    fn verify_admin_cookie(&self, token: Option<&str>) -> bool {
+        self.verify_admin_cookie_at(token, unix_now_secs())
     }
 
     fn verify_viewer_cookie(&self, token: Option<&str>) -> bool {
@@ -437,8 +445,18 @@ impl WebState {
 
     fn revoke_admin_cookie(&self, token: Option<&str>) {
         if let Some(tok) = token {
-            self.admin_sessions.lock().unwrap().remove(tok);
+            self.auth_store
+                .lock()
+                .unwrap()
+                .revoke_cookie(tok, unix_now_secs());
         }
+    }
+
+    fn revoke_all_admin_cookies(&self) {
+        self.auth_store
+            .lock()
+            .unwrap()
+            .revoke_all(unix_now_secs());
     }
 
     fn revoke_viewer_cookie(&self, token: Option<&str>) {
@@ -1434,6 +1452,10 @@ pub fn start_web_server_with_options(
         registry.clone(),
         global_stop.clone(),
     ));
+    let auth_store = auth_store::PersistentAuthStore::load_or_create(
+        auth_store::auth_key_path_for(registry.config_path()),
+        unix_now_secs(),
+    );
     let state = Arc::new(WebState {
         registry: registry.clone(),
         logs,
@@ -1449,7 +1471,7 @@ pub fn start_web_server_with_options(
         admin_token_explicit: admin_token.is_some() && !admin_token_generated,
         view_token: Mutex::new(view_token),
         view_token_gen: AtomicU64::new(1),
-        admin_sessions: Mutex::new(HashMap::new()),
+        auth_store: Mutex::new(auth_store),
         viewer_sessions: Mutex::new(HashMap::new()),
         preview_tickets: Mutex::new(HashMap::new()),
         preview_sessions: Mutex::new(HashMap::new()),
@@ -1835,16 +1857,24 @@ mod tests {
         assert!(st.verify_viewer_cookie(Some(&v_tok)));
         assert!(st.is_web_viewer_approved(false, Some(fp)));
 
-        // Backdate timestamps past SESSION_TTL (12h + 1s)
+        // Advance wall clock past admin cookie TTL (default 720h) and backdate viewer/allow_once past SESSION_TTL
+        let admin_ttl = st.registry.admin_cookie_ttl_secs();
+        let future_expired = unix_now_secs().saturating_add(admin_ttl + 2);
         let expired = unix_now_secs().saturating_sub(SESSION_TTL.as_secs() + 2);
-        st.admin_sessions.lock().unwrap().insert(a_tok.clone(), expired);
         st.viewer_sessions.lock().unwrap().insert(v_tok.clone(), expired);
         st.web_once_approved.lock().unwrap().insert(fp.to_string(), expired);
 
-        assert!(!st.verify_admin_cookie(Some(&a_tok)), "expired admin cookie must fail");
+        assert!(
+            !st.verify_admin_cookie_at(Some(&a_tok), future_expired),
+            "expired admin cookie must fail"
+        );
+        st.revoke_admin_cookie(Some(&a_tok));
+        assert!(
+            !st.verify_admin_cookie(Some(&a_tok)),
+            "revoked admin cookie must fail immediately"
+        );
         assert!(!st.verify_viewer_cookie(Some(&v_tok)), "expired viewer cookie must fail");
         assert!(!st.is_web_viewer_approved(false, Some(fp)), "expired allow_once must fail");
-        assert!(st.admin_sessions.lock().unwrap().is_empty(), "expired admin cookie must be pruned");
         assert!(st.viewer_sessions.lock().unwrap().is_empty(), "expired viewer cookie must be pruned");
         assert!(st.web_once_approved.lock().unwrap().is_empty(), "expired allow_once must be pruned");
         stop.store(true, Ordering::SeqCst);

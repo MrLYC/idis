@@ -723,6 +723,37 @@ impl SessionRegistry {
         self.describe_target_screen_with_windows(target, None)
     }
 
+    /// Restart the standalone Web capture when the global mirror target changes while in `WebScreenMode::Main`.
+    pub(super) fn restart_standalone_web_capture_if_mirror_mode(&self) {
+        let _mode_guard = self.web_mode_lock.lock().unwrap();
+        if self.web_screen_mode() != WebScreenMode::Main {
+            return;
+        }
+        self.revoke_web_controller("web_mirror_screen_changed");
+        let old = {
+            let mut standalone = self.standalone_web_capture.lock().unwrap();
+            standalone.take()
+        };
+        if let Some(mut cap) = old {
+            self.bump_web_source_epoch();
+            if let Ok(mut lf) = self.last_standalone_web_frame.lock() {
+                *lf = None;
+            }
+            cap.shutdown();
+        }
+        self.screen_label_epoch.fetch_add(1, Ordering::AcqRel);
+        let has_default_viewers = self
+            .web_subscribers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.target_screen.is_none());
+        if has_default_viewers {
+            let _ = self.ensure_standalone_web_capture_locked();
+        }
+        self.wake_all_web_viewers();
+    }
+
     pub(crate) fn describe_target_screen_with_windows(
         &self,
         target: Option<&str>,
@@ -730,7 +761,18 @@ impl SessionRegistry {
     ) -> String {
         let Some(id) = target else {
             return match self.web_screen_mode() {
-                WebScreenMode::Main => "跟随默认（电脑主屏幕）".to_string(),
+                WebScreenMode::Main => {
+                    let mirror_sid = self.web_mirror_screen();
+                    if mirror_sid.is_empty() || mirror_sid == "main" {
+                        "跟随默认（电脑主屏幕）".to_string()
+                    } else {
+                        let label = self.describe_target_screen_with_windows(
+                            Some(mirror_sid.as_str()),
+                            windows,
+                        );
+                        format!("跟随默认（镜像：{label}）")
+                    }
+                }
                 WebScreenMode::Independent => "跟随默认（独立网页副屏）".to_string(),
                 WebScreenMode::FollowIpad => "跟随默认（跟随 iPad）".to_string(),
             };
@@ -827,6 +869,12 @@ impl SessionRegistry {
                     .iter()
                     .find(|v| v.id == vd_id)
                     .ok_or_else(|| anyhow!("虚拟屏 #{vd_id} 不存在或已销毁"))?;
+                if !vd.active || vd.display_id == 0 {
+                    return Err(anyhow!(
+                        "虚拟屏「{}」当前未激活，请先在「独立虚拟屏」中激活",
+                        vd.name
+                    ));
+                }
                 Ok((canonical, vd.name.clone(), vd.width, vd.height))
             }
             ScreenTarget::Ipad(ref fp_lc) => {
@@ -1202,6 +1250,168 @@ impl SessionRegistry {
         Ok(true)
     }
 
+    /// Wake all connected Web viewer stream loops so runtime state changes (e.g. cursor mode) push promptly.
+    pub(super) fn wake_all_web_viewers(&self) {
+        let wakers: Vec<_> = self
+            .web_subscribers
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| s.tx.waker())
+            .collect();
+        for w in wakers {
+            w.wake();
+        }
+    }
+
+    /// Re-sync `show_cursor` on all Web-owned captures (standalone + non-window custom displays).
+    /// When `web_client_cursor` is enabled, hides the OS-composited cursor UNLESS any viewer on
+    /// that capture is currently in native Video Picture-in-Picture (which cannot render DOM overlays).
+    pub fn sync_web_captures_show_cursor(&self) {
+        self.sync_web_captures_show_cursor_inner(true, None);
+    }
+
+    fn sync_web_captures_show_cursor_inner(
+        &self,
+        wake_viewers: bool,
+        exclude_viewer_id: Option<u64>,
+    ) {
+        let web_cc = self.is_web_client_cursor();
+        let (targets, wakers): (Vec<(super::flow_control::SharedCaptureHandle, bool)>, Vec<_>) = {
+            let standalone = self.standalone_web_capture.lock().unwrap();
+            let custom = self.custom_web_captures.lock().unwrap();
+            let subs = self.web_subscribers.lock().unwrap();
+            let mut out = Vec::new();
+            if let Some(ref cap) = *standalone {
+                let has_pip = subs.iter().any(|s| {
+                    s.target_screen.is_none()
+                        && (s.is_admin_pip || s.is_video_pip.load(Ordering::Acquire))
+                });
+                out.push((cap.handle.clone(), !web_cc || has_pip));
+            }
+            for (tid, cap) in custom.iter() {
+                if is_window_target_screen(Some(tid.as_str())) {
+                    continue;
+                }
+                let has_pip = subs.iter().any(|s| {
+                    s.target_screen.as_deref() == Some(tid.as_str())
+                        && (s.is_admin_pip || s.is_video_pip.load(Ordering::Acquire))
+                });
+                out.push((cap.handle.clone(), !web_cc || has_pip));
+            }
+            let wakers = if wake_viewers {
+                subs.iter()
+                    .filter(|s| exclude_viewer_id != Some(s.id))
+                    .map(|s| s.tx.waker())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            (out, wakers)
+        };
+        for (hdl, want_show) in targets {
+            if let Ok(mut g) = hdl.lock() {
+                if let Err(e) = g.set_show_cursor(want_show) {
+                    warn!("Web capture live set_show_cursor({want_show}) failed: {e:#}");
+                }
+            }
+        }
+        for w in wakers {
+            w.wake();
+        }
+    }
+
+    /// Record whether a browser viewer currently has `<video>` in native Picture-in-Picture mode
+    /// and re-sync `show_cursor` so PiP windows always keep a visible composited cursor.
+    pub fn set_web_viewer_pip(&self, viewer_id: u64, active: bool) {
+        let changed = {
+            let subs = self.web_subscribers.lock().unwrap();
+            subs.iter()
+                .find(|s| s.id == viewer_id)
+                .map(|s| s.is_video_pip.swap(active, Ordering::AcqRel) != active)
+                .unwrap_or(false)
+        };
+        if changed {
+            self.sync_web_captures_show_cursor();
+        }
+    }
+
+    /// Resolve the active cursor source `(handle, (pixel_w, pixel_h), overlay_enabled)` for `viewer_id`.
+    /// Works for both read-only and controller viewers; follows canonical lock order.
+    pub fn resolve_web_viewer_cursor_source(
+        &self,
+        viewer_id: u64,
+    ) -> Option<(super::flow_control::SharedCaptureHandle, (u32, u32), bool)> {
+        let standalone = self.standalone_web_capture.lock().unwrap();
+        let custom = self.custom_web_captures.lock().unwrap();
+        let sessions = self.sessions.lock().unwrap();
+        let subs = self.web_subscribers.lock().unwrap();
+        let entry = subs.iter().find(|s| s.id == viewer_id)?;
+        if entry.is_admin_pip
+            || entry.is_video_pip.load(Ordering::Acquire)
+            || is_window_target_screen(entry.target_screen.as_deref())
+        {
+            return None;
+        }
+        let pick_cap = |cap: &ActiveCapture, overlay_enabled: bool| {
+            let sz = cap.actual_size.lock().map(|g| *g).unwrap_or((1920, 1080));
+            (cap.handle.clone(), sz, overlay_enabled)
+        };
+        let web_cc = self.is_web_client_cursor();
+        let ipad_cc = self.is_client_cursor();
+        if let Some(ref tid) = entry.target_screen {
+            if let Some(ipad_key) = tid.strip_prefix("ipad:") {
+                let target_lower = ipad_key.to_ascii_lowercase();
+                for sess in sessions.values() {
+                    if let Some(ref cap) = sess.capture {
+                        let matches_fp = sess
+                            .fingerprint
+                            .as_deref()
+                            .is_some_and(|fp| fp.eq_ignore_ascii_case(&target_lower));
+                        let matches_name = sess
+                            .handshake
+                            .as_ref()
+                            .is_some_and(|hs| hs.name.trim().eq_ignore_ascii_case(&target_lower));
+                        if matches_fp || matches_name {
+                            return Some(pick_cap(cap, ipad_cc));
+                        }
+                    }
+                }
+                None
+            } else {
+                let has_pip = subs.iter().any(|s| {
+                    s.target_screen.as_deref() == Some(tid.as_str())
+                        && (s.is_admin_pip || s.is_video_pip.load(Ordering::Acquire))
+                });
+                custom
+                    .get(tid)
+                    .map(|cap| pick_cap(cap, web_cc && !has_pip))
+            }
+        } else if let Some(ref cap) = *standalone {
+            let has_pip = subs.iter().any(|s| {
+                s.target_screen.is_none()
+                    && (s.is_admin_pip || s.is_video_pip.load(Ordering::Acquire))
+            });
+            Some(pick_cap(cap, web_cc && !has_pip))
+        } else {
+            let owner_id = self.web_follow_ipad_session_id.load(Ordering::Acquire);
+            if owner_id != 0 {
+                if let Some(cap) = sessions
+                    .values()
+                    .find(|s| s.id == owner_id)
+                    .and_then(|s| s.capture.as_ref())
+                {
+                    return Some(pick_cap(cap, ipad_cc));
+                }
+            }
+            sessions
+                .values()
+                .filter_map(|s| s.capture.as_ref())
+                .next()
+                .map(|cap| pick_cap(cap, ipad_cc))
+        }
+    }
+
     /// Resolve the active `(CaptureHandle, (pixel_w, pixel_h))` currently viewed by `viewer_id`.
     /// Follows canonical lock order: `standalone_web_capture` -> `custom_web_captures` -> `sessions` -> `web_subscribers`.
     fn resolve_web_viewer_capture(
@@ -1530,6 +1740,13 @@ impl SessionRegistry {
             self.stop_standalone_web_capture_if_no_viewers();
             self.sync_capture_pause_states();
             return Err(e);
+        }
+        // Re-sync `show_cursor` when `web_client_cursor` is active (e.g. if an Admin PiP attached
+        // to a capture with `web_client_cursor`, or if `web_client_cursor` toggled during blocking
+        // `start_capture()`). Exclude `sub_id` from waker notification so its initial `recv_timeout`
+        // never returns a spurious early `Timeout`.
+        if self.is_web_client_cursor() {
+            self.sync_web_captures_show_cursor_inner(true, Some(viewer_id));
         }
         self.stop_standalone_web_capture_if_no_viewers();
         self.sync_capture_pause_states();
@@ -1952,6 +2169,12 @@ impl SessionRegistry {
                             .iter()
                             .find(|v| v.id == vd_id)
                             .ok_or_else(|| anyhow!("虚拟屏 #{vd_id} 不存在或已销毁"))?;
+                        if !vd.active || vd.display_id == 0 {
+                            return Err(anyhow!(
+                                "虚拟屏「{}」当前未激活，请先在「独立虚拟屏」中激活",
+                                vd.name
+                            ));
+                        }
                         (vd.display_id, vd.width, vd.height, vd.name.clone())
                     };
                     (
@@ -2014,6 +2237,12 @@ impl SessionRegistry {
             "Starting on-demand Web capture for screen '{screen_id}' (mode={capture_mode:?}, display_id={display_id}, window_id={window_id}, {w}x{h} @ {fps}fps, {}Mbps)",
             vs.web_bitrate_mbps
         );
+        let initial_show_cursor = is_window_target_screen(Some(screen_id))
+            || !self.is_web_client_cursor()
+            || self.web_subscribers.lock().unwrap().iter().any(|s| {
+                s.target_screen.as_deref() == Some(screen_id)
+                    && (s.is_admin_pip || s.is_video_pip.load(Ordering::Acquire))
+            });
         let (mut cap_handle, frame_rx) = match self.backend.start_capture(&CaptureParams {
             mode: capture_mode,
             display_id,
@@ -2029,7 +2258,7 @@ impl SessionRegistry {
             start_paused: false,
             encoder: self.config.encoder.clone(),
             ffmpeg_path: self.ffmpeg_path(),
-            show_cursor: true,
+            show_cursor: initial_show_cursor,
             client_name,
             display_serial,
         }) {
@@ -2346,25 +2575,46 @@ impl SessionRegistry {
         let web_edge = Self::effective_web_max_pixel_edge(&vs);
         let fps = vs.web_fps.max(1);
         let watch_main = screen_mode == WebScreenMode::Main;
-        let capture_mode = if watch_main {
-            CaptureMode::Main
+        let (capture_mode, resolved_display_id, resolved_mirror_label) = if watch_main {
+            let mirror_sid = self.web_mirror_screen();
+            if !mirror_sid.is_empty() && mirror_sid != "main" {
+                if let Some(resolved) = super::window_routing::resolve_screen_target_from_parts(
+                    &mirror_sid,
+                    &self.backend,
+                    &self.sessions,
+                    &self.standalone_virtual_displays,
+                    &self.standalone_web_capture,
+                    &self.custom_web_captures,
+                ) {
+                    (CaptureMode::Mirror, resolved.display_id, resolved.label)
+                } else {
+                    (CaptureMode::Main, 0, "host main display".to_string())
+                }
+            } else {
+                (CaptureMode::Main, 0, "host main display".to_string())
+            }
         } else {
-            self.config.mode
+            (
+                self.config.mode,
+                self.config.display_id,
+                "standalone extended display".to_string(),
+            )
         };
         info!(
-            "Starting {} capture for Web viewer ({w}x{h} @ {fps}fps, {}Mbps, hidpi={}x, max_edge={web_edge}px, {:?})",
-            if watch_main {
-                "host main display"
-            } else {
-                "standalone extended display"
-            },
+            "Starting {} capture for Web viewer ({w}x{h} @ {fps}fps, {}Mbps, hidpi={}x, max_edge={web_edge}px, {:?}, display_id={resolved_display_id})",
+            resolved_mirror_label,
             vs.web_bitrate_mbps,
             eff_hidpi,
             capture_mode
         );
+        let initial_show_cursor = !self.is_web_client_cursor()
+            || self.web_subscribers.lock().unwrap().iter().any(|s| {
+                s.target_screen.is_none()
+                    && (s.is_admin_pip || s.is_video_pip.load(Ordering::Acquire))
+            });
         let (mut cap_handle, frame_rx) = match self.backend.start_capture(&CaptureParams {
             mode: capture_mode,
-            display_id: if watch_main { 0 } else { self.config.display_id },
+            display_id: resolved_display_id,
             window_id: 0,
             capture_rect: if watch_main {
                 None
@@ -2381,9 +2631,9 @@ impl SessionRegistry {
             start_paused: false,
             encoder: self.config.encoder.clone(),
             ffmpeg_path: self.ffmpeg_path(),
-            show_cursor: true,
+            show_cursor: initial_show_cursor,
             client_name: if watch_main {
-                "Web Main Display".to_string()
+                format!("Web Mirror ({resolved_mirror_label})")
             } else {
                 "Web Viewer".to_string()
             },
@@ -3049,6 +3299,7 @@ impl SessionRegistry {
                 is_admin,
                 is_preview_only,
                 is_admin_pip: effective_admin_pip,
+                is_video_pip: Arc::new(AtomicBool::new(false)),
                 target_screen: target_screen.clone(),
                 screen_epoch: screen_epoch.clone(),
                 connected_at: Instant::now(),
@@ -3084,6 +3335,13 @@ impl SessionRegistry {
             self.stop_standalone_web_capture_if_no_viewers();
             self.sync_capture_pause_states();
             return Err(e);
+        }
+        // Re-sync `show_cursor` when `web_client_cursor` is active (e.g. if an Admin PiP attached
+        // to a capture with `web_client_cursor`, or if `web_client_cursor` toggled during blocking
+        // `start_capture()`). Exclude `sub_id` from waker notification so its initial `recv_timeout`
+        // never returns a spurious early `Timeout`.
+        if self.is_web_client_cursor() {
+            self.sync_web_captures_show_cursor_inner(is_admin_pip, Some(sub_id));
         }
         // Auto-grant remote control when a pinned trusted Web device (`auto_web_control = true`)
         // connects and no other controller holds the lease (or it replaced its own stale session).

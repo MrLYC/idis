@@ -198,6 +198,15 @@ pub fn next_unique_png_path(dated_dir: &Path, stem: &str) -> PathBuf {
     }
 }
 
+/// Format a readable, lexicographically sortable, cross-platform-safe local timestamp:
+/// `YYYY-MM-DD_HH-MM-SS-mmm` (e.g. `2026-12-06_22-35-17-042`).
+pub fn format_screenshot_timestamp(parts: LocalDateTimeParts) -> String {
+    format!(
+        "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}-{:03}",
+        parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second, parts.millis
+    )
+}
+
 /// Build the dated screenshot directory (`<base_dir>/idis-YYYY-MM-DD`) and PNG file path.
 #[cfg(test)]
 pub fn build_screenshot_target_path(
@@ -206,10 +215,7 @@ pub fn build_screenshot_target_path(
     seq: u64,
 ) -> (PathBuf, PathBuf) {
     let dated_dir = dated_screenshot_dir(base_dir, parts);
-    let stem = format!(
-        "idis-{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}",
-        parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second, parts.millis
-    );
+    let stem = format!("idis-{}", format_screenshot_timestamp(parts));
     let filename = if seq == 0 {
         format!("{stem}.png")
     } else {
@@ -806,13 +812,13 @@ mod tests {
         assert_eq!(dir, PathBuf::from("/tmp/shots/idis-2026-11-28"));
         assert_eq!(
             file,
-            PathBuf::from("/tmp/shots/idis-2026-11-28/idis-20261128-003509-042.png")
+            PathBuf::from("/tmp/shots/idis-2026-11-28/idis-2026-11-28_00-35-09-042.png")
         );
 
         let (_dir2, file2) = build_screenshot_target_path(Path::new("/tmp/shots"), parts, 2);
         assert_eq!(
             file2,
-            PathBuf::from("/tmp/shots/idis-2026-11-28/idis-20261128-003509-042-2.png")
+            PathBuf::from("/tmp/shots/idis-2026-11-28/idis-2026-11-28_00-35-09-042-2.png")
         );
 
         // Verify local_date_time_now returns valid ranges.

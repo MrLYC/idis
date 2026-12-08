@@ -6,7 +6,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tracing::info;
+use tracing::{info, warn};
 
 pub const MAX_STANDALONE_VIRTUAL_DISPLAYS: usize = 4;
 
@@ -63,7 +63,7 @@ pub(super) fn resolve_screen_target_from_parts(
             .lock()
             .ok()?
             .iter()
-            .find(|v| v.id == vd_id)
+            .find(|v| v.id == vd_id && v.active && v.display_id != 0)
             .map(|v| (v.display_id, v.name.clone()))?;
         if display_id == 0 {
             return None;
@@ -202,9 +202,37 @@ pub(super) struct StandaloneVirtualDisplayEntry {
     pub name: String,
     pub width: u32,
     pub height: u32,
+    pub serial_num: u32,
     pub display_id: u32,
+    pub active: bool,
     pub created_at_unix: u64,
-    pub handle: Box<dyn StandaloneVirtualDisplayHandle>,
+    pub handle: Option<Box<dyn StandaloneVirtualDisplayHandle>>,
+}
+
+impl StandaloneVirtualDisplayEntry {
+    fn to_info(&self) -> StandaloneVirtualDisplayInfo {
+        StandaloneVirtualDisplayInfo {
+            id: self.id,
+            name: self.name.clone(),
+            width: self.width,
+            height: self.height,
+            serial_num: self.serial_num,
+            display_id: self.display_id,
+            active: self.active,
+            created_at_unix: self.created_at_unix,
+        }
+    }
+
+    fn to_config(&self) -> crate::user_config::VirtualDisplayConfig {
+        crate::user_config::VirtualDisplayConfig {
+            id: self.id,
+            name: self.name.clone(),
+            width: self.width,
+            height: self.height,
+            serial_num: self.serial_num,
+            active: self.active,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -213,7 +241,9 @@ pub struct StandaloneVirtualDisplayInfo {
     pub name: String,
     pub width: u32,
     pub height: u32,
+    pub serial_num: u32,
     pub display_id: u32,
+    pub active: bool,
     pub created_at_unix: u64,
 }
 
@@ -247,27 +277,106 @@ impl SessionRegistry {
             .lock()
             .unwrap()
             .iter()
-            .map(|e| StandaloneVirtualDisplayInfo {
-                id: e.id,
-                name: e.name.clone(),
-                width: e.width,
-                height: e.height,
-                display_id: e.display_id,
-                created_at_unix: e.created_at_unix,
-            })
+            .map(StandaloneVirtualDisplayEntry::to_info)
             .collect()
     }
 
-    pub fn has_standalone_virtual_displays(&self) -> bool {
-        !self.standalone_virtual_displays.lock().unwrap().is_empty()
+    pub(super) fn export_virtual_display_configs(
+        &self,
+    ) -> Vec<crate::user_config::VirtualDisplayConfig> {
+        self.standalone_virtual_displays
+            .lock()
+            .unwrap()
+            .iter()
+            .map(StandaloneVirtualDisplayEntry::to_config)
+            .collect()
     }
 
-    /// Create an ephemeral zero-encode standalone virtual display (destroyed on manual removal or process exit).
+    fn persist_virtual_displays(&self) {
+        let cfgs = self.export_virtual_display_configs();
+        self.persist_config_patch(|c| c.virtual_displays = cfgs);
+    }
+
+    /// Restore persisted standalone virtual displays on startup.
+    /// Entries with `active: true` are immediately re-mounted using their persisted `serial_num`
+    /// so macOS WindowServer preserves display arrangement & window positions across restarts.
+    pub(super) fn restore_virtual_displays_from_config(
+        &self,
+        saved: &[crate::user_config::VirtualDisplayConfig],
+    ) {
+        let _op = self.virtual_display_op_lock.lock().unwrap();
+        let now = unix_now_secs();
+        let can_activate = self.backend.supports_virtual_display() && !self.is_low_power();
+        let mut restored = Vec::with_capacity(saved.len().min(MAX_STANDALONE_VIRTUAL_DISPLAYS));
+        for cfg in saved.iter().take(MAX_STANDALONE_VIRTUAL_DISPLAYS) {
+            let (active, display_id, handle) = if cfg.active && can_activate {
+                match self.backend.create_standalone_virtual_display(
+                    &cfg.name,
+                    cfg.width,
+                    cfg.height,
+                    cfg.serial_num,
+                ) {
+                    Ok(h) => {
+                        let did = h.display_id();
+                        info!(
+                            "Restored active standalone virtual display #{} '{}' ({}x{}, serial={:#010x}, display_id={})",
+                            cfg.id, cfg.name, cfg.width, cfg.height, cfg.serial_num, did
+                        );
+                        (true, did, Some(h))
+                    }
+                    Err(e) => {
+                        warn!(
+                            "Failed to auto-activate persisted virtual display #{} '{}': {e:#}; keeping inactive",
+                            cfg.id, cfg.name
+                        );
+                        (false, 0, None)
+                    }
+                }
+            } else {
+                (false, 0, None)
+            };
+            restored.push(StandaloneVirtualDisplayEntry {
+                id: cfg.id,
+                name: cfg.name.clone(),
+                width: cfg.width,
+                height: cfg.height,
+                serial_num: cfg.serial_num,
+                display_id,
+                active,
+                created_at_unix: now,
+                handle,
+            });
+        }
+        *self.standalone_virtual_displays.lock().unwrap() = restored;
+    }
+
+    /// True if at least one standalone virtual display is currently active (OS display online).
+    pub fn has_standalone_virtual_displays(&self) -> bool {
+        self.standalone_virtual_displays
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.active && e.handle.is_some())
+    }
+
+    /// Create a standalone virtual display and activate it immediately (default).
     pub fn create_standalone_virtual_display(
         &self,
         raw_name: &str,
         width: u32,
         height: u32,
+    ) -> Result<StandaloneVirtualDisplayInfo> {
+        self.create_standalone_virtual_display_with_active(raw_name, width, height, true)
+    }
+
+    /// Create a standalone virtual display with a stable persisted EDID `serial_num`, optionally
+    /// activating it immediately (`activate = true`) or saving it in inactive standby (`activate = false`).
+    pub fn create_standalone_virtual_display_with_active(
+        &self,
+        raw_name: &str,
+        width: u32,
+        height: u32,
+        activate: bool,
     ) -> Result<StandaloneVirtualDisplayInfo> {
         if !self.backend.supports_virtual_display() {
             return Err(anyhow!("当前平台不支持创建独立虚拟屏（仅 macOS 支持）"));
@@ -277,32 +386,46 @@ impl SessionRegistry {
         } else {
             self.resolve_host_main_dimensions()
         };
-        let shutdown_epoch = {
+        let _op = self.virtual_display_op_lock.lock().unwrap();
+        let (shutdown_epoch, seq, serial_num) = {
             let list = self.standalone_virtual_displays.lock().unwrap();
             if list.len() >= MAX_STANDALONE_VIRTUAL_DISPLAYS {
                 return Err(anyhow!(
-                    "临时虚拟屏数量已达上限（最多 {MAX_STANDALONE_VIRTUAL_DISPLAYS} 块）"
+                    "独立虚拟屏数量已达上限（最多 {MAX_STANDALONE_VIRTUAL_DISPLAYS} 块）"
                 ));
             }
-            self.virtual_display_shutdown_epoch.load(Ordering::Acquire)
+            let seq = self.next_virtual_display_id.fetch_add(1, Ordering::AcqRel);
+            let mut serial_num = 0x4944_8000u32.wrapping_add((seq as u32) & 0x7FFF);
+            while serial_num == 0 || list.iter().any(|e| e.serial_num == serial_num) {
+                serial_num = 0x4944_8000u32
+                    .wrapping_add((serial_num.wrapping_sub(0x4944_8000u32).wrapping_add(1)) & 0x7FFF);
+            }
+            (
+                self.virtual_display_shutdown_epoch.load(Ordering::Acquire),
+                seq,
+                serial_num,
+            )
         };
-        let seq = self
-            .next_virtual_display_id
-            .fetch_add(1, Ordering::AcqRel);
         let name = sanitize_virtual_display_name(raw_name, seq);
-        let serial_num = 0x4944_8000u32.wrapping_add((seq as u32) & 0x7FFF);
 
-        let mut handle = self
-            .backend
-            .create_standalone_virtual_display(&name, w, h, serial_num)?;
-        let display_id = handle.display_id();
+        let (handle_opt, display_id, is_active) = if activate {
+            let h = self
+                .backend
+                .create_standalone_virtual_display(&name, w, h, serial_num)?;
+            let did = h.display_id();
+            (Some(h), did, true)
+        } else {
+            (None, 0, false)
+        };
         let created_at_unix = unix_now_secs();
         let info_out = StandaloneVirtualDisplayInfo {
             id: seq,
             name: name.clone(),
             width: w,
             height: h,
+            serial_num,
             display_id,
+            active: is_active,
             created_at_unix,
         };
         {
@@ -311,12 +434,14 @@ impl SessionRegistry {
                 self.virtual_display_shutdown_epoch.load(Ordering::Acquire) != shutdown_epoch;
             if epoch_changed || list.len() >= MAX_STANDALONE_VIRTUAL_DISPLAYS {
                 drop(list);
-                handle.stop();
-                drop(handle);
+                if let Some(mut h) = handle_opt {
+                    h.stop();
+                    drop(h);
+                }
                 return Err(anyhow!(if epoch_changed {
-                    "临时虚拟屏创建期间触发了全量关闭，已自动清理"
+                    "虚拟屏创建期间触发了全量关闭，已自动清理"
                 } else {
-                    "临时虚拟屏数量已达上限（最多 4 块）"
+                    "独立虚拟屏数量已达上限（最多 4 块）"
                 }));
             }
             list.push(StandaloneVirtualDisplayEntry {
@@ -324,18 +449,122 @@ impl SessionRegistry {
                 name: name.clone(),
                 width: w,
                 height: h,
+                serial_num,
                 display_id,
+                active: is_active,
                 created_at_unix,
-                handle,
+                handle: handle_opt,
             });
         }
-        info!("Created ephemeral standalone virtual display #{seq} '{name}' ({w}x{h}, display_id={display_id})");
+        self.persist_virtual_displays();
+        info!(
+            "Created standalone virtual display #{seq} '{name}' ({w}x{h}, serial={serial_num:#010x}, active={is_active}, display_id={display_id})"
+        );
         self.record_external_activity();
         self.notify_lifecycle_wakeup();
         Ok(info_out)
     }
 
-    /// Rename an existing ephemeral standalone virtual display's label in-place without
+    /// Activate or deactivate a saved standalone virtual display in-place while keeping its
+    /// stable `id`, `name`, dimensions, and EDID `serial_num` so macOS WindowServer restores
+    /// monitor arrangement and window positions automatically upon re-activation.
+    pub fn set_standalone_virtual_display_active(
+        &self,
+        id: u64,
+        active: bool,
+    ) -> Result<StandaloneVirtualDisplayInfo> {
+        if active && !self.backend.supports_virtual_display() {
+            return Err(anyhow!("当前平台不支持激活独立虚拟屏（仅 macOS 支持）"));
+        }
+        let _op = self.virtual_display_op_lock.lock().unwrap();
+        if active {
+            let (name, width, height, serial_num, shutdown_epoch) = {
+                let list = self.standalone_virtual_displays.lock().unwrap();
+                let Some(entry) = list.iter().find(|e| e.id == id) else {
+                    return Err(anyhow!("未找到对应的独立虚拟屏（ID #{id}）"));
+                };
+                if entry.active && entry.handle.is_some() {
+                    return Ok(entry.to_info());
+                }
+                (
+                    entry.name.clone(),
+                    entry.width,
+                    entry.height,
+                    entry.serial_num,
+                    self.virtual_display_shutdown_epoch.load(Ordering::Acquire),
+                )
+            };
+
+            let mut handle = self
+                .backend
+                .create_standalone_virtual_display(&name, width, height, serial_num)?;
+            let display_id = handle.display_id();
+            let updated = {
+                let mut list = self.standalone_virtual_displays.lock().unwrap();
+                let epoch_changed =
+                    self.virtual_display_shutdown_epoch.load(Ordering::Acquire) != shutdown_epoch;
+                if epoch_changed {
+                    drop(list);
+                    handle.stop();
+                    drop(handle);
+                    return Err(anyhow!("虚拟屏激活期间触发了全量关闭，已自动清理"));
+                }
+                let Some(entry) = list.iter_mut().find(|e| e.id == id) else {
+                    drop(list);
+                    handle.stop();
+                    drop(handle);
+                    return Err(anyhow!("未找到对应的独立虚拟屏（ID #{id}）"));
+                };
+                entry.display_id = display_id;
+                entry.active = true;
+                entry.handle = Some(handle);
+                entry.to_info()
+            };
+            self.persist_virtual_displays();
+            self.bump_screen_label_epoch();
+            self.notify_auto_screenshot_wake();
+            self.record_external_activity();
+            self.notify_lifecycle_wakeup();
+            info!(
+                "Activated standalone virtual display #{} '{}' ({}x{}, serial={:#010x}, display_id={})",
+                updated.id, updated.name, updated.width, updated.height, updated.serial_num, updated.display_id
+            );
+            Ok(updated)
+        } else {
+            let (updated, old_handle, old_display_id) = {
+                let mut list = self.standalone_virtual_displays.lock().unwrap();
+                let Some(entry) = list.iter_mut().find(|e| e.id == id) else {
+                    return Err(anyhow!("未找到对应的独立虚拟屏（ID #{id}）"));
+                };
+                if !entry.active && entry.handle.is_none() {
+                    return Ok(entry.to_info());
+                }
+                let prev_did = entry.display_id;
+                let prev_handle = entry.handle.take();
+                entry.active = false;
+                entry.display_id = 0;
+                (entry.to_info(), prev_handle, prev_did)
+            };
+            info!(
+                "Deactivating standalone virtual display #{} '{}' (display_id={}, preserving serial={:#010x})",
+                updated.id, updated.name, old_display_id, updated.serial_num
+            );
+            self.on_standalone_virtual_display_removed(id);
+            self.reset_ipad_sessions_targeting(&[format!("vd:{id}")]);
+            if let Some(mut h) = old_handle {
+                h.stop();
+                drop(h);
+            }
+            self.persist_virtual_displays();
+            self.bump_screen_label_epoch();
+            self.notify_auto_screenshot_wake();
+            self.record_external_activity();
+            self.notify_lifecycle_wakeup();
+            Ok(updated)
+        }
+    }
+
+    /// Rename an existing standalone virtual display's label in-place without
     /// destroying the underlying OS display or interrupting active viewers.
     pub fn rename_standalone_virtual_display(
         &self,
@@ -349,18 +578,12 @@ impl SessionRegistry {
         let updated = {
             let mut list = self.standalone_virtual_displays.lock().unwrap();
             let Some(entry) = list.iter_mut().find(|e| e.id == id) else {
-                return Err(anyhow!("未找到对应的临时虚拟屏（ID #{id}）"));
+                return Err(anyhow!("未找到对应的独立虚拟屏（ID #{id}）"));
             };
             entry.name = cleaned.clone();
-            StandaloneVirtualDisplayInfo {
-                id: entry.id,
-                name: entry.name.clone(),
-                width: entry.width,
-                height: entry.height,
-                display_id: entry.display_id,
-                created_at_unix: entry.created_at_unix,
-            }
+            entry.to_info()
         };
+        self.persist_virtual_displays();
         self.bump_screen_label_epoch();
         let target_key = format!("vd:{id}");
         let wakers: Vec<crate::platform::FrameWaker> = {
@@ -374,8 +597,8 @@ impl SessionRegistry {
             w.wake();
         }
         info!(
-            "Renamed ephemeral standalone virtual display #{} -> '{}' (display_id={})",
-            updated.id, updated.name, updated.display_id
+            "Renamed standalone virtual display #{} -> '{}' (active={}, display_id={})",
+            updated.id, updated.name, updated.active, updated.display_id
         );
         self.notify_auto_screenshot_wake();
         self.record_external_activity();
@@ -412,23 +635,28 @@ impl SessionRegistry {
         }
     }
 
-    /// Destroy an ephemeral standalone virtual display by its runtime ID.
+    /// Permanently destroy a standalone virtual display (and remove its persisted profile).
     pub fn remove_standalone_virtual_display(&self, id: u64) -> bool {
+        let _op = self.virtual_display_op_lock.lock().unwrap();
         let removed = {
             let mut list = self.standalone_virtual_displays.lock().unwrap();
             list.iter().position(|e| e.id == id).map(|pos| list.remove(pos))
         };
         if let Some(mut entry) = removed {
             info!(
-                "Destroying ephemeral standalone virtual display #{} '{}' (display_id={})",
-                entry.id, entry.name, entry.display_id
+                "Destroying standalone virtual display #{} '{}' (active={}, display_id={})",
+                entry.id, entry.name, entry.active, entry.display_id
             );
             // Tear down any on-demand Web viewer capture and reset any iPad session mirroring this
             // virtual display BEFORE destroying the underlying CGVirtualDisplay handle.
             self.on_standalone_virtual_display_removed(entry.id);
             self.reset_ipad_sessions_targeting(&[format!("vd:{}", entry.id)]);
-            entry.handle.stop();
+            if let Some(mut h) = entry.handle.take() {
+                h.stop();
+                drop(h);
+            }
             drop(entry);
+            self.persist_virtual_displays();
             self.notify_auto_screenshot_wake();
             self.record_external_activity();
             true
@@ -437,17 +665,28 @@ impl SessionRegistry {
         }
     }
 
-    /// Destroy all ephemeral standalone virtual displays cleanly during process shutdown.
+    /// Tear down all active OS standalone virtual display handles cleanly during process shutdown
+    /// without erasing their persisted YAML profiles so next startup can restore them.
     pub fn shutdown_all_virtual_displays(&self) {
-        let entries: Vec<StandaloneVirtualDisplayEntry> = {
+        let _op = self.virtual_display_op_lock.lock().unwrap();
+        let handles_to_stop: Vec<(u64, Box<dyn StandaloneVirtualDisplayHandle>)> = {
             let mut list = self.standalone_virtual_displays.lock().unwrap();
             self.virtual_display_shutdown_epoch
                 .fetch_add(1, Ordering::AcqRel);
-            std::mem::take(&mut *list)
+            let mut out = Vec::new();
+            for entry in list.iter_mut() {
+                entry.active = false;
+                entry.display_id = 0;
+                if let Some(h) = entry.handle.take() {
+                    out.push((entry.id, h));
+                }
+            }
+            out
         };
-        for mut entry in entries {
-            self.on_standalone_virtual_display_removed(entry.id);
-            entry.handle.stop();
+        for (vd_id, mut h) in handles_to_stop {
+            self.on_standalone_virtual_display_removed(vd_id);
+            h.stop();
+            drop(h);
         }
     }
 

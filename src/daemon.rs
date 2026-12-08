@@ -28,6 +28,10 @@ pub enum DaemonAction {
     /// Stop and remove the registered OS background service
     #[command(alias = "remove")]
     Uninstall(DaemonTargetArgs),
+    /// Start the registered OS background service
+    Start(DaemonTargetArgs),
+    /// Stop the running OS background service without uninstalling it
+    Stop(DaemonTargetArgs),
     /// Show registration and live runtime status of the background service
     Status(DaemonTargetArgs),
     /// Reload service definition and restart the background service
@@ -159,6 +163,119 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
+/// Resolved socket-activation listen target for `launchd` / `systemd`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDaemonSocketBind {
+    pub host: String,
+    pub port: u16,
+    /// Original network interface name when `host` was resolved to its IP (e.g. `utun4` -> `100.64.0.1`).
+    pub resolved_from_interface: Option<String>,
+}
+
+/// Returns `true` when `host` looks like a local OS network interface name (e.g. `utun4`, `en0`,
+/// `lo0`, `tailscale0`, `eth0`, `wg0`) rather than an IP literal or DNS hostname.
+pub fn is_likely_interface_name(host: &str) -> bool {
+    let trimmed = host.trim().trim_matches(|c| c == '[' || c == ']');
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed.parse::<std::net::IpAddr>().is_ok()
+        || trimmed.contains('.')
+        || trimmed.contains(':')
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "lo" {
+        return true;
+    }
+    const IFACE_PREFIXES: &[&str] = &[
+        "lo",
+        "en",
+        "eth",
+        "utun",
+        "tun",
+        "tap",
+        "wlan",
+        "wlp",
+        "wlo",
+        "enp",
+        "ens",
+        "eno",
+        "bridge",
+        "br",
+        "tailscale",
+        "wg",
+        "docker",
+        "veth",
+        "virbr",
+        "awdl",
+        "llw",
+        "anpi",
+        "ppp",
+        "ipsec",
+        "zt",
+        "feth",
+        "bond",
+        "vlan",
+        "wwan",
+    ];
+    IFACE_PREFIXES.iter().any(|prefix| {
+        lower.strip_prefix(prefix).is_some_and(|rest| {
+            !rest.is_empty()
+                && rest
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_digit() || *b == b'-')
+        })
+    })
+}
+
+fn resolve_socket_host_with<F>(
+    host: &str,
+    port: u16,
+    resolve_iface: F,
+) -> Result<ResolvedDaemonSocketBind>
+where
+    F: FnOnce(&str) -> Result<std::net::IpAddr>,
+{
+    let trimmed = host.trim().trim_matches(|c| c == '[' || c == ']');
+    if trimmed.parse::<std::net::IpAddr>().is_ok() || trimmed.eq_ignore_ascii_case("localhost") {
+        return Ok(ResolvedDaemonSocketBind {
+            host: trimmed.to_string(),
+            port,
+            resolved_from_interface: None,
+        });
+    }
+    if let Ok(ip) = resolve_iface(trimmed) {
+        return Ok(ResolvedDaemonSocketBind {
+            host: ip.to_string(),
+            port,
+            resolved_from_interface: Some(trimmed.to_string()),
+        });
+    }
+    if is_likely_interface_name(trimmed) {
+        anyhow::bail!(
+            "按需拉起模式 (Socket Activation) 的系统监听配置不支持直接填写网卡名 {trimmed:?}，\
+             且当前无法解析该网卡的 IP 地址（网卡可能未就绪或未连接）。\
+             请先确保 {trimmed} 在线后重试，或改用具体 IP 地址（如 --web-bind <IP>:{port}），\
+             或添加 --keep-alive 使用常驻模式"
+        );
+    }
+    Ok(ResolvedDaemonSocketBind {
+        host: trimmed.to_string(),
+        port,
+        resolved_from_interface: None,
+    })
+}
+
+/// Resolve the `--web-bind` host/port for OS socket activation (`launchd` `SockNodeName` /
+/// `systemd` `ListenStream`), converting local interface names (such as `utun4`, `en0`, `lo0`)
+/// into their current IP address while preserving the bind scope.
+pub fn resolve_daemon_socket_bind(args: &[String]) -> Result<ResolvedDaemonSocketBind> {
+    let (host, port) = extract_web_bind(args);
+    resolve_socket_host_with(&host, port, crate::netinfo::resolve_interface_ip)
+}
+
 /// Render a macOS `launchd` LaunchAgent XML plist.
 pub fn render_macos_plist(
     label: &str,
@@ -167,7 +284,27 @@ pub fn render_macos_plist(
     keep_alive: bool,
     log_dir: &Path,
 ) -> String {
-    let (host, port) = extract_web_bind(args);
+    let best_effort = if keep_alive {
+        None
+    } else {
+        resolve_daemon_socket_bind(args).ok()
+    };
+    render_macos_plist_with_bind(label, exe_path, args, keep_alive, log_dir, best_effort.as_ref())
+}
+
+/// Render a macOS `launchd` LaunchAgent XML plist using a pre-resolved socket activation bind.
+pub fn render_macos_plist_with_bind(
+    label: &str,
+    exe_path: &Path,
+    args: &[String],
+    keep_alive: bool,
+    log_dir: &Path,
+    resolved_bind: Option<&ResolvedDaemonSocketBind>,
+) -> String {
+    let (host, port) = match resolved_bind {
+        Some(b) => (b.host.clone(), b.port),
+        None => extract_web_bind(args),
+    };
     let sock_family = if host.contains(':') { "IPv6" } else { "IPv4" };
     let mut prog_args = String::new();
     prog_args.push_str(&format!(
@@ -257,6 +394,36 @@ pub fn render_linux_systemd_units(
     xauthority_env: Option<&str>,
     wayland_env: Option<&str>,
 ) -> (String, Option<String>) {
+    let best_effort = if keep_alive {
+        None
+    } else {
+        resolve_daemon_socket_bind(args).ok()
+    };
+    render_linux_systemd_units_with_bind(
+        unit_name,
+        exe_path,
+        args,
+        keep_alive,
+        display_env,
+        xauthority_env,
+        wayland_env,
+        best_effort.as_ref(),
+    )
+}
+
+/// Render Linux `systemd --user` `.service` and optional `.socket` unit contents using a
+/// pre-resolved socket activation bind.
+#[allow(clippy::too_many_arguments)]
+pub fn render_linux_systemd_units_with_bind(
+    unit_name: &str,
+    exe_path: &Path,
+    args: &[String],
+    keep_alive: bool,
+    display_env: Option<&str>,
+    xauthority_env: Option<&str>,
+    wayland_env: Option<&str>,
+    resolved_bind: Option<&ResolvedDaemonSocketBind>,
+) -> (String, Option<String>) {
     let mut exec_parts = Vec::with_capacity(1 + args.len());
     exec_parts.push(systemd_quote_arg(&exe_path.display().to_string()));
     for a in args {
@@ -301,7 +468,10 @@ pub fn render_linux_systemd_units(
         );
         (service, None)
     } else {
-        let (host, port) = extract_web_bind(args);
+        let (host, port) = match resolved_bind {
+            Some(b) => (b.host.clone(), b.port),
+            None => extract_web_bind(args),
+        };
         let listen = if host.contains(':') {
             format!("[{host}]:{port}")
         } else {
@@ -336,6 +506,7 @@ pub fn render_linux_systemd_units(
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn validate_label(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 96 {
@@ -354,6 +525,8 @@ pub fn run_daemon_command(daemon_args: DaemonArgs) -> Result<()> {
     match daemon_args.action {
         DaemonAction::Install(args) => run_install(args),
         DaemonAction::Uninstall(target) => run_uninstall(target),
+        DaemonAction::Start(target) => run_start(target),
+        DaemonAction::Stop(target) => run_stop(target),
         DaemonAction::Status(target) => run_status(target),
         DaemonAction::Reload(target) => run_reload(target),
         DaemonAction::Migrate(args) => run_migrate(args),
@@ -367,6 +540,8 @@ pub struct MigrationSummary {
     pub new_exe: String,
     pub removed_args: Vec<String>,
     pub kept_args: Vec<String>,
+    /// Set when an invalid interface name in socket activation config was repaired to its IP.
+    pub socket_bind_repaired: Option<(String, String)>,
 }
 
 const KNOWN_DEPRECATED_VALUE_FLAGS: &[&str] = &["--sentry-dsn", "--sentry-env", "--debug-log"];
@@ -495,11 +670,23 @@ fn extract_clap_unexpected_arg(err: &clap::Error) -> Option<String> {
 /// - Replaces `ProgramArguments[0]` with `new_exe`
 /// - Strips deprecated/unknown CLI flags from `ProgramArguments[1..]`
 /// - Ensures `EnvironmentVariables` includes `TERM=xterm-256color` & `PATH` (for headless Tailscale CLI)
+/// - Repairs `Sockets.web.SockNodeName` if it mistakenly contains a network interface name (e.g. `utun4`)
 /// - Preserves `Label`, `KeepAlive`, `RunAtLoad`, `Sockets`, and log paths.
 pub fn migrate_macos_plist_bytes(
     plist_bytes: &[u8],
     new_exe: &Path,
 ) -> Result<(String, MigrationSummary)> {
+    migrate_macos_plist_bytes_with(plist_bytes, new_exe, crate::netinfo::resolve_interface_ip)
+}
+
+fn migrate_macos_plist_bytes_with<F>(
+    plist_bytes: &[u8],
+    new_exe: &Path,
+    resolve_iface: F,
+) -> Result<(String, MigrationSummary)>
+where
+    F: FnOnce(&str) -> Result<std::net::IpAddr>,
+{
     let mut val = plist::Value::from_reader(std::io::Cursor::new(plist_bytes))
         .context("解析现有 LaunchAgent plist 失败")?;
     let dict = val
@@ -527,6 +714,46 @@ pub fn migrate_macos_plist_bytes(
         new_prog.push(plist::Value::String(a.clone()));
     }
     dict.insert("ProgramArguments".to_string(), plist::Value::Array(new_prog));
+
+    // Repair Sockets.web.SockNodeName if a previous version wrote a raw interface name (e.g. `utun4`),
+    // which launchd rejects with bind error = 3.
+    let mut socket_bind_repaired = None;
+    let default_port = extract_web_bind(&kept_args).1;
+    if let Some(web_sock) = dict
+        .get_mut("Sockets")
+        .and_then(|v| v.as_dictionary_mut())
+        .and_then(|s| s.get_mut("web"))
+        .and_then(|v| v.as_dictionary_mut())
+    {
+        if let Some(node_name) = web_sock
+            .get("SockNodeName")
+            .and_then(|v| v.as_string())
+            .map(str::to_string)
+        {
+            let sock_port = web_sock
+                .get("SockServiceName")
+                .and_then(|v| v.as_string())
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(default_port);
+            let resolved = resolve_socket_host_with(&node_name, sock_port, resolve_iface)?;
+            if let Some(old_iface) = resolved.resolved_from_interface {
+                let sock_family = if resolved.host.contains(':') {
+                    "IPv6"
+                } else {
+                    "IPv4"
+                };
+                web_sock.insert(
+                    "SockNodeName".to_string(),
+                    plist::Value::String(resolved.host.clone()),
+                );
+                web_sock.insert(
+                    "SockFamily".to_string(),
+                    plist::Value::String(sock_family.to_string()),
+                );
+                socket_bind_repaired = Some((old_iface, resolved.host));
+            }
+        }
+    }
 
     // Ensure EnvironmentVariables includes TERM (prevents Tailscale.app CLIError 3 under launchd)
     // and standard PATH entries without clobbering user-defined env vars.
@@ -568,6 +795,7 @@ pub fn migrate_macos_plist_bytes(
             new_exe: new_exe_str,
             removed_args,
             kept_args,
+            socket_bind_repaired,
         },
     ))
 }
@@ -616,6 +844,25 @@ pub fn migrate_linux_systemd_service(
     new_exe: &Path,
     has_socket: bool,
 ) -> Result<(String, Option<String>, MigrationSummary)> {
+    migrate_linux_systemd_service_with(
+        service_text,
+        unit_name,
+        new_exe,
+        has_socket,
+        crate::netinfo::resolve_interface_ip,
+    )
+}
+
+fn migrate_linux_systemd_service_with<F>(
+    service_text: &str,
+    unit_name: &str,
+    new_exe: &Path,
+    has_socket: bool,
+    resolve_iface: F,
+) -> Result<(String, Option<String>, MigrationSummary)>
+where
+    F: FnOnce(&str) -> Result<std::net::IpAddr>,
+{
     let mut exec_line: Option<String> = None;
     let mut display_env: Option<String> = None;
     let mut xauth_env: Option<String> = None;
@@ -645,7 +892,18 @@ pub fn migrate_linux_systemd_service(
     let old_exe = tokens[0].clone();
     let (kept_args, removed_args) = sanitize_migrated_cli_args(&tokens[1..]);
     let keep_alive = !has_socket || should_use_keep_alive(false, &kept_args);
-    let (svc, sock) = render_linux_systemd_units(
+    let (resolved_bind, socket_bind_repaired) = if keep_alive {
+        (None, None)
+    } else {
+        let (host, port) = extract_web_bind(&kept_args);
+        let resolved = resolve_socket_host_with(&host, port, resolve_iface)?;
+        let repaired = resolved
+            .resolved_from_interface
+            .clone()
+            .map(|iface| (iface, resolved.host.clone()));
+        (Some(resolved), repaired)
+    };
+    let (svc, sock) = render_linux_systemd_units_with_bind(
         unit_name,
         new_exe,
         &kept_args,
@@ -653,6 +911,7 @@ pub fn migrate_linux_systemd_service(
         display_env.as_deref(),
         xauth_env.as_deref(),
         wayland_env.as_deref(),
+        resolved_bind.as_ref(),
     );
     Ok((
         svc,
@@ -662,6 +921,7 @@ pub fn migrate_linux_systemd_service(
             new_exe: new_exe.display().to_string(),
             removed_args,
             kept_args,
+            socket_bind_repaired,
         },
     ))
 }
@@ -689,6 +949,9 @@ fn print_migration_summary(summary: &MigrationSummary, dry_run: bool) {
         println!("{prefix}废弃参数: 无");
     } else {
         println!("{prefix}已移除废弃参数: {}", summary.removed_args.join(" "));
+    }
+    if let Some((ref old_iface, ref new_ip)) = summary.socket_bind_repaired {
+        println!("{prefix}已修复 Socket 监听地址: {old_iface} -> {new_ip}");
     }
     println!("{prefix}保留参数: {}", summary.kept_args.join(" "));
 }
@@ -748,11 +1011,13 @@ fn linux_systemd_user_dir() -> Result<PathBuf> {
 
 fn run_install(args: DaemonInstallArgs) -> Result<()> {
     let exe = current_exe_resolved()?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let effective_args = if args.args.is_empty() {
         default_daemon_args(args.keep_alive)
     } else {
         args.args.clone()
     };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let keep_alive = should_use_keep_alive(args.keep_alive, &effective_args);
 
     #[cfg(target_os = "macos")]
@@ -760,7 +1025,29 @@ fn run_install(args: DaemonInstallArgs) -> Result<()> {
         let label = validate_label(args.label.as_deref().unwrap_or(DEFAULT_MACOS_LABEL))?;
         let plist_path = macos_plist_path(&label)?;
         let log_dir = macos_log_dir();
-        let xml = render_macos_plist(&label, &exe, &effective_args, keep_alive, &log_dir);
+        let resolved_bind = if keep_alive {
+            None
+        } else {
+            let b = resolve_daemon_socket_bind(&effective_args)?;
+            if let Some(ref iface) = b.resolved_from_interface {
+                println!(
+                    "提示: 按需拉起模式 (Socket Activation) 已将网卡 {iface:?} 解析为监听地址 {}:{}",
+                    b.host, b.port
+                );
+                println!(
+                    "      若该网卡为动态 VPN/Tailscale 接口且重启后可能晚于登录就绪或变更 IP，建议改用 `--keep-alive` 常驻模式"
+                );
+            }
+            Some(b)
+        };
+        let xml = render_macos_plist_with_bind(
+            &label,
+            &exe,
+            &effective_args,
+            keep_alive,
+            &log_dir,
+            resolved_bind.as_ref(),
+        );
         if args.dry_run {
             println!("# Target plist: {}\n{xml}", plist_path.display());
             return Ok(());
@@ -813,7 +1100,22 @@ fn run_install(args: DaemonInstallArgs) -> Result<()> {
         let display = std::env::var("DISPLAY").ok();
         let xauth = std::env::var("XAUTHORITY").ok();
         let wayland = std::env::var("WAYLAND_DISPLAY").ok();
-        let (svc_content, sock_content) = render_linux_systemd_units(
+        let resolved_bind = if keep_alive {
+            None
+        } else {
+            let b = resolve_daemon_socket_bind(&effective_args)?;
+            if let Some(ref iface) = b.resolved_from_interface {
+                println!(
+                    "提示: 按需拉起模式 (Socket Activation) 已将网卡 {iface:?} 解析为监听地址 {}:{}",
+                    b.host, b.port
+                );
+                println!(
+                    "      若该网卡为动态 VPN/Tailscale 接口且重启后可能晚于登录就绪或变更 IP，建议改用 `--keep-alive` 常驻模式"
+                );
+            }
+            Some(b)
+        };
+        let (svc_content, sock_content) = render_linux_systemd_units_with_bind(
             &unit,
             &exe,
             &effective_args,
@@ -821,6 +1123,7 @@ fn run_install(args: DaemonInstallArgs) -> Result<()> {
             display.as_deref(),
             xauth.as_deref(),
             wayland.as_deref(),
+            resolved_bind.as_ref(),
         );
         let svc_path = dir.join(format!("{unit}.service"));
         let sock_path = dir.join(format!("{unit}.socket"));
@@ -911,7 +1214,7 @@ fn run_install(args: DaemonInstallArgs) -> Result<()> {
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        let _ = (exe, effective_args, keep_alive);
+        let _ = (exe, args);
         anyhow::bail!("当前操作系统暂不支持 `idis daemon install`")
     }
 }
@@ -984,6 +1287,281 @@ fn run_uninstall(target: DaemonTargetArgs) -> Result<()> {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn sc_output_has_code(stdout: &str, stderr: &str, code: u32) -> bool {
+    let needle = code.to_string();
+    for text in [stdout, stderr] {
+        for token in text.split(|c: char| !c.is_ascii_digit()) {
+            if token == needle {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_launchctl_socket_errors(text: &str) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut in_sockets = false;
+    let mut brace_depth: i32 = 0;
+    let mut current_socket: Option<String> = None;
+
+    for raw in text.lines() {
+        let t = raw.trim();
+        if !in_sockets {
+            if t.starts_with("sockets =") && t.contains('{') {
+                in_sockets = true;
+                brace_depth = 1;
+            }
+            continue;
+        }
+        let opens = t.chars().filter(|&c| c == '{').count() as i32;
+        let closes = t.chars().filter(|&c| c == '}').count() as i32;
+        // At depth 1 inside `sockets = { ... }`, keys look like `"web" = (` or `web = {`.
+        if brace_depth == 1 {
+            if let Some((lhs, _)) = t.split_once('=') {
+                let name = lhs.trim().trim_matches('"');
+                if !name.is_empty() && name != "error" {
+                    current_socket = Some(name.to_string());
+                }
+            }
+        }
+        if let Some(rest) = t.strip_prefix("error =") {
+            let val = rest.trim().trim_end_matches(';').trim();
+            if !val.is_empty() && val != "0" {
+                let label = current_socket.as_deref().unwrap_or("socket");
+                errors.push(format!("{label}: error = {val}"));
+            }
+        }
+        brace_depth += opens - closes;
+        if brace_depth <= 0 {
+            break;
+        }
+    }
+    errors
+}
+
+fn run_start(target: DaemonTargetArgs) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let label = validate_label(target.label.as_deref().unwrap_or(DEFAULT_MACOS_LABEL))?;
+        let plist_path = macos_plist_path(&label)?;
+        if !plist_path.exists() {
+            anyhow::bail!(
+                "未找到 LaunchAgent 配置文件 {}，请先运行 `idis daemon install`",
+                plist_path.display()
+            );
+        }
+        let uid = macos_uid()?;
+        let domain = format!("gui/{uid}");
+        let domain_target = format!("gui/{uid}/{label}");
+        let loaded = Command::new("/bin/launchctl")
+            .args(["print", &domain_target])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !loaded {
+            let boot = Command::new("/bin/launchctl")
+                .args(["bootstrap", &domain, &plist_path.display().to_string()])
+                .output()
+                .context("执行 launchctl bootstrap 失败")?;
+            if !boot.status.success() {
+                anyhow::bail!(
+                    "加载 macOS LaunchAgent 失败: {}",
+                    String::from_utf8_lossy(&boot.stderr).trim()
+                );
+            }
+        }
+        let kick = Command::new("/bin/launchctl")
+            .args(["kickstart", &domain_target])
+            .output()
+            .context("执行 launchctl kickstart 失败")?;
+        if !kick.status.success() {
+            anyhow::bail!(
+                "启动 macOS LaunchAgent 失败: {}",
+                String::from_utf8_lossy(&kick.stderr).trim()
+            );
+        }
+        println!("已启动 macOS LaunchAgent「{label}」");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let unit = validate_label(target.label.as_deref().unwrap_or(DEFAULT_LINUX_UNIT))?;
+        let dir = linux_systemd_user_dir()?;
+        let svc_path = dir.join(format!("{unit}.service"));
+        if !svc_path.exists() {
+            anyhow::bail!(
+                "未找到 systemd 服务文件 {}，请先运行 `idis daemon install`",
+                svc_path.display()
+            );
+        }
+        let sock_path = dir.join(format!("{unit}.socket"));
+        if sock_path.exists() {
+            let sock_unit = format!("{unit}.socket");
+            let st = Command::new("systemctl")
+                .args(["--user", "start", &sock_unit])
+                .output()
+                .context("执行 systemctl --user start (.socket) 失败")?;
+            if !st.status.success() {
+                anyhow::bail!(
+                    "启动 Linux Socket 单元 {sock_unit} 失败: {}",
+                    String::from_utf8_lossy(&st.stderr).trim()
+                );
+            }
+        }
+        let svc_unit = format!("{unit}.service");
+        let st = Command::new("systemctl")
+            .args(["--user", "start", &svc_unit])
+            .output()
+            .context("执行 systemctl --user start 失败")?;
+        if !st.status.success() {
+            anyhow::bail!(
+                "启动 Linux 服务 {svc_unit} 失败: {}",
+                String::from_utf8_lossy(&st.stderr).trim()
+            );
+        }
+        println!("已启动 Linux systemd 用户服务「{unit}」");
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = target;
+        let out = Command::new("sc.exe")
+            .args(["start", DEFAULT_WINDOWS_SERVICE])
+            .output()
+            .context("执行 sc.exe start idis 失败")?;
+        if !out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if sc_output_has_code(&stdout, &stderr, 1056) {
+                println!("Windows 服务「{DEFAULT_WINDOWS_SERVICE}」已在运行中");
+                return Ok(());
+            }
+            let detail = if !stderr.trim().is_empty() {
+                stderr.trim().to_string()
+            } else {
+                stdout.trim().to_string()
+            };
+            anyhow::bail!("启动 Windows 服务失败（可能需要管理员权限）: {detail}");
+        }
+        println!("已启动 Windows 服务「{DEFAULT_WINDOWS_SERVICE}」");
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = target;
+        anyhow::bail!("当前操作系统暂不支持 `idis daemon start`")
+    }
+}
+
+fn run_stop(target: DaemonTargetArgs) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let label = validate_label(target.label.as_deref().unwrap_or(DEFAULT_MACOS_LABEL))?;
+        let plist_path = macos_plist_path(&label)?;
+        let uid = macos_uid()?;
+        let domain_target = format!("gui/{uid}/{label}");
+        let loaded = Command::new("/bin/launchctl")
+            .args(["print", &domain_target])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !loaded {
+            if !plist_path.exists() {
+                anyhow::bail!(
+                    "未找到 LaunchAgent 配置文件 {}，请先运行 `idis daemon install`",
+                    plist_path.display()
+                );
+            }
+            println!("macOS LaunchAgent「{label}」当前未运行（已处于停止状态）");
+            return Ok(());
+        }
+        let out = Command::new("/bin/launchctl")
+            .args(["bootout", &domain_target])
+            .output()
+            .context("执行 launchctl bootout 失败")?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            anyhow::bail!("停止 macOS LaunchAgent 失败: {}", stderr.trim());
+        }
+        println!(
+            "已停止 macOS LaunchAgent「{label}」（配置已保留，可使用 `idis daemon start` 重新启动）"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let unit = validate_label(target.label.as_deref().unwrap_or(DEFAULT_LINUX_UNIT))?;
+        let dir = linux_systemd_user_dir()?;
+        let svc_path = dir.join(format!("{unit}.service"));
+        if !svc_path.exists() {
+            anyhow::bail!(
+                "未找到 systemd 服务文件 {}，请先运行 `idis daemon install`",
+                svc_path.display()
+            );
+        }
+        let sock_path = dir.join(format!("{unit}.socket"));
+        let mut units = Vec::new();
+        if sock_path.exists() {
+            units.push(format!("{unit}.socket"));
+        }
+        units.push(format!("{unit}.service"));
+        let out = Command::new("systemctl")
+            .arg("--user")
+            .arg("stop")
+            .args(&units)
+            .output()
+            .context("执行 systemctl --user stop 失败")?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "停止 Linux 服务「{unit}」失败: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        println!(
+            "已停止 Linux systemd 用户服务「{unit}」（配置已保留，可使用 `idis daemon start` 重新启动）"
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = target;
+        let out = Command::new("sc.exe")
+            .args(["stop", DEFAULT_WINDOWS_SERVICE])
+            .output()
+            .context("执行 sc.exe stop idis 失败")?;
+        if !out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if sc_output_has_code(&stdout, &stderr, 1062) {
+                println!("Windows 服务「{DEFAULT_WINDOWS_SERVICE}」当前未运行");
+                return Ok(());
+            }
+            let detail = if !stderr.trim().is_empty() {
+                stderr.trim().to_string()
+            } else {
+                stdout.trim().to_string()
+            };
+            anyhow::bail!("停止 Windows 服务失败（可能需要管理员权限）: {detail}");
+        }
+        println!("已停止 Windows 服务「{DEFAULT_WINDOWS_SERVICE}」");
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        let _ = target;
+        anyhow::bail!("当前操作系统暂不支持 `idis daemon stop`")
+    }
+}
+
 fn run_status(target: DaemonTargetArgs) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
@@ -1025,6 +1603,13 @@ fn run_status(target: DaemonTargetArgs) -> Result<()> {
         }
         if let Some(prog) = path_line {
             println!("执行程序: {prog}");
+        }
+        let sock_errors = parse_launchctl_socket_errors(&text);
+        if !sock_errors.is_empty() {
+            println!(
+                "Socket 监听: 异常 ({}) — 按需唤醒已失效，请运行 `idis daemon migrate` 自动修复，或改用 `idis daemon install --keep-alive`",
+                sock_errors.join(", ")
+            );
         }
         Ok(())
     }
@@ -1239,7 +1824,7 @@ pub fn default_daemon_label() -> &'static str {
 /// `systemctl --user restart`), the helper survives and finishes bootstrapping/starting the
 /// updated service cleanly.
 pub fn spawn_detached_daemon_subcommand(exe: &Path, subcommand: &str) -> Result<()> {
-    if !matches!(subcommand, "reload" | "migrate") {
+    if !matches!(subcommand, "reload" | "migrate" | "start" | "stop") {
         anyhow::bail!("不支持的后台服务操作: {subcommand}");
     }
     let mut cmd = Command::new(exe);
@@ -1434,6 +2019,7 @@ fn run_migrate(args: DaemonMigrateArgs) -> Result<()> {
             new_exe: new_exe.display().to_string(),
             removed_args,
             kept_args: kept_args.clone(),
+            socket_bind_repaired: None,
         };
         print_migration_summary(&summary, args.dry_run);
         let default_cfg = crate::user_config::default_config_path().map(|p| p.display().to_string());
@@ -1621,5 +2207,218 @@ ExecStart=\"/opt/old/idis\" --web --sentry-env prod --web-bind 127.0.0.1:9000\n"
         let toks = split_command_line(&parsed);
         assert_eq!(toks[0], r"C:\Program Files\idis\idis.exe");
         assert_eq!(toks[1], "--windows-service");
+    }
+
+    #[test]
+    fn interface_name_detection_and_socket_bind_resolution() {
+        for iface in ["utun4", "en0", "lo", "lo0", "tailscale0", "wg0", "enp3s0", "br-a1b2"] {
+            assert!(is_likely_interface_name(iface), "{iface} should be detected as interface name");
+        }
+        for non_iface in ["127.0.0.1", "0.0.0.0", "::1", "localhost", "my-host.local", "enterprise", ""] {
+            assert!(
+                !is_likely_interface_name(non_iface),
+                "{non_iface} must not be detected as interface name"
+            );
+        }
+
+        // IP and localhost pass through untouched without calling resolver.
+        let ip_res = resolve_socket_host_with("127.0.0.1", 8787, |_| unreachable!()).unwrap();
+        assert_eq!(ip_res.host, "127.0.0.1");
+        assert_eq!(ip_res.resolved_from_interface, None);
+
+        let lh_res = resolve_socket_host_with("localhost", 8787, |_| unreachable!()).unwrap();
+        assert_eq!(lh_res.host, "localhost");
+        assert_eq!(lh_res.resolved_from_interface, None);
+
+        // Mocked utun4 resolves to IPv4 for launchd/systemd while keeping CLI args intact.
+        let resolved_v4 =
+            resolve_socket_host_with("utun4", 8787, |_| Ok("100.64.0.1".parse().unwrap())).unwrap();
+        assert_eq!(resolved_v4.host, "100.64.0.1");
+        assert_eq!(resolved_v4.resolved_from_interface.as_deref(), Some("utun4"));
+
+        let args = vec![
+            "--web".to_string(),
+            "--web-bind".to_string(),
+            "utun4:8787".to_string(),
+        ];
+        let plist = render_macos_plist_with_bind(
+            "com.idis.agent",
+            Path::new("/usr/local/bin/idis"),
+            &args,
+            false,
+            Path::new("/tmp"),
+            Some(&resolved_v4),
+        );
+        assert!(plist.contains("<key>SockNodeName</key>\n      <string>100.64.0.1</string>"));
+        assert!(plist.contains("<key>SockFamily</key>\n      <string>IPv4</string>"));
+        assert!(plist.contains("<string>utun4:8787</string>"));
+
+        let (_svc, sock) = render_linux_systemd_units_with_bind(
+            "idis",
+            Path::new("/usr/local/bin/idis"),
+            &args,
+            false,
+            None,
+            None,
+            None,
+            Some(&resolved_v4),
+        );
+        assert!(sock.unwrap().contains("ListenStream=100.64.0.1:8787"));
+
+        // IPv6 interface resolution sets SockFamily=IPv6 and brackets ListenStream.
+        let resolved_v6 =
+            resolve_socket_host_with("utun4", 8787, |_| Ok("fd00::1".parse().unwrap())).unwrap();
+        let plist_v6 = render_macos_plist_with_bind(
+            "com.idis.agent",
+            Path::new("/usr/local/bin/idis"),
+            &args,
+            false,
+            Path::new("/tmp"),
+            Some(&resolved_v6),
+        );
+        assert!(plist_v6.contains("<key>SockNodeName</key>\n      <string>fd00::1</string>"));
+        assert!(plist_v6.contains("<key>SockFamily</key>\n      <string>IPv6</string>"));
+        let (_svc6, sock6) = render_linux_systemd_units_with_bind(
+            "idis",
+            Path::new("/usr/local/bin/idis"),
+            &args,
+            false,
+            None,
+            None,
+            None,
+            Some(&resolved_v6),
+        );
+        assert!(sock6.unwrap().contains("ListenStream=[fd00::1]:8787"));
+
+        // Unresolvable interface name fails with actionable guidance instead of writing broken plist.
+        let err = resolve_socket_host_with("utun9", 8787, |_| anyhow::bail!("no such interface"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("utun9") && err.contains("--keep-alive"));
+    }
+
+    #[test]
+    fn migrate_repairs_interface_name_in_macos_plist_and_linux_socket() {
+        let broken_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.idis.agent</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/old/path/idis</string>
+    <string>--web</string>
+    <string>--web-bind</string>
+    <string>utun4:8787</string>
+  </array>
+  <key>Sockets</key>
+  <dict>
+    <key>web</key>
+    <dict>
+      <key>SockNodeName</key>
+      <string>utun4</string>
+      <key>SockServiceName</key>
+      <string>8787</string>
+      <key>SockType</key>
+      <string>stream</string>
+      <key>SockFamily</key>
+      <string>IPv4</string>
+    </dict>
+  </dict>
+  <key>RunAtLoad</key>
+  <false/>
+  <key>KeepAlive</key>
+  <false/>
+</dict>
+</plist>"#;
+
+        let (xml, summary) = migrate_macos_plist_bytes_with(
+            broken_plist.as_bytes(),
+            Path::new("/new/path/idis"),
+            |iface| {
+                assert_eq!(iface, "utun4");
+                Ok("100.64.0.1".parse().unwrap())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            summary.socket_bind_repaired,
+            Some(("utun4".to_string(), "100.64.0.1".to_string()))
+        );
+        assert!(xml.contains("<string>100.64.0.1</string>"));
+        assert!(!xml.contains("<key>SockNodeName</key>\n\t\t\t<string>utun4</string>"));
+        assert!(xml.contains("<string>utun4:8787</string>"));
+
+        let offline_err = migrate_macos_plist_bytes_with(
+            broken_plist.as_bytes(),
+            Path::new("/new/path/idis"),
+            |_| anyhow::bail!("down"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(offline_err.contains("utun4"));
+
+        let old_svc = "\
+[Unit]\n\
+Description=idis\n\
+[Service]\n\
+ExecStart=\"/opt/old/idis\" --web --web-bind tailscale0:8787\n";
+        let (_svc, sock, lsum) = migrate_linux_systemd_service_with(
+            old_svc,
+            "idis",
+            Path::new("/opt/new/idis"),
+            true,
+            |iface| {
+                assert_eq!(iface, "tailscale0");
+                Ok("100.64.0.2".parse().unwrap())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            lsum.socket_bind_repaired,
+            Some(("tailscale0".to_string(), "100.64.0.2".to_string()))
+        );
+        assert!(sock.unwrap().contains("ListenStream=100.64.0.2:8787"));
+    }
+
+    #[test]
+    fn parse_launchctl_socket_errors_and_sc_codes_work() {
+        let broken_print = r#"
+gui/501/com.idis.agent = {
+    state = not running
+    sockets = {
+        "web" = (
+            {
+                active = 0
+                error = 3
+            }
+        )
+    }
+}
+"#;
+        assert_eq!(
+            parse_launchctl_socket_errors(broken_print),
+            vec!["web: error = 3".to_string()]
+        );
+
+        let healthy_print = r#"
+gui/501/com.idis.agent = {
+    state = running
+    sockets = {
+        "web" = (
+            {
+                active = 1
+                error = 0
+            }
+        )
+    }
+}
+"#;
+        assert!(parse_launchctl_socket_errors(healthy_print).is_empty());
+
+        assert!(sc_output_has_code("[SC] StartService FAILED 1056:\nAn instance is running.", "", 1056));
+        assert!(sc_output_has_code("", "[SC] ControlService FAILED 1062:", 1062));
+        assert!(!sc_output_has_code("[SC] StartService FAILED 10560:", "", 1056));
     }
 }

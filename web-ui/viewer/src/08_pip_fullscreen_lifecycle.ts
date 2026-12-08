@@ -1,0 +1,474 @@
+let viewerWakeLock = null;
+async function requestViewerWakeLock() {
+  try {
+    if (document.hidden || !navigator.wakeLock || typeof navigator.wakeLock.request !== 'function') return;
+    if (viewerWakeLock && !viewerWakeLock.released) return;
+    viewerWakeLock = await navigator.wakeLock.request('screen');
+    viewerWakeLock.addEventListener('release', () => { viewerWakeLock = null; });
+  } catch (_) {
+    viewerWakeLock = null;
+  }
+}
+function releaseViewerWakeLock() {
+  try {
+    if (viewerWakeLock) {
+      const s = viewerWakeLock;
+      viewerWakeLock = null;
+      s.release().catch(() => {});
+    }
+  } catch (_) {}
+}
+
+function updateVideoPipButtons(active) {
+  const label = active ? '退出画中画' : '画中画';
+  for (const id of ['btnVideoPip', 'fsBtnVideoPip']) {
+    const el = document.getElementById(id) as HTMLButtonElement | null;
+    if (!el) continue;
+    if (isDocPipFrame) {
+      el.style.display = 'none';
+      el.disabled = true;
+      continue;
+    }
+    el.textContent = label;
+    el.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }
+}
+
+async function toggleVideoPip() {
+  if (isDocPipFrame) {
+    showToast('当前已在独立置顶预览窗中，无需再嵌套画中画', 'info');
+    return;
+  }
+  const video = document.getElementById('screenVideo') as HTMLVideoElement | null;
+  if (!video) return;
+  try {
+    // Check BOTH standard and WebKit PiP states BEFORE entering, so Safari never gets stuck
+    // trying to re-enter PiP when `webkitPresentationMode === 'picture-in-picture'`.
+    if (document.pictureInPictureElement || video.webkitPresentationMode === 'picture-in-picture') {
+      let exitErr = '';
+      if (document.pictureInPictureElement && typeof document.exitPictureInPicture === 'function') {
+        let timedOut = false;
+        try {
+          await Promise.race([
+            document.exitPictureInPicture(),
+            new Promise<void>((resolve) => setTimeout(() => { timedOut = true; resolve(); }, 800)),
+          ]);
+          if (timedOut && document.pictureInPictureElement) {
+            exitErr = 'exitPictureInPicture_timeout';
+          }
+        } catch (err) {
+          exitErr = String(err && err.message || err || 'exit_error');
+        }
+      }
+      if (video.webkitPresentationMode === 'picture-in-picture' && typeof video.webkitSetPresentationMode === 'function') {
+        try {
+          video.webkitSetPresentationMode('inline');
+        } catch (err) {
+          exitErr = exitErr || String(err && err.message || err || 'webkit_exit_error');
+        }
+      }
+      if (exitErr || isVideoPipActive()) {
+        reportViewerFault('pip_close_failed', { reason: (exitErr || 'pip_still_active').slice(0, 100) });
+      }
+      updateVideoPipButtons(false);
+      syncViewerVisibilityState();
+      return;
+    }
+    if (video.readyState < 2 || !video.videoWidth) {
+      showToast('画面尚未就绪，请等待首帧显示后再打开画中画', 'warn');
+      return;
+    }
+    if (typeof video.requestPictureInPicture === 'function' && document.pictureInPictureEnabled !== false) {
+      if (video.paused && !pipUserPaused) video.play().catch(() => {});
+      await video.requestPictureInPicture();
+      updateVideoPipButtons(true);
+      syncViewerVisibilityState();
+      return;
+    }
+    if (typeof video.webkitSupportsPresentationMode === 'function' && video.webkitSupportsPresentationMode('picture-in-picture')) {
+      if (video.paused && !pipUserPaused) video.play().catch(() => {});
+      video.webkitSetPresentationMode('picture-in-picture');
+      updateVideoPipButtons(true);
+      syncViewerVisibilityState();
+      return;
+    }
+    showToast('当前浏览器暂不支持视频画中画，请等待画面加载完成或使用 Chrome / Edge / Safari', 'warn');
+  } catch (e) {
+    reportViewerFault('pip_error', { msg: String(e && e.message || e).slice(0, 100) });
+    showToast('打开画中画失败（请先等待画面出现后再试）', 'warn');
+  }
+}
+
+(() => {
+  updateVideoPipButtons(false);
+  const video = document.getElementById('screenVideo') as HTMLVideoElement | null;
+  if (video && video.addEventListener) {
+    video.addEventListener('enterpictureinpicture', () => {
+      updateVideoPipButtons(true);
+      sendWsJson({ type: 'viewer_pip', active: true });
+      pendingSeekAfterReset = true;
+      trimAndChaseLive(video);
+      requestStreamIdr();
+      syncViewerVisibilityState();
+      setTimeout(() => {
+        if (isVideoPipActive() && !pipUserPaused && (video.readyState < 2 || !video.videoWidth)) {
+          reportViewerFault('pip_black_frame', { rs: video.readyState, w: video.videoWidth });
+          requestStreamIdr();
+        }
+      }, 2000);
+    });
+    video.addEventListener('leavepictureinpicture', () => {
+      pipUserPaused = false;
+      if (pipPausedSent && !isViewerHidden()) {
+        pipPausedSent = false;
+        mseAwaitingIdr = true;
+        sendWsJson({ type: 'viewer_visibility', visible: true });
+        requestStreamIdr();
+      }
+      updateVideoPipButtons(false);
+      sendWsJson({ type: 'viewer_pip', active: false });
+      syncViewerVisibilityState();
+    });
+    video.addEventListener('webkitpresentationmodechanged', () => {
+      const active = video.webkitPresentationMode === 'picture-in-picture';
+      sendWsJson({ type: 'viewer_pip', active });
+      if (active) {
+        pendingSeekAfterReset = true;
+        trimAndChaseLive(video);
+        requestStreamIdr();
+      } else {
+        pipUserPaused = false;
+        if (pipPausedSent && !isViewerHidden()) {
+          pipPausedSent = false;
+          mseAwaitingIdr = true;
+          sendWsJson({ type: 'viewer_visibility', visible: true });
+          requestStreamIdr();
+        }
+      }
+      updateVideoPipButtons(active);
+      syncViewerVisibilityState();
+    });
+    video.addEventListener('pause', () => {
+      if (!isVideoPipActive() || !ws || ws.readyState !== WebSocket.OPEN) return;
+      pipUserPaused = true;
+      if (p2pChildren.size === 0) {
+        pipPausedSent = true;
+        sendWsJson({ type: 'viewer_visibility', visible: false });
+      }
+    });
+    video.addEventListener('play', () => {
+      if (!pipUserPaused) return;
+      pipUserPaused = false;
+      if (pipPausedSent) {
+        pipPausedSent = false;
+        if (!isViewerHidden() && !tabVisibilitySentHidden) {
+          mseAwaitingIdr = true;
+          sendWsJson({ type: 'viewer_visibility', visible: true });
+          requestStreamIdr();
+        }
+      }
+    });
+  }
+  if (document.body.classList.contains('popup-mode')) {
+    updateFullscreenButton();
+    wakeFsHud(true);
+  }
+})();
+
+function enterPageFullscreen() {
+  debugTrace('fullscreen_enter', {});
+  document.body.classList.add('page-fullscreen');
+  updateFullscreenButton();
+  wakeFsHud(true);
+  syncFsHudCustomPosition();
+  setTimeout(() => { applyViewTransform(); syncFsHudCustomPosition(); }, 60);
+  const root = document.documentElement;
+  if (root.requestFullscreen) {
+    root.requestFullscreen().catch(() => {});
+  } else if (root.webkitRequestFullscreen) {
+    try { root.webkitRequestFullscreen(); } catch (_) {}
+  }
+}
+
+function exitPageFullscreen() {
+  document.body.classList.remove('page-fullscreen');
+  if (fsHudTimer) { clearTimeout(fsHudTimer); fsHudTimer = null; }
+  const hud = document.getElementById('fsHud');
+  if (hud) {
+    hud.classList.remove('idle');
+    hud.classList.remove('hud-dragging');
+    clearFsHudInlinePosition(hud);
+  }
+  fsHudDragState = null;
+  updateFullscreenButton();
+  if (document.body.classList.contains('popup-mode')) wakeFsHud(true);
+  setTimeout(applyViewTransform, 60);
+  if (document.fullscreenElement && document.exitFullscreen) {
+    document.exitFullscreen().catch(() => {});
+  } else if (document.webkitFullscreenElement && document.webkitExitFullscreen) {
+    try { document.webkitExitFullscreen(); } catch (_) {}
+  }
+}
+
+function togglePageFullscreen() {
+  if (isPageFullscreen()) {
+    exitPageFullscreen();
+  } else {
+    enterPageFullscreen();
+  }
+}
+
+let lastEscapeKeyAt = 0;
+
+function onNativeFullscreenChange() {
+  const nativeFs = !!(document.fullscreenElement || document.webkitFullscreenElement);
+  if (!nativeFs && document.body.classList.contains('page-fullscreen')) {
+    // On mobile browsers (Android Chrome / Safari / iPadOS), dragging the soft keyboard dock
+    // or focusing its input often forces the browser to drop native Fullscreen API. Keep CSS
+    // page-fullscreen intact while the soft keyboard dock is open or was just interacted with,
+    // UNLESS the user explicitly pressed Escape to exit fullscreen.
+    const explicitEscExit = (Date.now() - lastEscapeKeyAt) < 800;
+    const preserveMobileFs = !explicitEscExit && (
+      mobileKeyboardOpen
+      || mobileKbdDragState !== null
+      || (Date.now() - lastMobileKbdInteractAt < 1800)
+    );
+    if (!preserveMobileFs) {
+      document.body.classList.remove('page-fullscreen');
+      if (fsHudTimer) { clearTimeout(fsHudTimer); fsHudTimer = null; }
+      const hud = document.getElementById('fsHud');
+      if (hud) {
+        hud.classList.remove('idle');
+        hud.classList.remove('hud-dragging');
+        clearFsHudInlinePosition(hud);
+      }
+      fsHudDragState = null;
+    } else {
+      positionMobileKeyboardDock();
+    }
+  } else if (nativeFs && currentTab === 'view' && authStatus.viewer_logged_in) {
+    document.body.classList.add('page-fullscreen');
+    wakeFsHud(true);
+  }
+  updateFullscreenButton();
+  setTimeout(applyViewTransform, 60);
+}
+
+document.addEventListener('fullscreenchange', onNativeFullscreenChange);
+document.addEventListener('webkitfullscreenchange', onNativeFullscreenChange);
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    lastEscapeKeyAt = Date.now();
+  }
+  if (currentTab !== 'view' || !authStatus.viewer_logged_in) return;
+  const stageEl = document.getElementById('secViewStage');
+  if (stageEl && stageEl.classList.contains('hidden')) return;
+  const tgt = e.target as HTMLElement | null;
+  const tag = (tgt && tgt.tagName || '').toLowerCase();
+  if (controlHotkeyRecording) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === 'Shift' || e.key === 'Control' || e.key === 'Alt' || e.key === 'Meta' || e.key === 'CapsLock') return;
+    if (e.key === 'Escape') {
+      controlHotkeyRecording = false;
+      updateControlHotkeyPopoverUi();
+      return;
+    }
+    const isFn = /^F([1-9]|1[0-2])$/i.test(e.code || e.key || '');
+    const hasNonShiftMod = !!(e.ctrlKey || e.altKey || e.metaKey);
+    if (!isFn && !hasNonShiftMod) {
+      const hint = document.getElementById('controlHotkeyHint');
+      if (hint) hint.textContent = '请搭配 Ctrl / Alt / Cmd 修饰键，或直接按 F1–F12，避免与远程打字冲突。';
+      return;
+    }
+    const nextHk = {
+      ctrl: !!e.ctrlKey,
+      shift: !!e.shiftKey,
+      alt: !!e.altKey,
+      meta: !!e.metaKey,
+      code: e.code || '',
+      key: e.key || e.code || '',
+    };
+    setControlToggleHotkey(nextHk, `切控快捷键已更新为 ${formatControlHotkey(nextHk)}`);
+    return;
+  }
+  if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+    if (e.key === 'Escape' && tgt && tgt.id === 'mobileKbdInput' && isPageFullscreen() && !isRemoteControlActive()) {
+      e.preventDefault();
+      closeMobileKeyboard();
+      exitPageFullscreen();
+    }
+    return;
+  }
+  if ((remoteControlGranted || canSelfToggleControl) && matchesControlToggleHotkey(e)) {
+    e.preventDefault();
+    e.stopPropagation();
+    const wasActive = isRemoteControlActive();
+    toggleRemoteControlActive();
+    const label = formatControlHotkey(controlToggleHotkey);
+    showToast(
+      wasActive
+        ? `已切回缩放浏览模式（按 ${label} 切回远程控屏）`
+        : `正在切换至远程控屏模式（按 ${label} 切回缩放浏览）`,
+      'info'
+    );
+    return;
+  }
+  if (isRemoteControlActive()) {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Shift' || e.key === 'Control' || e.key === 'Alt' || e.key === 'Meta' || e.key === 'CapsLock') return;
+    const specialCode = mapBrowserSpecialKeyCode(e.key);
+    const mods = (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+    const hasNonShiftMod = !!(e.ctrlKey || e.altKey || e.metaKey);
+    if (specialCode !== null) {
+      e.preventDefault();
+      if (mods) {
+        sendWsJson({ type: 'input', kind: 'key_mod', key_code: specialCode, modifiers: mods });
+      } else {
+        sendWsJson({ type: 'input', kind: 'key_special', key_code: specialCode });
+      }
+      return;
+    }
+    if (hasNonShiftMod && e.key && e.key.length === 1) {
+      e.preventDefault();
+      sendWsJson({ type: 'input', kind: 'key_mod', ch: e.key.charCodeAt(0), modifiers: mods });
+      return;
+    }
+    if (!hasNonShiftMod && e.key && e.key.length === 1) {
+      e.preventDefault();
+      sendWsJson({ type: 'input', kind: 'key_text', text: e.key });
+      return;
+    }
+    return;
+  }
+  if (e.key === 'Escape' && isPageFullscreen()) {
+    exitPageFullscreen();
+  } else if ((e.key === 'f' || e.key === 'F') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
+    togglePageFullscreen();
+  } else if ((e.key === '+' || e.key === '=') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
+    stepViewZoom(0.25);
+  } else if ((e.key === '-' || e.key === '_') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
+    stepViewZoom(-0.25);
+  } else if (e.key === '0' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
+    resetViewZoom();
+  }
+});
+
+function onViewerForegroundOrOnline() {
+  if (isViewerHidden() || currentTab !== 'view') return;
+  if (manualReconnectRequired) return;
+  if (!authStatus.viewer_logged_in) {
+    checkAuth();
+    return;
+  }
+  const stale = !ws
+    || ws.readyState !== WebSocket.OPEN
+    || mseRecoverPending
+    || (Date.now() - lastServerActivityAt > 20000);
+  if (stale) {
+    mseRecoverPending = false;
+    reconnectAttempt = 0;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      reconnectStream(true);
+    } else {
+      checkAuth();
+    }
+    return;
+  }
+  const video = document.getElementById('screenVideo') as HTMLVideoElement | null;
+  if (video) {
+    trimAndChaseLive(video);
+    if (video.paused && !pipUserPaused) {
+      video.play().catch(() => {});
+    }
+  }
+}
+
+function syncViewerVisibilityState() {
+  if (ws && ws.readyState === WebSocket.OPEN && typeof RTCPeerConnection === 'function') {
+    const relayPrio = getP2pRelayPriority();
+    sendWsJson({ type: 'p2p_caps', can_relay: relayPrio > 0, relay_priority: relayPrio });
+  }
+  if (isViewerHidden()) {
+    if (tabHidePauseTimer) clearTimeout(tabHidePauseTimer);
+    tabHidePauseTimer = setTimeout(() => {
+      tabHidePauseTimer = null;
+      // Pause server push for background tabs (unless actively in Video PiP or relaying to P2P children).
+      if (isViewerHidden() && ws && ws.readyState === WebSocket.OPEN && p2pChildren.size === 0) {
+        tabVisibilitySentHidden = true;
+        sendWsJson({ type: 'viewer_visibility', visible: false });
+      }
+    }, 3000);
+  } else {
+    if (tabHidePauseTimer) {
+      clearTimeout(tabHidePauseTimer);
+      tabHidePauseTimer = null;
+    }
+    if (tabVisibilitySentHidden) {
+      tabVisibilitySentHidden = false;
+      if (!pipUserPaused) {
+        mseAwaitingIdr = true;
+        sendWsJson({ type: 'viewer_visibility', visible: true });
+        requestStreamIdr();
+      }
+    }
+    onViewerForegroundOrOnline();
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      void requestViewerWakeLock();
+    }
+  }
+}
+
+document.addEventListener('visibilitychange', syncViewerVisibilityState);
+window.addEventListener('online', onViewerForegroundOrOnline);
+window.addEventListener('pageshow', onViewerForegroundOrOnline);
+window.addEventListener('pagehide', () => {
+  releaseViewerWakeLock();
+  teardownP2p();
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  if (tabHidePauseTimer) { clearTimeout(tabHidePauseTimer); tabHidePauseTimer = null; }
+  if (debugStatsTimer) { clearInterval(debugStatsTimer); debugStatsTimer = null; }
+  if (wsWatchdogTimer) { clearInterval(wsWatchdogTimer); wsWatchdogTimer = null; }
+  if (mseRecoverTimer) { clearTimeout(mseRecoverTimer); mseRecoverTimer = null; }
+  if (ws) {
+    const oldWs = ws;
+    ws = null;
+    try {
+      oldWs.onopen = null;
+      oldWs.onmessage = null;
+      oldWs.onclose = null;
+      oldWs.onerror = null;
+      oldWs.close(1000, 'pagehide');
+    } catch (_) {}
+  }
+});
+
+(async () => {
+  let hashLoginError = null;
+  if (pendingHashToken) {
+    const tok = pendingHashToken;
+    pendingHashToken = null;
+    try {
+      await api('/api/view/login', {
+        method: 'POST',
+        body: JSON.stringify({ token: tok }),
+      });
+    } catch (e) {
+      hashLoginError = e?.message || '分享链接中的观看口令无效或已过期，请重新扫码或输入口令';
+    }
+  }
+  await checkAuth();
+  if (hashLoginError && !authStatus.viewer_logged_in) {
+    const errEl = document.getElementById('viewLoginMsg');
+    if (errEl) {
+      errEl.textContent = hashLoginError;
+      errEl.className = 'msg err';
+    }
+    showToast(hashLoginError, 'warn');
+  }
+})();

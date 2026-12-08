@@ -5,8 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "typecheck": "tsc --noEmit",
-    "build": "vite build && node scripts/sync-admin.mjs",
+    "typecheck": "tsc --noEmit && tsc -p viewer/tsconfig.json --noEmit",
+    "build": "vite build && node scripts/sync-admin.mjs && node scripts/build-viewer.mjs",
     "test:unit": "node --test tests/*_test.mjs",
     "test:e2e": "node e2e/run.mjs"
   },

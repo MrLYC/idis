@@ -473,6 +473,10 @@ pub struct AppConfig {
     #[arg(long, default_value_t = 120, help_heading = "Security & Access")]
     pub trust_cleanup_mins: u64,
 
+    /// Persistent signed Web Admin login cookie validity in hours (default: 720h = 30 days; range: 1..=8760)
+    #[arg(long, default_value_t = crate::user_config::DEFAULT_ADMIN_COOKIE_TTL_HOURS, help_heading = "Security & Access")]
+    pub admin_cookie_ttl_hours: u64,
+
     /// Auto-accept untrusted connections without interactive confirmation (insecure on shared networks)
     #[arg(long, default_value_t = false, help_heading = "Security & Access")]
     pub auto_accept: bool,
@@ -580,6 +584,14 @@ pub struct AppConfig {
     /// Explicitly disable Web viewer approval gate (overrides ~/.config/idis.yaml)
     #[arg(long = "no-web-require-approval", default_value_t = false, conflicts_with = "web_require_approval", help_heading = "Web Console & P2P")]
     pub no_web_require_approval: bool,
+
+    /// Use low-latency client-side cursor overlay for Web secondary screen instead of compositing cursor into H.264 frames (default: false)
+    #[arg(long, default_value_t = false, conflicts_with = "no_web_client_cursor", help_heading = "Web Console & P2P")]
+    pub web_client_cursor: bool,
+
+    /// Explicitly disable Web client-side cursor overlay (overrides ~/.config/idis.yaml)
+    #[arg(long = "no-web-client-cursor", default_value_t = false, conflicts_with = "web_client_cursor", help_heading = "Web Console & P2P")]
+    pub no_web_client_cursor: bool,
 
     /// Print connection QR code(s) in the terminal at startup (default: false)
     #[arg(long, default_value_t = false, help_heading = "Web Console & P2P")]
@@ -750,14 +762,38 @@ mod tests {
             other => panic!("expected Daemon, got {other:?}"),
         }
 
-        // Alias `deamon` works identically for status / reload / uninstall / migrate
-        for sub in ["status", "reload", "uninstall", "migrate"] {
+        // Alias `deamon` works identically for start / stop / status / reload / uninstall / migrate
+        for sub in ["start", "stop", "status", "reload", "uninstall", "migrate"] {
             let parsed = AppConfig::try_parse_from(["idis", "deamon", sub]).unwrap();
             assert!(
                 matches!(parsed.command, Some(CliCommand::Daemon(_))),
                 "deamon {sub} must parse as CliCommand::Daemon"
             );
         }
+
+        let d_start =
+            AppConfig::try_parse_from(["idis", "daemon", "start", "--label", "com.idis.custom"])
+                .unwrap();
+        assert!(matches!(
+            d_start.command,
+            Some(CliCommand::Daemon(crate::daemon::DaemonArgs {
+                action: crate::daemon::DaemonAction::Start(crate::daemon::DaemonTargetArgs {
+                    label: Some(ref lbl),
+                })
+            })) if lbl == "com.idis.custom"
+        ));
+
+        let d_stop =
+            AppConfig::try_parse_from(["idis", "daemon", "stop", "--label", "com.idis.custom"])
+                .unwrap();
+        assert!(matches!(
+            d_stop.command,
+            Some(CliCommand::Daemon(crate::daemon::DaemonArgs {
+                action: crate::daemon::DaemonAction::Stop(crate::daemon::DaemonTargetArgs {
+                    label: Some(ref lbl),
+                })
+            })) if lbl == "com.idis.custom"
+        ));
 
         let mig_dry = AppConfig::try_parse_from(["idis", "daemon", "migrate", "--dry-run"]).unwrap();
         assert!(matches!(

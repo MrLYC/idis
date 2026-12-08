@@ -469,6 +469,9 @@ export function createDirectPipController(deps = {}) {
     v.addEventListener('error', () => {
       if (!mediaSource) return;
       if (!state.activeScreenId && !state.busyScreenId && !state.readyScreenId) return;
+      const code = v.error?.code ?? 'unknown';
+      const msg = v.error?.message || '';
+      emitFault('mse_error', '画中画视频解码器报错', `code=${code}${msg ? ` msg=${msg}` : ''}`);
       void failAndClose('画中画画面解码异常，已自动关闭，请重新打开');
     });
     doc.body.appendChild(v);
@@ -527,6 +530,11 @@ export function createDirectPipController(deps = {}) {
   }
 
   function handleQuotaExceeded(next) {
+    emitFault(
+      'quota_exceeded',
+      '画中画 MSE 解码缓冲达到浏览器配额上限，已尝试自动清理恢复',
+      `queue=${sbQueue.length} kind=${next?.kind ?? 'n/a'}`,
+    );
     const v = videoEl;
     const hasBuf = !!(v && v.buffered && v.buffered.length > 0);
     const plan = planQuotaRecovery(
@@ -641,6 +649,7 @@ export function createDirectPipController(deps = {}) {
     });
     mySb.addEventListener('error', () => {
       if (sourceBuffer !== mySb) return;
+      emitFault('sourcebuffer_error', '画中画 SourceBuffer 写入解码异常', `codec=${currentCodec || 'n/a'}`);
       void failAndClose('画中画缓冲解码异常，已自动关闭，请重新打开');
     });
   }
@@ -868,6 +877,13 @@ export function createDirectPipController(deps = {}) {
         return;
       }
       if (state.activeScreenId || state.readyScreenId || state.busyScreenId) {
+        if (ev?.code !== 1000 && ev?.code !== 4001 && ev?.code !== 4002) {
+          emitFault(
+            'ws_error',
+            '画中画视频流连接异常中断',
+            `code=${ev?.code ?? 'n/a'}${ev?.reason ? ` reason=${ev.reason}` : ''}`,
+          );
+        }
         const label = pendingLabel || state.label;
         const msg = ev?.code === 4002 || ev?.code === 4001
           ? closeReason

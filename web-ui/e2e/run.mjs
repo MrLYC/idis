@@ -186,6 +186,26 @@ async function main() {
       'double-click VD rename must POST /api/admin/virtual-displays/rename'
     );
     if (strictPostMigration) {
+      // Deactivate -> verify badge, disabled preview/PiP, toggle label -> Re-activate
+      srv.requests.length = 0;
+      const toggleBtn = page.locator('#vdListBox [data-vd-row="5"] [data-vd-toggle="5"]');
+      assert.equal(await toggleBtn.innerText(), '停用');
+      await toggleBtn.click();
+      await page.waitForFunction(() => document.querySelector('#vdListBox [data-vd-row="5"]')?.getAttribute('data-vd-active') === '0');
+      assert.ok(
+        srv.requests.some((r) => r.path === '/api/admin/virtual-displays/toggle' && r.body.id === 5 && r.body.active === false),
+        'clicking 停用 must POST /api/admin/virtual-displays/toggle {id:5, active:false}'
+      );
+      assert.equal(await toggleBtn.innerText(), '激活');
+      assert.equal(await page.locator('#vdListBox [data-vd-row="5"] button:has-text("预览窗")').isDisabled(), true);
+      await toggleBtn.click();
+      await page.waitForFunction(() => document.querySelector('#vdListBox [data-vd-row="5"]')?.getAttribute('data-vd-active') === '1');
+      assert.ok(
+        srv.requests.some((r) => r.path === '/api/admin/virtual-displays/toggle' && r.body.id === 5 && r.body.active === true),
+        'clicking 激活 must POST /api/admin/virtual-displays/toggle {id:5, active:true}'
+      );
+      assert.equal(await page.locator('#vdListBox [data-vd-row="5"] button:has-text("预览窗")').isDisabled(), false);
+
       srv.requests.length = 0;
       const destroyBtn = page.locator('#vdListBox [data-vd-row="5"] button:has-text("销毁")');
       await destroyBtn.click();
@@ -305,12 +325,14 @@ async function main() {
       if (!(await advDetails.evaluate((el) => el.open))) {
         await advDetails.locator('summary').click();
       }
+      await page.locator('#adminCookieTtlChips .sku-chip:has-text("7 天")').click();
+      assert.equal(await page.locator('#adminCookieTtlInput').inputValue(), '168', 'clicking 7 天 chip must sync #adminCookieTtlInput to 168');
       await page.locator('#pollingPresetChips .sku-chip:has-text("极速响应")').click();
       await page.locator('#btnSaveGlobalConfig').click();
       await page.waitForTimeout(150);
       assert.ok(
-        srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.main_loop_ms === 100 && r.body.port_idle_close_secs === 600 && !('polling' in r.body)),
-        'unified GlobalConfig save must POST both port_idle_close_secs and flat main_loop_ms in one request'
+        srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.main_loop_ms === 100 && r.body.port_idle_close_secs === 600 && r.body.admin_cookie_ttl_hours === 168 && !('polling' in r.body)),
+        'unified GlobalConfig save must POST port_idle_close_secs, admin_cookie_ttl_hours, and flat main_loop_ms in one request'
       );
     }
     console.log('PASS [E2E 5/11]: Trusted policy anti-clobber & shrink confirm + unified GlobalConfig save');
@@ -449,6 +471,11 @@ async function main() {
         await page.locator('#diagGraphSvg [data-diag-node]').count(),
         13,
         'diagnostics causal graph must render all 13 subsystem nodes (including browser_player)'
+      );
+      const scopeText = await page.locator('#diagScopeList').innerText();
+      assert.ok(
+        !scopeText.includes('定位代码') && !scopeText.includes('src/platform/macos.rs'),
+        `diagnostics scope list must not show source code locations, got:\n${scopeText}`
       );
       assert.ok(
         srv.requests.some(
@@ -674,14 +701,26 @@ async function main() {
       `dragging #fsHudDragHandle in non-controller mode must move #fsHud: before=${JSON.stringify(hudBefore)} after=${JSON.stringify(hudAfter)}`
     );
 
-    // Grant remote control -> HUD drag handle hides, Ctrl+Shift+M toggles view-only <-> remote control,
-    // and changing shortcut to F8 via #controlHotkeyPopover works seamlessly in fullscreen!
+    // Grant remote control -> HUD drag handle MUST remain visible & draggable (never locks out HUD),
+    // Ctrl+Shift+M toggles view-only <-> remote control, and changing shortcut to F8 works seamlessly!
     srv.pushControlGrantToViewers(true);
     await pipViewPage.waitForFunction(() => document.body.classList.contains('remote-control-active'), undefined, { timeout: 3000 });
-    assert.equal(await pipViewPage.locator('#fsHudDragHandle').isVisible(), false, 'HUD drag handle must hide during remote control');
+    assert.equal(await pipViewPage.locator('#fsHudDragHandle').isVisible(), true, 'HUD drag handle must remain visible during remote control');
+    const hudCtrlBefore = await pipViewPage.locator('#fsHud').boundingBox();
+    const hdlCtrlBox = await pipViewPage.locator('#fsHudDragHandle').boundingBox();
+    assert.ok(hudCtrlBefore && hdlCtrlBox && hdlCtrlBox.width > 4, 'HUD drag handle must have valid box during remote control');
+    await pipViewPage.mouse.move(hdlCtrlBox.x + hdlCtrlBox.width / 2, hdlCtrlBox.y + hdlCtrlBox.height / 2);
+    await pipViewPage.mouse.down();
+    await pipViewPage.mouse.move(hdlCtrlBox.x + 90, hdlCtrlBox.y + 80, { steps: 6 });
+    await pipViewPage.mouse.up();
+    const hudCtrlAfter = await pipViewPage.locator('#fsHud').boundingBox();
+    assert.ok(
+      hudCtrlAfter && Math.abs(hudCtrlAfter.x - hudCtrlBefore.x) > 40 && Math.abs(hudCtrlAfter.y - hudCtrlBefore.y) > 40,
+      `dragging #fsHudDragHandle during remote control must still move #fsHud: before=${JSON.stringify(hudCtrlBefore)} after=${JSON.stringify(hudCtrlAfter)}`
+    );
     await pipViewPage.keyboard.press('Control+Shift+KeyM');
     await pipViewPage.waitForFunction(() => !document.body.classList.contains('remote-control-active'), undefined, { timeout: 3000 });
-    assert.equal(await pipViewPage.locator('#fsHudDragHandle').isVisible(), true, 'HUD drag handle must reappear when toggled back to view-only');
+    assert.equal(await pipViewPage.locator('#fsHudDragHandle').isVisible(), true, 'HUD drag handle must remain visible in view-only mode');
     await pipViewPage.locator('#fsBtnControlHotkeyCfg').click();
     await pipViewPage.locator('#controlHotkeyPresets button:has-text("F8")').click();
     await pipViewPage.locator('#controlHotkeyPopover').getByRole('button', { name: '关闭', exact: true }).click();

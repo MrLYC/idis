@@ -436,6 +436,8 @@ pub(super) struct WebSubscriberEntry {
     /// Admin console's own one-click Video PiP stream (`/api/admin/screens/ws`): hidden from the
     /// Admin viewer list / push targets so pushing a window never hijacks the admin's own PiP.
     pub(super) is_admin_pip: bool,
+    /// Browser viewer currently presenting `<video>` in native Picture-in-Picture (cannot render DOM cursor overlay).
+    pub(super) is_video_pip: Arc<AtomicBool>,
     pub(super) target_screen: Option<String>,
     pub(super) screen_epoch: Arc<AtomicU64>,
     pub(super) connected_at: Instant,

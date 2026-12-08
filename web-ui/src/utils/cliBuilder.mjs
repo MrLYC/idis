@@ -112,10 +112,15 @@ export function buildCliCommand(d, opts = {}) {
     pushFlag('--web-independent-screen');
   }
   if (s.web_require_approval) pushFlag('--web-require-approval');
+  if (s.web_client_cursor || c.web_client_cursor) pushFlag('--web-client-cursor');
   const tTtl = s.trust_ttl_hours !== undefined ? s.trust_ttl_hours : c.trust_ttl_hours;
   if (tTtl !== undefined && (showAll || tTtl !== 72)) pushFlag('--trust-ttl-hours', tTtl);
   const tClean = s.trust_cleanup_mins !== undefined ? s.trust_cleanup_mins : c.trust_cleanup_mins;
   if (tClean !== undefined && (showAll || tClean !== 120)) pushFlag('--trust-cleanup-mins', tClean);
+  const adminCookieTtl = s.admin_cookie_ttl_hours !== undefined ? s.admin_cookie_ttl_hours : c.admin_cookie_ttl_hours;
+  if (adminCookieTtl !== undefined && (showAll || adminCookieTtl !== 720)) {
+    pushFlag('--admin-cookie-ttl-hours', adminCookieTtl);
+  }
   if (c.web_width !== undefined && (showAll || c.web_width !== 1280)) pushFlag('--web-width', c.web_width);
   if (c.web_height !== undefined && (showAll || c.web_height !== 720)) pushFlag('--web-height', c.web_height);
   if (c.web_fps && (showAll || c.web_fps !== 30)) pushFlag('--web-fps', c.web_fps);

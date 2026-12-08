@@ -26,6 +26,37 @@ pub(super) enum WsAuth {
     QueryViewToken(u64),
 }
 
+#[cfg(test)]
+static TEST_WS_PING_INTERVAL_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static TEST_WS_PONG_TIMEOUT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn ws_ping_interval() -> Duration {
+    #[cfg(test)]
+    {
+        let ms = TEST_WS_PING_INTERVAL_MS.load(Ordering::Acquire);
+        if ms > 0 {
+            return Duration::from_millis(ms);
+        }
+    }
+    Duration::from_secs(15)
+}
+
+#[inline]
+fn ws_pong_timeout_ms() -> u64 {
+    #[cfg(test)]
+    {
+        let ms = TEST_WS_PONG_TIMEOUT_MS.load(Ordering::Acquire);
+        if ms > 0 {
+            return ms;
+        }
+    }
+    45_000
+}
+
 /// Upgrade HTTP/1.1 connection to RFC 6455 WebSocket and stream extended display fMP4 frames.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_ws_stream(
@@ -113,6 +144,9 @@ pub(super) fn handle_ws_stream(
             if let Some(sub) = self.sub.take() {
                 if sub.finish() {
                     self.registry.on_independent_web_capture_stopped();
+                }
+                if self.registry.is_web_client_cursor() {
+                    self.registry.sync_web_captures_show_cursor();
                 }
             }
         }
@@ -258,6 +292,12 @@ pub(super) fn handle_ws_stream(
     let reader_pong = last_pong_ms.clone();
     let reader_p2p = state.p2p.clone();
     let reader_registry = state.registry.clone();
+    let reader_state = state.clone();
+    let reader_is_admin = is_admin_ws;
+    let reader_preview_tok = match &ws_auth {
+        WsAuth::PreviewCookie(tok) => Some(tok.clone()),
+        _ => None,
+    };
     let reader_tab_hidden = tab_hidden.clone();
     let reader_needs_idr = viewer_needs_idr.clone();
     let _ = ws_reader.set_read_timeout(Some(Duration::from_secs(2)));
@@ -417,6 +457,81 @@ pub(super) fn handle_ws_stream(
                                                 reader_needs_idr.store(true, Ordering::Release);
                                                 reader_registry
                                                     .set_web_viewer_visible(viewer_id, visible);
+                                            }
+                                        }
+                                        Some("viewer_pip") => {
+                                            let active = val
+                                                .get("active")
+                                                .and_then(|v| v.as_bool())
+                                                .unwrap_or(false);
+                                            reader_registry.set_web_viewer_pip(viewer_id, active);
+                                        }
+                                        Some("list_screens") if reader_is_admin => {
+                                            let msg = serde_json::json!({
+                                                "type": "screens_list",
+                                                "screens": reader_registry.list_target_screens(),
+                                                "windows": reader_registry.list_shareable_windows_cached(),
+                                                "supports_independent": reader_registry.supports_independent_web_screen(),
+                                                "supports_window_capture": reader_registry.supports_window_capture(),
+                                            })
+                                            .to_string();
+                                            let mut w = reader_writer.lock().unwrap();
+                                            if !reader_kicked.load(Ordering::Acquire)
+                                                && !reader_write_failed.load(Ordering::Acquire)
+                                                && write_ws_frame_web_deadline(
+                                                    &mut w,
+                                                    0x1,
+                                                    msg.as_bytes(),
+                                                    Instant::now() + Duration::from_secs(5),
+                                                )
+                                                .is_err()
+                                            {
+                                                reader_write_failed.store(true, Ordering::Release);
+                                            }
+                                        }
+                                        Some("switch_screen") if reader_is_admin => {
+                                            let raw_sid = val
+                                                .get("screen_id")
+                                                .and_then(|v| v.as_str())
+                                                .map(|s| s.trim().to_string())
+                                                .filter(|s| !s.is_empty());
+                                            let ack = match reader_registry
+                                                .set_web_viewer_target_screen(
+                                                    viewer_id,
+                                                    raw_sid.as_deref(),
+                                                ) {
+                                                Ok(applied) => {
+                                                    if let Some(ref tok) = reader_preview_tok {
+                                                        reader_state.update_preview_session_screen(
+                                                            tok,
+                                                            applied.clone(),
+                                                        );
+                                                    }
+                                                    serde_json::json!({
+                                                        "type": "switch_screen_ack",
+                                                        "ok": true,
+                                                        "target_screen": applied,
+                                                    })
+                                                }
+                                                Err(e) => serde_json::json!({
+                                                    "type": "switch_screen_ack",
+                                                    "ok": false,
+                                                    "error": format!("{e:#}"),
+                                                }),
+                                            }
+                                            .to_string();
+                                            let mut w = reader_writer.lock().unwrap();
+                                            if !reader_kicked.load(Ordering::Acquire)
+                                                && !reader_write_failed.load(Ordering::Acquire)
+                                                && write_ws_frame_web_deadline(
+                                                    &mut w,
+                                                    0x1,
+                                                    ack.as_bytes(),
+                                                    Instant::now() + Duration::from_secs(5),
+                                                )
+                                                .is_err()
+                                            {
+                                                reader_write_failed.store(true, Ordering::Release);
                                             }
                                         }
                                         Some("input") => {
@@ -635,8 +750,17 @@ pub(super) fn handle_ws_stream(
     });
 
     let mut last_ping = Instant::now();
+    let mut last_seen_pong_ms: u64 = 0;
+    let mut pings_sent_since_pong: u32 = 0;
     let mut last_sent_control = false;
     let mut last_sent_can_toggle = false;
+    let mut last_sent_cursor_enabled = false;
+    let mut last_cursor_state: Option<(bool, u16, u16, u16, u16)> = None;
+    let mut last_cursor_png_hash: u64 = 0;
+    let mut cursor_png_probed = false;
+    let mut last_cursor_poll = Instant::now() - Duration::from_secs(1);
+    let mut last_cursor_png_poll = Instant::now() - Duration::from_secs(1);
+    let mut last_cursor_motion = Instant::now() - Duration::from_secs(1);
     let mut last_sent_source: Option<(&'static str, bool)> = None;
     let mut last_sent_epoch: u64 = 0;
     let mut last_sent_init_gen: u64 = 0;
@@ -750,6 +874,84 @@ pub(super) fn handle_ws_stream(
             break;
         }
 
+        // 1b) Run periodic Ping + Pong liveness + SESSION_TTL enforcement at the TOP of EVERY
+        //     loop iteration (BEFORE `recv_timeout` and BEFORE any early `continue;` on pinned
+        //     PiP/Preview screens, P2P-paused viewers, hidden tabs, or IDR-wait paths).
+        //     Otherwise a pinned PiP/window stream running at >8.3 fps would skip sending Pings
+        //     for >45s and falsely self-terminate with `no Pong received for >45s` on the next pause.
+        let ping_every = ws_ping_interval();
+        if last_ping.elapsed() >= ping_every {
+            let now_ms = ws_started_at.elapsed().as_millis() as u64;
+            let last_p = last_pong_ms.load(Ordering::Acquire);
+            if last_p != last_seen_pong_ms {
+                last_seen_pong_ms = last_p;
+                pings_sent_since_pong = 0;
+            }
+            if now_ms.saturating_sub(last_p) > ws_pong_timeout_ms() && pings_sent_since_pong >= 2 {
+                crate::log_events::emit(crate::log_events::LogEvent::WebWsPongTimeout {
+                    peer: crate::log_events::Sensitive(&peer),
+                    viewer_id: crate::log_events::Public(sub.id),
+                });
+                write_failed = true;
+                break;
+            }
+            let ttl_valid = match &ws_auth {
+                WsAuth::AdminCookie(tok) => state.verify_admin_cookie(Some(tok)),
+                WsAuth::ViewerCookie(tok) => state.verify_viewer_cookie(Some(tok)),
+                WsAuth::PreviewCookie(tok) => state.verify_preview_cookie(Some(tok)).is_some(),
+                WsAuth::LoopbackAdmin => true,
+                WsAuth::QueryViewToken(tok_gen) => {
+                    unix_now_secs().saturating_sub(ws_started_wall) < SESSION_TTL.as_secs()
+                        && state.view_token.lock().unwrap().is_some()
+                        && state.view_token_gen.load(Ordering::Acquire) == *tok_gen
+                }
+            };
+            let approval_valid = matches!(
+                ws_auth,
+                WsAuth::AdminCookie(_) | WsAuth::PreviewCookie(_) | WsAuth::LoopbackAdmin
+            ) || state.is_web_viewer_approved(false, viewer_fingerprint.as_deref());
+            let viewers_enabled =
+                (is_preview_only || state.registry.max_web_viewers() > 0)
+                    && !state.registry.is_low_power();
+            if !ttl_valid || !approval_valid || !viewers_enabled {
+                info!(
+                    "[web {peer}] Closing WebSocket: session expired or approval/trust revoked (ttl_valid={ttl_valid}, approval_valid={approval_valid}, viewers_enabled={viewers_enabled}, preview={is_preview_only})"
+                );
+                if !approval_valid {
+                    kicked_by_admin = true;
+                }
+                break;
+            }
+            {
+                let mut w = shared_writer.lock().unwrap();
+                let ping_dl = Instant::now() + Duration::from_secs(5);
+                // Send RFC 6455 Ping (checked by server Pong watchdog) AND a lightweight JSON heartbeat
+                // so the browser's JS watchdog can detect silent host sleep/network drops on static screens.
+                if kicked_io.load(Ordering::Acquire) {
+                    if state.registry.is_web_lock_disconnect_blocking() {
+                        kicked_by_lock = true;
+                    } else {
+                        kicked_by_admin = true;
+                    }
+                    break;
+                }
+                if main_write_failed.load(Ordering::Acquire)
+                    || write_ws_frame_web_deadline(&mut w, 0x9, b"ping", ping_dl).is_err()
+                    || write_ws_frame_web_deadline(&mut w, 0x1, br#"{"type":"hb"}"#, ping_dl)
+                        .is_err()
+                {
+                    write_failed = true;
+                    main_write_failed.store(true, Ordering::Release);
+                    break;
+                }
+            }
+            pings_sent_since_pong = pings_sent_since_pong.saturating_add(1);
+            if p2p_registered {
+                state.p2p.maybe_rebalance_periodic();
+            }
+            last_ping = Instant::now();
+        }
+
         // 2) Push host screen-lock status transitions immediately (Web-specific policy).
         let cur_lock_paused = state.registry.is_host_lock_paused_web();
         if cur_lock_paused != last_sent_lock_paused {
@@ -803,6 +1005,9 @@ pub(super) fn handle_ws_stream(
             local_mux_epoch = local_mux_epoch.wrapping_add(1).max(1);
             local_init_sent = false;
             first_frame_sent = false;
+            last_cursor_state = None;
+            last_cursor_png_hash = 0;
+            cursor_png_probed = false;
             screen_started_at = Instant::now();
             offscreen_hint_sent = false;
             zero_frame_warn_sent = false;
@@ -902,6 +1107,150 @@ pub(super) fn handle_ws_stream(
             }
             last_sent_control = cur_is_ctrl;
             last_sent_can_toggle = cur_can_toggle;
+        }
+
+        // 2d) Client-side cursor overlay (`cursor_mode` JSON + 0x04 position + 0x05 PNG shape).
+        //     Active when `web_client_cursor` is enabled on a Web-owned capture (with no active PiP
+        //     viewer on that capture), OR when mirroring an iPad session whose `client_cursor` hides
+        //     the OS cursor. Works for both direct WS viewers and P2P relay child viewers.
+        let cur_tab_hidden_for_cursor = tab_hidden.load(Ordering::Acquire);
+        let cursor_src = if cur_lock_paused || cur_tab_hidden_for_cursor {
+            None
+        } else {
+            state.registry.resolve_web_viewer_cursor_source(viewer_id)
+        };
+        let cur_cursor_enabled = cursor_src.as_ref().is_some_and(|(_, _, en)| *en);
+        if cur_cursor_enabled != last_sent_cursor_enabled {
+            let meta = serde_json::json!({
+                "type": "cursor_mode",
+                "enabled": cur_cursor_enabled,
+            })
+            .to_string();
+            let mut w = shared_writer.lock().unwrap();
+            if kicked_io.load(Ordering::Acquire) {
+                if state.registry.is_web_lock_disconnect_blocking() {
+                    kicked_by_lock = true;
+                } else {
+                    kicked_by_admin = true;
+                }
+                break;
+            }
+            if main_write_failed.load(Ordering::Acquire)
+                || write_ws_frame_web_deadline(
+                    &mut w,
+                    0x1,
+                    meta.as_bytes(),
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .is_err()
+            {
+                write_failed = true;
+                main_write_failed.store(true, Ordering::Release);
+                break;
+            }
+            last_sent_cursor_enabled = cur_cursor_enabled;
+            last_cursor_state = None;
+            last_cursor_png_hash = 0;
+            cursor_png_probed = false;
+            last_cursor_poll = Instant::now() - Duration::from_secs(1);
+            last_cursor_png_poll = Instant::now() - Duration::from_secs(1);
+        }
+        if cur_cursor_enabled {
+            let poll_interval = if last_cursor_motion.elapsed() < Duration::from_millis(300) {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_millis(33)
+            };
+            if last_cursor_poll.elapsed() >= poll_interval {
+                last_cursor_poll = Instant::now();
+                if let Some((ref cap_hdl, (vw, vh), true)) = cursor_src {
+                    if vw > 0 && vh > 0 {
+                        if let Ok(g) = cap_hdl.try_lock() {
+                            let cur_pos = g.query_cursor();
+                            let mut png_frame: Option<Vec<u8>> = None;
+                            if let Some(ref c) = cur_pos {
+                                if c.visible
+                                    && (!cursor_png_probed
+                                        || last_cursor_png_poll.elapsed()
+                                            >= Duration::from_millis(125))
+                                {
+                                    cursor_png_probed = true;
+                                    last_cursor_png_poll = Instant::now();
+                                    if let Some(png) =
+                                        g.cursor_image_png_if_changed(&mut last_cursor_png_hash)
+                                    {
+                                        let mut buf = Vec::with_capacity(4 + png.len());
+                                        buf.extend_from_slice(
+                                            &(vw.min(u16::MAX as u32) as u16).to_be_bytes(),
+                                        );
+                                        buf.extend_from_slice(
+                                            &(vh.min(u16::MAX as u32) as u16).to_be_bytes(),
+                                        );
+                                        buf.extend_from_slice(&png);
+                                        png_frame =
+                                            Some(p2p::build_ws_frame_with_prefix(0x2, 0x05, &buf));
+                                    }
+                                }
+                            }
+                            let fresh_pos = if png_frame.is_some() {
+                                g.query_cursor().or(cur_pos)
+                            } else {
+                                cur_pos
+                            };
+                            drop(g);
+                            let mut pos_frame: Option<Vec<u8>> = None;
+                            if let Some(c) = fresh_pos {
+                                let vw16 = vw.min(u16::MAX as u32) as u16;
+                                let vh16 = vh.min(u16::MAX as u32) as u16;
+                                let x16 = c.x.min(vw).min(u16::MAX as u32) as u16;
+                                let y16 = c.y.min(vh).min(u16::MAX as u32) as u16;
+                                let next_state = (c.visible, x16, y16, vw16, vh16);
+                                if png_frame.is_some() || last_cursor_state != Some(next_state) {
+                                    last_cursor_state = Some(next_state);
+                                    last_cursor_motion = Instant::now();
+                                    let mut payload = [0u8; 9];
+                                    payload[0] = u8::from(c.visible);
+                                    payload[1..3].copy_from_slice(&x16.to_be_bytes());
+                                    payload[3..5].copy_from_slice(&y16.to_be_bytes());
+                                    payload[5..7].copy_from_slice(&vw16.to_be_bytes());
+                                    payload[7..9].copy_from_slice(&vh16.to_be_bytes());
+                                    pos_frame = Some(p2p::build_ws_frame_with_prefix(
+                                        0x2, 0x04, &payload,
+                                    ));
+                                }
+                            }
+                            if png_frame.is_some() || pos_frame.is_some() {
+                                let mut w = shared_writer.lock().unwrap();
+                                if kicked_io.load(Ordering::Acquire) {
+                                    if state.registry.is_web_lock_disconnect_blocking() {
+                                        kicked_by_lock = true;
+                                    } else {
+                                        kicked_by_admin = true;
+                                    }
+                                    break;
+                                }
+                                let dl = Instant::now() + Duration::from_secs(5);
+                                let write_res = match (&png_frame, &pos_frame) {
+                                    (Some(pf), Some(posf)) => {
+                                        w.write_vectored_with_deadline(&[pf, posf], dl)
+                                    }
+                                    (Some(pf), None) => w.write_vectored_with_deadline(&[pf], dl),
+                                    (None, Some(posf)) => {
+                                        w.write_vectored_with_deadline(&[posf], dl)
+                                    }
+                                    (None, None) => Ok(()),
+                                };
+                                drop(w);
+                                if write_res.is_err() {
+                                    write_failed = true;
+                                    main_write_failed.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // 3) Seed a static cached IDR on initial connect or P2P->WS fallback for instant display,
@@ -1043,7 +1392,16 @@ pub(super) fn handle_ws_stream(
             state.registry.request_keyframe_for_viewer(viewer_id);
         }
 
-        match sub.rx.recv_timeout_shared_tagged(Duration::from_millis(120)) {
+        let recv_timeout = if cur_cursor_enabled {
+            if last_cursor_motion.elapsed() < Duration::from_millis(300) {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_millis(33)
+            }
+        } else {
+            Duration::from_millis(120)
+        };
+        match sub.rx.recv_timeout_shared_tagged(recv_timeout) {
             Ok((frame_seq, frame_source_epoch, frame, ov)) => {
                 let live_target_screen = sub.target_screen();
                 let live_screen_epoch = sub.screen_epoch();
@@ -1462,75 +1820,6 @@ pub(super) fn handle_ws_stream(
                 break;
             }
         }
-
-        // Run periodic Ping + Pong liveness + SESSION_TTL enforcement on EVERY loop tick (even at
-        // 60fps when `recv_timeout` never times out!), including 12h wall-clock TTL for `?token=`.
-        if last_ping.elapsed() >= Duration::from_secs(15) {
-            let now_ms = ws_started_at.elapsed().as_millis() as u64;
-            let last_p = last_pong_ms.load(Ordering::Acquire);
-            if now_ms.saturating_sub(last_p) > 45_000 {
-                crate::log_events::emit(crate::log_events::LogEvent::WebWsPongTimeout {
-                    peer: crate::log_events::Sensitive(&peer),
-                    viewer_id: crate::log_events::Public(sub.id),
-                });
-                write_failed = true;
-                break;
-            }
-            let ttl_valid = match &ws_auth {
-                WsAuth::AdminCookie(tok) => state.verify_admin_cookie(Some(tok)),
-                WsAuth::ViewerCookie(tok) => state.verify_viewer_cookie(Some(tok)),
-                WsAuth::PreviewCookie(tok) => state.verify_preview_cookie(Some(tok)).is_some(),
-                WsAuth::LoopbackAdmin => true,
-                WsAuth::QueryViewToken(tok_gen) => {
-                    unix_now_secs().saturating_sub(ws_started_wall) < SESSION_TTL.as_secs()
-                        && state.view_token.lock().unwrap().is_some()
-                        && state.view_token_gen.load(Ordering::Acquire) == *tok_gen
-                }
-            };
-            let approval_valid = matches!(
-                ws_auth,
-                WsAuth::AdminCookie(_) | WsAuth::PreviewCookie(_) | WsAuth::LoopbackAdmin
-            ) || state.is_web_viewer_approved(false, viewer_fingerprint.as_deref());
-            let viewers_enabled =
-                (is_preview_only || state.registry.max_web_viewers() > 0)
-                    && !state.registry.is_low_power();
-            if !ttl_valid || !approval_valid || !viewers_enabled {
-                info!(
-                    "[web {peer}] Closing WebSocket: session expired or approval/trust revoked (ttl_valid={ttl_valid}, approval_valid={approval_valid}, viewers_enabled={viewers_enabled}, preview={is_preview_only})"
-                );
-                if !approval_valid {
-                    kicked_by_admin = true;
-                }
-                break;
-            }
-            {
-                let mut w = shared_writer.lock().unwrap();
-                let ping_dl = Instant::now() + Duration::from_secs(5);
-                // Send RFC 6455 Ping (checked by server Pong watchdog) AND a lightweight JSON heartbeat
-                // so the browser's JS watchdog can detect silent host sleep/network drops on static screens.
-                if kicked_io.load(Ordering::Acquire) {
-                    if state.registry.is_web_lock_disconnect_blocking() {
-                        kicked_by_lock = true;
-                    } else {
-                        kicked_by_admin = true;
-                    }
-                    break;
-                }
-                if main_write_failed.load(Ordering::Acquire)
-                    || write_ws_frame_web_deadline(&mut w, 0x9, b"ping", ping_dl).is_err()
-                    || write_ws_frame_web_deadline(&mut w, 0x1, br#"{"type":"hb"}"#, ping_dl)
-                        .is_err()
-                {
-                    write_failed = true;
-                    main_write_failed.store(true, Ordering::Release);
-                    break;
-                }
-            }
-            if p2p_registered {
-                state.p2p.maybe_rebalance_periodic();
-            }
-            last_ping = Instant::now();
-        }
     }
 
     closed.store(true, Ordering::SeqCst);
@@ -1567,4 +1856,170 @@ pub(super) fn handle_ws_stream(
     let _ = shutdown_sock.shutdown(Shutdown::Both);
     let _ = reader_handle.join();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::web::{start_web_server, LogBuffer, SessionRegistry};
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    struct PingOverrideGuard;
+    impl Drop for PingOverrideGuard {
+        fn drop(&mut self) {
+            TEST_WS_PING_INTERVAL_MS.store(0, Ordering::Release);
+            TEST_WS_PONG_TIMEOUT_MS.store(0, Ordering::Release);
+        }
+    }
+
+    fn read_ws_frame_client(sock: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+        let mut hdr = [0u8; 2];
+        sock.read_exact(&mut hdr)?;
+        let opcode = hdr[0] & 0x0F;
+        let len_code = hdr[1] & 0x7F;
+        let len = match len_code {
+            126 => {
+                let mut b = [0u8; 2];
+                sock.read_exact(&mut b)?;
+                u16::from_be_bytes(b) as usize
+            }
+            127 => {
+                let mut b = [0u8; 8];
+                sock.read_exact(&mut b)?;
+                u64::from_be_bytes(b) as usize
+            }
+            n => n as usize,
+        };
+        let mut payload = vec![0u8; len];
+        if len > 0 {
+            sock.read_exact(&mut payload)?;
+        }
+        Ok((opcode, payload))
+    }
+
+    fn send_masked_ws_frame(sock: &mut TcpStream, opcode: u8, payload: &[u8]) -> std::io::Result<()> {
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut buf = Vec::with_capacity(14 + payload.len());
+        buf.push(0x80 | (opcode & 0x0F));
+        if payload.len() < 126 {
+            buf.push(0x80 | (payload.len() as u8));
+        } else {
+            buf.push(0x80 | 126);
+            buf.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        buf.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            buf.push(b ^ mask[i & 3]);
+        }
+        sock.write_all(&buf)
+    }
+
+    fn ws_connect(addr: SocketAddr, path: &str) -> TcpStream {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(600))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut resp = Vec::new();
+        let mut b = [0u8; 1];
+        while !resp.ends_with(b"\r\n\r\n") {
+            s.read_exact(&mut b).unwrap();
+            resp.push(b[0]);
+        }
+        let head = String::from_utf8_lossy(&resp);
+        assert!(head.starts_with("HTTP/1.1 101"), "expected 101, got: {head}");
+        s
+    }
+
+    #[test]
+    fn pinned_pip_high_fps_stream_sends_pings_and_survives_pong_timeout() {
+        use clap::Parser;
+
+        let _guard = PingOverrideGuard;
+        TEST_WS_PING_INTERVAL_MS.store(60, Ordering::Release);
+        TEST_WS_PONG_TIMEOUT_MS.store(180, Ordering::Release);
+
+        let mut cfg = crate::config::AppConfig::try_parse_from(["idis"]).unwrap();
+        cfg.config_file = Some("none".to_string());
+        cfg.trusted_devices_file = Some("none".to_string());
+        let mock = Arc::new(crate::platform::mock::MockBackend::new());
+        let reg = Arc::new(SessionRegistry::new(cfg, mock));
+        let vd = reg
+            .create_standalone_virtual_display("PiP测试屏", 640, 360)
+            .unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut web = start_web_server(
+            "127.0.0.1:0",
+            None,
+            None,
+            reg.clone(),
+            LogBuffer::new(),
+            stop.clone(),
+        )
+        .unwrap();
+        let addr = web.addr;
+
+        // 1) Healthy pinned PiP client replying Pong to Pings must receive >=2 Pings + >=2 `hb`
+        //    even while continuous 30fps frames arrive every ~33ms, and stay alive well past 180ms!
+        let ws_path = format!("/api/admin/screens/ws?screen=vd:{}", vd.id);
+        let mut sock = ws_connect(addr, &ws_path);
+        let start = Instant::now();
+        let mut pings = 0usize;
+        let mut hbs = 0usize;
+        let mut media_frames = 0usize;
+        while start.elapsed() < Duration::from_millis(360) {
+            let (op, payload) = read_ws_frame_client(&mut sock)
+                .expect("healthy pinned PiP WS must NOT be closed by false Pong timeout");
+            match op {
+                0x9 => {
+                    pings += 1;
+                    send_masked_ws_frame(&mut sock, 0xA, &payload).unwrap();
+                }
+                0x1 => {
+                    if payload == br#"{"type":"hb"}"# {
+                        hbs += 1;
+                    }
+                }
+                0x2 => {
+                    media_frames += 1;
+                }
+                0x8 => panic!("server unexpectedly closed healthy pinned PiP WebSocket"),
+                _ => {}
+            }
+        }
+        assert!(
+            media_frames >= 3,
+            "expected continuous pinned video frames, got {media_frames}"
+        );
+        assert!(
+            pings >= 2 && hbs >= 2,
+            "pinned PiP high-FPS stream must still send periodic Pings & heartbeats (pings={pings}, hbs={hbs})"
+        );
+        drop(sock);
+
+        // 2) Frozen client ignoring Pings must still be evicted promptly once >pong_timeout_ms elapses
+        let mut frozen = ws_connect(addr, &ws_path);
+        let frozen_start = Instant::now();
+        let mut frozen_closed = false;
+        while frozen_start.elapsed() < Duration::from_millis(1200) {
+            match read_ws_frame_client(&mut frozen) {
+                Ok((0x8, _)) | Err(_) => {
+                    frozen_closed = true;
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+        assert!(
+            frozen_closed,
+            "frozen pinned PiP WebSocket ignoring Pings must still be closed by server watchdog"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        reg.close_all();
+        web.stop();
+    }
 }

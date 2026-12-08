@@ -109,12 +109,15 @@ export function createInitialMockState() {
       allow_input: true,
       low_power: false,
       ipad_screen_mode: 'extend',
+      ipad_mirror_screen: 'main',
       max_extended_screens: 2,
       max_web_viewers: 4,
       max_in_flight: 4,
       auto_max_in_flight: true,
       client_cursor: false,
+      web_client_cursor: false,
       web_screen_mode: 'follow_ipad',
+      web_mirror_screen: 'main',
       web_independent_screen: false,
       web_require_approval: true,
       p2p_relay_enabled: true,
@@ -125,6 +128,7 @@ export function createInitialMockState() {
       port_idle_close_secs: 0,
       trust_ttl_hours: 72,
       trust_cleanup_mins: 120,
+      admin_cookie_ttl_hours: 720,
       ffmpeg_path: '',
       screenshot_dir: '/mock/screenshots',
       wifi_enabled: true,
@@ -197,7 +201,7 @@ export function createInitialMockState() {
       { id: 'display:2', kind: 'display', name: '外接显示器 1', width: 2560, height: 1440, x: -2560, y: 0, display_id: 2, is_main: false },
     ],
     virtual_displays: [
-      { id: 5, name: '隐藏屏A', width: 800, height: 600, display_id: 501 },
+      { id: 5, name: '隐藏屏A', width: 800, height: 600, serial_num: 0x49448005, display_id: 501, active: true },
     ],
     windows: [
       { id: 777, app: 'Safari', title: 'Docs', width: 800, height: 600, on_screen: true },
@@ -322,6 +326,7 @@ export function createInitialMockState() {
       wifi_port: 5027,
       trust_ttl_hours: 72,
       trust_cleanup_mins: 120,
+      admin_cookie_ttl_hours: 720,
     },
     logs: [
       { ts: nowSec - 5, level: 'INFO', target: 'idis::web', message: 'Mock server ready' },
@@ -652,6 +657,13 @@ export async function startMockAdminServer() {
           }
         }
       }
+      if ('admin_cookie_ttl_hours' in body) {
+        const h = Number(body.admin_cookie_ttl_hours);
+        if (!Number.isInteger(h) || h < 1 || h > 8760) {
+          return sendJson(res, 400, { error: '管理员登录 Cookie 有效期需在 1 ~ 8760 小时之间' });
+        }
+        state.settings.admin_cookie_ttl_hours = h;
+      }
       if ('ipad_screen_mode' in body && body.ipad_screen_mode !== 'extend' && body.ipad_screen_mode !== 'main') {
         return sendJson(res, 400, { error: 'invalid json' });
       }
@@ -774,14 +786,24 @@ export async function startMockAdminServer() {
     }
     if (p === '/api/admin/virtual-displays') {
       const id = Math.max(0, ...state.virtual_displays.map((v) => v.id)) + 1;
+      const active = body.active !== false;
       state.virtual_displays.push({
         id,
         name: body.name || `隐藏屏 ${id}`,
         width: body.width || 1280,
         height: body.height || 720,
-        display_id: 500 + id,
+        serial_num: 0x49448000 + id,
+        display_id: active ? 500 + id : 0,
+        active,
       });
       return sendJson(res, 200, { ok: true, id });
+    }
+    if (p === '/api/admin/virtual-displays/toggle') {
+      const vd = state.virtual_displays.find((v) => v.id === body.id);
+      if (!vd) return sendJson(res, 400, { error: 'virtual display not found' });
+      vd.active = !!body.active;
+      vd.display_id = vd.active ? (500 + vd.id) : 0;
+      return sendJson(res, 200, { ok: true, virtual_display: vd, virtual_displays: state.virtual_displays });
     }
     if (p === '/api/admin/virtual-displays/rename') {
       const vd = state.virtual_displays.find((v) => v.id === body.id);

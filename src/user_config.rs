@@ -35,6 +35,9 @@ fn default_port_idle_close_secs() -> u64 {
 
 pub const DEFAULT_TRUST_TTL_HOURS: u64 = 72;
 pub const DEFAULT_TRUST_CLEANUP_MINS: u64 = 120;
+pub const DEFAULT_ADMIN_COOKIE_TTL_HOURS: u64 = 720;
+pub const MIN_ADMIN_COOKIE_TTL_HOURS: u64 = 1;
+pub const MAX_ADMIN_COOKIE_TTL_HOURS: u64 = 8_760;
 
 fn default_trust_ttl_hours() -> u64 {
     DEFAULT_TRUST_TTL_HOURS
@@ -42,6 +45,10 @@ fn default_trust_ttl_hours() -> u64 {
 
 fn default_trust_cleanup_mins() -> u64 {
     DEFAULT_TRUST_CLEANUP_MINS
+}
+
+fn default_admin_cookie_ttl_hours() -> u64 {
+    DEFAULT_ADMIN_COOKIE_TTL_HOURS
 }
 
 fn default_fps() -> u32 {
@@ -125,6 +132,22 @@ impl PollingConfigSection {
 }
 
 pub const MAX_CUSTOM_PRESETS: usize = 32;
+pub const MAX_VIRTUAL_DISPLAY_PROFILES: usize = 4;
+
+/// Persisted standalone virtual display profile stored in `~/.config/idis.yaml`.
+/// Keeping `serial_num`, `width`, and `height` deterministic across deactivate/activate
+/// and process restarts lets macOS WindowServer recognize the same external monitor and
+/// automatically preserve display arrangement & window positions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualDisplayConfig {
+    pub id: u64,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub serial_num: u32,
+    #[serde(default)]
+    pub active: bool,
+}
 
 fn default_gesture_edge_zone_pct() -> u8 {
     8
@@ -949,6 +972,59 @@ impl ConfigPreset {
     }
 }
 
+fn default_mirror_screen() -> String {
+    "main".to_string()
+}
+
+/// Normalize a global default mirror target (`"main"`, `"display:<id>"`, `"vd:<id>"`, `"independent"`, or `"ipad:<fp>"`).
+/// Rejects `"window:..."` or invalid strings by falling back to `"main"`.
+pub fn normalize_mirror_screen_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("main")
+        || trimmed.eq_ignore_ascii_case("default")
+    {
+        return "main".to_string();
+    }
+    if trimmed.eq_ignore_ascii_case("independent")
+        || trimmed.eq_ignore_ascii_case("web:independent")
+    {
+        return "independent".to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix("vd:").or_else(|| trimmed.strip_prefix("VD:")) {
+        if let Ok(id) = rest.trim().parse::<u64>() {
+            if id > 0 {
+                return format!("vd:{id}");
+            }
+        }
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("display:")
+        .or_else(|| trimmed.strip_prefix("DISPLAY:"))
+    {
+        if let Ok(did) = rest.trim().parse::<u32>() {
+            if did > 0 {
+                return format!("display:{did}");
+            }
+        }
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("ipad:")
+        .or_else(|| trimmed.strip_prefix("IPAD:"))
+    {
+        let clean: String = rest
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        if !clean.is_empty() {
+            return format!("ipad:{}", clean.to_ascii_lowercase());
+        }
+    }
+    "main".to_string()
+}
+
 /// Global iPad display & streaming preferences persisted in `~/.config/idis.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpadConfigSection {
@@ -972,6 +1048,8 @@ pub struct IpadConfigSection {
     pub abr_sensitivity: AbrSensitivity,
     #[serde(default)]
     pub half_fps_when_unfocused: bool,
+    #[serde(default = "default_mirror_screen")]
+    pub mirror_screen: String,
 }
 
 impl Default for IpadConfigSection {
@@ -987,6 +1065,7 @@ impl Default for IpadConfigSection {
             adaptive_quality: true,
             abr_sensitivity: AbrSensitivity::Balanced,
             half_fps_when_unfocused: false,
+            mirror_screen: default_mirror_screen(),
         }
     }
 }
@@ -1006,6 +1085,10 @@ pub struct WebConfigSection {
     pub hidpi: u32,
     #[serde(default)]
     pub max_pixel_edge: u32,
+    #[serde(default)]
+    pub client_cursor: bool,
+    #[serde(default = "default_mirror_screen")]
+    pub mirror_screen: String,
 }
 
 impl Default for WebConfigSection {
@@ -1017,6 +1100,8 @@ impl Default for WebConfigSection {
             bitrate_mbps: default_bitrate_mbps(),
             hidpi: default_hidpi(),
             max_pixel_edge: 0,
+            client_cursor: false,
+            mirror_screen: default_mirror_screen(),
         }
     }
 }
@@ -1084,6 +1169,9 @@ pub struct UserConfigFile {
     /// Periodic check interval (in minutes) to renew active clients and prune expired trusted devices (default: 120m = 2 hours; 0 = disable periodic timer).
     #[serde(default = "default_trust_cleanup_mins", alias = "web_trust_cleanup_mins")]
     pub trust_cleanup_mins: u64,
+    /// Persistent signed Web Admin login cookie validity in hours (default: 720h = 30 days; range: 1..=8760).
+    #[serde(default = "default_admin_cookie_ttl_hours")]
+    pub admin_cookie_ttl_hours: u64,
     #[serde(default = "default_true")]
     pub p2p_relay_enabled: bool,
     #[serde(default)]
@@ -1096,6 +1184,8 @@ pub struct UserConfigFile {
     pub active_preset: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub presets: Vec<ConfigPreset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub virtual_displays: Vec<VirtualDisplayConfig>,
     #[serde(default, skip_serializing_if = "EdgeGesturesConfig::is_default")]
     pub gestures: EdgeGesturesConfig,
     /// Global base directory for gesture and continuous screenshots (empty = `~/Pictures`).
@@ -1141,12 +1231,14 @@ impl Default for UserConfigFile {
             web_require_approval: false,
             trust_ttl_hours: default_trust_ttl_hours(),
             trust_cleanup_mins: default_trust_cleanup_mins(),
+            admin_cookie_ttl_hours: default_admin_cookie_ttl_hours(),
             p2p_relay_enabled: true,
             ipad: IpadConfigSection::default(),
             web: WebConfigSection::default(),
             polling: PollingConfigSection::default(),
             active_preset: None,
             presets: Vec::new(),
+            virtual_displays: Vec::new(),
             gestures: EdgeGesturesConfig::default(),
             screenshot_dir: String::new(),
             auto_screenshot: AutoScreenshotConfig::default(),
@@ -1252,6 +1344,9 @@ impl UserConfigFile {
         self.port_idle_close_secs = self.port_idle_close_secs.min(86_400);
         self.trust_ttl_hours = self.trust_ttl_hours.min(8_760);
         self.trust_cleanup_mins = self.trust_cleanup_mins.min(10_080);
+        self.admin_cookie_ttl_hours = self
+            .admin_cookie_ttl_hours
+            .clamp(MIN_ADMIN_COOKIE_TTL_HOURS, MAX_ADMIN_COOKIE_TTL_HOURS);
         if self.web_screen_mode == WebScreenMode::FollowIpad && self.web_independent_screen {
             self.web_screen_mode = WebScreenMode::Independent;
         }
@@ -1272,6 +1367,7 @@ impl UserConfigFile {
         } else {
             0
         };
+        self.ipad.mirror_screen = normalize_mirror_screen_id(&self.ipad.mirror_screen);
 
         if self.web.width >= 320 && self.web.height >= 240 {
             self.web.width = self.web.width.clamp(320, 3840) & !1;
@@ -1288,6 +1384,7 @@ impl UserConfigFile {
         } else {
             0
         };
+        self.web.mirror_screen = normalize_mirror_screen_id(&self.web.mirror_screen);
         self.polling.normalize();
         self.active_preset = self
             .active_preset
@@ -1305,6 +1402,49 @@ impl UserConfigFile {
             normalized_presets.push(p);
         }
         self.presets = normalized_presets;
+        let mut normalized_vds: Vec<VirtualDisplayConfig> =
+            Vec::with_capacity(self.virtual_displays.len().min(MAX_VIRTUAL_DISPLAY_PROFILES));
+        let mut seen_vd_ids = std::collections::HashSet::new();
+        let mut seen_vd_serials = std::collections::HashSet::new();
+        let mut next_auto_id = 1u64;
+        for mut vd in std::mem::take(&mut self.virtual_displays) {
+            if normalized_vds.len() >= MAX_VIRTUAL_DISPLAY_PROFILES {
+                break;
+            }
+            if vd.id == 0 || !seen_vd_ids.insert(vd.id) {
+                while !seen_vd_ids.insert(next_auto_id) {
+                    next_auto_id = next_auto_id.saturating_add(1);
+                }
+                vd.id = next_auto_id;
+            }
+            next_auto_id = next_auto_id.max(vd.id.saturating_add(1));
+            let cleaned_name = sanitize_single_line(&vd.name, 48);
+            vd.name = if cleaned_name.is_empty() {
+                format!("虚拟屏 {}", vd.id)
+            } else {
+                cleaned_name
+            };
+            vd.width = if vd.width >= 320 {
+                vd.width.clamp(320, 3840) & !1
+            } else {
+                1280
+            };
+            vd.height = if vd.height >= 240 {
+                vd.height.clamp(240, 2160) & !1
+            } else {
+                720
+            };
+            if vd.serial_num == 0 || !seen_vd_serials.insert(vd.serial_num) {
+                let mut candidate = 0x4944_8000u32.wrapping_add((vd.id as u32) & 0x7FFF);
+                while candidate == 0 || !seen_vd_serials.insert(candidate) {
+                    candidate = 0x4944_8000u32
+                        .wrapping_add((candidate.wrapping_sub(0x4944_8000u32).wrapping_add(1)) & 0x7FFF);
+                }
+                vd.serial_num = candidate;
+            }
+            normalized_vds.push(vd);
+        }
+        self.virtual_displays = normalized_vds;
         self.gestures.validate_and_normalize()?;
         self.screenshot_dir = normalize_screenshot_dir(&self.screenshot_dir)?;
         if self.screenshot_dir.is_empty() && !self.gestures.screenshot_dir.is_empty() {

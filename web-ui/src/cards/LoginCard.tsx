@@ -32,7 +32,7 @@ export function LoginCard({ onLoggedIn }: LoginCardProps) {
       <div class="card">
         <h2>管理员登录</h2>
         <p style={{ color: 'var(--muted)', marginTop: 0 }}>
-          请输入主机启动时显示的管理员口令（或自定义的管理员密码）。
+          请输入主机启动时显示的管理员口令（或自定义的管理员密码）。登录成功后将在本地签发持久认证 Cookie，服务重启或按需唤醒后仍自动保持登录，有效期可在「全局配置」中调整。
         </p>
         <div class="row">
           <input

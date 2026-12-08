@@ -1,5 +1,5 @@
 import { apiPost } from '../api';
-import type { ScreenOption, ShareableWindowInfo } from '../types';
+import type { ShareableWindowInfo } from '../types';
 
 export function fmtUptime(s: number): string {
   const sec = Math.max(0, Math.floor(s || 0));
@@ -47,30 +47,6 @@ export function formatWindowOptionLabel(w: ShareableWindowInfo): string {
     ? `${app} · ${title}`
     : (app || `窗口 #${w.id}`);
   return `${base} (${dims})`;
-}
-
-export function buildViewerScreenOptions(
-  screens: ScreenOption[],
-  supportsIndependent: boolean,
-  windows: ShareableWindowInfo[],
-): { value: string; label: string }[] {
-  const opts: { value: string; label: string }[] = [{ value: '', label: '默认（跟随全局模式）' }];
-  if (supportsIndependent) {
-    opts.push({ value: 'independent', label: '独立网页副屏' });
-  }
-  for (const s of screens) {
-    if (!s || !s.id) continue;
-    const dims = s.width && s.height ? ` (${s.width}×${s.height})` : '';
-    const prefix = s.kind === 'virtual'
-      ? '虚拟屏 · '
-      : (s.kind === 'ipad' ? 'iPad · ' : '');
-    opts.push({ value: s.id, label: `${prefix}${s.name || s.id}${dims}` });
-  }
-  for (const w of windows) {
-    if (!w || !w.id) continue;
-    opts.push({ value: `window:${w.id}`, label: `窗口 · ${formatWindowOptionLabel(w)}` });
-  }
-  return opts;
 }
 
 export function computeVdPopupDims(width: number, height: number): { popupW: number; popupH: number } {

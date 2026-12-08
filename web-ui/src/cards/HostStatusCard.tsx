@@ -263,7 +263,9 @@ export function HostStatusCard({ state, showLogout, onRefresh, onLoggedOut }: Ho
 
   const authSessions = (state.sessions || []).filter((x) => x.authorized).length;
   const onlineViewers = (state.web_viewers || []).length;
-  const modeLabel = s.ipad_screen_mode === 'main' ? '镜像主屏' : '独立扩展屏';
+  const modeLabel = s.ipad_screen_mode === 'main'
+    ? (s.ipad_mirror_screen && s.ipad_mirror_screen !== 'main' ? '镜像指定屏幕' : '镜像主屏')
+    : '独立扩展屏';
   const transports = [h.usb !== false ? 'USB' : '', s.wifi_enabled ? 'Wi-Fi' : '']
     .filter(Boolean)
     .join(' + ') || '仅网页';

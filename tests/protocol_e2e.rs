@@ -66,6 +66,7 @@ fn test_config() -> AppConfig {
         port_idle_close_secs: 300,
         trust_ttl_hours: 72,
         trust_cleanup_mins: 120,
+        admin_cookie_ttl_hours: 720,
         auto_accept: true,
         no_confirm: false,
         trust_usb: false,
@@ -93,6 +94,8 @@ fn test_config() -> AppConfig {
         web_screen_mode: None,
         web_require_approval: false,
         no_web_require_approval: false,
+        web_client_cursor: false,
+        no_web_client_cursor: false,
         qr: false,
         debug: false,
         mock: true,
@@ -5685,7 +5688,68 @@ fn web_admin_virtual_displays_browse_popup_and_per_viewer_screen_e2e() {
     }
     assert!(saw_switched, "viewer WS must receive target_screen switch notification");
 
-    // 7) Destroy ephemeral virtual display -> kicks preview popup & cleans up cleanly
+    // 6.5) Deactivate virtual display via POST /api/admin/virtual-displays/toggle ->
+    //      preserves entry & serial_num, hides from /api/admin/screens, rejects browse,
+    //      and re-activates with identical serial_num!
+    let orig_serial = created["virtual_display"]["serial_num"].as_u64().unwrap_or(0);
+    assert!(orig_serial > 0, "virtual_display must report non-zero serial_num");
+    let deact_payload = format!(r#"{{"id":{vd_id},"active":false}}"#);
+    let (dc, _, db) = http_call_full(
+        addr,
+        "POST",
+        "/api/admin/virtual-displays/toggle",
+        None,
+        Some(&deact_payload),
+    );
+    assert_eq!(dc, 200, "deactivate virtual display failed: {db}");
+    let deact_json: serde_json::Value = serde_json::from_str(&db).unwrap();
+    assert_eq!(deact_json["virtual_display"]["active"], false);
+    assert_eq!(deact_json["virtual_display"]["display_id"], 0);
+    assert_eq!(deact_json["virtual_display"]["serial_num"], orig_serial);
+    assert!(
+        !deact_json["screens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == vd_screen_id),
+        "inactive virtual display must be excluded from live screens list"
+    );
+    assert!(!reg.has_standalone_virtual_displays());
+
+    let browse_inactive_req = format!(r#"{{"screen_id":"{vd_screen_id}"}}"#);
+    let (bic, _, bib) = http_call_full(
+        addr,
+        "POST",
+        "/api/admin/screens/browse",
+        None,
+        Some(&browse_inactive_req),
+    );
+    assert_eq!(bic, 400, "browsing an inactive virtual display must return 400, got: {bib}");
+
+    let react_payload = format!(r#"{{"id":{vd_id},"active":true}}"#);
+    let (rc, _, rb) = http_call_full(
+        addr,
+        "POST",
+        "/api/admin/virtual-displays/toggle",
+        None,
+        Some(&react_payload),
+    );
+    assert_eq!(rc, 200, "reactivate virtual display failed: {rb}");
+    let react_json: serde_json::Value = serde_json::from_str(&rb).unwrap();
+    assert_eq!(react_json["virtual_display"]["active"], true);
+    assert!(react_json["virtual_display"]["display_id"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(react_json["virtual_display"]["serial_num"], orig_serial);
+    assert!(
+        react_json["screens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == vd_screen_id),
+        "reactivated virtual display must reappear in live screens list"
+    );
+    assert!(reg.has_standalone_virtual_displays());
+
+    // 7) Destroy virtual display -> kicks preview popup & cleans up cleanly
     let rm_payload = format!(r#"{{"id":{vd_id}}}"#);
     let (code, _, _) = http_call_full(
         addr,
@@ -10260,4 +10324,891 @@ fn prometheus_metrics_endpoint_admin_only_and_histograms_e2e() {
     stop.store(true, Ordering::SeqCst);
     reg.close_all();
     web.stop();
+}
+
+#[test]
+fn web_client_cursor_ws_overlay_and_pip_fallback_e2e() {
+    use idis::config::WebScreenMode;
+    use idis::platform::mock::MockBackend;
+    use idis::session::SessionRegistry;
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+    use std::time::Instant;
+
+    fn http_get(addr: SocketAddr, path: &str, cookie: Option<&str>) -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let ck = cookie.map(|c| format!("Cookie: {c}\r\n")).unwrap_or_default();
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\n{ck}Connection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, body_out) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, head.to_string(), body_out.to_string())
+    }
+
+    fn http_post_json(
+        addr: SocketAddr,
+        path: &str,
+        cookie: Option<&str>,
+        body: &str,
+    ) -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let ck = cookie.map(|c| format!("Cookie: {c}\r\n")).unwrap_or_default();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{ck}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, body_out) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, head.to_string(), body_out.to_string())
+    }
+
+    fn extract_cookie(head: &str, name: &str) -> Option<String> {
+        let prefix = format!("{name}=");
+        for line in head.lines() {
+            if let Some(rest) = line
+                .strip_prefix("Set-Cookie:")
+                .or_else(|| line.strip_prefix("set-cookie:"))
+            {
+                let pair = rest.trim().split(';').next().unwrap_or("").trim();
+                if pair.starts_with(&prefix) {
+                    return Some(pair.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn ws_open(addr: SocketAddr, cookie: &str) -> TcpStream {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        let ck = if cookie.is_empty() {
+            String::new()
+        } else {
+            format!("Cookie: {cookie}\r\n")
+        };
+        let req = format!(
+            "GET /ws/stream HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n{ck}\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut hdr = Vec::new();
+        let mut b = [0u8; 1];
+        while !hdr.ends_with(b"\r\n\r\n") {
+            s.read_exact(&mut b).unwrap();
+            hdr.push(b[0]);
+        }
+        assert!(
+            String::from_utf8_lossy(&hdr).starts_with("HTTP/1.1 101"),
+            "WS upgrade failed: {}",
+            String::from_utf8_lossy(&hdr)
+        );
+        s
+    }
+
+    fn ws_read(ws: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+        let mut hdr = [0u8; 2];
+        ws.read_exact(&mut hdr).ok()?;
+        let opcode = hdr[0] & 0x0f;
+        let len7 = (hdr[1] & 0x7f) as usize;
+        let len = if len7 == 126 {
+            let mut ext = [0u8; 2];
+            ws.read_exact(&mut ext).ok()?;
+            u16::from_be_bytes(ext) as usize
+        } else if len7 == 127 {
+            let mut ext = [0u8; 8];
+            ws.read_exact(&mut ext).ok()?;
+            u64::from_be_bytes(ext) as usize
+        } else {
+            len7
+        };
+        let mut payload = vec![0u8; len];
+        ws.read_exact(&mut payload).ok()?;
+        Some((opcode, payload))
+    }
+
+    fn ws_send_text(ws: &mut TcpStream, txt: &str) {
+        let payload = txt.as_bytes();
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut frame = Vec::with_capacity(payload.len() + 10);
+        frame.push(0x81);
+        if payload.len() < 126 {
+            frame.push(0x80 | (payload.len() as u8));
+        } else {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        ws.write_all(&frame).unwrap();
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "idis-web-cursor-e2e-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let cfg_path = tmp_dir.join("idis.yaml");
+    let mut cfg = test_config();
+    cfg.config_file = Some(cfg_path.display().to_string());
+    cfg.max_web_viewers = 4;
+    cfg.web_screen_mode = Some(WebScreenMode::Independent);
+    cfg.web_independent_screen = true;
+    let mock = Arc::new(MockBackend::new());
+    *mock.cursor_png.lock().unwrap() = Some(b"\x89PNG\r\n\x1a\nMOCKCURSOR1234".to_vec());
+    let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("cursor-admin-secret".into()),
+        Some("cursor-view-secret".into()),
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .unwrap();
+    let admin_addr = web.addr;
+    let viewer_addr = SocketAddr::from(([127, 0, 0, 1], web.viewer_addr().unwrap().port()));
+
+    // 1) Admin login & verify web_client_cursor defaults to false (independent from iPad client_cursor)
+    let (code, head, _) = http_post_json(
+        admin_addr,
+        "/api/admin/login",
+        None,
+        r#"{"token":"cursor-admin-secret"}"#,
+    );
+    assert_eq!(code, 200);
+    let cookie = extract_cookie(&head, "idis_admin").expect("admin cookie");
+    let (st_code, _, st_body) = http_get(admin_addr, "/api/admin/state", Some(&cookie));
+    assert_eq!(st_code, 200);
+    let st_json: serde_json::Value = serde_json::from_str(&st_body).unwrap();
+    assert_eq!(st_json["settings"]["web_client_cursor"], false);
+    assert_eq!(st_json["settings"]["client_cursor"], false);
+
+    // 2) Viewer login & connect WebSocket viewer to standalone Web screen
+    let (vcode, vhead, _) = http_post_json(
+        viewer_addr,
+        "/api/view/login",
+        None,
+        r#"{"token":"cursor-view-secret"}"#,
+    );
+    assert_eq!(vcode, 200);
+    let view_cookie = extract_cookie(&vhead, "idis_view").expect("viewer cookie");
+    let mut ws = ws_open(viewer_addr, &view_cookie);
+    ws.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+
+    // Wait for initial video init frame so standalone capture is live
+    let mut got_init = false;
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(4) {
+        if let Some((op, payload)) = ws_read(&mut ws) {
+            if op == 0x1 {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                    if v["type"] == "init" {
+                        got_init = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(got_init, "expected initial video init frame on /ws/stream");
+
+    // 3) Toggle web_client_cursor=true via Admin API -> persists to YAML and does NOT flip iPad client_cursor
+    let (set_code, _, set_body) = http_post_json(
+        admin_addr,
+        "/api/admin/settings",
+        Some(&cookie),
+        r#"{"web_client_cursor":true}"#,
+    );
+    assert_eq!(set_code, 200);
+    let set_json: serde_json::Value = serde_json::from_str(&set_body).unwrap();
+    assert_eq!(set_json["web_client_cursor"], true);
+    assert_eq!(set_json["client_cursor"], false);
+    assert!(reg.is_web_client_cursor());
+    assert!(!reg.is_client_cursor());
+    let yaml_text = std::fs::read_to_string(&cfg_path).expect("YAML persisted");
+    assert!(
+        yaml_text.contains("client_cursor: true"),
+        "expected web.client_cursor persisted in YAML:\n{yaml_text}"
+    );
+
+    // 4) Viewer MUST receive cursor_mode=true, binary 0x05 PNG cursor, and binary 0x04 cursor position
+    let mut saw_mode_on = false;
+    let mut saw_pos = false;
+    let mut saw_png = false;
+    let t1 = Instant::now();
+    while t1.elapsed() < Duration::from_secs(4) && !(saw_mode_on && saw_pos && saw_png) {
+        if let Some((op, payload)) = ws_read(&mut ws) {
+            if op == 0x1 {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                    if v["type"] == "cursor_mode" && v["enabled"] == true {
+                        saw_mode_on = true;
+                    }
+                }
+            } else if op == 0x2 && !payload.is_empty() {
+                if payload[0] == 0x04 && payload.len() >= 10 {
+                    let vis = payload[1];
+                    let vw = u16::from_be_bytes([payload[6], payload[7]]);
+                    let vh = u16::from_be_bytes([payload[8], payload[9]]);
+                    assert_eq!(vis, 1, "mock cursor should be visible");
+                    assert!(vw > 0 && vh > 0, "cursor frame must carry positive video dimensions");
+                    saw_pos = true;
+                } else if payload[0] == 0x05 && payload.len() > 13 {
+                    let vw = u16::from_be_bytes([payload[1], payload[2]]);
+                    let vh = u16::from_be_bytes([payload[3], payload[4]]);
+                    assert!(vw > 0 && vh > 0);
+                    assert_eq!(&payload[5..9], b"\x89PNG", "0x05 cursor image must carry PNG signature");
+                    saw_png = true;
+                }
+            }
+        }
+    }
+    assert!(saw_mode_on, "expected cursor_mode=true JSON frame");
+    assert!(saw_pos, "expected 0x04 binary cursor position frame");
+    assert!(saw_png, "expected 0x05 binary cursor PNG frame");
+
+    // 5) Entering native Video PiP MUST temporarily fall back to composited cursor (cursor_mode=false)
+    ws_send_text(&mut ws, r#"{"type":"viewer_pip","active":true}"#);
+    let mut saw_pip_off = false;
+    let t2 = Instant::now();
+    while t2.elapsed() < Duration::from_secs(3) {
+        if let Some((op, payload)) = ws_read(&mut ws) {
+            if op == 0x1 {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                    if v["type"] == "cursor_mode" && v["enabled"] == false {
+                        saw_pip_off = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(saw_pip_off, "entering Video PiP must emit cursor_mode=false fallback");
+
+    // 6) Leaving Video PiP MUST resume client cursor overlay (cursor_mode=true)
+    ws_send_text(&mut ws, r#"{"type":"viewer_pip","active":false}"#);
+    let mut saw_pip_resume = false;
+    let t3 = Instant::now();
+    while t3.elapsed() < Duration::from_secs(3) {
+        if let Some((op, payload)) = ws_read(&mut ws) {
+            if op == 0x1 {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                    if v["type"] == "cursor_mode" && v["enabled"] == true {
+                        saw_pip_resume = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(saw_pip_resume, "leaving Video PiP must resume cursor_mode=true");
+
+    // 7) Disabling web_client_cursor via Admin API MUST push cursor_mode=false immediately
+    let (off_code, _, off_body) = http_post_json(
+        admin_addr,
+        "/api/admin/settings",
+        Some(&cookie),
+        r#"{"web_client_cursor":false}"#,
+    );
+    assert_eq!(off_code, 200);
+    let off_json: serde_json::Value = serde_json::from_str(&off_body).unwrap();
+    assert_eq!(off_json["web_client_cursor"], false);
+    let mut saw_mode_off = false;
+    let t4 = Instant::now();
+    while t4.elapsed() < Duration::from_secs(3) {
+        if let Some((op, payload)) = ws_read(&mut ws) {
+            if op == 0x1 {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                    if v["type"] == "cursor_mode" && v["enabled"] == false {
+                        saw_mode_off = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(saw_mode_off, "disabling web_client_cursor must emit cursor_mode=false");
+
+    // 8) Verify host capture `set_show_cursor` transitions: false (enable) -> true (PiP) -> false (leave PiP) -> true (disable)
+    let show_seq = mock.recorded_show_cursor.lock().unwrap().clone();
+    assert!(
+        show_seq.windows(4).any(|w| w == [false, true, false, true]),
+        "expected set_show_cursor sequence [false, true, false, true] across enable/PiP/resume/disable, got: {show_seq:?}"
+    );
+
+    drop(ws);
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn unified_mirror_screen_targets_and_ws_self_switch_e2e() {
+    use idis::config::{IpadScreenMode, WebScreenMode};
+    use idis::platform::mock::MockBackend;
+    use idis::session::SessionRegistry;
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+    use std::time::Instant;
+
+    fn http_req(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let ck = cookie.map(|c| format!("Cookie: {c}\r\n")).unwrap_or_default();
+        let req = match body {
+            Some(b) => format!(
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{ck}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                b.len()
+            ),
+            None => format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{ck}Connection: close\r\n\r\n"),
+        };
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, body_out) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, head.to_string(), body_out.to_string())
+    }
+
+    fn extract_cookie(head: &str, name: &str) -> Option<String> {
+        let prefix = format!("{name}=");
+        for line in head.lines() {
+            if let Some(rest) = line
+                .strip_prefix("Set-Cookie:")
+                .or_else(|| line.strip_prefix("set-cookie:"))
+            {
+                let pair = rest.trim().split(';').next().unwrap_or("").trim();
+                if pair.starts_with(&prefix) {
+                    return Some(pair.to_string());
+                }
+            }
+        }
+        None
+    }
+
+    fn ws_open(addr: SocketAddr, cookie: &str) -> TcpStream {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(400))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        let req = format!(
+            "GET /ws/stream HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nCookie: {cookie}\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut hdr = Vec::new();
+        let mut b = [0u8; 1];
+        while !hdr.ends_with(b"\r\n\r\n") {
+            s.read_exact(&mut b).unwrap();
+            hdr.push(b[0]);
+        }
+        assert!(String::from_utf8_lossy(&hdr).starts_with("HTTP/1.1 101"));
+        s
+    }
+
+    fn ws_read(ws: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+        let mut hdr = [0u8; 2];
+        ws.read_exact(&mut hdr).ok()?;
+        let opcode = hdr[0] & 0x0f;
+        let len7 = (hdr[1] & 0x7f) as usize;
+        let len = if len7 == 126 {
+            let mut ext = [0u8; 2];
+            ws.read_exact(&mut ext).ok()?;
+            u16::from_be_bytes(ext) as usize
+        } else if len7 == 127 {
+            let mut ext = [0u8; 8];
+            ws.read_exact(&mut ext).ok()?;
+            u64::from_be_bytes(ext) as usize
+        } else {
+            len7
+        };
+        let mut payload = vec![0u8; len];
+        ws.read_exact(&mut payload).ok()?;
+        Some((opcode, payload))
+    }
+
+    fn ws_send_text(ws: &mut TcpStream, txt: &str) {
+        let payload = txt.as_bytes();
+        let mask = [0x21u8, 0x43, 0x65, 0x87];
+        let mut frame = Vec::with_capacity(payload.len() + 10);
+        frame.push(0x81);
+        if payload.len() < 126 {
+            frame.push(0x80 | (payload.len() as u8));
+        } else {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        ws.write_all(&frame).unwrap();
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "idis-unified-mirror-e2e-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let cfg_path = tmp_dir.join("idis.yaml");
+    let mut cfg = test_config();
+    cfg.config_file = Some(cfg_path.display().to_string());
+    cfg.max_web_viewers = 4;
+    let reg = Arc::new(SessionRegistry::new(cfg, Arc::new(MockBackend::new())));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("mirror-admin-secret".into()),
+        Some("mirror-view-secret".into()),
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .unwrap();
+    let admin_addr = web.addr;
+    let viewer_addr = SocketAddr::from(([127, 0, 0, 1], web.viewer_addr().unwrap().port()));
+
+    let (c_login, h_login, _) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        Some(r#"{"token":"mirror-admin-secret"}"#),
+    );
+    assert_eq!(c_login, 200);
+    let admin_cookie = extract_cookie(&h_login, "idis_admin").unwrap();
+
+    // 1) Create a standalone virtual display `vd:1`
+    let (c_vd, _, b_vd) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/virtual-displays",
+        Some(&admin_cookie),
+        Some(r#"{"name":"演示副屏","width":1280,"height":720}"#),
+    );
+    assert_eq!(c_vd, 200, "create VD failed: {b_vd}");
+    let vd_json: serde_json::Value = serde_json::from_str(&b_vd).unwrap();
+    let vd_id = vd_json["virtual_display"]["id"].as_u64().unwrap();
+    let vd_sid = format!("vd:{vd_id}");
+
+    // 2) Set BOTH global iPad and global Web mirror targets to `vd:<id>` and verify persistence + description
+    let patch_body = format!(
+        r#"{{"ipad_screen_mode":"main","ipad_mirror_screen":"{vd_sid}","web_screen_mode":"main","web_mirror_screen":"{vd_sid}"}}"#
+    );
+    let (c_set, _, b_set) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(&patch_body),
+    );
+    assert_eq!(c_set, 200, "set mirror targets failed: {b_set}");
+    let set_json: serde_json::Value = serde_json::from_str(&b_set).unwrap();
+    assert_eq!(set_json["ipad_mirror_screen"], vd_sid);
+    assert_eq!(set_json["web_mirror_screen"], vd_sid);
+    assert_eq!(reg.ipad_screen_mode(), IpadScreenMode::Main);
+    assert_eq!(reg.web_screen_mode(), WebScreenMode::Main);
+    assert_eq!(reg.ipad_mirror_screen(), vd_sid);
+    assert_eq!(reg.web_mirror_screen(), vd_sid);
+    assert!(
+        reg.describe_target_screen(None).contains("演示副屏"),
+        "default label must reflect custom web_mirror_screen, got: {}",
+        reg.describe_target_screen(None)
+    );
+    let yaml_disk = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(
+        yaml_disk.contains(&format!("mirror_screen: {vd_sid}")),
+        "expected mirror_screen persisted in YAML:\n{yaml_disk}"
+    );
+
+    // 3) Security boundary: external non-admin viewer MUST NOT be able to list_screens or switch_screen
+    let (c_vlogin, h_vlogin, _) = http_req(
+        viewer_addr,
+        "POST",
+        "/api/view/login",
+        None,
+        Some(r#"{"token":"mirror-view-secret"}"#),
+    );
+    assert_eq!(c_vlogin, 200);
+    let view_cookie = extract_cookie(&h_vlogin, "idis_view").unwrap();
+    let mut ext_ws = ws_open(viewer_addr, &view_cookie);
+    ws_send_text(&mut ext_ws, r#"{"type":"list_screens"}"#);
+    ws_send_text(&mut ext_ws, r#"{"type":"switch_screen","screen_id":"main"}"#);
+    let t_ext = Instant::now();
+    while t_ext.elapsed() < Duration::from_millis(500) {
+        if let Some((0x1, payload)) = ws_read(&mut ext_ws) {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                assert_ne!(
+                    v["type"], "screens_list",
+                    "non-admin viewer must NEVER receive screens_list"
+                );
+                assert_ne!(
+                    v["type"], "switch_screen_ack",
+                    "non-admin viewer must NEVER receive switch_screen_ack"
+                );
+            }
+        }
+    }
+    drop(ext_ws);
+
+    // 4) Preview session (admin-created) MUST receive screens_list and switch ONLY its own screen
+    //    WITHOUT modifying global `web_screen_mode` / `web_mirror_screen`!
+    let (c_browse, _, b_browse) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/screens/browse",
+        Some(&admin_cookie),
+        Some(r#"{"screen_id":null}"#),
+    );
+    assert_eq!(c_browse, 200, "browse failed: {b_browse}");
+    let browse_json: serde_json::Value = serde_json::from_str(&b_browse).unwrap();
+    let preview_path = browse_json["path"].as_str().unwrap();
+    let (c_pv, h_pv, _) = http_req(viewer_addr, "GET", preview_path, None, None);
+    assert!(c_pv == 200 || c_pv == 302, "preview bootstrap failed: {c_pv}");
+    let preview_cookie = extract_cookie(&h_pv, "idis_preview").expect("preview cookie");
+
+    let mut pv_ws = ws_open(viewer_addr, &preview_cookie);
+    ws_send_text(&mut pv_ws, r#"{"type":"list_screens"}"#);
+    let mut got_screens_list = false;
+    let t_list = Instant::now();
+    while t_list.elapsed() < Duration::from_secs(3) {
+        if let Some((0x1, payload)) = ws_read(&mut pv_ws) {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                if v["type"] == "screens_list" {
+                    let arr = v["screens"].as_array().unwrap();
+                    assert!(
+                        arr.iter().any(|sc| sc["id"] == vd_sid),
+                        "screens_list must include {vd_sid}: {v}"
+                    );
+                    got_screens_list = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(got_screens_list, "preview session must receive screens_list");
+
+    ws_send_text(
+        &mut pv_ws,
+        &format!(r#"{{"type":"switch_screen","screen_id":"{vd_sid}"}}"#),
+    );
+    let mut got_switch_ack = false;
+    let t_sw = Instant::now();
+    while t_sw.elapsed() < Duration::from_secs(3) {
+        if let Some((0x1, payload)) = ws_read(&mut pv_ws) {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                if v["type"] == "switch_screen_ack" {
+                    assert_eq!(v["ok"], true);
+                    assert_eq!(v["target_screen"], vd_sid);
+                    got_switch_ack = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(got_switch_ack, "preview session must receive switch_screen_ack");
+    // Global settings remain completely untouched
+    assert_eq!(reg.web_screen_mode(), WebScreenMode::Main);
+    assert_eq!(reg.web_mirror_screen(), vd_sid);
+
+    drop(pv_ws);
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn persistent_admin_cookie_survives_restart_and_honors_configurable_ttl_e2e() {
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+
+    fn http_raw(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, Vec<String>, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let b = body.unwrap_or("");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nConnection: close\r\n"
+        );
+        if let Some(c) = cookie {
+            req.push_str(&format!("Cookie: {c}\r\n"));
+        }
+        if !b.is_empty() {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(b);
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let set_cookies = head
+            .lines()
+            .filter_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.eq_ignore_ascii_case("set-cookie") {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        (code, set_cookies, resp_body.to_string())
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "idis-persist-cookie-e2e-{}",
+        idis::web::generate_random_hex(6)
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let yaml_path = tmp_dir.join("idis.yaml");
+    let key_path = tmp_dir.join("idis.auth.key");
+
+    // 1) Boot server #1 with explicit admin token on loopback (enforces login even on 127.0.0.1).
+    let mut cfg1 = test_config();
+    cfg1.config_file = Some(yaml_path.display().to_string());
+    cfg1.wifi = false;
+    let reg1 = Arc::new(SessionRegistry::new(cfg1, Arc::new(MockBackend::new())));
+    let stop1 = Arc::new(AtomicBool::new(false));
+    let mut web1 = start_web_server(
+        "127.0.0.1:0",
+        Some("secret-admin-pass-1".to_string()),
+        None,
+        reg1.clone(),
+        LogBuffer::new(),
+        stop1.clone(),
+    )
+    .unwrap();
+    let addr1 = web1.addr;
+
+    // Unauthenticated request is rejected.
+    let (c_unauth, _, _) = http_raw(addr1, "GET", "/api/admin/state", None, None);
+    assert_eq!(c_unauth, 401);
+
+    // Log in -> receives signed persistent cookie with default 720h (2592000s) Max-Age.
+    let (c_login, sc_login, b_login) = http_raw(
+        addr1,
+        "POST",
+        "/api/admin/login",
+        None,
+        Some(r#"{"token":"secret-admin-pass-1"}"#),
+    );
+    assert_eq!(c_login, 200, "login failed: {b_login}");
+    let login_cookie_hdr = sc_login
+        .iter()
+        .find(|h| h.starts_with("idis_admin="))
+        .expect("must set idis_admin cookie");
+    assert!(
+        login_cookie_hdr.contains("Max-Age=2592000"),
+        "default cookie Max-Age should be 720h (2592000s), got: {login_cookie_hdr}"
+    );
+    let cookie_pair_1 = login_cookie_hdr.split(';').next().unwrap().to_string();
+    assert!(cookie_pair_1.starts_with("idis_admin=v1."));
+
+    // Reject out-of-range TTL (0h and 9000h).
+    let (c_bad0, _, _) = http_raw(
+        addr1,
+        "POST",
+        "/api/admin/settings",
+        Some(&cookie_pair_1),
+        Some(r#"{"admin_cookie_ttl_hours":0}"#),
+    );
+    assert_eq!(c_bad0, 400);
+    let (c_bad_hi, _, _) = http_raw(
+        addr1,
+        "POST",
+        "/api/admin/settings",
+        Some(&cookie_pair_1),
+        Some(r#"{"admin_cookie_ttl_hours":9000}"#),
+    );
+    assert_eq!(c_bad_hi, 400);
+
+    // Update cookie TTL to 168h (7 days) -> persists to YAML and re-issues cookie with Max-Age=604800.
+    let (c_set, sc_set, b_set) = http_raw(
+        addr1,
+        "POST",
+        "/api/admin/settings",
+        Some(&cookie_pair_1),
+        Some(r#"{"admin_cookie_ttl_hours":168}"#),
+    );
+    assert_eq!(c_set, 200, "settings update failed: {b_set}");
+    let refreshed_hdr = sc_set
+        .iter()
+        .find(|h| h.starts_with("idis_admin="))
+        .expect("updating TTL must refresh current admin cookie");
+    assert!(
+        refreshed_hdr.contains("Max-Age=604800"),
+        "refreshed cookie Max-Age should be 168h (604800s), got: {refreshed_hdr}"
+    );
+    let cookie_pair_2 = refreshed_hdr.split(';').next().unwrap().to_string();
+    assert!(key_path.exists(), "idis.auth.key must exist alongside idis.yaml");
+    let yaml_text = std::fs::read_to_string(&yaml_path).unwrap();
+    assert!(yaml_text.contains("admin_cookie_ttl_hours: 168"));
+    assert!(
+        !yaml_text.contains("secret_hex"),
+        "signing secret must NEVER be stored inside idis.yaml"
+    );
+
+    // Shut down server #1 completely (simulating idle-exit or restart).
+    stop1.store(true, Ordering::SeqCst);
+    reg1.close_all();
+    web1.stop();
+
+    // 2) Boot brand-new server #2 pointing to the same config dir -> cookie MUST remain valid!
+    let mut cfg2 = test_config();
+    cfg2.config_file = Some(yaml_path.display().to_string());
+    cfg2.wifi = false;
+    let reg2 = Arc::new(SessionRegistry::new(cfg2, Arc::new(MockBackend::new())));
+    let stop2 = Arc::new(AtomicBool::new(false));
+    let mut web2 = start_web_server(
+        "127.0.0.1:0",
+        Some("secret-admin-pass-1".to_string()),
+        None,
+        reg2.clone(),
+        LogBuffer::new(),
+        stop2.clone(),
+    )
+    .unwrap();
+    let addr2 = web2.addr;
+
+    let (c_after_restart, _, b_after_restart) =
+        http_raw(addr2, "GET", "/api/admin/state", Some(&cookie_pair_2), None);
+    assert_eq!(
+        c_after_restart, 200,
+        "persistent cookie must survive full server restart: {b_after_restart}"
+    );
+    let st2: serde_json::Value = serde_json::from_str(&b_after_restart).unwrap();
+    assert_eq!(st2["settings"]["admin_cookie_ttl_hours"], 168);
+
+    // Logout on server #2 persists revocation of cookie_pair_2.
+    let (c_logout, _, _) =
+        http_raw(addr2, "POST", "/api/admin/logout", Some(&cookie_pair_2), Some("{}"));
+    assert_eq!(c_logout, 200);
+    let (c_revoked_now, _, _) =
+        http_raw(addr2, "GET", "/api/admin/state", Some(&cookie_pair_2), None);
+    assert_eq!(c_revoked_now, 401);
+
+    // cookie_pair_1 (from another browser session) is still valid until logout/revoke_all or password change.
+    let (c_other_ok, _, _) =
+        http_raw(addr2, "GET", "/api/admin/state", Some(&cookie_pair_1), None);
+    assert_eq!(c_other_ok, 200);
+
+    stop2.store(true, Ordering::SeqCst);
+    reg2.close_all();
+    web2.stop();
+
+    // 3) Boot server #3 with same password: logged-out cookie_pair_2 stays revoked across restart.
+    let mut cfg3 = test_config();
+    cfg3.config_file = Some(yaml_path.display().to_string());
+    cfg3.wifi = false;
+    let reg3 = Arc::new(SessionRegistry::new(cfg3, Arc::new(MockBackend::new())));
+    let stop3 = Arc::new(AtomicBool::new(false));
+    let mut web3 = start_web_server(
+        "127.0.0.1:0",
+        Some("secret-admin-pass-1".to_string()),
+        None,
+        reg3.clone(),
+        LogBuffer::new(),
+        stop3.clone(),
+    )
+    .unwrap();
+    let (c_still_revoked, _, _) =
+        http_raw(web3.addr, "GET", "/api/admin/state", Some(&cookie_pair_2), None);
+    assert_eq!(
+        c_still_revoked, 401,
+        "logged-out cookie must remain revoked across restarts"
+    );
+    stop3.store(true, Ordering::SeqCst);
+    reg3.close_all();
+    web3.stop();
+
+    // 4) Boot server #4 with rotated admin password -> prior cookies MUST be rejected immediately.
+    let mut cfg4 = test_config();
+    cfg4.config_file = Some(yaml_path.display().to_string());
+    cfg4.wifi = false;
+    let reg4 = Arc::new(SessionRegistry::new(cfg4, Arc::new(MockBackend::new())));
+    let stop4 = Arc::new(AtomicBool::new(false));
+    let mut web4 = start_web_server(
+        "127.0.0.1:0",
+        Some("rotated-admin-pass-2".to_string()),
+        None,
+        reg4.clone(),
+        LogBuffer::new(),
+        stop4.clone(),
+    )
+    .unwrap();
+    let (c_pw_changed, _, _) =
+        http_raw(web4.addr, "GET", "/api/admin/state", Some(&cookie_pair_1), None);
+    assert_eq!(
+        c_pw_changed, 401,
+        "changing explicit admin password must invalidate all prior cookies"
+    );
+
+    stop4.store(true, Ordering::SeqCst);
+    reg4.close_all();
+    web4.stop();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

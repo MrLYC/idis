@@ -1,8 +1,11 @@
 import { apiPost } from '../api';
 import { ConfirmButton } from '../components/ConfirmButton';
+import { PipToggleButton } from '../components/PipToggleButton';
+import { ScreenSelect } from '../components/ScreenSelect';
 import { useToast } from '../components/Toast';
 import type { AdminState, SessionInfo, WebViewerInfo } from '../types';
-import { buildViewerScreenOptions, openScreenPreviewPopup } from '../utils/format';
+import { openScreenPreviewPopup } from '../utils/format';
+import { buildGroupedScreenOptions, resolveScreenDims } from '../utils/screenOptions';
 
 interface ActiveConnectionsCardProps {
   state: AdminState;
@@ -17,39 +20,38 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
   const p2p = state.web_p2p || {};
   const screens = state.screens || [];
   const windows = state.windows || [];
+  const lowPower = !!s.low_power;
+  const supportsIndep = !!state.host.supports_independent_web_screen;
+  const supportsVd = state.host.supports_virtual_display !== false && state.host.capabilities?.virtual_display !== false;
 
-  const screenOpts = buildViewerScreenOptions(
+  const viewerScreenGroups = buildGroupedScreenOptions({
+    mode: 'web_viewer',
     screens,
-    !!state.host.supports_independent_web_screen,
     windows,
-  );
-  const groupedViewerOpts = (() => {
-    const defOpts = screenOpts.filter((o) => !o.value);
-    const dispOpts = screenOpts.filter((o) => o.value && !o.value.startsWith('window:'));
-    const winOpts = screenOpts.filter((o) => o.value.startsWith('window:'));
-    return { defOpts, dispOpts, winOpts };
-  })();
+    supportsIndependent: supportsIndep,
+  });
 
-  const buildIpadScreenOptions = (sess: SessionInfo) => {
+  const resolveIpadPreviewScreen = (sess: SessionInfo): { screenId: string; width: number; height: number; label: string } => {
     const selfFp = (sess.fingerprint || '').trim().toLowerCase();
     const selfName = (sess.name || '').trim().toLowerCase();
-    const opts: { value: string; label: string }[] = [
-      { value: '', label: '默认（跟随全局 iPad 模式）' },
-      { value: 'extend', label: '独立扩展屏' },
-    ];
-    for (const sc of screens) {
-      if (sc.id === 'independent') continue;
-      if (sc.kind === 'ipad') {
-        const scFp = (sc.device_fingerprint || '').trim().toLowerCase();
-        if (selfFp && scFp && selfFp === scFp) continue;
-        if (!selfFp && selfName && sc.id.toLowerCase() === `ipad:${selfName}`) continue;
-      }
-      opts.push({
-        value: sc.id,
-        label: `${sc.kind === 'virtual' ? '虚拟屏 · ' : ''}${sc.name || sc.id}${sc.width && sc.height ? ` (${sc.width}×${sc.height})` : ''}`,
-      });
+    const ownIpadScreen = screens.find((sc) => {
+      if (sc.kind !== 'ipad') return false;
+      const scFp = (sc.device_fingerprint || '').trim().toLowerCase();
+      if (selfFp && scFp && selfFp === scFp) return true;
+      return !selfFp && !!selfName && sc.id.toLowerCase() === `ipad:${selfName}`;
+    });
+    if (ownIpadScreen) {
+      return {
+        screenId: ownIpadScreen.id,
+        width: ownIpadScreen.width || sess.width || 1280,
+        height: ownIpadScreen.height || sess.height || 960,
+        label: `iPad · ${sess.name || 'iPad'}`,
+      };
     }
-    return opts;
+    const target = (sess.target_screen || '').trim();
+    const sid = target && target !== 'extend' ? target : (s.ipad_mirror_screen || 'main');
+    const info = resolveScreenDims(sid, screens, windows, sess.width || 1280, sess.height || 720);
+    return { screenId: sid, width: info.width, height: info.height, label: info.label };
   };
 
   const disconnectSession = async (key: string) => {
@@ -208,10 +210,14 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
             ) : (
               sessions.map((sess: SessionInfo) => {
                 const curTarget = sess.target_screen || '';
-                const rowIpadOpts = buildIpadScreenOptions(sess);
-                if (curTarget && !rowIpadOpts.some((o) => o.value === curTarget)) {
-                  rowIpadOpts.push({ value: curTarget, label: sess.screen_label || curTarget });
-                }
+                const rowIpadGroups = buildGroupedScreenOptions({
+                  mode: 'ipad_session',
+                  screens,
+                  supportsVirtualDisplay: supportsVd,
+                  excludeSelfIpadFp: sess.fingerprint || '',
+                  excludeSelfIpadName: sess.name || '',
+                });
+                const ipadPreview = resolveIpadPreviewScreen(sess);
                 const resTxt = sess.width && sess.height
                   ? `${sess.width}×${sess.height}${sess.hidpi ? ` (${sess.hidpi}x)` : ''}`
                   : '-';
@@ -237,18 +243,13 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
                       </div>
                     </td>
                     <td>
-                      <select
+                      <ScreenSelect
                         value={curTarget}
-                        style={{ padding: '4px 8px', fontSize: '12px', maxWidth: '185px' }}
-                        onChange={(e) => {
-                          const el = e.currentTarget as HTMLSelectElement;
-                          void assignIpadScreen(sess.key, el.value, el, curTarget);
-                        }}
-                      >
-                        {rowIpadOpts.map((o) => (
-                          <option key={o.value} value={o.value}>{o.label}</option>
-                        ))}
-                      </select>
+                        groups={rowIpadGroups}
+                        fallbackLabel={sess.screen_label || curTarget}
+                        style={{ padding: '4px 8px', fontSize: '12px', maxWidth: '210px' }}
+                        onChange={(val, el) => void assignIpadScreen(sess.key, val, el, curTarget)}
+                      />
                     </td>
                     <td>
                       <div class="row" style={{ gap: '5px' }}>
@@ -277,6 +278,22 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
                     </td>
                     <td>
                       <div class="row-actions">
+                        <PipToggleButton
+                          screenId={ipadPreview.screenId}
+                          title={ipadPreview.label}
+                          compact
+                          variant="secondary"
+                          disabled={lowPower || !sess.streaming}
+                          onStatus={(t, k) => showToast(t, k)}
+                        />
+                        <button
+                          type="button"
+                          disabled={lowPower || !sess.streaming}
+                          title={lowPower ? '省电模式下已暂停本地预览' : `在本机打开独立预览窗口：${ipadPreview.label}`}
+                          onClick={() => void openScreenPreviewPopup(ipadPreview.screenId, ipadPreview.width, ipadPreview.height, ipadPreview.label, (t, k) => showToast(t, k))}
+                        >
+                          预览窗
+                        </button>
                         <button type="button" class="danger" onClick={() => void disconnectSession(sess.key)}>
                           断开
                         </button>
@@ -319,7 +336,13 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
               viewers.map((v: WebViewerInfo) => {
                 const curTarget = v.target_screen || '';
                 const isSingleWin = curTarget.startsWith('window:');
-                const hasCurInOpts = !curTarget || screenOpts.some((o) => o.value === curTarget);
+                const viewerPreview = resolveScreenDims(
+                  curTarget || null,
+                  screens,
+                  windows,
+                  state.web_screen?.logical_width || state.web_screen?.width || 1280,
+                  state.web_screen?.logical_height || state.web_screen?.height || 720,
+                );
                 const netDetail = v.target_screen
                   ? '独立画面流'
                   : v.p2p_active && (v.p2p_children || 0) > 0
@@ -346,39 +369,15 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
                       </div>
                     </td>
                     <td>
-                      <select
-                        class="viewer-screen-select"
-                        data-id={v.id}
+                      <ScreenSelect
+                        className="viewer-screen-select"
+                        dataAttrs={{ 'data-id': v.id }}
                         value={curTarget}
+                        groups={viewerScreenGroups}
+                        fallbackLabel={v.screen_label || curTarget}
                         style={{ padding: '4px 8px', fontSize: '12px', maxWidth: '210px' }}
-                        onChange={(e) => {
-                          const el = e.currentTarget as HTMLSelectElement;
-                          void assignViewerScreen(v.id, el.value, el, curTarget);
-                        }}
-                      >
-                        <optgroup label="全局默认">
-                          {groupedViewerOpts.defOpts.map((o) => (
-                            <option key={o.value} value={o.value}>{o.label}</option>
-                          ))}
-                        </optgroup>
-                        {groupedViewerOpts.dispOpts.length > 0 && (
-                          <optgroup label="屏幕与虚拟屏">
-                            {groupedViewerOpts.dispOpts.map((o) => (
-                              <option key={o.value} value={o.value}>{o.label}</option>
-                            ))}
-                          </optgroup>
-                        )}
-                        {groupedViewerOpts.winOpts.length > 0 && (
-                          <optgroup label="应用窗口（仅观看）">
-                            {groupedViewerOpts.winOpts.map((o) => (
-                              <option key={o.value} value={o.value}>{o.label}</option>
-                            ))}
-                          </optgroup>
-                        )}
-                        {!hasCurInOpts && (
-                          <option value={curTarget}>{v.screen_label || curTarget}</option>
-                        )}
-                      </select>
+                        onChange={(val, el) => void assignViewerScreen(v.id, val, el, curTarget)}
+                      />
                     </td>
                     <td>
                       <div class="row" style={{ gap: '4px' }}>
@@ -404,13 +403,24 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
                     <td>
                       <div class="row-actions">
                         {!v.is_preview_only && (
+                          <PipToggleButton
+                            screenId={curTarget || null}
+                            title={v.screen_label || viewerPreview.label}
+                            compact
+                            variant="secondary"
+                            disabled={lowPower}
+                            onStatus={(t, k) => showToast(t, k)}
+                          />
+                        )}
+                        {!v.is_preview_only && (
                           <button
                             type="button"
                             class="btn-preview-viewer"
+                            disabled={lowPower}
                             title="在本机小窗核对这位观众当前看到的画面"
                             onClick={() => void browseRemoteViewer(v)}
                           >
-                            预览
+                            预览窗
                           </button>
                         )}
                         {!v.is_preview_only && !isSingleWin && (

@@ -24,7 +24,9 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
   const [sizeOpt, setSizeOpt] = useState('0x0');
   const [customW, setCustomW] = useState('640');
   const [customH, setCustomH] = useState('360');
+  const [busyId, setBusyId] = useState<number | null>(null);
   const [msg, setMsg] = useState<{ text: string; kind: '' | 'ok' | 'err' | 'warn' }>({ text: '', kind: '' });
+  const activeCount = vds.filter((v) => v.active !== false).length;
 
   const createVd = async () => {
     let reqW = 0;
@@ -57,9 +59,30 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
       return;
     }
     setName('');
-    setMsg({ text: '临时虚拟屏已创建。', kind: 'ok' });
-    showToast('已创建临时虚拟屏', 'ok');
+    setMsg({ text: '独立虚拟屏已创建并激活。', kind: 'ok' });
+    showToast('已创建并激活独立虚拟屏', 'ok');
     await onRefresh();
+  };
+
+  const toggleVd = async (vd: VirtualDisplayInfo, nextActive: boolean) => {
+    setBusyId(vd.id);
+    try {
+      const r = await apiPost('/api/admin/virtual-displays/toggle', { id: vd.id, active: nextActive });
+      if (!r.ok) {
+        const err = r.data?.error || (nextActive ? '激活虚拟屏失败' : '停用虚拟屏失败');
+        setMsg({ text: err, kind: 'err' });
+        showToast(err, 'err');
+        return;
+      }
+      const txt = nextActive
+        ? `虚拟屏「${vd.name}」已激活（macOS 会按原显示器标识自动恢复排列与窗口）。`
+        : `虚拟屏「${vd.name}」已停用（已保留配置与显示器标识，可随时重新激活）。`;
+      setMsg({ text: txt, kind: 'ok' });
+      showToast(nextActive ? `已激活「${vd.name}」` : `已停用「${vd.name}」`, 'ok');
+      await onRefresh();
+    } finally {
+      setBusyId(null);
+    }
   };
 
   const renameVd = async (id: number, nextName: string): Promise<boolean> => {
@@ -75,7 +98,7 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
       showToast(err, 'err');
       return false;
     }
-    setMsg({ text: `临时虚拟屏已改名为「${trimmed}」。`, kind: 'ok' });
+    setMsg({ text: `独立虚拟屏已改名为「${trimmed}」。`, kind: 'ok' });
     showToast(`虚拟屏已改名为「${trimmed}」`, 'ok');
     await onRefresh();
     return true;
@@ -89,8 +112,8 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
       showToast(err, 'err');
       return;
     }
-    setMsg({ text: '临时虚拟屏已销毁。', kind: 'ok' });
-    showToast('已销毁临时虚拟屏', 'ok');
+    setMsg({ text: '独立虚拟屏已永久销毁。', kind: 'ok' });
+    showToast('已销毁独立虚拟屏', 'ok');
     await onRefresh();
   };
 
@@ -125,8 +148,12 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
       <h2>
         <span class="row">
           <span>独立虚拟屏</span>
-          <span id="vdCountBadge" class={`badge ${vds.length > 0 ? 'ok' : 'info'}`}>
-            {vds.length} 块
+          <span id="vdCountBadge" class={`badge ${activeCount > 0 ? 'ok' : 'info'}`}>
+            {vds.length === 0
+              ? '0 块'
+              : activeCount === vds.length
+                ? `${vds.length} 块`
+                : `${activeCount}/${vds.length} 已激活`}
           </span>
         </span>
       </h2>
@@ -198,19 +225,22 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
           {vds.length === 0 ? (
             <span>
               {supportsVd
-                ? '暂无临时虚拟屏，可点击上方「新建虚拟屏」创建。'
+                ? '暂无独立虚拟屏，可点击上方「新建虚拟屏」创建；不需要时可先点「停用」保留窗口布局，后续再一键「激活」。'
                 : '当前平台不支持原生虚拟屏创建（如需扩展屏可外接显示器或安装系统级虚拟显示驱动）。'}
             </span>
           ) : (
             vds.map((v) => {
+              const isActive = v.active !== false;
+              const isBusy = busyId === v.id;
               const vdScreenId = `vd:${v.id}`;
-              const usedByIpads = sessions.filter((x) => x.target_screen === vdScreenId).length;
-              const usedByWeb = (state.web_viewers || []).filter((x) => x.target_screen === vdScreenId).length;
+              const usedByIpads = isActive ? sessions.filter((x) => x.target_screen === vdScreenId).length : 0;
+              const usedByWeb = isActive ? (state.web_viewers || []).filter((x) => x.target_screen === vdScreenId).length : 0;
               return (
               <div
                 key={v.id}
                 class="row"
                 data-vd-row={v.id}
+                data-vd-active={isActive ? '1' : '0'}
                 style={{
                   justifyContent: 'space-between',
                   padding: '6px 8px',
@@ -218,6 +248,7 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
                   borderRadius: '6px',
                   marginBottom: '6px',
                   color: 'var(--text)',
+                  opacity: isActive ? 1 : 0.78,
                 }}
               >
                 <span>
@@ -231,6 +262,9 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
                     onSave={(next) => renameVd(v.id, next)}
                   />{' '}
                   <span class="badge info">{v.width}×{v.height}</span>{' '}
+                  <span class={`badge ${isActive ? 'ok' : ''}`}>
+                    {isActive ? '已激活' : '未激活'}
+                  </span>{' '}
                   {(usedByIpads > 0 || usedByWeb > 0) && (
                     <span class="badge ok">
                       正在观看：{usedByIpads > 0 ? `${usedByIpads} iPad` : ''}{usedByIpads > 0 && usedByWeb > 0 ? ' · ' : ''}{usedByWeb > 0 ? `${usedByWeb} 网页` : ''}
@@ -238,10 +272,24 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
                   )}
                 </span>
                 <span class="row">
+                  <button
+                    type="button"
+                    class={isActive ? undefined : 'ok'}
+                    data-vd-toggle={v.id}
+                    disabled={isBusy || (!isActive && !supportsVd)}
+                    title={
+                      isActive
+                        ? '暂时停用并隐藏该虚拟屏（保留显示器标识，再次激活时 macOS 自动恢复排列与窗口位置）'
+                        : '按原显示器标识重新激活此虚拟屏，macOS 自动恢复原排列与窗口位置'
+                    }
+                    onClick={() => void toggleVd(v, !isActive)}
+                  >
+                    {isBusy ? '处理中…' : (isActive ? '停用' : '激活')}
+                  </button>
                   <PipToggleButton
                     screenId={vdScreenId}
                     title={v.name || `虚拟屏 #${v.id}`}
-                    disabled={lowPower}
+                    disabled={lowPower || !isActive}
                     onStatus={(text, kind) => {
                       setMsg({ text, kind: kind === 'info' ? '' : kind });
                       if (kind === 'warn' || kind === 'err' || kind === 'info') showToast(text, kind);
@@ -249,13 +297,19 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
                   />
                   <button
                     type="button"
-                    disabled={lowPower}
-                    title={lowPower ? '省电模式下已暂停本地预览' : '在本机打开独立预览窗口'}
+                    disabled={lowPower || !isActive}
+                    title={
+                      !isActive
+                        ? '请先激活此虚拟屏'
+                        : lowPower
+                          ? '省电模式下已暂停本地预览'
+                          : '在本机打开独立预览窗口'
+                    }
                     onClick={() => void browseVd(v)}
                   >
                     预览窗
                   </button>
-                  {remoteViewers.length > 0 && (
+                  {isActive && remoteViewers.length > 0 && (
                     <button
                       type="button"
                       class="ok"
@@ -276,6 +330,11 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
             })
           )}
         </div>
+        {vds.length > 0 && (
+          <div style={{ fontSize: '11.5px', color: 'var(--muted)', marginTop: '4px' }}>
+            提示：临时不用时可点「停用」隐藏屏幕并保留配置与显示器标识；再次点「激活」时，macOS 会按同一显示器自动恢复屏幕排列与窗口状态。
+          </div>
+        )}
         {msg.text && <div id="vdActionMsg" class={`msg ${msg.kind}`}>{msg.text}</div>}
       </div>
     </div>

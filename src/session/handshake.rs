@@ -298,8 +298,14 @@ impl SessionRegistry {
                         }
                         return None;
                     }
+                    // Only reap a half-connected Wi-Fi session when NO data TCP channel is attached
+                    // (`s.data_writer.is_none()`). During a live screen switch (e.g. switching an
+                    // already-connected iPad to an external display `display:2`) or mode change,
+                    // `s.capture` is temporarily `None` while `start_capture()` runs, while
+                    // `s.data_writer` remains `Some(...)` and `s.authorized_at` is >15s old.
                     if !s.is_usb
                         && s.authorized
+                        && s.data_writer.is_none()
                         && s.capture.is_none()
                         && !self.host_lock_paused_ipad.load(Ordering::Acquire)
                     {

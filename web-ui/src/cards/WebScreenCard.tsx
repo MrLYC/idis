@@ -2,11 +2,13 @@ import { useState } from 'preact/hooks';
 import { apiPost } from '../api';
 import { ConfirmButton } from '../components/ConfirmButton';
 import { PipToggleButton } from '../components/PipToggleButton';
+import { ScreenSelect } from '../components/ScreenSelect';
 import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
 import { useServerDraft } from '../hooks/useServerDraft';
 import type { AdminState, WebScreenMode } from '../types';
 import { openScreenPreviewPopup } from '../utils/format';
+import { buildGroupedScreenOptions, resolveScreenDims } from '../utils/screenOptions';
 
 interface WebScreenCardProps {
   state: AdminState;
@@ -66,6 +68,7 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
 
   const serverDraft = {
     screenMode: (s.web_screen_mode || (s.web_independent_screen ? 'independent' : 'follow_ipad')) as WebScreenMode,
+    mirrorScreen: s.web_mirror_screen || 'main',
     requireApproval: s.web_require_approval !== false,
     limitKey: limitKeyOf(s.max_web_viewers ?? 0),
     maxViewers: String(s.max_web_viewers ?? 0),
@@ -79,9 +82,11 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
     edgeKey: edgeKeyOf(v.web_max_pixel_edge),
     webEdge: String(v.web_max_pixel_edge || 1920),
     p2pEnabled: s.p2p_relay_enabled !== false,
+    webClientCursor: !!s.web_client_cursor,
   };
 
   const { draft, dirty, patchDraft, reset, markSaved } = useServerDraft(serverDraft, syncGen);
+  const [quickPreviewTarget, setQuickPreviewTarget] = useState('');
   const [msg, setMsg] = useState<{ text: string; kind: '' | 'ok' | 'err' | 'warn' }>({ text: '', kind: '' });
 
   const apply = async () => {
@@ -116,6 +121,7 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
     // Diff-patch only changed fields so unrelated fields (e.g. idle-closed max_web_viewers or CLI overrides) stay untouched.
     const payload: Record<string, unknown> = {};
     if (draft.screenMode !== serverDraft.screenMode) payload.web_screen_mode = draft.screenMode;
+    if (draft.mirrorScreen !== serverDraft.mirrorScreen) payload.web_mirror_screen = draft.mirrorScreen;
     if (draft.requireApproval !== serverDraft.requireApproval) payload.web_require_approval = draft.requireApproval;
     if (maxViewers !== Number(serverDraft.maxViewers)) payload.max_web_viewers = maxViewers;
     if (webFps !== Number(serverDraft.webFps)) payload.web_fps = webFps;
@@ -130,6 +136,7 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
     const srvEdge = serverDraft.edgeKey === '0' ? 0 : Number(serverDraft.webEdge);
     if (edge !== srvEdge) payload.web_max_pixel_edge = edge;
     if (draft.p2pEnabled !== serverDraft.p2pEnabled) payload.p2p_relay_enabled = draft.p2pEnabled;
+    if (draft.webClientCursor !== serverDraft.webClientCursor) payload.web_client_cursor = draft.webClientCursor;
 
     if (Object.keys(payload).length === 0) {
       markSaved(draft);
@@ -150,14 +157,27 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
     await onRefresh();
   };
 
-  const browseDefault = async () => {
-    const ws = state.web_screen;
-    const w = ws?.logical_width || ws?.width || 1280;
-    const h = ws?.logical_height || ws?.height || 720;
-    await openScreenPreviewPopup(null, w, h, '网页副屏默认画面', (text, kind) => {
-      setMsg({ text, kind: kind === 'info' ? '' : kind });
-      showToast(text, kind);
-    });
+  const screens = state.screens || [];
+  const windows = state.windows || [];
+  const previewTargetInfo = resolveScreenDims(
+    quickPreviewTarget,
+    screens,
+    windows,
+    state.web_screen?.logical_width || state.web_screen?.width || 1280,
+    state.web_screen?.logical_height || state.web_screen?.height || 720,
+  );
+
+  const browseSelectedPreview = async () => {
+    await openScreenPreviewPopup(
+      quickPreviewTarget || null,
+      previewTargetInfo.width,
+      previewTargetInfo.height,
+      previewTargetInfo.label,
+      (text, kind) => {
+        setMsg({ text, kind: kind === 'info' ? '' : kind });
+        showToast(text, kind);
+      },
+    );
   };
 
   const resetDefaults = async () => {
@@ -178,15 +198,22 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
     draft.screenMode === 'independent'
       ? '独立网页副屏'
       : draft.screenMode === 'main'
-        ? '镜像电脑主屏'
+        ? `镜像 · ${resolveScreenDims(draft.mirrorScreen, screens, windows).label}`
         : '跟随 iPad 屏幕';
 
   const modeBadgeLabel =
     serverDraft.screenMode === 'independent'
       ? '独立网页副屏'
       : serverDraft.screenMode === 'main'
-        ? '镜像主屏'
+        ? (serverDraft.mirrorScreen === 'main' ? '镜像主屏' : '镜像指定屏')
         : '跟随 iPad';
+
+  const quickPreviewGroups = buildGroupedScreenOptions({
+    mode: 'preview_target',
+    screens,
+    windows,
+    supportsIndependent: supportsIndep,
+  });
 
   return (
     <div class="card">
@@ -195,10 +222,19 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
         <span class="row">
           {dirty && <span class="badge warn" id="webDirtyBadge">待应用</span>}
           <span class="badge info" id="webScreenModeBadge">{modeBadgeLabel}</span>
+          <ScreenSelect
+            id="webQuickPreviewSelect"
+            value={quickPreviewTarget}
+            groups={quickPreviewGroups}
+            ariaLabel="选择要预览或画中画的屏幕"
+            title="选择任意屏幕或窗口，配合右侧「画中画」/「预览窗」即时查看"
+            style={{ padding: '4px 8px', fontSize: '12px', maxWidth: '175px' }}
+            onChange={(val) => setQuickPreviewTarget(val)}
+          />
           <PipToggleButton
             id="btnPipDefaultWebScreen"
-            screenId={null}
-            title="网页副屏默认画面"
+            screenId={quickPreviewTarget || null}
+            title={previewTargetInfo.label}
             compact
             disabled={!!s.low_power}
             onStatus={(text, kind) => {
@@ -211,8 +247,8 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
             id="btnPreviewDefaultWebScreen"
             disabled={!!s.low_power}
             style={{ padding: '4px 10px', fontSize: '12px' }}
-            title={s.low_power ? '省电模式下已暂停本地预览' : '在本机打开可缩放/全屏的预览窗口，核对网页观众看到的默认画面'}
-            onClick={() => void browseDefault()}
+            title={s.low_power ? '省电模式下已暂停本地预览' : `在本机打开可缩放/全屏的预览窗口：${previewTargetInfo.label}`}
+            onClick={() => void browseSelectedPreview()}
           >
             预览窗
           </button>
@@ -227,11 +263,28 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
               options={[
                 { value: 'follow_ipad', label: '跟随 iPad 屏幕' },
                 { value: 'independent', label: '独立网页副屏', disabled: !supportsIndep },
-                { value: 'main', label: '镜像电脑主屏' },
+                { value: 'main', label: '镜像指定屏幕' },
               ]}
               selected={draft.screenMode}
               onSelect={(val) => patchDraft({ screenMode: val as WebScreenMode })}
             />
+            {draft.screenMode === 'main' && (
+              <div class="sku-custom">
+                <label for="webMirrorScreenSelect" style={{ fontSize: '12px', color: 'var(--muted)' }}>
+                  镜像目标：
+                </label>
+                <ScreenSelect
+                  id="webMirrorScreenSelect"
+                  value={draft.mirrorScreen}
+                  groups={buildGroupedScreenOptions({
+                    mode: 'web_mirror_default',
+                    screens,
+                  })}
+                  style={{ padding: '5px 8px', fontSize: '12px', maxWidth: '240px' }}
+                  onChange={(val) => patchDraft({ mirrorScreen: val || 'main' })}
+                />
+              </div>
+            )}
             {s.max_web_viewers === 0 && (
               <div id="webScreenModeHint" style={{ color: 'var(--muted)', fontSize: '12px' }}>
                 对外观看已暂停，此处可提前预配。
@@ -386,7 +439,7 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
           <summary>
             <span>进阶画质与传输调优</span>
             <span style={{ fontWeight: 400, fontSize: '11px' }}>
-              长边上限 {draft.edgeKey === '0' ? '不限' : `${draft.webEdge}px`} · {draft.p2pEnabled ? '多人 P2P 加速' : '纯直连'}
+              长边上限 {draft.edgeKey === '0' ? '不限' : `${draft.webEdge}px`} · {draft.p2pEnabled ? '多人 P2P 加速' : '纯直连'} · {draft.webClientCursor ? '客户端独立光标' : '画面内嵌鼠标'}
             </span>
           </summary>
           <div class="adv-section-body">
@@ -431,6 +484,24 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
                   selected={draft.p2pEnabled ? 'on' : 'off'}
                   onSelect={(val) => patchDraft({ p2pEnabled: val === 'on' })}
                 />
+              </div>
+            </div>
+
+            <div class="sku-row">
+              <div class="sku-label">鼠标光标模式</div>
+              <div class="sku-body">
+                <SkuChips
+                  id="webCursorChips"
+                  options={[
+                    { value: 'host', label: '画面内嵌鼠标' },
+                    { value: 'client', label: '客户端独立光标', okStyle: true },
+                  ]}
+                  selected={draft.webClientCursor ? 'client' : 'host'}
+                  onSelect={(val) => patchDraft({ webClientCursor: val === 'client' })}
+                />
+                <div class="sku-note">
+                  开启后网页副屏隐藏视频内光标、由浏览器独立叠层高频渲染（远程控屏自动消双光标；进入视频画中画时自动回退为画面内嵌鼠标）。
+                </div>
               </div>
             </div>
           </div>

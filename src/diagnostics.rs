@@ -2528,10 +2528,9 @@ fn build_feedback_and_issue_url(
         for id in root_cause_ids.iter().take(4) {
             if let Some(n) = node_by_id.get(id.as_str()) {
                 md.push_str(&format!(
-                    "- **{}**（{} · 涉及代码：`{}`）\n",
+                    "- **{}**（{}）\n",
                     n.label,
                     n.status.zh_label(),
-                    n.source_files.join("`, `")
                 ));
                 for ev in n.evidence.iter().take(3) {
                     md.push_str(&format!(
@@ -2557,10 +2556,9 @@ fn build_feedback_and_issue_url(
                     .filter_map(|cid| node_by_id.get(cid.as_str()).map(|x| x.label.as_str()))
                     .collect();
                 md.push_str(&format!(
-                    "- **{}**（由 `{}` 引发 · 涉及代码：`{}`）\n",
+                    "- **{}**（由 `{}` 引发）\n",
                     n.label,
                     causes.join("` / `"),
-                    n.source_files.join("`, `")
                 ));
             }
         }
@@ -2774,6 +2772,13 @@ mod tests {
         );
         assert!(report.issue_url.starts_with(GITHUB_NEW_ISSUE_BASE));
         assert!(report.feedback_markdown.contains("系统权限门禁"));
+        assert!(
+            !report.feedback_markdown.contains("涉及代码")
+                && !report.feedback_markdown.contains("定位代码")
+                && !report.feedback_markdown.contains("src/platform/macos.rs"),
+            "self-check feedback_markdown must not expose source code locations:\n{}",
+            report.feedback_markdown
+        );
     }
 
     #[test]

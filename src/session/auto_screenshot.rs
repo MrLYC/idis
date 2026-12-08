@@ -688,10 +688,8 @@ fn run_auto_screenshot_worker(
         }
 
         let tag = sanitize_screen_filename_tag(&cfg.screen_id);
-        let stem = format!(
-            "auto_{tag}_{:02}{:02}{:02}_{:03}",
-            parts.hour, parts.minute, parts.second, parts.millis
-        );
+        let ts = super::gestures::format_screenshot_timestamp(parts);
+        let stem = format!("auto_{tag}_{ts}");
         let dest_path = super::gestures::next_unique_png_path(&dated_dir, &stem);
         if let Err(e) = std::fs::rename(&tmp_path, &dest_path) {
             let _ = std::fs::remove_file(&tmp_path);

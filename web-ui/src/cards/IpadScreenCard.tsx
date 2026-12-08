@@ -1,10 +1,12 @@
 import { useMemo, useState } from 'preact/hooks';
 import { apiPost } from '../api';
 import { ConfirmButton } from '../components/ConfirmButton';
+import { ScreenSelect } from '../components/ScreenSelect';
 import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
 import { useServerDraft } from '../hooks/useServerDraft';
 import type { AbrSensitivity, AdminState, IpadScreenMode } from '../types';
+import { buildGroupedScreenOptions } from '../utils/screenOptions';
 
 interface IpadScreenCardProps {
   state: AdminState;
@@ -94,6 +96,7 @@ export function IpadScreenCard({ state, syncGen = 0, onRefresh }: IpadScreenCard
 
   const serverObj = {
     screenMode: (s.ipad_screen_mode || 'extend') as IpadScreenMode,
+    mirrorScreen: s.ipad_mirror_screen || 'main',
     resKey: resKeyOf(v.width, v.height),
     width: String(v.width || 1024),
     height: String(v.height || 768),
@@ -154,6 +157,7 @@ export function IpadScreenCard({ state, syncGen = 0, onRefresh }: IpadScreenCard
     // Diff-patch only changed fields so temporary CLI flags / Eco caps aren't dirtied (CFG-1 / CFG-4).
     const payload: Record<string, unknown> = {};
     if (draft.screenMode !== serverObj.screenMode) payload.ipad_screen_mode = draft.screenMode;
+    if (draft.mirrorScreen !== serverObj.mirrorScreen) payload.ipad_mirror_screen = draft.mirrorScreen;
     const srvW = serverObj.resKey === '0x0' ? 0 : Number(serverObj.width);
     const srvH = serverObj.resKey === '0x0' ? 0 : Number(serverObj.height);
     if (w !== srvW || h !== srvH) {
@@ -230,11 +234,28 @@ export function IpadScreenCard({ state, syncGen = 0, onRefresh }: IpadScreenCard
               id="ipadModeChips"
               options={[
                 { value: 'extend', label: '独立扩展屏', disabled: !supportsVd },
-                { value: 'main', label: '镜像主屏' },
+                { value: 'main', label: '镜像指定屏幕' },
               ]}
               selected={draft.screenMode}
               onSelect={(val) => patchDraft({ screenMode: val as IpadScreenMode })}
             />
+            {draft.screenMode === 'main' && (
+              <div class="sku-custom">
+                <label for="ipadMirrorScreenSelect" style={{ fontSize: '12px', color: 'var(--muted)' }}>
+                  镜像目标：
+                </label>
+                <ScreenSelect
+                  id="ipadMirrorScreenSelect"
+                  value={draft.mirrorScreen}
+                  groups={buildGroupedScreenOptions({
+                    mode: 'ipad_mirror_default',
+                    screens: state.screens || [],
+                  })}
+                  style={{ padding: '5px 8px', fontSize: '12px', maxWidth: '240px' }}
+                  onChange={(val) => patchDraft({ mirrorScreen: val || 'main' })}
+                />
+              </div>
+            )}
           </div>
         </div>
 

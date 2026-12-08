@@ -30,6 +30,8 @@ pub type ReconfigureRecord = (u32, u32, u32, u32, u32, u32);
 pub type DisplayBoundsMap = Arc<Mutex<HashMap<u32, (i32, i32, u32, u32)>>>;
 pub type AdditionalDisplayRecord = (u32, String, i32, i32, u32, u32);
 pub type AdditionalDisplayList = Arc<Mutex<Vec<AdditionalDisplayRecord>>>;
+pub type VirtualDisplayCreationRecord = (String, u32, u32, u32);
+pub type VirtualDisplayCreationList = Arc<Mutex<Vec<VirtualDisplayCreationRecord>>>;
 
 /// Cross-platform mock backend for testing on Linux/CI without macOS frameworks.
 pub struct MockBackend {
@@ -74,6 +76,7 @@ pub struct MockBackend {
     pub sas_sent_calls: Arc<AtomicUsize>,
     pub additional_displays: AdditionalDisplayList,
     pub screenshot_version: Arc<AtomicU64>,
+    pub recorded_virtual_display_creations: VirtualDisplayCreationList,
 }
 
 impl Default for MockBackend {
@@ -122,6 +125,7 @@ impl Default for MockBackend {
             sas_sent_calls: Arc::new(AtomicUsize::new(0)),
             additional_displays: Arc::new(Mutex::new(Vec::new())),
             screenshot_version: Arc::new(AtomicU64::new(1)),
+            recorded_virtual_display_creations: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -443,11 +447,15 @@ impl DisplayBackend for MockBackend {
 
     fn create_standalone_virtual_display(
         &self,
-        _name: &str,
+        name: &str,
         width: u32,
         height: u32,
-        _serial_num: u32,
+        serial_num: u32,
     ) -> Result<Box<dyn StandaloneVirtualDisplayHandle>> {
+        self.recorded_virtual_display_creations
+            .lock()
+            .unwrap()
+            .push((name.to_string(), width, height, serial_num));
         let id = self.next_mock_display_id.fetch_add(1, Ordering::AcqRel);
         let x = ((id - 99) as i32) * 1600;
         self.mock_display_bounds

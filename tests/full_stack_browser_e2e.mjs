@@ -146,6 +146,15 @@ async function main() {
     await page.waitForSelector('#diagGraphSvg [data-diag-node="auth_lock"]');
     const authScope = await page.locator('#diagScopeList').innerText();
     assert.ok(authScope.includes('审批、鉴权与主机锁屏'), `real self-check must catch wrong-passcode auth_lock, got:\n${authScope}`);
+    assert.ok(
+      !authScope.includes('定位代码') && !authScope.includes('src/session/lock_policy.rs'),
+      `self-check UI must not display code locations, got:\n${authScope}`,
+    );
+    const authMd = await page.locator('#diagMarkdownPreview').textContent();
+    assert.ok(
+      !authMd.includes('涉及代码') && !authMd.includes('定位代码'),
+      `self-check feedback_markdown must not include code locations, got:\n${authMd}`,
+    );
     console.log('PASS [Full-Stack 3/8]: Real wrong viewer passcode -> Real Rust self-check caught `auth_lock`');
 
     // 4. Real Viewer browser on real dynamic port with --debug OFF -> trigger real browser fault ->

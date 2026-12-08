@@ -20,6 +20,14 @@ const IDLE_PRESETS = [
   { value: 3600, label: '1 小时' },
 ];
 
+const ADMIN_COOKIE_TTL_PRESETS = [
+  { value: 12, label: '12 小时' },
+  { value: 168, label: '7 天' },
+  { value: 720, label: '30 天', okStyle: true },
+  { value: 2160, label: '90 天' },
+  { value: 8760, label: '1 年' },
+];
+
 const POLLING_PRESETS = [
   { key: 'responsive', label: '极速响应', main: 100, cursor: 8, usb: 500, admin: 1000 },
   { key: 'balanced', label: '默认均衡', main: 250, cursor: 8, usb: 1000, admin: 2000 },
@@ -36,6 +44,7 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
 
   const serverDraft = {
     portIdleSecs: String(s.port_idle_close_secs ?? c.port_idle_close_secs ?? 0),
+    adminCookieTtlHours: String(s.admin_cookie_ttl_hours ?? 720),
     maxExt: String(s.max_extended_screens ?? 2),
     ffmpegPath: s.ffmpeg_path || '',
     shotDir: s.screenshot_dir || '',
@@ -54,6 +63,13 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
   const activeIdleChip = Number.isInteger(parsedIdleSecs) && IDLE_PRESETS.some((pr) => pr.value === parsedIdleSecs)
     ? parsedIdleSecs
     : -1;
+
+  const parsedCookieTtlHours = Number(draft.adminCookieTtlHours);
+  const activeCookieTtlChip =
+    Number.isInteger(parsedCookieTtlHours) &&
+    ADMIN_COOKIE_TTL_PRESETS.some((pr) => pr.value === parsedCookieTtlHours)
+      ? parsedCookieTtlHours
+      : -1;
 
   const activePollPreset = POLLING_PRESETS.find(
     (pr) =>
@@ -104,8 +120,16 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
     await onRefresh();
   };
 
+  const revokeOtherAdminSessions = async () => {
+    const r = await apiPost('/api/admin/settings', { revoke_all_admin_sessions: true });
+    if (!r.ok) { showToast(r.data?.error || '注销其他浏览器失败', 'err'); return; }
+    showToast('已轮换签名密钥，其他已登录浏览器需重新输入口令', 'ok');
+    await onRefresh();
+  };
+
   const saveAllGlobalConfig = async () => {
     const portIdle = Number(draft.portIdleSecs);
+    const adminCookieTtl = Number(draft.adminCookieTtlHours);
     const maxExt = Number(draft.maxExt);
     const lockDelay = Number(draft.lockDelay);
     const autoLock = Number(draft.autoLock);
@@ -116,6 +140,10 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
 
     if (!Number.isInteger(portIdle) || portIdle < 0 || portIdle > 86400) {
       showToast('端口空闲自动关闭需在 0 ~ 86400 秒之间', 'err');
+      return;
+    }
+    if (!Number.isInteger(adminCookieTtl) || adminCookieTtl < 1 || adminCookieTtl > 8760) {
+      showToast('管理员登录有效期需在 1 ~ 8760 小时（1 小时 ~ 1 年）之间', 'err');
       return;
     }
     if (!Number.isInteger(maxExt) || maxExt < 0 || maxExt > 32) {
@@ -142,6 +170,9 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
 
     const payload: Record<string, unknown> = {};
     if (portIdle !== Number(serverDraft.portIdleSecs)) payload.port_idle_close_secs = portIdle;
+    if (adminCookieTtl !== Number(serverDraft.adminCookieTtlHours)) {
+      payload.admin_cookie_ttl_hours = adminCookieTtl;
+    }
     if (maxExt !== Number(serverDraft.maxExt)) payload.max_extended_screens = maxExt;
     if (draft.ffmpegPath.trim() !== serverDraft.ffmpegPath.trim()) payload.ffmpeg_path = draft.ffmpegPath.trim();
     if (draft.shotDir.trim() !== serverDraft.shotDir.trim()) payload.screenshot_dir = draft.shotDir.trim();
@@ -173,6 +204,7 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
     markSaved({
       ...draft,
       portIdleSecs: String(portIdle),
+      adminCookieTtlHours: String(adminCookieTtl),
       maxExt: String(maxExt),
       ffmpegPath: draft.ffmpegPath.trim(),
       shotDir: draft.shotDir.trim(),
@@ -280,6 +312,42 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
           </div>
           <div id="globalScreenshotDirHint" style={{ color: 'var(--muted)', fontSize: '12px', marginTop: '4px' }}>
             保存示例：<code>{`${effectiveShotBase}/idis-${todayStr}`}</code>
+          </div>
+
+          <div style={{ marginTop: '12px', paddingTop: '10px', borderTop: '1px dashed var(--border)' }}>
+            <div class="row" style={{ justifyContent: 'space-between', marginBottom: '6px' }}>
+              <span class="label">管理后台登录有效期（跨重启 / 按需唤醒免登录）</span>
+              <ConfirmButton
+                label="注销其他浏览器"
+                confirmLabel="确认使其他已登录浏览器失效？"
+                className="warn"
+                style={{ padding: '2px 8px', fontSize: '11px' }}
+                onConfirm={revokeOtherAdminSessions}
+              />
+            </div>
+            <div class="row" style={{ gap: '6px' }}>
+              <SkuChips
+                id="adminCookieTtlChips"
+                options={ADMIN_COOKIE_TTL_PRESETS}
+                selected={activeCookieTtlChip}
+                onSelect={(v) => patchDraft({ adminCookieTtlHours: String(v) })}
+              />
+              <input
+                id="adminCookieTtlInput"
+                type="number"
+                min={1}
+                max={8760}
+                style={{ width: '74px', minWidth: '72px', padding: '4px 8px', fontSize: '12px' }}
+                title="管理员本地签名 Cookie 有效期（小时），1 ~ 8760（1 年）"
+                value={draft.adminCookieTtlHours}
+                onInput={(e) => patchDraft({ adminCookieTtlHours: (e.currentTarget as HTMLInputElement).value })}
+                onKeyDown={(e) => { if (e.key === 'Enter') void saveAllGlobalConfig(); }}
+              />
+              <span style={{ color: 'var(--muted)', fontSize: '12px' }}>小时</span>
+            </div>
+            <div style={{ color: 'var(--muted)', fontSize: '11px', marginTop: '4px' }}>
+              使用本地持久签名密钥签发 HttpOnly Cookie；重启或空闲唤醒后仍保持登录，修改管理员口令或点右上角退出会立即失效。
+            </div>
           </div>
         </div>
 

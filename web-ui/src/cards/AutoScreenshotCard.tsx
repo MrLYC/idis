@@ -4,6 +4,7 @@ import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
 import { useServerDraft } from '../hooks/useServerDraft';
 import type { AdminState } from '../types';
+import { formatScreenTargetLabel } from '../utils/screenOptions';
 
 interface AutoScreenshotCardProps {
   state: AdminState;
@@ -79,7 +80,7 @@ export function AutoScreenshotCard({ state, syncGen = 0, onRefresh }: AutoScreen
     ...(screens.length === 0 ? [{ value: 'main', label: '电脑主屏幕' }] : []),
     ...screens.map((sc) => ({
       value: sc.id,
-      label: `${sc.name || sc.id}${sc.width && sc.height ? ` (${sc.width}×${sc.height})` : ''}`,
+      label: formatScreenTargetLabel(sc),
     })),
   ];
 

@@ -372,6 +372,7 @@ pub struct SessionRegistry {
     close_web_sharing_handler: Mutex<Option<CloseWebSharingHandler>>,
     allow_input: AtomicBool,
     client_cursor: Arc<AtomicBool>,
+    web_client_cursor: Arc<AtomicBool>,
     web_require_approval: AtomicBool,
     input_counters: InputCounters,
     low_power: Arc<AtomicBool>,
@@ -393,6 +394,7 @@ pub struct SessionRegistry {
     last_capture_error: Arc<Mutex<Option<CaptureErrorNotice>>>,
     next_virtual_display_id: AtomicU64,
     virtual_display_shutdown_epoch: AtomicU64,
+    virtual_display_op_lock: Mutex<()>,
     screen_label_epoch: AtomicU64,
     standalone_virtual_displays: Arc<Mutex<Vec<StandaloneVirtualDisplayEntry>>>,
     ipad_video_settings_gen: Arc<AtomicU64>,
@@ -409,7 +411,9 @@ pub struct SessionRegistry {
     standalone_web_resume_after: Mutex<Option<Instant>>,
     web_abr_accum: Arc<Mutex<WebAbrAccum>>,
     ipad_screen_mode: Arc<AtomicU8>,
+    ipad_mirror_screen: Mutex<String>,
     web_screen_mode: Arc<AtomicU8>,
+    web_mirror_screen: Mutex<String>,
     /// Session ID of the single primary iPad streaming to `FollowIpad` Web viewers (prevents
     /// multi-iPad IPPP stream interleaving into one SharedWebMuxer).
     web_follow_ipad_session_id: Arc<AtomicU64>,
@@ -431,6 +435,7 @@ pub struct SessionRegistry {
     port_idle_close_secs: AtomicU64,
     trust_ttl_hours: AtomicU64,
     trust_cleanup_mins: AtomicU64,
+    admin_cookie_ttl_hours: AtomicU64,
     host_lock_mutex: Mutex<()>,
     lock_apply_mutex: Mutex<()>,
     lock_state_epoch: AtomicU64,
@@ -625,6 +630,18 @@ impl SessionRegistry {
                 .unwrap_or(false)
         };
         let client_cursor = Arc::new(AtomicBool::new(eff_client_cursor));
+        let eff_web_client_cursor =
+            if config.no_web_client_cursor || has_cli_flag("--no-web-client-cursor") {
+                false
+            } else if has_cli_flag("--web-client-cursor") || config.web_client_cursor {
+                config.web_client_cursor
+            } else {
+                loaded_yaml
+                    .as_ref()
+                    .map(|y| y.web.client_cursor)
+                    .unwrap_or(false)
+            };
+        let web_client_cursor = Arc::new(AtomicBool::new(eff_web_client_cursor));
         let eff_web_require_approval =
             if config.no_web_require_approval || has_cli_flag("--no-web-require-approval") {
                 false
@@ -724,6 +741,14 @@ impl SessionRegistry {
                 .map(|y| y.ipad_screen_mode)
                 .unwrap_or(crate::config::IpadScreenMode::Extend)
         };
+        let eff_ipad_mirror_screen = loaded_yaml
+            .as_ref()
+            .map(|y| crate::user_config::normalize_mirror_screen_id(&y.ipad.mirror_screen))
+            .unwrap_or_else(|| "main".to_string());
+        let eff_web_mirror_screen = loaded_yaml
+            .as_ref()
+            .map(|y| crate::user_config::normalize_mirror_screen_id(&y.web.mirror_screen))
+            .unwrap_or_else(|| "main".to_string());
         let ipad_screen_mode = Arc::new(AtomicU8::new(eff_ipad_mode.as_u8()));
         let web_screen_mode = Arc::new(AtomicU8::new(eff_web_mode.as_u8()));
         let (init_fps, init_bitrate, init_quality) = match config.quality {
@@ -885,6 +910,20 @@ impl SessionRegistry {
                 .unwrap_or(config.trust_cleanup_mins)
         }
         .min(10_080);
+        let eff_admin_cookie_ttl_hours = if has_cli_flag("--admin-cookie-ttl-hours")
+            || config.admin_cookie_ttl_hours != crate::user_config::DEFAULT_ADMIN_COOKIE_TTL_HOURS
+        {
+            config.admin_cookie_ttl_hours
+        } else {
+            loaded_yaml
+                .as_ref()
+                .map(|y| y.admin_cookie_ttl_hours)
+                .unwrap_or(config.admin_cookie_ttl_hours)
+        }
+        .clamp(
+            crate::user_config::MIN_ADMIN_COOKIE_TTL_HOURS,
+            crate::user_config::MAX_ADMIN_COOKIE_TTL_HOURS,
+        );
         let raw_web_w = if has_cli_flag("--web-width") || config.web_width != 1280 {
             config.web_width
         } else {
@@ -1020,6 +1059,16 @@ impl SessionRegistry {
             .as_ref()
             .map(|y| y.auto_screenshot.clone())
             .unwrap_or_default();
+        let init_virtual_displays = loaded_yaml
+            .as_ref()
+            .map(|y| y.virtual_displays.clone())
+            .unwrap_or_default();
+        let next_vd_id = init_virtual_displays
+            .iter()
+            .map(|v| v.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
         let reg = Self {
             config,
             backend,
@@ -1036,6 +1085,7 @@ impl SessionRegistry {
             close_web_sharing_handler: Mutex::new(None),
             allow_input,
             client_cursor,
+            web_client_cursor,
             web_require_approval,
             input_counters: InputCounters::default(),
             low_power,
@@ -1057,8 +1107,9 @@ impl SessionRegistry {
             ffmpeg_path: Arc::new(Mutex::new(init_ffmpeg_path)),
             last_gesture: Mutex::new(None),
             last_capture_error: Arc::new(Mutex::new(None)),
-            next_virtual_display_id: AtomicU64::new(1),
+            next_virtual_display_id: AtomicU64::new(next_vd_id),
             virtual_display_shutdown_epoch: AtomicU64::new(1),
+            virtual_display_op_lock: Mutex::new(()),
             screen_label_epoch: AtomicU64::new(1),
             standalone_virtual_displays: Arc::new(Mutex::new(Vec::new())),
             ipad_video_settings_gen: Arc::new(AtomicU64::new(1)),
@@ -1075,7 +1126,9 @@ impl SessionRegistry {
             standalone_web_resume_after: Mutex::new(None),
             web_abr_accum: Arc::new(Mutex::new(WebAbrAccum::default())),
             ipad_screen_mode,
+            ipad_mirror_screen: Mutex::new(eff_ipad_mirror_screen),
             web_screen_mode,
+            web_mirror_screen: Mutex::new(eff_web_mirror_screen),
             web_follow_ipad_session_id: Arc::new(AtomicU64::new(0)),
             web_controller_id: Arc::new(AtomicU64::new(0)),
             web_controller_mouse_down: Arc::new(Mutex::new(None)),
@@ -1089,6 +1142,7 @@ impl SessionRegistry {
             port_idle_close_secs: AtomicU64::new(eff_port_idle_close),
             trust_ttl_hours: AtomicU64::new(eff_trust_ttl_hours),
             trust_cleanup_mins: AtomicU64::new(eff_trust_cleanup_mins),
+            admin_cookie_ttl_hours: AtomicU64::new(eff_admin_cookie_ttl_hours),
             host_lock_mutex: Mutex::new(()),
             lock_apply_mutex: Mutex::new(()),
             lock_state_epoch: AtomicU64::new(1),
@@ -1109,6 +1163,9 @@ impl SessionRegistry {
             tty_reader_started: AtomicBool::new(false),
             cached_shareable_windows: Mutex::new(None),
         };
+        if !init_virtual_displays.is_empty() {
+            reg.restore_virtual_displays_from_config(&init_virtual_displays);
+        }
         if migrated_or_new {
             reg.persist_current_settings();
         }
@@ -1372,6 +1429,26 @@ impl SessionRegistry {
             self.persist_config_patch(|c| c.trust_cleanup_mins = clamped);
         }
         self.notify_lifecycle_wakeup();
+    }
+
+    pub fn admin_cookie_ttl_hours(&self) -> u64 {
+        self.admin_cookie_ttl_hours.load(Ordering::Acquire)
+    }
+
+    pub fn admin_cookie_ttl_secs(&self) -> u64 {
+        self.admin_cookie_ttl_hours().saturating_mul(3600)
+    }
+
+    pub fn set_admin_cookie_ttl_hours(&self, hours: u64) {
+        let clamped = hours.clamp(
+            crate::user_config::MIN_ADMIN_COOKIE_TTL_HOURS,
+            crate::user_config::MAX_ADMIN_COOKIE_TTL_HOURS,
+        );
+        let prev = self.admin_cookie_ttl_hours.swap(clamped, Ordering::AcqRel);
+        if prev != clamped {
+            info!("Admin login cookie TTL updated: {prev}h -> {clamped}h");
+            self.persist_config_patch(|c| c.admin_cookie_ttl_hours = clamped);
+        }
     }
 
     fn connected_client_fingerprints(&self) -> Vec<String> {

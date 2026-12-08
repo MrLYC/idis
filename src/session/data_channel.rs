@@ -198,6 +198,25 @@ impl SessionRegistry {
         Ok(normalized)
     }
 
+    pub(super) fn restart_default_following_ipad_captures(&self) {
+        let targets: Vec<(String, u64, SharedFrameWriter)> = {
+            let map = self.sessions.lock().unwrap();
+            map.iter()
+                .filter_map(|(k, s)| {
+                    if !s.authorized || s.target_screen.is_some() {
+                        return None;
+                    }
+                    Some((k.clone(), s.id, s.data_writer.clone()?))
+                })
+                .collect()
+        };
+        for (key, sid, dw) in targets {
+            if let Err(e) = self.attach_data_channel_inner(&key, Some(sid), dw, false) {
+                warn!("[{key}] Live mirror target switch failed: {e:#}");
+            }
+        }
+    }
+
     fn resolve_ipad_capture_target(
         &self,
         target_screen: Option<&str>,
@@ -217,7 +236,23 @@ impl SessionRegistry {
                 return (crate::config::CaptureMode::Mirror, resolved.display_id);
             }
         }
-        (self.effective_ipad_capture_mode(), self.config.display_id)
+        let eff_mode = self.effective_ipad_capture_mode();
+        if eff_mode == crate::config::CaptureMode::Main {
+            let mirror_sid = self.ipad_mirror_screen();
+            if !mirror_sid.is_empty() && mirror_sid != "main" {
+                if let Some(resolved) = super::window_routing::resolve_screen_target_from_parts(
+                    &mirror_sid,
+                    &self.backend,
+                    &self.sessions,
+                    &self.standalone_virtual_displays,
+                    &self.standalone_web_capture,
+                    &self.custom_web_captures,
+                ) {
+                    return (crate::config::CaptureMode::Mirror, resolved.display_id);
+                }
+            }
+        }
+        (eff_mode, self.config.display_id)
     }
 
     fn attach_data_channel_inner(
@@ -2244,10 +2279,7 @@ impl SessionRegistry {
                 let base_dir = crate::user_config::resolve_screenshot_base_dir(&dir_raw);
                 let parts = super::gestures::local_date_time_now();
                 let dated_dir = super::gestures::dated_screenshot_dir(&base_dir, parts);
-                let stem = format!(
-                    "idis-{:04}{:02}{:02}-{:02}{:02}{:02}-{:03}",
-                    parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second, parts.millis
-                );
+                let stem = format!("idis-{}", super::gestures::format_screenshot_timestamp(parts));
                 let dest_path = super::gestures::next_unique_png_path(&dated_dir, &stem);
                 match super::gestures::ensure_dated_screenshot_dir(&dated_dir) {
                     Ok(()) => {

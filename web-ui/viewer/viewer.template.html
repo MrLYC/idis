@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>idis 网页副屏</title>
+<style>
+/*__VIEWER_CSS__*/
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>idis</span>
+    <span class="badge info" id="hdrVersion">网页副屏</span>
+    <span class="badge warn hidden" id="hdrDebugBadge" title="DEBUG 日志级别已开启">DEBUG 日志</span>
+  </div>
+  <div class="tabs">
+    <a class="tab hidden" id="tabAdmin" href="/" style="text-decoration:none;display:inline-flex;align-items:center">管理后台</a>
+    <button class="tab active" id="tabView">网页副屏</button>
+  </div>
+</header>
+
+<main>
+  <!-- ==================== VIEWER LOGIN ==================== -->
+  <section id="secViewLogin" class="login-wrap hidden">
+    <div class="card">
+      <h2>观看网页副屏</h2>
+      <p style="color:var(--muted);margin-top:0">请输入管理员指定的<strong>观看口令</strong>以实时查看主机网页副屏。</p>
+      <div class="row">
+        <input id="viewPassInput" type="password" placeholder="观看口令" style="flex:1" onkeydown="if(event.key==='Enter')viewerLogin()">
+        <button class="primary" onclick="viewerLogin()">进入观看</button>
+      </div>
+      <div id="viewLoginMsg" class="msg"></div>
+    </div>
+  </section>
+
+  <!-- ==================== VIEWER APPROVAL ==================== -->
+  <section id="secViewApproval" class="login-wrap hidden">
+    <div class="card">
+      <h2>等待管理员审批</h2>
+      <p style="color:var(--muted);margin-top:0">主机已开启网页观看审批，请在管理后台或主机终端点击「允许并信任」或「仅本次允许」。</p>
+      <div class="stat" style="margin-bottom:12px">
+        <div style="font-size:13px"><strong>浏览器：</strong><span id="approvalClientLabel">-</span></div>
+        <div style="font-size:12px;color:var(--muted);margin-top:4px">设备指纹：<code id="approvalClientFp">-</code></div>
+      </div>
+      <div id="viewApprovalMsg" class="msg">正在向主机发送审批请求...</div>
+      <div class="row" style="margin-top:12px">
+        <button class="primary" id="btnRetryApproval" onclick="requestViewerApproval(true)">重新申请审批</button>
+        <button onclick="viewerLogout()">退出观看</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- ==================== VIEWER STAGE ==================== -->
+  <section id="secViewStage" class="hidden">
+    <div class="card">
+      <div class="viewer-toolbar">
+        <div class="row">
+          <span class="badge info" id="streamStatus">未连接</span>
+          <span class="badge info hidden" id="streamSourceBadge"></span>
+          <span class="badge ok hidden" id="streamP2pBadge"></span>
+          <span class="badge info" id="controlModeBadge" title="网页观看端默认为只读模式；管理员授予主控后可直接操作键鼠">只读 · 滚轮/双指缩放 · 拖拽</span>
+          <span id="streamMeta" style="color:var(--muted);font-size:12px"></span>
+        </div>
+        <div class="row">
+          <button class="hidden" id="btnToggleControlPause" onclick="toggleRemoteControlActive()">暂停控制</button>
+          <button type="button" class="hidden" id="btnControlHotkeyCfg" onclick="toggleControlHotkeyPopover()" title="配置快速切换主控/观看模式的快捷键">⌨️ 切控热键</button>
+          <span class="row hidden" id="controlQuickKeys" style="gap:4px">
+            <button type="button" class="primary" id="btnMobileKeyboard" onclick="toggleMobileKeyboard()" title="呼出移动端软键盘与常用功能键">⌨️ 键盘</button>
+            <button type="button" id="btnClipboardSync" onclick="toggleClipboardDock()" title="主控专属剪贴板同步（手动读取或写入主机纯文本剪贴板）">📋 剪贴板</button>
+            <button type="button" onclick="sendQuickKeySpecial(0x35)" title="发送 Esc">Esc</button>
+            <button type="button" onclick="sendQuickKeySpecial(0x30)" title="发送 Tab">Tab</button>
+            <button type="button" onclick="sendQuickKeySpecial(0x33)" title="发送退格">⌫</button>
+            <button type="button" onclick="sendQuickKeySpecial(0x24)" title="发送回车">⏎</button>
+            <button type="button" class="hidden" id="btnSendSas" onclick="sendHostSas()" title="发送 Windows 安全注意序列 (Ctrl+Alt+Del) 以唤醒锁屏密码框">Ctrl+Alt+Del</button>
+            <input id="remoteTextInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" placeholder="输入文本后回车发送" style="width:160px;padding:4px 8px;font-size:12px" onkeydown="onRemoteTextKeydown(event, 'remoteTextInput')" onbeforeinput="onRemoteTextBeforeInput(event, 'remoteTextInput')">
+            <button type="button" onclick="sendRemoteTextInput('remoteTextInput')" title="发送输入框文本">发送</button>
+          </span>
+          <select class="hidden" id="viewerScreenSelect" aria-label="切换当前观看画面" title="仅切换当前窗口的观看画面（不影响其他在线观众）" style="padding:5px 8px;font-size:12px;max-width:210px" onfocus="requestViewerScreenList()" onchange="onViewerScreenSelectChange(this)"></select>
+          <span class="zoom-group" id="viewerZoomGroup" title="缩放画面（仅只读/退出主控时可用：支持鼠标滚轮、触控板/双指捏合，放大后可拖拽，按 0 重置）">
+            <button aria-label="缩小" onclick="stepViewZoom(-0.25)">−</button>
+            <button id="btnZoomReset" aria-label="重置缩放" onclick="resetViewZoom()">100%</button>
+            <button aria-label="放大" onclick="stepViewZoom(0.25)">+</button>
+          </span>
+          <button onclick="reconnectStream()">重连画面</button>
+          <button id="btnToggleFit" onclick="toggleFit()">适应/铺满</button>
+          <button id="btnVideoPip" aria-pressed="false" onclick="toggleVideoPip()" title="弹出无边框置顶视频画中画小窗（纯观看）">画中画</button>
+          <button class="primary" id="btnFullscreen" aria-pressed="false" onclick="togglePageFullscreen()">网页全屏 (F)</button>
+          <button onclick="viewerLogout()">退出观看</button>
+        </div>
+      </div>
+      <div class="viewer-stage" id="viewerStage" onmousemove="wakeFsHud(event)" ontouchstart="wakeFsHud(event)">
+        <video id="screenVideo" autoplay muted playsinline></video>
+        <img id="remoteCursorOverlay" class="remote-cursor-overlay hidden" alt="" draggable="false">
+        <div class="tap-ripple" id="tapRipple"></div>
+        <div class="stage-overlay hidden" id="stageOverlay" onclick="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()">
+          <div class="ov-title" id="stageOverlayTitle">连接中...</div>
+          <div class="ov-sub" id="stageOverlaySub"></div>
+          <button class="primary hidden" id="stageOverlayBtn" onclick="reconnectStream()">重连画面</button>
+        </div>
+        <div class="fs-hud" id="fsHud" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()">
+          <span class="fs-hud-drag" id="fsHudDragHandle" title="按住拖动控制栏位置（双击恢复默认右上角）" aria-label="拖动全屏控制栏">⋮⋮</span>
+          <span class="badge info" id="fsStreamStatus">未连接</span>
+          <span class="badge info hidden" id="fsStreamSourceBadge"></span>
+          <span class="badge ok hidden" id="fsStreamP2pBadge"></span>
+          <span id="fsStreamMeta" style="color:var(--muted);font-size:12px"></span>
+          <select class="hidden" id="fsViewerScreenSelect" aria-label="切换当前观看画面" title="仅切换当前窗口的观看画面" style="padding:4px 8px;font-size:12px;max-width:190px" onfocus="requestViewerScreenList()" onchange="onViewerScreenSelectChange(this)"></select>
+          <button class="hidden" id="fsBtnToggleControl" onclick="toggleRemoteControlActive()">控制权</button>
+          <button type="button" class="hidden" id="fsBtnControlHotkeyCfg" onclick="toggleControlHotkeyPopover()" title="配置快速切换主控/观看模式的快捷键">⌨️ 热键</button>
+          <button class="primary hidden" id="fsBtnMobileKeyboard" onclick="toggleMobileKeyboard()" title="呼出软键盘">⌨️ 键盘</button>
+          <button class="hidden" id="fsBtnClipboardSync" onclick="toggleClipboardDock()" title="主控专属剪贴板同步">📋 剪贴板</button>
+          <span class="zoom-group" id="fsZoomGroup">
+            <button aria-label="缩小" onclick="stepViewZoom(-0.25)">−</button>
+            <button id="fsBtnZoomReset" aria-label="重置缩放" onclick="resetViewZoom()">100%</button>
+            <button aria-label="放大" onclick="stepViewZoom(0.25)">+</button>
+          </span>
+          <button id="fsBtnToggleFit" onclick="toggleFit()">适应/铺满</button>
+          <button id="fsBtnVideoPip" aria-pressed="false" onclick="toggleVideoPip()" title="弹出无边框置顶画中画小窗">画中画</button>
+          <button onclick="reconnectStream()">重连</button>
+          <button class="primary" id="fsBtnFullscreen" aria-pressed="true" onclick="togglePageFullscreen()">退出全屏 (Esc)</button>
+        </div>
+        <button type="button" class="fs-hud-pull" id="fsHudPull" onclick="event.stopPropagation(); wakeFsHud(true)" onpointerdown="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation(); wakeFsHud(true)" title="展开顶部控制条">⋯ 控制栏</button>
+        <div class="clipboard-dock hidden" id="clipboardDock" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()" onpointerdown="event.stopPropagation()" onpointermove="event.stopPropagation()" onpointerup="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()" onkeydown="event.stopPropagation()" onkeyup="event.stopPropagation()">
+          <div class="row" style="justify-content:space-between;align-items:center">
+            <strong style="font-size:13px">主控剪贴板同步</strong>
+            <button type="button" onclick="closeClipboardDock()">关闭</button>
+          </div>
+          <textarea id="clipboardTextArea" placeholder="在此粘贴文本后点击「写入主机」，或点「读取主机」拉取主机剪贴板（仅纯文本，上限 64 KiB）"></textarea>
+          <div class="row" style="gap:6px;flex-wrap:wrap">
+            <button type="button" class="primary" id="btnClipboardPull" onclick="pullHostClipboard()">读取主机</button>
+            <button type="button" class="ok" id="btnClipboardPush" onclick="pushHostClipboard()">写入主机</button>
+            <button type="button" id="btnClipboardCopyLocal" onclick="copyClipboardBoxToLocal()">复制本机</button>
+          </div>
+        </div>
+        <div class="hotkey-popover hidden" id="controlHotkeyPopover" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()" onpointerdown="event.stopPropagation()" onpointermove="event.stopPropagation()" onpointerup="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()">
+          <div class="row" style="justify-content:space-between;align-items:center">
+            <strong style="font-size:13px">主控 / 观看切换快捷键</strong>
+            <button type="button" onclick="closeControlHotkeyPopover()">关闭</button>
+          </div>
+          <div class="row" style="justify-content:space-between;align-items:center">
+            <span style="font-size:12px;color:var(--muted)">当前快捷键</span>
+            <span class="hotkey-kbd" id="controlHotkeyDisplay">Ctrl+Shift+M</span>
+          </div>
+          <button type="button" class="primary" id="btnRecordControlHotkey" onclick="toggleControlHotkeyRecording()">点击录入新快捷键</button>
+          <div class="hotkey-presets" id="controlHotkeyPresets">
+            <button type="button" onclick="applyControlHotkeyPreset('ctrl_shift_m')">Ctrl+Shift+M</button>
+            <button type="button" onclick="applyControlHotkeyPreset('alt_shift_c')">Alt+Shift+C</button>
+            <button type="button" onclick="applyControlHotkeyPreset('f8')">F8</button>
+            <button type="button" onclick="applyControlHotkeyPreset('none')">关闭快捷键</button>
+          </div>
+          <div style="font-size:11px;color:var(--muted)" id="controlHotkeyHint">支持 Ctrl/Alt/Cmd 组合键或 F1–F12，全屏与主控模式下均会优先本地拦截生效。</div>
+        </div>
+        <div class="mobile-kbd-dock hidden" id="mobileKbdDock" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()" onpointerdown="event.stopPropagation()" onpointermove="event.stopPropagation()" onpointerup="event.stopPropagation()" onpointercancel="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()" ontouchmove="event.stopPropagation()" ontouchend="event.stopPropagation()" ontouchcancel="event.stopPropagation()">
+          <div class="mobile-kbd-head">
+            <div class="mobile-kbd-drag" id="mobileKbdDragHandle" title="上下拖动软键盘位置">⋮⋮ 拖动移动软键盘</div>
+            <div class="mobile-kbd-head-actions">
+              <button type="button" id="btnMobileKbdPos" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="toggleMobileKeyboardPosition()" title="一键切换软键盘到顶部或底部">⬆ 移至顶部</button>
+              <button type="button" onclick="closeMobileKeyboard()">收起</button>
+            </div>
+          </div>
+          <form class="mobile-kbd-row" onsubmit="event.preventDefault(); submitRemoteTextInputDedup('mobileKbdInput', true)">
+            <input id="mobileKbdInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" placeholder="输入文字发送；空框按退格/回车直达主机" style="flex:1;min-width:120px" onkeydown="onRemoteTextKeydown(event, 'mobileKbdInput')" onbeforeinput="onRemoteTextBeforeInput(event, 'mobileKbdInput')">
+            <button type="submit" class="primary" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()">发送</button>
+          </form>
+          <div class="mobile-kbd-keys">
+            <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x35)">Esc</button>
+            <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x30)">Tab</button>
+            <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x33)">⌫ 退格</button>
+            <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x24)">⏎ 回车</button>
+            <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeyText(' ')">空格</button>
+            <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x7B)">←</button>
+            <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x7E)">↑</button>
+            <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x7D)">↓</button>
+            <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x7C)">→</button>
+            <button type="button" class="hidden" id="mobileBtnSendSas" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendHostSas()">Ctrl+Alt+Del</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+<div class="toast-stack" id="toastStack" aria-live="polite"></div>
+
+
+<script>
+/*__VIEWER_JS__*/
+</script>
+</body>
+</html>

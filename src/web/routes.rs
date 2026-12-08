@@ -95,6 +95,8 @@ struct CreateVirtualDisplayReq {
     width: u32,
     #[serde(default = "default_vd_height")]
     height: u32,
+    #[serde(default = "default_vd_active")]
+    active: bool,
 }
 
 fn default_vd_width() -> u32 {
@@ -103,6 +105,16 @@ fn default_vd_width() -> u32 {
 
 fn default_vd_height() -> u32 {
     720
+}
+
+fn default_vd_active() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct ToggleVirtualDisplayReq {
+    id: u64,
+    active: bool,
 }
 
 #[derive(Deserialize)]
@@ -137,6 +149,7 @@ fn default_true_opt() -> bool {
 struct UpdateSettingsReq {
     allow_input: Option<bool>,
     client_cursor: Option<bool>,
+    web_client_cursor: Option<bool>,
     #[serde(alias = "max_screen_connections", alias = "max_connections")]
     max_extended_screens: Option<usize>,
     max_web_viewers: Option<usize>,
@@ -168,8 +181,10 @@ struct UpdateSettingsReq {
     web_max_pixel_edge: Option<u32>,
     reset_web_video: Option<bool>,
     ipad_screen_mode: Option<crate::config::IpadScreenMode>,
+    ipad_mirror_screen: Option<String>,
     web_independent_screen: Option<bool>,
     web_screen_mode: Option<WebScreenMode>,
+    web_mirror_screen: Option<String>,
     web_require_approval: Option<bool>,
     lock_action: Option<LockAction>,
     lock_action_ipad: Option<LockAction>,
@@ -179,6 +194,8 @@ struct UpdateSettingsReq {
     port_idle_close_secs: Option<u64>,
     trust_ttl_hours: Option<u64>,
     trust_cleanup_mins: Option<u64>,
+    admin_cookie_ttl_hours: Option<u64>,
+    revoke_all_admin_sessions: Option<bool>,
     wifi_enabled: Option<bool>,
     p2p_relay_enabled: Option<bool>,
     low_power: Option<bool>,
@@ -281,6 +298,7 @@ fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
         | ("POST", "/api/admin/presets/rename")
         | ("GET", "/api/admin/screens")
         | ("POST", "/api/admin/virtual-displays")
+        | ("POST", "/api/admin/virtual-displays/toggle")
         | ("POST", "/api/admin/virtual-displays/rename")
         | ("POST", "/api/admin/virtual-displays/remove")
         | ("POST", "/api/admin/sessions/screen")
@@ -628,6 +646,7 @@ pub(super) fn handle_connection(
                 "viewer_logged_in": if scope == ListenerScope::Viewer { is_viewer } else { is_admin },
                 "viewer_enabled": viewer_enabled,
                 "viewer_is_preview": is_preview,
+                "can_switch_screen": is_admin || is_preview,
                 "viewer_target_screen": preview_screen,
             });
             if authed {
@@ -780,17 +799,19 @@ pub(super) fn handle_connection(
                 state.clear_login_failures(peer.ip(), true);
                 state.registry.record_external_activity();
                 state.revoke_admin_cookie(admin_cookie);
-                let sid = state.create_admin_session();
-                info!("[web {peer}] Admin logged in");
+                let (sid, ttl_secs) = state.create_admin_session_with_ttl();
+                info!("[web {peer}] Admin logged in (cookie_ttl={}h)", state.registry.admin_cookie_ttl_hours());
                 let cookie = format!(
-                    "Set-Cookie: idis_admin={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{secure_attr}",
-                    SESSION_TTL.as_secs()
+                    "Set-Cookie: idis_admin={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={ttl_secs}{secure_attr}"
                 );
                 send_json(
                     &mut stream,
                     "200 OK",
                     &[cookie],
-                    &serde_json::json!({ "ok": true }),
+                    &serde_json::json!({
+                        "ok": true,
+                        "admin_cookie_ttl_hours": state.registry.admin_cookie_ttl_hours(),
+                    }),
                 )
             } else {
                 state.record_login_failure(peer.ip(), true);
@@ -1550,9 +1571,14 @@ pub(super) fn handle_connection(
                 ),
             }
         }
-        ("POST", "/api/admin/settings") => {
-            handle_admin_settings(&mut stream, peer, &state, &req.body)
-        }
+        ("POST", "/api/admin/settings") => handle_admin_settings(
+            &mut stream,
+            peer,
+            &state,
+            &req.body,
+            admin_cookie,
+            secure_attr,
+        ),
         ("GET", "/api/admin/config") => {
             handle_admin_config_get(&mut stream, &state)
         }
@@ -1626,6 +1652,9 @@ pub(super) fn handle_connection(
         }
         ("POST", "/api/admin/virtual-displays") => {
             handle_admin_virtual_display_create(&mut stream, peer, &state, &req.body)
+        }
+        ("POST", "/api/admin/virtual-displays/toggle") => {
+            handle_admin_virtual_display_toggle(&mut stream, peer, &state, &req.body)
         }
         ("POST", "/api/admin/virtual-displays/rename") => {
             handle_admin_virtual_display_rename(&mut stream, peer, &state, &req.body)
@@ -1928,9 +1957,10 @@ fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Result<()> {
         "tls_mode": tls_status.mode,
         "tls_dns_name": tls_status.dns_name,
     });
-    let settings_json = serde_json::json!({
+    let mut settings_json = serde_json::json!({
         "allow_input": state.registry.is_input_allowed(),
         "client_cursor": state.registry.is_client_cursor(),
+        "web_client_cursor": state.registry.is_web_client_cursor(),
         "input_stats": state.registry.input_stats(),
         "gestures": state.registry.gestures_config(),
         "screenshot_dir": state.registry.screenshot_dir(),
@@ -1973,6 +2003,20 @@ fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Result<()> {
         "polling": state.registry.polling_config(),
         "ffmpeg_path": state.registry.ffmpeg_path(),
     });
+    if let Some(obj) = settings_json.as_object_mut() {
+        obj.insert(
+            "admin_cookie_ttl_hours".to_string(),
+            serde_json::json!(state.registry.admin_cookie_ttl_hours()),
+        );
+        obj.insert(
+            "ipad_mirror_screen".to_string(),
+            serde_json::json!(state.registry.ipad_mirror_screen()),
+        );
+        obj.insert(
+            "web_mirror_screen".to_string(),
+            serde_json::json!(state.registry.web_mirror_screen()),
+        );
+    }
     let cli_config_json = serde_json::json!({
         "mode": format!("{:?}", state.registry.effective_ipad_capture_mode()).to_lowercase(),
         "wifi": wifi_addrs.is_some(),
@@ -1984,12 +2028,14 @@ fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Result<()> {
         "host_name": cfg.host_name,
         "display_id": cfg.display_id,
         "client_cursor": state.registry.is_client_cursor(),
+        "web_client_cursor": state.registry.is_web_client_cursor(),
         "abr_sensitivity": video.abr_sensitivity,
         "half_fps_when_unfocused": video.half_fps_when_unfocused,
         "web_screen_mode": state.registry.web_screen_mode(),
         "web_require_approval": state.registry.is_web_require_approval(),
         "trust_ttl_hours": state.registry.trust_ttl_hours(),
         "trust_cleanup_mins": state.registry.trust_cleanup_mins(),
+        "admin_cookie_ttl_hours": state.registry.admin_cookie_ttl_hours(),
         "ping_timeout_secs": cfg.ping_timeout_secs,
         "idle_exit_secs": cfg.idle_exit_secs,
         "port_idle_close_secs": state.registry.port_idle_close_secs(),
@@ -2131,6 +2177,8 @@ fn handle_admin_settings(
     peer: SocketAddr,
     state: &Arc<WebState>,
     body: &[u8],
+    admin_cookie: Option<&str>,
+    secure_attr: &str,
 ) -> Result<()> {
     let Ok(payload) = serde_json::from_slice::<UpdateSettingsReq>(body) else {
         return send_json(
@@ -2140,6 +2188,25 @@ fn handle_admin_settings(
             &serde_json::json!({ "error": "invalid json" }),
         );
     };
+    if let Some(hours) = payload.admin_cookie_ttl_hours {
+        if !(crate::user_config::MIN_ADMIN_COOKIE_TTL_HOURS
+            ..=crate::user_config::MAX_ADMIN_COOKIE_TTL_HOURS)
+            .contains(&hours)
+        {
+            return send_json(
+                stream,
+                "400 Bad Request",
+                &[],
+                &serde_json::json!({
+                    "error": format!(
+                        "管理员登录 Cookie 有效期需在 {} ~ {} 小时之间",
+                        crate::user_config::MIN_ADMIN_COOKIE_TTL_HOURS,
+                        crate::user_config::MAX_ADMIN_COOKIE_TTL_HOURS
+                    )
+                }),
+            );
+        }
+    }
     // Pre-validate `view_token` length and `web_screen_mode` support/quota BEFORE mutating any
     // runtime or persisted settings so rejected 400 requests never leave partial side-effects (Iter-7 P2-C3).
     if payload.disable_view_token != Some(true) && payload.rotate_view_token != Some(true) {
@@ -2211,11 +2278,17 @@ fn handle_admin_settings(
             );
         }
     }
+    if let Some(ref imirror) = payload.ipad_mirror_screen {
+        let _ = state.registry.set_ipad_mirror_screen(imirror);
+    }
     if let Some(imode) = payload.ipad_screen_mode {
         state.registry.set_ipad_screen_mode(imode);
     }
     if let Some(cc) = payload.client_cursor {
         state.registry.set_client_cursor(cc);
+    }
+    if let Some(wcc) = payload.web_client_cursor {
+        state.registry.set_web_client_cursor(wcc);
     }
     if let Some(wra) = payload.web_require_approval {
         let prev_wra = state.registry.is_web_require_approval();
@@ -2294,6 +2367,17 @@ fn handle_admin_settings(
     if let Some(mins) = payload.trust_cleanup_mins {
         state.registry.set_trust_cleanup_mins(mins);
     }
+    let mut refresh_admin_cookie = false;
+    if let Some(hours) = payload.admin_cookie_ttl_hours {
+        state.registry.set_admin_cookie_ttl_hours(hours);
+        refresh_admin_cookie = true;
+    }
+    if payload.revoke_all_admin_sessions == Some(true) {
+        state.revoke_all_admin_cookies();
+        let _ = state.prune_and_next_preview_reap();
+        info!("[web {peer}] Admin rotated persistent login cookie key (revoked all other browser sessions)");
+        refresh_admin_cookie = true;
+    }
     if let Some(wifi_en) = payload.wifi_enabled {
         if wifi_en {
             if state.stopping.load(Ordering::Acquire)
@@ -2319,6 +2403,9 @@ fn handle_admin_settings(
             state.wifi_controller.stop();
             info!("[web {peer}] Admin disabled iPad Wi-Fi listener");
         }
+    }
+    if let Some(ref wmirror) = payload.web_mirror_screen {
+        let _ = state.registry.set_web_mirror_screen(wmirror);
     }
     if let Some(mode) = payload.web_screen_mode {
         if let Err(e) = state.registry.set_web_screen_mode(mode) {
@@ -2364,9 +2451,12 @@ fn handle_admin_settings(
             );
         }
         state.registry.set_client_cursor(false);
+        let _ = state.registry.set_ipad_mirror_screen("main");
     }
     if payload.reset_web_video == Some(true) {
         let _ = state.registry.reset_web_video_settings();
+        state.registry.set_web_client_cursor(false);
+        let _ = state.registry.set_web_mirror_screen("main");
         state.registry.set_p2p_relay_enabled(true);
         state.p2p.set_enabled(state.registry.is_p2p_relay_enabled());
         let _ = state.registry.set_web_screen_mode(WebScreenMode::FollowIpad);
@@ -2441,10 +2531,17 @@ fn handle_admin_settings(
     }
     let active_view_token = state.view_token.lock().unwrap().clone();
     let viewer_addr = state.viewer_addr();
+    let mut extra_headers: Vec<String> = Vec::new();
+    if refresh_admin_cookie && admin_cookie.is_some() {
+        let (sid, ttl_secs) = state.create_admin_session_with_ttl();
+        extra_headers.push(format!(
+            "Set-Cookie: idis_admin={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={ttl_secs}{secure_attr}"
+        ));
+    }
     send_json(
         stream,
         "200 OK",
-        &[],
+        &extra_headers,
         &serde_json::json!({
             "ok": true,
             "generated_view_token": generated_token,
@@ -2457,12 +2554,16 @@ fn handle_admin_settings(
             "port_idle_close_secs": state.registry.port_idle_close_secs(),
             "trust_ttl_hours": state.registry.trust_ttl_hours(),
             "trust_cleanup_mins": state.registry.trust_cleanup_mins(),
+            "admin_cookie_ttl_hours": state.registry.admin_cookie_ttl_hours(),
             "max_extended_screens": state.registry.max_extended_screens(),
             "max_web_viewers": state.registry.max_web_viewers(),
             "client_cursor": state.registry.is_client_cursor(),
+            "web_client_cursor": state.registry.is_web_client_cursor(),
             "ipad_screen_mode": state.registry.ipad_screen_mode(),
+            "ipad_mirror_screen": state.registry.ipad_mirror_screen(),
             "web_independent_screen": state.registry.is_web_independent_screen(),
             "web_screen_mode": state.registry.web_screen_mode(),
+            "web_mirror_screen": state.registry.web_mirror_screen(),
             "web_require_approval": state.registry.is_web_require_approval(),
             "lock_action": state.registry.lock_action_ipad(),
             "lock_action_ipad": state.registry.lock_action_ipad(),
@@ -2573,7 +2674,7 @@ fn handle_admin_metrics(stream: &mut WebStream, state: &WebState) -> Result<()> 
         ipad_sessions_usb,
         ipad_sessions_wifi,
         web_viewers: web_viewers.iter().filter(|v| !v.is_admin_pip).count(),
-        virtual_displays: vds.len(),
+        virtual_displays: vds.iter().filter(|v| v.active).count(),
         host_locked: state.registry.is_host_screen_locked(),
         low_power: state.registry.is_low_power(),
         capture_error_active: state.registry.last_capture_error().is_some(),
@@ -3208,14 +3309,60 @@ fn handle_admin_virtual_display_create(
             &serde_json::json!({ "error": "invalid json" }),
         );
     };
+    match state.registry.create_standalone_virtual_display_with_active(
+        &payload.name,
+        payload.width,
+        payload.height,
+        payload.active,
+    ) {
+        Ok(vd) => {
+            info!(
+                "[web {peer}] Admin created standalone virtual display #{} {:?} ({}x{}, active={}, display_id={})",
+                vd.id, vd.name, vd.width, vd.height, vd.active, vd.display_id
+            );
+            send_json(
+                stream,
+                "200 OK",
+                &[],
+                &serde_json::json!({
+                    "ok": true,
+                    "virtual_display": vd,
+                    "virtual_displays": state.registry.list_standalone_virtual_displays(),
+                    "screens": state.registry.list_target_screens(),
+                }),
+            )
+        }
+        Err(e) => send_json(
+            stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": format!("{e:#}") }),
+        ),
+    }
+}
+
+fn handle_admin_virtual_display_toggle(
+    stream: &mut WebStream,
+    peer: SocketAddr,
+    state: &WebState,
+    body: &[u8],
+) -> Result<()> {
+    let Ok(payload) = serde_json::from_slice::<ToggleVirtualDisplayReq>(body) else {
+        return send_json(
+            stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": "invalid json" }),
+        );
+    };
     match state
         .registry
-        .create_standalone_virtual_display(&payload.name, payload.width, payload.height)
+        .set_standalone_virtual_display_active(payload.id, payload.active)
     {
         Ok(vd) => {
             info!(
-                "[web {peer}] Admin created standalone virtual display #{} {:?} ({}x{}, display_id={})",
-                vd.id, vd.name, vd.width, vd.height, vd.display_id
+                "[web {peer}] Admin set standalone virtual display #{} {:?} active={} (display_id={})",
+                vd.id, vd.name, vd.active, vd.display_id
             );
             send_json(
                 stream,

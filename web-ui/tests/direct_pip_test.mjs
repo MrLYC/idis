@@ -485,4 +485,56 @@ describe('directPipController', () => {
     assert.ok(faults.some((f) => f.kind === 'pip_close_failed'), 'must emit pip_close_failed when exit fails');
     assert.equal(removed, true, 'must forcibly detach wedged video element when exit fails');
   });
+
+  it('reports quota_exceeded, sourcebuffer_error, mse_error, and abnormal ws_error to onFault', async () => {
+    const faults = [];
+    const h = makeHarness({
+      activationActive: true,
+      onFault: (kind, summary, detail) => faults.push({ kind, summary, detail }),
+    });
+    const p1 = h.ctrl.toggleDirectScreenPip('window:10', 'Editor');
+    sendInitAndIdr(h.wsList[0], 'Editor');
+    const v = h.getVideo();
+    v.videoWidth = 1024;
+    v.emit('loadeddata');
+    await p1;
+
+    // 1) QuotaExceededError
+    const sb = h.msList[0].sbs[0];
+    sb.throwOnAppend = Object.assign(new Error('quota'), { name: 'QuotaExceededError' });
+    h.wsList[0].onmessage({ data: new Uint8Array([3, 1, 2, 3]).buffer });
+    assert.ok(faults.some((f) => f.kind === 'quota_exceeded'), 'must emit quota_exceeded');
+
+    // 2) Abnormal WS close (1006)
+    h.wsList[0].onclose({ code: 1006, reason: '' });
+    await new Promise((r) => setImmediate(r));
+    assert.ok(
+      faults.some((f) => f.kind === 'ws_error' && f.detail.includes('code=1006')),
+      'must emit ws_error with close code on abnormal WS drop',
+    );
+
+    // 3) SourceBuffer error -> sourcebuffer_error
+    const p2 = h.ctrl.toggleDirectScreenPip('window:11', 'Notes');
+    sendInitAndIdr(h.wsList[1], 'Notes');
+    v.videoWidth = 800;
+    v.emit('loadeddata');
+    await p2;
+    h.msList[1].sbs[0].emit('error');
+    await new Promise((r) => setImmediate(r));
+    assert.ok(faults.some((f) => f.kind === 'sourcebuffer_error'), 'must emit sourcebuffer_error');
+
+    // 4) Video element error -> mse_error
+    const p3 = h.ctrl.toggleDirectScreenPip('window:12', 'Browser');
+    sendInitAndIdr(h.wsList[2], 'Browser');
+    v.videoWidth = 800;
+    v.emit('loadeddata');
+    await p3;
+    v.error = { code: 3, message: 'MEDIA_ERR_DECODE' };
+    v.emit('error');
+    await new Promise((r) => setImmediate(r));
+    assert.ok(
+      faults.some((f) => f.kind === 'mse_error' && f.detail.includes('code=3')),
+      'must emit mse_error with video error code',
+    );
+  });
 });

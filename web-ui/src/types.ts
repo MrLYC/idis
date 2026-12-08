@@ -189,6 +189,7 @@ export interface InputStats {
 export interface AdminSettings {
   allow_input: boolean;
   client_cursor: boolean;
+  web_client_cursor?: boolean;
   input_stats?: InputStats;
   gestures?: GesturesConfig;
   screenshot_dir?: string;
@@ -198,6 +199,7 @@ export interface AdminSettings {
   port_idle_close_secs: number;
   trust_ttl_hours: number;
   trust_cleanup_mins: number;
+  admin_cookie_ttl_hours?: number;
   max_extended_screens: number;
   active_extended_screens?: number;
   max_web_viewers: number;
@@ -209,7 +211,9 @@ export interface AdminSettings {
   view_token?: string | null;
   web_independent_screen?: boolean;
   ipad_screen_mode?: IpadScreenMode;
+  ipad_mirror_screen?: string;
   web_screen_mode?: WebScreenMode;
+  web_mirror_screen?: string;
   web_require_approval?: boolean;
   lock_action_ipad?: LockAction;
   lock_action_web?: LockAction;
@@ -268,7 +272,9 @@ export interface VirtualDisplayInfo {
   name: string;
   width: number;
   height: number;
+  serial_num?: number;
   display_id: number;
+  active?: boolean;
 }
 
 export interface ShareableWindowInfo {
@@ -441,12 +447,14 @@ export interface CliConfigInfo {
   host_name?: string;
   display_id?: number;
   client_cursor?: boolean;
+  web_client_cursor?: boolean;
   abr_sensitivity?: string;
   half_fps_when_unfocused?: boolean;
   web_screen_mode?: string;
   web_require_approval?: boolean;
   trust_ttl_hours?: number;
   trust_cleanup_mins?: number;
+  admin_cookie_ttl_hours?: number;
   ping_timeout_secs?: number;
   idle_exit_secs?: number;
   port_idle_close_secs?: number;

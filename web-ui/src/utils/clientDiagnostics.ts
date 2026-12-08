@@ -131,9 +131,20 @@ export function recordClientFault(kind: string, summary: string, detail = ''): v
   }
   persistToSession();
 
-  // Mirror JS/render/tab crashes to the backend diagnostic ring so faults survive white-screens
-  // and remain visible across devices even when --debug is off.
-  if (cleanKind === 'js_error' || cleanKind === 'tab_crash') {
+  // Mirror critical JS/render/tab/PiP/MSE/WS faults to the backend diagnostic ring so faults
+  // survive white-screens or closed tabs and remain visible in self-check even when --debug is off.
+  if (
+    cleanKind === 'js_error' ||
+    cleanKind === 'tab_crash' ||
+    cleanKind === 'pip_error' ||
+    cleanKind === 'pip_black_frame' ||
+    cleanKind === 'pip_close_failed' ||
+    cleanKind === 'mse_stall' ||
+    cleanKind === 'mse_error' ||
+    cleanKind === 'sourcebuffer_error' ||
+    cleanKind === 'quota_exceeded' ||
+    cleanKind === 'ws_error'
+  ) {
     mirrorFaultToServer(cleanKind, cleanSummary, cleanDetail);
   }
 }

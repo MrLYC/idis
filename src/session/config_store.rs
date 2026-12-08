@@ -164,6 +164,7 @@ impl SessionRegistry {
             web_require_approval: self.is_web_require_approval(),
             trust_ttl_hours: self.trust_ttl_hours(),
             trust_cleanup_mins: self.trust_cleanup_mins(),
+            admin_cookie_ttl_hours: self.admin_cookie_ttl_hours(),
             p2p_relay_enabled: self.is_p2p_relay_enabled(),
             ipad: IpadConfigSection {
                 width: v.width,
@@ -176,6 +177,7 @@ impl SessionRegistry {
                 adaptive_quality: v.adaptive_quality,
                 abr_sensitivity: v.abr_sensitivity,
                 half_fps_when_unfocused: v.half_fps_when_unfocused,
+                mirror_screen: self.ipad_mirror_screen(),
             },
             web: WebConfigSection {
                 width: v.web_width,
@@ -184,10 +186,13 @@ impl SessionRegistry {
                 bitrate_mbps: v.web_bitrate_mbps,
                 hidpi: v.web_hidpi,
                 max_pixel_edge: v.web_max_pixel_edge,
+                client_cursor: self.is_web_client_cursor(),
+                mirror_screen: self.web_mirror_screen(),
             },
             polling: self.polling_config(),
             active_preset: self.active_preset.lock().unwrap().clone(),
             presets: self.presets.lock().unwrap().clone(),
+            virtual_displays: self.export_virtual_display_configs(),
             gestures: self.gestures_config(),
             screenshot_dir: self.screenshot_dir(),
             auto_screenshot: self.auto_screenshot.config(),
@@ -204,6 +209,7 @@ impl SessionRegistry {
     pub fn export_persisted_config(&self) -> UserConfigFile {
         let mut cfg = self.persisted_baseline.lock().unwrap().clone();
         cfg.trusted_devices = self.trust_store.list();
+        cfg.virtual_displays = self.export_virtual_display_configs();
         cfg
     }
 
@@ -456,6 +462,7 @@ impl SessionRegistry {
             self.release_all_stuck_mouse_buttons();
         }
         self.set_client_cursor_inner(eff_cfg.client_cursor, false);
+        self.set_web_client_cursor_inner(eff_cfg.web.client_cursor, false);
         self.web_require_approval
             .store(eff_cfg.web_require_approval, Ordering::Release);
         self.low_power.store(eff_cfg.low_power, Ordering::Release);
@@ -473,6 +480,10 @@ impl SessionRegistry {
         *self.presets.lock().unwrap() = eff_cfg.presets.clone();
         self.ipad_screen_mode
             .store(eff_cfg.ipad_screen_mode.as_u8(), Ordering::Release);
+        *self.ipad_mirror_screen.lock().unwrap() =
+            crate::user_config::normalize_mirror_screen_id(&eff_cfg.ipad.mirror_screen);
+        *self.web_mirror_screen.lock().unwrap() =
+            crate::user_config::normalize_mirror_screen_id(&eff_cfg.web.mirror_screen);
         *self.gestures.lock().unwrap() = eff_cfg.gestures.clone();
         *self.screenshot_dir.lock().unwrap() = eff_cfg.screenshot_dir.clone();
         self.auto_screenshot
@@ -514,6 +525,13 @@ impl SessionRegistry {
             .store(eff_cfg.trust_ttl_hours.min(8_760), Ordering::Release);
         self.trust_cleanup_mins
             .store(eff_cfg.trust_cleanup_mins.min(10_080), Ordering::Release);
+        self.admin_cookie_ttl_hours.store(
+            eff_cfg.admin_cookie_ttl_hours.clamp(
+                crate::user_config::MIN_ADMIN_COOKIE_TTL_HOURS,
+                crate::user_config::MAX_ADMIN_COOKIE_TTL_HOURS,
+            ),
+            Ordering::Release,
+        );
         self.notify_lifecycle_wakeup();
         self.refresh_lock_policy_if_locked();
         let _ = self.set_web_screen_mode_inner(eff_cfg.web_screen_mode, false);
@@ -1432,6 +1450,7 @@ impl SessionRegistry {
         let mut next_cfg = self.export_persisted_config();
         let prev_baseline_allow_input = next_cfg.allow_input;
         next_cfg.presets = self.presets.lock().unwrap().clone();
+        next_cfg.virtual_displays = self.export_virtual_display_configs();
         next_cfg.trusted_devices = self.trust_store.list();
         // Clear per-device overrides when explicitly applying a preset so stale per-device prefs
         // never silently defeat the chosen preset on the next ABR tick or device reconnect.
@@ -1669,6 +1688,34 @@ impl SessionRegistry {
                 }
             }
         }
+        // Wake Web viewers mirroring an iPad session so their client-cursor overlay tracks iPad's `show_cursor` immediately.
+        self.wake_all_web_viewers();
+    }
+
+    pub fn is_web_client_cursor(&self) -> bool {
+        self.web_client_cursor.load(Ordering::Acquire)
+    }
+
+    /// Dynamically toggle client-side cursor overlay vs OS-composited cursor for Web-owned captures.
+    pub fn set_web_client_cursor(&self, enabled: bool) {
+        self.set_web_client_cursor_inner(enabled, true);
+    }
+
+    fn set_web_client_cursor_inner(&self, enabled: bool, persist: bool) {
+        let prev = self.web_client_cursor.swap(enabled, Ordering::AcqRel);
+        if prev != enabled {
+            info!(
+                "Runtime setting updated: web_client_cursor={enabled} ({})",
+                if enabled { "client-overlay" } else { "composited" }
+            );
+        }
+        if persist
+            && (prev != enabled
+                || self.persisted_baseline.lock().unwrap().web.client_cursor != enabled)
+        {
+            self.persist_config_patch(|c| c.web.client_cursor = enabled);
+        }
+        self.sync_web_captures_show_cursor();
     }
 
     pub fn is_web_require_approval(&self) -> bool {
@@ -1790,6 +1837,66 @@ impl SessionRegistry {
         if prev != mode {
             info!("Runtime setting updated: ipad_screen_mode={:?}", mode);
         }
+    }
+
+    pub fn ipad_mirror_screen(&self) -> String {
+        self.ipad_mirror_screen
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "main".to_string())
+    }
+
+    pub fn set_ipad_mirror_screen(&self, raw: &str) -> Result<String> {
+        let normalized = crate::user_config::normalize_mirror_screen_id(raw);
+        let prev = {
+            let mut g = self.ipad_mirror_screen.lock().unwrap();
+            let old = g.clone();
+            *g = normalized.clone();
+            old
+        };
+        if prev != normalized
+            || self.persisted_baseline.lock().unwrap().ipad.mirror_screen != normalized
+        {
+            let norm_c = normalized.clone();
+            self.persist_config_patch(|c| c.ipad.mirror_screen = norm_c);
+        }
+        if prev != normalized {
+            info!("Runtime setting updated: ipad_mirror_screen={normalized}");
+            if self.ipad_screen_mode() == crate::config::IpadScreenMode::Main {
+                self.restart_default_following_ipad_captures();
+            }
+        }
+        Ok(normalized)
+    }
+
+    pub fn web_mirror_screen(&self) -> String {
+        self.web_mirror_screen
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "main".to_string())
+    }
+
+    pub fn set_web_mirror_screen(&self, raw: &str) -> Result<String> {
+        let normalized = crate::user_config::normalize_mirror_screen_id(raw);
+        let prev = {
+            let mut g = self.web_mirror_screen.lock().unwrap();
+            let old = g.clone();
+            *g = normalized.clone();
+            old
+        };
+        if prev != normalized
+            || self.persisted_baseline.lock().unwrap().web.mirror_screen != normalized
+        {
+            let norm_c = normalized.clone();
+            self.persist_config_patch(|c| c.web.mirror_screen = norm_c);
+        }
+        if prev != normalized {
+            info!("Runtime setting updated: web_mirror_screen={normalized}");
+            if self.web_screen_mode() == crate::config::WebScreenMode::Main {
+                self.restart_standalone_web_capture_if_mirror_mode();
+            }
+        }
+        Ok(normalized)
     }
 
     pub fn set_input_allowed(&self, allowed: bool) {

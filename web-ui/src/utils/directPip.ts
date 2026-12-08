@@ -16,6 +16,14 @@ const defaultController = createDirectPipController({
       recordClientFault('pip_close_failed', summary, detail);
     } else if (kind === 'mse_stall') {
       recordClientFault('mse_stall', summary, detail);
+    } else if (kind === 'mse_error') {
+      recordClientFault('mse_error', summary, detail);
+    } else if (kind === 'sourcebuffer_error') {
+      recordClientFault('sourcebuffer_error', summary, detail);
+    } else if (kind === 'quota_exceeded') {
+      recordClientFault('quota_exceeded', summary, detail);
+    } else if (kind === 'ws_error') {
+      recordClientFault('ws_error', summary, detail);
     } else {
       recordClientFault('pip_error', summary, detail);
     }

@@ -631,7 +631,7 @@ export function DiagnosticsCard({ state, autoRunTrigger = 0, onSettingsApplied }
                         受影响
                       </text>
                     )}
-                    <title>{`${n.label}（点击查看证据与源码范围）`}</title>
+                    <title>{`${n.label}（点击查看诊断详情）`}</title>
                   </g>
                 );
               })}
@@ -657,19 +657,12 @@ export function DiagnosticsCard({ state, autoRunTrigger = 0, onSettingsApplied }
                     data-scope-node={n.id}
                     style={selectedNodeId === n.id ? { borderColor: 'var(--accent)' } : undefined}
                   >
-                    <div class="row" style={{ justifyContent: 'space-between', gap: '6px' }}>
-                      <div class="row" style={{ gap: '6px' }}>
-                        <strong>{n.label}</strong>
-                        <span class={rb.cls}>{rb.text}</span>
-                        {causeLabels && (
-                          <span class="badge info">← 由 {causeLabels} 引发</span>
-                        )}
-                      </div>
-                      <span style={{ color: 'var(--muted)', fontSize: '11px' }}>
-                        定位代码：{n.source_files.map((f, i) => (
-                          <span key={f}>{i > 0 ? ' · ' : ''}<code>{f}</code></span>
-                        ))}
-                      </span>
+                    <div class="row" style={{ gap: '6px' }}>
+                      <strong>{n.label}</strong>
+                      <span class={rb.cls}>{rb.text}</span>
+                      {causeLabels && (
+                        <span class="badge info">← 由 {causeLabels} 引发</span>
+                      )}
                     </div>
                     <div style={{ fontSize: '12.5px', marginTop: '6px', color: 'var(--text)' }}>
                       建议排查：{n.remediation}

@@ -882,6 +882,13 @@ use std::time::Duration;
             parent_name.starts_with("idis-") && parent_name.len() == "idis-YYYY-MM-DD".len(),
             "unexpected dated folder name: {parent_name}"
         );
+        let shot_fname = saved_path.file_name().unwrap().to_string_lossy();
+        assert!(
+            shot_fname.starts_with("idis-")
+                && shot_fname.ends_with(".png")
+                && shot_fname.len() >= "idis-YYYY-MM-DD_HH-MM-SS-mmm.png".len(),
+            "gesture screenshot filename must contain full date+time timestamp: {shot_fname}"
+        );
         let png_bytes = std::fs::read(&saved_path).unwrap();
         assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
         let _ = std::fs::remove_dir_all(&shot_tmp);
@@ -3575,6 +3582,17 @@ use std::time::Duration;
             .last_saved_path
             .expect("first saved path");
         assert!(std::path::Path::new(&first_path).exists());
+        let first_fname = std::path::Path::new(&first_path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy();
+        assert!(
+            first_fname.starts_with("auto_")
+                && first_fname.ends_with(".png")
+                && first_fname.contains("_20")
+                && first_fname.len() >= "auto_x_YYYY-MM-DD_HH-MM-SS-mmm.png".len(),
+            "continuous screenshot filename must contain full date+time timestamp: {first_fname}"
+        );
 
         // Keep screenshot_version constant for >1.2s -> must skip static frame without saving duplicates.
         assert!(
@@ -3761,4 +3779,257 @@ use std::time::Duration;
         );
         let dedup = ClientSession::build_ipad_aliases("My iPad", None, Some("my ipad"));
         assert_eq!(dedup, vec!["ipad:my ipad".to_string()]);
+    }
+
+    #[test]
+    fn standalone_virtual_display_toggle_preserves_serial_and_persists_across_restart() {
+        use clap::Parser;
+
+        let dir = std::env::temp_dir().join(format!(
+            "idis_vd_toggle_persist_{}_{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let yaml_path = dir.join("idis.yaml");
+
+        let make_cfg = || {
+            let mut cfg = AppConfig::try_parse_from(["idis"]).unwrap();
+            cfg.config_file = Some(yaml_path.to_string_lossy().to_string());
+            cfg.trusted_devices_file = Some("none".to_string());
+            cfg
+        };
+
+        // 1) Create active VD -> verify persisted in YAML and live in mock backend
+        let mock1 = Arc::new(crate::platform::mock::MockBackend::new());
+        let reg1 = SessionRegistry::new(make_cfg(), mock1.clone());
+        let vd = reg1
+            .create_standalone_virtual_display("工作隐藏屏", 1280, 720)
+            .unwrap();
+        assert!(vd.active);
+        assert!(vd.display_id > 0);
+        assert!(vd.serial_num != 0);
+        assert!(reg1.has_standalone_virtual_displays());
+        assert!(reg1
+            .list_target_screens()
+            .iter()
+            .any(|s| s.id == format!("vd:{}", vd.id)));
+
+        // 2) Deactivate -> OS display torn down, entry & serial_num preserved, idle standby unblocked
+        let deactivated = reg1
+            .set_standalone_virtual_display_active(vd.id, false)
+            .unwrap();
+        assert!(!deactivated.active);
+        assert_eq!(deactivated.display_id, 0);
+        assert_eq!(deactivated.serial_num, vd.serial_num);
+        assert!(!reg1.has_standalone_virtual_displays());
+        assert!(!reg1.has_any_sessions_or_viewers());
+        assert!(mock1.live_virtual_display_ids().is_empty());
+        assert!(!reg1
+            .list_target_screens()
+            .iter()
+            .any(|s| s.id == format!("vd:{}", vd.id)));
+        assert!(
+            reg1.resolve_browse_screen(&format!("vd:{}", vd.id))
+                .is_err(),
+            "inactive virtual display must not be streamable until activated"
+        );
+
+        // Rename while inactive must succeed and persist
+        let renamed = reg1
+            .rename_standalone_virtual_display(vd.id, "文档副屏")
+            .unwrap();
+        assert_eq!(renamed.name, "文档副屏");
+        assert!(!renamed.active);
+
+        // 3) Re-activate -> must reuse the EXACT same serial_num and dimensions
+        let reactivated = reg1
+            .set_standalone_virtual_display_active(vd.id, true)
+            .unwrap();
+        assert!(reactivated.active);
+        assert!(reactivated.display_id > 0);
+        assert_eq!(reactivated.serial_num, vd.serial_num);
+        assert!(reg1.has_standalone_virtual_displays());
+        assert!(reg1
+            .list_target_screens()
+            .iter()
+            .any(|s| s.id == format!("vd:{}", vd.id)));
+        {
+            let creations = mock1.recorded_virtual_display_creations.lock().unwrap();
+            assert_eq!(creations.len(), 2);
+            assert_eq!(creations[0].1, 1280);
+            assert_eq!(creations[0].2, 720);
+            assert_eq!(creations[1].1, 1280);
+            assert_eq!(creations[1].2, 720);
+            assert_eq!(
+                creations[0].3, creations[1].3,
+                "re-activating virtual display must pass the exact same EDID serial_num"
+            );
+        }
+
+        // Also create an inactive standby VD to verify mixed active/inactive persistence
+        let standby = reg1
+            .create_standalone_virtual_display_with_active("待机屏", 800, 600, false)
+            .unwrap();
+        assert!(!standby.active);
+        assert_eq!(standby.display_id, 0);
+
+        // 4) Shutdown process -> OS handles stopped, YAML keeps saved profiles & active state
+        reg1.close_all();
+        assert!(mock1.live_virtual_display_ids().is_empty());
+
+        // 5) Restart with fresh SessionRegistry -> active VD auto-restored with exact same serial_num
+        let mock2 = Arc::new(crate::platform::mock::MockBackend::new());
+        let reg2 = SessionRegistry::new(make_cfg(), mock2.clone());
+        let restored = reg2.list_standalone_virtual_displays();
+        assert_eq!(restored.len(), 2);
+        let r1 = restored.iter().find(|v| v.id == vd.id).unwrap();
+        assert_eq!(r1.name, "文档副屏");
+        assert_eq!(r1.width, 1280);
+        assert_eq!(r1.height, 720);
+        assert_eq!(r1.serial_num, vd.serial_num);
+        assert!(r1.active);
+        assert!(r1.display_id > 0);
+        let r2 = restored.iter().find(|v| v.id == standby.id).unwrap();
+        assert_eq!(r2.name, "待机屏");
+        assert!(!r2.active);
+        assert_eq!(r2.display_id, 0);
+        {
+            let creations = mock2.recorded_virtual_display_creations.lock().unwrap();
+            assert_eq!(creations.len(), 1);
+            assert_eq!(creations[0].3, vd.serial_num);
+        }
+
+        // 6) Remove permanently updates YAML
+        assert!(reg2.remove_standalone_virtual_display(vd.id));
+        assert!(reg2.remove_standalone_virtual_display(standby.id));
+        reg2.close_all();
+        let loaded = crate::user_config::load_yaml_file(&yaml_path).unwrap();
+        assert!(loaded.virtual_displays.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reap_timed_out_never_kills_wifi_session_during_live_screen_switch() {
+        use clap::Parser;
+        struct DummyWriter(Arc<AtomicBool>);
+        impl crate::transport::FrameWriter for DummyWriter {
+            fn send_frame(&self, _data: &[u8]) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn close(&self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let mut cfg = AppConfig::try_parse_from(["idis", "--auto-accept", "--config", "none"]).unwrap();
+        cfg.trusted_devices_file = Some("none".to_string());
+        let mock = Arc::new(crate::platform::mock::MockBackend::new());
+        mock.additional_displays.lock().unwrap().push((
+            2,
+            "外接显示器 1".to_string(),
+            -2560,
+            -540,
+            2560,
+            1440,
+        ));
+        let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+        let key = "192.0.2.88";
+        let tel_w: SharedFrameWriter = Arc::new(DummyWriter(Arc::new(AtomicBool::new(false))));
+        let data_w: SharedFrameWriter = Arc::new(DummyWriter(Arc::new(AtomicBool::new(false))));
+
+        let sid = reg
+            .register_telemetry(key.to_string(), tel_w, 62504, false)
+            .unwrap();
+        let make_hs_pkt = |uid: &str, name: &str| {
+            let mut d = std::collections::BTreeMap::new();
+            d.insert("uid".to_string(), crate::protocol::keyed_archive::ArchivedValue::String(uid.into()));
+            d.insert("name".to_string(), crate::protocol::keyed_archive::ArchivedValue::String(name.into()));
+            d.insert("screenWidth".to_string(), crate::protocol::keyed_archive::ArchivedValue::Int(2048));
+            d.insert("screenHeight".to_string(), crate::protocol::keyed_archive::ArchivedValue::Int(1536));
+            d.insert("clientDataProtocolVersionKey".to_string(), crate::protocol::keyed_archive::ArchivedValue::String("5".into()));
+            crate::protocol::messages::MessagePacket::new_send(
+                "Handshake",
+                crate::protocol::keyed_archive::ArchivedValue::Dict(d),
+            )
+            .encode()
+            .unwrap()
+        };
+        reg.handle_telemetry_bytes_for_session(key, Some(sid), &make_hs_pkt("TEST-UID-DISP2", "Test iPad"))
+            .unwrap();
+        reg.attach_data_channel_checked(key, Some(sid), data_w).unwrap();
+        assert_eq!(reg.active_session_count(), 1);
+
+        // Simulate a Wi-Fi session that has been connected for >15s (`authorized_at` 60s ago).
+        {
+            let mut map = reg.sessions.lock().unwrap();
+            let sess = map.get_mut(key).unwrap();
+            sess.authorized_at = Some(Instant::now() - Duration::from_secs(60));
+            sess.last_activity = Instant::now();
+        }
+
+        // 1) Even while `capture` is temporarily `None` (mid-`start_capture` during screen switch),
+        //    `data_writer` is still `Some(...)`, so `reap_timed_out_with_limit` MUST NOT reap it!
+        let saved_cap = {
+            let mut map = reg.sessions.lock().unwrap();
+            map.get_mut(key).unwrap().capture.take()
+        };
+        assert_eq!(
+            reg.reap_timed_out_with_limit(Duration::from_secs(20)),
+            0,
+            "reaper must not kill a live Wi-Fi session whose data_writer is still attached during start_capture"
+        );
+        assert_eq!(reg.active_session_count(), 1);
+        {
+            let mut map = reg.sessions.lock().unwrap();
+            map.get_mut(key).unwrap().capture = saved_cap;
+        }
+
+        // 2) Live screen switch to external monitor `display:2` while concurrent reaper ticks run
+        //    must succeed without false IDIS-3102 disconnects.
+        let stop_reaper = Arc::new(AtomicBool::new(false));
+        let reg_r = reg.clone();
+        let stop_r = stop_reaper.clone();
+        let reaper_t = thread::spawn(move || {
+            while !stop_r.load(Ordering::Relaxed) {
+                reg_r.reap_timed_out_with_limit(Duration::from_secs(20));
+                thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let updated = reg
+            .set_ipad_session_target_screen(key, Some("display:2"))
+            .expect("switching >15s-old Wi-Fi iPad to external display:2 must succeed");
+        stop_reaper.store(true, Ordering::Relaxed);
+        reaper_t.join().unwrap();
+        assert_eq!(updated.as_deref(), Some("display:2"));
+        assert_eq!(reg.active_session_count(), 1);
+
+        // 3) Genuine half-connected Wi-Fi session (`data_writer == None`, `capture == None`,
+        //    `authorized_at` >15s ago) MUST still be reaped cleanly!
+        let key2 = "192.0.2.89";
+        let tel_w2: SharedFrameWriter = Arc::new(DummyWriter(Arc::new(AtomicBool::new(false))));
+        let sid2 = reg
+            .register_telemetry(key2.to_string(), tel_w2, 62504, false)
+            .unwrap();
+        reg.handle_telemetry_bytes_for_session(
+            key2,
+            Some(sid2),
+            &make_hs_pkt("TEST-UID-HALFOPEN", "HalfOpen iPad"),
+        )
+        .unwrap();
+        {
+            let mut map = reg.sessions.lock().unwrap();
+            let sess2 = map.get_mut(key2).unwrap();
+            sess2.authorized_at = Some(Instant::now() - Duration::from_secs(20));
+            sess2.last_activity = Instant::now();
+        }
+        assert_eq!(
+            reg.reap_timed_out_with_limit(Duration::from_secs(20)),
+            1,
+            "genuinely half-connected Wi-Fi session without data_writer must still be reaped after 15s"
+        );
+        assert_eq!(reg.active_session_count(), 1);
+
+        reg.close_all();
     }

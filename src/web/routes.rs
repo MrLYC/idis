@@ -336,6 +336,17 @@ pub(super) fn handle_connection(
         return Ok(());
     };
     let secure_attr = if state.tls_enabled() { "; Secure" } else { "" };
+    let listen_ip = stream
+        .raw_tcp()
+        .local_addr()
+        .map(|a| a.ip())
+        .unwrap_or_else(|_| match scope {
+            ListenerScope::Admin => state.web_addr.ip(),
+            ListenerScope::Viewer => state
+                .viewer_addr()
+                .map(|a| a.ip())
+                .unwrap_or(state.web_addr.ip()),
+        });
     let cookies = parse_cookies(&req.headers);
     let admin_cookie = cookies.get("idis_admin").map(String::as_str);
     let viewer_cookie = cookies.get("idis_view").map(String::as_str);
@@ -378,8 +389,17 @@ pub(super) fn handle_connection(
         && (!state.admin_token_explicit || !state.web_addr.ip().is_loopback())
         && is_loopback_peer(peer.ip())
         && is_safe_loopback_host(&req.headers, state.web_addr.port());
-    let is_admin =
-        scope == ListenerScope::Admin && (loopback_auto_admin || state.verify_admin_cookie(admin_cookie));
+    let admin_cookie_valid = scope == ListenerScope::Admin
+        && !loopback_auto_admin
+        && state.verify_admin_cookie(admin_cookie);
+    if scope == ListenerScope::Admin
+        && !loopback_auto_admin
+        && admin_cookie.is_some_and(|c| !c.is_empty())
+        && !admin_cookie_valid
+    {
+        crate::metrics::inc_auth_invalid_cookie(listen_ip, "admin");
+    }
+    let is_admin = scope == ListenerScope::Admin && (loopback_auto_admin || admin_cookie_valid);
     let preview_session = if scope == ListenerScope::Viewer {
         state.verify_preview_cookie(preview_cookie)
     } else {
@@ -389,6 +409,12 @@ pub(super) fn handle_connection(
     let preview_screen = preview_session.flatten();
     let is_viewer_cookie =
         scope == ListenerScope::Viewer && state.verify_viewer_cookie(viewer_cookie);
+    if scope == ListenerScope::Viewer
+        && viewer_cookie.is_some_and(|c| !c.is_empty())
+        && !is_viewer_cookie
+    {
+        crate::metrics::inc_auth_invalid_cookie(listen_ip, "viewer");
+    }
     let is_viewer = is_viewer_cookie || is_preview;
 
     // Gate idle activity refresh on authenticated requests so unauthenticated LAN scanners
@@ -527,7 +553,20 @@ pub(super) fn handle_connection(
                     let candidate = raw_tok.trim();
                     if !candidate.is_empty() {
                         if !state.check_rate_limit(peer.ip(), false) {
-                            warn!("[web {peer}] Rate-limited /view?token= authentication attempt");
+                            crate::metrics::inc_auth_attempt(
+                                listen_ip,
+                                "viewer",
+                                "query_token",
+                                "rate_limited",
+                            );
+                            if state.should_emit_rate_limit_log(peer.ip(), false, listen_ip) {
+                                crate::log_events::emit(crate::log_events::LogEvent::AuthRateLimited {
+                                    peer: crate::log_events::Sensitive(&peer),
+                                    listen_ip: crate::log_events::Sensitive(&listen_ip),
+                                    scope: crate::log_events::Public("viewer"),
+                                    entry: crate::log_events::Public("query_token"),
+                                });
+                            }
                             return send_response(
                                 &mut stream,
                                 "429 Too Many Requests",
@@ -538,6 +577,12 @@ pub(super) fn handle_connection(
                         }
                         if let Some(sid) = state.login_viewer_with_token(candidate, viewer_cookie) {
                             state.clear_login_failures(peer.ip(), false);
+                            crate::metrics::inc_auth_attempt(
+                                listen_ip,
+                                "viewer",
+                                "query_token",
+                                "success",
+                            );
                             state.registry.record_external_activity();
                             state.registry.record_web_activity();
                             info!("[web {peer}] Extended-screen viewer authenticated via URL ?token=");
@@ -561,8 +606,16 @@ pub(super) fn handle_connection(
                                 b"Redirecting to /view",
                             );
                         }
-                        state.record_login_failure(peer.ip(), false);
-                        warn!("[web {peer}] Failed /view?token= authentication attempt");
+                        state.record_login_failure(peer.ip(), false, listen_ip);
+                        crate::metrics::inc_auth_attempt(
+                            listen_ip,
+                            "viewer",
+                            "query_token",
+                            "invalid_token",
+                        );
+                        crate::log_events::emit(crate::log_events::LogEvent::ViewerPasscodeFailed {
+                            peer: crate::log_events::Sensitive(&peer),
+                        });
                     }
                 }
             }
@@ -780,6 +833,15 @@ pub(super) fn handle_connection(
                 );
             };
             if !state.check_rate_limit(peer.ip(), true) {
+                crate::metrics::inc_auth_attempt(listen_ip, "admin", "login", "rate_limited");
+                if state.should_emit_rate_limit_log(peer.ip(), true, listen_ip) {
+                    crate::log_events::emit(crate::log_events::LogEvent::AuthRateLimited {
+                        peer: crate::log_events::Sensitive(&peer),
+                        listen_ip: crate::log_events::Sensitive(&listen_ip),
+                        scope: crate::log_events::Public("admin"),
+                        entry: crate::log_events::Public("login"),
+                    });
+                }
                 return send_json(
                     &mut stream,
                     "429 Too Many Requests",
@@ -797,6 +859,7 @@ pub(super) fn handle_connection(
             };
             if ct_eq(payload.token.trim(), expected) {
                 state.clear_login_failures(peer.ip(), true);
+                crate::metrics::inc_auth_attempt(listen_ip, "admin", "login", "success");
                 state.registry.record_external_activity();
                 state.revoke_admin_cookie(admin_cookie);
                 let (sid, ttl_secs) = state.create_admin_session_with_ttl();
@@ -814,7 +877,8 @@ pub(super) fn handle_connection(
                     }),
                 )
             } else {
-                state.record_login_failure(peer.ip(), true);
+                state.record_login_failure(peer.ip(), true, listen_ip);
+                crate::metrics::inc_auth_attempt(listen_ip, "admin", "login", "invalid_token");
                 crate::log_events::emit(crate::log_events::LogEvent::AdminLoginFailed {
                     peer: crate::log_events::Sensitive(&peer),
                 });
@@ -855,6 +919,15 @@ pub(super) fn handle_connection(
                 );
             }
             if !state.check_rate_limit(peer.ip(), false) {
+                crate::metrics::inc_auth_attempt(listen_ip, "viewer", "login", "rate_limited");
+                if state.should_emit_rate_limit_log(peer.ip(), false, listen_ip) {
+                    crate::log_events::emit(crate::log_events::LogEvent::AuthRateLimited {
+                        peer: crate::log_events::Sensitive(&peer),
+                        listen_ip: crate::log_events::Sensitive(&listen_ip),
+                        scope: crate::log_events::Public("viewer"),
+                        entry: crate::log_events::Public("login"),
+                    });
+                }
                 return send_json(
                     &mut stream,
                     "429 Too Many Requests",
@@ -872,6 +945,7 @@ pub(super) fn handle_connection(
             };
             if let Some(sid) = state.login_viewer_with_token(payload.token.trim(), viewer_cookie) {
                 state.clear_login_failures(peer.ip(), false);
+                crate::metrics::inc_auth_attempt(listen_ip, "viewer", "login", "success");
                 state.registry.record_external_activity();
                 state.registry.record_web_activity();
                 info!("[web {peer}] Extended-screen viewer authenticated");
@@ -889,7 +963,8 @@ pub(super) fn handle_connection(
                     &serde_json::json!({ "ok": true }),
                 )
             } else {
-                state.record_login_failure(peer.ip(), false);
+                state.record_login_failure(peer.ip(), false, listen_ip);
+                crate::metrics::inc_auth_attempt(listen_ip, "viewer", "login", "invalid_token");
                 crate::log_events::emit(crate::log_events::LogEvent::ViewerPasscodeFailed {
                     peer: crate::log_events::Sensitive(&peer),
                 });
@@ -1088,7 +1163,20 @@ pub(super) fn handle_connection(
                     let candidate = raw_tok.trim();
                     if !candidate.is_empty() {
                         if !state.check_rate_limit(peer.ip(), false) {
-                            warn!("[web {peer}] Rate-limited /ws/stream?token= authentication attempt");
+                            crate::metrics::inc_auth_attempt(
+                                listen_ip,
+                                "viewer",
+                                "ws_token",
+                                "rate_limited",
+                            );
+                            if state.should_emit_rate_limit_log(peer.ip(), false, listen_ip) {
+                                crate::log_events::emit(crate::log_events::LogEvent::AuthRateLimited {
+                                    peer: crate::log_events::Sensitive(&peer),
+                                    listen_ip: crate::log_events::Sensitive(&listen_ip),
+                                    scope: crate::log_events::Public("viewer"),
+                                    entry: crate::log_events::Public("ws_token"),
+                                });
+                            }
                             return send_response(
                                 &mut stream,
                                 "429 Too Many Requests",
@@ -1099,14 +1187,28 @@ pub(super) fn handle_connection(
                         }
                         if let Some(tok_gen) = state.verify_view_token_with_gen(candidate) {
                             state.clear_login_failures(peer.ip(), false);
+                            crate::metrics::inc_auth_attempt(
+                                listen_ip,
+                                "viewer",
+                                "ws_token",
+                                "success",
+                            );
                             state.registry.record_external_activity();
                             state.registry.record_web_activity();
                             info!("[web {peer}] WebSocket viewer authenticated via URL ?token=");
                             ws_authed = true;
                             matched_query_token_gen = Some(tok_gen);
                         } else {
-                            state.record_login_failure(peer.ip(), false);
-                            warn!("[web {peer}] Failed /ws/stream?token= authentication attempt");
+                            state.record_login_failure(peer.ip(), false, listen_ip);
+                            crate::metrics::inc_auth_attempt(
+                                listen_ip,
+                                "viewer",
+                                "ws_token",
+                                "invalid_token",
+                            );
+                            crate::log_events::emit(crate::log_events::LogEvent::ViewerPasscodeFailed {
+                                peer: crate::log_events::Sensitive(&peer),
+                            });
                         }
                     }
                 }
@@ -2688,6 +2790,7 @@ fn handle_admin_metrics(stream: &mut WebStream, state: &WebState) -> Result<()> 
         input_dropped_view_only: input_stats.dropped_view_only,
         input_decode_errors: input_stats.decode_errors,
         browser_fault_events,
+        auth_rate_limited_ips: state.rate_limited_ip_counts(),
         process: crate::metrics::sample_process_resources(),
     };
 

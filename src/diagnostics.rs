@@ -3574,5 +3574,21 @@ mod tests {
             "TLS init failure must surface web_stream root cause, got: {:?}",
             r_tls.root_cause_ids
         );
+
+        // 4) Auth brute-force 429 rate-limit log (IDIS-1205) -> auth_lock Error root cause
+        let bf_logs = vec![LogEntry {
+            ts: now - 2,
+            level: "WARN".into(),
+            target: "idis::events".into(),
+            event_id: Some("IDIS-1205".into()),
+            message: "[IDIS-1205] [web <redacted> -> <redacted>] Rate-limited brute-force authentication attempt (scope=admin, entry=login)".into(),
+        }];
+        let r_bf = analyze_at(now, DiagnosticSymptom::Auto, &rt, &bf_logs, &[]);
+        assert_eq!(r_bf.overall_status, Severity::Error);
+        assert!(
+            r_bf.root_cause_ids.contains(&"auth_lock".to_string()),
+            "IDIS-1205 brute-force 429 must surface auth_lock root cause, got: {:?}",
+            r_bf.root_cause_ids
+        );
     }
 }

@@ -11212,3 +11212,281 @@ fn persistent_admin_cookie_survives_restart_and_honors_configurable_ttl_e2e() {
     web4.stop();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn brute_force_login_metrics_listen_ip_and_diagnostics_e2e() {
+    use idis::web::{start_web_server, LogBuffer, LogBufferLayer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    fn http_call(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, Vec<String>, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let b = body.unwrap_or("");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nConnection: close\r\n"
+        );
+        if let Some(c) = cookie {
+            req.push_str(&format!("Cookie: {c}\r\n"));
+        }
+        if !b.is_empty() {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(b);
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let set_cookies = head
+            .lines()
+            .filter_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.eq_ignore_ascii_case("set-cookie") {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        (code, set_cookies, resp_body.to_string())
+    }
+
+    fn metric_value(body: &str, series: &str) -> Option<u64> {
+        body.lines().find_map(|line| {
+            let rest = line.strip_prefix(series)?;
+            rest.trim().parse::<u64>().ok()
+        })
+    }
+
+    let logs = LogBuffer::new();
+    let sub = tracing_subscriber::registry().with(LogBufferLayer::new(logs.clone()));
+    let _ = tracing::subscriber::set_global_default(sub);
+
+    let mut cfg = test_config();
+    cfg.wifi = false;
+    cfg.max_web_viewers = 2;
+    cfg.port_idle_close_secs = 0;
+    let reg = Arc::new(SessionRegistry::new(cfg, Arc::new(MockBackend::new())));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("bf-admin-pass-1".to_string()),
+        Some("bf-view-pass-1".to_string()),
+        reg.clone(),
+        logs.clone(),
+        stop.clone(),
+    )
+    .unwrap();
+    let admin_addr = web.addr;
+    let viewer_raw = web.viewer_addr().expect("viewer listener must be active");
+    let viewer_addr = SocketAddr::from(([127, 0, 0, 1], viewer_raw.port()));
+
+    // 1) Obtain a valid admin session cookie first so we can scrape /metrics after tripping 429.
+    let (c_ok, sc_ok, _) = http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        Some(r#"{"token":"bf-admin-pass-1"}"#),
+    );
+    assert_eq!(c_ok, 200);
+    let admin_cookie = sc_ok
+        .iter()
+        .find(|h| h.starts_with("idis_admin="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Baseline snapshot (process-global counters may already have counts from sibling tests).
+    let (cm0, _, base_metrics) = http_call(admin_addr, "GET", "/metrics", Some(&admin_cookie), None);
+    assert_eq!(cm0, 200);
+    let base_admin_inv = metric_value(
+        &base_metrics,
+        r#"idis_auth_attempts_total{listen_ip="127.0.0.1",scope="admin",entry="login",outcome="invalid_token"}"#,
+    )
+    .unwrap_or(0);
+    let base_admin_rl = metric_value(
+        &base_metrics,
+        r#"idis_auth_attempts_total{listen_ip="127.0.0.1",scope="admin",entry="login",outcome="rate_limited"}"#,
+    )
+    .unwrap_or(0);
+    let base_admin_bad_cookie = metric_value(
+        &base_metrics,
+        r#"idis_auth_invalid_cookie_total{listen_ip="127.0.0.1",scope="admin"}"#,
+    )
+    .unwrap_or(0);
+
+    // 2) Probe forged admin cookie + brute-force 8 wrong passwords + 2 rate-limited 429s.
+    let (c_forged, _, _) = http_call(
+        admin_addr,
+        "GET",
+        "/api/admin/state",
+        Some("idis_admin=v1.00112233445566778899aabbccddeeff.1.9999999999.0000000000000000000000000000000000000000000000000000000000000000"),
+        None,
+    );
+    assert_eq!(c_forged, 401);
+    for i in 0..8 {
+        let (code, _, _) = http_call(
+            admin_addr,
+            "POST",
+            "/api/admin/login",
+            None,
+            Some(&format!(r#"{{"token":"wrong-guess-{i}"}}"#)),
+        );
+        assert_eq!(code, 401, "attempt {i} must return 401");
+    }
+    for j in 0..2 {
+        let (code, _, _) = http_call(
+            admin_addr,
+            "POST",
+            "/api/admin/login",
+            None,
+            Some(&format!(r#"{{"token":"still-blocked-{j}"}}"#)),
+        );
+        assert_eq!(code, 429, "post-threshold attempt {j} must return 429");
+    }
+
+    // 3) Probe viewer listener across all 3 entry points + forged viewer cookie.
+    let (cv_bad_c, _, _) = http_call(
+        viewer_addr,
+        "GET",
+        "/api/auth/status",
+        Some("idis_view=forged-viewer-cookie"),
+        None,
+    );
+    assert_eq!(cv_bad_c, 200);
+    let (cv_login_bad, _, _) = http_call(
+        viewer_addr,
+        "POST",
+        "/api/view/login",
+        None,
+        Some(r#"{"token":"wrong-viewer"}"#),
+    );
+    assert_eq!(cv_login_bad, 401);
+    let (cv_q_bad, _, _) = http_call(viewer_addr, "GET", "/view?token=wrong-query", None, None);
+    assert_eq!(cv_q_bad, 200);
+    let (cv_ws_bad, _, _) = http_call(viewer_addr, "GET", "/ws/stream?token=wrong-ws", None, None);
+    assert_eq!(cv_ws_bad, 401);
+    let (cv_login_ok, _, _) = http_call(
+        viewer_addr,
+        "POST",
+        "/api/view/login",
+        None,
+        Some(r#"{"token":"bf-view-pass-1"}"#),
+    );
+    assert_eq!(cv_login_ok, 200);
+
+    // 4) Scrape /metrics and verify listen_ip="127.0.0.1" series & active rate-limited gauge.
+    let (cm1, _, metrics_body) = http_call(admin_addr, "GET", "/metrics", Some(&admin_cookie), None);
+    assert_eq!(cm1, 200);
+    let after_admin_inv = metric_value(
+        &metrics_body,
+        r#"idis_auth_attempts_total{listen_ip="127.0.0.1",scope="admin",entry="login",outcome="invalid_token"}"#,
+    )
+    .expect("missing admin invalid_token metric");
+    let after_admin_rl = metric_value(
+        &metrics_body,
+        r#"idis_auth_attempts_total{listen_ip="127.0.0.1",scope="admin",entry="login",outcome="rate_limited"}"#,
+    )
+    .expect("missing admin rate_limited metric");
+    let after_admin_bad_cookie = metric_value(
+        &metrics_body,
+        r#"idis_auth_invalid_cookie_total{listen_ip="127.0.0.1",scope="admin"}"#,
+    )
+    .expect("missing admin invalid_cookie metric");
+    assert!(
+        after_admin_inv >= base_admin_inv + 8,
+        "expected >=8 new admin invalid_token attempts: before={base_admin_inv}, after={after_admin_inv}"
+    );
+    assert!(
+        after_admin_rl >= base_admin_rl + 2,
+        "expected >=2 new admin rate_limited attempts: before={base_admin_rl}, after={after_admin_rl}"
+    );
+    assert!(
+        after_admin_bad_cookie > base_admin_bad_cookie,
+        "expected >=1 new admin invalid cookie: before={base_admin_bad_cookie}, after={after_admin_bad_cookie}"
+    );
+    assert_eq!(
+        metric_value(
+            &metrics_body,
+            r#"idis_auth_rate_limited_ips{listen_ip="127.0.0.1",scope="admin"}"#
+        ),
+        Some(1),
+        "expected 1 actively rate-limited source IP on listen_ip=127.0.0.1:\n{metrics_body}"
+    );
+    assert!(metrics_body.contains(
+        r#"idis_auth_attempts_total{listen_ip="127.0.0.1",scope="viewer",entry="login",outcome="invalid_token"}"#
+    ));
+    assert!(metrics_body.contains(
+        r#"idis_auth_attempts_total{listen_ip="127.0.0.1",scope="viewer",entry="query_token",outcome="invalid_token"}"#
+    ));
+    assert!(metrics_body.contains(
+        r#"idis_auth_attempts_total{listen_ip="127.0.0.1",scope="viewer",entry="ws_token",outcome="invalid_token"}"#
+    ));
+    assert!(metrics_body.contains(
+        r#"idis_auth_attempts_total{listen_ip="127.0.0.1",scope="viewer",entry="login",outcome="success"}"#
+    ));
+    assert!(metrics_body.contains(
+        r#"idis_auth_invalid_cookie_total{listen_ip="127.0.0.1",scope="viewer"}"#
+    ));
+
+    // 5) Verify self-check diagnostics catches IDIS-1205 in `auth_lock` (and throttles duplicate 429 logs).
+    let (cd, _, diag_body) = http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/diagnostics/analyze",
+        Some(&admin_cookie),
+        Some(r#"{"symptom":"auto"}"#),
+    );
+    assert_eq!(cd, 200, "diagnostics failed: {diag_body}");
+    let diag: serde_json::Value = serde_json::from_str(&diag_body).unwrap();
+    let root_ids: Vec<&str> = diag["root_cause_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        root_ids.contains(&"auth_lock"),
+        "expected auth_lock in root_cause_ids after 429 brute-force: {root_ids:?}"
+    );
+    let auth_node = diag["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == "auth_lock")
+        .unwrap();
+    assert_eq!(auth_node["status"], "error");
+    // Throttling check: 2 consecutive 429s within 60s must only emit 1 IDIS-1205 log entry for admin login.
+    let idis_1205_count = logs
+        .snapshot()
+        .iter()
+        .filter(|e| {
+            e.event_id.as_deref() == Some("IDIS-1205")
+                && e.message.contains("scope=admin, entry=login")
+        })
+        .count();
+    assert_eq!(idis_1205_count, 1, "429 log emission must be throttled per window");
+
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+}

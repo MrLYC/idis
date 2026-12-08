@@ -8,8 +8,11 @@
 //! - **Zero PII & bounded cardinality**: labels are strictly static enums (`kind`, `channel`,
 //!   `transport`, `reason`) — never device names, IPs, tokens, fingerprints, or paths.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 /// Fixed-bucket lock-free Prometheus histogram backed by `AtomicU64` counters.
@@ -190,6 +193,92 @@ const DIAG_TUNING_CATEGORIES: [&str; 5] = [
 static DIAG_TUNING_TOTAL: [AtomicU64; 5] = [ZERO_U64; 5];
 static DIAG_TUNING_APPLIED_TOTAL: [AtomicU64; 5] = [ZERO_U64; 5];
 static DIAG_TUNING_UNDONE_TOTAL: [AtomicU64; 5] = [ZERO_U64; 5];
+
+/// Hard upper bound on distinct local `listen_ip` label values tracked in auth metrics so
+/// Prometheus cardinality remains strictly bounded even on hosts with many virtual NICs.
+const MAX_AUTH_LISTEN_IPS: usize = 16;
+
+#[derive(Default)]
+struct AuthMetricsStore {
+    known_listen_ips: BTreeSet<String>,
+    attempts: BTreeMap<(String, &'static str, &'static str, &'static str), u64>,
+    invalid_cookies: BTreeMap<(String, &'static str), u64>,
+}
+
+static AUTH_METRICS: OnceLock<Mutex<AuthMetricsStore>> = OnceLock::new();
+
+fn auth_metrics_store() -> &'static Mutex<AuthMetricsStore> {
+    AUTH_METRICS.get_or_init(|| Mutex::new(AuthMetricsStore::default()))
+}
+
+/// Normalize local listening IP for Prometheus label formatting (unwraps IPv4-mapped IPv6
+/// such as `::ffff:127.0.0.1` -> `127.0.0.1`).
+pub fn canonical_listen_ip(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => v6.to_string(),
+        },
+        IpAddr::V4(v4) => v4.to_string(),
+    }
+}
+
+fn bound_listen_ip(store: &mut AuthMetricsStore, ip: IpAddr) -> String {
+    let label = canonical_listen_ip(ip);
+    if store.known_listen_ips.contains(&label) {
+        return label;
+    }
+    if store.known_listen_ips.len() < MAX_AUTH_LISTEN_IPS {
+        store.known_listen_ips.insert(label.clone());
+        label
+    } else {
+        "other".to_string()
+    }
+}
+
+/// Increment process-lifetime monotonic authentication attempt counter segmented by host
+/// `listen_ip`, `scope` (`"admin" | "viewer"`), `entry` (`"login" | "query_token" | "ws_token"`),
+/// and `outcome` (`"success" | "invalid_token" | "rate_limited"`).
+pub fn inc_auth_attempt(listen_ip: IpAddr, scope: &str, entry: &str, outcome: &str) {
+    let norm_scope: &'static str = match scope {
+        "admin" => "admin",
+        "viewer" => "viewer",
+        _ => return,
+    };
+    let norm_entry: &'static str = match entry {
+        "login" => "login",
+        "query_token" => "query_token",
+        "ws_token" => "ws_token",
+        _ => return,
+    };
+    let norm_outcome: &'static str = match outcome {
+        "success" => "success",
+        "invalid_token" => "invalid_token",
+        "rate_limited" => "rate_limited",
+        _ => return,
+    };
+    if let Ok(mut store) = auth_metrics_store().lock() {
+        let ip_lbl = bound_listen_ip(&mut store, listen_ip);
+        *store
+            .attempts
+            .entry((ip_lbl, norm_scope, norm_entry, norm_outcome))
+            .or_insert(0) += 1;
+    }
+}
+
+/// Increment process-lifetime monotonic counter for rejected (tampered / expired / revoked)
+/// session cookies segmented by host `listen_ip` and `scope` (`"admin" | "viewer"`).
+pub fn inc_auth_invalid_cookie(listen_ip: IpAddr, scope: &str) {
+    let norm_scope: &'static str = match scope {
+        "admin" => "admin",
+        "viewer" => "viewer",
+        _ => return,
+    };
+    if let Ok(mut store) = auth_metrics_store().lock() {
+        let ip_lbl = bound_listen_ip(&mut store, listen_ip);
+        *store.invalid_cookies.entry((ip_lbl, norm_scope)).or_insert(0) += 1;
+    }
+}
 
 /// Increment process-lifetime monotonic sent-frame counter (`channel`: `"ipad"` or `"web"`).
 #[inline]
@@ -419,6 +508,8 @@ pub struct MetricsRuntimeSnapshot {
     pub input_dropped_view_only: u64,
     pub input_decode_errors: u64,
     pub browser_fault_events: usize,
+    /// Current number of peer IPs actively blocked by 429 login rate limiting, grouped by `(listen_ip, scope)`.
+    pub auth_rate_limited_ips: Vec<(String, &'static str, usize)>,
     pub process: ProcessResourceSnapshot,
 }
 
@@ -709,6 +800,44 @@ pub fn render_prometheus(snap: &MetricsRuntimeSnapshot) -> String {
         );
     }
 
+    // 4b. Authentication & brute-force defense counters / gauges (segmented by local host listen_ip; zero remote peer PII)
+    let _ = writeln!(
+        out,
+        "# HELP idis_auth_attempts_total Process-lifetime authentication attempts by host listen_ip, scope, entry, and outcome."
+    );
+    let _ = writeln!(out, "# TYPE idis_auth_attempts_total counter");
+    let _ = writeln!(
+        out,
+        "# HELP idis_auth_invalid_cookie_total Process-lifetime rejected (tampered/expired/revoked) session cookies by host listen_ip and scope."
+    );
+    let _ = writeln!(out, "# TYPE idis_auth_invalid_cookie_total counter");
+    if let Ok(store) = auth_metrics_store().lock() {
+        for ((listen_ip, scope, entry, outcome), count) in &store.attempts {
+            let _ = writeln!(
+                out,
+                "idis_auth_attempts_total{{listen_ip=\"{listen_ip}\",scope=\"{scope}\",entry=\"{entry}\",outcome=\"{outcome}\"}} {count}"
+            );
+        }
+        for ((listen_ip, scope), count) in &store.invalid_cookies {
+            let _ = writeln!(
+                out,
+                "idis_auth_invalid_cookie_total{{listen_ip=\"{listen_ip}\",scope=\"{scope}\"}} {count}"
+            );
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_auth_rate_limited_ips Number of source IPs currently blocked by 429 login rate limiting, by host listen_ip and scope."
+    );
+    let _ = writeln!(out, "# TYPE idis_auth_rate_limited_ips gauge");
+    for (listen_ip, scope, count) in &snap.auth_rate_limited_ips {
+        let _ = writeln!(
+            out,
+            "idis_auth_rate_limited_ips{{listen_ip=\"{listen_ip}\",scope=\"{scope}\"}} {count}"
+        );
+    }
+
     // 5. Lock-free Histograms (tail latency, frame interval jank, frame size & RunLoop responsiveness)
     let _ = writeln!(
         out,
@@ -857,5 +986,48 @@ mod tests {
                 "metrics output must never contain local paths: {line}"
             );
         }
+    }
+
+    #[test]
+    fn auth_bruteforce_metrics_segment_by_canonical_listen_ip_and_cap_cardinality() {
+        let v4: IpAddr = "192.0.2.11".parse().unwrap();
+        let mapped_v6: IpAddr = "::ffff:192.0.2.11".parse().unwrap();
+        assert_eq!(canonical_listen_ip(mapped_v6), "192.0.2.11");
+
+        inc_auth_attempt(v4, "admin", "login", "invalid_token");
+        inc_auth_attempt(mapped_v6, "admin", "login", "rate_limited");
+        inc_auth_attempt(v4, "viewer", "query_token", "success");
+        inc_auth_attempt(v4, "untrusted_scope", "login", "invalid_token");
+        inc_auth_invalid_cookie(mapped_v6, "admin");
+        inc_auth_invalid_cookie(v4, "untrusted_scope");
+
+        // Exercise cardinality cap (> MAX_AUTH_LISTEN_IPS distinct listen IPs overflow to "other").
+        for octet in 1..=25u8 {
+            let ip = IpAddr::V4(std::net::Ipv4Addr::new(198, 51, 100, octet));
+            inc_auth_attempt(ip, "viewer", "ws_token", "invalid_token");
+        }
+
+        let snap = MetricsRuntimeSnapshot {
+            auth_rate_limited_ips: vec![("192.0.2.11".to_string(), "admin", 2)],
+            ..Default::default()
+        };
+        let body = render_prometheus(&snap);
+        assert!(body.contains(
+            "idis_auth_attempts_total{listen_ip=\"192.0.2.11\",scope=\"admin\",entry=\"login\",outcome=\"invalid_token\"} "
+        ));
+        assert!(body.contains(
+            "idis_auth_attempts_total{listen_ip=\"192.0.2.11\",scope=\"admin\",entry=\"login\",outcome=\"rate_limited\"} "
+        ));
+        assert!(body.contains(
+            "idis_auth_attempts_total{listen_ip=\"192.0.2.11\",scope=\"viewer\",entry=\"query_token\",outcome=\"success\"} "
+        ));
+        assert!(body.contains(
+            "idis_auth_attempts_total{listen_ip=\"other\",scope=\"viewer\",entry=\"ws_token\",outcome=\"invalid_token\"} "
+        ));
+        assert!(body.contains(
+            "idis_auth_invalid_cookie_total{listen_ip=\"192.0.2.11\",scope=\"admin\"} "
+        ));
+        assert!(body.contains("idis_auth_rate_limited_ips{listen_ip=\"192.0.2.11\",scope=\"admin\"} 2\n"));
+        assert!(!body.contains("untrusted_scope"));
     }
 }

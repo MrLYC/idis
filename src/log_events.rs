@@ -121,6 +121,7 @@ pub enum LogCode {
     ViewerPasscodeFailed = 1202,
     HandshakeRejectedHostLocked = 1203,
     HostScreenLocked = 1204,
+    AuthRateLimited = 1205,
 
     // 20xx — Virtual Display & Topology
     LiveVideoReconfigureFailed = 2001,
@@ -381,6 +382,19 @@ pub const CATALOG: &[LogCodeMeta] = &[
             "检测到主机锁屏并联动触发了锁屏保护策略",
             "解锁主机后画面将按策略自动恢复（若设为断开则需重连）。",
             "src/session/lock_policy.rs"
+        ),
+    },
+    LogCodeMeta {
+        code: LogCode::AuthRateLimited,
+        id: "IDIS-1205",
+        rust_variant: Some("AuthRateLimited"),
+        macos_trace_key: None,
+        diagnostic: diag!(
+            "auth_lock",
+            Severity::Error,
+            "检测到连续口令错误并已触发 429 防爆破限流",
+            "若非本人操作，请检查 --web-bind 是否暴露在不可信网络，及时更换管理员或观看口令并收紧监听地址。",
+            "src/web/routes.rs"
         ),
     },
     // ==================== 20xx: Virtual Display & Topology ====================
@@ -1068,6 +1082,12 @@ pub enum LogEvent<'a> {
         web_policy: Public<&'a str>,
         grace_delay_secs: Public<u64>,
     },
+    AuthRateLimited {
+        peer: Sensitive<&'a dyn fmt::Display>,
+        listen_ip: Sensitive<&'a dyn fmt::Display>,
+        scope: Public<&'a str>,
+        entry: Public<&'a str>,
+    },
 
     // 20xx
     LiveVideoReconfigureFailed {
@@ -1220,6 +1240,7 @@ impl LogEvent<'_> {
             Self::ViewerPasscodeFailed { .. } => LogCode::ViewerPasscodeFailed,
             Self::HandshakeRejectedHostLocked { .. } => LogCode::HandshakeRejectedHostLocked,
             Self::HostScreenLocked { .. } => LogCode::HostScreenLocked,
+            Self::AuthRateLimited { .. } => LogCode::AuthRateLimited,
             Self::LiveVideoReconfigureFailed { .. } => LogCode::LiveVideoReconfigureFailed,
             Self::CustomWebCaptureResumeFailed { .. } => LogCode::CustomWebCaptureResumeFailed,
             Self::WindowOffscreenOrMinimized { .. } => LogCode::WindowOffscreenOrMinimized,
@@ -1328,6 +1349,18 @@ impl LogEvent<'_> {
                     )
                 }
             }
+            Self::AuthRateLimited {
+                peer,
+                listen_ip,
+                scope,
+                entry,
+            } => format!(
+                "[web {} -> {}] Rate-limited brute-force authentication attempt (scope={}, entry={})",
+                peer.render_arg(mode),
+                listen_ip.render_arg(mode),
+                scope.render_arg(mode),
+                entry.render_arg(mode)
+            ),
             Self::LiveVideoReconfigureFailed { session, err } => format!(
                 "[{}] Live video reconfigure failed: {}",
                 session.render_arg(mode),
@@ -1743,5 +1776,28 @@ mod tests {
         .render(RenderMode::Local);
         assert!(local.contains("[IDIS-1201]"));
         assert!(local.contains("100.88.12.34:54321"));
+
+        // AuthRateLimited redacts both peer and listen_ip in shared view while keeping scope/entry
+        let rl_redacted = LogEvent::AuthRateLimited {
+            peer: Sensitive(&"198.51.100.42:50001"),
+            listen_ip: Sensitive(&"192.0.2.10"),
+            scope: Public("admin"),
+            entry: Public("login"),
+        }
+        .render(RenderMode::Sanitized);
+        assert!(rl_redacted.contains("[IDIS-1205]"));
+        assert!(!rl_redacted.contains("198.51.100.42"));
+        assert!(!rl_redacted.contains("192.0.2.10"));
+        assert!(rl_redacted.contains("scope=admin, entry=login"));
+
+        let rl_local = LogEvent::AuthRateLimited {
+            peer: Sensitive(&"198.51.100.42:50001"),
+            listen_ip: Sensitive(&"192.0.2.10"),
+            scope: Public("admin"),
+            entry: Public("login"),
+        }
+        .render(RenderMode::Local);
+        assert!(rl_local.contains("198.51.100.42:50001"));
+        assert!(rl_local.contains("192.0.2.10"));
     }
 }

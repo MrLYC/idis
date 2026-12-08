@@ -181,6 +181,12 @@ struct PreviewSession {
     detached_at: Option<Instant>,
 }
 
+struct LoginFailureState {
+    attempts: Vec<Instant>,
+    last_listen_ip: IpAddr,
+    last_rate_limit_logged_at: Option<Instant>,
+}
+
 struct WebState {
     registry: Arc<SessionRegistry>,
     logs: LogBuffer,
@@ -203,7 +209,7 @@ struct WebState {
     preview_tickets: Mutex<HashMap<String, PreviewTicket>>,
     preview_sessions: Mutex<HashMap<String, PreviewSession>>,
     web_once_approved: Mutex<HashMap<String, u64>>,
-    login_failures: Mutex<HashMap<(IpAddr, bool), Vec<Instant>>>,
+    login_failures: Mutex<HashMap<(IpAddr, bool), LoginFailureState>>,
     debug_event_rates: Mutex<HashMap<IpAddr, (Instant, u32)>>,
     lan_ip_cache: Mutex<Option<(Instant, Vec<String>)>>,
     qr_svg_cache: Mutex<HashMap<String, String>>,
@@ -335,39 +341,94 @@ impl WebState {
     fn check_rate_limit(&self, ip: IpAddr, is_admin_scope: bool) -> bool {
         let mut map = self.login_failures.lock().unwrap();
         let key = (ip, is_admin_scope);
-        let Some(list) = map.get_mut(&key) else {
+        let Some(entry) = map.get_mut(&key) else {
             return true;
         };
-        list.retain(|t| t.elapsed() < RATE_LIMIT_WINDOW);
-        let allowed = list.len() < RATE_LIMIT_MAX_FAILS;
-        if list.is_empty() {
+        entry.attempts.retain(|t| t.elapsed() < RATE_LIMIT_WINDOW);
+        let allowed = entry.attempts.len() < RATE_LIMIT_MAX_FAILS;
+        if entry.attempts.is_empty() {
             map.remove(&key);
         }
         allowed
     }
 
-    fn record_login_failure(&self, ip: IpAddr, is_admin_scope: bool) {
+    fn record_login_failure(&self, ip: IpAddr, is_admin_scope: bool, listen_ip: IpAddr) {
         let mut map = self.login_failures.lock().unwrap();
         let key = (ip, is_admin_scope);
         if map.len() >= MAX_RATE_LIMIT_IPS && !map.contains_key(&key) {
-            map.retain(|_, list| {
-                list.retain(|t| t.elapsed() < RATE_LIMIT_WINDOW);
-                !list.is_empty()
+            map.retain(|_, entry| {
+                entry.attempts.retain(|t| t.elapsed() < RATE_LIMIT_WINDOW);
+                !entry.attempts.is_empty()
             });
             if map.len() >= MAX_RATE_LIMIT_IPS {
                 // Evict the entry whose newest failure is oldest.
                 if let Some(oldest_key) = map
                     .iter()
-                    .min_by_key(|(_, list)| list.last().copied())
+                    .min_by_key(|(_, entry)| entry.attempts.last().copied())
                     .map(|(k, _)| *k)
                 {
                     map.remove(&oldest_key);
                 }
             }
         }
-        let list = map.entry(key).or_default();
-        list.retain(|t| t.elapsed() < RATE_LIMIT_WINDOW);
-        list.push(Instant::now());
+        let entry = map.entry(key).or_insert_with(|| LoginFailureState {
+            attempts: Vec::new(),
+            last_listen_ip: listen_ip,
+            last_rate_limit_logged_at: None,
+        });
+        entry.attempts.retain(|t| t.elapsed() < RATE_LIMIT_WINDOW);
+        entry.attempts.push(Instant::now());
+        entry.last_listen_ip = listen_ip;
+    }
+
+    /// Returns `true` at most once per `RATE_LIMIT_WINDOW` per `(peer_ip, scope)` so brute-force
+    /// floods emit a structured `[IDIS-1205]` audit/diagnostic event without flooding logs.
+    fn should_emit_rate_limit_log(
+        &self,
+        ip: IpAddr,
+        is_admin_scope: bool,
+        listen_ip: IpAddr,
+    ) -> bool {
+        let mut map = self.login_failures.lock().unwrap();
+        let Some(entry) = map.get_mut(&(ip, is_admin_scope)) else {
+            return true;
+        };
+        entry.last_listen_ip = listen_ip;
+        let should_log = entry
+            .last_rate_limit_logged_at
+            .map(|t| t.elapsed() >= RATE_LIMIT_WINDOW)
+            .unwrap_or(true);
+        if should_log {
+            entry.last_rate_limit_logged_at = Some(Instant::now());
+        }
+        should_log
+    }
+
+    /// Lazily count currently rate-limited source IPs grouped by `(listen_ip, scope)` for `/metrics`.
+    /// Always seeds the active Admin/Viewer listener IP(s) with 0 so alert queries never see gaps.
+    fn rate_limited_ip_counts(&self) -> Vec<(String, &'static str, usize)> {
+        let mut grouped: std::collections::BTreeMap<(String, &'static str), usize> =
+            std::collections::BTreeMap::new();
+        grouped.insert((crate::metrics::canonical_listen_ip(self.web_addr.ip()), "admin"), 0);
+        if let Some(vaddr) = self.viewer_addr() {
+            grouped.insert((crate::metrics::canonical_listen_ip(vaddr.ip()), "viewer"), 0);
+        }
+        let mut map = self.login_failures.lock().unwrap();
+        map.retain(|_, entry| {
+            entry.attempts.retain(|t| t.elapsed() < RATE_LIMIT_WINDOW);
+            !entry.attempts.is_empty()
+        });
+        for (&(_peer_ip, is_admin_scope), entry) in map.iter() {
+            if entry.attempts.len() >= RATE_LIMIT_MAX_FAILS {
+                let scope = if is_admin_scope { "admin" } else { "viewer" };
+                let listen_lbl = crate::metrics::canonical_listen_ip(entry.last_listen_ip);
+                *grouped.entry((listen_lbl, scope)).or_insert(0) += 1;
+            }
+        }
+        grouped
+            .into_iter()
+            .map(|((ip, scope), count)| (ip, scope, count))
+            .collect()
     }
 
     fn clear_login_failures(&self, ip: IpAddr, is_admin_scope: bool) {

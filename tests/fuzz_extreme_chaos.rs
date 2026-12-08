@@ -3952,11 +3952,15 @@ fn chaos_standalone_virtual_display_browse_and_close_all_race() {
         w2.join().unwrap();
         w3.join().unwrap();
 
-        // Final close_all MUST leave 0 standalone VDs & 0 ghost VDs in backend!
+        // Final close_all MUST tear down every active OS virtual display handle (leaving 0 ghost VDs
+        // in MockBackend) while preserving saved inactive profiles (`active == false`, `display_id == 0`).
         registry.close_all();
         assert!(
-            registry.list_standalone_virtual_displays().is_empty(),
-            "seed=0x{seed:x} standalone VDs leaked after close_all"
+            registry
+                .list_standalone_virtual_displays()
+                .iter()
+                .all(|vd| !vd.active && vd.display_id == 0),
+            "seed=0x{seed:x} active standalone VDs leaked after close_all"
         );
         assert!(!registry.has_standalone_virtual_displays());
         assert!(
@@ -3965,7 +3969,13 @@ fn chaos_standalone_virtual_display_browse_and_close_all_race() {
             mock.live_virtual_display_ids()
         );
 
-        // Golden post-storm recovery: create VD, browse it, verify no extra ghost VD, then destroy cleanly
+        // Clean out inactive saved profiles from the chaos storm before creating the golden VD.
+        for vd in registry.list_standalone_virtual_displays() {
+            assert!(registry.remove_standalone_virtual_display(vd.id));
+        }
+        assert!(registry.list_standalone_virtual_displays().is_empty());
+
+        // Golden post-storm recovery: create VD, browse it, verify no extra ghost VD, then close cleanly
         mock.screen_locked.store(false, Ordering::Release);
         registry.on_host_screen_lock_changed(false);
         let vd = registry
@@ -3988,7 +3998,13 @@ fn chaos_standalone_virtual_display_browse_and_close_all_race() {
         drop(sub);
 
         registry.close_all();
-        assert!(registry.list_standalone_virtual_displays().is_empty());
+        assert!(
+            registry
+                .list_standalone_virtual_displays()
+                .iter()
+                .all(|v| !v.active && v.display_id == 0)
+        );
+        assert!(!registry.has_standalone_virtual_displays());
         assert!(mock.live_virtual_display_ids().is_empty());
     }
 }

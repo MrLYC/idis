@@ -409,13 +409,15 @@ fn run_mise_update(info: &MiseManagedInfo, args: &UpdateArgs) -> Result<()> {
         info.reason, info.tool_spec
     );
     let mut cmd = Command::new(&info.mise_bin);
+    // Bypass mise's remote-version cache so freshly published GitHub releases are seen immediately.
+    cmd.env("MISE_FETCH_REMOTE_VERSIONS_CACHE", "0");
     if args.check {
-        cmd.args(["outdated", &info.tool_spec]);
+        cmd.args(["outdated", "--bump", &info.tool_spec]);
     } else if let Some(ref ver) = args.version {
         let clean_ver = ver.trim().trim_start_matches(['v', 'V']);
         cmd.args(["use", "-g", &format!("{}@{clean_ver}", info.tool_spec)]);
     } else {
-        cmd.args(["upgrade", &info.tool_spec]);
+        cmd.args(["upgrade", "--bump", &info.tool_spec]);
     }
     let status = cmd
         .stdin(Stdio::inherit())
@@ -423,6 +425,22 @@ fn run_mise_update(info: &MiseManagedInfo, args: &UpdateArgs) -> Result<()> {
         .stderr(Stdio::inherit())
         .status()
         .with_context(|| format!("执行 `{}` 失败", info.mise_bin.display()))?;
+    if !status.success() && args.version.is_none() {
+        // Fallback for older mise versions that may not accept `--bump`.
+        let fallback_sub = if args.check { "outdated" } else { "upgrade" };
+        let fb = Command::new(&info.mise_bin)
+            .env("MISE_FETCH_REMOTE_VERSIONS_CACHE", "0")
+            .args([fallback_sub, &info.tool_spec])
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .with_context(|| format!("执行 `{}` 失败", info.mise_bin.display()))?;
+        if !fb.success() {
+            anyhow::bail!("mise 更新失败（退出码 {:?}）", fb.code());
+        }
+        return Ok(());
+    }
     if !status.success() {
         anyhow::bail!("mise 更新失败（退出码 {:?}）", status.code());
     }
@@ -572,13 +590,24 @@ pub fn perform_self_update_structured<F: FnMut(&str)>(
 
     if let Some(mise_info) = detect_mise_management_cached() {
         on_stage(&format!(
-            "检测到由 mise 管理（{}），正在执行 mise upgrade...",
+            "检测到由 mise 管理（{}），正在执行 mise upgrade --bump...",
             mise_info.tool_spec
         ));
-        let out = Command::new(&mise_info.mise_bin)
-            .args(["upgrade", &mise_info.tool_spec])
+        let mut out = Command::new(&mise_info.mise_bin)
+            .env("MISE_FETCH_REMOTE_VERSIONS_CACHE", "0")
+            .args(["upgrade", "--bump", &mise_info.tool_spec])
             .output()
             .with_context(|| format!("执行 `{}` 失败", mise_info.mise_bin.display()))?;
+        if !out.status.success() {
+            let err_s = String::from_utf8_lossy(&out.stderr);
+            if err_s.contains("unexpected argument '--bump'") || err_s.contains("unknown flag") {
+                out = Command::new(&mise_info.mise_bin)
+                    .env("MISE_FETCH_REMOTE_VERSIONS_CACHE", "0")
+                    .args(["upgrade", &mise_info.tool_spec])
+                    .output()
+                    .with_context(|| format!("执行 `{}` 失败", mise_info.mise_bin.display()))?;
+            }
+        }
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let stdout = String::from_utf8_lossy(&out.stdout);

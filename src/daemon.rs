@@ -997,6 +997,102 @@ fn macos_log_dir() -> PathBuf {
     PathBuf::from("/tmp")
 }
 
+#[cfg(target_os = "macos")]
+fn macos_is_loaded(domain_target: &str) -> bool {
+    Command::new("/bin/launchctl")
+        .args(["print", domain_target])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Unload a macOS LaunchAgent and wait for `launchd` asynchronous teardown to finish.
+/// Without waiting, an immediate `launchctl bootstrap` frequently races and fails with
+/// `Bootstrap failed: 5: Input/output error`.
+#[cfg(target_os = "macos")]
+fn macos_bootout_and_wait(domain: &str, domain_target: &str, plist_path: &Path) {
+    let _ = Command::new("/bin/launchctl")
+        .args(["bootout", domain_target])
+        .output();
+    if macos_is_loaded(domain_target) && plist_path.exists() {
+        let _ = Command::new("/bin/launchctl")
+            .args(["bootout", domain, &plist_path.display().to_string()])
+            .output();
+    }
+    for _ in 0..30 {
+        if !macos_is_loaded(domain_target) {
+            // Brief grace so launchd finishes releasing socket handles before re-bootstrap.
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+/// Enable and bootstrap a macOS LaunchAgent plist with retries against transient `launchd`
+/// `Bootstrap failed: 5: Input/output error` / `37` teardown races.
+#[cfg(target_os = "macos")]
+fn macos_bootstrap_with_retry(
+    domain: &str,
+    domain_target: &str,
+    plist_path: &Path,
+    action_desc: &str,
+) -> Result<()> {
+    let _ = Command::new("/bin/launchctl")
+        .args(["enable", domain_target])
+        .output();
+    let plist_str = plist_path.display().to_string();
+    let backoffs_ms = [0u64, 250, 500, 800, 1200];
+    let mut last_stderr = String::new();
+    let mut last_code: Option<i32> = None;
+
+    for (attempt, &delay_ms) in backoffs_ms.iter().enumerate() {
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        let boot = Command::new("/bin/launchctl")
+            .args(["bootstrap", domain, &plist_str])
+            .output()
+            .context("执行 launchctl bootstrap 失败")?;
+        if boot.status.success() {
+            return Ok(());
+        }
+        last_code = boot.status.code();
+        last_stderr = String::from_utf8_lossy(&boot.stderr).trim().to_string();
+        let transient = matches!(last_code, Some(5) | Some(37))
+            || last_stderr.contains("Input/output error")
+            || last_stderr.contains("already in progress");
+        if transient && attempt + 1 < backoffs_ms.len() {
+            // If launchd still had a lingering job registered, boot it out again before retrying.
+            if macos_is_loaded(domain_target) {
+                macos_bootout_and_wait(domain, domain_target, plist_path);
+            }
+            let _ = Command::new("/bin/launchctl")
+                .args(["enable", domain_target])
+                .output();
+            continue;
+        }
+        break;
+    }
+
+    let lint_hint = Command::new("/usr/bin/plutil")
+        .args(["-lint", &plist_str])
+        .output()
+        .ok()
+        .filter(|o| !o.status.success())
+        .map(|o| {
+            let msg = String::from_utf8_lossy(&o.stdout);
+            format!("（plutil 检查失败: {}）", msg.trim())
+        })
+        .unwrap_or_default();
+    let ssh_hint = if matches!(last_code, Some(5)) || last_stderr.contains("Input/output error") {
+        "；提示：若通过无图形会话的 SSH 执行，或旧服务尚未退出，可先运行 `idis daemon stop` 后重试，或在 macOS 本地终端执行"
+    } else {
+        ""
+    };
+    anyhow::bail!("{action_desc}: {last_stderr}{lint_hint}{ssh_hint}")
+}
+
 #[cfg(target_os = "linux")]
 fn linux_systemd_user_dir() -> Result<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
@@ -1059,22 +1155,11 @@ fn run_install(args: DaemonInstallArgs) -> Result<()> {
         let uid = macos_uid()?;
         let domain_target = format!("gui/{uid}/{label}");
         let domain = format!("gui/{uid}");
-        // Unload previous registration cleanly before replacing plist.
-        let _ = Command::new("/bin/launchctl")
-            .args(["bootout", &domain_target])
-            .output();
+        // Unload previous registration cleanly and wait for launchd teardown before replacing plist.
+        macos_bootout_and_wait(&domain, &domain_target, &plist_path);
         std::fs::write(&plist_path, &xml)
             .with_context(|| format!("写入 plist 失败: {}", plist_path.display()))?;
-        let boot = Command::new("/bin/launchctl")
-            .args(["bootstrap", &domain, &plist_path.display().to_string()])
-            .output()
-            .context("执行 launchctl bootstrap 失败")?;
-        if !boot.status.success() {
-            anyhow::bail!(
-                "launchctl bootstrap 失败: {}",
-                String::from_utf8_lossy(&boot.stderr).trim()
-            );
-        }
+        macos_bootstrap_with_retry(&domain, &domain_target, &plist_path, "launchctl bootstrap 失败")?;
         if keep_alive {
             let _ = Command::new("/bin/launchctl")
                 .args(["kickstart", "-k", &domain_target])
@@ -1356,22 +1441,14 @@ fn run_start(target: DaemonTargetArgs) -> Result<()> {
         let uid = macos_uid()?;
         let domain = format!("gui/{uid}");
         let domain_target = format!("gui/{uid}/{label}");
-        let loaded = Command::new("/bin/launchctl")
-            .args(["print", &domain_target])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        let loaded = macos_is_loaded(&domain_target);
         if !loaded {
-            let boot = Command::new("/bin/launchctl")
-                .args(["bootstrap", &domain, &plist_path.display().to_string()])
-                .output()
-                .context("执行 launchctl bootstrap 失败")?;
-            if !boot.status.success() {
-                anyhow::bail!(
-                    "加载 macOS LaunchAgent 失败: {}",
-                    String::from_utf8_lossy(&boot.stderr).trim()
-                );
-            }
+            macos_bootstrap_with_retry(
+                &domain,
+                &domain_target,
+                &plist_path,
+                "加载 macOS LaunchAgent 失败",
+            )?;
         }
         let kick = Command::new("/bin/launchctl")
             .args(["kickstart", &domain_target])
@@ -1465,12 +1542,9 @@ fn run_stop(target: DaemonTargetArgs) -> Result<()> {
         let label = validate_label(target.label.as_deref().unwrap_or(DEFAULT_MACOS_LABEL))?;
         let plist_path = macos_plist_path(&label)?;
         let uid = macos_uid()?;
+        let domain = format!("gui/{uid}");
         let domain_target = format!("gui/{uid}/{label}");
-        let loaded = Command::new("/bin/launchctl")
-            .args(["print", &domain_target])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        let loaded = macos_is_loaded(&domain_target);
         if !loaded {
             if !plist_path.exists() {
                 anyhow::bail!(
@@ -1481,13 +1555,9 @@ fn run_stop(target: DaemonTargetArgs) -> Result<()> {
             println!("macOS LaunchAgent「{label}」当前未运行（已处于停止状态）");
             return Ok(());
         }
-        let out = Command::new("/bin/launchctl")
-            .args(["bootout", &domain_target])
-            .output()
-            .context("执行 launchctl bootout 失败")?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            anyhow::bail!("停止 macOS LaunchAgent 失败: {}", stderr.trim());
+        macos_bootout_and_wait(&domain, &domain_target, &plist_path);
+        if macos_is_loaded(&domain_target) {
+            anyhow::bail!("停止 macOS LaunchAgent「{label}」超时，服务仍在运行中");
         }
         println!(
             "已停止 macOS LaunchAgent「{label}」（配置已保留，可使用 `idis daemon start` 重新启动）"
@@ -1679,19 +1749,13 @@ fn run_reload(target: DaemonTargetArgs) -> Result<()> {
         let uid = macos_uid()?;
         let domain = format!("gui/{uid}");
         let domain_target = format!("gui/{uid}/{label}");
-        let _ = Command::new("/bin/launchctl")
-            .args(["bootout", &domain_target])
-            .output();
-        let boot = Command::new("/bin/launchctl")
-            .args(["bootstrap", &domain, &plist_path.display().to_string()])
-            .output()
-            .context("执行 launchctl bootstrap 失败")?;
-        if !boot.status.success() {
-            anyhow::bail!(
-                "重载 macOS LaunchAgent 失败: {}",
-                String::from_utf8_lossy(&boot.stderr).trim()
-            );
-        }
+        macos_bootout_and_wait(&domain, &domain_target, &plist_path);
+        macos_bootstrap_with_retry(
+            &domain,
+            &domain_target,
+            &plist_path,
+            "重载 macOS LaunchAgent 失败",
+        )?;
         let kick = Command::new("/bin/launchctl")
             .args(["kickstart", "-k", &domain_target])
             .output()
@@ -1903,21 +1967,15 @@ fn run_migrate(args: DaemonMigrateArgs) -> Result<()> {
         let uid = macos_uid()?;
         let domain = format!("gui/{uid}");
         let domain_target = format!("gui/{uid}/{label}");
-        let _ = Command::new("/bin/launchctl")
-            .args(["bootout", &domain_target])
-            .output();
+        macos_bootout_and_wait(&domain, &domain_target, &plist_path);
         std::fs::write(&plist_path, &migrated_xml)
             .with_context(|| format!("写入迁移后的 plist 失败: {}", plist_path.display()))?;
-        let boot = Command::new("/bin/launchctl")
-            .args(["bootstrap", &domain, &plist_path.display().to_string()])
-            .output()
-            .context("执行 launchctl bootstrap 失败")?;
-        if !boot.status.success() {
-            anyhow::bail!(
-                "迁移后加载 macOS LaunchAgent 失败: {}",
-                String::from_utf8_lossy(&boot.stderr).trim()
-            );
-        }
+        macos_bootstrap_with_retry(
+            &domain,
+            &domain_target,
+            &plist_path,
+            "迁移后加载 macOS LaunchAgent 失败",
+        )?;
         let _ = Command::new("/bin/launchctl")
             .args(["kickstart", "-k", &domain_target])
             .output();

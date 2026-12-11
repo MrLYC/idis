@@ -1384,12 +1384,12 @@ fn chaos_ffmpeg_subprocess_sigkill_mid_nal_and_stderr_flood() {
         };
         let script = if cfg!(windows) {
             format!(
-                "@set IDIS_CHAOS_FFMPEG_MODE={mode}\r\n@\"{}\" --exact __chaos_fake_ffmpeg_worker --ignored --nocapture\r\n",
+                "@set IDIS_CHAOS_FFMPEG_MODE={mode}\r\n@set LLVM_PROFILE_FILE=NUL\r\n@\"{}\" --exact __chaos_fake_ffmpeg_worker --ignored --nocapture\r\n",
                 exe.display()
             )
         } else {
             format!(
-                "#!/bin/sh\nIDIS_CHAOS_FFMPEG_MODE={mode} exec \"{}\" --exact __chaos_fake_ffmpeg_worker --ignored --nocapture\n",
+                "#!/bin/sh\nIDIS_CHAOS_FFMPEG_MODE={mode} LLVM_PROFILE_FILE=/dev/null exec \"{}\" --exact __chaos_fake_ffmpeg_worker --ignored --nocapture\n",
                 exe.display()
             )
         };

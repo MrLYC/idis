@@ -3,6 +3,7 @@ import { api, apiPost } from './api';
 import { ActiveConnectionsCard } from './cards/ActiveConnectionsCard';
 import { AutoScreenshotCard } from './cards/AutoScreenshotCard';
 import { BannersAndPending } from './cards/BannersAndPending';
+import { BluetoothProximityCard } from './cards/BluetoothProximityCard';
 import { CliYamlLogsCards } from './cards/CliYamlLogsCards';
 import { DiagnosticsCard } from './cards/DiagnosticsCard';
 import { EdgeGesturesCard } from './cards/EdgeGesturesCard';
@@ -446,6 +447,7 @@ function AdminAppInner() {
                 }}
               />
               <GlobalConfigCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
+              <BluetoothProximityCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
               <TrustedDevicesCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
               <HostStatusCard
                 state={state}

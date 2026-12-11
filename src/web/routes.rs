@@ -208,6 +208,7 @@ struct UpdateSettingsReq {
     admin_poll_ms: Option<u64>,
     reset_polling: Option<bool>,
     gestures: Option<EdgeGesturesConfig>,
+    bluetooth_proximity: Option<crate::user_config::BluetoothProximityConfig>,
     screenshot_dir: Option<String>,
     ffmpeg_path: Option<String>,
     #[serde(default)]
@@ -312,6 +313,8 @@ fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
         | ("POST", "/api/admin/screens/browse")
         | ("GET", "/api/admin/screens/ws")
         | ("POST", "/api/admin/permissions/request")
+        | ("POST", "/api/admin/bluetooth/scan")
+        | ("POST", "/api/admin/bluetooth/probe")
         | ("GET", "/api/admin/system/status")
         | ("POST", "/api/admin/system/check-update")
         | ("POST", "/api/admin/system/update")
@@ -1863,6 +1866,12 @@ pub(super) fn handle_connection(
         ("POST", "/api/admin/presets/rename") => {
             handle_admin_preset_rename(&mut stream, peer, &state, &req.body)
         }
+        ("POST", "/api/admin/bluetooth/scan") => {
+            handle_admin_bluetooth_scan(&mut stream, &state)
+        }
+        ("POST", "/api/admin/bluetooth/probe") => {
+            handle_admin_bluetooth_probe(&mut stream, &state, &req.body)
+        }
         ("GET", "/api/admin/screens") => {
             handle_admin_screens(&mut stream, &state)
         }
@@ -2245,6 +2254,10 @@ fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Result<()> {
             "wifi_send_timeout_secs".to_string(),
             serde_json::json!(state.registry.wifi_send_timeout_secs()),
         );
+        obj.insert(
+            "bluetooth_proximity".to_string(),
+            serde_json::json!(state.registry.bluetooth_proximity_config()),
+        );
     }
     let mut cli_config_json = serde_json::json!({
         "mode": format!("{:?}", state.registry.effective_ipad_capture_mode()).to_lowercase(),
@@ -2301,6 +2314,10 @@ fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Result<()> {
         obj.insert(
             "wifi_send_timeout_secs".to_string(),
             serde_json::json!(state.registry.wifi_send_timeout_secs()),
+        );
+        obj.insert(
+            "bluetooth_proximity".to_string(),
+            serde_json::json!(state.registry.bluetooth_proximity_config()),
         );
     }
     let trust_ttl_secs = state.registry.trust_ttl_secs();
@@ -2410,6 +2427,7 @@ fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Result<()> {
             "screens": state.registry.list_target_screens(),
             "windows": shareable_windows,
             "auto_screenshot": state.registry.auto_screenshot_status(),
+            "bluetooth_proximity": state.registry.bluetooth_proximity_status(),
             "logs": state.logs.snapshot(),
         }),
     )
@@ -2609,6 +2627,16 @@ fn handle_admin_settings(
     }
     if let Some(secs) = payload.wifi_send_timeout_secs {
         state.registry.set_wifi_send_timeout_secs(secs);
+    }
+    if let Some(bt_cfg) = payload.bluetooth_proximity {
+        if let Err(e) = state.registry.set_bluetooth_proximity_config(bt_cfg) {
+            return send_json(
+                stream,
+                "400 Bad Request",
+                &[],
+                &serde_json::json!({ "error": format!("保存蓝牙接近配置失败: {e:#}") }),
+            );
+        }
     }
     if let Some(hours) = payload.trust_ttl_hours {
         state.registry.set_trust_ttl_hours(hours);
@@ -3077,6 +3105,84 @@ struct DiagnosticsAnalyzeReq {
     symptom: Option<String>,
     #[serde(default)]
     client_events: Vec<crate::diagnostics::ClientDiagnosticEvent>,
+}
+
+#[derive(Deserialize, Default)]
+struct BluetoothProbeReq {
+    binding_id: Option<String>,
+    mode: Option<crate::user_config::BluetoothProbeMode>,
+    ble_id: Option<String>,
+    classic_mac: Option<String>,
+}
+
+fn handle_admin_bluetooth_scan(stream: &mut WebStream, state: &Arc<WebState>) -> Result<()> {
+    let devices = state.registry.scan_bluetooth_devices();
+    let status = state.registry.bluetooth_proximity_status();
+    send_json(
+        stream,
+        "200 OK",
+        &[],
+        &serde_json::json!({
+            "ok": true,
+            "supported": status.supported,
+            "permission": status.permission,
+            "devices": devices,
+        }),
+    )
+}
+
+fn handle_admin_bluetooth_probe(
+    stream: &mut WebStream,
+    state: &Arc<WebState>,
+    body: &[u8],
+) -> Result<()> {
+    let req: BluetoothProbeReq = serde_json::from_slice(body).unwrap_or_default();
+    let mode = req.mode.unwrap_or_default();
+    let classic_norm = match req
+        .classic_mac
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match crate::user_config::normalize_bluetooth_mac(raw) {
+            Ok(m) => Some(m),
+            Err(e) => {
+                return send_json(
+                    stream,
+                    "400 Bad Request",
+                    &[],
+                    &serde_json::json!({ "error": format!("{e:#}") }),
+                );
+            }
+        },
+        None => None,
+    };
+    let ble_norm = match req
+        .ble_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match crate::user_config::normalize_ble_identifier(raw) {
+            Ok(id) => Some(id),
+            Err(e) => {
+                return send_json(
+                    stream,
+                    "400 Bad Request",
+                    &[],
+                    &serde_json::json!({ "error": format!("{e:#}") }),
+                );
+            }
+        },
+        None => None,
+    };
+    let result = state.registry.probe_bluetooth_once(
+        req.binding_id.as_deref(),
+        mode,
+        ble_norm.as_deref(),
+        classic_norm.as_deref(),
+    );
+    send_json(stream, "200 OK", &[], &serde_json::json!(result))
 }
 
 fn handle_admin_diagnostics_analyze(

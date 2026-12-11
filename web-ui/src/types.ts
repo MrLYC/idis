@@ -82,6 +82,7 @@ export interface HostCapabilities {
   ffmpeg_available?: boolean;
   ffmpeg_resolved_path?: string;
   sidecar_touch?: boolean;
+  bluetooth_proximity?: boolean;
   [key: string]: unknown;
 }
 
@@ -200,6 +201,7 @@ export interface AdminSettings {
   wifi_enabled?: boolean;
   port_idle_close_secs: number;
   wifi_send_timeout_secs?: number;
+  bluetooth_proximity?: BluetoothProximityConfig;
   trust_ttl_hours: number;
   trust_cleanup_mins: number;
   admin_cookie_ttl_hours?: number;
@@ -507,8 +509,75 @@ export interface AdminState {
   screens: ScreenOption[];
   windows: ShareableWindowInfo[];
   auto_screenshot: AutoScreenshotStatus;
+  bluetooth_proximity?: BluetoothProximityStatus;
   gestures?: GesturesConfig;
   logs: (LogEntry | string)[];
+}
+
+export type BluetoothProbeMode = 'hybrid' | 'ble' | 'classic';
+
+export interface BluetoothProximityBinding {
+  id: string;
+  enabled: boolean;
+  device_fingerprint?: string | null;
+  label: string;
+  ble_id?: string | null;
+  classic_mac?: string | null;
+  mode: BluetoothProbeMode;
+  poll_interval_secs: number;
+  baseline_rssi_dbm: number;
+  away_drop_pct: number;
+  return_drop_pct: number;
+  away_confirm_count: number;
+  return_confirm_count: number;
+  reopen_wifi_on_return: boolean;
+}
+
+export interface BluetoothProximityConfig {
+  enabled: boolean;
+  bindings: BluetoothProximityBinding[];
+}
+
+export interface BluetoothBindingRuntimeStatus {
+  id: string;
+  enabled: boolean;
+  label: string;
+  device_fingerprint?: string | null;
+  mode: BluetoothProbeMode;
+  state: 'unknown' | 'nearby' | 'away';
+  current_rssi_dbm?: number | null;
+  smoothed_rssi_dbm?: number | null;
+  current_strength_pct?: number | null;
+  baseline_rssi_dbm: number;
+  baseline_strength_pct: number;
+  drop_pct?: number | null;
+  last_source: string;
+  weak_streak: number;
+  strong_streak: number;
+  classic_probes: number;
+  away_disconnects: number;
+  return_reopens: number;
+  last_checked_unix: number;
+  last_transition_unix?: number | null;
+}
+
+export interface BluetoothProximityStatus {
+  supported: boolean;
+  permission: 'granted' | 'not_determined' | 'denied' | 'unsupported' | string;
+  enabled: boolean;
+  ble_scanning: boolean;
+  bindings: BluetoothBindingRuntimeStatus[];
+}
+
+export interface BluetoothDeviceCandidate {
+  kind: 'ble' | 'classic' | string;
+  name: string;
+  ble_id?: string | null;
+  classic_mac?: string | null;
+  rssi_dbm?: number | null;
+  age_ms?: number | null;
+  connected: boolean;
+  is_apple: boolean;
 }
 
 export type DiagnosticSeverity = 'ok' | 'info' | 'warn' | 'error';

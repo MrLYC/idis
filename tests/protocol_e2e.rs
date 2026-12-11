@@ -12146,3 +12146,246 @@ fn wifi_send_timeout_global_config_and_diagnostics_closed_loop_e2e() {
     web.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bluetooth_proximity_hybrid_away_disconnect_and_return_reopen_wifi_e2e() {
+    use idis::platform::{BluetoothDeviceCandidate, BluetoothRssiSample};
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+    use std::time::Instant;
+
+    fn http_call_full(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, Vec<String>, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let b = body.unwrap_or("");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nConnection: close\r\n"
+        );
+        if let Some(c) = cookie {
+            req.push_str(&format!("Cookie: {c}\r\n"));
+        }
+        if !b.is_empty() {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(b);
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let set_cookies = head
+            .lines()
+            .filter_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.eq_ignore_ascii_case("set-cookie") {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        (code, set_cookies, resp_body.to_string())
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "idis-bt-proximity-e2e-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let cfg_path = dir.join("idis.yaml");
+    let mut cfg = test_config();
+    cfg.config_file = Some(cfg_path.to_string_lossy().into_owned());
+    cfg.trusted_devices_file = Some(cfg_path.to_string_lossy().into_owned());
+
+    let backend = Arc::new(MockBackend::new());
+    backend.bt_devices.lock().unwrap().push(BluetoothDeviceCandidate {
+        kind: "classic".into(),
+        name: "Test iPad Air".into(),
+        ble_id: None,
+        classic_mac: Some("AA:BB:CC:DD:EE:FF".into()),
+        rssi_dbm: Some(-48),
+        age_ms: Some(0),
+        connected: false,
+        is_apple: true,
+    });
+    backend.bt_ble_rssi.lock().unwrap().insert(
+        "BLE-IPAD-1".into(),
+        BluetoothRssiSample {
+            rssi_dbm: -50,
+            age_ms: 200,
+        },
+    );
+    backend
+        .bt_classic_rssi
+        .lock()
+        .unwrap()
+        .insert("AA:BB:CC:DD:EE:FF".into(), -50);
+
+    let reg = Arc::new(SessionRegistry::new(cfg.clone(), backend.clone()));
+    let logs = LogBuffer::new();
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("bt-adm-secret".to_string()),
+        None,
+        reg.clone(),
+        logs,
+        stop.clone(),
+    )
+    .expect("start web server");
+    let wifi_ctrl = web.wifi_controller();
+    wifi_ctrl.start().expect("start wifi listener");
+    let (tel_addr, data_addr) = wifi_ctrl.addrs().expect("wifi addrs");
+    let admin_addr = web.addr;
+
+    // Connect a real simulated Wi-Fi iPad client
+    let mut tel = TcpStream::connect(tel_addr).unwrap();
+    tel.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write_canal_block(&mut tel, &make_handshake_packet(1280, 720, "5")).unwrap();
+    let _p1 = read_canal_block(&mut tel).unwrap().unwrap();
+    let _p2 = read_canal_block(&mut tel).unwrap().unwrap();
+    let data = TcpStream::connect(data_addr).unwrap();
+    data.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let active_ipads = || reg.list_sessions().iter().filter(|s| s.authorized).count();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while active_ipads() == 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(active_ipads(), 1, "iPad must be connected");
+
+    // Admin login + scan + probe + configure Hybrid proximity
+    let (cl, hdrs, _) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        Some(r#"{"token":"bt-adm-secret"}"#),
+    );
+    assert_eq!(cl, 200);
+    let cookie = hdrs
+        .iter()
+        .find_map(|c| c.split(';').next().filter(|kv| kv.starts_with("idis_admin=")))
+        .unwrap()
+        .to_string();
+
+    let (csc, _, scan_body) =
+        http_call_full(admin_addr, "POST", "/api/admin/bluetooth/scan", Some(&cookie), Some("{}"));
+    assert_eq!(csc, 200, "bt scan failed: {scan_body}");
+    assert!(scan_body.contains("AA:BB:CC:DD:EE:FF"), "scan must return paired Classic MAC");
+
+    let (cpr, _, probe_body) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/bluetooth/probe",
+        Some(&cookie),
+        Some(r#"{"mode":"hybrid","ble_id":"BLE-IPAD-1","classic_mac":"AA:BB:CC:DD:EE:FF"}"#),
+    );
+    assert_eq!(cpr, 200, "bt probe failed: {probe_body}");
+    let probe_json: serde_json::Value = serde_json::from_str(&probe_body).unwrap();
+    assert_eq!(probe_json["ok"], true);
+    assert_eq!(probe_json["rssi_dbm"], -50);
+
+    let (csave, _, save_body) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&cookie),
+        Some(
+            r#"{"bluetooth_proximity":{"enabled":true,"bindings":[{"id":"bt-1","enabled":true,"label":"Test iPad","ble_id":"BLE-IPAD-1","classic_mac":"aa-bb-cc-dd-ee-ff","mode":"hybrid","poll_interval_secs":2,"baseline_rssi_dbm":-50,"away_drop_pct":35,"return_drop_pct":20,"away_confirm_count":2,"return_confirm_count":2,"reopen_wifi_on_return":true}]}}"#,
+        ),
+    );
+    assert_eq!(csave, 200, "save bluetooth_proximity failed: {save_body}");
+    assert!(backend.bt_ble_scanning.load(Ordering::Acquire), "BLE scanning must turn on");
+    let yaml = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(yaml.contains("AA:BB:CC:DD:EE:FF"), "normalized MAC must persist to YAML:\n{yaml}");
+
+    // 1) Nearby BLE (-50 dBm): Hybrid MUST NOT call Classic BT probe and MUST keep iPad connected
+    backend.bt_classic_probe_calls.store(0, Ordering::Release);
+    reg.tick_bluetooth_proximity(true);
+    assert_eq!(backend.bt_classic_probe_calls.load(Ordering::Acquire), 0);
+    assert_eq!(active_ipads(), 1);
+
+    // 2) Walk away (BLE weakens to -76 dBm, Classic confirms -78 dBm):
+    //    Hybrid triggers Classic range check -> after 2 confirms disconnects iPad (WITHOUT blacklisting!)
+    backend.bt_ble_rssi.lock().unwrap().insert(
+        "BLE-IPAD-1".into(),
+        BluetoothRssiSample {
+            rssi_dbm: -76,
+            age_ms: 200,
+        },
+    );
+    backend
+        .bt_classic_rssi
+        .lock()
+        .unwrap()
+        .insert("AA:BB:CC:DD:EE:FF".into(), -78);
+    reg.tick_bluetooth_proximity(true);
+    assert_eq!(active_ipads(), 1, "first weak tick waits for away_confirm_count=2");
+    assert_eq!(backend.bt_classic_probe_calls.load(Ordering::Acquire), 1);
+
+    reg.tick_bluetooth_proximity(true);
+    assert_eq!(backend.bt_classic_probe_calls.load(Ordering::Acquire), 2);
+    assert_eq!(active_ipads(), 0, "second weak tick must disconnect iPad session");
+    drop(data);
+    drop(tel);
+
+    // 3) While Away, close Wi-Fi listener (simulating idle-closed or turned-off port), then return nearby:
+    //    Proximity MUST automatically re-open Wi-Fi listener, AND iPad must be allowed to reconnect freely!
+    wifi_ctrl.stop();
+    assert!(!wifi_ctrl.is_running());
+
+    backend.bt_ble_rssi.lock().unwrap().insert(
+        "BLE-IPAD-1".into(),
+        BluetoothRssiSample {
+            rssi_dbm: -49,
+            age_ms: 100,
+        },
+    );
+    backend
+        .bt_classic_rssi
+        .lock()
+        .unwrap()
+        .insert("AA:BB:CC:DD:EE:FF".into(), -49);
+    reg.tick_bluetooth_proximity(true);
+    assert!(!wifi_ctrl.is_running(), "first strong tick waits for return_confirm_count=2");
+    reg.tick_bluetooth_proximity(true);
+    assert!(
+        wifi_ctrl.is_running(),
+        "returning nearby (Away -> Nearby) must automatically reopen closed Wi-Fi listener"
+    );
+
+    // Verify NOT blacklisted: iPad can immediately reconnect on the reopened Wi-Fi port!
+    let (new_tel_addr, _) = wifi_ctrl.addrs().expect("reopened wifi addrs");
+    let mut tel2 = TcpStream::connect(new_tel_addr).unwrap();
+    tel2.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write_canal_block(&mut tel2, &make_handshake_packet(1280, 720, "5")).unwrap();
+    let ack = read_canal_block(&mut tel2).unwrap().expect("AccessConfirmed on reconnect");
+    let pkt = MessagePacket::decode(&ack).unwrap();
+    assert_eq!(pkt.name_method, "AccessConfirmed", "away iPad must NOT be blacklisted");
+    drop(tel2);
+
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    wifi_ctrl.stop();
+    web.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}

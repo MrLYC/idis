@@ -1479,6 +1479,7 @@ impl DisplayBackend for WindowsBackend {
             secure_desktop_capture: svc,
             can_send_sas: svc,
             sidecar_touch: false,
+            bluetooth_proximity: false,
         }
     }
 

@@ -64,6 +64,8 @@ fn main() {
                 "IOSurface",
                 "IOKit",
                 "ApplicationServices",
+                "CoreBluetooth",
+                "IOBluetooth",
             ] {
                 println!("cargo:rustc-link-lib=framework={fw}");
             }

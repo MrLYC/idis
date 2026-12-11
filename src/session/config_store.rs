@@ -204,6 +204,7 @@ impl SessionRegistry {
             tls_key,
             tls_tailscale,
             tls_allow_http: self.is_tls_allow_http(),
+            bluetooth_proximity: self.bluetooth_proximity_config(),
             trusted_devices: self.trust_store.list(),
         }
     }
@@ -546,6 +547,13 @@ impl SessionRegistry {
         );
         self.tls_allow_http
             .store(eff_cfg.tls_allow_http, Ordering::Release);
+        {
+            *self.bluetooth_proximity.lock().unwrap() = eff_cfg.bluetooth_proximity.clone();
+            let mut eng = self.proximity_engine.lock().unwrap();
+            eng.prune_removed_bindings(&eff_cfg.bluetooth_proximity);
+            eng.sync_ble_scan(&eff_cfg.bluetooth_proximity, self.backend.as_ref());
+        }
+        self.notify_proximity_wakeup();
         self.notify_lifecycle_wakeup();
         self.refresh_lock_policy_if_locked();
         let _ = self.set_web_screen_mode_inner(eff_cfg.web_screen_mode, false);

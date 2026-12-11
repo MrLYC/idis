@@ -9,6 +9,8 @@
 #import <IOKit/IOMessage.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <CoreBluetooth/CoreBluetooth.h>
+#import <IOBluetooth/IOBluetooth.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -6641,5 +6643,345 @@ void id_macos_virtual_display_destroy(void *handle) {
         vd.displayObj = nil;
         id_mark_virtual_display_topology_change();
         id_reassert_active_virtual_displays_after_topology_change();
+    }
+}
+
+// ============================================================================
+// Hybrid Bluetooth Proximity Bridge (CoreBluetooth BLE passive primary +
+// IOBluetooth Classic ACL short-lived range probe)
+// ============================================================================
+
+@interface IDBleCacheEntry : NSObject
+@property (nonatomic, copy) NSString *uuid;
+@property (nonatomic, copy) NSString *name;
+@property (nonatomic, assign) int32_t rssi;
+@property (nonatomic, assign) uint64_t lastSeenMs;
+@property (nonatomic, assign) BOOL isApple;
+@end
+
+@implementation IDBleCacheEntry
+@end
+
+@interface IDBluetoothBridge : NSObject <CBCentralManagerDelegate>
+@property (nonatomic, strong, nullable) CBCentralManager *central;
+@property (nonatomic, strong) dispatch_queue_t btQueue;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, IDBleCacheEntry *> *bleCache;
+@property (nonatomic, assign) BOOL wantScan;
+@property (nonatomic, assign) BOOL isScanning;
+@end
+
+static os_unfair_lock gBtLock = OS_UNFAIR_LOCK_INIT;
+static IDBluetoothBridge *gBtBridge = nil;
+
+static uint64_t id_bt_monotonic_ms(void) {
+    return id_monotonic_ns() / NSEC_PER_MSEC;
+}
+
+@implementation IDBluetoothBridge
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _btQueue = dispatch_queue_create("com.idis.bluetooth", DISPATCH_QUEUE_SERIAL);
+        _bleCache = [NSMutableDictionary dictionaryWithCapacity:32];
+        _wantScan = NO;
+        _isScanning = NO;
+        _central = [[CBCentralManager alloc]
+            initWithDelegate:self
+                       queue:_btQueue
+                     options:@{ CBCentralManagerOptionShowPowerAlertKey: @NO }];
+    }
+    return self;
+}
+
+- (void)syncScanStateOnQueue {
+    CBCentralManager *cm = self.central;
+    if (!cm) return;
+    if (self.wantScan && cm.state == CBManagerStatePoweredOn) {
+        if (!self.isScanning) {
+            [cm scanForPeripheralsWithServices:nil
+                                       options:@{ CBCentralManagerScanOptionAllowDuplicatesKey: @YES }];
+            self.isScanning = YES;
+        }
+    } else if (self.isScanning) {
+        [cm stopScan];
+        self.isScanning = NO;
+    }
+}
+
+- (void)setScanningEnabled:(BOOL)enabled {
+    dispatch_async(self.btQueue, ^{
+        self.wantScan = enabled;
+        [self syncScanStateOnQueue];
+    });
+}
+
+- (void)centralManagerDidUpdateState:(CBCentralManager *)central {
+    (void)central;
+    [self syncScanStateOnQueue];
+}
+
+- (void)centralManager:(CBCentralManager *)central
+ didDiscoverPeripheral:(CBPeripheral *)peripheral
+     advertisementData:(NSDictionary<NSString *, id> *)advertisementData
+                  RSSI:(NSNumber *)RSSI {
+    (void)central;
+    if (!peripheral || !RSSI) return;
+    int32_t rssiVal = [RSSI intValue];
+    // CoreBluetooth uses 127 when RSSI is unavailable.
+    if (rssiVal == 127 || rssiVal > 0 || rssiVal < -120) return;
+
+    NSString *uuid = peripheral.identifier.UUIDString;
+    if (!uuid || uuid.length == 0) return;
+
+    NSString *advName = nil;
+    id rawLocalName = advertisementData[CBAdvertisementDataLocalNameKey];
+    if ([rawLocalName isKindOfClass:[NSString class]]) {
+        advName = (NSString *)rawLocalName;
+    }
+    NSString *devName = (advName && advName.length > 0)
+        ? advName
+        : ((peripheral.name && peripheral.name.length > 0) ? peripheral.name : @"");
+
+    BOOL isApple = NO;
+    id mfgObj = advertisementData[CBAdvertisementDataManufacturerDataKey];
+    if ([mfgObj isKindOfClass:[NSData class]]) {
+        NSData *mfg = (NSData *)mfgObj;
+        if (mfg.length >= 2) {
+            const uint8_t *bytes = (const uint8_t *)mfg.bytes;
+            if (bytes && bytes[0] == 0x4C && bytes[1] == 0x00) {
+                isApple = YES;
+            }
+        }
+    }
+
+    uint64_t nowMs = id_bt_monotonic_ms();
+    os_unfair_lock_lock(&gBtLock);
+    IDBleCacheEntry *entry = self.bleCache[uuid];
+    if (!entry) {
+        if (self.bleCache.count >= 128) {
+            NSString *oldestKey = nil;
+            uint64_t oldestTs = UINT64_MAX;
+            for (NSString *k in self.bleCache) {
+                IDBleCacheEntry *e = self.bleCache[k];
+                if (e && e.lastSeenMs < oldestTs) {
+                    oldestTs = e.lastSeenMs;
+                    oldestKey = k;
+                }
+            }
+            if (oldestKey) {
+                [self.bleCache removeObjectForKey:oldestKey];
+            }
+        }
+        entry = [[IDBleCacheEntry alloc] init];
+        entry.uuid = uuid;
+        entry.name = devName;
+        self.bleCache[uuid] = entry;
+    } else if (devName.length > 0) {
+        entry.name = devName;
+    }
+    entry.rssi = rssiVal;
+    entry.lastSeenMs = nowMs;
+    if (isApple) {
+        entry.isApple = YES;
+    }
+    os_unfair_lock_unlock(&gBtLock);
+}
+
+@end
+
+static IDBluetoothBridge * _Nullable id_bt_shared_bridge(BOOL createIfNeeded) {
+    if (!id_sidecar_has_gui_session()) {
+        return nil;
+    }
+    os_unfair_lock_lock(&gBtLock);
+    IDBluetoothBridge *b = gBtBridge;
+    if (!b && createIfNeeded) {
+        b = [[IDBluetoothBridge alloc] init];
+        gBtBridge = b;
+    }
+    os_unfair_lock_unlock(&gBtLock);
+    return b;
+}
+
+int32_t id_macos_bt_permission_status(void) {
+    @autoreleasepool {
+        if (!id_sidecar_has_gui_session()) {
+            return 0;
+        }
+        CBManagerAuthorization auth = [CBManager authorization];
+        if (auth == CBManagerAuthorizationAllowedAlways) {
+            return 1;
+        }
+        if (auth == CBManagerAuthorizationDenied || auth == CBManagerAuthorizationRestricted) {
+            return 2;
+        }
+        return 0;
+    }
+}
+
+void id_macos_bt_set_ble_scanning(int32_t enabled) {
+    @autoreleasepool {
+        IDBluetoothBridge *bridge = id_bt_shared_bridge(enabled != 0);
+        if (bridge) {
+            [bridge setScanningEnabled:(enabled != 0)];
+        }
+    }
+}
+
+int32_t id_macos_bt_get_ble_rssi(const char *ble_id, int32_t *out_rssi, uint64_t *out_age_ms) {
+    @autoreleasepool {
+        if (!ble_id || !ble_id[0]) return 0;
+        IDBluetoothBridge *bridge = id_bt_shared_bridge(NO);
+        if (!bridge) return 0;
+        NSString *key = [NSString stringWithUTF8String:ble_id];
+        if (!key || key.length == 0) return 0;
+
+        uint64_t nowMs = id_bt_monotonic_ms();
+        BOOL found = NO;
+        int32_t rssi = -120;
+        uint64_t ageMs = 0;
+
+        os_unfair_lock_lock(&gBtLock);
+        IDBleCacheEntry *entry = bridge.bleCache[key];
+        if (entry) {
+            found = YES;
+            rssi = entry.rssi;
+            ageMs = (nowMs >= entry.lastSeenMs) ? (nowMs - entry.lastSeenMs) : 0;
+        }
+        os_unfair_lock_unlock(&gBtLock);
+
+        if (!found) return 0;
+        if (out_rssi) *out_rssi = rssi;
+        if (out_age_ms) *out_age_ms = ageMs;
+        return 1;
+    }
+}
+
+int32_t id_macos_bt_probe_classic_rssi(const char *mac_str, uint32_t timeout_ms, int32_t *out_rssi) {
+    @autoreleasepool {
+        if (!mac_str || !mac_str[0] || !id_sidecar_has_gui_session()) {
+            return 0;
+        }
+        NSString *nsMac = [NSString stringWithUTF8String:mac_str];
+        if (!nsMac || nsMac.length < 11) {
+            return 0;
+        }
+        IOBluetoothDevice *dev = [IOBluetoothDevice deviceWithAddressString:nsMac];
+        if (!dev) {
+            return 0;
+        }
+
+        BOOL alreadyConnected = [dev isConnected];
+        BOOL openedHere = NO;
+        if (!alreadyConnected) {
+            uint32_t clampedMs = timeout_ms;
+            if (clampedMs < 500) clampedMs = 500;
+            if (clampedMs > 5000) clampedMs = 5000;
+            // Bluetooth page timeout uses 0.625ms baseband slots (1600 slots/sec).
+            uint32_t slots32 = (clampedMs * 1600u) / 1000u;
+            if (slots32 > 65535u) slots32 = 65535u;
+            IOReturn rc = [dev openConnection:nil
+                              withPageTimeout:(BluetoothHCIPageTimeout)slots32
+                       authenticationRequired:NO];
+            if (rc != kIOReturnSuccess) {
+                return 0;
+            }
+            openedHere = YES;
+        }
+
+        BluetoothHCIRSSIValue raw = [dev rawRSSI];
+        if (raw == 127) {
+            usleep(60000);
+            raw = [dev rawRSSI];
+        }
+
+        if (openedHere) {
+            [dev closeConnection];
+        }
+
+        int32_t rssiVal = (int32_t)raw;
+        if (raw == 127 || rssiVal > 0 || rssiVal < -120) {
+            return 0;
+        }
+        if (out_rssi) {
+            *out_rssi = rssiVal;
+        }
+        return 1;
+    }
+}
+
+char *id_macos_bt_list_devices_json(void) {
+    @autoreleasepool {
+        if (!id_sidecar_has_gui_session()) {
+            return strdup("[]");
+        }
+        NSMutableArray *items = [NSMutableArray arrayWithCapacity:32];
+
+        // 1) Paired Classic Bluetooth devices (fixed MAC addresses)
+        NSArray *paired = [IOBluetoothDevice pairedDevices];
+        for (id obj in paired) {
+            if (![obj isKindOfClass:[IOBluetoothDevice class]]) continue;
+            IOBluetoothDevice *dev = (IOBluetoothDevice *)obj;
+            NSString *addr = [dev addressString];
+            if (!addr || addr.length == 0) continue;
+            NSString *normMac = [[addr stringByReplacingOccurrencesOfString:@"-" withString:@":"] uppercaseString];
+            NSString *rawName = [dev name];
+            NSString *name = (rawName && rawName.length > 0) ? rawName : normMac;
+            BOOL connected = [dev isConnected];
+            NSMutableDictionary *d = [NSMutableDictionary dictionaryWithObjectsAndKeys:
+                @"classic", @"kind",
+                name, @"name",
+                normMac, @"classic_mac",
+                @(connected), @"connected",
+                @([name localizedCaseInsensitiveContainsString:@"iPad"] || [name localizedCaseInsensitiveContainsString:@"iPhone"]), @"is_apple",
+                nil];
+            if (connected) {
+                BluetoothHCIRSSIValue raw = [dev rawRSSI];
+                int32_t rssiVal = (int32_t)raw;
+                if (raw != 127 && rssiVal <= 0 && rssiVal >= -120) {
+                    d[@"rssi_dbm"] = @(rssiVal);
+                    d[@"age_ms"] = @(0);
+                }
+            }
+            [items addObject:d];
+        }
+
+        // 2) Recently discovered BLE peripherals (seen in last 60s)
+        IDBluetoothBridge *bridge = id_bt_shared_bridge(NO);
+        if (bridge) {
+            uint64_t nowMs = id_bt_monotonic_ms();
+            os_unfair_lock_lock(&gBtLock);
+            for (IDBleCacheEntry *entry in [bridge.bleCache allValues]) {
+                if (!entry || !entry.uuid) continue;
+                uint64_t ageMs = (nowMs >= entry.lastSeenMs) ? (nowMs - entry.lastSeenMs) : 0;
+                if (ageMs > 60000ULL) continue;
+                NSString *displayName = (entry.name && entry.name.length > 0)
+                    ? [entry.name copy]
+                    : (entry.isApple ? @"Apple BLE 设备" : @"BLE 设备");
+                [items addObject:@{
+                    @"kind": @"ble",
+                    @"name": displayName,
+                    @"ble_id": [entry.uuid copy],
+                    @"rssi_dbm": @(entry.rssi),
+                    @"age_ms": @(ageMs),
+                    @"connected": @NO,
+                    @"is_apple": @(entry.isApple),
+                }];
+            }
+            os_unfair_lock_unlock(&gBtLock);
+        }
+
+        NSError *err = nil;
+        NSData *data = [NSJSONSerialization dataWithJSONObject:items options:0 error:&err];
+        if (!data || err) {
+            return strdup("[]");
+        }
+        NSString *jsonStr = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        if (!jsonStr) {
+            return strdup("[]");
+        }
+        const char *utf8 = [jsonStr UTF8String];
+        return utf8 ? strdup(utf8) : strdup("[]");
     }
 }

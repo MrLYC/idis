@@ -1522,6 +1522,8 @@ impl SessionRegistry {
         self.kick_all_web_viewers();
         self.close_all_ipad_sessions();
         self.backend.restore_sidecar_cursor();
+        self.backend.set_bluetooth_ble_scanning(false);
+        self.notify_proximity_wakeup();
         self.stop_standalone_web_capture_if_no_viewers();
         self.shutdown_all_virtual_displays();
     }

@@ -611,6 +611,7 @@ impl DisplayBackend for LinuxBackend {
             secure_desktop_capture: false,
             can_send_sas: false,
             sidecar_touch: false,
+            bluetooth_proximity: false,
         }
     }
 

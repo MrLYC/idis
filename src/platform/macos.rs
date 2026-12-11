@@ -136,6 +136,19 @@ extern "C" {
     fn id_macos_set_sidecar_touch_enabled(enabled: i32);
     fn id_macos_restore_sidecar_cursor();
     fn id_macos_finish_sidecar_hotkey();
+    fn id_macos_bt_permission_status() -> i32;
+    fn id_macos_bt_set_ble_scanning(enabled: i32);
+    fn id_macos_bt_get_ble_rssi(
+        ble_id: *const c_char,
+        out_rssi: *mut i32,
+        out_age_ms: *mut u64,
+    ) -> i32;
+    fn id_macos_bt_probe_classic_rssi(
+        mac_str: *const c_char,
+        timeout_ms: u32,
+        out_rssi: *mut i32,
+    ) -> i32;
+    fn id_macos_bt_list_devices_json() -> *mut c_char;
     fn id_macos_inject_mouse(
         handle: *mut c_void,
         video_w: u32,
@@ -871,6 +884,63 @@ impl DisplayBackend for MacOsBackend {
             secure_desktop_capture: false,
             can_send_sas: false,
             sidecar_touch: true,
+            bluetooth_proximity: true,
+        }
+    }
+
+    fn supports_bluetooth_proximity(&self) -> bool {
+        true
+    }
+
+    fn bluetooth_permission_status(&self) -> &'static str {
+        match unsafe { id_macos_bt_permission_status() } {
+            1 => "granted",
+            2 => "denied",
+            _ => "not_determined",
+        }
+    }
+
+    fn set_bluetooth_ble_scanning(&self, enabled: bool) {
+        unsafe { id_macos_bt_set_ble_scanning(if enabled { 1 } else { 0 }) };
+    }
+
+    fn list_bluetooth_devices(&self) -> Vec<crate::platform::BluetoothDeviceCandidate> {
+        let raw = unsafe { id_macos_bt_list_devices_json() };
+        if raw.is_null() {
+            return Vec::new();
+        }
+        let parsed = unsafe {
+            let s = std::ffi::CStr::from_ptr(raw).to_string_lossy();
+            serde_json::from_str::<Vec<crate::platform::BluetoothDeviceCandidate>>(&s)
+                .unwrap_or_default()
+        };
+        unsafe { id_macos_free_bytes(raw as *mut u8) };
+        parsed
+    }
+
+    fn get_ble_rssi(&self, ble_id: &str) -> Option<crate::platform::BluetoothRssiSample> {
+        let c_id = std::ffi::CString::new(ble_id).ok()?;
+        let mut rssi = 0i32;
+        let mut age_ms = 0u64;
+        let ok = unsafe { id_macos_bt_get_ble_rssi(c_id.as_ptr(), &mut rssi, &mut age_ms) };
+        if ok != 0 {
+            Some(crate::platform::BluetoothRssiSample {
+                rssi_dbm: rssi,
+                age_ms,
+            })
+        } else {
+            None
+        }
+    }
+
+    fn probe_classic_bt_rssi(&self, mac: &str, timeout_ms: u32) -> Option<i32> {
+        let c_mac = std::ffi::CString::new(mac).ok()?;
+        let mut rssi = 0i32;
+        let ok = unsafe { id_macos_bt_probe_classic_rssi(c_mac.as_ptr(), timeout_ms, &mut rssi) };
+        if ok != 0 {
+            Some(rssi)
+        } else {
+            None
         }
     }
 
@@ -1123,9 +1193,21 @@ mod tests {
         backend.set_sidecar_touch_enabled(true);
         backend.finish_sidecar_hotkey();
         backend.restore_sidecar_cursor();
+
+        // Bluetooth proximity bridge must stay safe & leak-free under headless CI & ASan.
+        let _ = backend.bluetooth_permission_status();
+        backend.set_bluetooth_ble_scanning(false);
+        let _ = backend.list_bluetooth_devices();
+        let _ = backend.get_ble_rssi("00000000-0000-0000-0000-000000000000");
         backend.set_sidecar_touch_enabled(false);
         backend.finish_sidecar_hotkey();
         backend.restore_sidecar_cursor();
+
+        // Bluetooth proximity bridge must stay safe & leak-free under headless CI & ASan.
+        let _ = backend.bluetooth_permission_status();
+        backend.set_bluetooth_ble_scanning(false);
+        let _ = backend.list_bluetooth_devices();
+        let _ = backend.get_ble_rssi("00000000-0000-0000-0000-000000000000");
 
         // Main-thread RunLoop guard must never crash when invoked from a test worker thread.
         pump_main_runloop();

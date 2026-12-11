@@ -18,6 +18,8 @@ pub use window_routing::{
     ScreenTargetInfo, StandaloneVirtualDisplayInfo, MAX_STANDALONE_VIRTUAL_DISPLAYS,
 };
 
+use anyhow::Result;
+use std::time::Duration;
 use crate::abr::AbrStatusSnapshot;
 use crate::config::{AbrSensitivity, AppConfig, LockAction, MaxInFlight, QualityPreset, WebScreenMode};
 use crate::platform::{
@@ -94,6 +96,10 @@ pub type ConfirmHandler = Arc<dyn Fn(&PendingDevice) -> ConfirmDecision + Send +
 pub type CancelPendingHandler = Arc<dyn Fn(Option<u64>, Option<&str>) + Send + Sync>;
 pub type WebViewerLimitHandler = Arc<dyn Fn(usize) + Send + Sync>;
 pub type CloseWebSharingHandler = Arc<dyn Fn() -> bool + Send + Sync>;
+/// Callback invoked when Bluetooth proximity detects a previously Away iPad returning nearby
+/// (`reopen_wifi_on_return == true`). Returns `Ok(true)` if the Wi-Fi listener was closed and
+/// has just been reopened, or `Ok(false)` if it was already running.
+pub type WifiReopenHandler = Arc<dyn Fn() -> Result<bool> + Send + Sync>;
 
 /// Serializable snapshot of an active iDisplay (Wi-Fi or USB) client session.
 #[derive(Debug, Clone, Serialize)]
@@ -370,6 +376,11 @@ pub struct SessionRegistry {
     cancel_pending_handler: Mutex<Option<CancelPendingHandler>>,
     web_viewer_limit_handler: Mutex<Option<WebViewerLimitHandler>>,
     close_web_sharing_handler: Mutex<Option<CloseWebSharingHandler>>,
+    wifi_reopen_handler: Mutex<Option<WifiReopenHandler>>,
+    bluetooth_proximity: Mutex<crate::user_config::BluetoothProximityConfig>,
+    proximity_engine: Arc<Mutex<crate::proximity::BluetoothProximityEngine>>,
+    proximity_wake: Arc<(Mutex<u64>, Condvar)>,
+    proximity_perm_warned: AtomicBool,
     allow_input: AtomicBool,
     client_cursor: Arc<AtomicBool>,
     sidecar_touch: Arc<AtomicBool>,
@@ -1065,6 +1076,10 @@ impl SessionRegistry {
             .as_ref()
             .map(|y| y.gestures.clone())
             .unwrap_or_default();
+        let init_bt_proximity = loaded_yaml
+            .as_ref()
+            .map(|y| y.bluetooth_proximity.clone())
+            .unwrap_or_default();
         let init_ffmpeg_path = if has_cli_flag("--ffmpeg-path")
             || (!config.ffmpeg_path.trim().is_empty() && config.ffmpeg_path.trim() != "ffmpeg")
         {
@@ -1125,6 +1140,13 @@ impl SessionRegistry {
             cancel_pending_handler: Mutex::new(None),
             web_viewer_limit_handler: Mutex::new(None),
             close_web_sharing_handler: Mutex::new(None),
+            wifi_reopen_handler: Mutex::new(None),
+            bluetooth_proximity: Mutex::new(init_bt_proximity),
+            proximity_engine: Arc::new(Mutex::new(
+                crate::proximity::BluetoothProximityEngine::default(),
+            )),
+            proximity_wake: Arc::new((Mutex::new(0), Condvar::new())),
+            proximity_perm_warned: AtomicBool::new(false),
             allow_input,
             client_cursor,
             sidecar_touch,
@@ -1529,6 +1551,296 @@ impl SessionRegistry {
             info!("TLS Admin plain-HTTP fallback updated: {prev} -> {allow}");
             self.persist_config_patch(|c| c.tls_allow_http = allow);
         }
+    }
+
+    pub fn set_wifi_reopen_handler(&self, handler: WifiReopenHandler) {
+        *self.wifi_reopen_handler.lock().unwrap() = Some(handler);
+    }
+
+    pub fn bluetooth_proximity_config(&self) -> crate::user_config::BluetoothProximityConfig {
+        self.bluetooth_proximity.lock().unwrap().clone()
+    }
+
+    pub fn set_bluetooth_proximity_config(
+        &self,
+        mut cfg: crate::user_config::BluetoothProximityConfig,
+    ) -> Result<crate::user_config::BluetoothProximityConfig> {
+        cfg.validate_and_normalize()?;
+        *self.bluetooth_proximity.lock().unwrap() = cfg.clone();
+        self.proximity_perm_warned.store(false, Ordering::Release);
+        {
+            let mut eng = self.proximity_engine.lock().unwrap();
+            eng.prune_removed_bindings(&cfg);
+            eng.sync_ble_scan(&cfg, self.backend.as_ref());
+        }
+        let persisted = cfg.clone();
+        self.persist_config_patch(|c| c.bluetooth_proximity = persisted);
+        self.notify_proximity_wakeup();
+        info!(
+            "Bluetooth proximity config updated: enabled={} bindings={}",
+            cfg.enabled,
+            cfg.bindings.len()
+        );
+        Ok(cfg)
+    }
+
+    pub fn notify_proximity_wakeup(&self) {
+        let (mu, cv) = &*self.proximity_wake;
+        let mut g = mu.lock().unwrap();
+        *g = g.wrapping_add(1);
+        cv.notify_all();
+    }
+
+    pub fn bluetooth_proximity_status(&self) -> crate::proximity::BluetoothProximityStatusSnapshot {
+        let cfg = self.bluetooth_proximity_config();
+        let eng = self.proximity_engine.lock().unwrap();
+        eng.status_snapshot(&cfg, self.backend.as_ref())
+    }
+
+    pub fn scan_bluetooth_devices(&self) -> Vec<crate::platform::BluetoothDeviceCandidate> {
+        let cfg = self.bluetooth_proximity_config();
+        let was_scanning = {
+            let mut eng = self.proximity_engine.lock().unwrap();
+            let prev = eng.ble_scanning_active;
+            eng.manual_scan_until = Some(Instant::now() + Duration::from_secs(20));
+            eng.sync_ble_scan(&cfg, self.backend.as_ref());
+            prev
+        };
+        self.notify_proximity_wakeup();
+        if !was_scanning && self.backend.supports_bluetooth_proximity() {
+            // Brief passive collection window so newly enabled BLE scan captures nearby Apple beacons.
+            std::thread::sleep(Duration::from_millis(450));
+        }
+        crate::proximity::sort_candidates(self.backend.list_bluetooth_devices())
+    }
+
+    pub fn probe_bluetooth_once(
+        &self,
+        binding_id: Option<&str>,
+        mode: crate::user_config::BluetoothProbeMode,
+        ble_id: Option<&str>,
+        classic_mac: Option<&str>,
+    ) -> crate::proximity::BluetoothProbeResult {
+        let res = crate::proximity::probe_once(&self.backend, mode, ble_id, classic_mac);
+        if let (Some(bid), Some(rssi)) = (binding_id, res.rssi_dbm) {
+            let cfg = self.bluetooth_proximity_config();
+            if let Some(binding) = cfg.bindings.iter().find(|b| b.id == bid) {
+                let mut eng = self.proximity_engine.lock().unwrap();
+                let st = eng.states.entry(bid.to_string()).or_default();
+                st.current_rssi_dbm = Some(rssi);
+                st.smoothed_rssi_dbm = Some(rssi as f64);
+                st.drop_pct = Some(crate::proximity::compute_drop_pct(
+                    binding.baseline_rssi_dbm,
+                    rssi as f64,
+                ));
+                st.last_source = res.source.clone();
+                st.last_checked_at = Some(Instant::now());
+                st.last_checked_unix = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+            }
+        }
+        res
+    }
+
+    fn has_active_ipad_for_binding(
+        &self,
+        binding: &crate::user_config::BluetoothProximityBinding,
+    ) -> bool {
+        let map = self.sessions.lock().unwrap();
+        map.values().any(|s| {
+            if !s.authorized {
+                return false;
+            }
+            match binding.device_fingerprint.as_deref() {
+                Some(fp) => s
+                    .fingerprint
+                    .as_deref()
+                    .is_some_and(|sfp| sfp.eq_ignore_ascii_case(fp)),
+                None => true,
+            }
+        })
+    }
+
+    fn disconnect_ipads_for_binding(
+        &self,
+        binding: &crate::user_config::BluetoothProximityBinding,
+    ) -> usize {
+        let targets: Vec<(String, u64)> = {
+            let map = self.sessions.lock().unwrap();
+            map.iter()
+                .filter_map(|(k, s)| {
+                    if !s.authorized {
+                        return None;
+                    }
+                    let matches = match binding.device_fingerprint.as_deref() {
+                        Some(fp) => s
+                            .fingerprint
+                            .as_deref()
+                            .is_some_and(|sfp| sfp.eq_ignore_ascii_case(fp)),
+                        None => true,
+                    };
+                    if matches {
+                        Some((k.clone(), s.id))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let mut count = 0usize;
+        for (k, sid) in targets {
+            self.close_session_if_id(&k, sid);
+            count += 1;
+        }
+        count
+    }
+
+    /// Execute one due evaluation pass across all enabled Bluetooth proximity bindings.
+    /// Returns the shortest duration until the next binding needs polling.
+    pub fn tick_bluetooth_proximity(&self, force_all: bool) -> Duration {
+        let cfg = self.bluetooth_proximity_config();
+        {
+            let mut eng = self.proximity_engine.lock().unwrap();
+            eng.prune_removed_bindings(&cfg);
+            eng.sync_ble_scan(&cfg, self.backend.as_ref());
+        }
+        if !cfg.enabled || !self.backend.supports_bluetooth_proximity() {
+            return Duration::from_secs(60);
+        }
+        if self.backend.bluetooth_permission_status() == "denied" {
+            if !self.proximity_perm_warned.swap(true, Ordering::AcqRel) {
+                crate::log_events::emit(crate::log_events::LogEvent::BluetoothPermissionDenied);
+            }
+            return Duration::from_secs(10);
+        }
+        self.proximity_perm_warned.store(false, Ordering::Release);
+
+        let mut next_wait = Duration::from_secs(60);
+        for binding in &cfg.bindings {
+            if !binding.enabled {
+                continue;
+            }
+            let interval = Duration::from_secs(binding.poll_interval_secs.clamp(
+                crate::user_config::MIN_BT_POLL_INTERVAL_SECS,
+                crate::user_config::MAX_BT_POLL_INTERVAL_SECS,
+            ));
+            let (due, mut st_copy) = {
+                let eng = self.proximity_engine.lock().unwrap();
+                let st = eng.states.get(&binding.id).cloned().unwrap_or_default();
+                let is_due = force_all
+                    || st
+                        .last_checked_at
+                        .is_none_or(|t| t.elapsed() >= interval);
+                if !is_due {
+                    if let Some(t) = st.last_checked_at {
+                        let rem = interval.saturating_sub(t.elapsed());
+                        if rem < next_wait {
+                            next_wait = rem;
+                        }
+                    }
+                }
+                (is_due, st)
+            };
+            if !due {
+                continue;
+            }
+
+            let has_active = self.has_active_ipad_for_binding(binding);
+            // Run probe OUTSIDE `proximity_engine` lock so Classic BT ACL probing never stalls API reads.
+            let action = crate::proximity::evaluate_binding_tick(
+                binding,
+                &mut st_copy,
+                self.backend.as_ref(),
+                has_active,
+                false,
+            );
+            let label = if !binding.label.is_empty() {
+                binding.label.as_str()
+            } else {
+                binding.id.as_str()
+            };
+
+            match action {
+                crate::proximity::ProximityAction::DisconnectIpad => {
+                    let disconnected = self.disconnect_ipads_for_binding(binding);
+                    st_copy.away_disconnects = st_copy.away_disconnects.saturating_add(1);
+                    let drop_u32 = st_copy.drop_pct.unwrap_or(100.0).round() as u32;
+                    crate::log_events::emit(crate::log_events::LogEvent::BluetoothProximityAway {
+                        label: crate::log_events::Sensitive(label),
+                        source: crate::log_events::Public(st_copy.last_source.as_str()),
+                        drop_pct: crate::log_events::Public(drop_u32),
+                        disconnected: crate::log_events::Public(disconnected),
+                    });
+                }
+                crate::proximity::ProximityAction::ReturnedNearby { reopen_wifi } => {
+                    let mut reopened = false;
+                    if reopen_wifi {
+                        let handler = self.wifi_reopen_handler.lock().unwrap().clone();
+                        if let Some(cb) = handler {
+                            match cb() {
+                                Ok(did_reopen) => {
+                                    reopened = did_reopen;
+                                    if did_reopen {
+                                        st_copy.return_reopens =
+                                            st_copy.return_reopens.saturating_add(1);
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        "Bluetooth proximity return failed to reopen Wi-Fi listener: {e:#}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    crate::log_events::emit(
+                        crate::log_events::LogEvent::BluetoothProximityReturned {
+                            label: crate::log_events::Sensitive(label),
+                            source: crate::log_events::Public(st_copy.last_source.as_str()),
+                            reopened_wifi: crate::log_events::Public(reopened),
+                        },
+                    );
+                }
+                crate::proximity::ProximityAction::None => {}
+            }
+
+            {
+                let mut eng = self.proximity_engine.lock().unwrap();
+                eng.states.insert(binding.id.clone(), st_copy);
+            }
+            if interval < next_wait {
+                next_wait = interval;
+            }
+        }
+        next_wait.max(Duration::from_millis(250))
+    }
+
+    /// Spawn the background Bluetooth proximity worker (zero wakeups while disabled).
+    pub fn start_bluetooth_proximity_worker(
+        self: &Arc<Self>,
+        stop: Arc<AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
+        let reg = self.clone();
+        std::thread::Builder::new()
+            .name("bt-proximity".to_string())
+            .spawn(move || {
+                let mut last_gen = 0u64;
+                while !stop.load(Ordering::Acquire) {
+                    let wait_dur = reg.tick_bluetooth_proximity(false);
+                    let (mu, cv) = &*reg.proximity_wake;
+                    let g = mu.lock().unwrap();
+                    if *g != last_gen {
+                        last_gen = *g;
+                        continue;
+                    }
+                    let (g2, _) = cv.wait_timeout(g, wait_dur).unwrap();
+                    last_gen = *g2;
+                }
+                reg.backend.set_bluetooth_ble_scanning(false);
+            })
+            .expect("spawn bt-proximity worker")
     }
 
     fn connected_client_fingerprints(&self) -> Vec<String> {

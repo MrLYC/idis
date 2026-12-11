@@ -336,6 +336,24 @@ async function main() {
         srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.main_loop_ms === 100 && r.body.port_idle_close_secs === 600 && r.body.admin_cookie_ttl_hours === 168 && r.body.wifi_send_timeout_secs === 12 && !('polling' in r.body)),
         'unified GlobalConfig save must POST port_idle_close_secs, admin_cookie_ttl_hours, wifi_send_timeout_secs, and flat main_loop_ms in one request'
       );
+
+      // Bluetooth Proximity Card: add binding, scan & pick Classic MAC + BLE UUID, probe baseline & save
+      srv.requests.length = 0;
+      await page.locator('#btnAddBtBinding').click();
+      await page.locator('#bluetoothProximityCard button:has-text("扫描附近蓝牙")').first().click();
+      await page.locator('#btCandidateList .win-chip:has-text("iPad Air (Mock)")').click();
+      await page.locator('#btCandidateList .win-chip:has-text("iPad Air BLE")').click();
+      assert.equal(await page.locator('#btClassicMacInput').inputValue(), 'AA:BB:CC:DD:EE:FF', 'clicking Classic candidate must populate #btClassicMacInput');
+      assert.equal(await page.locator('#btBleIdInput').inputValue(), 'BLE-MOCK-0001', 'clicking BLE candidate must populate #btBleIdInput');
+      await page.locator('#bluetoothProximityCard button:has-text("设为当前基准")').first().click();
+      await page.waitForTimeout(120);
+      assert.equal(await page.locator('#btBaselineRssiInput').inputValue(), '-47', '设为当前基准 must calibrate #btBaselineRssiInput from probe RSSI');
+      await page.locator('#btnSaveBtProximity').click();
+      await page.waitForTimeout(150);
+      assert.ok(
+        srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.bluetooth_proximity?.bindings?.[0]?.classic_mac === 'AA:BB:CC:DD:EE:FF' && r.body.bluetooth_proximity?.bindings?.[0]?.ble_id === 'BLE-MOCK-0001' && r.body.bluetooth_proximity?.bindings?.[0]?.baseline_rssi_dbm === -47),
+        'BluetoothProximityCard save must POST normalized hybrid binding config'
+      );
     }
     console.log('PASS [E2E 5/11]: Trusted policy anti-clobber & shrink confirm + unified GlobalConfig save');
 

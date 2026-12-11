@@ -1596,6 +1596,21 @@ pub fn start_web_server_with_options(
                 false
             }
         }));
+        let st_wifi_reopen_weak = Arc::downgrade(&state);
+        registry.set_wifi_reopen_handler(Arc::new(move || {
+            if let Some(st) = st_wifi_reopen_weak.upgrade() {
+                if st.stopping.load(Ordering::Acquire) || st.global_stop.load(Ordering::Acquire) {
+                    return Ok(false);
+                }
+                if st.wifi_controller.is_running() {
+                    return Ok(false);
+                }
+                st.wifi_controller.start()?;
+                Ok(true)
+            } else {
+                Ok(false)
+            }
+        }));
     }
     // Open the dedicated 0.0.0.0 random-port Web Viewer listener immediately if startup already
     // enables Web viewing (`max_web_viewers > 0` and a view passcode is configured).

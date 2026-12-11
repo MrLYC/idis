@@ -9,6 +9,7 @@ pub mod metrics;
 pub mod netinfo;
 pub mod platform;
 pub mod protocol;
+pub mod proximity;
 pub mod proxy;
 pub mod qr;
 pub mod session;

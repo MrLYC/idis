@@ -247,6 +247,8 @@ async function main() {
     await crashViewPage.close();
 
     await page.locator('#btnQuickSelfCheck').click();
+    await page.waitForSelector('#metricsDashboardCard #metricsKpiGrid', { timeout: 6000 });
+    await page.waitForSelector('#logsCard #logBox', { timeout: 6000 });
     await page.locator('#btnApplyTuning-browser_decode_pressure').waitFor({ state: 'visible', timeout: 6000 });
     await page.locator('#btnApplyTuning-browser_decode_pressure').click();
     await page.locator('#btnApplyTuning-browser_decode_pressure').waitFor({ state: 'detached', timeout: 6000 });

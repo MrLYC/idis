@@ -2,9 +2,9 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { api, apiPost } from '../api';
 import { ConfirmButton } from '../components/ConfirmButton';
 import { useToast } from '../components/Toast';
-import type { AdminState, LogEntry } from '../types';
+import type { AdminState } from '../types';
 import { buildCliCommand } from '../utils/cliBuilder.mjs';
-import { copyText, formatLocalDateTime } from '../utils/format';
+import { copyText } from '../utils/format';
 
 interface CliYamlLogsCardsProps {
   state: AdminState;
@@ -29,7 +29,6 @@ export function CliYamlLogsCards({
   const [yamlDirty, setYamlDirty] = useState(false);
   const [yamlMsg, setYamlMsg] = useState<{ text: string; kind: '' | 'ok' | 'err' }>({ text: '', kind: '' });
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const logBoxRef = useRef<HTMLDivElement>(null);
 
   const cliCmd = buildCliCommand(state, { includeToken, showAll, multiline });
 
@@ -145,21 +144,6 @@ export function CliYamlLogsCards({
     setYamlDirty(true);
     setYamlMsg({ text: `已导入 ${file.name}，点击「保存并应用」生效`, kind: 'ok' });
     (e.currentTarget as HTMLInputElement).value = '';
-  };
-
-  const logs = state.logs || [];
-  useEffect(() => {
-    const el = logBoxRef.current;
-    if (!el) return;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
-    if (nearBottom) {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, [logs.length]);
-  const formatLogLine = (entry: LogEntry | string): string => {
-    if (typeof entry === 'string') return entry;
-    const ts = entry.time || (entry.ts ? formatLocalDateTime(entry.ts) : '');
-    return `[${ts}] ${entry.level || 'INFO'} ${entry.target || ''}: ${entry.message || ''}`;
   };
 
   return (
@@ -291,20 +275,6 @@ export function CliYamlLogsCards({
           }}
         />
         {yamlMsg.text && <div id="configYamlMsg" class={`msg ${yamlMsg.kind}`}>{yamlMsg.text}</div>}
-      </details>
-
-      <details class="card">
-        <summary>
-          <span class="summary-title">
-            近期日志 <span id="logCountBadge" class="badge info">{logs.length}</span>
-          </span>
-          <span style={{ color: 'var(--muted)', fontSize: '12px', fontWeight: 400 }}>
-            点击展开查看实时运行日志
-          </span>
-        </summary>
-        <div class="log-box" id="logBox" ref={logBoxRef}>
-          {logs.length === 0 ? '暂无日志' : logs.map(formatLogLine).join('\n')}
-        </div>
       </details>
     </>
   );

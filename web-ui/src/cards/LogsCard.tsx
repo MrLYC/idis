@@ -1,0 +1,192 @@
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { SkuChips } from '../components/SkuChips';
+import { useToast } from '../components/Toast';
+import type { AdminState, LogEntry } from '../types';
+import { copyText, formatLocalDateTime } from '../utils/format';
+
+interface LogsCardProps {
+  state: AdminState;
+}
+
+type LogLevelFilter = 'ALL' | 'ERROR' | 'WARN' | 'INFO' | 'DEBUG';
+
+interface NormalizedLog {
+  idx: number;
+  level: 'ERROR' | 'WARN' | 'INFO' | 'DEBUG';
+  text: string;
+}
+
+function normalizeLog(entry: LogEntry | string, idx: number): NormalizedLog {
+  if (typeof entry === 'string') {
+    const upper = entry.toUpperCase();
+    const level: NormalizedLog['level'] = upper.includes(' ERROR ')
+      ? 'ERROR'
+      : upper.includes(' WARN ')
+        ? 'WARN'
+        : upper.includes(' DEBUG ') || upper.includes(' TRACE ')
+          ? 'DEBUG'
+          : 'INFO';
+    return { idx, level, text: entry };
+  }
+  const ts = entry.time || (entry.ts ? formatLocalDateTime(entry.ts) : '');
+  const rawLevel = String(entry.level || 'INFO').toUpperCase();
+  const level: NormalizedLog['level'] = rawLevel.startsWith('ERR')
+    ? 'ERROR'
+    : rawLevel.startsWith('WARN')
+      ? 'WARN'
+      : rawLevel.startsWith('DEB') || rawLevel.startsWith('TRA')
+        ? 'DEBUG'
+        : 'INFO';
+  return {
+    idx,
+    level,
+    text: `[${ts}] ${rawLevel} ${entry.target || ''}: ${entry.message || ''}`,
+  };
+}
+
+export function LogsCard({ state }: LogsCardProps) {
+  const showToast = useToast();
+  const [levelFilter, setLevelFilter] = useState<LogLevelFilter>('ALL');
+  const [keyword, setKeyword] = useState('');
+  const [autoScroll, setAutoScroll] = useState(true);
+  const logBoxRef = useRef<HTMLDivElement>(null);
+
+  const rawLogs = state.logs || [];
+  const normalized = useMemo(
+    () => rawLogs.map((entry, idx) => normalizeLog(entry, idx)),
+    [rawLogs],
+  );
+
+  const levelCounts = useMemo(() => {
+    const counts = { ERROR: 0, WARN: 0, INFO: 0, DEBUG: 0 };
+    for (const item of normalized) {
+      counts[item.level] += 1;
+    }
+    return counts;
+  }, [normalized]);
+
+  const filtered = useMemo(() => {
+    const q = keyword.trim().toLowerCase();
+    return normalized.filter((item) => {
+      if (levelFilter !== 'ALL' && item.level !== levelFilter) return false;
+      if (q && !item.text.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [normalized, levelFilter, keyword]);
+
+  useEffect(() => {
+    if (!autoScroll) return;
+    const el = logBoxRef.current;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    if (nearBottom) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [filtered.length, autoScroll]);
+
+  const levelOptions = useMemo(() => ([
+    { value: 'ALL', label: `全部 (${normalized.length})` },
+    { value: 'ERROR', label: `ERROR${levelCounts.ERROR ? ` (${levelCounts.ERROR})` : ''}` },
+    { value: 'WARN', label: `WARN${levelCounts.WARN ? ` (${levelCounts.WARN})` : ''}` },
+    { value: 'INFO', label: `INFO${levelCounts.INFO ? ` (${levelCounts.INFO})` : ''}` },
+    { value: 'DEBUG', label: `DEBUG${levelCounts.DEBUG ? ` (${levelCounts.DEBUG})` : ''}` },
+  ]), [normalized.length, levelCounts]);
+
+  const debugOn = !!(state.host.debug_logging_enabled ?? state.host.debug_enabled);
+
+  return (
+    <div class="card" id="logsCard">
+      <h2>
+        <span class="row" style={{ gap: '8px' }}>
+          <span>日志记录</span>
+          <span id="logCountBadge" class="badge info">
+            {filtered.length === normalized.length
+              ? `${normalized.length}`
+              : `${filtered.length} / ${normalized.length}`}
+          </span>
+          {debugOn && <span class="badge warn">DEBUG 已开启</span>}
+        </span>
+        <span class="row" style={{ gap: '6px' }}>
+          <label
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '4px',
+              color: 'var(--muted)',
+              fontSize: '12px',
+              fontWeight: 400,
+              cursor: 'pointer',
+            }}
+          >
+            <input
+              type="checkbox"
+              id="logAutoScrollToggle"
+              checked={autoScroll}
+              onChange={(e) => setAutoScroll((e.currentTarget as HTMLInputElement).checked)}
+            />
+            自动滚动
+          </label>
+          <button
+            type="button"
+            id="btnCopyLogs"
+            style={{ padding: '4px 10px', fontSize: '12px' }}
+            onClick={() => {
+              if (filtered.length === 0) {
+                showToast('当前没有可复制的日志', 'warn');
+                return;
+              }
+              copyText(
+                filtered.map((x) => x.text).join('\n'),
+                () => showToast(`已复制 ${filtered.length} 条日志到剪贴板`, 'ok'),
+              );
+            }}
+          >
+            复制日志
+          </button>
+        </span>
+      </h2>
+
+      <div class="row" style={{ justifyContent: 'space-between', marginBottom: '10px', gap: '8px' }}>
+        <SkuChips
+          id="logLevelChips"
+          options={levelOptions}
+          selected={levelFilter}
+          onSelect={(v) => setLevelFilter(v as LogLevelFilter)}
+        />
+        <span class="row" style={{ gap: '6px', flex: '1 1 200px', justifyContent: 'flex-end' }}>
+          <input
+            id="logSearchInput"
+            type="text"
+            value={keyword}
+            placeholder="按模块或关键字过滤日志…"
+            style={{ flex: '1 1 180px', maxWidth: '300px', padding: '5px 9px', fontSize: '12px' }}
+            onInput={(e) => setKeyword((e.currentTarget as HTMLInputElement).value)}
+          />
+          {keyword && (
+            <button
+              type="button"
+              style={{ padding: '5px 8px', fontSize: '12px' }}
+              onClick={() => setKeyword('')}
+            >
+              清空
+            </button>
+          )}
+        </span>
+      </div>
+
+      <div class="log-box log-box-tall" id="logBox" ref={logBoxRef}>
+        {filtered.length === 0 ? (
+          <span style={{ color: 'var(--muted)' }}>
+            {normalized.length === 0 ? '暂无日志' : '无匹配当前筛选条件的日志'}
+          </span>
+        ) : (
+          filtered.map((item) => (
+            <div key={item.idx} class={`log-line log-lvl-${item.level.toLowerCase()}`}>
+              {item.text}
+            </div>
+          ))
+        )}
+      </div>
+    </div>
+  );
+}

@@ -10,6 +10,8 @@ import { GlobalConfigCard } from './cards/GlobalConfigCard';
 import { HostStatusCard } from './cards/HostStatusCard';
 import { IpadScreenCard } from './cards/IpadScreenCard';
 import { LoginCard } from './cards/LoginCard';
+import { LogsCard } from './cards/LogsCard';
+import { MetricsDashboardCard } from './cards/MetricsDashboardCard';
 import { PortsAndQrCard } from './cards/PortsAndQrCard';
 import { PresetsCard } from './cards/PresetsCard';
 import { TrustedDevicesCard } from './cards/TrustedDevicesCard';
@@ -22,18 +24,19 @@ import type { AdminState, AuthStatus } from './types';
 import { closeDirectPip, useDirectPipState } from './utils/directPip';
 import { fmtUptime, openScreenPreviewPopup } from './utils/format';
 
-type WorkspaceTab = 'overview' | 'screens' | 'display' | 'system';
+type WorkspaceTab = 'overview' | 'screens' | 'display' | 'status' | 'system';
 
 const WORKSPACE_TABS: { id: WorkspaceTab; label: string }[] = [
   { id: 'overview', label: '连接与总览' },
   { id: 'screens', label: '画面与共享' },
   { id: 'display', label: '显示与手势' },
+  { id: 'status', label: '系统状态' },
   { id: 'system', label: '全局配置' },
 ];
 
 function parseInitialTab(): WorkspaceTab {
   if (typeof location === 'undefined') return 'overview';
-  const m = location.hash.match(/tab=(overview|screens|display|system)/);
+  const m = location.hash.match(/tab=(overview|screens|display|status|system)/);
   return (m ? m[1] : 'overview') as WorkspaceTab;
 }
 
@@ -205,7 +208,7 @@ function AdminAppInner() {
   };
 
   const openSelfCheck = () => {
-    selectTab('system');
+    selectTab('status');
     setDiagRunTrigger((n) => n + 1);
     requestAnimationFrame(() => {
       document.getElementById('diagnosticsCard')?.scrollIntoView({ behavior: 'smooth' });
@@ -381,15 +384,18 @@ function AdminAppInner() {
               }}
             />
 
-            {/* 4 Task-Oriented Workspace Tabs */}
+            {/* 5 Task-Oriented Workspace Tabs */}
             <nav class="workspace-tabs" id="workspaceTabs" role="tablist" aria-label="功能分区">
               {WORKSPACE_TABS.map((t) => {
                 const isAct = activeTab === t.id;
+                const hasStatusAlert = t.id === 'status' && !!(state.host.last_capture_error || state.host.config_corrupt);
                 const badgeText = t.id === 'overview' && (authSessions + onlineViewers) > 0
                   ? `${authSessions + onlineViewers}`
                   : t.id === 'screens' && (vdCount + winCount) > 0
                     ? `${vdCount + winCount}`
-                    : '';
+                    : hasStatusAlert
+                      ? '异常'
+                      : '';
                 return (
                   <button
                     key={t.id}
@@ -402,7 +408,7 @@ function AdminAppInner() {
                     onClick={() => selectTab(t.id)}
                   >
                     <span>{t.label}</span>
-                    {badgeText && <span class="badge info">{badgeText}</span>}
+                    {badgeText && <span class={`badge ${hasStatusAlert ? 'err' : 'info'}`}>{badgeText}</span>}
                   </button>
                 );
               })}
@@ -435,8 +441,9 @@ function AdminAppInner() {
               <EdgeGesturesCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
             </div>
 
-            {/* Tab 4: Global Config, Security & Diagnostics */}
-            <div role="tabpanel" id="panel-system" hidden={activeTab !== 'system'}>
+            {/* Tab 4: System Status (Real-time Metrics Dashboard + Self-Check Diagnostics + Live Logs) */}
+            <div role="tabpanel" id="panel-status" hidden={activeTab !== 'status'}>
+              <MetricsDashboardCard state={state} active={activeTab === 'status'} />
               <DiagnosticsCard
                 state={state}
                 autoRunTrigger={diagRunTrigger}
@@ -445,6 +452,11 @@ function AdminAppInner() {
                   bumpSyncGen();
                 }}
               />
+              <LogsCard state={state} />
+            </div>
+
+            {/* Tab 5: Global Config, Security & Host Service */}
+            <div role="tabpanel" id="panel-system" hidden={activeTab !== 'system'}>
               <GlobalConfigCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
               <TrustedDevicesCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
               <HostStatusCard

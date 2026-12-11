@@ -88,14 +88,16 @@ async function main() {
     // [1] Workspace Tabs, Copy Discipline & AGENTS.md Computed CSS Invariants
     // =========================================================================
     const tabCount = await page.locator('#workspaceTabs [role="tab"]').count();
-    assert.equal(tabCount, 4, 'must render 4 task-oriented workspace tabs');
+    assert.equal(tabCount, 5, 'must render 5 task-oriented workspace tabs (including status)');
 
-    // Inspect copy across all 4 tabs
+    // Inspect copy across all 5 tabs
     let allTabText = '';
-    for (const t of ['overview', 'screens', 'display', 'system']) {
+    for (const t of ['overview', 'screens', 'display', 'status', 'system']) {
       await switchTab(page, t);
       allTabText += '\n' + (await page.locator('body').innerText());
     }
+    assert.ok(allTabText.includes('系统状态'), 'must include 系统状态 tab');
+    assert.ok(allTabText.includes('实时指标仪表盘'), 'status tab must render 实时指标仪表盘');
     assert.ok(allTabText.includes('网页副屏'), 'must use 网页副屏 copy');
     assert.ok(allTabText.includes('全局配置'), 'must use 全局配置 copy');
     assert.ok(allTabText.includes('持续截屏'), 'must use 持续截屏 copy');
@@ -127,7 +129,7 @@ async function main() {
     }
     assert.notEqual(chipStyles.selBg, chipStyles.unselBg, 'selected .sku-chip must have distinct background');
     assert.notEqual(chipStyles.selBorder, chipStyles.unselBorder, 'selected .sku-chip must have distinct border');
-    console.log('PASS [E2E 1/11]: 4-tab workspace, copy discipline & computed .sku-chip.selected CSS');
+    console.log('PASS [E2E 1/11]: 5-tab workspace, copy discipline & computed .sku-chip.selected CSS');
 
     // =========================================================================
     // [2] Preset card single-row button geometry & double-click inline rename
@@ -492,10 +494,45 @@ async function main() {
         'YAML save must POST { yaml: "..." }'
       );
 
-      // 7f. Self-check causal knowledge graph & one-click GitHub Issue pre-fill
+      // 7f. System Status tab: Real-time Metrics Dashboard + Self-Check causal graph + Live Logs filter
       await switchTab(page, 'overview');
       srv.requests.length = 0;
       await page.locator('#btnQuickSelfCheck').click();
+      assert.equal(
+        await page.locator('#wsTab-status').getAttribute('aria-selected'),
+        'true',
+        'clicking 🩺 异常自检 must switch to the 系统状态 (status) tab'
+      );
+      await page.waitForSelector('#metricsDashboardCard #metricsKpiGrid', { timeout: 4000 });
+      const rssText = await page.locator('#metricKpiRss').innerText();
+      assert.ok(rssText.includes('MiB') && rssText.includes('FD 42'), `metrics dashboard must parse RSS & FDs from /metrics, got:\n${rssText}`);
+      assert.equal(
+        await page.locator('#metricsHistogramTable tbody tr').count(),
+        6,
+        'metrics dashboard must render all 6 latency/interval histogram rows'
+      );
+      const authTableText = await page.locator('#metricsAuthTable').innerText();
+      assert.ok(authTableText.includes('127.0.0.1'), `metrics auth table must render listen_ip series, got:\n${authTableText}`);
+      // Wait briefly and refresh metrics to verify real-time delta FPS calculation
+      await page.waitForTimeout(300);
+      await page.locator('#btnRefreshMetrics').click();
+      await page.waitForFunction(() => {
+        const el = document.getElementById('metricKpiIpadStream');
+        return !!el && /\d+\.\d+\s+fps/.test(el.textContent || '');
+      }, undefined, { timeout: 3000 });
+
+      // Live Logs card inside 系统状态 tab: level chip filter + keyword search
+      await page.waitForSelector('#logsCard #logBox');
+      assert.ok((await page.locator('#logBox').innerText()).includes('Mock server ready'));
+      await page.locator('#logLevelChips .sku-chip:has-text("WARN")').click();
+      const warnLogText = await page.locator('#logBox').innerText();
+      assert.ok(warnLogText.includes('Wi-Fi RTT jitter') && !warnLogText.includes('Mock server ready'), `WARN filter must isolate WARN logs, got:\n${warnLogText}`);
+      await page.locator('#logLevelChips .sku-chip:has-text("全部")').click();
+      await page.locator('#logSearchInput').fill('Transient frame');
+      const searchLogText = await page.locator('#logBox').innerText();
+      assert.ok(searchLogText.includes('Transient frame') && !searchLogText.includes('Mock server ready'), `log keyword filter failed:\n${searchLogText}`);
+      await page.locator('#logSearchInput').fill('');
+
       await page.waitForSelector('#diagGraphSvg [data-diag-node="permissions"]');
       assert.equal(
         await page.locator('#diagGraphSvg [data-diag-node]').count(),
@@ -513,7 +550,7 @@ async function main() {
             && r.body.symptom === 'auto'
             && Array.isArray(r.body.client_events)
         ),
-        'clicking 🩺 异常自检 must switch to system tab and POST /api/admin/diagnostics/analyze with client_events'
+        'clicking 🩺 异常自检 must switch to status tab and POST /api/admin/diagnostics/analyze with client_events'
       );
       srv.requests.length = 0;
       await page.locator('#diagSymptomChips .sku-chip:has-text("黑屏 / 无画面")').click();
@@ -537,7 +574,7 @@ async function main() {
     // [8] Narrow / Mobile viewport (390x844) layout & zero errors across all tabs
     // =========================================================================
     await page.setViewportSize({ width: 390, height: 844 });
-    for (const t of ['overview', 'screens', 'display', 'system']) {
+    for (const t of ['overview', 'screens', 'display', 'status', 'system']) {
       await switchTab(page, t);
       await page.waitForTimeout(100);
       const overflowPx = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
@@ -547,7 +584,7 @@ async function main() {
     assert.deepEqual(badHttpResponses, [], `unexpected HTTP >=400 responses: ${badHttpResponses.join('; ')}`);
     assert.deepEqual(pageErrors, [], `unexpected pageerror: ${pageErrors.join('; ')}`);
     assert.deepEqual(consoleErrors, [], `unexpected console.error: ${consoleErrors.join('; ')}`);
-    console.log('PASS [E2E 8/11]: Mobile 390px viewport (0 overflow across all 4 tabs) & zero HTTP/console/page errors');
+    console.log('PASS [E2E 8/11]: Mobile 390px viewport (0 overflow across all 5 tabs) & zero HTTP/console/page errors');
 
     // =========================================================================
     // [9] Real-browser /view smoke test (desktop + mobile 390x844, a11y & #mobileKbdDock)

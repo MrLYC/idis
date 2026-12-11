@@ -944,6 +944,7 @@ async function main() {
     await page.locator('#slimStatusBar button:has-text("刷新")').click();
     await page.locator('#hdrTlsBadge').waitFor({ state: 'visible', timeout: 3000 });
     assert.equal(await page.locator('#hdrTlsBadge').innerText(), 'HTTPS · Tailscale');
+    await switchTab(page, 'system');
     await page.locator('#toggleTlsAllowHttpBtn').waitFor({ state: 'visible', timeout: 3000 });
     assert.equal(await page.locator('#tlsAllowHttpBadge').innerText(), '仅 HTTPS');
     srv.requests.length = 0;
@@ -961,7 +962,8 @@ async function main() {
     srv.state.connection.tls_dns_name = null;
     srv.state.settings.tls_allow_http = false;
 
-    // Clear crash marker via UI button -> verify button disappears after re-analysis
+    // Clear crash marker via UI button on 系统状态 tab -> verify button disappears after re-analysis
+    await switchTab(page, 'status');
     await page.locator('#btnClearCrashRecord').click();
     await page.waitForSelector('#btnClearCrashRecord', { state: 'detached', timeout: 4000 });
     assert.equal(srv.state.hasCrashRecord, false, 'clicking #btnClearCrashRecord must clear server crash record');

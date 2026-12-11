@@ -782,7 +782,7 @@ async function main() {
     const fillTransformBeforePan = await pipViewPage.evaluate(() => document.getElementById('screenVideo')?.style.transform || '');
     await pipViewPage.mouse.move(vpSize.width / 2, vpSize.height / 2);
     await pipViewPage.mouse.down();
-    await pipViewPage.mouse.move(vpSize.width / 2, vpSize.height / 2 - 70, { steps: 5 });
+    await pipViewPage.mouse.move(vpSize.width / 2 - 90, vpSize.height / 2 - 70, { steps: 6 });
     await pipViewPage.mouse.up();
     await pipViewPage.waitForTimeout(80);
     const fillTransformAfterPan = await pipViewPage.evaluate(() => document.getElementById('screenVideo')?.style.transform || '');

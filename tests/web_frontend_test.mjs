@@ -1689,7 +1689,8 @@ console.log('PASS [4/6]: Trust policy draft/confirm, copy discipline & gesture b
   );
   assert.ok(
     bridgeSrc.includes('int32_t id_macos_display_screenshot_png(')
-      && bridgeSrc.includes('CVPixelBufferRetain(strongSelf.lastPixelBuffer)')
+      && bridgeSrc.includes('__attribute__((objc_precise_lifetime)) id retainedPb = strongSelf.lastPixelBuffer;')
+      && !bridgeSrc.includes('strongSelf.lastPixelBuffer = nil;')
       && bridgeSrc.includes('IDCGWindowListCreateImageFn')
       && bridgeSrc.includes('IDAXUIElementGetWindowFn')
       && bridgeSrc.includes('_AXUIElementGetWindow')

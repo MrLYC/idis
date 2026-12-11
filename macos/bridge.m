@@ -969,7 +969,7 @@ static CVPixelBufferRef id_pixel_buffer_from_cgimage(CGImageRef image, uint32_t 
 @property (nonatomic, strong) dispatch_queue_t lifecycleQueue;
 @property (nonatomic, assign) VTCompressionSessionRef vtSession;
 @property (nonatomic, assign) VTCompressionSessionRef refineVtSession;
-@property (nonatomic, assign) CVPixelBufferRef lastPixelBuffer;
+@property (nonatomic, strong) id lastPixelBuffer;
 @property (nonatomic, strong) SCStream *scStream API_AVAILABLE(macos(12.3));
 @property (nonatomic, assign) int64_t frameIndex;
 @property (nonatomic, assign) int64_t lastPts90k;
@@ -979,7 +979,7 @@ static CVPixelBufferRef id_pixel_buffer_from_cgimage(CGImageRef image, uint32_t 
 @property (nonatomic, strong) dispatch_source_t refineTimer;
 @property (nonatomic, strong) NSThread *unlockObserverThread;
 @property (nonatomic, assign) CFRunLoopRef unlockRunLoop;
-@property (nonatomic, assign) CFTypeRef cgDisplayStream;
+@property (nonatomic, strong) id cgDisplayStream;
 @property (nonatomic, strong) dispatch_source_t fallbackPollTimer;
 @property (nonatomic, strong) id fallbackScFilter;
 @property (nonatomic, strong) id fallbackScConfig;
@@ -1412,10 +1412,7 @@ static void id_configure_sc_capture_resolution(
 }
 
 - (void)releaseLastPixelBuffer {
-    if (self.lastPixelBuffer) {
-        CVPixelBufferRelease(self.lastPixelBuffer);
-        self.lastPixelBuffer = NULL;
-    }
+    self.lastPixelBuffer = nil;
     self.needsRefine = NO;
 }
 
@@ -1697,12 +1694,8 @@ static void id_configure_sc_capture_resolution(
 
     // Retain the latest pixel buffer (released on pause/stop) so both legacy all-intra refine
     // and IPPP on-demand `request_keyframe()` can emit an instant IDR on a static desktop!
-    if (self.lastPixelBuffer != pixelBuffer) {
-        CVPixelBufferRetain(pixelBuffer);
-        if (self.lastPixelBuffer) {
-            CVPixelBufferRelease(self.lastPixelBuffer);
-        }
-        self.lastPixelBuffer = pixelBuffer;
+    if ((__bridge CVPixelBufferRef)self.lastPixelBuffer != pixelBuffer) {
+        self.lastPixelBuffer = (__bridge id)pixelBuffer;
     }
     if (self.refineVtSession && !atomic_load_explicit(&_lowPower, memory_order_acquire)) {
         self.needsRefine = YES;
@@ -1763,13 +1756,12 @@ static void id_configure_sc_capture_resolution(
     atomic_store_explicit(&_windowFallbackActive, NO, memory_order_release);
 
     if (self.cgDisplayStream) {
-        CFTypeRef cgStream = self.cgDisplayStream;
-        self.cgDisplayStream = NULL;
+        id cgStreamObj = self.cgDisplayStream;
+        self.cgDisplayStream = nil;
         IDCGDisplayStreamStopFn stopFn = (IDCGDisplayStreamStopFn)dlsym(RTLD_DEFAULT, "CGDisplayStreamStop");
         if (stopFn) {
-            stopFn(cgStream);
+            stopFn((__bridge CFTypeRef)cgStreamObj);
         }
-        CFRelease(cgStream);
     }
 
     if (@available(macOS 12.3, *)) {
@@ -2031,10 +2023,11 @@ static void id_configure_sc_capture_resolution(
             }
         );
         if (cgStream) {
-            CGError stErr = startFn(cgStream);
+            id cgStreamObj = CFBridgingRelease(cgStream);
+            CGError stErr = startFn((__bridge CFTypeRef)cgStreamObj);
             id_diag_log("cg_stream_start", @"targetID=%u size=%ux%u fps=%u err=%d", targetID, w, h, fps, (int)stErr);
             if (stErr == kCGErrorSuccess) {
-                self.cgDisplayStream = cgStream;
+                self.cgDisplayStream = cgStreamObj;
                 // If CGDisplayStream is stubbed/silent on macOS 15+ or static display, escalate to screenshot poll after 1.5s.
                 __weak typeof(self) weakPoll = self;
                 dispatch_after(
@@ -2053,11 +2046,10 @@ static void id_configure_sc_capture_resolution(
                             }
                             id_diag_log("cg_stream_silent", @"targetID=%u -> switching to screenshot poll fallback", targetID);
                             if (strongPoll.cgDisplayStream) {
-                                CFTypeRef sRef = strongPoll.cgDisplayStream;
-                                strongPoll.cgDisplayStream = NULL;
+                                id sObj = strongPoll.cgDisplayStream;
+                                strongPoll.cgDisplayStream = nil;
                                 IDCGDisplayStreamStopFn stopFn = (IDCGDisplayStreamStopFn)dlsym(RTLD_DEFAULT, "CGDisplayStreamStop");
-                                if (stopFn) stopFn(sRef);
-                                CFRelease(sRef);
+                                if (stopFn) stopFn((__bridge CFTypeRef)sObj);
                             }
                             [strongPoll startFallbackPollLockedWithFilter:filter config:cfg width:w height:h fps:fps];
                         }
@@ -2065,7 +2057,6 @@ static void id_configure_sc_capture_resolution(
                 );
                 return YES;
             }
-            CFRelease(cgStream);
         } else {
             id_diag_log("cg_stream_null", @"targetID=%u size=%ux%u -> starting screenshot poll fallback", targetID, w, h);
         }
@@ -2856,7 +2847,8 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
                 // Keep `lastPixelBuffer` retained on the controller (released on pause/stop/replacement)
                 // so static-screen screenshots (`id_macos_capture_screenshot_png`) and on-demand IDR
                 // requests stay instant in-memory instead of falling back to external `screencapture`.
-                CVPixelBufferRef pb = CVPixelBufferRetain(strongSelf.lastPixelBuffer);
+                __attribute__((objc_precise_lifetime)) id retainedPb = strongSelf.lastPixelBuffer;
+                CVPixelBufferRef pb = (__bridge CVPixelBufferRef)retainedPb;
                 strongSelf.needsRefine = NO;
 
                 static NSDictionary *kRefineKeyProps = nil;
@@ -2896,7 +2888,6 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
                 } else if (compSt != noErr) {
                     [strongSelf handleVTEncodeFailure:compSt isRefine:YES];
                 }
-                CVPixelBufferRelease(pb);
             }
         });
         dispatch_source_set_timer(refine, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
@@ -4628,7 +4619,10 @@ void id_macos_capture_request_keyframe(void *handle) {
             uint64_t now = id_monotonic_ns();
             uint64_t last = atomic_load_explicit(&strongCtrl->_lastEncodeNs, memory_order_acquire);
             if (now >= last + (uint64_t)(80ULL * NSEC_PER_MSEC)) {
-                [strongCtrl encodePixelBuffer:strongCtrl.lastPixelBuffer];
+                id retainedPb = strongCtrl.lastPixelBuffer;
+                if (retainedPb) {
+                    [strongCtrl encodePixelBuffer:(__bridge CVPixelBufferRef)retainedPb];
+                }
             } else {
                 dispatch_after(
                     dispatch_time(DISPATCH_TIME_NOW, (int64_t)(90ULL * NSEC_PER_MSEC)),
@@ -4645,7 +4639,10 @@ void id_macos_capture_request_keyframe(void *handle) {
                                 || !laterCtrl.lastPixelBuffer) {
                                 return;
                             }
-                            [laterCtrl encodePixelBuffer:laterCtrl.lastPixelBuffer];
+                            id retainedPb = laterCtrl.lastPixelBuffer;
+                            if (retainedPb) {
+                                [laterCtrl encodePixelBuffer:(__bridge CVPixelBufferRef)retainedPb];
+                            }
                         }
                     }
                 );
@@ -4671,10 +4668,7 @@ int32_t id_macos_capture_set_paused(void *handle, int32_t paused) {
                 [ctrl stopScreenCaptureKitLocked];
                 if (ctrl.queue) {
                     dispatch_sync(ctrl.queue, ^{
-                        if (ctrl.lastPixelBuffer) {
-                            CVPixelBufferRelease(ctrl.lastPixelBuffer);
-                            ctrl.lastPixelBuffer = NULL;
-                        }
+                        ctrl.lastPixelBuffer = nil;
                         ctrl.needsRefine = NO;
                     });
                 }
@@ -6276,10 +6270,12 @@ int32_t id_macos_cursor_png_if_changed(
         if (in_out_hash) {
             uint64_t hv = 14695981039346656037ULL;
             uint32_t meta[4] = { (uint32_t)w, (uint32_t)h, (uint32_t)hotX, (uint32_t)hotY };
-            const uint8_t *mp = (const uint8_t *)meta;
-            for (size_t i = 0; i < sizeof(meta); i++) {
-                hv ^= (uint64_t)mp[i];
-                hv *= 1099511628211ULL;
+            for (size_t m = 0; m < 4; m++) {
+                uint32_t v = meta[m];
+                for (int b = 0; b < 4; b++) {
+                    hv ^= (uint64_t)((v >> (b * 8)) & 0xFFu);
+                    hv *= 1099511628211ULL;
+                }
             }
             const uint8_t *px = (const uint8_t *)CGBitmapContextGetData(cgCtx);
             if (px) {
@@ -6348,16 +6344,18 @@ int32_t id_macos_capture_screenshot_png(void *handle, uint8_t **out_ptr, size_t 
         *out_len = 0;
         IDCaptureController *ctrl = (__bridge IDCaptureController *)handle;
         if (!ctrl.queue) return 0;
-        __block CVPixelBufferRef pb = NULL;
-        dispatch_sync(ctrl.queue, ^{
-            if (!atomic_load_explicit(&ctrl->_stopped, memory_order_acquire) && ctrl.lastPixelBuffer) {
-                pb = CVPixelBufferRetain(ctrl.lastPixelBuffer);
-            }
-        });
-        if (!pb) return 0;
         CGImageRef cgImg = NULL;
-        OSStatus st = VTCreateCGImageFromCVPixelBuffer(pb, NULL, &cgImg);
-        CVPixelBufferRelease(pb);
+        OSStatus st = noErr;
+        {
+            __block id pbObj = nil;
+            dispatch_sync(ctrl.queue, ^{
+                if (!atomic_load_explicit(&ctrl->_stopped, memory_order_acquire) && ctrl.lastPixelBuffer) {
+                    pbObj = ctrl.lastPixelBuffer;
+                }
+            });
+            if (!pbObj) return 0;
+            st = VTCreateCGImageFromCVPixelBuffer((__bridge CVPixelBufferRef)pbObj, NULL, &cgImg);
+        }
         if (st != noErr || !cgImg) {
             if (cgImg) CGImageRelease(cgImg);
             return 0;

@@ -1540,6 +1540,14 @@ fn spawn_idis_mock_subprocess(
         "none",
     ]);
     cmd.args(extra_args);
+    // Chaos subprocesses may be intentionally SIGKILL'd mid-flight; under cargo-llvm-cov,
+    // inheriting LLVM_PROFILE_FILE leaves a truncated `.profraw` that breaks llvm-profdata merge.
+    if std::env::var_os("LLVM_PROFILE_FILE").is_some() {
+        #[cfg(unix)]
+        cmd.env("LLVM_PROFILE_FILE", "/dev/null");
+        #[cfg(windows)]
+        cmd.env("LLVM_PROFILE_FILE", "NUL");
+    }
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(stderr_file));

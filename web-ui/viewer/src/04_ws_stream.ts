@@ -567,10 +567,13 @@ function syncFitButtonUi() {
   const stage = document.getElementById('viewerStage');
   const isFill = !!(stage && stage.classList.contains('fill'));
   const label = isFill ? '铺满画面' : '适应画面';
+  const icon = isFill ? '⤡' : '⤢';
   for (const id of ['btnToggleFit', 'fsBtnToggleFit']) {
     const btn = document.getElementById(id);
     if (!btn) continue;
-    btn.textContent = label;
+    btn.textContent = id === 'fsBtnToggleFit' ? icon : label;
+    btn.title = isFill ? '当前铺满裁剪，点击切换为适应画面' : '当前适应画面，点击切换为铺满裁剪';
+    btn.setAttribute('aria-label', label);
     btn.setAttribute('aria-pressed', isFill ? 'true' : 'false');
     btn.classList.toggle('primary', isFill);
   }

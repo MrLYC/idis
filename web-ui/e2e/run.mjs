@@ -728,6 +728,38 @@ async function main() {
     await pipViewPage.waitForFunction(() => document.body.classList.contains('remote-control-active'), undefined, { timeout: 3000 });
     await pipViewPage.keyboard.press('F8');
     await pipViewPage.waitForFunction(() => !document.body.classList.contains('remote-control-active'), undefined, { timeout: 3000 });
+    // Zoom in (viewScale > 1.5), collapse HUD to icon-only #fsHudPull, verify it has NO "控制栏" text,
+    // is minimal width, is draggable to a new position without prematurely expanding #fsHud, and tap expands #fsHud!
+    await pipViewPage.evaluate(() => {
+      window.stepViewZoom(0.75);
+      document.getElementById('fsHud').classList.add('idle');
+      window.syncFsHudCustomPosition();
+    });
+    await pipViewPage.waitForFunction(() => {
+      const pull = document.getElementById('fsHudPull');
+      return !!pull && getComputedStyle(pull).display !== 'none';
+    }, undefined, { timeout: 3000 });
+    const pullText = (await pipViewPage.locator('#fsHudPull').textContent() || '').trim();
+    assert.equal(pullText, '⋯', `collapsed #fsHudPull must be icon-only "⋯", got ${JSON.stringify(pullText)}`);
+    const pullBefore = await pipViewPage.locator('#fsHudPull').boundingBox();
+    assert.ok(pullBefore && pullBefore.width <= 36, `collapsed #fsHudPull must be minimal width, got ${JSON.stringify(pullBefore)}`);
+    await pipViewPage.mouse.move(pullBefore.x + pullBefore.width / 2, pullBefore.y + pullBefore.height / 2);
+    await pipViewPage.mouse.down();
+    await pipViewPage.mouse.move(pullBefore.x - 160, pullBefore.y + 110, { steps: 6 });
+    await pipViewPage.mouse.up();
+    const pullAfter = await pipViewPage.locator('#fsHudPull').boundingBox();
+    assert.ok(
+      pullAfter && Math.abs(pullAfter.x - pullBefore.x) > 80 && Math.abs(pullAfter.y - pullBefore.y) > 50,
+      `dragging collapsed #fsHudPull while zoomed must move its position: before=${JSON.stringify(pullBefore)} after=${JSON.stringify(pullAfter)}`
+    );
+    assert.equal(
+      await pipViewPage.evaluate(() => document.getElementById('fsHud').classList.contains('idle')),
+      true,
+      'dragging #fsHudPull must NOT prematurely expand #fsHud'
+    );
+    // Tap #fsHudPull without dragging -> expands #fsHud cleanly
+    await pipViewPage.mouse.click(pullAfter.x + pullAfter.width / 2, pullAfter.y + pullAfter.height / 2);
+    await pipViewPage.waitForFunction(() => !document.getElementById('fsHud').classList.contains('idle'), undefined, { timeout: 3000 });
     await pipViewPage.locator('#fsBtnFullscreen').click();
 
     assert.deepEqual(pipViewPageErrors, [], `unexpected /view PiP pageerror: ${pipViewPageErrors.join('; ')}`);

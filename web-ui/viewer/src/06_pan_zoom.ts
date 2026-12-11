@@ -311,8 +311,9 @@ function initViewerPanZoom() {
   });
 
   // Touch: remote-control mode and page zoom/pan gestures are strictly mutually exclusive.
-  // When controlling, 1-finger tap/drag/long-press-right-click controls the host and multi-touch
-  // page zoom is blocked; page pinch-zoom & pan are only active after exiting/pausing control.
+  // When controlling, 1-finger tap/drag/long-press-right-click controls the host, and 2-finger
+  // parallel swipe sends remote wheel scroll events (pure pinch zoom remains blocked at 100%);
+  // page pinch-zoom & pan are only active after exiting/pausing control.
   let touchCtrlStartX = 0;
   let touchCtrlStartY = 0;
   let touchCtrlStartPt = null;
@@ -320,6 +321,38 @@ function initViewerPanZoom() {
   let touchCtrlDragging = false;
   let touchCtrlRightClicked = false;
   let touchLongPressTimer = null;
+  let ctrlScrollStartDist = 0;
+  let ctrlScrollStartMidX = 0;
+  let ctrlScrollStartMidY = 0;
+  let ctrlScrollPrevMidX = 0;
+  let ctrlScrollPrevMidY = 0;
+  let ctrlScrollAccX = 0;
+  let ctrlScrollAccY = 0;
+  let ctrlScrollLastSentAt = 0;
+  let ctrlScrollDidScroll = false;
+  const resetCtrlScrollState = () => {
+    ctrlScrollStartDist = 0;
+    ctrlScrollStartMidX = 0;
+    ctrlScrollStartMidY = 0;
+    ctrlScrollPrevMidX = 0;
+    ctrlScrollPrevMidY = 0;
+    ctrlScrollAccX = 0;
+    ctrlScrollAccY = 0;
+    ctrlScrollDidScroll = false;
+  };
+  const initCtrlScrollFromTouches = (t0, t1) => {
+    const midX = (t0.clientX + t1.clientX) / 2;
+    const midY = (t0.clientY + t1.clientY) / 2;
+    const dist = Math.max(1, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
+    ctrlScrollStartDist = dist;
+    ctrlScrollStartMidX = midX;
+    ctrlScrollStartMidY = midY;
+    ctrlScrollPrevMidX = midX;
+    ctrlScrollPrevMidY = midY;
+    ctrlScrollAccX = 0;
+    ctrlScrollAccY = 0;
+    ctrlScrollDidScroll = false;
+  };
   const clearTouchLongPress = () => {
     if (touchLongPressTimer) {
       clearTimeout(touchLongPressTimer);
@@ -345,19 +378,24 @@ function initViewerPanZoom() {
     if (isStageOverlayTarget(e.target)) return;
     wakeFsHud(e);
     if (isRemoteControlActive()) {
-      if (e.touches.length >= 2) {
-        // Strictly mutually exclusive: never trigger page pinch-zoom while controlling
+      if (e.touches.length === 2) {
+        // Two-finger gesture while controlling: translate parallel swipe into remote wheel scroll,
+        // while keeping page pinch-zoom strictly blocked at 100%.
         e.preventDefault();
         cancelTouchCtrlDrag();
-        touchMode = 'ctrl_multi_blocked';
-        const now = Date.now();
-        if (now - lastZoomLockHintAt > 3000) {
-          lastZoomLockHintAt = now;
-          showToast('远程控屏中已锁定缩放，点击「缩放浏览」可放大查看', 'info');
-        }
+        lastTouchControlAt = Date.now();
+        touchMode = 'ctrl_scroll';
+        initCtrlScrollFromTouches(e.touches[0], e.touches[1]);
         return;
       }
-      if (touchMode === 'ctrl_multi_blocked') {
+      if (e.touches.length >= 3) {
+        e.preventDefault();
+        cancelTouchCtrlDrag();
+        resetCtrlScrollState();
+        touchMode = 'ctrl_multi_blocked';
+        return;
+      }
+      if (touchMode === 'ctrl_scroll' || touchMode === 'ctrl_multi_blocked') {
         e.preventDefault();
         return;
       }
@@ -425,10 +463,70 @@ function initViewerPanZoom() {
   stage.addEventListener('touchmove', (e) => {
     if (isStageOverlayTarget(e.target)) return;
     if (isRemoteControlActive()) {
-      if (e.touches.length >= 2 || touchMode === 'ctrl_multi_blocked') {
+      if (e.touches.length === 2 && (touchMode === 'ctrl_scroll' || touchMode === 'ctrl')) {
+        e.preventDefault();
+        const t0 = e.touches[0], t1 = e.touches[1];
+        if (touchMode !== 'ctrl_scroll') {
+          cancelTouchCtrlDrag();
+          touchMode = 'ctrl_scroll';
+          initCtrlScrollFromTouches(t0, t1);
+          return;
+        }
+        const midX = (t0.clientX + t1.clientX) / 2;
+        const midY = (t0.clientY + t1.clientY) / 2;
+        const dist = Math.max(1, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
+        const stepDx = midX - ctrlScrollPrevMidX;
+        const stepDy = midY - ctrlScrollPrevMidY;
+        ctrlScrollPrevMidX = midX;
+        ctrlScrollPrevMidY = midY;
+        const totalMidMove = Math.hypot(midX - ctrlScrollStartMidX, midY - ctrlScrollStartMidY);
+        const totalDistDelta = Math.abs(dist - ctrlScrollStartDist);
+        // Pure pinch gesture (fingers spreading/pinching with minimal parallel translation):
+        // keep page zoom strictly locked at 100% and only hint when user clearly tries to zoom.
+        if (!ctrlScrollDidScroll && totalDistDelta > 44 && totalDistDelta > totalMidMove * 1.8) {
+          const now = Date.now();
+          if (now - lastZoomLockHintAt > 4000) {
+            lastZoomLockHintAt = now;
+            showToast('控屏中双指滑动用于翻页；如需放大画面，请先切回「缩放浏览」', 'info');
+          }
+          return;
+        }
+        ctrlScrollAccX += stepDx;
+        ctrlScrollAccY += stepDy;
+        if (!ctrlScrollDidScroll && Math.hypot(ctrlScrollAccX, ctrlScrollAccY) < 4) {
+          return;
+        }
+        const now = Date.now();
+        if (ctrlScrollDidScroll && now - ctrlScrollLastSentAt < 16) {
+          return;
+        }
+        const pt = clientToNormalizedVideo(midX, midY, true);
+        const sendDx = Math.max(-120, Math.min(120, ctrlScrollAccX * 0.65));
+        const sendDy = Math.max(-120, Math.min(120, ctrlScrollAccY * 0.65));
+        ctrlScrollAccX = 0;
+        ctrlScrollAccY = 0;
+        ctrlScrollLastSentAt = now;
+        ctrlScrollDidScroll = true;
+        lastTouchControlAt = now;
+        if (Math.abs(sendDx) >= 0.5 || Math.abs(sendDy) >= 0.5) {
+          sendWsJson({
+            type: 'input',
+            kind: 'wheel',
+            x: pt ? pt.x : undefined,
+            y: pt ? pt.y : undefined,
+            dx: sendDx,
+            dy: sendDy,
+          });
+        }
+        return;
+      }
+      if (e.touches.length >= 2 || touchMode === 'ctrl_scroll' || touchMode === 'ctrl_multi_blocked') {
         e.preventDefault();
         if (touchMode === 'ctrl') cancelTouchCtrlDrag();
-        touchMode = 'ctrl_multi_blocked';
+        if (e.touches.length >= 3) {
+          resetCtrlScrollState();
+          touchMode = 'ctrl_multi_blocked';
+        }
         return;
       }
       if (e.touches.length === 1 && touchMode === 'ctrl') {
@@ -487,8 +585,11 @@ function initViewerPanZoom() {
 
   const onTouchEndOrCancel = (e) => {
     clearTouchLongPress();
-    if (touchMode === 'ctrl_multi_blocked') {
-      if (e.touches.length === 0) touchMode = 'none';
+    if (touchMode === 'ctrl_scroll' || touchMode === 'ctrl_multi_blocked') {
+      if (e.touches.length === 0) {
+        resetCtrlScrollState();
+        touchMode = 'none';
+      }
       return;
     }
     if (touchMode === 'ctrl') {

@@ -63,10 +63,11 @@ function syncLocalCursorToggleUi() {
   }
   const fsBtn = document.getElementById('fsBtnToggleLocalCursor');
   if (fsBtn) {
-    fsBtn.textContent = label;
+    fsBtn.textContent = showLocalCursorInControl ? '🖱' : '🖥';
     fsBtn.title = title;
+    fsBtn.setAttribute('aria-label', label);
     fsBtn.setAttribute('aria-pressed', showLocalCursorInControl ? 'true' : 'false');
-    fsBtn.className = `desktop-cursor-only${showLocalCursorInControl ? ' primary' : ''}${activeCtrl ? '' : ' hidden'}`;
+    fsBtn.className = `desktop-cursor-only fs-icon-btn${showLocalCursorInControl ? ' primary' : ''}${activeCtrl ? '' : ' hidden'}`;
   }
 }
 
@@ -120,10 +121,11 @@ function updateControlUi() {
   }
   if (fsBtnHotkeyCfg) {
     fsBtnHotkeyCfg.classList.toggle('hidden', !canToggleCtrl);
-    fsBtnHotkeyCfg.textContent = '快捷键';
+    fsBtnHotkeyCfg.textContent = '⌘';
     fsBtnHotkeyCfg.title = hkLabel
       ? `当前主控/观看切换快捷键：${hkLabel}（点击修改）`
       : '点击配置主控/观看快速切换快捷键';
+    fsBtnHotkeyCfg.setAttribute('aria-label', '切控快捷键');
   }
   if (!canToggleCtrl) closeControlHotkeyPopover();
   syncFsHudCustomPosition();
@@ -156,9 +158,10 @@ function updateControlUi() {
     }
     if (fsBtnCtrl) {
       fsBtnCtrl.classList.remove('hidden');
-      fsBtnCtrl.className = activeCtrl ? 'warn' : 'ok';
-      fsBtnCtrl.textContent = activeCtrl ? '👁 缩放浏览' : '🖱 远程控屏';
+      fsBtnCtrl.className = `fs-icon-btn ${activeCtrl ? 'warn' : 'ok'}`;
+      fsBtnCtrl.textContent = activeCtrl ? '👁' : '🖱';
       fsBtnCtrl.title = `${activeCtrl ? '切回缩放浏览模式' : '切至远程控屏模式'}${hkTitleSuffix}`;
+      fsBtnCtrl.setAttribute('aria-label', activeCtrl ? '切回缩放浏览模式' : '切至远程控屏模式');
     }
     if (fsBtnKbd) fsBtnKbd.classList.toggle('hidden', !activeCtrl);
     if (fsBtnClip) fsBtnClip.classList.toggle('hidden', !activeCtrl);
@@ -174,7 +177,7 @@ function updateControlUi() {
         ? '远程控屏中（缩放已锁定）'
         : '缩放浏览中（可放大/拖拽）';
       badge.title = activeCtrl
-        ? '单指点击/拖动操作主机，长按模拟右键；点击「切回缩放浏览」可放大画面'
+        ? '单指点击/拖动操作主机，长按右键，双指滑动翻页；点击「切回缩放浏览」可放大画面'
         : '支持滚轮或双指缩放与拖拽；点击「切至远程控屏」可恢复操作主机';
     }
     if (stage) stage.style.cursor = activeCtrl ? 'default' : '';
@@ -193,9 +196,10 @@ function updateControlUi() {
     if (fsBtnCtrl) {
       if (canSelfToggleControl) {
         fsBtnCtrl.classList.remove('hidden');
-        fsBtnCtrl.className = 'ok';
-        fsBtnCtrl.textContent = '🖱 远程控屏';
+        fsBtnCtrl.className = 'fs-icon-btn ok';
+        fsBtnCtrl.textContent = '🖱';
         fsBtnCtrl.title = `开启固定主控权限并进入远程控屏${hkTitleSuffix}`;
+        fsBtnCtrl.setAttribute('aria-label', '切至远程控屏模式');
       } else {
         fsBtnCtrl.classList.add('hidden');
         fsBtnCtrl.className = 'hidden';
@@ -455,11 +459,13 @@ function updateMobileKeyboardPosButton() {
 
 function syncFsHudDockAvoidance() {
   const hud = document.getElementById('fsHud');
+  const pull = document.getElementById('fsHudPull');
   if (!hud) return;
   const dockAtTop = mobileKeyboardOpen
     && !fsHudCustomPos
     && (mobileKbdMode === 'top' || (mobileKbdMode === 'custom' && mobileKbdCustomRatio < 0.45));
   hud.classList.toggle('hud-bottom', dockAtTop);
+  if (pull) pull.classList.toggle('hud-bottom', dockAtTop);
   document.body.classList.toggle(
     'mobile-kbd-top',
     mobileKeyboardOpen && (mobileKbdMode === 'top' || (mobileKbdMode === 'custom' && mobileKbdCustomRatio < 0.2)),

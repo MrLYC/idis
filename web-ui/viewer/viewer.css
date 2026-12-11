@@ -216,6 +216,7 @@
     cursor: grab;
   }
   .fs-hud button, .fs-hud select { padding: 4px 8px; font-size: 12px; white-space: nowrap; cursor: pointer; }
+  .fs-hud .fs-icon-btn { min-width: 28px; padding: 4px 6px; text-align: center; line-height: 1.15; }
   .fs-hud.hud-bottom {
     top: auto;
     bottom: max(14px, env(safe-area-inset-bottom, 0px));
@@ -338,17 +339,27 @@
   body.page-fullscreen .fs-hud.idle, body.popup-mode .fs-hud.idle { opacity: 0; pointer-events: none; }
   .fs-hud-pull {
     display: none; position: fixed; top: max(6px, env(safe-area-inset-top, 0px)); left: 50%; transform: translateX(-50%); z-index: 10003;
-    padding: 3px 12px; border-radius: 999px; font-size: 11px; line-height: 1.2;
-    background: rgba(13, 17, 23, 0.55); color: rgba(230, 237, 243, 0.78);
-    border: 1px solid rgba(255, 255, 255, 0.14); backdrop-filter: blur(6px);
-    cursor: pointer; user-select: none; -webkit-user-select: none;
+    width: 28px; height: 22px; padding: 0; border-radius: 999px; font-size: 14px; line-height: 1;
+    justify-content: center; align-items: center;
+    background: rgba(13, 17, 23, 0.58); color: rgba(230, 237, 243, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.16); backdrop-filter: blur(6px);
+    cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none;
+  }
+  .fs-hud-pull.hud-custom-pos { transform: none; }
+  .fs-hud-pull.hud-bottom {
+    top: auto;
+    bottom: max(8px, env(safe-area-inset-bottom, 0px));
+  }
+  .fs-hud-pull.hud-dragging {
+    border-color: var(--accent);
+    cursor: grabbing;
   }
   body.popup-mode .fs-hud {
     top: 6px; right: 6px; max-width: calc(100vw - 12px);
     padding: 4px 6px; gap: 4px; border-radius: 8px; flex-wrap: nowrap; overflow-x: auto;
     touch-action: pan-x; -webkit-overflow-scrolling: touch;
   }
-  body.mobile-kbd-top .fs-hud-pull { display: none !important; }
+  body.mobile-kbd-top .fs-hud-pull:not(.hud-bottom):not(.hud-custom-pos) { display: none !important; }
   body.popup-mode .fs-hud button { padding: 3px 7px; font-size: 11px; white-space: nowrap; }
   body.popup-mode #fsStreamMeta,
   body.popup-mode #fsStreamSourceBadge,

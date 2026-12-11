@@ -1239,6 +1239,29 @@ console.log('PASS [1/6]: Static DOM ID, Preact single-file integrity & zero-CDN 
   assert.equal(typeof envQ.ctx.toggleVideoPip, 'function', 'viewer.html must expose toggleVideoPip for native PiP mini window');
   assert.ok(envQ.elements.has('btnVideoPip') && envQ.elements.has('fsBtnVideoPip'), 'viewer.html must include video PiP buttons');
   const tmListeners = stageEl._listeners.get('touchmove') || [];
+  // 2-finger parallel swipe while controlling MUST send remote wheel scroll events (NOT zoom-lock toast, NOT page zoom, NOT accidental click!)
+  wsQuota.sent.length = 0;
+  const toastStackEl = envQ.elements.get('toastStack');
+  const prevToastCount = toastStackEl ? toastStackEl.children.length : 0;
+  for (const fn of tsListeners) {
+    fn({ target: stageEl, touches: [{ clientX: 140, clientY: 260 }, { clientX: 220, clientY: 260 }], preventDefault: () => {} });
+  }
+  for (const fn of tmListeners) {
+    fn({ target: stageEl, touches: [{ clientX: 140, clientY: 180 }, { clientX: 220, clientY: 180 }], preventDefault: () => {} });
+  }
+  for (const fn of teListeners) {
+    fn({ type: 'touchend', target: stageEl, touches: [], changedTouches: [{ clientX: 220, clientY: 180 }], preventDefault: () => {} });
+  }
+  const scrollSent = wsQuota.sent.map((s) => JSON.parse(s));
+  const wheelMsg = scrollSent.find((m) => m.type === 'input' && m.kind === 'wheel');
+  assert.ok(wheelMsg && wheelMsg.dy < 0, `2-finger upward swipe in control mode must send negative dy wheel scroll: ${JSON.stringify(scrollSent)}`);
+  assert.equal(scrollSent.some((m) => m.type === 'input' && (m.kind === 'down' || m.kind === 'up')), false, '2-finger scroll must not emit spurious tap click');
+  assert.equal(envQ.elements.get('btnZoomReset').textContent, '100%', '2-finger scroll in control mode must keep page zoom locked at 100%');
+  if (toastStackEl) {
+    assert.equal(toastStackEl.children.length, prevToastCount, '2-finger parallel scroll in control mode must NOT show zoom-lock toast');
+  }
+  // Pure 2-finger pinch (spreading apart with 0 midpoint translation) MUST stay blocked at 100% and NOT send wheel
+  wsQuota.sent.length = 0;
   for (const fn of tsListeners) {
     fn({ target: stageEl, touches: [{ clientX: 100, clientY: 200 }, { clientX: 200, clientY: 200 }], preventDefault: () => {} });
   }
@@ -1249,6 +1272,12 @@ console.log('PASS [1/6]: Static DOM ID, Preact single-file integrity & zero-CDN 
     fn({ type: 'touchend', target: stageEl, touches: [], changedTouches: [{ clientX: 250, clientY: 200 }], preventDefault: () => {} });
   }
   assert.equal(envQ.elements.get('btnZoomReset').textContent, '100%', '2-finger pinch zoom must be mutually exclusive with remote control');
+  assert.equal(wsQuota.sent.map((s) => JSON.parse(s)).some((m) => m.type === 'input' && m.kind === 'wheel'), false, 'pure 2-finger pinch must not send bogus wheel scroll');
+  // Collapsed #fsHudPull must be minimal icon-only (no "控制栏" text)
+  assert.ok(
+    viewerHtml.includes('id="fsHudPull"') && !viewerHtml.includes('⋯ 控制栏'),
+    'collapsed #fsHudPull must be minimal icon-only without "控制栏" text'
+  );
   // Pause/exit remote control -> page zoom/fit controls & 2-finger pinch immediately become available
   wsQuota.onmessage({ data: JSON.stringify({ type: 'control_state', granted: false, can_self_toggle: true }) });
   assert.equal(envQ.ctx.document.body.classList.contains('remote-control-active'), false, 'body must clear remote-control-active when control is exited');

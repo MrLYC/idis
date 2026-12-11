@@ -106,23 +106,23 @@
           <span class="badge ok hidden" id="fsStreamP2pBadge"></span>
           <span id="fsStreamMeta" style="color:var(--muted);font-size:12px"></span>
           <select class="hidden" id="fsViewerScreenSelect" aria-label="切换当前观看画面" title="仅切换当前窗口的观看画面" style="padding:4px 8px;font-size:12px;max-width:190px" onfocus="requestViewerScreenList()" onchange="onViewerScreenSelectChange(this)"></select>
-          <button class="hidden" id="fsBtnToggleControl" onclick="toggleRemoteControlActive()">控制权</button>
-          <button type="button" class="hidden" id="fsBtnControlHotkeyCfg" onclick="toggleControlHotkeyPopover()" title="配置快速切换主控/观看模式的快捷键">快捷键</button>
-          <button type="button" class="hidden" id="fsBtnMobileKeyboard" aria-pressed="false" onclick="toggleMobileKeyboard()" title="呼出软键盘">⌨️ 键盘</button>
-          <button class="hidden" id="fsBtnClipboardSync" onclick="toggleClipboardDock()" title="主控专属剪贴板同步">📋 剪贴板</button>
-          <button type="button" class="hidden desktop-cursor-only" id="fsBtnToggleLocalCursor" aria-pressed="false" onclick="toggleControlLocalCursor()" title="当前显示服务端（被控主机）鼠标；点击切换为「显示客户端鼠标」">鼠标：服务端</button>
+          <button type="button" class="hidden fs-icon-btn" id="fsBtnToggleControl" aria-label="切换控制权" onclick="toggleRemoteControlActive()">🖱</button>
+          <button type="button" class="hidden fs-icon-btn" id="fsBtnControlHotkeyCfg" aria-label="切控快捷键" onclick="toggleControlHotkeyPopover()" title="配置快速切换主控/观看模式的快捷键">⌘</button>
+          <button type="button" class="hidden fs-icon-btn" id="fsBtnMobileKeyboard" aria-label="呼出软键盘" aria-pressed="false" onclick="toggleMobileKeyboard()" title="呼出软键盘">⌨️</button>
+          <button type="button" class="hidden fs-icon-btn" id="fsBtnClipboardSync" aria-label="主控剪贴板同步" onclick="toggleClipboardDock()" title="主控专属剪贴板同步">📋</button>
+          <button type="button" class="hidden desktop-cursor-only fs-icon-btn" id="fsBtnToggleLocalCursor" aria-label="切换服务端/客户端鼠标" aria-pressed="false" onclick="toggleControlLocalCursor()" title="当前显示服务端（被控主机）鼠标；点击切换为「显示客户端鼠标」">🖥</button>
           <button type="button" class="hidden" id="fsBtnSendSas" onclick="sendHostSas()" title="发送 Windows 安全注意序列 (Ctrl+Alt+Del) 以唤醒锁屏密码框">Ctrl+Alt+Del</button>
           <span class="zoom-group" id="fsZoomGroup">
             <button aria-label="缩小" onclick="stepViewZoom(-0.25)">−</button>
             <button id="fsBtnZoomReset" aria-label="重置缩放" onclick="resetViewZoom()">100%</button>
             <button aria-label="放大" onclick="stepViewZoom(0.25)">+</button>
           </span>
-          <button id="fsBtnToggleFit" aria-pressed="false" onclick="toggleFit()" title="切换适应窗口或铺满裁剪显示">适应画面</button>
-          <button id="fsBtnVideoPip" aria-pressed="false" onclick="toggleVideoPip()" title="弹出无边框置顶画中画小窗">画中画</button>
-          <button onclick="reconnectStream()">重连</button>
+          <button type="button" class="fs-icon-btn" id="fsBtnToggleFit" aria-label="切换适应窗口或铺满裁剪显示" aria-pressed="false" onclick="toggleFit()" title="切换适应窗口或铺满裁剪显示">⤢</button>
+          <button type="button" class="fs-icon-btn" id="fsBtnVideoPip" aria-label="视频画中画" aria-pressed="false" onclick="toggleVideoPip()" title="弹出无边框置顶画中画小窗">⧉</button>
+          <button type="button" class="fs-icon-btn" id="fsBtnReconnect" aria-label="重连画面" onclick="reconnectStream()" title="重连画面">↻</button>
           <button class="primary" id="fsBtnFullscreen" aria-pressed="true" onclick="togglePageFullscreen()">退出全屏 (Esc)</button>
         </div>
-        <button type="button" class="fs-hud-pull" id="fsHudPull" onclick="event.stopPropagation(); wakeFsHud(true)" onpointerdown="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.preventDefault(); event.stopPropagation(); wakeFsHud(true)" title="展开顶部控制条">⋯ 控制栏</button>
+        <button type="button" class="fs-hud-pull" id="fsHudPull" aria-label="展开控制栏" title="点击展开控制栏；按住拖动位置；双击恢复默认">⋯</button>
         <div class="clipboard-dock hidden" id="clipboardDock" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()" onpointerdown="event.stopPropagation()" onpointermove="event.stopPropagation()" onpointerup="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()" onkeydown="event.stopPropagation()" onkeyup="event.stopPropagation()">
           <div class="row" style="justify-content:space-between;align-items:center">
             <strong style="font-size:13px">主控剪贴板同步</strong>

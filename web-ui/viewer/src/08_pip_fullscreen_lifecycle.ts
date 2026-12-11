@@ -29,8 +29,11 @@ function updateVideoPipButtons(active) {
       el.disabled = true;
       continue;
     }
-    el.textContent = label;
+    el.textContent = id === 'fsBtnVideoPip' ? '⧉' : label;
+    el.title = active ? '点击退出视频画中画' : '弹出无边框置顶画中画小窗';
+    el.setAttribute('aria-label', label);
     el.setAttribute('aria-pressed', active ? 'true' : 'false');
+    if (id === 'fsBtnVideoPip') el.classList.toggle('primary', active);
   }
 }
 
@@ -194,10 +197,15 @@ function exitPageFullscreen() {
   document.body.classList.remove('page-fullscreen');
   if (fsHudTimer) { clearTimeout(fsHudTimer); fsHudTimer = null; }
   const hud = document.getElementById('fsHud');
+  const pull = document.getElementById('fsHudPull');
   if (hud) {
     hud.classList.remove('idle');
     hud.classList.remove('hud-dragging');
     clearFsHudInlinePosition(hud);
+  }
+  if (pull) {
+    pull.classList.remove('hud-dragging');
+    clearFsHudInlinePosition(pull);
   }
   fsHudDragState = null;
   updateFullscreenButton();
@@ -237,10 +245,15 @@ function onNativeFullscreenChange() {
       document.body.classList.remove('page-fullscreen');
       if (fsHudTimer) { clearTimeout(fsHudTimer); fsHudTimer = null; }
       const hud = document.getElementById('fsHud');
+      const pull = document.getElementById('fsHudPull');
       if (hud) {
         hud.classList.remove('idle');
         hud.classList.remove('hud-dragging');
         clearFsHudInlinePosition(hud);
+      }
+      if (pull) {
+        pull.classList.remove('hud-dragging');
+        clearFsHudInlinePosition(pull);
       }
       fsHudDragState = null;
     } else {

@@ -39,73 +39,107 @@ function saveFsHudCustomPosition() {
   } catch (_) {}
 }
 
+function getFloatingHudViewportRect() {
+  const vv = (typeof window !== 'undefined' && window.visualViewport) ? window.visualViewport : null;
+  const left = (vv && typeof vv.offsetLeft === 'number' && Number.isFinite(vv.offsetLeft)) ? vv.offsetLeft : 0;
+  const top = (vv && typeof vv.offsetTop === 'number' && Number.isFinite(vv.offsetTop)) ? vv.offsetTop : 0;
+  const width = (vv && vv.width > 0)
+    ? vv.width
+    : ((typeof window !== 'undefined' && window.innerWidth) ? window.innerWidth : 1280);
+  const height = (vv && vv.height > 0)
+    ? vv.height
+    : ((typeof window !== 'undefined' && window.innerHeight) ? window.innerHeight : 800);
+  return { left, top, width, height };
+}
+
 function clearFsHudInlinePosition(hud) {
   if (!hud) return;
   hud.style.left = '';
   hud.style.top = '';
   hud.style.right = '';
   hud.style.bottom = '';
+  hud.classList.remove('hud-custom-pos');
+}
+
+function applyNormalizedPosToFloatingEl(el, fallbackW, fallbackH) {
+  if (!el || !fsHudCustomPos) return;
+  const vp = getFloatingHudViewportRect();
+  const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: fallbackW, height: fallbackH };
+  const elW = Math.max(24, rect.width || fallbackW);
+  const elH = Math.max(20, rect.height || fallbackH);
+  const pad = 8;
+  const minLeft = vp.left + pad;
+  const minTop = vp.top + pad;
+  const maxLeft = Math.max(minLeft, vp.left + vp.width - elW - pad);
+  const maxTop = Math.max(minTop, vp.top + vp.height - elH - pad);
+  const left = Math.round(minLeft + (maxLeft - minLeft) * fsHudCustomPos.rx);
+  const top = Math.round(minTop + (maxTop - minTop) * fsHudCustomPos.ry);
+  el.classList.remove('hud-bottom');
+  el.classList.add('hud-custom-pos');
+  el.style.left = `${left}px`;
+  el.style.top = `${top}px`;
+  el.style.right = 'auto';
+  el.style.bottom = 'auto';
 }
 
 function syncFsHudCustomPosition() {
   const hud = document.getElementById('fsHud');
-  if (!hud) return;
+  const pull = document.getElementById('fsHudPull');
+  if (!hud && !pull) return;
   if (!isFloatingHudMode() || !fsHudCustomPos) {
     clearFsHudInlinePosition(hud);
+    clearFsHudInlinePosition(pull);
     syncFsHudDockAvoidance();
     return;
   }
-  hud.classList.remove('hud-bottom');
-  const winW = (typeof window !== 'undefined' && window.innerWidth) ? window.innerWidth : 1280;
-  const winH = (typeof window !== 'undefined' && window.innerHeight) ? window.innerHeight : 800;
-  const rect = hud.getBoundingClientRect ? hud.getBoundingClientRect() : { width: 320, height: 42 };
-  const hudW = Math.max(80, rect.width || 320);
-  const hudH = Math.max(30, rect.height || 42);
-  const pad = 8;
-  const maxLeft = Math.max(pad, winW - hudW - pad);
-  const maxTop = Math.max(pad, winH - hudH - pad);
-  const left = Math.round(pad + (maxLeft - pad) * fsHudCustomPos.rx);
-  const top = Math.round(pad + (maxTop - pad) * fsHudCustomPos.ry);
-  hud.style.left = `${left}px`;
-  hud.style.top = `${top}px`;
-  hud.style.right = 'auto';
-  hud.style.bottom = 'auto';
+  applyNormalizedPosToFloatingEl(hud, 320, 40);
+  applyNormalizedPosToFloatingEl(pull, 28, 22);
 }
 
 function resetFsHudPosition() {
   fsHudCustomPos = null;
   saveFsHudCustomPosition();
   syncFsHudCustomPosition();
-  showToast('已恢复全屏控制栏默认位置', 'info');
+  showToast('已恢复控制栏默认位置', 'info');
+}
+
+function setFsHudElementPositionPx(el, desiredLeft, desiredTop, fallbackW, fallbackH) {
+  if (!el) return;
+  const vp = getFloatingHudViewportRect();
+  const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: fallbackW, height: fallbackH };
+  const elW = Math.max(24, rect.width || fallbackW);
+  const elH = Math.max(20, rect.height || fallbackH);
+  const pad = 8;
+  const minLeft = vp.left + pad;
+  const minTop = vp.top + pad;
+  const maxLeft = Math.max(minLeft, vp.left + vp.width - elW - pad);
+  const maxTop = Math.max(minTop, vp.top + vp.height - elH - pad);
+  const clampedLeft = Math.max(minLeft, Math.min(maxLeft, desiredLeft));
+  const clampedTop = Math.max(minTop, Math.min(maxTop, desiredTop));
+  fsHudCustomPos = {
+    rx: maxLeft > minLeft ? (clampedLeft - minLeft) / (maxLeft - minLeft) : 1,
+    ry: maxTop > minTop ? (clampedTop - minTop) / (maxTop - minTop) : 0,
+  };
+  el.classList.remove('hud-bottom');
+  el.classList.add('hud-custom-pos');
+  el.style.left = `${Math.round(clampedLeft)}px`;
+  el.style.top = `${Math.round(clampedTop)}px`;
+  el.style.right = 'auto';
+  el.style.bottom = 'auto';
 }
 
 function setFsHudPositionPx(desiredLeft, desiredTop) {
   const hud = document.getElementById('fsHud');
-  if (!hud) return;
-  const winW = (typeof window !== 'undefined' && window.innerWidth) ? window.innerWidth : 1280;
-  const winH = (typeof window !== 'undefined' && window.innerHeight) ? window.innerHeight : 800;
-  const rect = hud.getBoundingClientRect ? hud.getBoundingClientRect() : { width: 320, height: 42 };
-  const hudW = Math.max(80, rect.width || 320);
-  const hudH = Math.max(30, rect.height || 42);
-  const pad = 8;
-  const maxLeft = Math.max(pad, winW - hudW - pad);
-  const maxTop = Math.max(pad, winH - hudH - pad);
-  const clampedLeft = Math.max(pad, Math.min(maxLeft, desiredLeft));
-  const clampedTop = Math.max(pad, Math.min(maxTop, desiredTop));
-  fsHudCustomPos = {
-    rx: maxLeft > pad ? (clampedLeft - pad) / (maxLeft - pad) : 1,
-    ry: maxTop > pad ? (clampedTop - pad) / (maxTop - pad) : 0,
-  };
-  hud.style.left = `${Math.round(clampedLeft)}px`;
-  hud.style.top = `${Math.round(clampedTop)}px`;
-  hud.style.right = 'auto';
-  hud.style.bottom = 'auto';
+  setFsHudElementPositionPx(hud, desiredLeft, desiredTop, 320, 40);
+  const pull = document.getElementById('fsHudPull');
+  applyNormalizedPosToFloatingEl(pull, 28, 22);
 }
 
 (function initFsHudHoverAndDrag() {
   loadFsHudCustomPosition();
   const hud = document.getElementById('fsHud');
   const handle = document.getElementById('fsHudDragHandle');
+  const pull = document.getElementById('fsHudPull');
   if (!hud || !hud.addEventListener) return;
 
   hud.addEventListener('pointerenter', () => {
@@ -137,10 +171,12 @@ function setFsHudPositionPx(desiredLeft, desiredTop) {
     return !target.closest('button, input, select, textarea, a');
   };
 
-  const startDrag = (clientX, clientY, pointerId) => {
-    const rect = hud.getBoundingClientRect ? hud.getBoundingClientRect() : { left: 16, top: 14 };
-    hud.classList.remove('hud-bottom');
+  const startDrag = (el, kind, clientX, clientY, pointerId) => {
+    const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 16, top: 14 };
+    el.classList.remove('hud-bottom');
     fsHudDragState = {
+      el,
+      kind,
       pointerId,
       startX: clientX,
       startY: clientY,
@@ -148,11 +184,13 @@ function setFsHudPositionPx(desiredLeft, desiredTop) {
       startTop: rect.top,
       moved: false,
     };
-    hud.classList.add('hud-dragging');
-    hud.classList.remove('idle');
-    if (fsHudTimer) {
-      clearTimeout(fsHudTimer);
-      fsHudTimer = null;
+    el.classList.add('hud-dragging');
+    if (kind === 'hud') {
+      hud.classList.remove('idle');
+      if (fsHudTimer) {
+        clearTimeout(fsHudTimer);
+        fsHudTimer = null;
+      }
     }
   };
 
@@ -160,20 +198,39 @@ function setFsHudPositionPx(desiredLeft, desiredTop) {
     if (!fsHudDragState) return;
     const dx = clientX - fsHudDragState.startX;
     const dy = clientY - fsHudDragState.startY;
-    if (!fsHudDragState.moved && Math.hypot(dx, dy) < 3) return;
+    const threshold = fsHudDragState.kind === 'pull' ? 5 : 3;
+    if (!fsHudDragState.moved && Math.hypot(dx, dy) < threshold) return;
     fsHudDragState.moved = true;
-    setFsHudPositionPx(fsHudDragState.startLeft + dx, fsHudDragState.startTop + dy);
+    if (fsHudDragState.kind === 'pull') {
+      setFsHudElementPositionPx(
+        fsHudDragState.el,
+        fsHudDragState.startLeft + dx,
+        fsHudDragState.startTop + dy,
+        28,
+        22,
+      );
+    } else {
+      setFsHudPositionPx(fsHudDragState.startLeft + dx, fsHudDragState.startTop + dy);
+    }
   };
 
-  const endDrag = () => {
+  let lastPullDragEndAt = 0;
+  const endDrag = (isCancel) => {
     if (!fsHudDragState) return;
-    const moved = fsHudDragState.moved;
+    const state = fsHudDragState;
     fsHudDragState = null;
-    hud.classList.remove('hud-dragging');
-    if (moved) {
+    if (state.el) state.el.classList.remove('hud-dragging');
+    if (state.moved) {
       saveFsHudCustomPosition();
+      syncFsHudCustomPosition();
+      if (state.kind === 'pull') lastPullDragEndAt = Date.now();
+    } else if (!isCancel && state.kind === 'pull') {
+      lastPullDragEndAt = Date.now();
+      wakeFsHud(true);
+      syncFsHudCustomPosition();
+      return;
     }
-    if (isFloatingHudMode() && !fsHudHovered) {
+    if (state.kind === 'hud' && isFloatingHudMode() && !fsHudHovered) {
       wakeFsHud(true);
     }
   };
@@ -183,7 +240,7 @@ function setFsHudPositionPx(desiredLeft, desiredTop) {
     if (!canStartHudDrag(e.target)) return;
     e.preventDefault();
     e.stopPropagation();
-    startDrag(e.clientX, e.clientY, e.pointerId);
+    startDrag(hud, 'hud', e.clientX, e.clientY, e.pointerId);
     if (hud.setPointerCapture && e.pointerId !== undefined) {
       try { hud.setPointerCapture(e.pointerId); } catch (_) {}
     }
@@ -192,6 +249,41 @@ function setFsHudPositionPx(desiredLeft, desiredTop) {
     // Do NOT leave fsHudDragState stuck if browser cancels capture mid-drag;
     // window-level pointermove/pointerup still tracks active drags cleanly.
   });
+
+  if (pull && pull.addEventListener) {
+    pull.addEventListener('pointerdown', (e) => {
+      if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
+      if (!isFloatingHudMode()) return;
+      e.preventDefault();
+      e.stopPropagation();
+      startDrag(pull, 'pull', e.clientX, e.clientY, e.pointerId);
+      if (pull.setPointerCapture && e.pointerId !== undefined) {
+        try { pull.setPointerCapture(e.pointerId); } catch (_) {}
+      }
+    });
+    pull.addEventListener('mousedown', (e) => {
+      e.stopPropagation();
+    });
+    pull.addEventListener('click', (e) => {
+      e.stopPropagation();
+      // Keyboard / synthetic click fallback when pointerdown/up did not already handle tap
+      if (Date.now() - lastPullDragEndAt < 350) return;
+      wakeFsHud(true);
+      syncFsHudCustomPosition();
+    });
+    pull.addEventListener('dblclick', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      resetFsHudPosition();
+    });
+    pull.addEventListener('touchstart', (e) => {
+      if (fsHudDragState || !e.touches || e.touches.length !== 1) return;
+      if (!isFloatingHudMode()) return;
+      e.preventDefault();
+      e.stopPropagation();
+      startDrag(pull, 'pull', e.touches[0].clientX, e.touches[0].clientY, 'touch');
+    }, { passive: false });
+  }
 
   if (typeof window !== 'undefined' && window.addEventListener) {
     window.addEventListener('pointermove', (e) => {
@@ -203,15 +295,16 @@ function setFsHudPositionPx(desiredLeft, desiredTop) {
     window.addEventListener('pointerup', (e) => {
       if (!fsHudDragState) return;
       if (fsHudDragState.pointerId !== undefined && e.pointerId !== undefined && fsHudDragState.pointerId !== e.pointerId) return;
-      if (hud.releasePointerCapture && e.pointerId !== undefined) {
-        try { hud.releasePointerCapture(e.pointerId); } catch (_) {}
+      const dragEl = fsHudDragState.el;
+      if (dragEl && dragEl.releasePointerCapture && e.pointerId !== undefined) {
+        try { dragEl.releasePointerCapture(e.pointerId); } catch (_) {}
       }
-      endDrag();
+      endDrag(false);
     });
     window.addEventListener('pointercancel', (e) => {
       if (!fsHudDragState) return;
       if (fsHudDragState.pointerId !== undefined && e.pointerId !== undefined && fsHudDragState.pointerId !== e.pointerId) return;
-      endDrag();
+      endDrag(true);
     });
     // Fallback for browsers/WebViews where touch events fire without Pointer Events capture
     hud.addEventListener('touchstart', (e) => {
@@ -219,7 +312,7 @@ function setFsHudPositionPx(desiredLeft, desiredTop) {
       if (!canStartHudDrag(e.target)) return;
       e.preventDefault();
       e.stopPropagation();
-      startDrag(e.touches[0].clientX, e.touches[0].clientY, 'touch');
+      startDrag(hud, 'hud', e.touches[0].clientX, e.touches[0].clientY, 'touch');
     }, { passive: false });
     window.addEventListener('touchmove', (e) => {
       if (!fsHudDragState || fsHudDragState.pointerId !== 'touch' || !e.touches || !e.touches.length) return;
@@ -227,13 +320,17 @@ function setFsHudPositionPx(desiredLeft, desiredTop) {
       moveDrag(e.touches[0].clientX, e.touches[0].clientY);
     }, { passive: false });
     window.addEventListener('touchend', () => {
-      if (fsHudDragState && fsHudDragState.pointerId === 'touch') endDrag();
+      if (fsHudDragState && fsHudDragState.pointerId === 'touch') endDrag(false);
     });
     window.addEventListener('touchcancel', () => {
-      if (fsHudDragState && fsHudDragState.pointerId === 'touch') endDrag();
+      if (fsHudDragState && fsHudDragState.pointerId === 'touch') endDrag(true);
     });
-    window.addEventListener('blur', endDrag);
+    window.addEventListener('blur', () => endDrag(true));
     window.addEventListener('resize', syncFsHudCustomPosition);
+    if (window.visualViewport && typeof window.visualViewport.addEventListener === 'function') {
+      window.visualViewport.addEventListener('resize', syncFsHudCustomPosition);
+      window.visualViewport.addEventListener('scroll', syncFsHudCustomPosition);
+    }
   }
 })();
 
@@ -389,6 +486,7 @@ function wakeFsHud(evOrForce) {
   fsHudTimer = setTimeout(() => {
     if (isFloatingHudMode() && !fsHudHovered && !fsHudDragState) {
       hud.classList.add('idle');
+      syncFsHudCustomPosition();
     }
   }, 2500);
 }

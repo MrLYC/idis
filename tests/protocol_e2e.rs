@@ -10162,7 +10162,7 @@ fn ipad_simulated_usb_slow_decode_tuning_and_apply_e2e() {
         .expect("must detect client_decode_slow from real USB high-RTT telemetry");
     assert_eq!(dec_rec["settings_patch"]["hidpi"], 1);
     let rec_edge = dec_rec["settings_patch"]["max_pixel_edge"].as_u64().unwrap();
-    assert!((1600..=1920).contains(&rec_edge), "unexpected decode max_pixel_edge: {rec_edge}");
+    assert!((1600..=2048).contains(&rec_edge), "unexpected decode max_pixel_edge: {rec_edge}");
     let rec_fps = dec_rec["settings_patch"]["fps"].as_u64().unwrap();
     assert!((24..=30).contains(&rec_fps), "unexpected decode fps: {rec_fps}");
     assert_eq!(dec_rec["settings_patch"]["auto_max_in_flight"], true);

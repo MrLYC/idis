@@ -1,5 +1,7 @@
 # idis
 
+[![codecov](https://codecov.io/gh/MrLYC/idis/graph/badge.svg)](https://codecov.io/gh/MrLYC/idis)
+
 [简体中文](README.md) | [English](README.en.md) | [交互式设计方案展示页](https://mrlyc.github.io/idis/)
 
 跨平台**网页副屏**与 **macOS 独立虚拟屏**主机端（支持 macOS / Linux / Windows）。  

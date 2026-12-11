@@ -139,17 +139,185 @@ pub fn infer_mise_tool_from_path(exe_path: &Path) -> Option<String> {
 }
 
 fn decode_mise_install_dir(dir_name: &str) -> String {
-    let lower = dir_name.to_ascii_lowercase();
-    if lower == "github-mrlyc-idis" || lower == "github_mrlyc_idis" {
+    let compact: String = dir_name
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !matches!(c, '-' | '_'))
+        .collect();
+    if compact == "githubmrlycidis" {
         return format!("github:{GITHUB_REPO}");
     }
-    if lower == "ubi-mrlyc-idis" || lower == "ubi_mrlyc_idis" {
+    if compact == "ubimrlycidis" {
         return format!("ubi:{GITHUB_REPO}");
     }
-    if lower == "cargo-idis" || lower == "cargo_idis" {
+    if compact == "aquamrlycidis" {
+        return format!("aqua:{GITHUB_REPO}");
+    }
+    if compact == "cargoidis" {
         return "cargo:idis".to_string();
     }
     dir_name.to_string()
+}
+
+fn is_idis_mise_cache_name(name: &str) -> bool {
+    let compact: String = name
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !matches!(c, '-' | '_' | '.'))
+        .collect();
+    compact == "idis" || compact.contains("mrlycidis") || compact == "cargoidis"
+}
+
+fn resolve_mise_cache_dir(mise_bin: &Path) -> Option<PathBuf> {
+    if let Ok(out) = Command::new(mise_bin).args(["cache", "path"]).output() {
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() {
+                let pb = PathBuf::from(p);
+                if pb.is_dir() {
+                    return Some(pb);
+                }
+            }
+        }
+    }
+    if let Some(env_dir) = std::env::var_os("MISE_CACHE_DIR") {
+        let pb = PathBuf::from(env_dir);
+        if pb.is_dir() {
+            return Some(pb);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        let pb = PathBuf::from(home).join("Library/Caches/mise");
+        if pb.is_dir() {
+            return Some(pb);
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
+            let pb = PathBuf::from(xdg).join("mise");
+            if pb.is_dir() {
+                return Some(pb);
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let pb = PathBuf::from(home).join(".cache/mise");
+            if pb.is_dir() {
+                return Some(pb);
+            }
+        }
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let pb = PathBuf::from(local).join("mise").join("cache");
+        if pb.is_dir() {
+            return Some(pb);
+        }
+    }
+    None
+}
+
+/// Remove only `idis`-specific cache entries inside `cache_dir` (including `mise`'s
+/// separate `github/` HTTP response cache which ignores `MISE_FETCH_REMOTE_VERSIONS_CACHE`
+/// and `mise cache clear <tool>`), leaving every other tool's cache untouched.
+pub fn purge_mise_idis_cache_in_dir(cache_dir: &Path) -> usize {
+    let mut removed = 0usize;
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_idis_mise_cache_name(&name) {
+            let ok = if path.is_dir() {
+                std::fs::remove_dir_all(&path).is_ok()
+            } else {
+                std::fs::remove_file(&path).is_ok()
+            };
+            if ok {
+                removed += 1;
+            }
+            continue;
+        }
+        let low = name.to_ascii_lowercase();
+        if path.is_dir()
+            && matches!(
+                low.as_str(),
+                "github" | "ubi" | "aqua" | "http" | "urls" | "releases"
+            )
+        {
+            if let Ok(sub_entries) = std::fs::read_dir(&path) {
+                for sub in sub_entries.flatten() {
+                    let sp = sub.path();
+                    let sname = sub.file_name().to_string_lossy().into_owned();
+                    if is_idis_mise_cache_name(&sname) {
+                        let ok = if sp.is_dir() {
+                            std::fs::remove_dir_all(&sp).is_ok()
+                        } else {
+                            std::fs::remove_file(&sp).is_ok()
+                        };
+                        if ok {
+                            removed += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    removed
+}
+
+fn purge_mise_idis_cache(mise_bin: &Path) -> usize {
+    resolve_mise_cache_dir(mise_bin)
+        .map(|dir| purge_mise_idis_cache_in_dir(&dir))
+        .unwrap_or(0)
+}
+
+fn apply_mise_fresh_env(cmd: &mut Command) {
+    cmd.env("MISE_FETCH_REMOTE_VERSIONS_CACHE", "0s")
+        .env("MISE_USE_VERSIONS_HOST", "0");
+}
+
+fn resolve_mise_idis_exe(mise_bin: &Path, fallback: &Path) -> PathBuf {
+    Command::new(mise_bin)
+        .args(["which", "idis"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| fallback.to_path_buf())
+}
+
+fn probe_binary_version(exe: &Path) -> Option<String> {
+    Command::new(exe)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| extract_version_from_cli_output(&String::from_utf8_lossy(&o.stdout)))
+}
+
+fn query_latest_github_version() -> Option<String> {
+    let api_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
+    let meta_str = http_get_text(&api_url).ok()?;
+    let meta: serde_json::Value = serde_json::from_str(&meta_str).ok()?;
+    let tag_name = meta.get("tag_name")?.as_str()?;
+    let ver = tag_name.trim().trim_start_matches(['v', 'V']);
+    if ver.is_empty() {
+        None
+    } else {
+        Some(ver.to_string())
+    }
+}
+
+pub fn version_is_newer(candidate: &str, current: &str) -> bool {
+    match (parse_semver(candidate), parse_semver(current)) {
+        (Some(cand), Some(cur)) => cand > cur,
+        _ => candidate.trim() != current.trim(),
+    }
 }
 
 /// Parse `mise ls --json` output to find the exact registered tool spec managing `idis`
@@ -403,14 +571,17 @@ pub fn replace_binary_in_place(target_exe: &Path, new_bin: &Path) -> Result<()> 
     }
 }
 
-fn run_mise_update(info: &MiseManagedInfo, args: &UpdateArgs) -> Result<()> {
+fn run_mise_update(info: &MiseManagedInfo, args: &UpdateArgs, current_exe: &Path) -> Result<()> {
     println!(
         "检测到 idis 由 mise 管理（{}），将通过 mise 执行更新（工具: {}）",
         info.reason, info.tool_spec
     );
+    // Clear mise's per-tool & GitHub HTTP response caches for idis so freshly published
+    // GitHub releases are never masked by stale `cache/github/*.msgpack.z` entries.
+    let _ = purge_mise_idis_cache(&info.mise_bin);
+
     let mut cmd = Command::new(&info.mise_bin);
-    // Bypass mise's remote-version cache so freshly published GitHub releases are seen immediately.
-    cmd.env("MISE_FETCH_REMOTE_VERSIONS_CACHE", "0");
+    apply_mise_fresh_env(&mut cmd);
     if args.check {
         cmd.args(["outdated", "--bump", &info.tool_spec]);
     } else if let Some(ref ver) = args.version {
@@ -428,8 +599,9 @@ fn run_mise_update(info: &MiseManagedInfo, args: &UpdateArgs) -> Result<()> {
     if !status.success() && args.version.is_none() {
         // Fallback for older mise versions that may not accept `--bump`.
         let fallback_sub = if args.check { "outdated" } else { "upgrade" };
-        let fb = Command::new(&info.mise_bin)
-            .env("MISE_FETCH_REMOTE_VERSIONS_CACHE", "0")
+        let mut fb_cmd = Command::new(&info.mise_bin);
+        apply_mise_fresh_env(&mut fb_cmd);
+        let fb = fb_cmd
             .args([fallback_sub, &info.tool_spec])
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
@@ -439,10 +611,45 @@ fn run_mise_update(info: &MiseManagedInfo, args: &UpdateArgs) -> Result<()> {
         if !fb.success() {
             anyhow::bail!("mise 更新失败（退出码 {:?}）", fb.code());
         }
-        return Ok(());
-    }
-    if !status.success() {
+    } else if !status.success() {
         anyhow::bail!("mise 更新失败（退出码 {:?}）", status.code());
+    }
+
+    // Verify whether `mise upgrade --bump` actually advanced the active binary to the latest
+    // GitHub release. If mise reported "All tools are up to date" due to a `v`-prefixed version
+    // pin, missing config entry, `minimum_release_age`, or backend cache quirk, explicitly pin
+    // the latest GitHub release via `mise use -g <tool>@<latest_ver>`.
+    if !args.check && args.version.is_none() {
+        let current_ver = env!("CARGO_PKG_VERSION");
+        let next_exe = resolve_mise_idis_exe(&info.mise_bin, current_exe);
+        let active_ver = probe_binary_version(&next_exe).unwrap_or_else(|| current_ver.to_string());
+        if let Some(latest_ver) = query_latest_github_version() {
+            if version_is_newer(&latest_ver, &active_ver)
+                || (args.force && active_ver == current_ver)
+            {
+                println!(
+                    "mise upgrade 后当前激活版本仍为 v{active_ver}（GitHub 最新版 v{latest_ver}），正在通过 `mise use -g {}@{latest_ver}` 强制更新...",
+                    info.tool_spec
+                );
+                let _ = purge_mise_idis_cache(&info.mise_bin);
+                let mut use_cmd = Command::new(&info.mise_bin);
+                apply_mise_fresh_env(&mut use_cmd);
+                let use_status = use_cmd
+                    .args(["use", "-g", &format!("{}@{latest_ver}", info.tool_spec)])
+                    .stdin(Stdio::inherit())
+                    .stdout(Stdio::inherit())
+                    .stderr(Stdio::inherit())
+                    .status()
+                    .with_context(|| format!("执行 `{}` 失败", info.mise_bin.display()))?;
+                if !use_status.success() {
+                    anyhow::bail!(
+                        "mise use -g {}@{latest_ver} 失败（退出码 {:?}）",
+                        info.tool_spec,
+                        use_status.code()
+                    );
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -590,19 +797,22 @@ pub fn perform_self_update_structured<F: FnMut(&str)>(
 
     if let Some(mise_info) = detect_mise_management_cached() {
         on_stage(&format!(
-            "检测到由 mise 管理（{}），正在执行 mise upgrade --bump...",
+            "检测到由 mise 管理（{}），正在清理 idis 缓存并执行 mise upgrade --bump...",
             mise_info.tool_spec
         ));
-        let mut out = Command::new(&mise_info.mise_bin)
-            .env("MISE_FETCH_REMOTE_VERSIONS_CACHE", "0")
+        let _ = purge_mise_idis_cache(&mise_info.mise_bin);
+        let mut up_cmd = Command::new(&mise_info.mise_bin);
+        apply_mise_fresh_env(&mut up_cmd);
+        let mut out = up_cmd
             .args(["upgrade", "--bump", &mise_info.tool_spec])
             .output()
             .with_context(|| format!("执行 `{}` 失败", mise_info.mise_bin.display()))?;
         if !out.status.success() {
             let err_s = String::from_utf8_lossy(&out.stderr);
             if err_s.contains("unexpected argument '--bump'") || err_s.contains("unknown flag") {
-                out = Command::new(&mise_info.mise_bin)
-                    .env("MISE_FETCH_REMOTE_VERSIONS_CACHE", "0")
+                let mut fb_cmd = Command::new(&mise_info.mise_bin);
+                apply_mise_fresh_env(&mut fb_cmd);
+                out = fb_cmd
                     .args(["upgrade", &mise_info.tool_spec])
                     .output()
                     .with_context(|| format!("执行 `{}` 失败", mise_info.mise_bin.display()))?;
@@ -626,22 +836,45 @@ pub fn perform_self_update_structured<F: FnMut(&str)>(
                 }
             );
         }
-        let next_exe = Command::new(&mise_info.mise_bin)
-            .args(["which", "idis"])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| exe_canon.clone());
-        let probed_ver = Command::new(&next_exe)
-            .arg("--version")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| extract_version_from_cli_output(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or_else(|| current_ver.clone());
+        let mut next_exe = resolve_mise_idis_exe(&mise_info.mise_bin, &exe_canon);
+        let mut probed_ver =
+            probe_binary_version(&next_exe).unwrap_or_else(|| current_ver.clone());
+        if let Some(latest_ver) = query_latest_github_version() {
+            if version_is_newer(&latest_ver, &probed_ver) || (force && probed_ver == current_ver) {
+                on_stage(&format!(
+                    "mise upgrade 未拉取到最新版 v{latest_ver}，正在执行 mise use -g {}@{latest_ver}...",
+                    mise_info.tool_spec
+                ));
+                let _ = purge_mise_idis_cache(&mise_info.mise_bin);
+                let mut use_cmd = Command::new(&mise_info.mise_bin);
+                apply_mise_fresh_env(&mut use_cmd);
+                let use_out = use_cmd
+                    .args(["use", "-g", &format!("{}@{latest_ver}", mise_info.tool_spec)])
+                    .output()
+                    .with_context(|| format!("执行 `{}` 失败", mise_info.mise_bin.display()))?;
+                if !use_out.status.success() {
+                    let stderr = String::from_utf8_lossy(&use_out.stderr);
+                    let stdout = String::from_utf8_lossy(&use_out.stdout);
+                    let detail = if !stderr.trim().is_empty() {
+                        stderr.trim().to_string()
+                    } else {
+                        stdout.trim().to_string()
+                    };
+                    anyhow::bail!(
+                        "mise use -g {}@{latest_ver} 失败（退出码 {:?}）{}",
+                        mise_info.tool_spec,
+                        use_out.status.code(),
+                        if detail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {detail}")
+                        }
+                    );
+                }
+                next_exe = resolve_mise_idis_exe(&mise_info.mise_bin, &exe_canon);
+                probed_ver = probe_binary_version(&next_exe).unwrap_or(latest_ver);
+            }
+        }
         let changed = force || probed_ver != current_ver || next_exe != exe_canon;
         let msg = if changed {
             format!("已通过 mise 更新：v{current_ver} -> v{probed_ver}")
@@ -803,19 +1036,11 @@ pub fn run_update_command(args: UpdateArgs) -> Result<()> {
         if let Some(mise_info) = detect_mise_management(&exe_canon)
             .or_else(|| detect_mise_management(&exe_raw))
         {
-            run_mise_update(&mise_info, &args)?;
+            run_mise_update(&mise_info, &args, &exe_canon)?;
             if !args.check && (args.migrate || args.reload_daemon) {
                 // After `mise upgrade`, resolve the newly installed version's binary path via `mise which idis`
                 // so `daemon migrate` updates the service to the NEW binary path and NEW flag schema!
-                let next_exe = Command::new(&mise_info.mise_bin)
-                    .args(["which", "idis"])
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| exe_canon.clone());
+                let next_exe = resolve_mise_idis_exe(&mise_info.mise_bin, &exe_canon);
                 run_post_update_daemon_action(&next_exe, args.migrate, args.reload_daemon)?;
             }
             return Ok(());
@@ -989,7 +1214,21 @@ mod tests {
         );
         assert_eq!(
             infer_mise_tool_from_path(Path::new(
+                "/Users/demo/.local/share/mise/installs/github-mr-lyc-idis/0.6.0/idis"
+            ))
+            .as_deref(),
+            Some("github:MrLYC/idis")
+        );
+        assert_eq!(
+            infer_mise_tool_from_path(Path::new(
                 "/home/demo/.local/share/mise/installs/ubi-mrlyc-idis/0.5.5/idis"
+            ))
+            .as_deref(),
+            Some("ubi:MrLYC/idis")
+        );
+        assert_eq!(
+            infer_mise_tool_from_path(Path::new(
+                "/home/demo/.local/share/mise/installs/ubi-mr-lyc-idis/0.6.0/idis"
             ))
             .as_deref(),
             Some("ubi:MrLYC/idis")
@@ -1005,6 +1244,57 @@ mod tests {
             infer_mise_tool_from_path(Path::new("/usr/local/bin/idis")),
             None
         );
+    }
+
+    #[test]
+    fn purge_mise_idis_cache_only_removes_idis_entries() {
+        let dir = std::env::temp_dir().join(format!("idis-mise-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("github")).unwrap();
+        std::fs::create_dir_all(dir.join("github-mr-lyc-idis")).unwrap();
+        std::fs::create_dir_all(dir.join("idis")).unwrap();
+        std::fs::create_dir_all(dir.join("redis")).unwrap();
+        std::fs::create_dir_all(dir.join("node")).unwrap();
+
+        let idis_gh_cache = dir
+            .join("github")
+            .join("https-api-github-com-mr-lyc-idis-releases-67143.msgpack.z");
+        let other_gh_cache = dir
+            .join("github")
+            .join("https-api-github-com-jdx-mise-releases-67143.msgpack.z");
+        let idis_remote = dir
+            .join("github-mr-lyc-idis")
+            .join("remote_versions-67143.msgpack.z");
+        let idis_alias = dir.join("idis").join("remote_versions-67143.msgpack.z");
+        let redis_remote = dir.join("redis").join("remote_versions-67143.msgpack.z");
+        let node_remote = dir.join("node").join("remote_versions-67143.msgpack.z");
+
+        for f in [
+            &idis_gh_cache,
+            &other_gh_cache,
+            &idis_remote,
+            &idis_alias,
+            &redis_remote,
+            &node_remote,
+        ] {
+            std::fs::write(f, b"cached").unwrap();
+        }
+
+        let removed = purge_mise_idis_cache_in_dir(&dir);
+        assert_eq!(removed, 3);
+        assert!(!idis_gh_cache.exists());
+        assert!(!dir.join("github-mr-lyc-idis").exists());
+        assert!(!dir.join("idis").exists());
+        // Unrelated tools (including `redis`, which contains substring `dis`) MUST survive.
+        assert!(other_gh_cache.exists());
+        assert!(redis_remote.exists());
+        assert!(node_remote.exists());
+
+        assert!(version_is_newer("0.6.3", "0.6.0"));
+        assert!(!version_is_newer("0.6.3", "0.6.3"));
+        assert!(!version_is_newer("0.6.0", "0.6.3"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

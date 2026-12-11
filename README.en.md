@@ -1,5 +1,7 @@
 # idis
 
+[![codecov](https://codecov.io/gh/MrLYC/idis/graph/badge.svg)](https://codecov.io/gh/MrLYC/idis)
+
 [简体中文](README.md) | [English](README.en.md) | [Interactive Design Showcase](https://mrlyc.github.io/idis/)
 
 Cross-platform **Web Secondary Screen** and **macOS Virtual Display** host for macOS, Linux, and Windows.  

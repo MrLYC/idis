@@ -2019,11 +2019,14 @@ fn compute_tuning_recommendations(
     // 2) Client Hardware Decoder Slowness / Overall Stutter (pixel-throughput bottleneck)
     if let Some(slow_sess) = rt.ipad_sessions.iter().find(|s| {
         let rtt = s.rtt_ms.unwrap_or(0);
+        // Require real RTT buildup or frame drops so static/low-activity ScreenCaptureKit desktops
+        // (naturally lower actual_fps) do not false-positive as a slow client decoder.
         let low_fps_saturated = s.actual_fps > 0.5
             && cfg_fps >= 30
             && s.actual_fps < (cfg_fps as f32) * 0.65
             && s.max_in_flight > 0
-            && s.in_flight >= s.max_in_flight.saturating_sub(1);
+            && s.in_flight >= s.max_in_flight.saturating_sub(1)
+            && (rtt >= 60 || s.dropped_frames >= 5);
         let usb_high_rtt = s.transport == "usb" && rtt >= 100;
         let low_bw_high_rtt = rtt >= 130 && s.actual_bitrate_kbps > 0 && s.actual_bitrate_kbps <= 6500;
         usb_high_rtt || low_bw_high_rtt || low_fps_saturated
@@ -2033,7 +2036,9 @@ fn compute_tuning_recommendations(
         let mut patch = serde_json::Map::new();
 
         let nat_max = slow_sess.native_width.max(slow_sess.native_height);
-        let decode_edge = if rtt >= 180 { 1600 } else { 1920 };
+        // Keep 2048px (1:1 Retina alignment for 2048x1536 iPads) unless decode RTT is severe (>=180ms);
+        // shrinking 2048px -> 1920px saves only ~12% pixels while causing blurry non-integer scaling.
+        let decode_edge = if rtt >= 180 { 1600 } else { 2048 };
         let target_edge = if nat_max > 0 {
             nat_max.min(decode_edge).max(1024) & !1
         } else {
@@ -3204,6 +3209,86 @@ mod tests {
         assert!(
             !r_dec2.recommended_tuning.iter().any(|r| r.category == "client_decode_slow"),
             "client_decode_slow must converge in 1 click after applying its patch"
+        );
+
+        // Case 2b: Moderate RTT (<180ms) on a 2048x1536 iPad already aligned at max_pixel_edge=2048
+        // must NOT nag the user to shrink 2048px -> 1920px (non-integer scaling blur for ~12% pixels);
+        // and static low-RTT desktop with zero drops must NOT false-positive as client_decode_slow.
+        let rt_2048_aligned = RuntimeDiagnosticInput {
+            version: "0.6.4".into(),
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            screen_recording_required: true,
+            screen_recording_granted: true,
+            active_ipad_sessions: 1,
+            cfg_fps: 30,
+            cfg_bitrate_mbps: 12,
+            cfg_hidpi: 1,
+            cfg_max_pixel_edge: 2048,
+            cfg_adaptive_quality: true,
+            cfg_auto_max_in_flight: true,
+            cfg_max_in_flight: 4,
+            ipad_sessions: vec![SessionTelemetryInput {
+                transport: "usb".into(),
+                native_width: 2048,
+                native_height: 1536,
+                logical_width: 1024,
+                logical_height: 768,
+                coded_width: 2048,
+                coded_height: 1536,
+                hidpi: 1,
+                frames_sent: 200,
+                dropped_frames: 0,
+                actual_fps: 28.0,
+                actual_bitrate_kbps: 6000,
+                in_flight: 2,
+                max_in_flight: 4,
+                auto_max_in_flight: true,
+                abr_tier: 0,
+                rtt_ms: Some(120),
+            }],
+            ..Default::default()
+        };
+        let r_2048 = analyze_at(now, DiagnosticSymptom::LagStutter, &rt_2048_aligned, &[], &[]);
+        assert!(
+            !r_2048
+                .recommended_tuning
+                .iter()
+                .any(|r| r.settings_patch.get("max_pixel_edge").is_some()),
+            "must not recommend shrinking 2048px -> 1920px when already 1:1 aligned and RTT < 180ms"
+        );
+        let rt_static_desktop = RuntimeDiagnosticInput {
+            cfg_fps: 60,
+            cfg_max_pixel_edge: 2048,
+            cfg_auto_max_in_flight: true,
+            ipad_sessions: vec![SessionTelemetryInput {
+                transport: "wifi".into(),
+                native_width: 2048,
+                native_height: 1536,
+                logical_width: 1024,
+                logical_height: 768,
+                coded_width: 2048,
+                coded_height: 1536,
+                hidpi: 2,
+                frames_sent: 100,
+                dropped_frames: 0,
+                actual_fps: 10.0,
+                actual_bitrate_kbps: 2000,
+                in_flight: 3,
+                max_in_flight: 4,
+                auto_max_in_flight: true,
+                abr_tier: 0,
+                rtt_ms: Some(25),
+            }],
+            ..rt_2048_aligned
+        };
+        let r_static = analyze_at(now, DiagnosticSymptom::Auto, &rt_static_desktop, &[], &[]);
+        assert!(
+            !r_static
+                .recommended_tuning
+                .iter()
+                .any(|r| r.category == "client_decode_slow"),
+            "static low-RTT desktop with zero drops must not trigger client_decode_slow"
         );
 
         // Case 3: Wi-Fi network congestion (ABR T2 + 15% drop ratio + ABR disabled)

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'preact/hooks';
-import { apiPost } from '../api';
+import { api, apiPost } from '../api';
 import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
 import type {
@@ -274,6 +274,24 @@ export function DiagnosticsCard({ state, autoRunTrigger = 0, onSettingsApplied }
         : { cls: 'badge ok', text: '运行正常' }
     : null;
 
+  const downloadDebugBundle = async () => {
+    const r = await api('/api/admin/debug/bundle');
+    if (!r.ok) {
+      showToast(r.data?.error || '导出诊断包失败', 'err');
+      return;
+    }
+    const blob = new Blob([JSON.stringify(r.data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `idis-debug-bundle-${Math.floor(Date.now() / 1000)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    showToast('已导出原始诊断包 JSON', 'ok');
+  };
+
   return (
     <div class="card" id="diagnosticsCard">
       <h2>
@@ -281,15 +299,26 @@ export function DiagnosticsCard({ state, autoRunTrigger = 0, onSettingsApplied }
           <span>故障自检与因果图谱</span>
           {overallBadge && <span id="diagOverallBadge" class={overallBadge.cls}>{overallBadge.text}</span>}
         </span>
-        <button
-          type="button"
-          id="btnRunDiagnostics"
-          class="primary"
-          disabled={loading}
-          onClick={() => void runAnalysis(symptom)}
-        >
-          {loading ? '分析中…' : (report ? '重新分析' : '立即分析')}
-        </button>
+        <span class="row" style={{ gap: '6px' }}>
+          <button
+            type="button"
+            id="btnDownloadDebugBundle"
+            style={{ padding: '5px 10px', fontSize: '12px' }}
+            onClick={() => void downloadDebugBundle()}
+          >
+            导出原始诊断 JSON
+          </button>
+          <button
+            type="button"
+            id="btnRunDiagnostics"
+            class="primary"
+            style={{ padding: '5px 12px', fontSize: '12px' }}
+            disabled={loading}
+            onClick={() => void runAnalysis(symptom)}
+          >
+            {loading ? '分析中…' : (report ? '重新分析' : '立即分析')}
+          </button>
+        </span>
       </h2>
 
       <div class="sku-form">

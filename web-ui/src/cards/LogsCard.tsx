@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { apiPost } from '../api';
 import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
 import type { AdminState, LogEntry } from '../types';
@@ -6,6 +7,7 @@ import { copyText, formatLocalDateTime } from '../utils/format';
 
 interface LogsCardProps {
   state: AdminState;
+  onRefresh: () => Promise<void>;
 }
 
 type LogLevelFilter = 'ALL' | 'ERROR' | 'WARN' | 'INFO' | 'DEBUG';
@@ -44,11 +46,12 @@ function normalizeLog(entry: LogEntry | string, idx: number): NormalizedLog {
   };
 }
 
-export function LogsCard({ state }: LogsCardProps) {
+export function LogsCard({ state, onRefresh }: LogsCardProps) {
   const showToast = useToast();
   const [levelFilter, setLevelFilter] = useState<LogLevelFilter>('ALL');
   const [keyword, setKeyword] = useState('');
   const [autoScroll, setAutoScroll] = useState(true);
+  const [togglingDebug, setTogglingDebug] = useState(false);
   const logBoxRef = useRef<HTMLDivElement>(null);
 
   const rawLogs = state.logs || [];
@@ -94,6 +97,23 @@ export function LogsCard({ state }: LogsCardProps) {
 
   const debugOn = !!(state.host.debug_logging_enabled ?? state.host.debug_enabled);
 
+  const toggleDebug = async () => {
+    if (togglingDebug) return;
+    setTogglingDebug(true);
+    try {
+      const next = !debugOn;
+      const r = await apiPost('/api/admin/debug', { enabled: next });
+      if (!r.ok) {
+        showToast(r.data?.error || '切换调试日志失败', 'err');
+        return;
+      }
+      showToast(next ? '已开启运行时 DEBUG 调试日志' : '已关闭运行时 DEBUG 调试日志', 'ok');
+      await onRefresh();
+    } finally {
+      setTogglingDebug(false);
+    }
+  };
+
   return (
     <div class="card" id="logsCard">
       <h2>
@@ -104,9 +124,18 @@ export function LogsCard({ state }: LogsCardProps) {
               ? `${normalized.length}`
               : `${filtered.length} / ${normalized.length}`}
           </span>
-          {debugOn && <span class="badge warn">DEBUG 已开启</span>}
         </span>
         <span class="row" style={{ gap: '6px' }}>
+          <button
+            type="button"
+            id="btnToggleDebug"
+            class={`switch-btn ${debugOn ? 'warn' : ''}`}
+            disabled={togglingDebug}
+            onClick={() => void toggleDebug()}
+          >
+            <span class="switch-dot" />
+            调试日志：{debugOn ? '开' : '关'}
+          </button>
           <label
             style={{
               display: 'inline-flex',

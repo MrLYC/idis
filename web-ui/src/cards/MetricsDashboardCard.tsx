@@ -3,6 +3,7 @@ import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
 import type { AdminState } from '../types';
 import { copyText, fmtUptime } from '../utils/format';
+import { SystemLifecyclePanel } from './HostStatusCard';
 import {
   computeCounterRates,
   computeHistogramStats,
@@ -18,6 +19,7 @@ import {
 interface MetricsDashboardCardProps {
   state: AdminState;
   active: boolean;
+  onRefresh: () => Promise<void>;
 }
 
 interface ScrapeSnapshot {
@@ -139,7 +141,7 @@ function HistogramMiniBar({ stats, unit }: { stats: HistogramStats; unit: string
   );
 }
 
-export function MetricsDashboardCard({ state, active }: MetricsDashboardCardProps) {
+export function MetricsDashboardCard({ state, active, onRefresh }: MetricsDashboardCardProps) {
   const showToast = useToast();
   const [pollMs, setPollMs] = useState<string>('2000');
   const [snapshot, setSnapshot] = useState<ScrapeSnapshot | null>(null);
@@ -381,7 +383,7 @@ export function MetricsDashboardCard({ state, active }: MetricsDashboardCardProp
     <div class="card" id="metricsDashboardCard">
       <h2>
         <span class="row" style={{ gap: '8px' }}>
-          <span>实时指标仪表盘</span>
+          <span>系统概览与实时仪表盘</span>
           <span
             id="metricsLiveBadge"
             class={`badge ${errMsg ? 'err' : paused ? 'warn' : snapshot ? 'ok' : 'info'}`}
@@ -413,6 +415,9 @@ export function MetricsDashboardCard({ state, active }: MetricsDashboardCardProp
           </button>
         </span>
       </h2>
+
+      {/* Integrated Host Identity, Version Upgrade & Daemon Service Controls */}
+      <SystemLifecyclePanel state={state} onRefresh={onRefresh} />
 
       {errMsg && <div class="msg err" id="metricsErrMsg">{errMsg}</div>}
 

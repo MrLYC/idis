@@ -3,13 +3,10 @@ import { api, apiPost } from '../api';
 import { ConfirmButton } from '../components/ConfirmButton';
 import { useToast } from '../components/Toast';
 import type { AdminState, SystemOpStatus } from '../types';
-import { fmtUptime } from '../utils/format';
 
-interface HostStatusCardProps {
+interface SystemLifecyclePanelProps {
   state: AdminState;
-  showLogout?: boolean;
   onRefresh: () => Promise<void>;
-  onLoggedOut?: () => void;
 }
 
 function daemonManagerLabel(mgr: string): string {
@@ -19,11 +16,14 @@ function daemonManagerLabel(mgr: string): string {
   return mgr || '后台服务';
 }
 
-export function HostStatusCard({ state, onRefresh }: HostStatusCardProps) {
+/**
+ * Compact host identity + version upgrade & daemon lifecycle panel embedded inside
+ * MetricsDashboardCard on the System Status tab.
+ */
+export function SystemLifecyclePanel({ state, onRefresh }: SystemLifecyclePanelProps) {
   const showToast = useToast();
   const h = state.host;
   const s = state.settings;
-  const debugOn = !!(h.debug_logging_enabled ?? h.debug_enabled);
 
   const [sysStatus, setSysStatus] = useState<SystemOpStatus | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -92,7 +92,6 @@ export function HostStatusCard({ state, onRefresh }: HostStatusCardProps) {
                 text: next.message || '正在重启守护进程，等待服务重新上线...',
                 kind: 'warn',
               });
-              // Safety cap: if restart never disconnects within 30s (e.g. mock or slow launchctl), stop spinning.
               if (elapsed > 30_000) {
                 stopPolling();
                 setWaitingReconnect(false);
@@ -116,7 +115,6 @@ export function HostStatusCard({ state, onRefresh }: HostStatusCardProps) {
               await onRefresh();
               return;
             }
-            // Service came back up cleanly as a fresh process (`op_state === 'idle'`).
             if (
               sawOfflineRef.current ||
               next.current_version !== prevVersionRef.current ||
@@ -133,7 +131,6 @@ export function HostStatusCard({ state, onRefresh }: HostStatusCardProps) {
               await onRefresh();
             }
           } catch {
-            // Expected while the daemon stops and boots back up.
             sawOfflineRef.current = true;
             setWaitingReconnect(true);
             setLocalBanner({ text: '守护进程正在重启，等待服务重新上线...', kind: 'warn' });
@@ -240,37 +237,6 @@ export function HostStatusCard({ state, onRefresh }: HostStatusCardProps) {
     }
   };
 
-  const toggleDebug = async () => {
-    const next = !debugOn;
-    const r = await apiPost('/api/admin/debug', { enabled: next });
-    if (!r.ok) {
-      showToast(r.data?.error || '切换调试日志失败', 'err');
-      return;
-    }
-    showToast(next ? '已开启运行时 DEBUG 调试日志' : '已关闭运行时 DEBUG 调试日志', 'ok');
-    await onRefresh();
-  };
-
-  const downloadDebugBundle = async () => {
-    const r = await api('/api/admin/debug/bundle');
-    if (!r.ok) {
-      showToast(r.data?.error || '导出诊断包失败', 'err');
-      return;
-    }
-    const blob = new Blob([JSON.stringify(r.data, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `idis-debug-bundle-${Math.floor(Date.now() / 1000)}.json`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-    showToast('已导出诊断包 JSON', 'ok');
-  };
-
-  const authSessions = (state.sessions || []).filter((x) => x.authorized).length;
-  const onlineViewers = (state.web_viewers || []).length;
   const modeLabel = s.ipad_screen_mode === 'main'
     ? (s.ipad_mirror_screen && s.ipad_mirror_screen !== 'main' ? '镜像指定屏幕' : '镜像主屏')
     : '独立扩展屏';
@@ -290,147 +256,88 @@ export function HostStatusCard({ state, onRefresh }: HostStatusCardProps) {
   const bannerKind = localBanner.kind || (sysStatus?.op_state === 'error' ? 'err' : sysStatus?.op_state === 'done' ? 'ok' : '');
 
   return (
-    <div class="card" id="hostStatusCard">
-      <h2>
-        <span>系统信息与诊断</span>
-        <div class="row">
+    <div class="sub-panel" id="systemLifecycleBox" style={{ marginTop: 0, marginBottom: '12px' }}>
+      <div class="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+        <div class="row" style={{ gap: '6px', flexWrap: 'wrap' }}>
+          <strong style={{ fontSize: '13px' }}>
+            v{h.version} · {h.os}/{h.arch}
+          </strong>
+          {h.host_name && (
+            <span style={{ color: 'var(--muted)', fontSize: '12px' }}>{h.host_name}</span>
+          )}
+          <span class="badge info">{transports} · {modeLabel}</span>
+          {sysStatus && (
+            <span class={`badge ${sysStatus.mise_managed ? 'info' : ''}`}>
+              {sysStatus.mise_managed
+                ? `mise 管理${sysStatus.mise_tool ? ` (${sysStatus.mise_tool})` : ''}`
+                : '单文件运行'}
+            </span>
+          )}
+          {sysStatus && (
+            <span class={`badge ${daemonInstalled ? 'ok' : ''}`}>
+              {daemonInstalled
+                ? `后台服务 · ${daemonManagerLabel(sysStatus.daemon_manager)}`
+                : '未注册后台服务'}
+            </span>
+          )}
+          {updateAvail && (
+            <span class="badge warn">发现新版本 v{sysStatus?.latest_version}</span>
+          )}
+          {sysStatus && !updateAvail && sysStatus.latest_version && (
+            <span class="badge ok">已是最新 v{sysStatus.current_version}</span>
+          )}
+        </div>
+        <div class="row" style={{ gap: '6px', flexWrap: 'wrap' }}>
           <button
             type="button"
-            id="btnToggleDebug"
-            class={`switch-btn ${debugOn ? 'warn' : ''}`}
-            onClick={() => void toggleDebug()}
+            id="btnCheckUpdate"
+            style={{ padding: '4px 10px', fontSize: '12px' }}
+            disabled={opBusy}
+            onClick={() => void checkForUpdates()}
           >
-            <span class="switch-dot" />
-            调试日志：{debugOn ? '开' : '关'}
+            {checkingUpdate ? '检查中...' : '检查更新'}
           </button>
-          <button type="button" onClick={() => void downloadDebugBundle()}>导出原始诊断 JSON</button>
-        </div>
-      </h2>
-      <div class="grid" id="hostStats">
-        <div class="stat">
-          <div class="label">版本 / 平台</div>
-          <div class="val">
-            v{h.version} · {h.os}/{h.arch}
-            {h.host_name && <div style={{ color: 'var(--muted)', fontSize: '12px', fontWeight: 400 }}>{h.host_name}</div>}
-          </div>
-        </div>
-        <div class="stat">
-          <div class="label">接入通道 / iPad 模式</div>
-          <div class="val">
-            {transports} · {modeLabel}
-            <div style={{ color: 'var(--muted)', fontSize: '12px', fontWeight: 400 }}>
-              {s.low_power ? '省电模式运行中' : '正常运行'}
-            </div>
-          </div>
-        </div>
-        <div class="stat">
-          <div class="label">实时连接</div>
-          <div class="val">
-            iPad {authSessions} 台 · 网页 {onlineViewers} 位
-            <div style={{ color: 'var(--muted)', fontSize: '12px', fontWeight: 400 }}>
-              远程控屏：{s.allow_input ? '已开启' : '仅观看'}
-            </div>
-          </div>
-        </div>
-        <div class="stat">
-          <div class="label">已运行时长</div>
-          <div class="val">
-            {fmtUptime(h.uptime_secs)}
-            <div style={{ color: 'var(--muted)', fontSize: '12px', fontWeight: 400 }}>
-              轮询间隔 {state.polling?.admin_poll_ms || 2000}ms
-            </div>
-          </div>
+          <ConfirmButton
+            id="btnRunUpdate"
+            label={
+              sysStatus?.op_state === 'updating'
+                ? '升级中...'
+                : updateAvail
+                  ? `一键升级至 v${sysStatus?.latest_version}`
+                  : '升级版本'
+            }
+            confirmLabel={daemonInstalled ? '确认升级并重启服务？' : '确认立即升级？'}
+            className={updateAvail ? 'primary' : ''}
+            style={{ padding: '4px 10px', fontSize: '12px' }}
+            disabled={opBusy}
+            title={
+              sysStatus?.mise_managed
+                ? '通过 mise 升级 idis；如已注册守护进程将自动迁移并重启'
+                : '下载 GitHub Release 并校验 SHA-256 原地替换；如已注册守护进程将自动迁移并重启'
+            }
+            onConfirm={runSelfUpdate}
+          />
+          <ConfirmButton
+            id="btnRestartDaemon"
+            label={waitingReconnect || sysStatus?.op_state === 'restarting' ? '重启中...' : '重启守护进程'}
+            confirmLabel="确认重启守护进程？"
+            className="warn"
+            style={{ padding: '4px 10px', fontSize: '12px' }}
+            disabled={opBusy || !daemonInstalled}
+            title={
+              daemonInstalled
+                ? `重载并重启后台守护进程（${sysStatus?.daemon_label || 'idis'}）`
+                : '未检测到已注册的后台守护进程，请先在终端运行 `idis daemon install` 注册'
+            }
+            onConfirm={restartDaemon}
+          />
         </div>
       </div>
-
-      <div
-        id="systemLifecycleBox"
-        style={{
-          marginTop: '12px',
-          paddingTop: '12px',
-          borderTop: '1px solid var(--border)',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '8px',
-        }}
-      >
-        <div class="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
-          <div class="row" style={{ gap: '6px', flexWrap: 'wrap' }}>
-            <strong style={{ fontSize: '13px' }}>版本升级与后台服务</strong>
-            {sysStatus && (
-              <span class={`badge ${sysStatus.mise_managed ? 'info' : ''}`}>
-                {sysStatus.mise_managed
-                  ? `mise 管理${sysStatus.mise_tool ? ` (${sysStatus.mise_tool})` : ''}`
-                  : '单文件运行'}
-              </span>
-            )}
-            {sysStatus && (
-              <span class={`badge ${daemonInstalled ? 'ok' : ''}`}>
-                {daemonInstalled
-                  ? `后台服务已注册 · ${daemonManagerLabel(sysStatus.daemon_manager)}`
-                  : '未注册后台服务'}
-              </span>
-            )}
-            {updateAvail && (
-              <span class="badge warn">发现新版本 v{sysStatus?.latest_version}</span>
-            )}
-            {sysStatus && !updateAvail && sysStatus.latest_version && (
-              <span class="badge ok">已是最新 v{sysStatus.current_version}</span>
-            )}
-          </div>
-          <div class="row" style={{ gap: '6px', flexWrap: 'wrap' }}>
-            <button
-              type="button"
-              id="btnCheckUpdate"
-              disabled={opBusy}
-              onClick={() => void checkForUpdates()}
-            >
-              {checkingUpdate ? '检查中...' : '检查更新'}
-            </button>
-            <ConfirmButton
-              id="btnRunUpdate"
-              label={
-                sysStatus?.op_state === 'updating'
-                  ? '升级中...'
-                  : updateAvail
-                    ? `一键升级至 v${sysStatus?.latest_version}`
-                    : '升级版本'
-              }
-              confirmLabel={daemonInstalled ? '确认升级并重启服务？' : '确认立即升级？'}
-              className={updateAvail ? 'primary' : ''}
-              disabled={opBusy}
-              title={
-                sysStatus?.mise_managed
-                  ? '通过 mise 升级 idis；如已注册守护进程将自动迁移并重启'
-                  : '下载 GitHub Release 并校验 SHA-256 原地替换；如已注册守护进程将自动迁移并重启'
-              }
-              onConfirm={runSelfUpdate}
-            />
-            <ConfirmButton
-              id="btnRestartDaemon"
-              label={waitingReconnect || sysStatus?.op_state === 'restarting' ? '重启中...' : '重启守护进程'}
-              confirmLabel="确认重启守护进程？"
-              className="warn"
-              disabled={opBusy || !daemonInstalled}
-              title={
-                daemonInstalled
-                  ? `重载并重启后台守护进程（${sysStatus?.daemon_label || 'idis'}）`
-                  : '未检测到已注册的后台守护进程，请先在终端运行 `idis daemon install` 注册'
-              }
-              onConfirm={restartDaemon}
-            />
-          </div>
+      {bannerText && (
+        <div id="systemOpMsg" class={`msg ${bannerKind}`} style={{ marginTop: '6px' }}>
+          {bannerText}
         </div>
-        {bannerText && (
-          <div
-            id="systemOpMsg"
-            class={`msg ${bannerKind}`}
-            style={{ marginTop: 0 }}
-          >
-            {bannerText}
-          </div>
-        )}
-      </div>
+      )}
     </div>
   );
 }

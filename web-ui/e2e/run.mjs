@@ -97,7 +97,7 @@ async function main() {
       allTabText += '\n' + (await page.locator('body').innerText());
     }
     assert.ok(allTabText.includes('系统状态'), 'must include 系统状态 tab');
-    assert.ok(allTabText.includes('实时指标仪表盘'), 'status tab must render 实时指标仪表盘');
+    assert.ok(allTabText.includes('系统概览与实时仪表盘'), 'status tab must render 系统概览与实时仪表盘');
     assert.ok(allTabText.includes('网页副屏'), 'must use 网页副屏 copy');
     assert.ok(allTabText.includes('全局配置'), 'must use 全局配置 copy');
     assert.ok(allTabText.includes('持续截屏'), 'must use 持续截屏 copy');
@@ -987,9 +987,12 @@ async function main() {
 
     console.log('PASS [E2E 11/12]: Fault-injection self-check loop + TLS badge + AutoScreenshot threshold');
 
-    // 12. System lifecycle UI: Check update, two-step ConfirmButton upgrade & daemon restart
-    await switchTab(page, 'system');
-    await page.locator('#systemLifecycleBox').waitFor({ state: 'visible', timeout: 3000 });
+    // 12. System lifecycle UI (now integrated into 系统状态 tab): Check update, two-step upgrade,
+    //     daemon restart, diagnostic JSON export inside DiagnosticsCard & debug toggle inside LogsCard
+    await switchTab(page, 'status');
+    await page.locator('#metricsDashboardCard #systemLifecycleBox').waitFor({ state: 'visible', timeout: 3000 });
+    await page.locator('#diagnosticsCard #btnDownloadDebugBundle').waitFor({ state: 'visible', timeout: 3000 });
+    await page.locator('#logsCard #btnToggleDebug').waitFor({ state: 'visible', timeout: 3000 });
     srv.requests.length = 0;
     await page.locator('#btnCheckUpdate').click();
     await page.waitForFunction(() => {

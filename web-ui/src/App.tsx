@@ -7,7 +7,6 @@ import { CliYamlLogsCards } from './cards/CliYamlLogsCards';
 import { DiagnosticsCard } from './cards/DiagnosticsCard';
 import { EdgeGesturesCard } from './cards/EdgeGesturesCard';
 import { GlobalConfigCard } from './cards/GlobalConfigCard';
-import { HostStatusCard } from './cards/HostStatusCard';
 import { IpadScreenCard } from './cards/IpadScreenCard';
 import { LoginCard } from './cards/LoginCard';
 import { LogsCard } from './cards/LogsCard';
@@ -441,9 +440,9 @@ function AdminAppInner() {
               <EdgeGesturesCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
             </div>
 
-            {/* Tab 4: System Status (Real-time Metrics Dashboard + Self-Check Diagnostics + Live Logs) */}
+            {/* Tab 4: System Status (Host Overview & Lifecycle + Live Metrics + Self-Check + Live Logs) */}
             <div role="tabpanel" id="panel-status" hidden={activeTab !== 'status'}>
-              <MetricsDashboardCard state={state} active={activeTab === 'status'} />
+              <MetricsDashboardCard state={state} active={activeTab === 'status'} onRefresh={refreshAdmin} />
               <DiagnosticsCard
                 state={state}
                 autoRunTrigger={diagRunTrigger}
@@ -452,19 +451,13 @@ function AdminAppInner() {
                   bumpSyncGen();
                 }}
               />
-              <LogsCard state={state} />
+              <LogsCard state={state} onRefresh={refreshAdmin} />
             </div>
 
-            {/* Tab 5: Global Config, Security & Host Service */}
+            {/* Tab 5: Global Config & Trust Policy */}
             <div role="tabpanel" id="panel-system" hidden={activeTab !== 'system'}>
               <GlobalConfigCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
               <TrustedDevicesCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
-              <HostStatusCard
-                state={state}
-                showLogout={!!auth.admin_auth_required}
-                onRefresh={refreshAdmin}
-                onLoggedOut={handleLoggedOut}
-              />
               <CliYamlLogsCards
                 state={state}
                 configCardOpen={configCardOpen}

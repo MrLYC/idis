@@ -623,6 +623,10 @@ pub trait DisplayBackend: Send + Sync {
     /// Immediately restore any hidden Sidecar-style cursor (e.g. on iPad disconnect or shutdown).
     fn restore_sidecar_cursor(&self) {}
 
+    /// Re-assert Sidecar-style cursor hiding & schedule post-animation guards right after an iPad
+    /// edge-gesture hotkey (such as macOS Spaces `Ctrl+Left/Right`) finishes injecting.
+    fn finish_sidecar_hotkey(&self) {}
+
     /// Trigger Windows Secure Attention Sequence (`Ctrl+Alt+Del`) to wake/unlock the lock screen.
     fn send_secure_attention_sequence(&self) -> Result<()> {
         anyhow::bail!("当前平台或运行模式不支持发送 Ctrl+Alt+Del (SAS)")

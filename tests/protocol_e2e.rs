@@ -66,6 +66,7 @@ fn test_config() -> AppConfig {
         max_web_viewers: 0,
         idle_exit_secs: 300,
         port_idle_close_secs: 300,
+        wifi_send_timeout_secs: 8,
         trust_ttl_hours: 72,
         trust_cleanup_mins: 120,
         admin_cookie_ttl_hours: 720,
@@ -11871,6 +11872,10 @@ fn sidecar_touch_admin_api_ipad_vs_web_routing_and_restore_e2e() {
         moved_sidecar.contains(&true),
         "expected edge-gesture Hotkey move_cursor_to_display with sidecar_touch=true, got {moved_sidecar:?}"
     );
+    assert!(
+        backend.finish_sidecar_hotkey_calls.load(Ordering::Acquire) >= 1,
+        "edge-gesture Hotkey with sidecar_touch=true must invoke backend.finish_sidecar_hotkey() for post-Spaces hide guard"
+    );
 
     // 5) Web remote control input MUST NEVER set sidecar_touch=true
     let viewer = reg
@@ -11944,6 +11949,200 @@ fn sidecar_touch_admin_api_ipad_vs_web_routing_and_restore_e2e() {
     stop.store(true, Ordering::SeqCst);
     reg.close_all();
     wifi_srv.stop();
+    web.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wifi_send_timeout_global_config_and_diagnostics_closed_loop_e2e() {
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+
+    fn http_call_full(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, Vec<String>, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let b = body.unwrap_or("");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nConnection: close\r\n"
+        );
+        if let Some(c) = cookie {
+            req.push_str(&format!("Cookie: {c}\r\n"));
+        }
+        if !b.is_empty() {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(b);
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let set_cookies = head
+            .lines()
+            .filter_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.eq_ignore_ascii_case("set-cookie") {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        (code, set_cookies, resp_body.to_string())
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "idis-wifi-send-timeout-e2e-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let cfg_path = dir.join("idis.yaml");
+    let mut cfg = test_config();
+    cfg.config_file = Some(cfg_path.to_string_lossy().into_owned());
+    cfg.trusted_devices_file = Some(cfg_path.to_string_lossy().into_owned());
+
+    let backend = Arc::new(MockBackend::new());
+    let reg = Arc::new(SessionRegistry::new(cfg.clone(), backend));
+    let logs = LogBuffer::new();
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("adm-timeout-42".to_string()),
+        None,
+        reg.clone(),
+        logs.clone(),
+        stop.clone(),
+    )
+    .expect("start admin web server");
+    let admin_addr = web.addr;
+
+    let (cl, login_hdrs, login_body) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        Some(r#"{"token":"adm-timeout-42"}"#),
+    );
+    assert_eq!(cl, 200, "admin login failed: {login_body}");
+    let admin_cookie = login_hdrs
+        .iter()
+        .find_map(|c| c.split(';').next().filter(|kv| kv.starts_with("idis_admin=")))
+        .expect("idis_admin cookie")
+        .to_string();
+
+    // 1) Initial default wifi_send_timeout_secs == 8 exposed in /api/admin/state
+    let (cs, _, st_body) =
+        http_call_full(admin_addr, "GET", "/api/admin/state", Some(&admin_cookie), None);
+    assert_eq!(cs, 200);
+    let st_json: serde_json::Value = serde_json::from_str(&st_body).unwrap();
+    assert_eq!(st_json["settings"]["wifi_send_timeout_secs"], 8);
+    assert_eq!(reg.wifi_send_timeout_secs(), 8);
+
+    // 2) Record a real IDIS-3107 Wi-Fi write-timeout disconnect log -> self-check must diagnose
+    //    wifi_transport and recommend bumping wifi_send_timeout_secs -> 12
+    logs.push(
+        "WARN".to_string(),
+        "idis::events".to_string(),
+        "[IDIS-3107] [<redacted>] Wi-Fi video send failed after 65321 frames: write timeout (SO_SNDTIMEO=8s, elapsed=8004ms): Resource temporarily unavailable (os error 35)".to_string(),
+    );
+
+    let (cd1, _, diag1_body) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/diagnostics/analyze",
+        Some(&admin_cookie),
+        Some(r#"{"symptom":"auto"}"#),
+    );
+    assert_eq!(cd1, 200, "diagnostics analyze failed: {diag1_body}");
+    let diag1: serde_json::Value = serde_json::from_str(&diag1_body).unwrap();
+    let wifi_node = diag1["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == "wifi_transport")
+        .expect("wifi_transport node in diagnostics");
+    assert!(
+        matches!(wifi_node["status"].as_str(), Some("warn" | "error")),
+        "expected wifi_transport warn/error, got: {wifi_node}"
+    );
+    let rec = diag1["recommended_tuning"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["category"] == "wifi_send_timeout")
+        .expect("expected wifi_send_timeout tuning recommendation in /api/admin/diagnostics/analyze");
+    assert_eq!(rec["settings_patch"]["wifi_send_timeout_secs"], 12);
+
+    // 3) Apply 1-click tuning patch via POST /api/admin/settings -> live atomic + YAML + metrics updated
+    let (cp, _, patch_body) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(r#"{"wifi_send_timeout_secs":12,"tuning_action":"apply","tuning_category":"wifi_send_timeout"}"#),
+    );
+    assert_eq!(cp, 200, "apply wifi_send_timeout_secs failed: {patch_body}");
+    let patch_json: serde_json::Value = serde_json::from_str(&patch_body).unwrap();
+    assert_eq!(patch_json["wifi_send_timeout_secs"], 12);
+    assert_eq!(reg.wifi_send_timeout_secs(), 12);
+    let yaml_text = std::fs::read_to_string(&cfg_path).expect("read persisted yaml");
+    assert!(
+        yaml_text.contains("wifi_send_timeout_secs: 12"),
+        "expected wifi_send_timeout_secs: 12 in YAML:\n{yaml_text}"
+    );
+
+    // 4) Re-analyze -> 1-click convergence (wifi_send_timeout recommendation is gone)
+    let (cd2, _, diag2_body) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/diagnostics/analyze",
+        Some(&admin_cookie),
+        Some(r#"{"symptom":"auto"}"#),
+    );
+    assert_eq!(cd2, 200);
+    let diag2: serde_json::Value = serde_json::from_str(&diag2_body).unwrap();
+    assert!(
+        !diag2["recommended_tuning"]
+            .as_array()
+            .map(|a| a.as_slice())
+            .unwrap_or(&[])
+            .iter()
+            .any(|r| r["category"] == "wifi_send_timeout"),
+        "expected wifi_send_timeout tuning to converge after apply, got: {diag2_body}"
+    );
+
+    // 5) Prometheus /metrics must expose the new wifi_send_timeout tuning action counter
+    let (cm, _, metrics_body) =
+        http_call_full(admin_addr, "GET", "/metrics", Some(&admin_cookie), None);
+    assert_eq!(cm, 200);
+    assert!(
+        metrics_body.contains(
+            "idis_diagnostics_tuning_actions_total{category=\"wifi_send_timeout\",action=\"apply\"} "
+        ),
+        "expected wifi_send_timeout apply counter in /metrics"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
     web.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }

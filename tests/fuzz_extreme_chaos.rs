@@ -82,6 +82,7 @@ fn base_config() -> AppConfig {
         max_web_viewers: 4,
         idle_exit_secs: 300,
         port_idle_close_secs: 300,
+        wifi_send_timeout_secs: 8,
         trust_ttl_hours: 72,
         trust_cleanup_mins: 120,
         admin_cookie_ttl_hours: 720,

@@ -2420,6 +2420,8 @@ impl SessionRegistry {
                             let inject_res = g.inject_input(&parsed.to_input_event());
                             if fallback_restore {
                                 self.backend.restore_sidecar_cursor();
+                            } else if move_cursor && self.is_sidecar_touch() {
+                                self.backend.finish_sidecar_hotkey();
                             }
                             inject_res?;
                             self.input_counters.injected.fetch_add(1, Ordering::Relaxed);

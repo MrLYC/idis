@@ -843,7 +843,7 @@ pub const CATALOG: &[LogCodeMeta] = &[
             "wifi_transport",
             Severity::Warn,
             "Wi-Fi 视频帧写出超时或中断，会话已主动断开以防半帧死链",
-            "检查局域网 Wi-Fi 信号波动或 iPad 息屏/省电休眠，必要时切至 5GHz、适当降低码率或改用 USB 直连。",
+            "检查局域网 Wi-Fi 信号波动或 iPad 息屏/省电休眠；可在「全局配置 → Wi-Fi 写超时断连容忍」调高超时阈值（或点击下方一键调优），必要时切至 5GHz、降低码率或改用 USB 直连。",
             "src/session/data_channel.rs"
         ),
     },

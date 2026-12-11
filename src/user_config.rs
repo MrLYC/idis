@@ -39,6 +39,14 @@ pub const DEFAULT_ADMIN_COOKIE_TTL_HOURS: u64 = 720;
 pub const MIN_ADMIN_COOKIE_TTL_HOURS: u64 = 1;
 pub const MAX_ADMIN_COOKIE_TTL_HOURS: u64 = 8_760;
 
+pub const DEFAULT_WIFI_SEND_TIMEOUT_SECS: u64 = 8;
+pub const MIN_WIFI_SEND_TIMEOUT_SECS: u64 = 3;
+pub const MAX_WIFI_SEND_TIMEOUT_SECS: u64 = 30;
+
+fn default_wifi_send_timeout_secs() -> u64 {
+    DEFAULT_WIFI_SEND_TIMEOUT_SECS
+}
+
 fn default_trust_ttl_hours() -> u64 {
     DEFAULT_TRUST_TTL_HOURS
 }
@@ -1161,6 +1169,10 @@ pub struct UserConfigFile {
     pub auto_lock_on_disconnect_secs: u64,
     #[serde(default = "default_port_idle_close_secs")]
     pub port_idle_close_secs: u64,
+    /// Per-frame Wi-Fi TCP write timeout (`SO_SNDTIMEO`) in seconds before disconnecting a stalled
+    /// data channel to avoid half-frame desync (default: 8s; range: 3..=30s).
+    #[serde(default = "default_wifi_send_timeout_secs")]
+    pub wifi_send_timeout_secs: u64,
     #[serde(default)]
     pub web_independent_screen: bool,
     #[serde(default)]
@@ -1235,6 +1247,7 @@ impl Default for UserConfigFile {
             lock_delay_secs: default_lock_delay_secs(),
             auto_lock_on_disconnect_secs: 0,
             port_idle_close_secs: default_port_idle_close_secs(),
+            wifi_send_timeout_secs: default_wifi_send_timeout_secs(),
             web_independent_screen: false,
             ipad_screen_mode: IpadScreenMode::Extend,
             web_screen_mode: WebScreenMode::FollowIpad,
@@ -1353,6 +1366,9 @@ impl UserConfigFile {
         self.lock_delay_secs = self.lock_delay_secs.min(3600);
         self.auto_lock_on_disconnect_secs = self.auto_lock_on_disconnect_secs.min(3600);
         self.port_idle_close_secs = self.port_idle_close_secs.min(86_400);
+        self.wifi_send_timeout_secs = self
+            .wifi_send_timeout_secs
+            .clamp(MIN_WIFI_SEND_TIMEOUT_SECS, MAX_WIFI_SEND_TIMEOUT_SECS);
         self.trust_ttl_hours = self.trust_ttl_hours.min(8_760);
         self.trust_cleanup_mins = self.trust_cleanup_mins.min(10_080);
         self.admin_cookie_ttl_hours = self

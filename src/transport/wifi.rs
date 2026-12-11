@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::platform::{BonjourHandle, DisplayBackend};
 #[cfg(not(windows))]
-use crate::protocol::framing::write_canal_tcp_parts;
+use crate::protocol::framing::write_canal_tcp_parts_with_deadline;
 use crate::protocol::framing::{
     read_canal_block_limited, read_canal_block_limited_deadline, MAX_CONTROL_FRAME_SIZE,
     MAX_PREAUTH_FRAME_SIZE,
@@ -13,7 +13,7 @@ use crate::transport::{
 };
 use anyhow::{Context, Result};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,6 +26,7 @@ pub struct TcpCanalWriter {
     write_lock: Mutex<()>,
     closed: AtomicBool,
     stream: TcpStream,
+    timeout_secs: Option<Arc<AtomicU64>>,
 }
 
 impl TcpCanalWriter {
@@ -34,6 +35,34 @@ impl TcpCanalWriter {
             write_lock: Mutex::new(()),
             closed: AtomicBool::new(false),
             stream,
+            timeout_secs: None,
+        }
+    }
+
+    pub fn new_with_timeout(stream: TcpStream, timeout_secs: Arc<AtomicU64>) -> Self {
+        Self {
+            write_lock: Mutex::new(()),
+            closed: AtomicBool::new(false),
+            stream,
+            timeout_secs: Some(timeout_secs),
+        }
+    }
+
+    fn effective_timeout(&self) -> Duration {
+        if let Some(ref atom) = self.timeout_secs {
+            let secs = atom.load(Ordering::Acquire).clamp(
+                crate::user_config::MIN_WIFI_SEND_TIMEOUT_SECS,
+                crate::user_config::MAX_WIFI_SEND_TIMEOUT_SECS,
+            );
+            Duration::from_secs(secs)
+        } else {
+            self.stream
+                .write_timeout()
+                .ok()
+                .flatten()
+                .unwrap_or(Duration::from_secs(
+                    crate::user_config::DEFAULT_WIFI_SEND_TIMEOUT_SECS,
+                ))
         }
     }
 
@@ -54,8 +83,10 @@ impl TcpCanalWriter {
         all_parts.extend_from_slice(parts);
 
         let orig_timeout = self.stream.write_timeout().ok().flatten();
-        let total_budget = orig_timeout.unwrap_or(Duration::from_secs(5));
-        let deadline = Instant::now() + total_budget;
+        let total_budget = self.effective_timeout();
+        let budget_secs = total_budget.as_secs().max(1);
+        let start = Instant::now();
+        let deadline = start + total_budget;
         let mut idx = 0usize;
         let mut off = 0usize;
         let mut s = &self.stream;
@@ -72,7 +103,11 @@ impl TcpCanalWriter {
             }
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
-                break Err(anyhow::anyhow!("TCP canal write timed out"));
+                break Err(anyhow::anyhow!(
+                    "write timeout (SO_SNDTIMEO={}s, elapsed={}ms)",
+                    budget_secs,
+                    start.elapsed().as_millis()
+                ));
             }
             // Winsock `shutdown()` does not interrupt a synchronous blocking `send()`, so slice
             // `SO_SNDTIMEO` to <=120ms to observe lock-free `close()` promptly without hanging.
@@ -137,7 +172,11 @@ impl FrameWriter for TcpCanalWriter {
         #[cfg(windows)]
         let res = self.write_canal_parts_windows(&[payload]);
         #[cfg(not(windows))]
-        let res = write_canal_tcp_parts(&self.stream, &[payload]);
+        let res = write_canal_tcp_parts_with_deadline(
+            &self.stream,
+            &[payload],
+            Instant::now() + self.effective_timeout(),
+        );
         if res.is_err() {
             // Immediately close on any partial-write/timeout error to prevent permanent frame desync.
             self.closed.store(true, Ordering::Release);
@@ -154,7 +193,11 @@ impl FrameWriter for TcpCanalWriter {
         #[cfg(windows)]
         let res = self.write_canal_parts_windows(parts);
         #[cfg(not(windows))]
-        let res = write_canal_tcp_parts(&self.stream, parts);
+        let res = write_canal_tcp_parts_with_deadline(
+            &self.stream,
+            parts,
+            Instant::now() + self.effective_timeout(),
+        );
         if res.is_err() {
             self.closed.store(true, Ordering::Release);
             let _ = self.stream.shutdown(Shutdown::Both);
@@ -477,7 +520,8 @@ pub fn start_wifi_server_with_listeners(
                     Ok(Some((stream, peer))) => {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_nodelay(true);
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream
+                            .set_write_timeout(Some(Duration::from_secs(reg.wifi_send_timeout_secs())));
                         enable_tcp_keepalive(&stream);
                         let canonical_ip = match peer.ip() {
                             std::net::IpAddr::V6(v6) => {
@@ -637,7 +681,8 @@ pub fn start_wifi_server_with_listeners(
                     Ok(Some((stream, peer))) => {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_nodelay(true);
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream
+                            .set_write_timeout(Some(Duration::from_secs(reg.wifi_send_timeout_secs())));
                         enable_tcp_keepalive(&stream);
                         let canonical_ip = match peer.ip() {
                             std::net::IpAddr::V6(v6) => {
@@ -669,7 +714,10 @@ pub fn start_wifi_server_with_listeners(
                                 continue;
                             }
                         };
-                        let writer: SharedFrameWriter = Arc::new(TcpCanalWriter::new(writer_stream));
+                        let writer: SharedFrameWriter = Arc::new(TcpCanalWriter::new_with_timeout(
+                            writer_stream,
+                            reg.wifi_send_timeout_atomic(),
+                        ));
                         let reg_c = reg.clone();
                         let key_c = key.clone();
                         let dw_count = data_workers.clone();

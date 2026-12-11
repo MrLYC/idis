@@ -3,9 +3,13 @@ use std::io::{IoSlice, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-/// Hard wall-clock deadline across short-write retries in [`write_all_vectored`] so partial TCP
-/// writes over a half-open Wi-Fi link cannot repeatedly reset `SO_SNDTIMEO` and stall for 10s+.
-const MAX_VECTORED_WRITE_DEADLINE: Duration = Duration::from_secs(5);
+/// Default wall-clock deadline when the socket has no explicit `SO_SNDTIMEO` configured.
+const DEFAULT_VECTORED_WRITE_DEADLINE: Duration = Duration::from_secs(8);
+
+/// Hard upper wall-clock deadline across short-write retries in [`write_all_vectored`] (matches
+/// `MAX_WIFI_SEND_TIMEOUT_SECS = 30s`) so partial TCP writes over a half-open Wi-Fi link cannot
+/// repeatedly reset `SO_SNDTIMEO` indefinitely.
+const MAX_VECTORED_WRITE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Maximum single frame payload (32 MiB sanity cap for video frames).
 pub const MAX_FRAME_SIZE: usize = 32 * 1024 * 1024;
@@ -243,6 +247,10 @@ pub fn write_canal_tcp_parts_with_deadline(
 
     let orig_timeout = stream.write_timeout().ok().flatten();
     let start = Instant::now();
+    let budget_secs = deadline
+        .saturating_duration_since(start)
+        .as_secs()
+        .max(1);
     let mut idx = 0usize;
     let mut off = 0usize;
     let mut s = stream;
@@ -257,8 +265,9 @@ pub fn write_canal_tcp_parts_with_deadline(
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             break Err(anyhow::anyhow!(
-                "write_vectored frame deadline exceeded ({}ms)",
-                start.elapsed().as_millis()
+                "write_vectored frame deadline exceeded ({}ms, SO_SNDTIMEO={}s)",
+                start.elapsed().as_millis(),
+                budget_secs
             ));
         }
         let _ = stream.set_write_timeout(Some(rem));
@@ -285,6 +294,16 @@ pub fn write_canal_tcp_parts_with_deadline(
             Ok(0) => break Err(anyhow::anyhow!("write_vectored returned 0 bytes (connection closed)")),
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                break Err(anyhow::anyhow!(
+                    "write timeout (SO_SNDTIMEO={}s, elapsed={}ms): {e}",
+                    budget_secs,
+                    start.elapsed().as_millis()
+                ));
+            }
             Err(e) => break Err(e.into()),
         };
         let mut rem_bytes = n;
@@ -315,7 +334,7 @@ pub fn write_canal_tcp_parts(stream: &TcpStream, parts: &[&[u8]]) -> Result<()> 
         .ok()
         .flatten()
         .map(|t| t.min(MAX_VECTORED_WRITE_DEADLINE))
-        .unwrap_or(MAX_VECTORED_WRITE_DEADLINE);
+        .unwrap_or(DEFAULT_VECTORED_WRITE_DEADLINE);
     write_canal_tcp_parts_with_deadline(stream, parts, Instant::now() + budget)
 }
 

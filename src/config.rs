@@ -473,6 +473,15 @@ pub struct AppConfig {
     #[arg(long, default_value_t = 300, help_heading = "Diagnostics & Runtime")]
     pub port_idle_close_secs: u64,
 
+    /// Wi-Fi iPad video frame TCP write timeout in seconds before closing a stalled data channel (default: 8s; range: 3..=30)
+    #[arg(
+        long,
+        default_value_t = crate::user_config::DEFAULT_WIFI_SEND_TIMEOUT_SECS,
+        value_parser = clap::value_parser!(u64).range(3..=30),
+        help_heading = "Diagnostics & Runtime"
+    )]
+    pub wifi_send_timeout_secs: u64,
+
     /// Global sliding expiration TTL (in hours) for all trusted devices (default: 72h = 3 days; renews on activity/check; 0 = never expire)
     #[arg(long, default_value_t = 72, help_heading = "Security & Access")]
     pub trust_ttl_hours: u64,

@@ -128,9 +128,11 @@ export function createInitialMockState() {
       lock_delay_secs: 10,
       auto_lock_on_disconnect_secs: 0,
       port_idle_close_secs: 0,
+      wifi_send_timeout_secs: 8,
       trust_ttl_hours: 72,
       trust_cleanup_mins: 120,
       admin_cookie_ttl_hours: 720,
+      wifi_send_timeout_secs: 8,
       tls_allow_http: false,
       ffmpeg_path: '',
       screenshot_dir: '/mock/screenshots',
@@ -330,6 +332,7 @@ export function createInitialMockState() {
       trust_ttl_hours: 72,
       trust_cleanup_mins: 120,
       admin_cookie_ttl_hours: 720,
+      wifi_send_timeout_secs: 8,
       tls_allow_http: false,
     },
     logs: [
@@ -667,6 +670,14 @@ export async function startMockAdminServer() {
           return sendJson(res, 400, { error: '管理员登录 Cookie 有效期需在 1 ~ 8760 小时之间' });
         }
         state.settings.admin_cookie_ttl_hours = h;
+      }
+      if ('wifi_send_timeout_secs' in body) {
+        const w = Number(body.wifi_send_timeout_secs);
+        if (!Number.isInteger(w) || w < 3 || w > 30) {
+          return sendJson(res, 400, { error: 'Wi-Fi 写超时断连容忍需在 3 ~ 30 秒之间' });
+        }
+        state.settings.wifi_send_timeout_secs = w;
+        state.cli_config.wifi_send_timeout_secs = w;
       }
       if ('tls_allow_http' in body) {
         state.settings.tls_allow_http = !!body.tls_allow_http;

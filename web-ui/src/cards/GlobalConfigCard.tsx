@@ -21,6 +21,14 @@ const IDLE_PRESETS = [
   { value: 3600, label: '1 小时' },
 ];
 
+const WIFI_SEND_TIMEOUT_PRESETS = [
+  { value: 5, label: '5 秒' },
+  { value: 8, label: '8 秒', okStyle: true },
+  { value: 12, label: '12 秒' },
+  { value: 15, label: '15 秒' },
+  { value: 20, label: '20 秒' },
+];
+
 const ADMIN_COOKIE_TTL_PRESETS = [
   { value: 12, label: '12 小时' },
   { value: 168, label: '7 天' },
@@ -46,6 +54,7 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
 
   const serverDraft = {
     portIdleSecs: String(s.port_idle_close_secs ?? c.port_idle_close_secs ?? 0),
+    wifiSendTimeoutSecs: String(s.wifi_send_timeout_secs ?? 8),
     adminCookieTtlHours: String(s.admin_cookie_ttl_hours ?? 720),
     maxExt: String(s.max_extended_screens ?? 2),
     ffmpegPath: s.ffmpeg_path || '',
@@ -65,6 +74,13 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
   const activeIdleChip = Number.isInteger(parsedIdleSecs) && IDLE_PRESETS.some((pr) => pr.value === parsedIdleSecs)
     ? parsedIdleSecs
     : -1;
+
+  const parsedWifiTimeoutSecs = Number(draft.wifiSendTimeoutSecs);
+  const activeWifiTimeoutChip =
+    Number.isInteger(parsedWifiTimeoutSecs) &&
+    WIFI_SEND_TIMEOUT_PRESETS.some((pr) => pr.value === parsedWifiTimeoutSecs)
+      ? parsedWifiTimeoutSecs
+      : -1;
 
   const parsedCookieTtlHours = Number(draft.adminCookieTtlHours);
   const activeCookieTtlChip =
@@ -110,6 +126,7 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
   const saveAllGlobalConfig = async () => {
     if (saving) return;
     const portIdle = Number(draft.portIdleSecs);
+    const wifiSendTimeout = Number(draft.wifiSendTimeoutSecs);
     const adminCookieTtl = Number(draft.adminCookieTtlHours);
     const maxExt = Number(draft.maxExt);
     const lockDelay = Number(draft.lockDelay);
@@ -121,6 +138,10 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
 
     if (!Number.isInteger(portIdle) || portIdle < 0 || portIdle > 86400) {
       showToast('端口空闲自动关闭需在 0 ~ 86400 秒之间', 'err');
+      return;
+    }
+    if (!Number.isInteger(wifiSendTimeout) || wifiSendTimeout < 3 || wifiSendTimeout > 30) {
+      showToast('Wi-Fi 写超时断连容忍需在 3 ~ 30 秒之间', 'err');
       return;
     }
     if (!Number.isInteger(adminCookieTtl) || adminCookieTtl < 1 || adminCookieTtl > 8760) {
@@ -151,6 +172,9 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
 
     const payload: Record<string, unknown> = {};
     if (portIdle !== Number(serverDraft.portIdleSecs)) payload.port_idle_close_secs = portIdle;
+    if (wifiSendTimeout !== Number(serverDraft.wifiSendTimeoutSecs)) {
+      payload.wifi_send_timeout_secs = wifiSendTimeout;
+    }
     if (adminCookieTtl !== Number(serverDraft.adminCookieTtlHours)) {
       payload.admin_cookie_ttl_hours = adminCookieTtl;
     }
@@ -187,6 +211,7 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
       markSaved({
         ...draft,
         portIdleSecs: String(portIdle),
+        wifiSendTimeoutSecs: String(wifiSendTimeout),
         adminCookieTtlHours: String(adminCookieTtl),
         maxExt: String(maxExt),
         ffmpegPath: draft.ffmpegPath.trim(),
@@ -441,6 +466,33 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
                 onKeyDown={(e) => { if (e.key === 'Enter') void saveAllGlobalConfig(); }}
               />
               <span style={{ color: 'var(--muted)', fontSize: '12px' }}>秒</span>
+            </div>
+          </div>
+
+          <div style={{ marginTop: '10px', paddingTop: '10px', borderTop: '1px dashed var(--border)' }}>
+            <div class="label" style={{ marginBottom: '6px' }}>Wi-Fi 写超时断连容忍（防瞬断踢下线）</div>
+            <div class="row" style={{ gap: '6px' }}>
+              <SkuChips
+                id="wifiSendTimeoutChips"
+                options={WIFI_SEND_TIMEOUT_PRESETS}
+                selected={activeWifiTimeoutChip}
+                onSelect={(v) => patchDraft({ wifiSendTimeoutSecs: String(v) })}
+              />
+              <input
+                id="wifiSendTimeoutInput"
+                type="number"
+                min={3}
+                max={30}
+                style={{ width: '68px', minWidth: '64px', padding: '4px 8px', fontSize: '12px' }}
+                title="Wi-Fi iPad 单帧 TCP 写出超时（SO_SNDTIMEO），3 ~ 30 秒，立即生效于活跃连接"
+                value={draft.wifiSendTimeoutSecs}
+                onInput={(e) => patchDraft({ wifiSendTimeoutSecs: (e.currentTarget as HTMLInputElement).value })}
+                onKeyDown={(e) => { if (e.key === 'Enter') void saveAllGlobalConfig(); }}
+              />
+              <span style={{ color: 'var(--muted)', fontSize: '12px' }}>秒</span>
+            </div>
+            <div style={{ color: 'var(--muted)', fontSize: '11px', marginTop: '4px' }}>
+              单帧写出阻塞超过该阈值时主动断开重连以防半帧卡死；若偶发 5~10 秒 Wi-Fi 抖动断连可适当调高（即时生效）。
             </div>
           </div>
         </div>

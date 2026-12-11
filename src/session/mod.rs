@@ -434,6 +434,7 @@ pub struct SessionRegistry {
     auto_lock_on_disconnect_secs: Arc<AtomicU64>,
     auto_lock_deadline: Arc<Mutex<Option<Instant>>>,
     port_idle_close_secs: AtomicU64,
+    wifi_send_timeout_secs: Arc<AtomicU64>,
     trust_ttl_hours: AtomicU64,
     trust_cleanup_mins: AtomicU64,
     admin_cookie_ttl_hours: AtomicU64,
@@ -915,6 +916,20 @@ impl SessionRegistry {
                     .unwrap_or(config.port_idle_close_secs)
             }
             .min(86_400);
+        let eff_wifi_send_timeout = if has_cli_flag("--wifi-send-timeout-secs")
+            || config.wifi_send_timeout_secs != crate::user_config::DEFAULT_WIFI_SEND_TIMEOUT_SECS
+        {
+            config.wifi_send_timeout_secs
+        } else {
+            loaded_yaml
+                .as_ref()
+                .map(|y| y.wifi_send_timeout_secs)
+                .unwrap_or(config.wifi_send_timeout_secs)
+        }
+        .clamp(
+            crate::user_config::MIN_WIFI_SEND_TIMEOUT_SECS,
+            crate::user_config::MAX_WIFI_SEND_TIMEOUT_SECS,
+        );
         let eff_trust_ttl_hours = if has_cli_flag("--trust-ttl-hours")
             || config.trust_ttl_hours != crate::user_config::DEFAULT_TRUST_TTL_HOURS
         {
@@ -1168,6 +1183,7 @@ impl SessionRegistry {
             auto_lock_on_disconnect_secs: Arc::new(AtomicU64::new(eff_auto_lock_disconnect)),
             auto_lock_deadline: Arc::new(Mutex::new(None)),
             port_idle_close_secs: AtomicU64::new(eff_port_idle_close),
+            wifi_send_timeout_secs: Arc::new(AtomicU64::new(eff_wifi_send_timeout)),
             trust_ttl_hours: AtomicU64::new(eff_trust_ttl_hours),
             trust_cleanup_mins: AtomicU64::new(eff_trust_cleanup_mins),
             admin_cookie_ttl_hours: AtomicU64::new(eff_admin_cookie_ttl_hours),
@@ -1423,6 +1439,29 @@ impl SessionRegistry {
             self.persist_config_patch(|c| c.port_idle_close_secs = clamped);
         }
         self.notify_lifecycle_wakeup();
+    }
+
+    pub fn wifi_send_timeout_secs(&self) -> u64 {
+        self.wifi_send_timeout_secs.load(Ordering::Acquire).clamp(
+            crate::user_config::MIN_WIFI_SEND_TIMEOUT_SECS,
+            crate::user_config::MAX_WIFI_SEND_TIMEOUT_SECS,
+        )
+    }
+
+    pub fn wifi_send_timeout_atomic(&self) -> Arc<AtomicU64> {
+        self.wifi_send_timeout_secs.clone()
+    }
+
+    pub fn set_wifi_send_timeout_secs(&self, secs: u64) {
+        let clamped = secs.clamp(
+            crate::user_config::MIN_WIFI_SEND_TIMEOUT_SECS,
+            crate::user_config::MAX_WIFI_SEND_TIMEOUT_SECS,
+        );
+        let prev = self.wifi_send_timeout_secs.swap(clamped, Ordering::AcqRel);
+        if prev != clamped {
+            info!("Wi-Fi video send timeout updated: {prev}s -> {clamped}s");
+            self.persist_config_patch(|c| c.wifi_send_timeout_secs = clamped);
+        }
     }
 
     pub fn trust_ttl_hours(&self) -> u64 {

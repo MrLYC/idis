@@ -193,6 +193,7 @@ struct UpdateSettingsReq {
     lock_delay_secs: Option<u64>,
     auto_lock_on_disconnect_secs: Option<u64>,
     port_idle_close_secs: Option<u64>,
+    wifi_send_timeout_secs: Option<u64>,
     trust_ttl_hours: Option<u64>,
     trust_cleanup_mins: Option<u64>,
     admin_cookie_ttl_hours: Option<u64>,
@@ -2240,6 +2241,10 @@ fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Result<()> {
             "tls_allow_http".to_string(),
             serde_json::json!(state.registry.is_tls_allow_http()),
         );
+        obj.insert(
+            "wifi_send_timeout_secs".to_string(),
+            serde_json::json!(state.registry.wifi_send_timeout_secs()),
+        );
     }
     let mut cli_config_json = serde_json::json!({
         "mode": format!("{:?}", state.registry.effective_ipad_capture_mode()).to_lowercase(),
@@ -2292,6 +2297,10 @@ fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Result<()> {
         obj.insert(
             "tls_allow_http".to_string(),
             serde_json::json!(state.registry.is_tls_allow_http()),
+        );
+        obj.insert(
+            "wifi_send_timeout_secs".to_string(),
+            serde_json::json!(state.registry.wifi_send_timeout_secs()),
         );
     }
     let trust_ttl_secs = state.registry.trust_ttl_secs();
@@ -2598,6 +2607,9 @@ fn handle_admin_settings(
     if let Some(secs) = payload.port_idle_close_secs {
         state.registry.set_port_idle_close_secs(secs);
     }
+    if let Some(secs) = payload.wifi_send_timeout_secs {
+        state.registry.set_wifi_send_timeout_secs(secs);
+    }
     if let Some(hours) = payload.trust_ttl_hours {
         state.registry.set_trust_ttl_hours(hours);
     }
@@ -2793,6 +2805,7 @@ fn handle_admin_settings(
             "web_viewer_listening": viewer_addr.is_some(),
             "wifi_enabled": state.effective_wifi_addrs().is_some(),
             "port_idle_close_secs": state.registry.port_idle_close_secs(),
+            "wifi_send_timeout_secs": state.registry.wifi_send_timeout_secs(),
             "trust_ttl_hours": state.registry.trust_ttl_hours(),
             "trust_cleanup_mins": state.registry.trust_cleanup_mins(),
             "admin_cookie_ttl_hours": state.registry.admin_cookie_ttl_hours(),
@@ -3050,6 +3063,7 @@ fn build_diagnostic_report(
         cfg_web_bitrate_mbps: video.web_bitrate_mbps,
         cfg_web_hidpi: video.web_hidpi,
         cfg_web_max_pixel_edge: video.web_max_pixel_edge,
+        cfg_wifi_send_timeout_secs: state.registry.wifi_send_timeout_secs() as u32,
         ipad_sessions,
     };
 

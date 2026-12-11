@@ -925,6 +925,7 @@ pub struct RuntimeDiagnosticInput {
     pub cfg_web_bitrate_mbps: u32,
     pub cfg_web_hidpi: u32,
     pub cfg_web_max_pixel_edge: u32,
+    pub cfg_wifi_send_timeout_secs: u32,
     pub ipad_sessions: Vec<SessionTelemetryInput>,
 }
 
@@ -941,7 +942,7 @@ pub struct TuningChange {
 /// Actionable configuration tuning bundle computed from real telemetry (network, resolution, decode).
 #[derive(Debug, Clone, Serialize)]
 pub struct TuningRecommendation {
-    /// `"resolution_mismatch"` | `"client_decode_slow"` | `"network_congestion"` | `"browser_decode_pressure"`
+    /// `"resolution_mismatch"` | `"client_decode_slow"` | `"network_congestion"` | `"browser_decode_pressure"` | `"wifi_send_timeout"`
     pub category: String,
     pub title: String,
     pub summary: String,
@@ -1642,8 +1643,10 @@ pub fn analyze_at_with_client_events(
     let recommended_tuning = compute_tuning_recommendations(
         symptom,
         rt,
+        logs,
         trace_events,
         client_events,
+        recent_cutoff,
         recent_cutoff_ms,
         &mut evidence_map,
     );
@@ -1871,16 +1874,59 @@ fn compute_drop_congestion(rt: &RuntimeDiagnosticInput) -> (u64, f64, u32) {
     (total_frames, drop_ratio, drop_tier)
 }
 
+/// Parse the Wi-Fi write timeout threshold (in seconds) from an `IDIS-3107` (`WifiVideoSendFailed`)
+/// log message. Returns:
+/// - `Some(n)` (`n > 0`) when the message is a write-timeout disconnect with an explicit timeout
+///   (`SO_SNDTIMEO=Ns` or `deadline exceeded (Mms)`).
+/// - `Some(0)` when the message is a legacy write-timeout disconnect (`Resource temporarily
+///   unavailable`, `os error 35`, `os error 11`, `timed out`, `WouldBlock`, `TimedOut`) without an
+///   explicit threshold tag.
+/// - `None` when the message is a non-timeout disconnect (e.g. `Broken pipe`, `Connection reset`).
+fn parse_wifi_send_timeout_evidence(msg: &str) -> Option<u32> {
+    if let Some(idx) = msg.find("SO_SNDTIMEO=") {
+        let rest = &msg[idx + "SO_SNDTIMEO=".len()..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(secs) = digits.parse::<u32>() {
+            if secs > 0 {
+                return Some(secs.clamp(1, 30));
+            }
+        }
+    }
+    if let Some(idx) = msg.find("deadline exceeded (") {
+        let rest = &msg[idx + "deadline exceeded (".len()..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(ms) = digits.parse::<u64>() {
+            let secs = ((ms.saturating_add(500)) / 1000).clamp(1, 30) as u32;
+            return Some(secs);
+        }
+    }
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("write timeout")
+        || lower.contains("timed out")
+        || lower.contains("resource temporarily unavailable")
+        || lower.contains("os error 35")
+        || lower.contains("os error 11")
+        || lower.contains("wouldblock")
+    {
+        return Some(0);
+    }
+    None
+}
+
 /// Compute concrete, actionable configuration recommendations from live iPad/Web telemetry:
 /// 1. Resolution / HiDPI oversampling or aspect-ratio mismatch vs physical device panel
 /// 2. Client hardware decoder / overall system stutter (pixel throughput bottleneck)
 /// 3. Wi-Fi network congestion (ABR tier, drop ratio, RTT, measured throughput)
 /// 4. Browser MSE decode / memory pressure (`mse_stall`, `quota_exceeded`, `tab_crash`)
+/// 5. Wi-Fi video frame write-timeout disconnects (`IDIS-3107` -> `wifi_send_timeout_secs`)
+#[allow(clippy::too_many_arguments)]
 fn compute_tuning_recommendations(
     symptom: DiagnosticSymptom,
     rt: &RuntimeDiagnosticInput,
+    logs: &[LogEntry],
     trace_events: &[Value],
     client_events: &[ClientDiagnosticEvent],
+    recent_cutoff_secs: u64,
     recent_cutoff_ms: u64,
     evidence_map: &mut HashMap<&'static str, Vec<DiagnosticEvidence>>,
 ) -> Vec<TuningRecommendation> {
@@ -2376,6 +2422,112 @@ fn compute_tuning_recommendations(
                     "检测到浏览器 MSE 解码停滞（mse_stall），建议适度下调网页副屏帧率与码率".into()
                 },
                 changes,
+                settings_patch: Value::Object(patch),
+            });
+        }
+    }
+
+    // 5) Wi-Fi Video Frame Write-Timeout Disconnects (`IDIS-3107` -> `wifi_send_timeout_secs`)
+    // Strictly bound by `LogCode::WifiVideoSendFailed` (`IDIS-3107`) — never raw substring scan.
+    let cur_wifi_timeout = if rt.cfg_wifi_send_timeout_secs > 0 {
+        rt.cfg_wifi_send_timeout_secs.clamp(
+            crate::user_config::MIN_WIFI_SEND_TIMEOUT_SECS as u32,
+            crate::user_config::MAX_WIFI_SEND_TIMEOUT_SECS as u32,
+        )
+    } else {
+        crate::user_config::DEFAULT_WIFI_SEND_TIMEOUT_SECS as u32
+    };
+    let mut wifi_timeout_total_hits = 0usize;
+    let mut wifi_timeout_recent_hits = 0usize;
+    let mut max_observed_timeout_secs = 0u32;
+    let mut has_legacy_untagged_timeout = false;
+    for entry in logs {
+        let code = entry
+            .event_id
+            .as_deref()
+            .and_then(LogCode::from_code_str)
+            .or_else(|| LogCode::extract_from_message(&entry.message));
+        if code != Some(LogCode::WifiVideoSendFailed) {
+            continue;
+        }
+        let Some(obs_secs) = parse_wifi_send_timeout_evidence(&entry.message) else {
+            continue;
+        };
+        wifi_timeout_total_hits += 1;
+        let is_recent = entry.ts == 0 || entry.ts >= recent_cutoff_secs;
+        if is_recent {
+            wifi_timeout_recent_hits += 1;
+        }
+        if obs_secs > 0 {
+            max_observed_timeout_secs = max_observed_timeout_secs.max(obs_secs);
+        } else {
+            has_legacy_untagged_timeout = true;
+        }
+    }
+
+    if wifi_timeout_total_hits > 0 {
+        // Effective timeout threshold that failed: if all matched logs were legacy untagged
+        // `EAGAIN / os error 35` messages, treat the failed threshold as `DEFAULT_WIFI_SEND_TIMEOUT_SECS`
+        // (8s) so adjusting to >=12s converges cleanly in 1 click without re-triggering.
+        let failed_threshold = if max_observed_timeout_secs > 0 {
+            max_observed_timeout_secs
+        } else if has_legacy_untagged_timeout {
+            crate::user_config::DEFAULT_WIFI_SEND_TIMEOUT_SECS as u32
+        } else {
+            cur_wifi_timeout
+        };
+
+        // Recommend stepping up only if the user has NOT already raised `wifi_send_timeout_secs`
+        // above the threshold that actually timed out (guarantees 1-click convergence).
+        if cur_wifi_timeout <= failed_threshold && cur_wifi_timeout < 20 {
+            let rec_timeout: u32 = if cur_wifi_timeout < 12 {
+                12
+            } else if cur_wifi_timeout < 15 {
+                15
+            } else {
+                20
+            };
+            if wifi_timeout_recent_hits == 0 {
+                // Even if the disconnect happened >15 minutes ago (still in log ring buffer),
+                // surface a clear actionable warning until the user raises the timeout threshold.
+                push_evidence(
+                    evidence_map,
+                    "wifi_transport",
+                    DiagnosticEvidence {
+                        kind: "live_state",
+                        severity: Severity::Warn,
+                        event_id: Some("IDIS-3107".into()),
+                        summary: format!(
+                            "本轮运行期间发生 {wifi_timeout_total_hits} 次 Wi-Fi 帧写出超时断连（当前阈值 {cur_wifi_timeout}s）"
+                        ),
+                        detail: format!(
+                            "单帧写出阻塞超过 {failed_threshold}s 后触发断连保护，当前「Wi-Fi 写超时断连容忍」仍为 {cur_wifi_timeout}s，遇到同类无线抖动仍可能断连。"
+                        ),
+                        remediation: format!(
+                            "点击下方「一键应用建议」或在「全局配置 → Wi-Fi 写超时断连容忍」调高至 {rec_timeout} 秒（即时生效）。"
+                        ),
+                        source_hint: "src/transport/wifi.rs".into(),
+                        count: wifi_timeout_total_hits,
+                    },
+                );
+            }
+            let mut patch = serde_json::Map::new();
+            patch.insert("wifi_send_timeout_secs".into(), serde_json::json!(rec_timeout));
+            recs.push(TuningRecommendation {
+                category: "wifi_send_timeout".into(),
+                title: "Wi-Fi 瞬断写超时断连容忍调优建议".into(),
+                summary: format!(
+                    "检测到 {wifi_timeout_total_hits} 次 Wi-Fi 单帧写出超时断连（IDIS-3107，当前阈值 {cur_wifi_timeout}s），建议适当放宽写超时以吸收 5~10 秒级 Wi-Fi 漫游或休眠抖动"
+                ),
+                changes: vec![TuningChange {
+                    key: "wifi_send_timeout_secs".into(),
+                    label: "Wi-Fi 写超时断连容忍".into(),
+                    current: format!("{cur_wifi_timeout}s"),
+                    recommended: format!("{rec_timeout}s"),
+                    reason: format!(
+                        "将单帧 TCP 写出超时（SO_SNDTIMEO）从 {cur_wifi_timeout}s 放宽至 {rec_timeout}s，减少短时 Wi-Fi 抖动触发主动踢断（修改后立即对当前连接生效）"
+                    ),
+                }],
                 settings_patch: Value::Object(patch),
             });
         }
@@ -3837,5 +3989,100 @@ mod tests {
         let r_stalled = analyze_at(now, DiagnosticSymptom::Auto, &rt_stalled, &[], &[]);
         assert_eq!(r_stalled.overall_status, Severity::Warn);
         assert!(r_stalled.root_cause_ids.contains(&"wifi_transport".to_string()));
+    }
+
+    #[test]
+    fn wifi_send_timeout_diagnostics_detects_disconnect_and_converges_in_one_click() {
+        let now = 1_700_005_000u64;
+        let base_rt = RuntimeDiagnosticInput {
+            version: "0.6.4".into(),
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            screen_recording_required: true,
+            screen_recording_granted: true,
+            accessibility_required: true,
+            accessibility_granted: true,
+            wifi_enabled: true,
+            cfg_wifi_send_timeout_secs: 8,
+            ..Default::default()
+        };
+
+        // 1) Recent IDIS-3107 write timeout at SO_SNDTIMEO=8s -> recommends 12s, converges in 1 click
+        let recent_logs = vec![LogEntry {
+            ts: now - 10,
+            level: "WARN".into(),
+            target: "idis::events".into(),
+            event_id: Some("IDIS-3107".into()),
+            message: "[IDIS-3107] [<redacted>] Wi-Fi video send failed after 65321 frames: write timeout (SO_SNDTIMEO=8s, elapsed=8003ms): Resource temporarily unavailable (os error 35)".into(),
+        }];
+        let r1 = analyze_at(now, DiagnosticSymptom::Auto, &base_rt, &recent_logs, &[]);
+        assert_eq!(r1.overall_status, Severity::Warn);
+        assert!(r1.root_cause_ids.contains(&"wifi_transport".to_string()));
+        let rec1 = r1
+            .recommended_tuning
+            .iter()
+            .find(|r| r.category == "wifi_send_timeout")
+            .expect("IDIS-3107 write timeout must emit wifi_send_timeout tuning recommendation");
+        assert_eq!(rec1.settings_patch["wifi_send_timeout_secs"], 12);
+
+        // Apply 1-click patch (8s -> 12s) and re-analyze -> must converge cleanly!
+        let rt_applied = RuntimeDiagnosticInput {
+            cfg_wifi_send_timeout_secs: 12,
+            ..base_rt.clone()
+        };
+        let r1_after = analyze_at(now, DiagnosticSymptom::Auto, &rt_applied, &recent_logs, &[]);
+        assert!(
+            !r1_after
+                .recommended_tuning
+                .iter()
+                .any(|r| r.category == "wifi_send_timeout"),
+            "wifi_send_timeout recommendation must converge in 1 click after applying 12s, got {:?}",
+            r1_after.recommended_tuning
+        );
+
+        // 2) Historical (>15m ago) legacy v0.6.3 `os error 35` IDIS-3107 log while still at 8s
+        //    must STILL surface actionable Warn + tuning recommendation, and converge once raised to 12s.
+        let legacy_hist_logs = vec![LogEntry {
+            ts: now - 2400, // 40 minutes ago
+            level: "WARN".into(),
+            target: "idis::events".into(),
+            event_id: Some("IDIS-3107".into()),
+            message: "[IDIS-3107] [<redacted>] Wi-Fi video send failed after 65321 frames: Resource temporarily unavailable (os error 35)".into(),
+        }];
+        let r_hist = analyze_at(now, DiagnosticSymptom::Auto, &base_rt, &legacy_hist_logs, &[]);
+        assert_eq!(r_hist.overall_status, Severity::Warn);
+        assert!(r_hist.root_cause_ids.contains(&"wifi_transport".to_string()));
+        let rec_hist = r_hist
+            .recommended_tuning
+            .iter()
+            .find(|r| r.category == "wifi_send_timeout")
+            .expect("historical legacy EAGAIN disconnect must still suggest raising wifi_send_timeout_secs");
+        assert_eq!(rec_hist.settings_patch["wifi_send_timeout_secs"], 12);
+
+        let r_hist_after = analyze_at(now, DiagnosticSymptom::Auto, &rt_applied, &legacy_hist_logs, &[]);
+        assert!(
+            !r_hist_after
+                .recommended_tuning
+                .iter()
+                .any(|r| r.category == "wifi_send_timeout"),
+            "historical legacy disconnect must clear once timeout raised to 12s"
+        );
+
+        // 3) Non-timeout peer reset (Broken pipe / Connection reset) must NOT suggest raising timeout
+        let reset_logs = vec![LogEntry {
+            ts: now - 5,
+            level: "WARN".into(),
+            target: "idis::events".into(),
+            event_id: Some("IDIS-3107".into()),
+            message: "[IDIS-3107] [<redacted>] Wi-Fi video send failed after 100 frames: Broken pipe (os error 32)".into(),
+        }];
+        let r_reset = analyze_at(now, DiagnosticSymptom::Auto, &base_rt, &reset_logs, &[]);
+        assert!(
+            !r_reset
+                .recommended_tuning
+                .iter()
+                .any(|r| r.category == "wifi_send_timeout"),
+            "Broken pipe must not false-recommend raising wifi_send_timeout_secs"
+        );
     }
 }

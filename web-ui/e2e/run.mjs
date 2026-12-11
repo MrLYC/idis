@@ -327,12 +327,14 @@ async function main() {
       }
       await page.locator('#adminCookieTtlChips .sku-chip:has-text("7 天")').click();
       assert.equal(await page.locator('#adminCookieTtlInput').inputValue(), '168', 'clicking 7 天 chip must sync #adminCookieTtlInput to 168');
+      await page.locator('#wifiSendTimeoutChips .sku-chip:has-text("12 秒")').click();
+      assert.equal(await page.locator('#wifiSendTimeoutInput').inputValue(), '12', 'clicking 12 秒 chip must sync #wifiSendTimeoutInput to 12');
       await page.locator('#pollingPresetChips .sku-chip:has-text("极速响应")').click();
       await page.locator('#btnSaveGlobalConfig').click();
       await page.waitForTimeout(150);
       assert.ok(
-        srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.main_loop_ms === 100 && r.body.port_idle_close_secs === 600 && r.body.admin_cookie_ttl_hours === 168 && !('polling' in r.body)),
-        'unified GlobalConfig save must POST port_idle_close_secs, admin_cookie_ttl_hours, and flat main_loop_ms in one request'
+        srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.main_loop_ms === 100 && r.body.port_idle_close_secs === 600 && r.body.admin_cookie_ttl_hours === 168 && r.body.wifi_send_timeout_secs === 12 && !('polling' in r.body)),
+        'unified GlobalConfig save must POST port_idle_close_secs, admin_cookie_ttl_hours, wifi_send_timeout_secs, and flat main_loop_ms in one request'
       );
     }
     console.log('PASS [E2E 5/11]: Trusted policy anti-clobber & shrink confirm + unified GlobalConfig save');

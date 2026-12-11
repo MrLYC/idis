@@ -135,6 +135,7 @@ extern "C" {
     fn id_macos_move_cursor_to_display(handle: *mut c_void, sidecar_touch: i32) -> i32;
     fn id_macos_set_sidecar_touch_enabled(enabled: i32);
     fn id_macos_restore_sidecar_cursor();
+    fn id_macos_finish_sidecar_hotkey();
     fn id_macos_inject_mouse(
         handle: *mut c_void,
         video_w: u32,
@@ -881,6 +882,10 @@ impl DisplayBackend for MacOsBackend {
         unsafe { id_macos_restore_sidecar_cursor() };
     }
 
+    fn finish_sidecar_hotkey(&self) {
+        unsafe { id_macos_finish_sidecar_hotkey() };
+    }
+
     fn request_permission(&self, kind: &str) -> Result<String> {
         match kind {
             "screen_recording" => {
@@ -1116,8 +1121,10 @@ mod tests {
 
         // Sidecar lifecycle must be idempotent and safe under headless CI & ASan/TSan.
         backend.set_sidecar_touch_enabled(true);
+        backend.finish_sidecar_hotkey();
         backend.restore_sidecar_cursor();
         backend.set_sidecar_touch_enabled(false);
+        backend.finish_sidecar_hotkey();
         backend.restore_sidecar_cursor();
 
         // Main-thread RunLoop guard must never crash when invoked from a test worker thread.

@@ -97,6 +97,11 @@ export function buildCliCommand(d, opts = {}) {
   if (portIdleSecs !== undefined && (showAll || portIdleSecs !== 300)) {
     pushFlag('--port-idle-close-secs', portIdleSecs);
   }
+  const wifiSendTimeoutSecs =
+    s.wifi_send_timeout_secs !== undefined ? s.wifi_send_timeout_secs : c.wifi_send_timeout_secs;
+  if (wifiSendTimeoutSecs !== undefined && (showAll || wifiSendTimeoutSecs !== 8)) {
+    pushFlag('--wifi-send-timeout-secs', wifiSendTimeoutSecs);
+  }
   if (c.require_usb_confirm) pushFlag('--require-usb-confirm');
   if (s.low_power || c.low_power) pushFlag('--low-power');
   if (c.auto_accept) pushFlag('--auto-accept');

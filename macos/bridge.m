@@ -5011,6 +5011,7 @@ static _Atomic BOOL gSidecarTapReady = NO;
 static _Atomic BOOL gSidecarBgCursorAllowed = NO;
 static _Atomic BOOL gSidecarInTouchInjection = NO;
 static _Atomic BOOL gSidecarCursorHidden = NO;
+static _Atomic uint64_t gSidecarWarpSuppressUntilNs = 0;
 static int32_t gSidecarHideCount = 0;
 static uint64_t gSidecarTouchGen = 0;
 static BOOL gSidecarButtonDown = NO;
@@ -5137,17 +5138,41 @@ static void id_sidecar_hide_cursor_locked(void) {
         CGDisplayHideCursor(CGMainDisplayID());
         gSidecarHideCount = 1;
     } else if (id_sidecar_is_os_cursor_visible()) {
-        // WindowServer or a newly activated foreground app unhid the cursor while we are still
-        // in Sidecar touch mode: re-assert hide without leaking unbounded hide counts.
-        if (gSidecarHideCount < 4) {
-            CGDisplayHideCursor(CGMainDisplayID());
-            gSidecarHideCount++;
-        } else {
+        // WindowServer or a newly activated foreground app / Spaces transition unhid the cursor
+        // while we are still in Sidecar touch mode: drain any stale hide count and perform a clean
+        // 0 -> 1 hide transition so repeated Space switches never exhaust the hide cap.
+        while (gSidecarHideCount > 0) {
             CGDisplayShowCursor(CGMainDisplayID());
-            CGDisplayHideCursor(CGMainDisplayID());
+            gSidecarHideCount--;
         }
+        CGDisplayHideCursor(CGMainDisplayID());
+        gSidecarHideCount = 1;
     }
     atomic_store_explicit(&gSidecarCursorHidden, YES, memory_order_release);
+}
+
+static void id_sidecar_arm_warp_suppress(uint64_t durationMs) {
+    uint64_t untilNs = id_monotonic_ns() + (durationMs * NSEC_PER_MSEC);
+    atomic_store_explicit(&gSidecarWarpSuppressUntilNs, untilNs, memory_order_release);
+}
+
+static void id_sidecar_schedule_hide_reassert(uint64_t expectedGen, uint64_t delayMs) {
+    if (!atomic_load_explicit(&gSidecarTapReady, memory_order_acquire)) {
+        return;
+    }
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delayMs * NSEC_PER_MSEC)),
+        id_sidecar_park_queue(),
+        ^{
+            os_unfair_lock_lock(&gSidecarLock);
+            if (atomic_load_explicit(&gSidecarActive, memory_order_acquire) &&
+                gSidecarTouchGen == expectedGen &&
+                !gSidecarButtonDown) {
+                id_sidecar_hide_cursor_locked();
+            }
+            os_unfair_lock_unlock(&gSidecarLock);
+        }
+    );
 }
 
 static void id_sidecar_schedule_park_at_origin(uint64_t expectedGen, uint64_t delayMs) {
@@ -5169,6 +5194,7 @@ static void id_sidecar_schedule_park_at_origin(uint64_t expectedGen, uint64_t de
                 CGAssociateMouseAndMouseCursorPosition(true);
                 id_sidecar_hide_cursor_locked();
                 gSidecarParkedAtOrigin = YES;
+                id_sidecar_arm_warp_suppress(45);
                 atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
             }
             os_unfair_lock_unlock(&gSidecarLock);
@@ -5221,6 +5247,18 @@ static CGEventRef id_sidecar_event_tap_cb(
     double dx = CGEventGetDoubleValueField(event, kCGMouseEventDeltaX);
     double dy = CGEventGetDoubleValueField(event, kCGMouseEventDeltaY);
     BOOL active = atomic_load_explicit(&gSidecarActive, memory_order_acquire);
+
+    // Suppress brief post-warp WindowServer async cross-display / Space-switch mouse-moved echoes
+    // (small delta < 18px within 45ms of a synthetic warp), while letting real physical mouse
+    // sweeps break out immediately.
+    if (active && type == kCGEventMouseMoved) {
+        uint64_t suppressUntil = atomic_load_explicit(&gSidecarWarpSuppressUntilNs, memory_order_acquire);
+        if (suppressUntil != 0 && id_monotonic_ns() <= suppressUntil) {
+            if ((fabs(dx) + fabs(dy)) < 18.0) {
+                return event;
+            }
+        }
+    }
 
     if (!active) {
         // Post-restore guard (80ms): if physical mouse moved before the silent park-back completed,
@@ -5503,12 +5541,36 @@ void id_macos_restore_sidecar_cursor(void) {
     gSidecarParkedAtOrigin = NO;
     gSidecarTouchGen++;
     gSidecarRestoreGuardUntilNs = 0;
+    atomic_store_explicit(&gSidecarWarpSuppressUntilNs, 0, memory_order_release);
     if (wasActive) {
         CGWarpMouseCursorPosition(origin);
         CGAssociateMouseAndMouseCursorPosition(true);
     }
     id_sidecar_show_cursor_locked();
     os_unfair_lock_unlock(&gSidecarLock);
+}
+
+void id_macos_finish_sidecar_hotkey(void) {
+    if (!atomic_load_explicit(&gSidecarTapReady, memory_order_acquire)) {
+        return;
+    }
+    os_unfair_lock_lock(&gSidecarLock);
+    BOOL isActive = atomic_load_explicit(&gSidecarActive, memory_order_acquire);
+    uint64_t gen = gSidecarTouchGen;
+    if (isActive && !gSidecarButtonDown) {
+        id_sidecar_arm_warp_suppress(45);
+        id_sidecar_hide_cursor_locked();
+    }
+    os_unfair_lock_unlock(&gSidecarLock);
+    if (isActive) {
+        // Park cursor back to Mac origin after WindowServer processes the hotkey, and re-assert
+        // cursor hiding across the macOS Spaces transition animation (~300-500ms) where Dock /
+        // newly activated apps may otherwise unhide the cursor.
+        id_sidecar_schedule_park_at_origin(gen, 70);
+        id_sidecar_schedule_hide_reassert(gen, 180);
+        id_sidecar_schedule_hide_reassert(gen, 320);
+        id_sidecar_schedule_hide_reassert(gen, 520);
+    }
 }
 
 void id_macos_set_sidecar_touch_enabled(int32_t enabled) {
@@ -5628,7 +5690,9 @@ int32_t id_macos_move_cursor_to_display(void *handle, int32_t sidecar_touch) {
     }
     if (alreadyInside) {
         if (useSidecar && !fallbackRestore) {
-            id_sidecar_schedule_park_at_origin(touchGen, 80);
+            id_sidecar_arm_warp_suppress(45);
+            id_sidecar_reassert_hidden_after_post(useSidecar, fallbackRestore);
+            id_sidecar_schedule_park_at_origin(touchGen, 100);
         }
         return 0;
     }
@@ -5647,12 +5711,15 @@ int32_t id_macos_move_cursor_to_display(void *handle, int32_t sidecar_touch) {
             CFRelease(move);
         }
     }
+    if (useSidecar && !fallbackRestore) {
+        id_sidecar_arm_warp_suppress(45);
+    }
     atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
     id_sidecar_reassert_hidden_after_post(useSidecar, fallbackRestore);
     // Give WindowServer a brief moment to register the pointer on this display before hotkey injection.
     usleep(15000);
     if (useSidecar && !fallbackRestore) {
-        id_sidecar_schedule_park_at_origin(touchGen, 80);
+        id_sidecar_schedule_park_at_origin(touchGen, 100);
     }
     return fallbackRestore ? 1 : 0;
 }
@@ -5770,6 +5837,9 @@ void id_macos_inject_mouse(
             CGEventPost(kCGSessionEventTap, up);
             CFRelease(up);
         }
+        if (useSidecar && !fallbackRestore) {
+            id_sidecar_arm_warp_suppress(45);
+        }
         atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
         id_sidecar_reassert_hidden_after_post(useSidecar, fallbackRestore);
         if (useSidecar && !fallbackRestore) {
@@ -5833,6 +5903,9 @@ void id_macos_inject_mouse(
         }
         CGEventPost(kCGSessionEventTap, ev);
         CFRelease(ev);
+    }
+    if (useSidecar && !fallbackRestore) {
+        id_sidecar_arm_warp_suppress(45);
     }
     atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
     id_sidecar_reassert_hidden_after_post(useSidecar, fallbackRestore);

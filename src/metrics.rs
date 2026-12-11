@@ -183,16 +183,17 @@ const DIAG_NODE_IDS: [&str; 13] = [
 ];
 static DIAG_ROOT_CAUSES_TOTAL: [AtomicU64; 13] = [ZERO_U64; 13];
 
-const DIAG_TUNING_CATEGORIES: [&str; 5] = [
+const DIAG_TUNING_CATEGORIES: [&str; 6] = [
     "resolution_mismatch",
     "client_decode_slow",
     "network_congestion",
     "browser_decode_pressure",
+    "wifi_send_timeout",
     "other",
 ];
-static DIAG_TUNING_TOTAL: [AtomicU64; 5] = [ZERO_U64; 5];
-static DIAG_TUNING_APPLIED_TOTAL: [AtomicU64; 5] = [ZERO_U64; 5];
-static DIAG_TUNING_UNDONE_TOTAL: [AtomicU64; 5] = [ZERO_U64; 5];
+static DIAG_TUNING_TOTAL: [AtomicU64; 6] = [ZERO_U64; 6];
+static DIAG_TUNING_APPLIED_TOTAL: [AtomicU64; 6] = [ZERO_U64; 6];
+static DIAG_TUNING_UNDONE_TOTAL: [AtomicU64; 6] = [ZERO_U64; 6];
 
 /// Hard upper bound on distinct local `listen_ip` label values tracked in auth metrics so
 /// Prometheus cardinality remains strictly bounded even on hosts with many virtual NICs.

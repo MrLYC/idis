@@ -1617,8 +1617,15 @@ console.log('PASS [4/6]: Trust policy draft/confirm, copy discipline & gesture b
   // 6) Cross-platform Windows clippy guard: Unix-only canal write helpers in wifi.rs must stay #[cfg(not(windows))]
   const wifiSrc = fs.readFileSync(path.join(repoRoot, 'src/transport/wifi.rs'), 'utf8');
   assert.ok(
-    /#\[cfg\(not\(windows\)\)\]\s*\nuse crate::protocol::framing::write_canal_tcp_parts;/.test(wifiSrc),
-    'src/transport/wifi.rs must gate write_canal_tcp_parts under #[cfg(not(windows))] to keep Windows clippy clean'
+    /#\[cfg\(not\(windows\)\)\]\s*\nuse crate::protocol::framing::write_canal_tcp_parts(?:_with_deadline)?;/.test(wifiSrc),
+    'src/transport/wifi.rs must gate write_canal_tcp_parts_with_deadline under #[cfg(not(windows))] to keep Windows clippy clean'
+  );
+  // 6b) macOS Sidecar edge-gesture post-Spaces cursor-hide guardrails
+  assert.ok(
+    bridgeSrc.includes('id_macos_finish_sidecar_hotkey')
+      && bridgeSrc.includes('gSidecarWarpSuppressUntilNs')
+      && bridgeSrc.includes('id_sidecar_schedule_hide_reassert'),
+    'macos/bridge.m must include post-hotkey cursor-hide re-assert & post-warp echo suppression guards'
   );
 
   // 7) macOS main RunLoop & WindowServer anti-freeze guardrail (prevents Activity Monitor "Not Responding")

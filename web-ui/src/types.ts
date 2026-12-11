@@ -199,6 +199,7 @@ export interface AdminSettings {
   last_gesture?: LastGestureInfo | null;
   wifi_enabled?: boolean;
   port_idle_close_secs: number;
+  wifi_send_timeout_secs?: number;
   trust_ttl_hours: number;
   trust_cleanup_mins: number;
   admin_cookie_ttl_hours?: number;
@@ -463,6 +464,7 @@ export interface CliConfigInfo {
   ping_timeout_secs?: number;
   idle_exit_secs?: number;
   port_idle_close_secs?: number;
+  wifi_send_timeout_secs?: number;
   trust_usb?: boolean;
   require_usb_confirm?: boolean;
   low_power?: boolean;

@@ -159,6 +159,7 @@ impl SessionRegistry {
             lock_delay_secs: self.lock_delay_secs(),
             auto_lock_on_disconnect_secs: self.auto_lock_on_disconnect_secs(),
             port_idle_close_secs: self.port_idle_close_secs(),
+            wifi_send_timeout_secs: self.wifi_send_timeout_secs(),
             web_independent_screen: self.is_web_independent_screen(),
             ipad_screen_mode: self.ipad_screen_mode(),
             web_screen_mode: self.web_screen_mode(),
@@ -525,6 +526,13 @@ impl SessionRegistry {
         }
         self.port_idle_close_secs
             .store(eff_cfg.port_idle_close_secs.min(86_400), Ordering::Release);
+        self.wifi_send_timeout_secs.store(
+            eff_cfg.wifi_send_timeout_secs.clamp(
+                crate::user_config::MIN_WIFI_SEND_TIMEOUT_SECS,
+                crate::user_config::MAX_WIFI_SEND_TIMEOUT_SECS,
+            ),
+            Ordering::Release,
+        );
         self.trust_ttl_hours
             .store(eff_cfg.trust_ttl_hours.min(8_760), Ordering::Release);
         self.trust_cleanup_mins

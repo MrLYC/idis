@@ -22,9 +22,59 @@ const FS_HUD_POS_STORAGE_KEY = 'idis_fs_hud_pos_v1';
 let fsHudCustomPos = null; // { rx: 0..1, ry: 0..1 } normalized viewport coordinates
 let fsHudDragState = null;
 const CTRL_TOGGLE_HOTKEY_STORAGE_KEY = 'idis_ctrl_toggle_hotkey_v1';
+const CTRL_SHOW_LOCAL_CURSOR_STORAGE_KEY = 'idis_ctrl_show_local_cursor_v1';
 const DEFAULT_CTRL_TOGGLE_HOTKEY = { ctrl: true, shift: true, alt: false, meta: false, code: 'KeyM', key: 'M' };
 let controlToggleHotkey = { ...DEFAULT_CTRL_TOGGLE_HOTKEY };
 let controlHotkeyRecording = false;
+let showLocalCursorInControl = false;
+
+function loadControlLocalCursorPref() {
+  try {
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(CTRL_SHOW_LOCAL_CURSOR_STORAGE_KEY) : null;
+    showLocalCursorInControl = raw === '1';
+  } catch (_) {
+    showLocalCursorInControl = false;
+  }
+}
+
+function syncLocalCursorToggleUi() {
+  const activeCtrl = isRemoteControlActive();
+  const label = showLocalCursorInControl ? '🖱 显本机鼠' : '🖱 隐本机鼠';
+  const title = showLocalCursorInControl
+    ? '当前主控已显示本机鼠标（点击切换为隐藏）'
+    : '当前主控已隐藏本机鼠标（避免双光标重影，点击切换为显示）';
+  const btn = document.getElementById('btnToggleLocalCursor');
+  if (btn) {
+    btn.textContent = label;
+    btn.title = title;
+    btn.setAttribute('aria-pressed', showLocalCursorInControl ? 'true' : 'false');
+    btn.className = showLocalCursorInControl ? 'primary' : '';
+  }
+  const fsBtn = document.getElementById('fsBtnToggleLocalCursor');
+  if (fsBtn) {
+    fsBtn.textContent = label;
+    fsBtn.title = title;
+    fsBtn.setAttribute('aria-pressed', showLocalCursorInControl ? 'true' : 'false');
+    fsBtn.className = `${showLocalCursorInControl ? 'primary' : ''}${activeCtrl ? '' : ' hidden'}`.trim();
+  }
+}
+
+function toggleControlLocalCursor() {
+  showLocalCursorInControl = !showLocalCursorInControl;
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(CTRL_SHOW_LOCAL_CURSOR_STORAGE_KEY, showLocalCursorInControl ? '1' : '0');
+    }
+  } catch (_) {}
+  syncLocalCursorToggleUi();
+  syncRemoteCursorLocalHide();
+  showToast(
+    showLocalCursorInControl
+      ? '主控时已显示本机浏览器鼠标'
+      : '主控时已隐藏本机浏览器鼠标（避免双光标重影）',
+    'info',
+  );
+}
 
 function isRemoteControlActive() {
   return !!(remoteControlGranted && remoteControlActive && ws && ws.readyState === WebSocket.OPEN);
@@ -149,6 +199,7 @@ function updateControlUi() {
     if (stage) stage.style.cursor = '';
   }
   updateFullscreenButton();
+  syncLocalCursorToggleUi();
   syncRemoteCursorLocalHide();
 }
 
@@ -174,7 +225,7 @@ let remoteCursorPngNatH = 0;
 function syncRemoteCursorLocalHide() {
   const stage = document.getElementById('viewerStage');
   if (!stage) return;
-  const hideLocal = isRemoteControlActive() && clientCursorEnabled && remoteCursorVisible && !p2pHostLocked;
+  const hideLocal = isRemoteControlActive() && !showLocalCursorInControl && !p2pHostLocked;
   stage.classList.toggle('client-cursor-hide-local', hideLocal);
 }
 

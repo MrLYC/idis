@@ -605,6 +605,7 @@ impl DisplayBackend for LinuxBackend {
             screen_recording_granted: true,
             secure_desktop_capture: false,
             can_send_sas: false,
+            sidecar_touch: false,
         }
     }
 

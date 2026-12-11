@@ -1,0 +1,81 @@
+name: Miri Undefined Behavior Check
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "src/protocol/**"
+      - "src/diagnostics.rs"
+      - "src/log_events.rs"
+      - "src/metrics.rs"
+      - "src/user_config.rs"
+      - "src/web/auth_store.rs"
+      - "src/web/http.rs"
+      - "src/web/p2p.rs"
+      - "src/web/routes.rs"
+      - "src/session/gestures.rs"
+      - ".github/workflows/miri.yml"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "src/protocol/**"
+      - "src/diagnostics.rs"
+      - "src/log_events.rs"
+      - "src/metrics.rs"
+      - "src/user_config.rs"
+      - "src/web/auth_store.rs"
+      - "src/web/http.rs"
+      - "src/web/p2p.rs"
+      - "src/web/routes.rs"
+      - "src/session/gestures.rs"
+      - ".github/workflows/miri.yml"
+  schedule:
+    # Run weekly on Sundays at 04:00 UTC to catch compiler/stdlib UB regressions early
+    - cron: '0 4 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: miri-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  miri:
+    name: Miri Pure-Rust UB Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust nightly with Miri
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: miri
+
+      - name: Run Miri on pure-Rust protocol, crypto, parser, and metrics tests
+        env:
+          MIRIFLAGS: "-Zmiri-disable-isolation -Zmiri-strict-provenance"
+        run: |
+          cargo +nightly miri test --locked --lib -- \
+            protocol:: \
+            log_events:: \
+            user_config:: \
+            metrics:: \
+            web::auth_store:: \
+            web::p2p::tests:: \
+            web::routes::route_policy_tests:: \
+            web::tests::constant_time_eq_works \
+            web::tests::rfc6455_websocket_accept_vector \
+            web::tls::tests::parse_ \
+            session::gestures::tests::

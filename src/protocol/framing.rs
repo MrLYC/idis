@@ -213,6 +213,112 @@ pub fn write_canal_parts<W: Write>(writer: &mut W, parts: &[&[u8]]) -> Result<()
     )
 }
 
+/// Write an `MSMCanalSocket` length-prefixed block to a `TcpStream` under a strict wall-clock
+/// `deadline`, shrinking `SO_SNDTIMEO` to the remaining budget before every 64 KiB `write_vectored`
+/// chunk so multi-chunk frames cannot stack multiple `SO_SNDTIMEO` windows past the deadline.
+pub fn write_canal_tcp_parts_with_deadline(
+    stream: &TcpStream,
+    parts: &[&[u8]],
+    deadline: Instant,
+) -> Result<()> {
+    let total: usize = parts.iter().map(|p| p.len()).sum();
+    if total > MAX_FRAME_SIZE {
+        bail!("MSMCanalSocket block too large: {total} bytes");
+    }
+    let len_bytes = (total as u32).to_le_bytes();
+    let mut stack: [&[u8]; 8] = [&[]; 8];
+    let mut heap: Vec<&[u8]>;
+    let all: &[&[u8]] = if parts.len() <= 7 {
+        stack[0] = &len_bytes;
+        for (i, p) in parts.iter().enumerate() {
+            stack[i + 1] = p;
+        }
+        &stack[..1 + parts.len()]
+    } else {
+        heap = Vec::with_capacity(1 + parts.len());
+        heap.push(&len_bytes);
+        heap.extend_from_slice(parts);
+        &heap
+    };
+
+    let orig_timeout = stream.write_timeout().ok().flatten();
+    let start = Instant::now();
+    let mut idx = 0usize;
+    let mut off = 0usize;
+    let mut s = stream;
+    let res: Result<()> = loop {
+        while idx < all.len() && off >= all[idx].len() {
+            idx += 1;
+            off = 0;
+        }
+        if idx >= all.len() {
+            break s.flush().map_err(Into::into);
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            break Err(anyhow::anyhow!(
+                "write_vectored frame deadline exceeded ({}ms)",
+                start.elapsed().as_millis()
+            ));
+        }
+        let _ = stream.set_write_timeout(Some(rem));
+        const MAX_TCP_WRITE_CHUNK: usize = 64 * 1024;
+        let mut ios: [IoSlice<'_>; 8] = [IoSlice::new(&[]); 8];
+        let mut n_ios = 0usize;
+        let mut chunk_budget = MAX_TCP_WRITE_CHUNK;
+        for (k, p) in all[idx..].iter().enumerate().take(8) {
+            let slice = if k == 0 { &p[off..] } else { p };
+            if !slice.is_empty() {
+                let take = slice.len().min(chunk_budget);
+                ios[n_ios] = IoSlice::new(&slice[..take]);
+                n_ios += 1;
+                chunk_budget -= take;
+                if chunk_budget == 0 {
+                    break;
+                }
+            }
+        }
+        if n_ios == 0 {
+            break s.flush().map_err(Into::into);
+        }
+        let n = match s.write_vectored(&ios[..n_ios]) {
+            Ok(0) => break Err(anyhow::anyhow!("write_vectored returned 0 bytes (connection closed)")),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => break Err(e.into()),
+        };
+        let mut rem_bytes = n;
+        while rem_bytes > 0 && idx < all.len() {
+            let avail = all[idx].len() - off;
+            if rem_bytes < avail {
+                off += rem_bytes;
+                rem_bytes = 0;
+            } else {
+                rem_bytes -= avail;
+                idx += 1;
+                off = 0;
+            }
+        }
+    };
+    if res.is_ok() {
+        let _ = stream.set_write_timeout(orig_timeout);
+    }
+    res
+}
+
+/// Write an `MSMCanalSocket` length-prefixed block to a `TcpStream` under a strict wall-clock
+/// deadline (honoring any shorter socket `SO_SNDTIMEO`, capped at 5s) with per-chunk `SO_SNDTIMEO`
+/// shrinking.
+pub fn write_canal_tcp_parts(stream: &TcpStream, parts: &[&[u8]]) -> Result<()> {
+    let budget = stream
+        .write_timeout()
+        .ok()
+        .flatten()
+        .map(|t| t.min(MAX_VECTORED_WRITE_DEADLINE))
+        .unwrap_or(MAX_VECTORED_WRITE_DEADLINE);
+    write_canal_tcp_parts_with_deadline(stream, parts, Instant::now() + budget)
+}
+
 /// Write an `MSMCanalSocket` length-prefixed block with an explicit wall-clock deadline.
 pub fn write_canal_block_with_deadline<W: Write>(
     writer: &mut W,
@@ -614,6 +720,42 @@ mod tests {
         assert!(
             read_pt_frame_limited(&mut cur, 256).is_err(),
             "read_pt_frame_limited must reject frame exceeding max_size"
+        );
+    }
+
+    #[test]
+    fn write_canal_tcp_parts_roundtrips_restores_timeout_and_enforces_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_t = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            read_canal_block(&mut s).unwrap()
+        });
+        let (server, _) = listener.accept().unwrap();
+        let orig = Some(Duration::from_secs(5));
+        server.set_write_timeout(orig).unwrap();
+        let payload = vec![0x5Au8; 96 * 1024]; // > 64 KiB to exercise multi-chunk loop
+        write_canal_tcp_parts(&server, &[b"hdr:", &payload]).unwrap();
+        assert_eq!(
+            server.write_timeout().unwrap(),
+            orig,
+            "write_canal_tcp_parts must restore original SO_SNDTIMEO after success"
+        );
+        let got = client_t.join().unwrap().unwrap();
+        assert_eq!(&got[..4], b"hdr:");
+        assert_eq!(&got[4..], payload.as_slice());
+
+        // Expired deadline must fail immediately without hanging
+        let err = write_canal_tcp_parts_with_deadline(
+            &server,
+            &[b"expired"],
+            Instant::now() - Duration::from_millis(1),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("write_vectored frame deadline exceeded"),
+            "unexpected deadline error: {err:#}"
         );
     }
 }

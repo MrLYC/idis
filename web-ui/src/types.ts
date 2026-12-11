@@ -81,6 +81,7 @@ export interface HostCapabilities {
   input_injection_note?: string;
   ffmpeg_available?: boolean;
   ffmpeg_resolved_path?: string;
+  sidecar_touch?: boolean;
   [key: string]: unknown;
 }
 
@@ -189,6 +190,7 @@ export interface InputStats {
 export interface AdminSettings {
   allow_input: boolean;
   client_cursor: boolean;
+  sidecar_touch?: boolean;
   web_client_cursor?: boolean;
   input_stats?: InputStats;
   gestures?: GesturesConfig;
@@ -447,6 +449,7 @@ export interface CliConfigInfo {
   host_name?: string;
   display_id?: number;
   client_cursor?: boolean;
+  sidecar_touch?: boolean;
   web_client_cursor?: boolean;
   abr_sensitivity?: string;
   half_fps_when_unfocused?: boolean;

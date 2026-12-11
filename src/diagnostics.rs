@@ -1352,7 +1352,8 @@ pub fn analyze_at_with_client_events(
             },
         );
     }
-    if rt.max_abr_tier > 0 || rt.total_dropped_frames >= 30 {
+    let (total_frames, drop_ratio, drop_tier) = compute_drop_congestion(rt);
+    if rt.max_abr_tier > 0 || drop_tier > 0 {
         push_evidence(
             &mut evidence_map,
             "wifi_transport",
@@ -1360,10 +1361,19 @@ pub fn analyze_at_with_client_events(
                 kind: "live_state",
                 severity: Severity::Warn,
                 event_id: None,
-                summary: format!(
-                    "检测到传输拥塞信号（ABR 档位 T{} · 累计丢帧 {}）",
-                    rt.max_abr_tier, rt.total_dropped_frames
-                ),
+                summary: if total_frames >= 20 && drop_ratio >= 0.01 {
+                    format!(
+                        "检测到传输拥塞信号（ABR 档位 T{} · 累计丢帧 {} / {:.1}%）",
+                        rt.max_abr_tier,
+                        rt.total_dropped_frames,
+                        drop_ratio * 100.0
+                    )
+                } else {
+                    format!(
+                        "检测到传输拥塞信号（ABR 档位 T{} · 累计丢帧 {}）",
+                        rt.max_abr_tier, rt.total_dropped_frames
+                    )
+                },
                 detail: "局域网带宽波动或 RTT 升高会触发降档与丢帧。".into(),
                 remediation: "靠近路由器、切至 5GHz Wi-Fi 或改用 USB 数据线直连，也可适当调低码率。".into(),
                 source_hint: "src/session/data_channel.rs".into(),
@@ -1831,6 +1841,36 @@ fn snap_nice_fps(fps: u32) -> u32 {
         .unwrap_or(&15)
 }
 
+/// Compute `(total_frames, drop_ratio, drop_tier)` from session telemetry without treating
+/// tiny lifetime drop ratios on long-running sessions (e.g. 148 drops / 54,000 frames = 0.27%)
+/// as active congestion.
+fn compute_drop_congestion(rt: &RuntimeDiagnosticInput) -> (u64, f64, u32) {
+    let total_sent: u64 = rt.ipad_sessions.iter().map(|s| s.frames_sent).sum();
+    let total_frames = total_sent.saturating_add(rt.total_dropped_frames);
+    let drop_ratio = if total_sent > 0 && total_frames >= 20 {
+        rt.total_dropped_frames as f64 / total_frames as f64
+    } else {
+        0.0
+    };
+    let drop_tier = if total_sent > 0 {
+        if drop_ratio >= 0.25 && rt.total_dropped_frames >= 10 {
+            3u32
+        } else if drop_ratio >= 0.12 && rt.total_dropped_frames >= 10 {
+            2u32
+        } else if drop_ratio >= 0.05 && rt.total_dropped_frames >= 15 {
+            1u32
+        } else {
+            0u32
+        }
+    } else if rt.total_dropped_frames >= 30 {
+        // Fallback when zero frames were delivered (totally stalled stream or synthetic inputs).
+        1u32
+    } else {
+        0u32
+    };
+    (total_frames, drop_ratio, drop_tier)
+}
+
 /// Compute concrete, actionable configuration recommendations from live iPad/Web telemetry:
 /// 1. Resolution / HiDPI oversampling or aspect-ratio mismatch vs physical device panel
 /// 2. Client hardware decoder / overall system stutter (pixel throughput bottleneck)
@@ -2084,13 +2124,7 @@ fn compute_tuning_recommendations(
     }
 
     // 3) Wi-Fi Network Congestion Quantitative Tuning
-    let total_sent: u64 = rt.ipad_sessions.iter().map(|s| s.frames_sent).sum();
-    let total_frames = total_sent.saturating_add(rt.total_dropped_frames);
-    let drop_ratio = if total_frames >= 20 {
-        rt.total_dropped_frames as f64 / total_frames as f64
-    } else {
-        0.0
-    };
+    let (_total_frames, drop_ratio, drop_tier) = compute_drop_congestion(rt);
     let max_wifi_rtt = rt
         .ipad_sessions
         .iter()
@@ -2098,15 +2132,6 @@ fn compute_tuning_recommendations(
         .filter_map(|s| s.rtt_ms)
         .max()
         .unwrap_or(0);
-    let drop_tier = if drop_ratio >= 0.25 {
-        3u32
-    } else if drop_ratio >= 0.12 {
-        2u32
-    } else if drop_ratio >= 0.05 || rt.total_dropped_frames >= 30 {
-        1u32
-    } else {
-        0u32
-    };
     let rtt_tier = if max_wifi_rtt >= 220 {
         2u32
     } else if max_wifi_rtt >= 130 {
@@ -2217,11 +2242,16 @@ fn compute_tuning_recommendations(
         }
 
         if !changes.is_empty() {
+            let tier_label = if eff_tier == rt.max_abr_tier {
+                format!("ABR 档位 T{eff_tier}")
+            } else {
+                format!("ABR 档位 T{} · 拥塞等级 T{eff_tier}", rt.max_abr_tier)
+            };
             recs.push(TuningRecommendation {
                 category: "network_congestion".into(),
                 title: "iPad 弱网拥塞定量调优建议".into(),
                 summary: format!(
-                    "检测到传输拥塞（ABR 档位 T{eff_tier} · 丢帧 {} 帧{}{}），已基于当前吞吐计算安全目标参数",
+                    "检测到传输拥塞（{tier_label} · 丢帧 {} 帧{}{}），已基于当前吞吐计算安全目标参数",
                     rt.total_dropped_frames,
                     if drop_ratio >= 0.01 {
                         format!(" / {:.1}%", drop_ratio * 100.0)
@@ -3590,5 +3620,137 @@ mod tests {
             "IDIS-1205 brute-force 429 must surface auth_lock root cause, got: {:?}",
             r_bf.root_cause_ids
         );
+
+        // 5) Wi-Fi / USB video send deadline failure logs (IDIS-3107 / IDIS-3004)
+        let wifi_send_logs = vec![LogEntry {
+            ts: now - 2,
+            level: "WARN".into(),
+            target: "idis::events".into(),
+            event_id: Some("IDIS-3107".into()),
+            message: "[IDIS-3107] [<redacted>] Wi-Fi video send failed after 137513 frames: write_vectored frame deadline exceeded (5001ms)".into(),
+        }];
+        let r_wsend = analyze_at(now, DiagnosticSymptom::Auto, &rt, &wifi_send_logs, &[]);
+        assert_eq!(r_wsend.overall_status, Severity::Warn);
+        assert!(
+            r_wsend.root_cause_ids.contains(&"wifi_transport".to_string()),
+            "IDIS-3107 video send failure must surface wifi_transport root cause, got: {:?}",
+            r_wsend.root_cause_ids
+        );
+
+        let usb_send_logs = vec![LogEntry {
+            ts: now - 2,
+            level: "WARN".into(),
+            target: "idis::events".into(),
+            event_id: Some("IDIS-3004".into()),
+            message: "[IDIS-3004] [<redacted>] USB video send failed after 500 frames: broken pipe".into(),
+        }];
+        let r_usend = analyze_at(now, DiagnosticSymptom::CannotConnect, &rt, &usb_send_logs, &[]);
+        assert_eq!(r_usend.overall_status, Severity::Warn);
+        assert!(
+            r_usend.root_cause_ids.contains(&"usb_transport".to_string()),
+            "IDIS-3004 video send failure must surface usb_transport root cause, got: {:?}",
+            r_usend.root_cause_ids
+        );
+    }
+
+    #[test]
+    fn long_session_low_drop_ratio_does_not_false_positive_or_downgrade_bitrate() {
+        let now = 1_796_958_217u64;
+        // 1) Long-running 66-minute session: 53,931 frames sent, 148 cumulative drops (0.27%),
+        //    ABR back at T0, steady Wi-Fi RTT 72ms -> must be healthy with zero bitrate downgrade.
+        let rt_long = RuntimeDiagnosticInput {
+            version: "0.6.1".into(),
+            os: "macos".into(),
+            arch: "aarch64".into(),
+            screen_recording_required: true,
+            screen_recording_granted: true,
+            active_ipad_sessions: 1,
+            max_abr_tier: 0,
+            total_dropped_frames: 148,
+            cfg_fps: 30,
+            cfg_bitrate_mbps: 10,
+            cfg_hidpi: 2,
+            cfg_adaptive_quality: true,
+            cfg_auto_max_in_flight: true,
+            cfg_max_in_flight: 4,
+            ipad_sessions: vec![SessionTelemetryInput {
+                transport: "wifi".into(),
+                native_width: 2048,
+                native_height: 1536,
+                logical_width: 1024,
+                logical_height: 768,
+                coded_width: 2048,
+                coded_height: 1536,
+                hidpi: 2,
+                frames_sent: 53_931,
+                dropped_frames: 148,
+                actual_fps: 15.0,
+                actual_bitrate_kbps: 200,
+                in_flight: 1,
+                max_in_flight: 3,
+                auto_max_in_flight: true,
+                abr_tier: 0,
+                rtt_ms: Some(72),
+            }],
+            ..Default::default()
+        };
+        let r_long = analyze_at(now, DiagnosticSymptom::Auto, &rt_long, &[], &[]);
+        assert_eq!(
+            r_long.overall_status,
+            Severity::Ok,
+            "0.27% lifetime drop ratio at ABR T0 must not false-warn: {:?}",
+            r_long.root_cause_ids
+        );
+        assert!(
+            !r_long.root_cause_ids.contains(&"wifi_transport".to_string()),
+            "wifi_transport must not be flagged for 0.27% lifetime drops"
+        );
+        assert!(
+            !r_long
+                .recommended_tuning
+                .iter()
+                .any(|r| r.category == "network_congestion"),
+            "must not repeatedly recommend bitrate downgrade on healthy long-running session: {:?}",
+            r_long.recommended_tuning
+        );
+
+        // 2) Genuine high drop ratio (45 drops / 195 total = 23.1%) while ABR is still T0:
+        //    must flag wifi_transport AND distinguish ABR T0 vs congestion tier T2 cleanly.
+        let rt_drop = RuntimeDiagnosticInput {
+            total_dropped_frames: 45,
+            ipad_sessions: vec![SessionTelemetryInput {
+                frames_sent: 150,
+                dropped_frames: 45,
+                ..rt_long.ipad_sessions[0].clone()
+            }],
+            ..rt_long.clone()
+        };
+        let r_drop = analyze_at(now, DiagnosticSymptom::Auto, &rt_drop, &[], &[]);
+        assert_eq!(r_drop.overall_status, Severity::Warn);
+        assert!(r_drop.root_cause_ids.contains(&"wifi_transport".to_string()));
+        let rec = r_drop
+            .recommended_tuning
+            .iter()
+            .find(|r| r.category == "network_congestion")
+            .expect("23% drop ratio must trigger network_congestion recommendation");
+        assert!(
+            rec.summary.contains("ABR 档位 T0 · 拥塞等级 T2"),
+            "summary must not mislabel congestion tier as ABR tier: {}",
+            rec.summary
+        );
+
+        // 3) Zero-delivered stalled stream fallback (>= 30 drops, 0 frames sent) still warns.
+        let rt_stalled = RuntimeDiagnosticInput {
+            total_dropped_frames: 40,
+            ipad_sessions: vec![SessionTelemetryInput {
+                frames_sent: 0,
+                dropped_frames: 40,
+                ..rt_long.ipad_sessions[0].clone()
+            }],
+            ..rt_long
+        };
+        let r_stalled = analyze_at(now, DiagnosticSymptom::Auto, &rt_stalled, &[], &[]);
+        assert_eq!(r_stalled.overall_status, Severity::Warn);
+        assert!(r_stalled.root_cause_ids.contains(&"wifi_transport".to_string()));
     }
 }

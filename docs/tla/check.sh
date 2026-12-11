@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TLA_URL="${TLA2TOOLS_URL:-https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar}"
+TLA_URL="${TLA2TOOLS_URL:-https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar}"
 TLA_SHA256="${TLA2TOOLS_SHA256:-936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88}"
 DEFAULT_DOWNLOAD_PATH="/tmp/tla2tools.jar"
 
@@ -54,6 +54,7 @@ if [[ ${#SPECS[@]} -eq 0 ]]; then
     "ConfigAndPresets"
     "ViewerControlAndUiState"
     "DiagnosticsCausalGraph"
+    "SidecarTouchCursor"
   )
 fi
 

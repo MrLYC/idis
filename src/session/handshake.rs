@@ -1440,6 +1440,7 @@ impl SessionRegistry {
                 Self::release_stuck_mouse_handle(&cap.handle, stuck_mouse);
                 cap.shutdown();
             }
+            self.backend.restore_sidecar_cursor();
             let was_follow_owner = self
                 .web_follow_ipad_session_id
                 .compare_exchange(sid, 0, Ordering::AcqRel, Ordering::Acquire)
@@ -1520,6 +1521,7 @@ impl SessionRegistry {
         }
         self.kick_all_web_viewers();
         self.close_all_ipad_sessions();
+        self.backend.restore_sidecar_cursor();
         self.stop_standalone_web_capture_if_no_viewers();
         self.shutdown_all_virtual_displays();
     }

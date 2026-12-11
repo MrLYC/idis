@@ -21,11 +21,13 @@ impl SessionRegistry {
         self.notify_lifecycle_wakeup();
     }
 
-    /// True if any iPad session (including pre-auth/handshaking), Web viewer, or ephemeral standalone virtual display is currently active.
+    /// True if any iPad session (including pre-auth/handshaking), Web viewer, standalone virtual
+    /// display, or continuous screenshot worker is currently active.
     pub fn has_any_sessions_or_viewers(&self) -> bool {
         !self.sessions.lock().unwrap().is_empty()
             || !self.web_subscribers.lock().unwrap().is_empty()
             || self.has_standalone_virtual_displays()
+            || self.is_auto_screenshot_running()
     }
 
     /// Block with zero periodic CPU wakeups while idle until either:
@@ -121,11 +123,19 @@ impl SessionRegistry {
 
     /// Called when the host detects a sleep/wake clock jump so active sessions and `--idle-exit-secs`
     /// receive a clean post-wake grace window instead of being instantaneously reaped on wake.
+    ///
+    /// Idle external listening ports (`port_idle_close_secs`) are ONLY refreshed if active clients
+    /// were connected on that port — waking from overnight sleep with 0 connected clients must NOT
+    /// reset port idle timers, and instead immediately wakes the watchdog to close overdue ports.
     pub fn on_system_wake(&self) {
         let now = Instant::now();
         self.record_external_activity();
-        self.record_wifi_activity();
-        self.record_web_activity();
+        if self.has_active_wifi_sessions() {
+            self.record_wifi_activity();
+        }
+        if self.active_viewer_port_subscribers() > 0 {
+            self.record_web_activity();
+        }
         self.cancel_auto_lock_on_disconnect("system_wake");
         if let Ok(mut g) = self.wake_grace_until.lock() {
             *g = Some(now + Duration::from_secs(15));
@@ -143,6 +153,9 @@ impl SessionRegistry {
                 }
             }
         }
+        // Wake `web-port-idle-watchdog` immediately so ports whose wall-clock idle limit elapsed
+        // while the host was asleep are closed promptly upon wake instead of waiting on a stale sleep.
+        self.notify_lifecycle_wakeup();
     }
 
     pub fn lock_action_ipad(&self) -> LockAction {
@@ -932,8 +945,9 @@ impl SessionRegistry {
             .is_some_and(|until| Instant::now() < until)
     }
 
-    /// Returns `None` while at least one authorized/pending screen session or Web viewer is active;
-    /// otherwise returns how long the process has been idle since startup or the last activity.
+    /// Returns `None` while at least one authorized/pending screen session, Web viewer, standalone
+    /// virtual display, or continuous screenshot task is active; otherwise returns how long the
+    /// process has been idle since startup or the last activity.
     pub fn idle_duration(&self) -> Option<Duration> {
         let has_sessions = self
             .sessions
@@ -943,7 +957,8 @@ impl SessionRegistry {
             .any(|s| s.authorized || s.awaiting_confirm);
         let has_viewers = !self.web_subscribers.lock().unwrap().is_empty();
         let has_vds = self.has_standalone_virtual_displays();
-        if has_sessions || has_viewers || has_vds {
+        let has_auto_shot = self.is_auto_screenshot_running();
+        if has_sessions || has_viewers || has_vds || has_auto_shot {
             return None;
         }
         Some(self.last_global_activity.lock().unwrap().elapsed())

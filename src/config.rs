@@ -427,6 +427,14 @@ pub struct AppConfig {
     #[arg(long = "no-client-cursor", default_value_t = false, conflicts_with = "client_cursor", help_heading = "Display & Capture")]
     pub no_client_cursor: bool,
 
+    /// macOS Sidecar-style iPad touch: hide global cursor during iPad touch and restore it to its previous screen/position when moving the physical mouse
+    #[arg(long, default_value_t = false, conflicts_with = "no_sidecar_touch", help_heading = "Display & Capture")]
+    pub sidecar_touch: bool,
+
+    /// Explicitly disable macOS Sidecar-style iPad touch (overrides ~/.config/idis.yaml)
+    #[arg(long = "no-sidecar-touch", default_value_t = false, conflicts_with = "sidecar_touch", help_heading = "Display & Capture")]
+    pub no_sidecar_touch: bool,
+
     /// Whitelist of allowed client device fingerprints (e.g. fp:a1b2c3d4e5f60718293a4b5c; can be specified multiple times)
     #[arg(long = "allow-fingerprint", help_heading = "Security & Access")]
     pub allow_fingerprints: Vec<String>,

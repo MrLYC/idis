@@ -1,7 +1,7 @@
 use crate::config::AppConfig;
 use crate::platform::{BonjourHandle, DisplayBackend};
 #[cfg(not(windows))]
-use crate::protocol::framing::{write_canal_block, write_canal_parts};
+use crate::protocol::framing::write_canal_tcp_parts;
 use crate::protocol::framing::{
     read_canal_block_limited, read_canal_block_limited_deadline, MAX_CONTROL_FRAME_SIZE,
     MAX_PREAUTH_FRAME_SIZE,
@@ -137,10 +137,7 @@ impl FrameWriter for TcpCanalWriter {
         #[cfg(windows)]
         let res = self.write_canal_parts_windows(&[payload]);
         #[cfg(not(windows))]
-        let res = {
-            let mut s = &self.stream;
-            write_canal_block(&mut s, payload)
-        };
+        let res = write_canal_tcp_parts(&self.stream, &[payload]);
         if res.is_err() {
             // Immediately close on any partial-write/timeout error to prevent permanent frame desync.
             self.closed.store(true, Ordering::Release);
@@ -157,10 +154,7 @@ impl FrameWriter for TcpCanalWriter {
         #[cfg(windows)]
         let res = self.write_canal_parts_windows(parts);
         #[cfg(not(windows))]
-        let res = {
-            let mut s = &self.stream;
-            write_canal_parts(&mut s, parts)
-        };
+        let res = write_canal_tcp_parts(&self.stream, parts);
         if res.is_err() {
             self.closed.store(true, Ordering::Release);
             let _ = self.stream.shutdown(Shutdown::Both);
@@ -218,7 +212,7 @@ pub struct WifiServerController {
     registry: Arc<SessionRegistry>,
     global_stop: Arc<AtomicBool>,
     op_lock: Mutex<()>,
-    state: Mutex<Option<(WifiServerHandle, Instant)>>,
+    state: Mutex<Option<(WifiServerHandle, std::time::SystemTime)>>,
 }
 
 impl WifiServerController {
@@ -263,7 +257,7 @@ impl WifiServerController {
             prebound_data,
         )?;
         let addrs = (handle.telemetry_addr, handle.data_addr);
-        *self.state.lock().unwrap() = Some((handle, Instant::now()));
+        *self.state.lock().unwrap() = Some((handle, std::time::SystemTime::now()));
         self.registry.record_wifi_activity();
         self.registry.notify_lifecycle_wakeup();
         crate::debug_trace::record(
@@ -320,21 +314,40 @@ impl WifiServerController {
     }
 
     pub fn idle_duration(&self) -> Option<Duration> {
+        self.idle_duration_at(std::time::SystemTime::now())
+    }
+
+    pub fn idle_duration_at(&self, now: std::time::SystemTime) -> Option<Duration> {
         let opened_at = self.state.lock().unwrap().as_ref().map(|(_, ts)| *ts)?;
         if self.registry.has_active_wifi_sessions() {
             self.registry.record_wifi_activity();
             return None;
         }
         let last = opened_at.max(self.registry.last_wifi_activity());
-        Some(last.elapsed())
+        Some(now.duration_since(last).unwrap_or_default())
     }
 
     pub fn remaining_idle_close(&self, limit_secs: u64) -> Option<Duration> {
+        self.remaining_idle_close_at(limit_secs, std::time::SystemTime::now())
+    }
+
+    pub fn remaining_idle_close_at(
+        &self,
+        limit_secs: u64,
+        now: std::time::SystemTime,
+    ) -> Option<Duration> {
         if limit_secs == 0 {
             return None;
         }
-        let idle = self.idle_duration()?;
+        let idle = self.idle_duration_at(now)?;
         Some(Duration::from_secs(limit_secs).saturating_sub(idle))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_opened_at_for_test(&self, ts: std::time::SystemTime) {
+        if let Some((_, ref mut opened_at)) = *self.state.lock().unwrap() {
+            *opened_at = ts;
+        }
     }
 
     pub fn tick_idle_close(&self, limit_secs: u64) -> bool {

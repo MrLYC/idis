@@ -70,6 +70,8 @@ fn base_config() -> AppConfig {
         usbmuxd_addr: "127.0.0.1:0".to_string(),
         client_cursor: false,
         no_client_cursor: false,
+        sidecar_touch: false,
+        no_sidecar_touch: false,
         half_fps_unfocused: false,
         no_half_fps_unfocused: false,
         allow_fingerprints: Vec::new(),

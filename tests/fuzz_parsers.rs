@@ -374,3 +374,55 @@ fn fuzz_crash_backtrace_and_macos_ips_parsers_never_panic_and_enforce_bounds() {
         }
     }
 }
+
+#[test]
+fn fuzz_signed_admin_cookie_and_listen_ip_never_panic() {
+    use idis::metrics::canonical_listen_ip;
+    use idis::web::fuzz_hooks::fuzz_verify_signed_admin_cookie;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let corpus: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        b"v1.00112233445566778899aabbccddeeff.1700000000.1700003600.0000000000000000000000000000000000000000000000000000000000000000".to_vec(),
+        b"v1....".to_vec(),
+        b"v2.bad.1.2.3".to_vec(),
+        format!("v1.{}.{}.{}.{}", "a".repeat(4096), u64::MAX, u64::MAX, "0".repeat(4096))
+            .into_bytes(),
+        "v1.中文🔥.1700000000.1700003600.deadbeef".as_bytes().to_vec(),
+    ];
+
+    for raw in &corpus {
+        assert!(!fuzz_verify_signed_admin_cookie(raw));
+    }
+
+    for seed in fuzz_seeds(0xA106, 64) {
+        let mut rng = FuzzRng::new(seed);
+        for _ in 0..16 {
+            let base = rng.pick(&corpus);
+            let m = mutate_bytes(&mut rng, base, 16 * 1024);
+            assert!(!fuzz_verify_signed_admin_cookie(&m));
+        }
+    }
+
+    // Exercise IPv4, IPv6, and IPv4-mapped IPv6 canonicalization.
+    assert_eq!(
+        canonical_listen_ip(IpAddr::V6(Ipv4Addr::new(127, 0, 0, 1).to_ipv6_mapped())),
+        "127.0.0.1"
+    );
+    assert_eq!(canonical_listen_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)), "::1");
+    for seed in fuzz_seeds(0xA107, 32) {
+        let mut rng = FuzzRng::new(seed);
+        let octs = [
+            rng.next_u64() as u8,
+            rng.next_u64() as u8,
+            rng.next_u64() as u8,
+            rng.next_u64() as u8,
+        ];
+        let v4 = Ipv4Addr::from(octs);
+        assert_eq!(canonical_listen_ip(IpAddr::V4(v4)), v4.to_string());
+        assert_eq!(
+            canonical_listen_ip(IpAddr::V6(v4.to_ipv6_mapped())),
+            v4.to_string()
+        );
+    }
+}

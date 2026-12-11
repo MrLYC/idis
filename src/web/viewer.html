@@ -466,6 +466,7 @@
           <span class="row hidden" id="controlQuickKeys" style="gap:4px">
             <button type="button" class="primary" id="btnMobileKeyboard" onclick="toggleMobileKeyboard()" title="呼出移动端软键盘与常用功能键">⌨️ 键盘</button>
             <button type="button" id="btnClipboardSync" onclick="toggleClipboardDock()" title="主控专属剪贴板同步（手动读取或写入主机纯文本剪贴板）">📋 剪贴板</button>
+            <button type="button" id="btnToggleLocalCursor" aria-pressed="false" onclick="toggleControlLocalCursor()" title="当前主控已隐藏本机鼠标（避免双光标重影），点击切换为显示">🖱 隐本机鼠</button>
             <button type="button" onclick="sendQuickKeySpecial(0x35)" title="发送 Esc">Esc</button>
             <button type="button" onclick="sendQuickKeySpecial(0x30)" title="发送 Tab">Tab</button>
             <button type="button" onclick="sendQuickKeySpecial(0x33)" title="发送退格">⌫</button>
@@ -507,6 +508,7 @@
           <button type="button" class="hidden" id="fsBtnControlHotkeyCfg" onclick="toggleControlHotkeyPopover()" title="配置快速切换主控/观看模式的快捷键">⌨️ 热键</button>
           <button class="primary hidden" id="fsBtnMobileKeyboard" onclick="toggleMobileKeyboard()" title="呼出软键盘">⌨️ 键盘</button>
           <button class="hidden" id="fsBtnClipboardSync" onclick="toggleClipboardDock()" title="主控专属剪贴板同步">📋 剪贴板</button>
+          <button type="button" class="hidden" id="fsBtnToggleLocalCursor" aria-pressed="false" onclick="toggleControlLocalCursor()" title="切换主控时是否显示本机浏览器鼠标">🖱 隐本机鼠</button>
           <span class="zoom-group" id="fsZoomGroup">
             <button aria-label="缩小" onclick="stepViewZoom(-0.25)">−</button>
             <button id="fsBtnZoomReset" aria-label="重置缩放" onclick="resetViewZoom()">100%</button>
@@ -2788,9 +2790,55 @@ const FS_HUD_POS_STORAGE_KEY = 'idis_fs_hud_pos_v1';
 let fsHudCustomPos = null; // { rx: 0..1, ry: 0..1 } normalized viewport coordinates
 let fsHudDragState = null;
 const CTRL_TOGGLE_HOTKEY_STORAGE_KEY = 'idis_ctrl_toggle_hotkey_v1';
+const CTRL_SHOW_LOCAL_CURSOR_STORAGE_KEY = 'idis_ctrl_show_local_cursor_v1';
 const DEFAULT_CTRL_TOGGLE_HOTKEY = { ctrl: true, shift: true, alt: false, meta: false, code: 'KeyM', key: 'M' };
 let controlToggleHotkey = { ...DEFAULT_CTRL_TOGGLE_HOTKEY };
 let controlHotkeyRecording = false;
+let showLocalCursorInControl = false;
+function loadControlLocalCursorPref() {
+    try {
+        const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(CTRL_SHOW_LOCAL_CURSOR_STORAGE_KEY) : null;
+        showLocalCursorInControl = raw === '1';
+    }
+    catch (_) {
+        showLocalCursorInControl = false;
+    }
+}
+function syncLocalCursorToggleUi() {
+    const activeCtrl = isRemoteControlActive();
+    const label = showLocalCursorInControl ? '🖱 显本机鼠' : '🖱 隐本机鼠';
+    const title = showLocalCursorInControl
+        ? '当前主控已显示本机鼠标（点击切换为隐藏）'
+        : '当前主控已隐藏本机鼠标（避免双光标重影，点击切换为显示）';
+    const btn = document.getElementById('btnToggleLocalCursor');
+    if (btn) {
+        btn.textContent = label;
+        btn.title = title;
+        btn.setAttribute('aria-pressed', showLocalCursorInControl ? 'true' : 'false');
+        btn.className = showLocalCursorInControl ? 'primary' : '';
+    }
+    const fsBtn = document.getElementById('fsBtnToggleLocalCursor');
+    if (fsBtn) {
+        fsBtn.textContent = label;
+        fsBtn.title = title;
+        fsBtn.setAttribute('aria-pressed', showLocalCursorInControl ? 'true' : 'false');
+        fsBtn.className = `${showLocalCursorInControl ? 'primary' : ''}${activeCtrl ? '' : ' hidden'}`.trim();
+    }
+}
+function toggleControlLocalCursor() {
+    showLocalCursorInControl = !showLocalCursorInControl;
+    try {
+        if (typeof localStorage !== 'undefined') {
+            localStorage.setItem(CTRL_SHOW_LOCAL_CURSOR_STORAGE_KEY, showLocalCursorInControl ? '1' : '0');
+        }
+    }
+    catch (_) { }
+    syncLocalCursorToggleUi();
+    syncRemoteCursorLocalHide();
+    showToast(showLocalCursorInControl
+        ? '主控时已显示本机浏览器鼠标'
+        : '主控时已隐藏本机浏览器鼠标（避免双光标重影）', 'info');
+}
 function isRemoteControlActive() {
     return !!(remoteControlGranted && remoteControlActive && ws && ws.readyState === WebSocket.OPEN);
 }
@@ -2934,6 +2982,7 @@ function updateControlUi() {
             stage.style.cursor = '';
     }
     updateFullscreenButton();
+    syncLocalCursorToggleUi();
     syncRemoteCursorLocalHide();
 }
 const FALLBACK_CURSOR_SVG_URI = 'data:image/svg+xml;utf8,' +
@@ -2954,7 +3003,7 @@ function syncRemoteCursorLocalHide() {
     const stage = document.getElementById('viewerStage');
     if (!stage)
         return;
-    const hideLocal = isRemoteControlActive() && clientCursorEnabled && remoteCursorVisible && !p2pHostLocked;
+    const hideLocal = isRemoteControlActive() && !showLocalCursorInControl && !p2pHostLocked;
     stage.classList.toggle('client-cursor-hide-local', hideLocal);
 }
 function renderRemoteCursor() {
@@ -4550,7 +4599,9 @@ function applyControlHotkeyPreset(preset) {
     }
 }
 loadControlToggleHotkey();
+loadControlLocalCursorPref();
 updateControlHotkeyPopoverUi();
+syncLocalCursorToggleUi();
 function wakeFsHud(evOrForce) {
     if (!isFloatingHudMode())
         return;

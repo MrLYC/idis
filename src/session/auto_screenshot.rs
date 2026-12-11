@@ -185,9 +185,21 @@ struct AutoScreenshotWorkerCtx {
     screenshot_dir: Arc<Mutex<String>>,
     ffmpeg_path: Arc<Mutex<String>>,
     host_screen_locked: Arc<AtomicBool>,
+    last_global_activity: Arc<Mutex<Instant>>,
+    activity_signal: Arc<(Mutex<u64>, Condvar)>,
 }
 
 impl AutoScreenshotWorkerCtx {
+    fn record_activity_and_wake(&self) {
+        if let Ok(mut ts) = self.last_global_activity.lock() {
+            *ts = Instant::now();
+        }
+        let (lock, cvar) = &*self.activity_signal;
+        if let Ok(mut seq) = lock.lock() {
+            *seq = seq.wrapping_add(1);
+            cvar.notify_all();
+        }
+    }
     fn is_host_locked(&self) -> bool {
         self.host_screen_locked.load(Ordering::Acquire) || self.backend.is_host_screen_locked()
     }
@@ -320,6 +332,8 @@ impl SessionRegistry {
                 screenshot_dir: self.screenshot_dir.clone(),
                 ffmpeg_path: self.ffmpeg_path.clone(),
                 host_screen_locked: self.host_screen_locked.clone(),
+                last_global_activity: self.last_global_activity.clone(),
+                activity_signal: self.activity_signal.clone(),
             };
             let cfg_log = cfg.clone();
             let handle = thread::Builder::new()
@@ -468,15 +482,27 @@ impl SessionRegistry {
     }
 }
 
-fn finish_worker_with_reason(mgr: &AutoScreenshotManager, gen_id: u64, reason: &str) {
-    let mut g = mgr.inner.lock().unwrap();
-    if g.generation == gen_id && g.running {
-        g.running = false;
-        g.waiting_for_change = false;
-        g.stop_reason = Some(reason.to_string());
-        mgr.running_hint.store(false, Ordering::Release);
-        mgr.waiting_for_change_hint.store(false, Ordering::Release);
-        info!("Continuous screenshot stopped automatically (gen={gen_id}, reason={reason})");
+fn finish_worker_with_reason(ctx: &AutoScreenshotWorkerCtx, gen_id: u64, reason: &str) {
+    let stopped = {
+        let mut g = ctx.manager.inner.lock().unwrap();
+        if g.generation == gen_id && g.running {
+            g.running = false;
+            g.waiting_for_change = false;
+            g.stop_reason = Some(reason.to_string());
+            ctx.manager.running_hint.store(false, Ordering::Release);
+            ctx.manager
+                .waiting_for_change_hint
+                .store(false, Ordering::Release);
+            info!("Continuous screenshot stopped automatically (gen={gen_id}, reason={reason})");
+            true
+        } else {
+            false
+        }
+    };
+    // Release `manager.inner` BEFORE touching leaf lifecycle locks so lock order is preserved and
+    // `--idle-exit-secs` starts a fresh countdown after continuous screenshot finishes.
+    if stopped {
+        ctx.record_activity_and_wake();
     }
 }
 
@@ -511,18 +537,18 @@ fn run_auto_screenshot_worker(
         }
 
         if cfg.duration_secs > 0 && started_at.elapsed() >= Duration::from_secs(cfg.duration_secs) {
-            finish_worker_with_reason(&ctx.manager, gen_id, "duration_elapsed");
+            finish_worker_with_reason(&ctx, gen_id, "duration_elapsed");
             return;
         }
 
         if cfg.stop_on_lock && ctx.is_host_locked() {
-            finish_worker_with_reason(&ctx.manager, gen_id, "host_screen_locked");
+            finish_worker_with_reason(&ctx, gen_id, "host_screen_locked");
             return;
         }
 
         let Some(target) = ctx.resolve_target(&cfg.screen_id) else {
             if cfg.stop_on_screen_gone {
-                finish_worker_with_reason(&ctx.manager, gen_id, "target_screen_removed");
+                finish_worker_with_reason(&ctx, gen_id, "target_screen_removed");
                 return;
             }
             set_worker_error(&ctx.manager, gen_id, "目标屏幕暂不可用，等待恢复".to_string());
@@ -676,7 +702,7 @@ fn run_auto_screenshot_worker(
         // so a concurrent stop/lock never leaves an uncounted stray PNG on disk.
         if cfg.stop_on_lock && ctx.is_host_locked() {
             let _ = std::fs::remove_file(&tmp_path);
-            finish_worker_with_reason(&ctx.manager, gen_id, "host_screen_locked");
+            finish_worker_with_reason(&ctx, gen_id, "host_screen_locked");
             return;
         }
         {
@@ -731,7 +757,7 @@ fn run_auto_screenshot_worker(
             }
         };
         if let Some(reason) = stop_reason_after {
-            finish_worker_with_reason(&ctx.manager, gen_id, reason);
+            finish_worker_with_reason(&ctx, gen_id, reason);
             return;
         }
         next_capture_at = Instant::now() + interval;

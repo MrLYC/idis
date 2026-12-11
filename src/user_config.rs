@@ -791,6 +791,8 @@ pub struct ConfigPreset {
     pub allow_input: bool,
     #[serde(default)]
     pub client_cursor: bool,
+    #[serde(default = "default_true")]
+    pub sidecar_touch: bool,
     #[serde(default = "default_max_extended_screens")]
     pub max_extended_screens: usize,
     #[serde(default)]
@@ -846,6 +848,7 @@ impl ConfigPreset {
             low_power: cfg.low_power,
             allow_input: cfg.allow_input,
             client_cursor: cfg.client_cursor,
+            sidecar_touch: cfg.sidecar_touch,
             max_extended_screens: cfg.max_extended_screens,
             max_web_viewers: cfg.max_web_viewers,
             auto_max_in_flight: cfg.auto_max_in_flight,
@@ -868,6 +871,7 @@ impl ConfigPreset {
         target.low_power = self.low_power;
         target.allow_input = self.allow_input;
         target.client_cursor = self.client_cursor;
+        target.sidecar_touch = self.sidecar_touch;
         target.max_extended_screens = self.max_extended_screens;
         target.max_web_viewers = self.max_web_viewers;
         target.auto_max_in_flight = self.auto_max_in_flight;
@@ -1137,6 +1141,8 @@ pub struct UserConfigFile {
     pub allow_input: bool,
     #[serde(default)]
     pub client_cursor: bool,
+    #[serde(default = "default_true")]
+    pub sidecar_touch: bool,
     #[serde(default = "default_max_extended_screens")]
     pub max_extended_screens: usize,
     #[serde(default)]
@@ -1216,6 +1222,7 @@ impl Default for UserConfigFile {
             low_power: false,
             allow_input: false,
             client_cursor: false,
+            sidecar_touch: true,
             max_extended_screens: default_max_extended_screens(),
             max_web_viewers: 0,
             auto_max_in_flight: true,
@@ -1843,5 +1850,31 @@ gestures:
     keys: ctrl+notakey
 ";
         assert!(UserConfigFile::from_yaml_str(bad_hotkey_yaml).is_err());
+    }
+
+    #[test]
+    fn sidecar_touch_yaml_and_preset_roundtrip() {
+        let def = UserConfigFile::default();
+        assert!(def.sidecar_touch, "sidecar_touch must default to true");
+
+        let mut cfg = UserConfigFile {
+            sidecar_touch: false,
+            ..UserConfigFile::default()
+        };
+        let preset = ConfigPreset::from_user_config("SidecarOffWork".to_string(), &cfg);
+        assert!(!preset.sidecar_touch);
+        cfg.presets.push(preset);
+
+        let yaml = cfg.to_yaml_string().unwrap();
+        assert!(yaml.contains("sidecar_touch: false"));
+        let parsed = UserConfigFile::from_yaml_str(&yaml).unwrap();
+        assert!(!parsed.sidecar_touch);
+        assert_eq!(parsed.presets.len(), 1);
+        assert!(!parsed.presets[0].sidecar_touch);
+
+        let mut target = UserConfigFile::default();
+        assert!(target.sidecar_touch);
+        parsed.presets[0].apply_into_config(&mut target);
+        assert!(!target.sidecar_touch);
     }
 }

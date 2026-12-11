@@ -1,0 +1,2279 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>iDisplay / idis 协议交互式解析台 — 字节帧、时序与输入事件</title>
+<meta name="description" content="交互式解析 iDisplay 经典协议与 idis 实现细节：Wi-Fi 双通道与 USB PeerTalk 复用、视频帧头与字节序拆解、9 字节 UDP 光标、NSKeyedArchiver 消息信封、时序动画与触控事件实验台。">
+<style>
+:root {
+  color-scheme: light;
+  --bg-canvas: #F6F4EE;
+  --bg-elevated: #FCFBF8;
+  --surface: #FFFFFF;
+  --surface-muted: #EFECE4;
+  --surface-tint: #E6E1D5;
+  --border: #DDD6C8;
+  --border-strong: #C2B9A7;
+  --ink-primary: #181715;
+  --ink-secondary: #4D4944;
+  --ink-muted: #5C5750;
+  --accent: #1D4ED8;
+  --accent-hover: #1E40AF;
+  --accent-soft: #EFF6FF;
+  --accent-border: #BFDBFE;
+  --vermilion: #B43E0C;
+  --vermilion-soft: #FFF5EE;
+  --vermilion-border: #FDBA8C;
+  --emerald: #146C43;
+  --emerald-soft: #ECFDF3;
+  --emerald-border: #A7F3D0;
+  --amber: #8A4B08;
+  --amber-soft: #FFFBEB;
+  --amber-border: #FDE68A;
+  --plum: #6D28D9;
+  --plum-soft: #F5F3FF;
+  --plum-border: #DDD6FE;
+  --slate-code: #151922;
+  --slate-code-border: #283042;
+  --radius-sm: 8px;
+  --radius-md: 14px;
+  --radius-lg: 18px;
+  --shadow-sm: 0 1px 3px rgba(24, 23, 21, 0.06);
+  --shadow-md: 0 10px 30px rgba(24, 23, 21, 0.07);
+  --font-display: "Songti SC", "STSong", "Noto Serif CJK SC", Georgia, "Times New Roman", serif;
+  --font-sans: "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace;
+}
+
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; background: var(--bg-canvas); color: var(--ink-primary); }
+
+body {
+  margin: 0;
+  font-family: var(--font-sans);
+  font-size: 14.5px;
+  line-height: 1.65;
+  color: var(--ink-primary);
+  background-color: var(--bg-canvas);
+  background-image:
+    linear-gradient(to right, rgba(29, 78, 216, 0.035) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(29, 78, 216, 0.035) 1px, transparent 1px);
+  background-size: 28px 28px;
+  -webkit-font-smoothing: antialiased;
+}
+
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+button, input, select { font: inherit; }
+button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, [tabindex]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+code, pre, .mono { font-family: var(--font-mono); }
+:not(pre) > code { overflow-wrap: anywhere; }
+
+/* Header & Navigation */
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 100;
+  background: rgba(246, 244, 238, 0.92);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--border);
+}
+.topbar-inner {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 12px 20px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+.brand-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  background: var(--ink-primary);
+  color: #FFF;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  letter-spacing: -0.04em;
+}
+.brand-sub {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-muted);
+  border-left: 1px solid var(--border-strong);
+  padding-left: 10px;
+}
+.nav-links {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.nav-links a {
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  border: 1px solid transparent;
+  transition: all 0.15s ease;
+}
+.nav-links a:hover {
+  text-decoration: none;
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--accent);
+}
+
+/* Layout */
+.wrap {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 28px 20px 72px;
+}
+
+/* Hero */
+.hero {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 28px 30px;
+  box-shadow: var(--shadow-md);
+  margin-bottom: 26px;
+  position: relative;
+  overflow: hidden;
+}
+.hero::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto 0;
+  height: 4px;
+  background: linear-gradient(90deg, var(--accent) 0%, var(--vermilion) 50%, var(--emerald) 100%);
+}
+.hero-kicker {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  padding: 3px 10px;
+  border-radius: 999px;
+  margin-bottom: 12px;
+}
+.hero h1 {
+  margin: 0 0 10px;
+  font-family: var(--font-display);
+  font-size: clamp(26px, 3.2vw, 38px);
+  line-height: 1.22;
+  letter-spacing: -0.015em;
+}
+.hero-desc {
+  margin: 0 0 18px;
+  max-width: 820px;
+  color: var(--ink-secondary);
+  font-size: 15px;
+}
+.hero-metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 10px;
+}
+.metric-pill {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+}
+.metric-pill .k {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  font-weight: 600;
+}
+.metric-pill .v {
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  margin-top: 2px;
+}
+
+/* Section Headers */
+.section {
+  margin-top: 30px;
+  scroll-margin-top: 76px;
+}
+.section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.section-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  font-size: 20px;
+  font-weight: 800;
+  letter-spacing: -0.01em;
+}
+.section-num {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  padding: 2px 8px;
+  border-radius: 6px;
+}
+.section-sub {
+  margin: 0;
+  font-size: 13px;
+  color: var(--ink-muted);
+}
+
+/* Cards & Controls */
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 20px;
+  box-shadow: var(--shadow-sm);
+  min-width: 0;
+}
+.grid-2 {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  gap: 18px;
+  align-items: start;
+}
+.grid-2-eq {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 18px;
+  align-items: start;
+}
+.grid-2 > *, .grid-2-eq > * { min-width: 0; }
+
+.seg-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  background: var(--surface-muted);
+  padding: 4px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+}
+.seg-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-secondary);
+  padding: 6px 12px;
+  border-radius: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+.seg-btn:hover { color: var(--ink-primary); background: rgba(255,255,255,0.6); }
+.seg-btn[aria-pressed="true"] {
+  background: var(--surface);
+  color: var(--accent);
+  border-color: var(--accent-border);
+  box-shadow: 0 1px 2px rgba(29, 78, 216, 0.12);
+}
+
+.btn {
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--ink-primary);
+  padding: 6px 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+.btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #FFF;
+}
+.btn-primary:hover:not(:disabled) { background: var(--accent-hover); color: #FFF; }
+
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+.tag-blue { background: var(--accent-soft); color: var(--accent); border-color: var(--accent-border); }
+.tag-orange { background: var(--vermilion-soft); color: var(--vermilion); border-color: var(--vermilion-border); }
+.tag-green { background: var(--emerald-soft); color: var(--emerald); border-color: var(--emerald-border); }
+.tag-amber { background: var(--amber-soft); color: var(--amber); border-color: var(--amber-border); }
+.tag-plum { background: var(--plum-soft); color: var(--plum); border-color: var(--plum-border); }
+
+/* Architecture SVG */
+.topo-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.topo-node { cursor: pointer; transition: opacity 0.15s ease; }
+.topo-node:hover rect.hit-box { stroke: var(--accent); stroke-width: 2; }
+.topo-node.active rect.hit-box { stroke: var(--accent); stroke-width: 2.5; }
+.layer-detail-box {
+  margin-top: 14px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--accent);
+  border-radius: var(--radius-sm);
+  padding: 14px 16px;
+}
+.layer-detail-box h3 { margin: 0 0 6px; font-size: 15px; }
+.layer-detail-box p { margin: 0 0 8px; color: var(--ink-secondary); font-size: 13.5px; }
+.kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+.kv-item {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 10px;
+  font-size: 12.5px;
+}
+.kv-item .k { color: var(--ink-muted); font-size: 11px; font-weight: 600; }
+.kv-item .v { font-family: var(--font-mono); font-weight: 700; color: var(--ink-primary); word-break: break-all; }
+
+/* Packet Byte Inspector */
+.control-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+  margin: 14px 0;
+  padding: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.field-ctrl label {
+  display: flex;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  margin-bottom: 4px;
+}
+.field-ctrl input[type="number"],
+.field-ctrl select,
+.field-ctrl input[type="text"] {
+  width: 100%;
+  padding: 6px 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink-primary);
+  font-size: 13px;
+}
+.field-ctrl input[type="range"] { width: 100%; accent-color: var(--accent); }
+
+/* Bit/Byte Ribbon */
+.byte-ribbon {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 14px 0;
+}
+.byte-block {
+  flex: 1 1 auto;
+  min-width: 96px;
+  border-radius: 9px;
+  padding: 9px 11px;
+  border: 1.5px solid var(--border);
+  background: var(--bg-elevated);
+  cursor: pointer;
+  transition: transform 0.12s ease, box-shadow 0.12s ease, border-color 0.12s ease;
+  text-align: left;
+}
+.byte-block:hover, .byte-block.active {
+  transform: translateY(-2px);
+  box-shadow: 0 6px 16px rgba(24, 23, 21, 0.08);
+}
+.byte-block .b-off { font-family: var(--font-mono); font-size: 10.5px; opacity: 0.75; }
+.byte-block .b-name { font-weight: 700; font-size: 12.5px; margin-top: 2px; }
+.byte-block .b-val { font-family: var(--font-mono); font-size: 12px; margin-top: 2px; word-break: break-all; }
+
+.c-blue { background: var(--accent-soft); border-color: var(--accent-border); color: #1E3A8A; }
+.c-blue.active { border-color: var(--accent); }
+.c-orange { background: var(--vermilion-soft); border-color: var(--vermilion-border); color: #7C2D12; }
+.c-orange.active { border-color: var(--vermilion); }
+.c-green { background: var(--emerald-soft); border-color: var(--emerald-border); color: #064E3B; }
+.c-green.active { border-color: var(--emerald); }
+.c-amber { background: var(--amber-soft); border-color: var(--amber-border); color: #78350F; }
+.c-amber.active { border-color: var(--amber); }
+.c-plum { background: var(--plum-soft); border-color: var(--plum-border); color: #4C1D95; }
+.c-plum.active { border-color: var(--plum); }
+
+/* Hex Dump */
+.hex-panel {
+  background: var(--slate-code);
+  border: 1px solid var(--slate-code-border);
+  border-radius: var(--radius-sm);
+  padding: 14px 16px;
+  color: #E2E8F0;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  overflow-x: auto;
+}
+.hex-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid #283042;
+  font-size: 11.5px;
+  color: #94A3B8;
+}
+.hex-bytes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  line-height: 1.5;
+}
+.hex-cell {
+  padding: 2px 5px;
+  border-radius: 4px;
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: all 0.1s ease;
+}
+.hex-cell.h-blue { background: rgba(59, 130, 246, 0.22); color: #93C5FD; }
+.hex-cell.h-orange { background: rgba(249, 115, 22, 0.22); color: #FDBA74; }
+.hex-cell.h-green { background: rgba(16, 185, 129, 0.22); color: #6EE7B7; }
+.hex-cell.h-amber { background: rgba(245, 158, 11, 0.22); color: #FCD34D; }
+.hex-cell.h-plum { background: rgba(139, 92, 246, 0.24); color: #C4B5FD; }
+.hex-cell.active {
+  border-color: #FFFFFF;
+  transform: scale(1.08);
+  font-weight: 700;
+}
+
+.field-explain {
+  margin-top: 12px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+  font-size: 13px;
+}
+.field-explain strong { color: var(--ink-primary); }
+
+/* Mini Cursor Pad inside UDP Builder */
+.cursor-pad {
+  position: relative;
+  height: 120px;
+  border-radius: var(--radius-sm);
+  border: 1.5px dashed var(--accent-border);
+  background: linear-gradient(135deg, #EFF6FF 0%, #F8FAFC 100%);
+  cursor: crosshair;
+  overflow: hidden;
+  user-select: none;
+  margin-top: 10px;
+}
+.cursor-dot {
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  margin: -7px 0 0 -7px;
+  border-radius: 50%;
+  background: var(--vermilion);
+  border: 2px solid #FFF;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.25);
+  pointer-events: none;
+}
+.cursor-pad-label {
+  position: absolute;
+  bottom: 6px;
+  right: 10px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-muted);
+  pointer-events: none;
+}
+
+/* Sequence Stepper */
+.seq-toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.seq-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.seq-step {
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1.5px solid var(--border);
+  background: var(--bg-elevated);
+  cursor: pointer;
+  text-align: left;
+  transition: all 0.14s ease;
+  max-width: 100%;
+}
+.seq-step:hover { border-color: var(--accent-border); background: var(--surface); }
+.seq-step.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 4px 14px rgba(29, 78, 216, 0.10);
+}
+.seq-idx {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  color: var(--ink-secondary);
+}
+.seq-step.active .seq-idx {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #FFF;
+}
+.seq-dir {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+}
+.seq-dir.c2h { color: var(--vermilion); }
+.seq-dir.h2c { color: var(--emerald); }
+.seq-dir.local { color: var(--plum); }
+.seq-title { font-weight: 700; font-size: 13.5px; color: var(--ink-primary); }
+
+.seq-stage {
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 16px;
+  min-width: 0;
+  max-width: 100%;
+}
+.seq-actors {
+  display: grid;
+  grid-template-columns: 1fr 1.2fr 1fr;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+.actor-box {
+  background: var(--surface);
+  border: 1.5px solid var(--border-strong);
+  border-radius: 10px;
+  padding: 10px 12px;
+  text-align: center;
+}
+.actor-box .a-name { font-weight: 800; font-size: 13.5px; }
+.actor-box .a-role { font-size: 11.5px; color: var(--ink-muted); font-family: var(--font-mono); }
+.wire-lane {
+  position: relative;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.wire-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--border-strong);
+}
+.wire-pill {
+  position: relative;
+  z-index: 2;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  background: var(--accent);
+  color: #FFF;
+  box-shadow: 0 3px 10px rgba(29, 78, 216, 0.22);
+  transition: transform 0.25s ease;
+}
+.code-box {
+  margin: 10px 0 0;
+  background: var(--slate-code);
+  color: #E2E8F0;
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-x: auto;
+  max-width: 100%;
+  white-space: pre;
+}
+
+/* Touch Lab */
+.touch-canvas {
+  position: relative;
+  height: 250px;
+  border-radius: var(--radius-sm);
+  border: 2px solid var(--border-strong);
+  background:
+    radial-gradient(circle at 20% 20%, rgba(29, 78, 216, 0.06), transparent 45%),
+    linear-gradient(180deg, #FFFFFF 0%, #F4F2EC 100%);
+  cursor: crosshair;
+  overflow: hidden;
+  user-select: none;
+  touch-action: none;
+}
+.touch-canvas-grid {
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(to right, rgba(24,23,21,0.05) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(24,23,21,0.05) 1px, transparent 1px);
+  background-size: 32px 32px;
+  pointer-events: none;
+}
+.touch-ripple {
+  position: absolute;
+  width: 24px;
+  height: 24px;
+  margin: -12px 0 0 -12px;
+  border-radius: 50%;
+  border: 2px solid var(--accent);
+  background: rgba(29, 78, 216, 0.16);
+  pointer-events: none;
+  animation: rippleFade 0.55s ease-out forwards;
+}
+@keyframes rippleFade {
+  from { transform: scale(0.5); opacity: 1; }
+  to { transform: scale(2.1); opacity: 0; }
+}
+.touch-hint {
+  position: absolute;
+  left: 12px;
+  bottom: 10px;
+  font-size: 12px;
+  color: var(--ink-muted);
+  background: rgba(255,255,255,0.88);
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  pointer-events: none;
+}
+.event-log {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 190px;
+  overflow-y: auto;
+}
+.event-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+/* Reference Table */
+.ref-controls {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+.search-input {
+  min-width: 220px;
+  flex: 1 1 240px;
+  max-width: 340px;
+  padding: 7px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  font-size: 13.5px;
+}
+.table-wrap { overflow-x: auto; max-width: 100%; }
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+th, td {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+}
+th {
+  font-size: 11.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+  background: var(--bg-elevated);
+}
+tr:hover td { background: rgba(29, 78, 216, 0.025); }
+
+footer {
+  margin-top: 42px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+@media (max-width: 920px) {
+  .grid-2, .grid-2-eq { grid-template-columns: minmax(0, 1fr); }
+  .hero { padding: 20px; }
+  .seq-actors { grid-template-columns: minmax(0, 1fr); }
+  .wire-lane { height: 34px; }
+}
+@media (max-width: 520px) {
+  .topbar-inner { padding: 10px 14px; }
+  .brand-sub { border-left: none; padding-left: 0; }
+  .wrap { padding: 18px 12px 56px; }
+  .card { padding: 14px; }
+  .search-input { min-width: 0; max-width: 100%; width: 100%; }
+  .seg-group { max-width: 100%; }
+  .event-row { flex-wrap: wrap; }
+}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <span class="brand-mark">id</span>
+      <span>iDisplay / idis 协议解析台</span>
+      <span class="brand-sub">基于源码逐字节还原 · 纯本地离线可交互</span>
+    </div>
+    <nav class="nav-links" aria-label="协议章节导航">
+      <a href="#sec-arch">传输与拓扑</a>
+      <a href="#sec-wire">字节帧拆解器</a>
+      <a href="#sec-seq">时序回放</a>
+      <a href="#sec-input">触控与输入</a>
+      <a href="#sec-dict">消息字典与安全</a>
+    </nav>
+  </div>
+</header>
+
+<main class="wrap">
+  <!-- HERO -->
+  <section class="hero">
+    <div class="hero-kicker">WIRE PROTOCOL SPEC · COMPATIBLE WITH LEGACY iDISPLAY v4 / v5</div>
+    <h1>iDisplay 线缆与局域网协议交互式白皮书</h1>
+    <p class="hero-desc">
+      <code>idis</code> 完整兼容经典 iDisplay iOS 客户端（包括旧款 iPad Air / iOS 12）的底层二进制协议。协议由
+      <strong>控制信令通道（Telemetry）</strong>、<strong>视频与输入数据通道（Data）</strong> 与可选
+      <strong>9 字节 UDP 光标通道</strong> 构成；经 Wi-Fi 采用 <code>MSMCanalSocket</code> 小端长度前缀，经 USB <code>usbmuxd</code> 采用 PeerTalk 16 字节大端多路复用帧。
+    </p>
+    <div class="hero-metrics">
+      <div class="metric-pill">
+        <div class="k">Wi-Fi 帧封装</div>
+        <div class="v">4B u32_le + Payload</div>
+      </div>
+      <div class="metric-pill">
+        <div class="k">USB PeerTalk 复用</div>
+        <div class="v">Port 2345 · 16B BE</div>
+      </div>
+      <div class="metric-pill">
+        <div class="k">信令序列化</div>
+        <div class="v">NSKeyedArchiver bplist00</div>
+      </div>
+      <div class="metric-pill">
+        <div class="k">视频头（v5 / v4）</div>
+        <div class="v">17B / 13B LE + Annex-B</div>
+      </div>
+      <div class="metric-pill">
+        <div class="k">UDP 独立光标</div>
+        <div class="v">固定 9 Bytes · 120Hz</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 1: ARCHITECTURE & TRANSPORT -->
+  <section class="section" id="sec-arch">
+    <div class="section-head">
+      <h2 class="section-title"><span class="section-num">01</span> 传输模式与信道拓扑</h2>
+      <div class="seg-group" role="group" aria-label="切换传输方式">
+        <button type="button" class="seg-btn" id="btnModeWifi" aria-pressed="true">Wi-Fi 双 TCP + UDP</button>
+        <button type="button" class="seg-btn" id="btnModeUsb" aria-pressed="false">USB PeerTalk 单连接复用</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <svg id="topoSvg" class="topo-svg" viewBox="0 0 960 290" role="img" aria-label="iDisplay 协议传输信道拓扑图"></svg>
+      <div class="layer-detail-box" id="layerDetailBox" aria-live="polite"></div>
+    </div>
+  </section>
+
+  <!-- SECTION 2: LIVE WIRE PACKET INSPECTOR -->
+  <section class="section" id="sec-wire">
+    <div class="section-head">
+      <h2 class="section-title"><span class="section-num">02</span> 实时字节帧构建与十六进制拆解器</h2>
+      <p class="section-sub">调整任意参数实时计算真实线缆字节，点击字段或字节高亮对应偏移</p>
+    </div>
+
+    <div class="card">
+      <div class="seg-group" id="pktKindTabs" role="group" aria-label="选择协议帧类型">
+        <button type="button" class="seg-btn" data-pkt="video" aria-pressed="true">视频数据帧 (v5 / v4)</button>
+        <button type="button" class="seg-btn" data-pkt="peertalk" aria-pressed="false">USB PeerTalk 帧 (16B BE)</button>
+        <button type="button" class="seg-btn" data-pkt="udp_cursor" aria-pressed="false">UDP 独立光标 (9B)</button>
+        <button type="button" class="seg-btn" data-pkt="message" aria-pressed="false">MSMMessagePacket (bplist)</button>
+      </div>
+
+      <div id="pktControls"></div>
+
+      <div class="byte-ribbon" id="byteRibbon" aria-label="协议字段结构图"></div>
+
+      <div class="hex-panel">
+        <div class="hex-head">
+          <span id="hexTitle">HEX WIRE DUMP</span>
+          <span id="hexSummary">0 bytes</span>
+        </div>
+        <div class="hex-bytes" id="hexBytes"></div>
+      </div>
+
+      <div class="field-explain" id="fieldExplain"></div>
+    </div>
+  </section>
+
+  <!-- SECTION 3: INTERACTIVE SEQUENCE STEPPER -->
+  <section class="section" id="sec-seq">
+    <div class="section-head">
+      <h2 class="section-title"><span class="section-num">03</span> 交互式协议时序回放器</h2>
+      <div class="seg-group" id="seqScenarioTabs" role="group" aria-label="选择时序场景">
+        <button type="button" class="seg-btn" data-sc="wifi_handshake" aria-pressed="true">Wi-Fi 握手与首帧</button>
+        <button type="button" class="seg-btn" data-sc="usb_peertalk" aria-pressed="false">USB PeerTalk 复用</button>
+        <button type="button" class="seg-btn" data-sc="rotate_pause" aria-pressed="false">旋转与停流恢复</button>
+        <button type="button" class="seg-btn" data-sc="flow_abr" aria-pressed="false">在途流控与 ABR</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="seq-toolbar">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <button type="button" class="btn" id="btnSeqPrev">← 上一步</button>
+          <button type="button" class="btn btn-primary" id="btnSeqNext">下一步 →</button>
+          <button type="button" class="btn" id="btnSeqPlay">▶ 自动播放</button>
+          <span class="tag tag-blue" id="seqCounter">1 / 6</span>
+        </div>
+        <span class="section-sub" id="seqScenarioDesc"></span>
+      </div>
+
+      <div class="grid-2">
+        <div class="seq-list" id="seqList"></div>
+        <div class="seq-stage" id="seqStage">
+          <div class="seq-actors">
+            <div class="actor-box">
+              <div class="a-name">iPad / iOS 客户端</div>
+              <div class="a-role" id="actorClientRole">Legacy iDisplay</div>
+            </div>
+            <div class="wire-lane">
+              <div class="wire-line"></div>
+              <span class="wire-pill" id="wirePill">Handshake</span>
+            </div>
+            <div class="actor-box">
+              <div class="a-name">idis 主机端</div>
+              <div class="a-role" id="actorHostRole">SessionRegistry</div>
+            </div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px" id="seqBadges"></div>
+          <h3 id="seqStepHeading" style="margin:0 0 6px;font-size:16px"></h3>
+          <p id="seqStepBody" style="margin:0 0 10px;color:var(--ink-secondary);font-size:13.5px"></p>
+          <pre class="code-box" id="seqStepPayload"></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 4: INTERACTIVE TOUCH & INPUT LAB -->
+  <section class="section" id="sec-input">
+    <div class="section-head">
+      <h2 class="section-title"><span class="section-num">04</span> 上行触控与键鼠事件实验台</h2>
+      <p class="section-sub">在左侧虚拟 iPad 面板点击、双击、拖动、右键或滚动，右侧实时生成 Data 通道解码结果</p>
+    </div>
+
+    <div class="grid-2-eq">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap">
+          <strong>虚拟 iPad 触控面板 (1024×768)</strong>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button type="button" class="btn" id="btnSimRightClick">模拟长按右键</button>
+            <button type="button" class="btn" id="btnSimKey">模拟发送 ⏎ 回车</button>
+            <button type="button" class="btn" id="btnClearLog">清空</button>
+          </div>
+        </div>
+        <div class="touch-canvas" id="touchCanvas" tabindex="0" aria-label="可交互虚拟 iPad 触控区域，支持左键点击拖动、双击、右键菜单和滚轮">
+          <div class="touch-canvas-grid"></div>
+          <div class="touch-hint">左键按下/拖动/松开 · 双击(tapCount=2) · 右键(subtype=1) · 滚轮(MSMWheelEvent)</div>
+        </div>
+        <div class="event-log" id="touchEventLog" aria-live="polite"></div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+          <strong>实时线缆对象 → idis <code>InputEvent</code> 映射</strong>
+          <span class="tag tag-orange" id="inputWireTag">MSMTouchEvent</span>
+        </div>
+        <p style="margin:0 0 10px;font-size:13px;color:var(--ink-secondary)" id="inputExplain">
+          在左侧画布任意位置交互，即可查看客户端通过 Data 通道上行的 <code>NSKeyedArchiver</code> 对象字段，以及服务端解析后的主机注入事件。
+        </p>
+        <pre class="code-box" id="inputWireCode"></pre>
+        <div class="kv-grid" id="inputPhaseLegend" style="margin-top:12px">
+          <div class="kv-item"><div class="k">_phase = 0 (Began)</div><div class="v">MouseDown (subtype!=0 右键)</div></div>
+          <div class="kv-item"><div class="k">_phase = 1 (Moved)</div><div class="v">MouseDragged</div></div>
+          <div class="kv-item"><div class="k">_phase = 3 (Ended)</div><div class="v">MouseUp (tapCount>=2 双击)</div></div>
+          <div class="kv-item"><div class="k">_phase = 4 (Cancelled)</div><div class="v">安全释放 MouseUp 防卡键</div></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- SECTION 5: MESSAGE DICTIONARY & SECURITY -->
+  <section class="section" id="sec-dict">
+    <div class="section-head">
+      <h2 class="section-title"><span class="section-num">05</span> 协议消息字典与安全防线速查</h2>
+      <p class="section-sub">覆盖全部 Telemetry / Data / UDP 方法名与服务端防御上限</p>
+    </div>
+
+    <div class="card">
+      <div class="ref-controls">
+        <input type="search" id="dictSearch" class="search-input" placeholder="搜索方法名、字段或说明（如 Ping / bplist / 64 KiB）..." aria-label="搜索协议消息">
+        <div class="seg-group" id="dictFilterGroup" role="group" aria-label="按通道筛选">
+          <button type="button" class="seg-btn" data-filter="all" aria-pressed="true">全部</button>
+          <button type="button" class="seg-btn" data-filter="telemetry" aria-pressed="false">Telemetry 控制</button>
+          <button type="button" class="seg-btn" data-filter="data" aria-pressed="false">Data 视频/输入</button>
+          <button type="button" class="seg-btn" data-filter="udp" aria-pressed="false">UDP 光标</button>
+          <button type="button" class="seg-btn" data-filter="security" aria-pressed="false">安全上限</button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th style="width:210px">消息 / 常量</th>
+              <th style="width:110px">信道</th>
+              <th style="width:115px">方向</th>
+              <th style="width:165px">线缆类型</th>
+              <th>核心字段与语义</th>
+            </tr>
+          </thead>
+          <tbody id="dictTbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <footer>
+    <span>依据 <code>src/protocol/{framing,video,messages,keyed_archive,annexb}.rs</code> 与 <code>src/session/{handshake,data_channel}.rs</code> 编写。</span>
+    <span>零外部 CDN · 纯原生 HTML/CSS/SVG/JS · 支持离线本地直接打开</span>
+  </footer>
+</main>
+
+<script>
+(function () {
+  'use strict';
+
+  // =========================================================================
+  // 1. Architecture & Transport Topology Interactive SVG
+  // =========================================================================
+  let currentTransport = 'wifi';
+  let activeLayerId = 'telemetry';
+
+  const LAYER_INFO = {
+    wifi: {
+      bonjour: {
+        title: 'Bonjour / mDNS 局域网服务发现',
+        desc: '主机在启用 --wifi（且未指定 --no-bonjour）时通过 mDNS 广播两个 TCP 服务，iPad 端自动发现主机名与动态端口；关闭 Wi-Fi 端口前会主动发出 TTL=0 Goodbye 包避免旧端口缓存。',
+        kvs: [
+          ['控制服务名', '_MSM_Video_Control_Service._tcp.local.'],
+          ['数据服务名', '_MSM_Video_Service._tcp.local.'],
+          ['默认端口策略', '0 (OS 临时端口) 或 --telemetry-port / --data-port'],
+          ['空闲自动关闭', 'port_idle_close_secs (壁钟计时，默认 300s)'],
+        ],
+      },
+      telemetry: {
+        title: 'Telemetry 控制信令通道（Wi-Fi TCP · MSMCanalSocket）',
+        desc: '承载握手认证、心跳 Ping/Pong、方向旋转、停流/复流、FrameReceived ACK 与软件光标控制。每帧使用 4 字节小端无符号整数做长度前缀，载荷为 NSKeyedArchiver 二进制 plist (bplist00)。',
+        kvs: [
+          ['外层帧格式', '[u32_le len][bplist00 MSMMessagePacket]'],
+          ['认证前帧上限', '64 KiB (MAX_PREAUTH_FRAME_SIZE)'],
+          ['认证后帧上限', '256 KiB (MAX_CONTROL_FRAME_SIZE)'],
+          ['抗 Slowloris', '认证前硬壁钟截止时间，单字节慢滴无法重置超时'],
+        ],
+      },
+      data: {
+        title: 'Data 视频下行 + 触控上行通道（Wi-Fi TCP · MSMCanalSocket）',
+        desc: '主机收到审批通过后，在 Telemetry 下发 VideoServiceAccessibleOnPort(data_port)，客户端随后建立第二条 TCP 连接到数据端口。下行发送带 17B/13B 视频头的 H.264 Annex-B 帧，上行发送触控/滚轮/键盘 bplist 对象。',
+        kvs: [
+          ['下行载荷', '[u32_le block_len][17B/13B VideoHdr][H.264 Annex-B]'],
+          ['上行载荷', '[u32_le block_len][bplist00 MSMTouchEvent / Key / Wheel]'],
+          ['单帧上限', '32 MiB (MAX_FRAME_SIZE) · writev 分片 ≤64 KiB'],
+          ['流控策略', 'in_flight 滑动窗口 + FrameReceived 驱动 + ABR 降档'],
+        ],
+      },
+      udp_cursor: {
+        title: 'UDP 独立光标通道（可选，--client-cursor）',
+        desc: '客户端在 Handshake 中声明 udpPort > 0 且开启客户端独立光标时，主机以最高 120Hz (8ms) 直接向客户端 UDP 端口推送固定 9 字节坐标/显隐包，无需经 H.264 重编码即可实现超低延迟光标移动；光标形状变化时通过 Telemetry 下发 ChangeCursorImage PNG。',
+        kvs: [
+          ['包长与格式', '固定 9 Bytes：[u16_le 9][1][1][u16_le x][u16_le y][hidden]'],
+          ['显隐位 byte[8]', '0 = 可见，1 = 隐藏（离开屏幕或随航触控激活）'],
+          ['降级机制', '无 UDP 端口时自动退回 Telemetry ChangeCursorPosition'],
+          ['光标图像', '原始像素哈希去重后再压缩 PNG 下发'],
+        ],
+      },
+    },
+    usb: {
+      usbmux: {
+        title: 'usbmuxd 本地 USB 隧道（默认开启，无需开放局域网端口）',
+        desc: '通过本机 usbmuxd（macOS/Linux Unix Socket /var/run/usbmuxd，Windows TCP 127.0.0.1:27015）监听设备插拔并转发到 iOS 设备上的 PeerTalk 端口 2345。物理直连设备默认免手动审批（可用 --require-usb-confirm 强制确认）。',
+        kvs: [
+          ['iOS 监听端口', '2345 (0x0929 · PEERTALK_USB_PORT)'],
+          ['安全优势', '零局域网端口暴露，不依赖 Wi-Fi 稳定性'],
+          ['传输特性', '单条全双工字节流，带宽稳定、抖动极低'],
+          ['延迟优势', '免去二次 Data TCP 建连，握手完成立即出帧'],
+        ],
+      },
+      peertalk_tel: {
+        title: 'PeerTalk 多路复用帧 · Telemetry (type = 100 / 0x64)',
+        desc: 'USB 模式下不再使用 4 字节小端 Canal 帧头，也不拆成两条 TCP 连接，而是统一使用 PeerTalk PTProtocol 的 16 字节大端帧头，通过 type=100 标识控制信令帧。',
+        kvs: [
+          ['帧头结构', '[ver=1:u32_be][type=100:u32_be][tag:u32_be][size:u32_be]'],
+          ['载荷内容', 'bplist00 MSMMessagePacket（与 Wi-Fi 完全一致）'],
+          ['字节序注意', 'PeerTalk 帧头是大端 (BE)，内部视频头仍是小端 (LE)'],
+          ['写超时保护', 'write_pt_parts 向量化零拷贝写出'],
+        ],
+      },
+      peertalk_data: {
+        title: 'PeerTalk 多路复用帧 · Data (type = 101 / 0x65)',
+        desc: '与 type=100 共享同一条 USB 隧道：主机下行推送 [17B/13B VideoHdr + H.264 Annex-B]，iPad 上行推送 [bplist00 触控/键盘/滚轮对象]。',
+        kvs: [
+          ['帧头结构', '[ver=1:u32_be][type=101:u32_be][tag:u32_be][size:u32_be]'],
+          ['下行载荷', '[17B/13B VideoHdr LE][H.264 Annex-B SPS/PPS/IDR/P]'],
+          ['上行载荷', '单包或多包拼接 bplist00（extract_bplist_payloads 自动切分）'],
+          ['光标同步', 'USB 无独立 UDP，客户端光标经 type=100 Telemetry 同步'],
+        ],
+      },
+    },
+  };
+
+  function renderTopo() {
+    const svg = document.getElementById('topoSvg');
+    const isWifi = currentTransport === 'wifi';
+    document.getElementById('btnModeWifi').setAttribute('aria-pressed', String(isWifi));
+    document.getElementById('btnModeUsb').setAttribute('aria-pressed', String(!isWifi));
+
+    const validIds = Object.keys(LAYER_INFO[currentTransport]);
+    if (!validIds.includes(activeLayerId)) {
+      activeLayerId = validIds[0];
+    }
+
+    if (isWifi) {
+      svg.innerHTML = `
+        <defs>
+          <marker id="arrBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0,1 L9,5 L0,9 z" fill="#1D4ED8"/>
+          </marker>
+          <marker id="arrOrange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0,1 L9,5 L0,9 z" fill="#B43E0C"/>
+          </marker>
+          <marker id="arrGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0,1 L9,5 L0,9 z" fill="#146C43"/>
+          </marker>
+          <marker id="arrPlum" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M0,1 L9,5 L0,9 z" fill="#6D28D9"/>
+          </marker>
+        </defs>
+        <rect x="20" y="24" width="175" height="242" rx="12" fill="#FFFFFF" stroke="#C2B9A7" stroke-width="1.5"/>
+        <text x="107" y="56" text-anchor="middle" font-size="14" font-weight="700" fill="#181715">iPad / iOS 客户端</text>
+        <text x="107" y="76" text-anchor="middle" font-size="11.5" fill="#5C5750" font-family="ui-monospace, monospace">Legacy iDisplay</text>
+        <rect x="38" y="96" width="139" height="40" rx="8" fill="#EFF6FF" stroke="#BFDBFE"/>
+        <text x="107" y="120" text-anchor="middle" font-size="12" font-weight="600" fill="#1D4ED8">H.264 硬件解码</text>
+        <rect x="38" y="148" width="139" height="40" rx="8" fill="#FFF5EE" stroke="#FDBA8C"/>
+        <text x="107" y="172" text-anchor="middle" font-size="12" font-weight="600" fill="#B43E0C">触控 / 键盘采集</text>
+        <rect x="38" y="200" width="139" height="44" rx="8" fill="#F5F3FF" stroke="#DDD6FE"/>
+        <text x="107" y="220" text-anchor="middle" font-size="11.5" font-weight="600" fill="#6D28D9">UDP 光标叠加层</text>
+        <text x="107" y="235" text-anchor="middle" font-size="10.5" fill="#5C5750" font-family="ui-monospace, monospace">udpPort (可选)</text>
+
+        <rect x="765" y="24" width="175" height="242" rx="12" fill="#FFFFFF" stroke="#C2B9A7" stroke-width="1.5"/>
+        <text x="852" y="56" text-anchor="middle" font-size="14" font-weight="700" fill="#181715">idis 主机端</text>
+        <text x="852" y="76" text-anchor="middle" font-size="11.5" fill="#5C5750" font-family="ui-monospace, monospace">Rust + Native Bridge</text>
+        <rect x="783" y="96" width="139" height="40" rx="8" fill="#ECFDF3" stroke="#A7F3D0"/>
+        <text x="852" y="120" text-anchor="middle" font-size="12" font-weight="600" fill="#146C43">虚拟屏 / 硬件编码</text>
+        <rect x="783" y="148" width="139" height="40" rx="8" fill="#EFF6FF" stroke="#BFDBFE"/>
+        <text x="852" y="172" text-anchor="middle" font-size="12" font-weight="600" fill="#1D4ED8">审批与会话状态机</text>
+        <rect x="783" y="200" width="139" height="44" rx="8" fill="#FFFBEB" stroke="#FDE68A"/>
+        <text x="852" y="220" text-anchor="middle" font-size="11.5" font-weight="600" fill="#8A4B08">键鼠注入 / 随航光标</text>
+        <text x="852" y="235" text-anchor="middle" font-size="10.5" fill="#5C5750" font-family="ui-monospace, monospace">CGEvent / Win / X11</text>
+
+        ${renderChannelNode('bonjour', 235, 24, 490, 48, '#FFFBEB', '#FDE68A', '#8A4B08', 'Bonjour / mDNS 广播', '_MSM_Video_Control_Service._tcp · _MSM_Video_Service._tcp', 'arrBlue', '←')}
+        ${renderChannelNode('telemetry', 235, 86, 490, 56, '#EFF6FF', '#BFDBFE', '#1D4ED8', 'TCP #1 · Telemetry 控制通道 (MSMCanalSocket u32_le)', '双向 bplist00: Handshake / AccessConfirmed / Ping / FrameReceived / Orientation', 'arrBlue', '↔')}
+        ${renderChannelNode('data', 235, 156, 490, 56, '#ECFDF3', '#A7F3D0', '#146C43', 'TCP #2 · Data 视频与输入通道 (MSMCanalSocket u32_le)', '下行: 17B/13B VideoHdr + H.264 Annex-B   |   上行: MSMTouchEvent / Key / Wheel', 'arrGreen', '↔')}
+        ${renderChannelNode('udp_cursor', 235, 224, 490, 44, '#F5F3FF', '#DDD6FE', '#6D28D9', 'UDP 独立光标通道 (可选 · 固定 9 Bytes · 120Hz)', '[09 00][01][01][x_le][y_le][hidden]  →  免编码超低延迟光标同步', 'arrPlum', '→')}
+      `;
+    } else {
+      svg.innerHTML = `
+        <rect x="20" y="28" width="175" height="234" rx="12" fill="#FFFFFF" stroke="#C2B9A7" stroke-width="1.5"/>
+        <text x="107" y="60" text-anchor="middle" font-size="14" font-weight="700" fill="#181715">iPad / iOS 客户端</text>
+        <text x="107" y="80" text-anchor="middle" font-size="11.5" fill="#5C5750" font-family="ui-monospace, monospace">PeerTalk Port 2345</text>
+        <rect x="38" y="106" width="139" height="46" rx="8" fill="#EFF6FF" stroke="#BFDBFE"/>
+        <text x="107" y="133" text-anchor="middle" font-size="12" font-weight="600" fill="#1D4ED8">PTChannel 解复用</text>
+        <rect x="38" y="168" width="139" height="66" rx="8" fill="#ECFDF3" stroke="#A7F3D0"/>
+        <text x="107" y="196" text-anchor="middle" font-size="12" font-weight="600" fill="#146C43">H.264 解码 & 触控</text>
+        <text x="107" y="216" text-anchor="middle" font-size="10.5" fill="#5C5750">物理直连免审批</text>
+
+        <rect x="765" y="28" width="175" height="234" rx="12" fill="#FFFFFF" stroke="#C2B9A7" stroke-width="1.5"/>
+        <text x="852" y="60" text-anchor="middle" font-size="14" font-weight="700" fill="#181715">idis 主机端</text>
+        <text x="852" y="80" text-anchor="middle" font-size="11.5" fill="#5C5750" font-family="ui-monospace, monospace">usbmux.rs Watcher</text>
+        <rect x="783" y="106" width="139" height="46" rx="8" fill="#FFF5EE" stroke="#FDBA8C"/>
+        <text x="852" y="133" text-anchor="middle" font-size="12" font-weight="600" fill="#B43E0C">PTProtocol 复用器</text>
+        <rect x="783" y="168" width="139" height="66" rx="8" fill="#ECFDF3" stroke="#A7F3D0"/>
+        <text x="852" y="196" text-anchor="middle" font-size="12" font-weight="600" fill="#146C43">采集编码 + 键鼠注入</text>
+        <text x="852" y="216" text-anchor="middle" font-size="10.5" fill="#5C5750">零局域网端口暴露</text>
+
+        ${renderChannelNode('usbmux', 235, 32, 490, 56, '#FFF5EE', '#FDBA8C', '#B43E0C', 'usbmuxd 本地 USB 隧道 → iOS TCP Port 2345 (0x0929)', 'macOS/Linux: /var/run/usbmuxd  ·  Windows: 127.0.0.1:27015  ·  单连接全双工', '', '↔')}
+        ${renderChannelNode('peertalk_tel', 235, 108, 490, 68, '#EFF6FF', '#BFDBFE', '#1D4ED8', 'PeerTalk 帧 type = 100 (0x64) · Telemetry 控制信令', '16B BE 帧头 [ver=1][type=100][tag][size] + bplist00 MSMMessagePacket', '', '↔')}
+        ${renderChannelNode('peertalk_data', 235, 194, 490, 68, '#ECFDF3', '#A7F3D0', '#146C43', 'PeerTalk 帧 type = 101 (0x65) · Data 视频与触控输入', '16B BE 帧头 [ver=1][type=101][tag][size] + (VideoHdr+H.264 / bplist00 Input)', '', '↔')}
+      `;
+    }
+
+    svg.querySelectorAll('.topo-node').forEach((el) => {
+      el.addEventListener('click', () => {
+        activeLayerId = el.getAttribute('data-layer');
+        renderTopo();
+      });
+      el.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          activeLayerId = el.getAttribute('data-layer');
+          renderTopo();
+        }
+      });
+    });
+
+    renderLayerDetail();
+  }
+
+  function renderChannelNode(id, x, y, w, h, bg, stroke, fg, title, sub, _marker, dirGlyph) {
+    const isActive = activeLayerId === id;
+    return `
+      <g class="topo-node${isActive ? ' active' : ''}" data-layer="${id}" tabindex="0" role="button" aria-label="查看 ${title} 详情">
+        <line x1="195" y1="${y + h / 2}" x2="${x}" y2="${y + h / 2}" stroke="${fg}" stroke-width="${isActive ? 2.5 : 1.5}" stroke-dasharray="${id === 'bonjour' || id === 'udp_cursor' ? '5 4' : ''}"/>
+        <line x1="${x + w}" y1="${y + h / 2}" x2="765" y2="${y + h / 2}" stroke="${fg}" stroke-width="${isActive ? 2.5 : 1.5}" stroke-dasharray="${id === 'bonjour' || id === 'udp_cursor' ? '5 4' : ''}"/>
+        <rect class="hit-box" x="${x}" y="${y}" width="${w}" height="${h}" rx="10" fill="${bg}" stroke="${isActive ? '#1D4ED8' : stroke}" stroke-width="${isActive ? 2.5 : 1.5}"/>
+        <text x="${x + 14}" y="${y + (h > 50 ? 23 : 19)}" font-size="12.5" font-weight="700" fill="${fg}">${dirGlyph}  ${title}</text>
+        <text x="${x + 14}" y="${y + (h > 50 ? 43 : 35)}" font-size="11" fill="#4D4944" font-family="ui-monospace, monospace">${sub}</text>
+      </g>
+    `;
+  }
+
+  function renderLayerDetail() {
+    const info = LAYER_INFO[currentTransport][activeLayerId];
+    const box = document.getElementById('layerDetailBox');
+    if (!info) return;
+    box.innerHTML = `
+      <h3>${escapeHtml(info.title)}</h3>
+      <p>${escapeHtml(info.desc)}</p>
+      <div class="kv-grid">
+        ${info.kvs.map(([k, v]) => `<div class="kv-item"><div class="k">${escapeHtml(k)}</div><div class="v">${escapeHtml(v)}</div></div>`).join('')}
+      </div>
+    `;
+  }
+
+  document.getElementById('btnModeWifi').addEventListener('click', () => { currentTransport = 'wifi'; renderTopo(); });
+  document.getElementById('btnModeUsb').addEventListener('click', () => { currentTransport = 'usb'; renderTopo(); });
+
+  // =========================================================================
+  // 2. Live Wire Packet Builder & Byte-Level Hex Inspector
+  // =========================================================================
+  let pktKind = 'video';
+  let activeFieldIdx = 0;
+
+  const pktState = {
+    video: { wrap: 'canal', protoVer: 5, width: 1024, height: 768, compression: 11, frameKind: 'idr' },
+    peertalk: { frameType: 100, tag: 7, payloadLen: 24 },
+    udp_cursor: { x: 640, y: 360, visible: true },
+    message: { preset: 'handshake' },
+  };
+
+  function u32le(n) {
+    const v = n >>> 0;
+    return [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff];
+  }
+  function u32be(n) {
+    const v = n >>> 0;
+    return [(v >>> 24) & 0xff, (v >>> 16) & 0xff, (v >>> 8) & 0xff, v & 0xff];
+  }
+  function u16le(n) {
+    const v = n & 0xffff;
+    return [v & 0xff, (v >>> 8) & 0xff];
+  }
+  function hex2(b) { return (b & 0xff).toString(16).padStart(2, '0').toUpperCase(); }
+  function asciiBytes(str) { return Array.from(str).map((c) => c.charCodeAt(0) & 0xff); }
+
+  const MESSAGE_PRESETS = {
+    handshake: {
+      method: 'Handshake',
+      type: 0,
+      typeName: 'Send (0)',
+      dir: 'iPad → Host',
+      desc: '首条信令消息。携带设备唯一标识、分辨率、屏幕方向、支持的协议最高版本 (v5)、可选 UDP 光标端口与支持的压缩格式。',
+      json: {
+        '$class': 'MSMMessagePacket',
+        type: 0,
+        subtype: 0,
+        nameMethod: 'Handshake',
+        paramObject: {
+          uniqueIdentifier: '00112233-4455-6677-8899-AABBCCDDEEFF',
+          name: 'iPad Air',
+          screenWidth: 1024,
+          screenHeight: 768,
+          clientOrientationKey: 1,
+          clientDataProtocolVersionKey: '5',
+          udpPort: 54321,
+          MSMClientTelemetryCursorSupportedKey: true,
+        },
+      },
+    },
+    access_confirmed: {
+      method: 'AccessConfirmed',
+      type: 0,
+      typeName: 'Send (0)',
+      dir: 'Host → iPad',
+      desc: '审批通过后下发主机元信息（OS 版本、CPU/内存、协商后的 hostDataProtocolVersionKey="5"、滚轮支持位）。若拒绝则 isAccess=false, reason=4。',
+      json: {
+        '$class': 'MSMMessagePacket',
+        type: 0,
+        nameMethod: 'AccessConfirmed',
+        paramObject: {
+          isAccess: true,
+          reason: 0,
+          serverInfo: {
+            hostName: 'Studio-Mac',
+            operationSystem: 5,
+            serverVersion: '3.3.0.18',
+            hostDataProtocolVersionKey: '5',
+            MSMHostTypeCaptureKey: 1,
+            MSMHostWheelXYEventSupportedKey: true,
+          },
+        },
+      },
+    },
+    video_port: {
+      method: 'VideoServiceAccessibleOnPort',
+      type: 0,
+      typeName: 'Send (0)',
+      dir: 'Host → iPad',
+      desc: '仅 Wi-Fi 通道需要：紧跟 AccessConfirmed 下发，告知客户端第二条 Data TCP 端口号，客户端连接该端口后立即开始接收视频帧。',
+      json: {
+        '$class': 'MSMMessagePacket',
+        type: 0,
+        nameMethod: 'VideoServiceAccessibleOnPort',
+        paramObject: 56846,
+      },
+    },
+    ping: {
+      method: 'Ping',
+      type: 1,
+      typeName: 'Request (1) → Response (2)',
+      dir: '双向保活',
+      desc: '客户端发 type=1 请求，主机原样回填 dateCreatePacket/nameMethod 并置 type=2、resultObject=NSDate(当前 Apple 纪元秒)，超过 ping_timeout_secs 未收到活动则自动回收僵死会话。',
+      json: {
+        '$class': 'MSMMessagePacket',
+        type: 2,
+        nameMethod: 'Ping',
+        dateCreatePacket: 'NSDate(818726400.0)',
+        resultObject: 'NSDate(818726400.012)',
+      },
+    },
+    orientation: {
+      method: 'OrientationChange',
+      type: 0,
+      typeName: 'Send (0)',
+      dir: 'iPad → Host',
+      desc: '旋转设备时上行方向值（0/2=竖屏，1/3/4=横屏；忽略 FaceUp/FaceDown），主机按偶数像素对齐后原地重配虚拟屏与编码器，无需断开重连。',
+      json: {
+        '$class': 'MSMMessagePacket',
+        type: 0,
+        nameMethod: 'OrientationChange',
+        paramObject: 0,
+      },
+    },
+    frame_ack: {
+      method: 'FrameReceived',
+      type: 0,
+      typeName: 'Send (0)',
+      dir: 'iPad → Host',
+      desc: '客户端完成一帧解码渲染后的回执（部分版本发送 PictureRendered），用于递减主机 in_flight 在途窗口计数并计算端到端 RTT 驱动 ABR 码率/帧率自适应。',
+      json: {
+        '$class': 'MSMMessagePacket',
+        type: 0,
+        nameMethod: 'FrameReceived',
+        paramObject: null,
+      },
+    },
+  };
+
+  function buildPacketModel() {
+    if (pktKind === 'video') {
+      const s = pktState.video;
+      const includeBpr = s.protoVer >= 5;
+      const hdrLen = includeBpr ? 17 : 13;
+      const bpr = s.width * 4;
+      const payload = s.frameKind === 'idr'
+        ? [0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xC0, 0x1E, 0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x38, 0x80, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84]
+        : [0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22, 0x11, 0x00, 0xAA, 0xBB];
+      const innerLen = hdrLen + payload.length;
+      const fields = [];
+      if (s.wrap === 'canal') {
+        fields.push({
+          name: 'Canal block_len',
+          type: 'u32_le (4B)',
+          color: 'blue',
+          bytes: u32le(innerLen),
+          val: `${innerLen} bytes`,
+          explain: 'Wi-Fi MSMCanalSocket 外层长度前缀（小端序）：等于视频头字节数 + 压缩帧载荷字节数。接收端先读 4 字节校验不超过 32 MiB 再分块读取。',
+        });
+      } else {
+        fields.push({
+          name: 'PTProtocol Header',
+          type: '4×u32_be (16B)',
+          color: 'plum',
+          bytes: [...u32be(1), ...u32be(101), ...u32be(0), ...u32be(innerLen)],
+          val: `ver=1 type=101(Data) len=${innerLen}`,
+          explain: 'USB PeerTalk 外层 16 字节大端帧头：version=1, frame_type=101 (0x65 Data), tag=0, payload_size=innerLen。注意外层为大端 (BE)，内层视频头保持小端 (LE)。',
+        });
+      }
+      fields.push({
+        name: 'header_len',
+        type: 'u32_le (4B)',
+        color: 'orange',
+        bytes: u32le(hdrLen),
+        val: `${hdrLen} (${includeBpr ? 'v5' : 'v4'})`,
+        explain: '视频子头长度（小端序）。协议 v5 及以上为 17 字节（含 bytes_per_row），v4 及以下为 13 字节。',
+      });
+      fields.push({
+        name: 'width',
+        type: 'u32_le (4B)',
+        color: 'green',
+        bytes: u32le(s.width),
+        val: `${s.width} px`,
+        explain: '编码视频帧像素宽度（小端序，强制偶数对齐且默认受 IPAD_MAX_PIXEL_EDGE=2048 保护旧 A7 硬解器）。',
+      });
+      fields.push({
+        name: 'height',
+        type: 'u32_le (4B)',
+        color: 'green',
+        bytes: u32le(s.height),
+        val: `${s.height} px`,
+        explain: '编码视频帧像素高度（小端序，偶数对齐）。',
+      });
+      fields.push({
+        name: 'compression',
+        type: 'u8 (1B)',
+        color: 'amber',
+        bytes: [s.compression],
+        val: s.compression === 11 ? '11 (0x0B · H.264)' : '10 (0x0A · VP8)',
+        explain: '编码格式标识：11 = H.264 Annex-B（idis 默认硬件编码），10 = VP8。',
+      });
+      if (includeBpr) {
+        fields.push({
+          name: 'bytes_per_row',
+          type: 'u32_le (4B)',
+          color: 'orange',
+          bytes: u32le(bpr),
+          val: `${bpr} (BGRA stride)`,
+          explain: '仅 v5 存在：BGRA32 行步长（通常为 width × 4），帮助旧版客户端校验像素缓冲对齐。',
+        });
+      }
+      fields.push({
+        name: s.frameKind === 'idr' ? 'H.264 SPS+PPS+IDR' : 'H.264 P-Frame Slice',
+        type: `Annex-B (${payload.length}B 示例)`,
+        color: 'blue',
+        bytes: payload,
+        val: s.frameKind === 'idr' ? '00 00 00 01 67 / 68 / 65 ...' : '00 00 00 01 41 ...',
+        explain: s.frameKind === 'idr'
+          ? '自包含关键帧：带 4 字节起始码 00 00 00 01 的 SPS (NAL 7) + PPS (NAL 8) + IDR (NAL 5)。用于首帧、丢帧恢复、切屏与复流。'
+          : '时域 P 帧（NAL 1）：默认 IPPP 模式可比全关键帧节省 60%~80% 带宽与功耗；一旦发生缓冲覆盖则通过 DPB 门控跳过后续 P 帧并立刻请求新 IDR。',
+      });
+      return fields;
+    }
+
+    if (pktKind === 'peertalk') {
+      const s = pktState.peertalk;
+      const samplePayload = s.frameType === 100
+        ? asciiBytes('bplist00').concat([0xD4, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07])
+        : [...u32le(17), ...u32le(1024), ...u32le(768), 11, ...u32le(4096)];
+      const shownPayload = samplePayload.slice(0, Math.min(s.payloadLen, samplePayload.length));
+      return [
+        {
+          name: 'version',
+          type: 'u32_be (4B)',
+          color: 'blue',
+          bytes: u32be(1),
+          val: '1 (PT_PROTOCOL_VERSION)',
+          explain: 'PeerTalk 固定协议版本号 1，采用网络大端字节序 (Big-Endian)。',
+        },
+        {
+          name: 'frame_type',
+          type: 'u32_be (4B)',
+          color: 'orange',
+          bytes: u32be(s.frameType),
+          val: s.frameType === 100 ? '100 (0x64 · Telemetry)' : '101 (0x65 · Data)',
+          explain: '多路复用信道号：100 = 控制信令通道 (Telemetry)，101 = 视频与触控通道 (Data)。通过单条 USB 端口 2345 交错传输。',
+        },
+        {
+          name: 'tag',
+          type: 'u32_be (4B)',
+          color: 'amber',
+          bytes: u32be(s.tag),
+          val: `tag = ${s.tag}`,
+          explain: '请求/响应关联标签（大端序），常规异步推流与事件帧设为 0 或递增序号。',
+        },
+        {
+          name: 'payload_size',
+          type: 'u32_be (4B)',
+          color: 'green',
+          bytes: u32be(s.payloadLen),
+          val: `${s.payloadLen} bytes`,
+          explain: '后续载荷字节数（大端序），上限 32 MiB；认证前严格限流 64 KiB 防止 OOM。',
+        },
+        {
+          name: 'payload (前段示意)',
+          type: `Bytes (示意 ${shownPayload.length}/${s.payloadLen}B)`,
+          color: 'plum',
+          bytes: shownPayload,
+          val: s.frameType === 100 ? 'bplist00 ...' : 'VideoHdr (17B LE) + H.264',
+          explain: s.frameType === 100
+            ? 'Telemetry 载荷为 NSKeyedArchiver 编码的 bplist00 对象（MSMMessagePacket）。'
+            : 'Data 载荷在主机下行时为小端 17B/13B 视频头 + H.264，客户端上行时为 bplist00 输入事件。',
+        },
+      ];
+    }
+
+    if (pktKind === 'udp_cursor') {
+      const s = pktState.udp_cursor;
+      return [
+        {
+          name: 'packet_len',
+          type: 'u16_le (2B)',
+          color: 'blue',
+          bytes: u16le(9),
+          val: '9 (固定包长)',
+          explain: '小端 16 位包长，固定为 9 (09 00)。单个 UDP 数据报极小，几乎无分片与排队延迟。',
+        },
+        {
+          name: 'version',
+          type: 'u8 (1B)',
+          color: 'amber',
+          bytes: [1],
+          val: '1',
+          explain: 'UDP 光标子协议版本号，固定为 1。',
+        },
+        {
+          name: 'msg_type',
+          type: 'u8 (1B)',
+          color: 'amber',
+          bytes: [1],
+          val: '1 (CursorPosition)',
+          explain: '消息类型：1 表示绝对光标坐标与显隐状态更新。',
+        },
+        {
+          name: 'cursor_x',
+          type: 'u16_le (2B)',
+          color: 'green',
+          bytes: u16le(s.x),
+          val: `${s.x} px`,
+          explain: '光标在当前视频像素坐标系中的 X 坐标（已补偿光标 hotspot 偏移），范围 0..65535。',
+        },
+        {
+          name: 'cursor_y',
+          type: 'u16_le (2B)',
+          color: 'green',
+          bytes: u16le(s.y),
+          val: `${s.y} px`,
+          explain: '光标在当前视频像素坐标系中的 Y 坐标（已补偿 hotspot 偏移），范围 0..65535。',
+        },
+        {
+          name: 'hidden',
+          type: 'u8 (1B)',
+          color: 'orange',
+          bytes: [s.visible ? 0 : 1],
+          val: s.visible ? '0 (显示光标)' : '1 (隐藏光标)',
+          explain: '显隐标志：0 表示光标位于扩展屏内应显示；1 表示光标已移出扩展屏、切回内嵌光标模式，或 macOS 随航触控已隐藏全局光标。',
+        },
+      ];
+    }
+
+    // message (bplist00)
+    const preset = MESSAGE_PRESETS[pktState.message.preset];
+    const methodAscii = asciiBytes(preset.method);
+    const bodyPreview = asciiBytes('MSMMessagePacket').concat([0x00]).concat(methodAscii);
+    const totalBplist = 8 + bodyPreview.length + 32;
+    return [
+      {
+        name: 'Canal / PT 长度头',
+        type: 'u32_le (4B)',
+        color: 'blue',
+        bytes: u32le(totalBplist),
+        val: `${totalBplist} bytes (示意)`,
+        explain: 'Wi-Fi 下为 4B 小端长度前缀；USB 下换为 16B 大端 PeerTalk 头 (type=100)。',
+      },
+      {
+        name: 'bplist Magic',
+        type: 'ASCII (8B)',
+        color: 'orange',
+        bytes: asciiBytes('bplist00'),
+        val: '"bplist00"',
+        explain: 'Apple Binary Property List v0 魔数头。idis 自研纯 Rust NSKeyedArchiver 编解码器（src/protocol/keyed_archive.rs）无需调用 macOS Foundation，支持跨 Linux/Windows 运行。',
+      },
+      {
+        name: '$objects 归档表',
+        type: `NSKeyedArchiver (${bodyPreview.length}B 节选)`,
+        color: 'green',
+        bytes: bodyPreview,
+        val: `MSMMessagePacket · ${preset.method}`,
+        explain: `采用平坦对象表 $objects + CF$UID 索引引用。顶层对象为 MSMMessagePacket，含 type=${preset.typeName}、nameMethod="${preset.method}"、dateCreatePacket、paramObject、resultObject。`,
+      },
+      {
+        name: 'bplist 32B Trailer',
+        type: 'Fixed Trailer (32B 节选8B)',
+        color: 'plum',
+        bytes: [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01],
+        val: 'offsetSize · refSize · numObjects · topObject',
+        explain: 'bplist00 末尾固定 32 字节 Trailer，记录偏移表字节宽、对象总数、根对象索引与偏移表起始地址；解码前强制检查递归深度与对象数量上限防畸形包攻击。',
+      },
+    ];
+  }
+
+  function renderPacketControls() {
+    const host = document.getElementById('pktControls');
+    if (pktKind === 'video') {
+      const s = pktState.video;
+      host.innerHTML = `
+        <div class="control-grid">
+          <div class="field-ctrl">
+            <label for="vWrap">外层封装</label>
+            <select id="vWrap">
+              <option value="canal"${s.wrap === 'canal' ? ' selected' : ''}>Wi-Fi Canal (4B LE)</option>
+              <option value="peertalk"${s.wrap === 'peertalk' ? ' selected' : ''}>USB PeerTalk (16B BE)</option>
+            </select>
+          </div>
+          <div class="field-ctrl">
+            <label for="vProto">数据协议版本</label>
+            <select id="vProto">
+              <option value="5"${s.protoVer === 5 ? ' selected' : ''}>v5 (17B 含 bytes_per_row)</option>
+              <option value="4"${s.protoVer === 4 ? ' selected' : ''}>v4 (13B 紧凑头)</option>
+            </select>
+          </div>
+          <div class="field-ctrl">
+            <label for="vW">宽度 width (px)</label>
+            <input id="vW" type="number" min="320" max="3840" step="2" value="${s.width}">
+          </div>
+          <div class="field-ctrl">
+            <label for="vH">高度 height (px)</label>
+            <input id="vH" type="number" min="240" max="2160" step="2" value="${s.height}">
+          </div>
+          <div class="field-ctrl">
+            <label for="vComp">压缩格式</label>
+            <select id="vComp">
+              <option value="11"${s.compression === 11 ? ' selected' : ''}>11 · H.264 Annex-B</option>
+              <option value="10"${s.compression === 10 ? ' selected' : ''}>10 · VP8</option>
+            </select>
+          </div>
+          <div class="field-ctrl">
+            <label for="vFrame">帧类型</label>
+            <select id="vFrame">
+              <option value="idr"${s.frameKind === 'idr' ? ' selected' : ''}>IDR 关键帧 (SPS+PPS+IDR)</option>
+              <option value="p"${s.frameKind === 'p' ? ' selected' : ''}>P 帧 (IPPP 增量帧)</option>
+            </select>
+          </div>
+        </div>
+      `;
+      document.getElementById('vWrap').addEventListener('change', (e) => { s.wrap = e.target.value; renderPacketInspector(); });
+      document.getElementById('vProto').addEventListener('change', (e) => { s.protoVer = Number(e.target.value); renderPacketInspector(); });
+      document.getElementById('vW').addEventListener('input', (e) => { s.width = clampInt(e.target.value, 320, 3840) & ~1; renderPacketInspector(); });
+      document.getElementById('vH').addEventListener('input', (e) => { s.height = clampInt(e.target.value, 240, 2160) & ~1; renderPacketInspector(); });
+      document.getElementById('vComp').addEventListener('change', (e) => { s.compression = Number(e.target.value); renderPacketInspector(); });
+      document.getElementById('vFrame').addEventListener('change', (e) => { s.frameKind = e.target.value; renderPacketInspector(); });
+    } else if (pktKind === 'peertalk') {
+      const s = pktState.peertalk;
+      host.innerHTML = `
+        <div class="control-grid">
+          <div class="field-ctrl">
+            <label for="ptType">信道类型 frame_type</label>
+            <select id="ptType">
+              <option value="100"${s.frameType === 100 ? ' selected' : ''}>100 (0x64) · Telemetry 控制</option>
+              <option value="101"${s.frameType === 101 ? ' selected' : ''}>101 (0x65) · Data 视频/输入</option>
+            </select>
+          </div>
+          <div class="field-ctrl">
+            <label for="ptTag">标签 tag (u32_be)</label>
+            <input id="ptTag" type="number" min="0" max="65535" value="${s.tag}">
+          </div>
+          <div class="field-ctrl">
+            <label for="ptLen">载荷长度 payload_size</label>
+            <input id="ptLen" type="number" min="0" max="65535" value="${s.payloadLen}">
+          </div>
+        </div>
+      `;
+      document.getElementById('ptType').addEventListener('change', (e) => { s.frameType = Number(e.target.value); renderPacketInspector(); });
+      document.getElementById('ptTag').addEventListener('input', (e) => { s.tag = clampInt(e.target.value, 0, 65535); renderPacketInspector(); });
+      document.getElementById('ptLen').addEventListener('input', (e) => { s.payloadLen = clampInt(e.target.value, 0, 65535); renderPacketInspector(); });
+    } else if (pktKind === 'udp_cursor') {
+      const s = pktState.udp_cursor;
+      host.innerHTML = `
+        <div class="control-grid">
+          <div class="field-ctrl">
+            <label for="uX">光标 X <span class="mono" id="uXVal">${s.x}</span></label>
+            <input id="uX" type="range" min="0" max="2048" value="${s.x}">
+          </div>
+          <div class="field-ctrl">
+            <label for="uY">光标 Y <span class="mono" id="uYVal">${s.y}</span></label>
+            <input id="uY" type="range" min="0" max="1536" value="${s.y}">
+          </div>
+          <div class="field-ctrl">
+            <label for="uVis">显隐状态 byte[8]</label>
+            <select id="uVis">
+              <option value="1"${s.visible ? ' selected' : ''}>visible = true (byte[8] = 0x00)</option>
+              <option value="0"${!s.visible ? ' selected' : ''}>visible = false (byte[8] = 0x01 隐藏)</option>
+            </select>
+          </div>
+        </div>
+        <div class="cursor-pad" id="udpCursorPad" title="在画布中移动鼠标实时更新 9 字节 UDP 光标包">
+          <div class="cursor-dot" id="udpCursorDot" style="left:${(s.x / 2048) * 100}%;top:${(s.y / 1536) * 100}%;opacity:${s.visible ? 1 : 0.25}"></div>
+          <div class="cursor-pad-label">在区域内移动鼠标，实时生成 9 字节 UDP 数据报</div>
+        </div>
+      `;
+      const syncPad = () => {
+        const dot = document.getElementById('udpCursorDot');
+        if (dot) {
+          dot.style.left = `${(s.x / 2048) * 100}%`;
+          dot.style.top = `${(s.y / 1536) * 100}%`;
+          dot.style.opacity = s.visible ? '1' : '0.25';
+        }
+        const xv = document.getElementById('uXVal');
+        const yv = document.getElementById('uYVal');
+        if (xv) xv.textContent = String(s.x);
+        if (yv) yv.textContent = String(s.y);
+      };
+      document.getElementById('uX').addEventListener('input', (e) => { s.x = Number(e.target.value); syncPad(); renderPacketInspector(); });
+      document.getElementById('uY').addEventListener('input', (e) => { s.y = Number(e.target.value); syncPad(); renderPacketInspector(); });
+      document.getElementById('uVis').addEventListener('change', (e) => { s.visible = e.target.value === '1'; syncPad(); renderPacketInspector(); });
+      const pad = document.getElementById('udpCursorPad');
+      pad.addEventListener('pointermove', (e) => {
+        const rect = pad.getBoundingClientRect();
+        const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+        const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+        s.x = Math.round(nx * 2048);
+        s.y = Math.round(ny * 1536);
+        document.getElementById('uX').value = String(s.x);
+        document.getElementById('uY').value = String(s.y);
+        syncPad();
+        renderPacketInspector();
+      });
+    } else {
+      const s = pktState.message;
+      const p = MESSAGE_PRESETS[s.preset];
+      host.innerHTML = `
+        <div class="control-grid">
+          <div class="field-ctrl">
+            <label for="mPreset">选择经典信令消息</label>
+            <select id="mPreset">
+              ${Object.entries(MESSAGE_PRESETS).map(([k, v]) => `<option value="${k}"${s.preset === k ? ' selected' : ''}>${v.method} (${v.dir})</option>`).join('')}
+            </select>
+          </div>
+          <div class="field-ctrl">
+            <label>消息类型与方向</label>
+            <div style="padding:6px 0;display:flex;gap:6px;flex-wrap:wrap">
+              <span class="tag tag-blue">${escapeHtml(p.typeName)}</span>
+              <span class="tag tag-orange">${escapeHtml(p.dir)}</span>
+            </div>
+          </div>
+        </div>
+        <pre class="code-box" style="margin-top:0">${escapeHtml(JSON.stringify(p.json, null, 2))}</pre>
+      `;
+      document.getElementById('mPreset').addEventListener('change', (e) => {
+        s.preset = e.target.value;
+        renderPacketControls();
+        renderPacketInspector();
+      });
+    }
+  }
+
+  function renderPacketInspector() {
+    const fields = buildPacketModel();
+    if (activeFieldIdx >= fields.length) activeFieldIdx = 0;
+
+    let offset = 0;
+    const ribbon = document.getElementById('byteRibbon');
+    const hexBytes = document.getElementById('hexBytes');
+    let ribbonHtml = '';
+    let hexHtml = '';
+
+    fields.forEach((f, idx) => {
+      const start = offset;
+      const end = offset + f.bytes.length - 1;
+      const isActive = idx === activeFieldIdx;
+      const rangeLabel = f.bytes.length === 1 ? `byte[${start}]` : `byte[${start}..${end}]`;
+      ribbonHtml += `
+        <button type="button" class="byte-block c-${f.color}${isActive ? ' active' : ''}" data-fidx="${idx}">
+          <div class="b-off">${rangeLabel} · ${escapeHtml(f.type)}</div>
+          <div class="b-name">${escapeHtml(f.name)}</div>
+          <div class="b-val">${escapeHtml(f.val)}</div>
+        </button>
+      `;
+      f.bytes.forEach((b, bi) => {
+        hexHtml += `<span class="hex-cell h-${f.color}${isActive ? ' active' : ''}" data-fidx="${idx}" title="${escapeHtml(f.name)} @ offset ${start + bi}">${hex2(b)}</span>`;
+      });
+      offset += f.bytes.length;
+    });
+
+    ribbon.innerHTML = ribbonHtml;
+    hexBytes.innerHTML = hexHtml;
+    document.getElementById('hexTitle').textContent = `HEX WIRE DUMP · ${pktKind.toUpperCase()}`;
+    document.getElementById('hexSummary').textContent = `共 ${offset} Bytes`;
+
+    const sel = fields[activeFieldIdx];
+    const selStart = fields.slice(0, activeFieldIdx).reduce((acc, f) => acc + f.bytes.length, 0);
+    const selHex = sel.bytes.map(hex2).join(' ');
+    document.getElementById('fieldExplain').innerHTML = `
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:6px">
+        <strong>${escapeHtml(sel.name)}</strong>
+        <span class="tag tag-blue">偏移 ${selStart} · 长度 ${sel.bytes.length}B</span>
+        <span class="tag tag-amber">${escapeHtml(sel.type)}</span>
+        <code style="font-size:12px;color:var(--ink-secondary)">${selHex}</code>
+      </div>
+      <div style="color:var(--ink-secondary)">${escapeHtml(sel.explain)}</div>
+    `;
+
+    const bindSelect = (el) => {
+      el.addEventListener('click', () => {
+        activeFieldIdx = Number(el.getAttribute('data-fidx'));
+        renderPacketInspector();
+      });
+    };
+    ribbon.querySelectorAll('[data-fidx]').forEach(bindSelect);
+    hexBytes.querySelectorAll('[data-fidx]').forEach(bindSelect);
+  }
+
+  document.querySelectorAll('#pktKindTabs .seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      pktKind = btn.getAttribute('data-pkt');
+      activeFieldIdx = 0;
+      document.querySelectorAll('#pktKindTabs .seg-btn').forEach((b) => {
+        b.setAttribute('aria-pressed', String(b === btn));
+      });
+      renderPacketControls();
+      renderPacketInspector();
+    });
+  });
+
+  // =========================================================================
+  // 3. Interactive Sequence Stepper
+  // =========================================================================
+  const SCENARIOS = {
+    wifi_handshake: {
+      desc: '经典 Wi-Fi 双通道：Bonjour 发现 → 64 KiB 认证门禁 → 双通道建立 → 首帧 IDR 与心跳。',
+      steps: [
+        {
+          dir: 'h2c', ch: 'mDNS / UDP 5353', pill: 'Bonjour Advertise',
+          title: '广播控制与数据服务',
+          body: '主机仅在 --wifi 开启时发布 _MSM_Video_Control_Service._tcp 与 _MSM_Video_Service._tcp，告知局域网设备当前监听的动态端口。',
+          payload: 'PTR _MSM_Video_Control_Service._tcp.local.\nSRV Studio-Mac.local. port=56845\nSRV Studio-Mac.local. port=56846',
+        },
+        {
+          dir: 'c2h', ch: 'TCP #1 Telemetry', pill: 'Handshake →',
+          title: 'iPad 发送 Handshake (MSMClientInfo)',
+          body: '客户端连上 Telemetry 端口，发送 4B 小端长度前缀 + bplist00。主机在认证前执行严格的 64 KiB 大小上限和硬壁钟超时防御 Slowloris。',
+          payload: 'MSMMessagePacket { type: Send(0), nameMethod: "Handshake",\n  paramObject: {\n    uniqueIdentifier: "00112233-4455-...",\n    screenWidth: 1024, screenHeight: 768,\n    clientDataProtocolVersionKey: "5",\n    udpPort: 54321\n  }\n}',
+        },
+        {
+          dir: 'local', ch: 'SessionRegistry', pill: '指纹审批 / 信任检查',
+          title: '主机审批与指纹绑定校验',
+          body: '若设备指纹已在 idis.yaml 的 trusted_devices 中且未过滑动 TTL，直接放行；否则触发 Web 管理端/终端审批（仅本次 / 加入信任 / 拒绝）。',
+          payload: 'fingerprint = "fp:" + sha256(uniqueIdentifier)[0..24]\npolicy = Trusted || ApprovedOnce -> authorized = true',
+        },
+        {
+          dir: 'h2c', ch: 'TCP #1 Telemetry', pill: '← AccessConfirmed + Port',
+          title: '下发 AccessConfirmed 与数据端口',
+          body: '审批通过后，主机连续写入两条 Telemetry 消息：AccessConfirmed(isAccess=true, hostDataProtocolVersionKey="5") 与 VideoServiceAccessibleOnPort(56846)。',
+          payload: '1) AccessConfirmed { isAccess: true, reason: 0, serverInfo: { ... } }\n2) VideoServiceAccessibleOnPort { paramObject: 56846 }',
+        },
+        {
+          dir: 'c2h', ch: 'TCP #2 Data', pill: 'Connect Data TCP →',
+          title: '建立视频数据通道并挂载采集器',
+          body: '客户端连接到 56846 端口，主机按客户端 IP/会话代次绑定，启动 CGVirtualDisplay（或镜像屏）与 VideoToolbox H.264 硬件编码器。',
+          payload: 'TCP Connect 192.0.2.10:56846\n-> attach_data_channel_checked(key, session_id)\n-> start_capture(1024x768 @ 2x HiDPI, 30fps, 16Mbps)',
+        },
+        {
+          dir: 'h2c', ch: 'TCP #2 Data', pill: '← 17B Hdr + H.264 IDR',
+          title: '推送首帧自包含 IDR 关键帧 + 心跳保活',
+          body: '主机通过 writev 零拷贝写出 [4B Canal][17B VideoHdr][SPS+PPS+IDR]；客户端渲染后回传 FrameReceived，并周期性发送 Ping 请求保活。',
+          payload: 'Data ↓: [u32_le len][17, 1024, 768, 11(H264), 4096][00 00 00 01 67 68 65 ...]\nTel  ↑: MSMMessagePacket { nameMethod: "FrameReceived" }\nTel  ↔: Ping (type=1) -> Pong (type=2, resultObject=NSDate)',
+        },
+      ],
+    },
+    usb_peertalk: {
+      desc: 'USB 线缆直连：不开放任何局域网端口，通过 usbmuxd 转发端口 2345 单连接承载 PeerTalk 100/101 多路复用。',
+      steps: [
+        {
+          dir: 'local', ch: 'usbmuxd Socket', pill: '监听设备插拔',
+          title: 'usbmuxd 发现已插线的 iOS 设备',
+          body: '主机向本机 usbmuxd 发送 Listen 请求，收到 Attached 事件拿到 DeviceID 后发起 Connect(Port=2345, big-endian 0x2909)。',
+          payload: 'usbmuxd -> Attached { DeviceID: 12, SerialNumber: "USB-TEST-01" }\nusbmuxd <- Connect  { DeviceID: 12, PortNumber: htons(2345) }',
+        },
+        {
+          dir: 'c2h', ch: 'PeerTalk type=100', pill: 'PT(100) Handshake →',
+          title: 'PeerTalk 16B 大端头封装 Handshake',
+          body: '同一条 USB 连接上，客户端发送 frame_type=100 (0x64) 帧，载荷仍为完全一致的 bplist00 Handshake。',
+          payload: 'PTHeader BE: [ver=1][type=100][tag=0][size=612]\nPayload    : bplist00 MSMMessagePacket("Handshake")',
+        },
+        {
+          dir: 'h2c', ch: 'PeerTalk type=100', pill: '← PT(100) AccessConfirmed',
+          title: '物理直连免审批放行并即刻启动采集',
+          body: 'USB 物理链路默认受信任（除非传 --require-usb-confirm），下发 AccessConfirmed 后无需再建第二条 TCP，直接复用同一句柄开始推流。',
+          payload: 'PTHeader BE: [ver=1][type=100][tag=0][size=548]\nPayload    : AccessConfirmed(isAccess=true)\n-> attach_data_channel(same_usb_writer)',
+        },
+        {
+          dir: 'h2c', ch: 'PeerTalk type=101', pill: '← PT(101) Video Frame',
+          title: 'type=101 与 type=100 全双工交错复用',
+          body: '视频帧打上 type=101 标签，心跳/光标打上 type=100 标签；所有写操作经同一 SharedFrameWriter 互斥串行化，绝不发生半帧交叉破坏。',
+          payload: 'PT(101) ↓: [17B LE VideoHdr][H.264 Annex-B]\nPT(101) ↑: bplist00 MSMTouchEvent\nPT(100) ↑: bplist00 FrameReceived / Ping',
+        },
+      ],
+    },
+    rotate_pause: {
+      desc: '屏幕旋转、客户端切后台停流与切回前台瞬时恢复：全程不断链，零鬼屏残留。',
+      steps: [
+        {
+          dir: 'c2h', ch: 'Telemetry', pill: 'OrientationChange(0) →',
+          title: 'iPad 旋转为竖屏 (0)',
+          body: 'iPad 上报 OrientationChange(0=竖屏, 1=横屏)。服务端自动过滤无效的 FaceUp/FaceDown 值，并将逻辑分辨率互换后做偶数像素对齐。',
+          payload: 'MSMMessagePacket { type: Send(0), nameMethod: "OrientationChange", paramObject: 0 }\n-> orient_dimensions(1024, 768) => (768, 1024)',
+        },
+        {
+          dir: 'h2c', ch: 'Display + Data', pill: '← 原地重配 + IDR',
+          title: '热更新虚拟屏模式并推送新分辨率关键帧',
+          body: 'macOS 原地切换 CGVirtualDisplay 模式并重建编码会话，首帧视频头立即变为 width=768, height=1024 且强制发送完整 SPS+PPS+IDR。',
+          payload: 'id_macos_capture_reconfigure(768, 1024, fps, bitrate, hidpi)\nData ↓: VideoHdr(17, 768, 1024, H264, 3072) + IDR',
+        },
+        {
+          dir: 'c2h', ch: 'Telemetry', pill: 'StopStream →',
+          title: '客户端切后台请求 StopStream',
+          body: '主机将 stream_paused 置为 true，通过 id_macos_capture_set_paused(1) 真正暂停 ScreenCaptureKit 采集并释放防息屏断言，但保留虚拟屏防窗口乱跑。',
+          payload: 'MSMMessagePacket { nameMethod: "StopStream" }\n-> capture_paused = true, sleepAssertion = released (0% 编码功耗)',
+        },
+        {
+          dir: 'c2h', ch: 'Telemetry', pill: 'StartStream →',
+          title: '回到前台发送 StartStream 立即复流',
+          body: '主机重置 in_flight 计数、恢复采集并立即触发 request_keyframe()，客户端收到新 IDR 后毫秒级恢复画面。',
+          payload: 'MSMMessagePacket { nameMethod: "StartStream" }\n-> flow.reset_in_flight() -> set_paused(false) -> request_keyframe()',
+        },
+      ],
+    },
+    flow_abr: {
+      desc: 'IPPP 时域压缩下的滑动窗口背压、DPB 完整度门控与弱网动态 ABR 降档/回升。',
+      steps: [
+        {
+          dir: 'h2c', ch: 'Data + Flow', pill: '← Send Frame (in_flight++)',
+          title: '发送一帧并递增在途计数',
+          body: '编码器产出 H.264 帧放入有界 FIFO 队列（IPPP 容量=4）。发送前校验 in_flight < max_in_flight，避免 TCP 发送缓冲积压导致数秒操作延迟。',
+          payload: 'in_flight: 1 -> 2 (limit: auto=4)\nFrame #42 (P-Frame, 18 KiB) sent via writev',
+        },
+        {
+          dir: 'c2h', ch: 'Telemetry', pill: 'FrameReceived (RTT 140ms) →',
+          title: '弱网导致 ACK 延迟，ABR 采样升高',
+          body: '客户端返回 FrameReceived，主机递减 in_flight 并记录平滑 RTT。当连续检测到高 RTT 或等待窗口阻塞，自动触发实时 ABR 降档。',
+          payload: 'in_flight: 2 -> 1\nRTT_ewma = 142ms > threshold(90ms) -> ABR Step Down',
+        },
+        {
+          dir: 'local', ch: 'Encoder ABR', pill: '实时调低码率/帧率',
+          title: '不改虚拟屏分辨率，仅热降码率与推流长边',
+          body: '调用 update_stream_quality(fps, bitrate, max_edge) 直接下调编码参数，macOS 桌面布局和窗口尺寸纹丝不动，零闪屏。',
+          payload: 'update_stream_quality(fps: 30->20, bitrate: 16->8Mbps, edge: 2048->1600)',
+        },
+        {
+          dir: 'h2c', ch: 'Data (DPB Gate)', pill: '← 跳过破损 P 帧 · 补发 IDR',
+          title: '队列溢出时 DPB 门控阻止花屏',
+          body: '如果网络极差导致旧 P 帧被覆盖，发送线程自动丢弃依赖已断链的后续 P 帧并请求新 IDR，保证旧 iPad 硬解器绝不花屏或卡死。',
+          payload: 'overwritten > 0 -> drop stale P-frames -> request_keyframe()\nData ↓: Clean self-contained IDR (SPS+PPS+IDR)',
+        },
+      ],
+    },
+  };
+
+  let curScenario = 'wifi_handshake';
+  let curStep = 0;
+  let playTimer = null;
+
+  function stopAutoPlay() {
+    if (playTimer) {
+      clearInterval(playTimer);
+      playTimer = null;
+      document.getElementById('btnSeqPlay').textContent = '▶ 自动播放';
+    }
+  }
+
+  function renderSequence() {
+    const sc = SCENARIOS[curScenario];
+    if (curStep >= sc.steps.length) curStep = 0;
+    const step = sc.steps[curStep];
+
+    document.getElementById('seqScenarioDesc').textContent = sc.desc;
+    document.getElementById('seqCounter').textContent = `${curStep + 1} / ${sc.steps.length}`;
+    document.getElementById('btnSeqPrev').disabled = curStep === 0;
+    document.getElementById('btnSeqNext').disabled = curStep === sc.steps.length - 1;
+
+    const listEl = document.getElementById('seqList');
+    listEl.innerHTML = sc.steps.map((st, idx) => `
+      <button type="button" class="seq-step${idx === curStep ? ' active' : ''}" data-sidx="${idx}">
+        <span class="seq-idx">${idx + 1}</span>
+        <span>
+          <div class="seq-title">${escapeHtml(st.title)}</div>
+          <div class="seq-dir ${st.dir}">${st.dir === 'c2h' ? 'iPad → Host' : (st.dir === 'h2c' ? 'Host → iPad' : '主机内部状态')} · ${escapeHtml(st.ch)}</div>
+        </span>
+        <span class="tag ${st.dir === 'c2h' ? 'tag-orange' : (st.dir === 'h2c' ? 'tag-green' : 'tag-plum')}">${escapeHtml(st.pill)}</span>
+      </button>
+    `).join('');
+
+    listEl.querySelectorAll('[data-sidx]').forEach((b) => {
+      b.addEventListener('click', () => {
+        stopAutoPlay();
+        curStep = Number(b.getAttribute('data-sidx'));
+        renderSequence();
+      });
+    });
+
+    const pill = document.getElementById('wirePill');
+    pill.textContent = step.pill;
+    pill.style.background = step.dir === 'c2h' ? '#B43E0C' : (step.dir === 'h2c' ? '#146C43' : '#6D28D9');
+    pill.style.transform = step.dir === 'c2h' ? 'translateX(10px)' : (step.dir === 'h2c' ? 'translateX(-10px)' : 'none');
+
+    document.getElementById('seqBadges').innerHTML = `
+      <span class="tag tag-blue">Step ${curStep + 1}</span>
+      <span class="tag ${step.dir === 'c2h' ? 'tag-orange' : (step.dir === 'h2c' ? 'tag-green' : 'tag-plum')}">${escapeHtml(step.ch)}</span>
+    `;
+    document.getElementById('seqStepHeading').textContent = step.title;
+    document.getElementById('seqStepBody').textContent = step.body;
+    document.getElementById('seqStepPayload').textContent = step.payload;
+  }
+
+  document.querySelectorAll('#seqScenarioTabs .seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      stopAutoPlay();
+      curScenario = btn.getAttribute('data-sc');
+      curStep = 0;
+      document.querySelectorAll('#seqScenarioTabs .seg-btn').forEach((b) => {
+        b.setAttribute('aria-pressed', String(b === btn));
+      });
+      renderSequence();
+    });
+  });
+  document.getElementById('btnSeqPrev').addEventListener('click', () => { stopAutoPlay(); if (curStep > 0) { curStep -= 1; renderSequence(); } });
+  document.getElementById('btnSeqNext').addEventListener('click', () => { stopAutoPlay(); const n = SCENARIOS[curScenario].steps.length; if (curStep < n - 1) { curStep += 1; renderSequence(); } });
+  document.getElementById('btnSeqPlay').addEventListener('click', () => {
+    if (playTimer) {
+      stopAutoPlay();
+      return;
+    }
+    document.getElementById('btnSeqPlay').textContent = '⏸ 暂停播放';
+    playTimer = setInterval(() => {
+      const n = SCENARIOS[curScenario].steps.length;
+      curStep = (curStep + 1) % n;
+      renderSequence();
+    }, 2400);
+  });
+
+  // =========================================================================
+  // 4. Interactive Touch & Input Decoder Lab
+  // =========================================================================
+  const touchCanvas = document.getElementById('touchCanvas');
+  const touchLog = document.getElementById('touchEventLog');
+  let touchDragging = false;
+  let lastDragLogAt = 0;
+  let lastClickAt = 0;
+
+  function emitInputSample(wireClass, wireObj, rustEvent, summary) {
+    document.getElementById('inputWireTag').textContent = wireClass;
+    document.getElementById('inputExplain').textContent = summary;
+    document.getElementById('inputWireCode').textContent =
+      `// 1. iPad 上行 Data 通道 bplist00 对象\n${JSON.stringify(wireObj, null, 2)}\n\n` +
+      `// 2. idis decode_input_event() 解析结果\n${rustEvent}`;
+
+    const row = document.createElement('div');
+    row.className = 'event-row';
+    const now = new Date();
+    const ts = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
+    row.innerHTML = `<span><strong>${escapeHtml(wireClass)}</strong> → ${escapeHtml(rustEvent.split('\n')[0])}</span><span style="color:var(--ink-muted)">${ts}</span>`;
+    touchLog.prepend(row);
+    while (touchLog.children.length > 10) {
+      touchLog.removeChild(touchLog.lastChild);
+    }
+  }
+
+  function spawnRipple(clientX, clientY) {
+    const rect = touchCanvas.getBoundingClientRect();
+    const dot = document.createElement('div');
+    dot.className = 'touch-ripple';
+    dot.style.left = `${clientX - rect.left}px`;
+    dot.style.top = `${clientY - rect.top}px`;
+    touchCanvas.appendChild(dot);
+    setTimeout(() => dot.remove(), 560);
+  }
+
+  function canvasCoords(e) {
+    const rect = touchCanvas.getBoundingClientRect();
+    const x = Math.round(Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)) * 1024);
+    const y = Math.round(Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height)) * 768);
+    return { x, y };
+  }
+
+  touchCanvas.addEventListener('pointerdown', (e) => {
+    const { x, y } = canvasCoords(e);
+    spawnRipple(e.clientX, e.clientY);
+    if (e.button === 2) {
+      emitInputSample(
+        'MSMTouchEvent',
+        { '$class': 'MSMTouchEvent', _subtype: 1, _allTouches: [{ '$class': 'MSMTouch', _phase: 0, _tapCount: 1, '_location.x': x, '_location.y': y }] },
+        `InputEvent::MouseDown { x: ${x}.0, y: ${y}.0, right_click: true, tap_count: 1 }`,
+        '长按/双指触发 _subtype != 0：macOS 端立刻注入右键 Down+Up，并抑制后续抬手尾事件防止意外关闭右键菜单。'
+      );
+      return;
+    }
+    touchDragging = true;
+    const now = Date.now();
+    const tapCount = (now - lastClickAt) < 350 ? 2 : 1;
+    lastClickAt = now;
+    emitInputSample(
+      'MSMTouchEvent',
+      { '$class': 'MSMTouchEvent', _subtype: 0, _allTouches: [{ '$class': 'MSMTouch', _phase: 0, _tapCount: tapCount, '_location.x': x, '_location.y': y }] },
+      `InputEvent::MouseDown { x: ${x}.0, y: ${y}.0, right_click: false, tap_count: ${tapCount} }`,
+      tapCount >= 2
+        ? '双击第二下（_tapCount = 2）：注入 clickState = 2 的精确双击事件；若开启随航触控则同时隐藏全局光标。'
+        : '手指按下（_phase = 0）：记录左键按住状态，断连/锁屏时自动补发安全 MouseUp 防止主机鼠标卡死。'
+    );
+  });
+
+  touchCanvas.addEventListener('pointermove', (e) => {
+    if (!touchDragging) return;
+    const now = Date.now();
+    if (now - lastDragLogAt < 90) return;
+    lastDragLogAt = now;
+    const { x, y } = canvasCoords(e);
+    emitInputSample(
+      'MSMTouchEvent',
+      { '$class': 'MSMTouchEvent', _subtype: 0, _allTouches: [{ '$class': 'MSMTouch', _phase: 1, _tapCount: 1, '_location.x': x, '_location.y': y }] },
+      `InputEvent::MouseDragged { x: ${x}.0, y: ${y}.0 }`,
+      '拖动过程（_phase = 1）：仅投递 LeftMouseDragged，不插入多余的 MouseMoved 避免打断 AppKit 窗口拖拽会话。'
+    );
+  });
+
+  window.addEventListener('pointerup', (e) => {
+    if (!touchDragging) return;
+    touchDragging = false;
+    const { x, y } = canvasCoords(e);
+    emitInputSample(
+      'MSMTouchEvent',
+      { '$class': 'MSMTouchEvent', _subtype: 0, _allTouches: [{ '$class': 'MSMTouch', _phase: 3, _tapCount: 1, '_location.x': x, '_location.y': y }] },
+      `InputEvent::MouseUp { x: ${x}.0, y: ${y}.0, double_click: false }`,
+      '手指抬起（_phase = 3）：释放主机左键。开启随航触控时主机光标继续保持隐藏，直到物理鼠标移动瞬间回到原屏原位。'
+    );
+  });
+
+  touchCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  touchCanvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const dx = Math.round(e.deltaX);
+    const dy = Math.round(e.deltaY);
+    emitInputSample(
+      'MSMWheelEvent',
+      { '$class': 'MSMWheelEvent', deltaX: dx, deltaY: dy },
+      `InputEvent::Scroll { dx: ${dx}.0, dy: ${dy}.0 }`,
+      '滚轮/双指滑动事件：主机端按小数残差累加后转换为像素级 CGEventCreateScrollWheelEvent。'
+    );
+  }, { passive: false });
+
+  document.getElementById('btnSimRightClick').addEventListener('click', () => {
+    emitInputSample(
+      'MSMTouchEvent',
+      { '$class': 'MSMTouchEvent', _subtype: 1, _allTouches: [{ '$class': 'MSMTouch', _phase: 0, _tapCount: 1, '_location.x': 512, '_location.y': 384 }] },
+      'InputEvent::MouseDown { x: 512.0, y: 384.0, right_click: true, tap_count: 1 }',
+      '模拟 iPad 长按右键：_subtype=1 触发右键菜单并屏蔽随后的拖尾释放事件。'
+    );
+  });
+  document.getElementById('btnSimKey').addEventListener('click', () => {
+    emitInputSample(
+      'MSMKeyboardEvent',
+      { '$class': 'MSMKeyboardEvent', specialValue: 0x24, unicodeString: '\r' },
+      'InputEvent::KeySpecial { key_code: 0x24 } // Return',
+      '键盘特殊按键使用 macOS 虚拟键码约定（0x24=Return, 0x33=Backspace, 0x30=Tab, 0x35=Esc, 0x7B..0x7E=方向键）。'
+    );
+  });
+  document.getElementById('btnClearLog').addEventListener('click', () => { touchLog.innerHTML = ''; });
+
+  // =========================================================================
+  // 5. Searchable Protocol Dictionary & Security Bounds
+  // =========================================================================
+  const DICT_ROWS = [
+    { name: 'Handshake', ch: 'telemetry', dir: 'iPad → Host', wire: 'Send (0) · bplist00', desc: '携带 uniqueIdentifier、screenWidth/Height、clientOrientationKey、clientDataProtocolVersionKey (v4/v5)、udpPort 与压缩偏好。' },
+    { name: 'AccessConfirmed', ch: 'telemetry', dir: 'Host → iPad', wire: 'Send (0) · bplist00', desc: '认证结果：isAccess=true 附带 serverInfo 与协商版本；拒绝时 isAccess=false, reason=4。' },
+    { name: 'VideoServiceAccessibleOnPort', ch: 'telemetry', dir: 'Host → iPad', wire: 'Send (0) · u64', desc: '仅 Wi-Fi 模式使用，通知客户端建立第二条 Data TCP 连接的端口号。' },
+    { name: 'Ping / Pong', ch: 'telemetry', dir: '双向', wire: 'Request (1) ↔ Response (2)', desc: '连接存活检测，响应的 resultObject 填入当前 Apple 纪元时间戳 (NSDate)。' },
+    { name: 'FrameReceived / PictureRendered', ch: 'telemetry', dir: 'iPad → Host', wire: 'Send (0) · bplist00', desc: '每渲染一帧回传一次 ACK，驱动主机 in_flight 滑动窗口释放与 RTT/ABR 码率自适应。' },
+    { name: 'OrientationChange', ch: 'telemetry', dir: 'iPad → Host', wire: 'Send (0) · i32 / String', desc: '0/2=竖屏，1/3/4=横屏；触发虚拟屏热重配与偶数对齐，忽略 FaceUp/FaceDown。' },
+    { name: 'StopStream / StartStream', ch: 'telemetry', dir: 'iPad → Host', wire: 'Send (0) · bplist00', desc: '客户端切后台暂停采集编码并释放防息屏断言；切回前台立刻恢复采集并补发 IDR。' },
+    { name: 'ChangeCursorVisible / Position / Image', ch: 'telemetry', dir: 'Host → iPad', wire: 'Send (0) · Bool/Dict/PNG', desc: '客户端独立光标模式下的显隐、TCP 降级坐标与 PNG 光标图标同步（像素哈希去重）。' },
+    { name: 'VideoDataPacket (v5 / v4)', ch: 'data', dir: 'Host → iPad', wire: '17B / 13B LE + Annex-B', desc: '[header_len][width][height][compression=11][bytes_per_row?] + H.264 Annex-B NAL 单元。' },
+    { name: 'MSMTouchEvent', ch: 'data', dir: 'iPad → Host', wire: 'bplist00 Object', desc: '_allTouches 包含 _phase (0/1/3/4)、_tapCount、_location.x/y；_subtype!=0 表示右键。' },
+    { name: 'MSMWheelEvent / MSMKeyboardEvent', ch: 'data', dir: 'iPad → Host', wire: 'bplist00 Object', desc: '滚轮增量 (dx, dy)、macOS 虚拟键码、Unicode 字符及多字符中文/Emoji 文本输入。' },
+    { name: 'UDP Cursor Packet (9B)', ch: 'udp', dir: 'Host → iPad', wire: 'Fixed 9 Bytes LE', desc: '[09 00][ver=1][type=1][x:u16_le][y:u16_le][hidden:u8]，最高 120Hz 直达客户端。' },
+    { name: 'PTProtocol (USB PeerTalk)', ch: 'data', dir: '双向', wire: '16B BE Header · Port 2345', desc: '[ver=1][type=100|101][tag][size]，经 usbmuxd 单连接复用 Telemetry 与 Data。' },
+    { name: 'MAX_PREAUTH_FRAME_SIZE', ch: 'security', dir: 'Host 护栏', wire: '64 KiB + 硬壁钟截止', desc: '未认证连接单帧严控 64 KiB 且禁止 Slowloris 慢滴重置超时，防认证前 OOM DoS。' },
+    { name: 'MAX_CONTROL_FRAME_SIZE / MAX_FRAME_SIZE', ch: 'security', dir: 'Host 护栏', wire: '256 KiB / 32 MiB', desc: '认证后控制帧上限 256 KiB、视频帧上限 32 MiB，所有长度头先验上限再分块渐进读取。' },
+    { name: 'NSKeyedArchiver 安全解码预算', ch: 'security', dir: 'Host 护栏', wire: '递归深度 & 节点上限', desc: '限制嵌套深度与对象引用循环，仅允许单层 MSMMessagePacket 解包，经 libFuzzer + Miri 持续验证。' },
+  ];
+
+  let dictFilter = 'all';
+  function renderDict() {
+    const q = document.getElementById('dictSearch').value.trim().toLowerCase();
+    const tbody = document.getElementById('dictTbody');
+    const chLabel = {
+      telemetry: '<span class="tag tag-blue">Telemetry</span>',
+      data: '<span class="tag tag-green">Data</span>',
+      udp: '<span class="tag tag-plum">UDP 9B</span>',
+      security: '<span class="tag tag-amber">安全防线</span>',
+    };
+    const filtered = DICT_ROWS.filter((r) => {
+      if (dictFilter !== 'all' && r.ch !== dictFilter) return false;
+      if (!q) return true;
+      return `${r.name} ${r.dir} ${r.wire} ${r.desc}`.toLowerCase().includes(q);
+    });
+    tbody.innerHTML = filtered.length
+      ? filtered.map((r) => `
+          <tr>
+            <td><code>${escapeHtml(r.name)}</code></td>
+            <td>${chLabel[r.ch]}</td>
+            <td class="mono" style="font-size:12px">${escapeHtml(r.dir)}</td>
+            <td class="mono" style="font-size:12px;color:var(--ink-secondary)">${escapeHtml(r.wire)}</td>
+            <td>${escapeHtml(r.desc)}</td>
+          </tr>
+        `).join('')
+      : '<tr><td colspan="5" style="text-align:center;color:var(--ink-muted);padding:20px">没有匹配的协议条目</td></tr>';
+  }
+
+  document.getElementById('dictSearch').addEventListener('input', renderDict);
+  document.querySelectorAll('#dictFilterGroup .seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      dictFilter = btn.getAttribute('data-filter');
+      document.querySelectorAll('#dictFilterGroup .seg-btn').forEach((b) => {
+        b.setAttribute('aria-pressed', String(b === btn));
+      });
+      renderDict();
+    });
+  });
+
+  // Helpers
+  function clampInt(val, min, max) {
+    const n = Number.parseInt(String(val), 10);
+    if (!Number.isFinite(n)) return min;
+    return Math.max(min, Math.min(max, n));
+  }
+  function escapeHtml(s) {
+    return String(s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  // Initial render
+  renderTopo();
+  renderPacketControls();
+  renderPacketInspector();
+  renderSequence();
+  emitInputSample(
+    'MSMTouchEvent',
+    { '$class': 'MSMTouchEvent', _subtype: 0, _allTouches: [{ '$class': 'MSMTouch', _phase: 0, _tapCount: 1, '_location.x': 512, '_location.y': 384 }] },
+    'InputEvent::MouseDown { x: 512.0, y: 384.0, right_click: false, tap_count: 1 }',
+    '在左侧虚拟 iPad 画布中点击、双击、拖动、右键或滚动，即可实时观察线缆对象与 idis 解析结果。'
+  );
+  renderDict();
+})();
+</script>
+</body>
+</html>

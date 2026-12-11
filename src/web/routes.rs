@@ -149,6 +149,7 @@ fn default_true_opt() -> bool {
 struct UpdateSettingsReq {
     allow_input: Option<bool>,
     client_cursor: Option<bool>,
+    sidecar_touch: Option<bool>,
     web_client_cursor: Option<bool>,
     #[serde(alias = "max_screen_connections", alias = "max_connections")]
     max_extended_screens: Option<usize>,
@@ -2118,8 +2119,12 @@ fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Result<()> {
             "web_mirror_screen".to_string(),
             serde_json::json!(state.registry.web_mirror_screen()),
         );
+        obj.insert(
+            "sidecar_touch".to_string(),
+            serde_json::json!(state.registry.is_sidecar_touch()),
+        );
     }
-    let cli_config_json = serde_json::json!({
+    let mut cli_config_json = serde_json::json!({
         "mode": format!("{:?}", state.registry.effective_ipad_capture_mode()).to_lowercase(),
         "wifi": wifi_addrs.is_some(),
         "no_usb": cfg.no_usb,
@@ -2162,6 +2167,12 @@ fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Result<()> {
         "ffmpeg_path": state.registry.ffmpeg_path(),
         "has_explicit_admin_token": state.admin_token_explicit,
     });
+    if let Some(obj) = cli_config_json.as_object_mut() {
+        obj.insert(
+            "sidecar_touch".to_string(),
+            serde_json::json!(state.registry.is_sidecar_touch()),
+        );
+    }
     let trust_ttl_secs = state.registry.trust_ttl_secs();
     let mut connected_fp_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
@@ -2389,6 +2400,9 @@ fn handle_admin_settings(
     if let Some(cc) = payload.client_cursor {
         state.registry.set_client_cursor(cc);
     }
+    if let Some(st) = payload.sidecar_touch {
+        state.registry.set_sidecar_touch(st);
+    }
     if let Some(wcc) = payload.web_client_cursor {
         state.registry.set_web_client_cursor(wcc);
     }
@@ -2553,6 +2567,7 @@ fn handle_admin_settings(
             );
         }
         state.registry.set_client_cursor(false);
+        state.registry.set_sidecar_touch(true);
         let _ = state.registry.set_ipad_mirror_screen("main");
     }
     if payload.reset_web_video == Some(true) {
@@ -2660,6 +2675,7 @@ fn handle_admin_settings(
             "max_extended_screens": state.registry.max_extended_screens(),
             "max_web_viewers": state.registry.max_web_viewers(),
             "client_cursor": state.registry.is_client_cursor(),
+            "sidecar_touch": state.registry.is_sidecar_touch(),
             "web_client_cursor": state.registry.is_web_client_cursor(),
             "ipad_screen_mode": state.registry.ipad_screen_mode(),
             "ipad_mirror_screen": state.registry.ipad_mirror_screen(),

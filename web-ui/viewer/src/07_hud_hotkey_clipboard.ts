@@ -357,7 +357,9 @@ function applyControlHotkeyPreset(preset) {
 }
 
 loadControlToggleHotkey();
+loadControlLocalCursorPref();
 updateControlHotkeyPopoverUi();
+syncLocalCursorToggleUi();
 
 function wakeFsHud(evOrForce) {
   if (!isFloatingHudMode()) return;

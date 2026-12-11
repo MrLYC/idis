@@ -132,7 +132,9 @@ extern "C" {
     fn id_macos_activate_window(window_id: u32) -> i32;
     fn id_macos_clipboard_read() -> *mut c_char;
     fn id_macos_clipboard_write(utf8: *const u8, len: usize) -> i32;
-    fn id_macos_move_cursor_to_display(handle: *mut c_void);
+    fn id_macos_move_cursor_to_display(handle: *mut c_void, sidecar_touch: i32) -> i32;
+    fn id_macos_set_sidecar_touch_enabled(enabled: i32);
+    fn id_macos_restore_sidecar_cursor();
     fn id_macos_inject_mouse(
         handle: *mut c_void,
         video_w: u32,
@@ -140,8 +142,9 @@ extern "C" {
         kind: i32,
         x: f64,
         y: f64,
+        sidecar_touch: i32,
     );
-    fn id_macos_inject_scroll(handle: *mut c_void, dx: f64, dy: f64);
+    fn id_macos_inject_scroll(handle: *mut c_void, dx: f64, dy: f64, sidecar_touch: i32);
     fn id_macos_inject_key_code(key_code: u16);
     fn id_macos_inject_key_code_mods(key_code: u16, mods: u8);
     fn id_macos_inject_unicode(ch: u16);
@@ -517,6 +520,14 @@ impl CaptureHandle for MacCaptureHandle {
     }
 
     fn inject_input(&self, event: &InputEvent) -> Result<()> {
+        self.inject_input_with_sidecar_touch(event, false)
+    }
+
+    fn inject_input_with_sidecar_touch(
+        &self,
+        event: &InputEvent,
+        sidecar_touch: bool,
+    ) -> Result<()> {
         if self.ptr.is_null() || self.is_window_capture {
             return Ok(());
         }
@@ -532,6 +543,7 @@ impl CaptureHandle for MacCaptureHandle {
         }
         let (mut vw, mut vh) = (0u32, 0u32);
         unsafe { id_macos_capture_size(self.ptr, &mut vw, &mut vh) };
+        let sidecar_flag = if sidecar_touch { 1 } else { 0 };
         match *event {
             InputEvent::MouseDown {
                 x,
@@ -546,17 +558,17 @@ impl CaptureHandle for MacCaptureHandle {
                 } else {
                     0
                 };
-                unsafe { id_macos_inject_mouse(self.ptr, vw, vh, kind, x, y) };
+                unsafe { id_macos_inject_mouse(self.ptr, vw, vh, kind, x, y, sidecar_flag) };
             }
             InputEvent::MouseMoved { x, y } => {
-                unsafe { id_macos_inject_mouse(self.ptr, vw, vh, 6, x, y) };
+                unsafe { id_macos_inject_mouse(self.ptr, vw, vh, 6, x, y, 0) };
             }
             InputEvent::MouseDragged { x, y } => {
-                unsafe { id_macos_inject_mouse(self.ptr, vw, vh, 1, x, y) };
+                unsafe { id_macos_inject_mouse(self.ptr, vw, vh, 1, x, y, sidecar_flag) };
             }
             InputEvent::MouseUp { x, y, double_click } => {
                 let kind = if double_click { 3 } else { 2 };
-                unsafe { id_macos_inject_mouse(self.ptr, vw, vh, kind, x, y) };
+                unsafe { id_macos_inject_mouse(self.ptr, vw, vh, kind, x, y, sidecar_flag) };
             }
             InputEvent::KeySpecial { key_code } => {
                 unsafe { id_macos_inject_key_code(key_code) };
@@ -585,18 +597,25 @@ impl CaptureHandle for MacCaptureHandle {
                 }
             }
             InputEvent::Scroll { dx, dy } => {
-                unsafe { id_macos_inject_scroll(self.ptr, dx, dy) };
+                unsafe { id_macos_inject_scroll(self.ptr, dx, dy, sidecar_flag) };
             }
         }
         Ok(())
     }
 
     fn move_cursor_to_display(&self) -> Result<()> {
-        if self.ptr.is_null() || self.is_window_capture || !is_accessibility_trusted() {
-            return Ok(());
-        }
-        unsafe { id_macos_move_cursor_to_display(self.ptr) };
+        let _ = self.move_cursor_to_display_with_sidecar_touch(false)?;
         Ok(())
+    }
+
+    fn move_cursor_to_display_with_sidecar_touch(&self, sidecar_touch: bool) -> Result<bool> {
+        if self.ptr.is_null() || self.is_window_capture || !is_accessibility_trusted() {
+            return Ok(false);
+        }
+        let fallback_restore = unsafe {
+            id_macos_move_cursor_to_display(self.ptr, if sidecar_touch { 1 } else { 0 })
+        };
+        Ok(fallback_restore != 0)
     }
 
     fn query_cursor(&self) -> Option<CursorState> {
@@ -690,6 +709,10 @@ impl CaptureHandle for MacCaptureHandle {
             unsafe { drop(Box::from_raw(self.tx_box)) };
             self.tx_box = std::ptr::null_mut();
         }
+    }
+
+    fn backend_label(&self) -> Option<String> {
+        Some("ScreenCaptureKit / VideoToolbox".to_string())
     }
 }
 
@@ -846,7 +869,16 @@ impl DisplayBackend for MacOsBackend {
             screen_recording_granted: unsafe { id_macos_is_screen_capture_granted() } != 0,
             secure_desktop_capture: false,
             can_send_sas: false,
+            sidecar_touch: true,
         }
+    }
+
+    fn set_sidecar_touch_enabled(&self, enabled: bool) {
+        unsafe { id_macos_set_sidecar_touch_enabled(if enabled { 1 } else { 0 }) };
+    }
+
+    fn restore_sidecar_cursor(&self) {
+        unsafe { id_macos_restore_sidecar_cursor() };
     }
 
     fn request_permission(&self, kind: &str) -> Result<String> {
@@ -1057,5 +1089,38 @@ impl DisplayBackend for MacOsBackend {
             }),
             rx,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_bridge_headless_smoke_and_sidecar_lifecycle() {
+        let backend = MacOsBackend;
+        let caps = backend.capabilities();
+        assert!(caps.hidpi);
+        assert!(caps.virtual_display);
+        assert!(caps.sidecar_touch);
+
+        let info = backend.host_system_info("smoke-host");
+        assert_eq!(info.host_name, "smoke-host");
+        assert!(info.cpu_count >= 1);
+
+        let lo_ip = resolve_interface_ip_native("lo0");
+        assert!(
+            lo_ip.is_some_and(|ip| ip.is_loopback()),
+            "expected lo0 to resolve to loopback, got {lo_ip:?}"
+        );
+
+        // Sidecar lifecycle must be idempotent and safe under headless CI & ASan/TSan.
+        backend.set_sidecar_touch_enabled(true);
+        backend.restore_sidecar_cursor();
+        backend.set_sidecar_touch_enabled(false);
+        backend.restore_sidecar_cursor();
+
+        // Main-thread RunLoop guard must never crash when invoked from a test worker thread.
+        pump_main_runloop();
     }
 }

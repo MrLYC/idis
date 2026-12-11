@@ -40,6 +40,7 @@ VARIABLES
     activity_seq,           \* Leaf Condvar generation counter
     main_state,             \* "active" | "snapshotting" | "sleeping"
     main_observed_seq,      \* Snapshot captured before checking active connections
+    auto_screenshot_running,\* Continuous screenshot worker active (prevents idle exit; stops on enforced lock)
     sleep_assertion_held,   \* OS deep-sleep inhibitor (e.g. macOS IOPMAssertion) held
     capture_running         \* Hardware screen capture + H.264 encoder actively running
 
@@ -49,10 +50,10 @@ vars == <<
     ipad_connected, ipad_streaming,
     web_connected, web_streaming, web_lock_disconnecting,
     activity_seq, main_state, main_observed_seq,
-    sleep_assertion_held, capture_running
+    auto_screenshot_running, sleep_assertion_held, capture_running
 >>
 
-HasActive == ipad_connected \/ web_connected
+HasActive == ipad_connected \/ web_connected \/ auto_screenshot_running
 HasStreaming == ipad_streaming \/ web_streaming
 
 IpadDisconnectBlocking ==
@@ -76,6 +77,7 @@ TypeOK ==
     /\ activity_seq \in 0..MaxSeq
     /\ main_state \in {"active", "snapshotting", "sleeping"}
     /\ main_observed_seq \in 0..MaxSeq
+    /\ auto_screenshot_running \in BOOLEAN
     /\ sleep_assertion_held \in BOOLEAN
     /\ capture_running \in BOOLEAN
 
@@ -94,6 +96,7 @@ Init ==
     /\ activity_seq = 0
     /\ main_state = "active"
     /\ main_observed_seq = 0
+    /\ auto_screenshot_running = FALSE
     /\ sleep_assertion_held = FALSE
     /\ capture_running = FALSE
 
@@ -126,6 +129,7 @@ ApplyEnforcedLock ==
            /\ web_lock_disconnecting' = FALSE
            /\ web_connected' = web_connected
            /\ web_streaming' = web_connected
+    /\ auto_screenshot_running' = FALSE
     /\ SyncPowerState
 
 ApplyUnlock ==
@@ -136,6 +140,7 @@ ApplyUnlock ==
     /\ ipad_streaming' = ipad_connected
     /\ web_connected' = web_connected
     /\ web_streaming' = web_connected
+    /\ auto_screenshot_running' = auto_screenshot_running
     /\ SyncPowerState
 
 \* 1. Host OS locks or unlocks asynchronously at any time.
@@ -145,7 +150,7 @@ OsLock ==
     /\ UNCHANGED <<cached_locked, enforced, lock_epoch, ipad_policy, web_policy,
                    ipad_connected, ipad_streaming, web_connected, web_streaming,
                    web_lock_disconnecting, activity_seq, main_state, main_observed_seq,
-                   sleep_assertion_held, capture_running>>
+                   auto_screenshot_running, sleep_assertion_held, capture_running>>
 
 OsUnlock ==
     /\ os_locked
@@ -153,7 +158,7 @@ OsUnlock ==
     /\ UNCHANGED <<cached_locked, enforced, lock_epoch, ipad_policy, web_policy,
                    ipad_connected, ipad_streaming, web_connected, web_streaming,
                    web_lock_disconnecting, activity_seq, main_state, main_observed_seq,
-                   sleep_assertion_held, capture_running>>
+                   auto_screenshot_running, sleep_assertion_held, capture_running>>
 
 \* 2. Zero-wakeup `wait_idle()` two-phase generation snapshot (CON-3, PWR-1).
 MainStartWaitIdle ==
@@ -164,7 +169,7 @@ MainStartWaitIdle ==
     /\ UNCHANGED <<os_locked, cached_locked, enforced, lock_epoch, ipad_policy, web_policy,
                    ipad_connected, ipad_streaming, web_connected, web_streaming,
                    web_lock_disconnecting, activity_seq,
-                   sleep_assertion_held, capture_running>>
+                   auto_screenshot_running, sleep_assertion_held, capture_running>>
 
 MainCommitSleepOrAbort ==
     /\ main_state = "snapshotting"
@@ -175,7 +180,7 @@ MainCommitSleepOrAbort ==
     /\ UNCHANGED <<os_locked, cached_locked, enforced, lock_epoch, ipad_policy, web_policy,
                    ipad_connected, ipad_streaming, web_connected, web_streaming,
                    web_lock_disconnecting, activity_seq, main_observed_seq,
-                   sleep_assertion_held, capture_running>>
+                   auto_screenshot_running, sleep_assertion_held, capture_running>>
 
 \* 3. Active main loop polls OS lock state (skipped while sleeping -> 0 IPCs when idle).
 MainPollLock ==
@@ -189,14 +194,14 @@ MainPollLock ==
            /\ web_lock_disconnecting' = FALSE
            /\ lock_epoch' = lock_epoch + 1
            /\ UNCHANGED <<ipad_connected, ipad_streaming, web_connected, web_streaming,
-                          sleep_assertion_held, capture_running>>
+                          auto_screenshot_running, sleep_assertion_held, capture_running>>
        ELSE IF ~os_locked /\ cached_locked THEN
            /\ lock_epoch' = lock_epoch + 1
            /\ ApplyUnlock
        ELSE
            UNCHANGED <<cached_locked, enforced, lock_epoch, ipad_connected, ipad_streaming,
                        web_connected, web_streaming, web_lock_disconnecting,
-                       sleep_assertion_held, capture_running>>
+                       auto_screenshot_running, sleep_assertion_held, capture_running>>
     /\ UNCHANGED <<os_locked, ipad_policy, web_policy, activity_seq, main_state, main_observed_seq>>
 
 \* Grace delay expires while active and still locked.
@@ -226,6 +231,7 @@ IpadAdmit ==
                /\ web_lock_disconnecting' = web_lock_disconnecting
                /\ web_connected' = web_connected
                /\ web_streaming' = web_streaming
+               /\ auto_screenshot_running' = auto_screenshot_running
                /\ IF ipad_policy = "disconnect" THEN
                       /\ ipad_connected' = FALSE
                       /\ ipad_streaming' = FALSE
@@ -243,6 +249,7 @@ IpadAdmit ==
                /\ web_lock_disconnecting' = (web_policy = "disconnect")
                /\ web_connected' = IF web_policy = "disconnect" THEN FALSE ELSE web_connected
                /\ web_streaming' = IF web_policy = "keep" THEN web_connected ELSE FALSE
+               /\ auto_screenshot_running' = FALSE
                /\ IF ipad_policy = "disconnect" THEN
                       \* Rejected before insertion
                       /\ ipad_connected' = FALSE
@@ -264,6 +271,7 @@ IpadAdmit ==
            /\ ipad_streaming' = TRUE
            /\ web_connected' = web_connected
            /\ web_streaming' = web_connected
+           /\ auto_screenshot_running' = auto_screenshot_running
            /\ activity_seq' = activity_seq + 1
            /\ main_state' = IF main_state = "sleeping" THEN "active" ELSE main_state
     /\ SyncPowerState
@@ -277,7 +285,7 @@ IpadDisconnect ==
     /\ capture_running' = web_streaming
     /\ UNCHANGED <<os_locked, cached_locked, enforced, lock_epoch, ipad_policy, web_policy,
                    web_connected, web_streaming, web_lock_disconnecting,
-                   activity_seq, main_state, main_observed_seq>>
+                   activity_seq, main_state, main_observed_seq, auto_screenshot_running>>
 
 \* 5. Incoming Web viewer admission (`routes.rs` / `web_screen.rs`: `refresh_host_lock_state_now(TRUE)`).
 \*    Preserves active grace period for existing sessions while rejecting incoming `web_policy = "disconnect"`
@@ -294,6 +302,7 @@ WebAdmit ==
                /\ ipad_connected' = ipad_connected
                /\ ipad_streaming' = ipad_streaming
                /\ web_lock_disconnecting' = web_lock_disconnecting
+               /\ auto_screenshot_running' = auto_screenshot_running
                /\ IF web_policy = "disconnect" THEN
                       /\ web_connected' = FALSE
                       /\ web_streaming' = FALSE
@@ -309,6 +318,7 @@ WebAdmit ==
                /\ enforced' = TRUE
                /\ ipad_connected' = IF ipad_policy = "disconnect" THEN FALSE ELSE ipad_connected
                /\ ipad_streaming' = IF ipad_policy = "keep" THEN ipad_connected ELSE FALSE
+               /\ auto_screenshot_running' = FALSE
                /\ IF web_policy = "disconnect" THEN
                       /\ web_lock_disconnecting' = TRUE
                       /\ web_connected' = FALSE
@@ -329,6 +339,7 @@ WebAdmit ==
            /\ ipad_streaming' = ipad_connected
            /\ web_connected' = TRUE
            /\ web_streaming' = TRUE
+           /\ auto_screenshot_running' = auto_screenshot_running
            /\ activity_seq' = activity_seq + 1
            /\ main_state' = IF main_state = "sleeping" THEN "active" ELSE main_state
     /\ SyncPowerState
@@ -342,7 +353,31 @@ WebDisconnect ==
     /\ capture_running' = ipad_streaming
     /\ UNCHANGED <<os_locked, cached_locked, enforced, lock_epoch, ipad_policy, web_policy,
                    ipad_connected, ipad_streaming, web_lock_disconnecting,
-                   activity_seq, main_state, main_observed_seq>>
+                   activity_seq, main_state, main_observed_seq, auto_screenshot_running>>
+
+\* 5b. Continuous screenshot (`auto_screenshot.rs`): keeps main loop active (prevents idle exit)
+\*     without inhibiting OS deep sleep, and refreshes `activity_seq` on start and stop.
+AutoScreenshotStart ==
+    /\ ~auto_screenshot_running
+    /\ ~os_locked
+    /\ ~cached_locked
+    /\ activity_seq < MaxSeq
+    /\ auto_screenshot_running' = TRUE
+    /\ activity_seq' = activity_seq + 1
+    /\ main_state' = IF main_state = "sleeping" THEN "active" ELSE main_state
+    /\ UNCHANGED <<os_locked, cached_locked, enforced, lock_epoch, ipad_policy, web_policy,
+                   ipad_connected, ipad_streaming, web_connected, web_streaming,
+                   web_lock_disconnecting, main_observed_seq, sleep_assertion_held, capture_running>>
+
+AutoScreenshotStop ==
+    /\ auto_screenshot_running
+    /\ activity_seq < MaxSeq
+    /\ auto_screenshot_running' = FALSE
+    /\ activity_seq' = activity_seq + 1
+    /\ UNCHANGED <<os_locked, cached_locked, enforced, lock_epoch, ipad_policy, web_policy,
+                   ipad_connected, ipad_streaming, web_connected, web_streaming,
+                   web_lock_disconnecting, main_state, main_observed_seq,
+                   sleep_assertion_held, capture_running>>
 
 \* 6. On-demand admin/viewer unlock refresh (e.g. `/api/admin/state` or `/ws/stream` probe).
 OnDemandRefreshUnlock ==
@@ -364,6 +399,8 @@ Next ==
     \/ IpadDisconnect
     \/ WebAdmit
     \/ WebDisconnect
+    \/ AutoScreenshotStart
+    \/ AutoScreenshotStop
     \/ OnDemandRefreshUnlock
 
 Spec ==
@@ -407,7 +444,11 @@ NoDeepSleepInhibitionWhenIdle ==
 NoCaptureResourceBurnWhenIdle ==
     (~HasStreaming) => (~capture_running)
 
-\* PWR-1 / CON-3: Zero-wakeup sleep state has zero clients, zero sleep assertion, zero capture.
+\* Continuous screenshot (`stop_on_lock = true`) never stays running once host lock is enforced.
+NoAutoScreenshotWhenLockedAndEnforced ==
+    (cached_locked /\ enforced) => ~auto_screenshot_running
+
+\* PWR-1 / CON-3: Zero-wakeup sleep state has zero clients, zero auto-screenshot, zero sleep assertion, zero capture.
 ZeroPollingWakeupWhenSleeping ==
     (main_state = "sleeping") => (~HasActive /\ ~sleep_assertion_held /\ ~capture_running)
 

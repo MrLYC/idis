@@ -36,6 +36,10 @@ pub type VirtualDisplayCreationList = Arc<Mutex<Vec<VirtualDisplayCreationRecord
 /// Cross-platform mock backend for testing on Linux/CI without macOS frameworks.
 pub struct MockBackend {
     pub recorded_inputs: Arc<Mutex<Vec<InputEvent>>>,
+    pub recorded_sidecar_inputs: Arc<Mutex<Vec<(InputEvent, bool)>>>,
+    pub supports_sidecar_touch: Arc<AtomicBool>,
+    pub sidecar_touch_enabled_calls: Arc<Mutex<Vec<bool>>>,
+    pub restore_sidecar_cursor_calls: Arc<AtomicUsize>,
     pub recorded_resizes: Arc<Mutex<Vec<(u32, u32)>>>,
     pub recorded_reconfigures: Arc<Mutex<Vec<ReconfigureRecord>>>,
     pub recorded_show_cursor: Arc<Mutex<Vec<bool>>>,
@@ -71,6 +75,7 @@ pub struct MockBackend {
     pub auto_grant_screen_recording_on_recheck: Arc<AtomicBool>,
     pub lock_host_screen_calls: Arc<AtomicUsize>,
     pub move_cursor_to_display_calls: Arc<AtomicUsize>,
+    pub recorded_move_cursor_sidecar: Arc<Mutex<Vec<bool>>>,
     pub secure_desktop_capture: Arc<AtomicBool>,
     pub can_send_sas: Arc<AtomicBool>,
     pub sas_sent_calls: Arc<AtomicUsize>,
@@ -85,6 +90,10 @@ impl Default for MockBackend {
         bounds.insert(1, (0, 0, 1440, 900));
         Self {
             recorded_inputs: Arc::new(Mutex::new(Vec::new())),
+            recorded_sidecar_inputs: Arc::new(Mutex::new(Vec::new())),
+            supports_sidecar_touch: Arc::new(AtomicBool::new(true)),
+            sidecar_touch_enabled_calls: Arc::new(Mutex::new(Vec::new())),
+            restore_sidecar_cursor_calls: Arc::new(AtomicUsize::new(0)),
             recorded_resizes: Arc::new(Mutex::new(Vec::new())),
             recorded_reconfigures: Arc::new(Mutex::new(Vec::new())),
             recorded_show_cursor: Arc::new(Mutex::new(Vec::new())),
@@ -120,6 +129,7 @@ impl Default for MockBackend {
             auto_grant_screen_recording_on_recheck: Arc::new(AtomicBool::new(false)),
             lock_host_screen_calls: Arc::new(AtomicUsize::new(0)),
             move_cursor_to_display_calls: Arc::new(AtomicUsize::new(0)),
+            recorded_move_cursor_sidecar: Arc::new(Mutex::new(Vec::new())),
             secure_desktop_capture: Arc::new(AtomicBool::new(false)),
             can_send_sas: Arc::new(AtomicBool::new(false)),
             sas_sent_calls: Arc::new(AtomicUsize::new(0)),
@@ -213,6 +223,7 @@ struct MockCapture {
     paused: Arc<AtomicBool>,
     size: Arc<Mutex<(u32, u32)>>,
     recorded_inputs: Arc<Mutex<Vec<InputEvent>>>,
+    recorded_sidecar_inputs: Arc<Mutex<Vec<(InputEvent, bool)>>>,
     recorded_resizes: Arc<Mutex<Vec<(u32, u32)>>>,
     recorded_reconfigures: Arc<Mutex<Vec<ReconfigureRecord>>>,
     recorded_show_cursor: Arc<Mutex<Vec<bool>>>,
@@ -226,6 +237,7 @@ struct MockCapture {
     cursor_png: Arc<Mutex<Option<Vec<u8>>>>,
     fail_quality_updates: Arc<AtomicBool>,
     move_cursor_to_display_calls: Arc<AtomicUsize>,
+    recorded_move_cursor_sidecar: Arc<Mutex<Vec<bool>>>,
     screenshot_version: Arc<AtomicU64>,
     tx: FrameSender,
     join: Option<thread::JoinHandle<()>>,
@@ -300,13 +312,44 @@ impl CaptureHandle for MockCapture {
 
     fn inject_input(&self, event: &InputEvent) -> Result<()> {
         self.recorded_inputs.lock().unwrap().push(event.clone());
+        self.recorded_sidecar_inputs
+            .lock()
+            .unwrap()
+            .push((event.clone(), false));
+        Ok(())
+    }
+
+    fn inject_input_with_sidecar_touch(
+        &self,
+        event: &InputEvent,
+        sidecar_touch: bool,
+    ) -> Result<()> {
+        self.recorded_inputs.lock().unwrap().push(event.clone());
+        self.recorded_sidecar_inputs
+            .lock()
+            .unwrap()
+            .push((event.clone(), sidecar_touch));
         Ok(())
     }
 
     fn move_cursor_to_display(&self) -> Result<()> {
         self.move_cursor_to_display_calls
             .fetch_add(1, Ordering::AcqRel);
+        self.recorded_move_cursor_sidecar
+            .lock()
+            .unwrap()
+            .push(false);
         Ok(())
+    }
+
+    fn move_cursor_to_display_with_sidecar_touch(&self, sidecar_touch: bool) -> Result<bool> {
+        self.move_cursor_to_display_calls
+            .fetch_add(1, Ordering::AcqRel);
+        self.recorded_move_cursor_sidecar
+            .lock()
+            .unwrap()
+            .push(sidecar_touch);
+        Ok(false)
     }
 
     fn query_cursor(&self) -> Option<CursorState> {
@@ -485,7 +528,20 @@ impl DisplayBackend for MockBackend {
             screen_recording_granted: self.screen_recording_granted.load(Ordering::Acquire),
             secure_desktop_capture: self.secure_desktop_capture.load(Ordering::Acquire),
             can_send_sas: self.can_send_sas.load(Ordering::Acquire),
+            sidecar_touch: self.supports_sidecar_touch.load(Ordering::Acquire),
         }
+    }
+
+    fn set_sidecar_touch_enabled(&self, enabled: bool) {
+        self.sidecar_touch_enabled_calls
+            .lock()
+            .unwrap()
+            .push(enabled);
+    }
+
+    fn restore_sidecar_cursor(&self) {
+        self.restore_sidecar_cursor_calls
+            .fetch_add(1, Ordering::AcqRel);
     }
 
     fn send_secure_attention_sequence(&self) -> Result<()> {
@@ -646,6 +702,7 @@ impl DisplayBackend for MockBackend {
                 paused,
                 size,
                 recorded_inputs: self.recorded_inputs.clone(),
+                recorded_sidecar_inputs: self.recorded_sidecar_inputs.clone(),
                 recorded_resizes: self.recorded_resizes.clone(),
                 recorded_reconfigures: self.recorded_reconfigures.clone(),
                 recorded_show_cursor: self.recorded_show_cursor.clone(),
@@ -659,6 +716,7 @@ impl DisplayBackend for MockBackend {
                 cursor_png: self.cursor_png.clone(),
                 fail_quality_updates: self.fail_quality_updates.clone(),
                 move_cursor_to_display_calls: self.move_cursor_to_display_calls.clone(),
+                recorded_move_cursor_sidecar: self.recorded_move_cursor_sidecar.clone(),
                 screenshot_version: self.screenshot_version.clone(),
                 tx: tx_close,
                 join: Some(join),

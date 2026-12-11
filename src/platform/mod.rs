@@ -503,9 +503,26 @@ pub trait CaptureHandle: Send {
     }
 
     fn inject_input(&self, event: &InputEvent) -> Result<()>;
+    /// Inject an input event from an iPad touch session.
+    /// When `sidecar_touch` is `true` on macOS, hides the host cursor during iPad touch and
+    /// restores it to the prior screen/position as soon as the physical Mac mouse moves.
+    fn inject_input_with_sidecar_touch(
+        &self,
+        event: &InputEvent,
+        _sidecar_touch: bool,
+    ) -> Result<()> {
+        self.inject_input(event)
+    }
     /// Move the host mouse cursor onto this captured display (no-op if already within this display).
     fn move_cursor_to_display(&self) -> Result<()> {
         Ok(())
+    }
+    /// Sidecar-aware variant of [`Self::move_cursor_to_display`] used by iPad edge-gesture hotkeys.
+    /// Returns `Ok(true)` only when the backend fell back to non-tap mode and expects the caller
+    /// to invoke `DisplayBackend::restore_sidecar_cursor()` right after injecting the hotkey.
+    fn move_cursor_to_display_with_sidecar_touch(&self, _sidecar_touch: bool) -> Result<bool> {
+        self.move_cursor_to_display()?;
+        Ok(false)
     }
     fn query_cursor(&self) -> Option<CursorState>;
     fn cursor_image_png(&self) -> Option<Vec<u8>> {
@@ -567,6 +584,7 @@ pub struct PlatformCapabilities {
     pub screen_recording_granted: bool,
     pub secure_desktop_capture: bool,
     pub can_send_sas: bool,
+    pub sidecar_touch: bool,
 }
 
 /// Platform abstraction implemented natively on macOS, Linux, and Windows, plus Mock for tests.
@@ -595,8 +613,15 @@ pub trait DisplayBackend: Send + Sync {
             screen_recording_granted: true,
             secure_desktop_capture: false,
             can_send_sas: false,
+            sidecar_touch: false,
         }
     }
+
+    /// Enable or disable Sidecar-style iPad touch cursor hiding & physical-mouse restore (macOS only).
+    fn set_sidecar_touch_enabled(&self, _enabled: bool) {}
+
+    /// Immediately restore any hidden Sidecar-style cursor (e.g. on iPad disconnect or shutdown).
+    fn restore_sidecar_cursor(&self) {}
 
     /// Trigger Windows Secure Attention Sequence (`Ctrl+Alt+Del`) to wake/unlock the lock screen.
     fn send_secure_attention_sequence(&self) -> Result<()> {

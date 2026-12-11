@@ -158,6 +158,7 @@ pub enum LogCode {
     UsbPreAuthDeadlineExceeded = 3001,
     UsbTelemetryPacketError = 3002,
     UsbMaxConnectionsReached = 3003,
+    UsbVideoSendFailed = 3004,
 
     // 31xx — Wi-Fi / Bonjour / ABR
     WifiServerStartFailed = 3101,
@@ -166,6 +167,7 @@ pub enum LogCode {
     UdpCursorFallbackTelemetry = 3104,
     BonjourAdvertisementUnavailable = 3105,
     AbrQualityUpdateFailed = 3106,
+    WifiVideoSendFailed = 3107,
     MacBonjourPublishErr = 3111,
 
     // 32xx — Web Stream / WS / TLS
@@ -740,6 +742,19 @@ pub const CATALOG: &[LogCodeMeta] = &[
             "src/transport/usbmux.rs"
         ),
     },
+    LogCodeMeta {
+        code: LogCode::UsbVideoSendFailed,
+        id: "IDIS-3004",
+        rust_variant: Some("UsbVideoSendFailed"),
+        macos_trace_key: None,
+        diagnostic: diag!(
+            "usb_transport",
+            Severity::Warn,
+            "USB 视频帧写出超时或中断，会话已主动断开重连",
+            "检查 USB 数据线接触与供电稳定性，若频繁出现可尝试更换接口或数据线。",
+            "src/session/data_channel.rs"
+        ),
+    },
     // ==================== 31xx: Wi-Fi / Bonjour / ABR ====================
     LogCodeMeta {
         code: LogCode::WifiServerStartFailed,
@@ -816,6 +831,19 @@ pub const CATALOG: &[LogCodeMeta] = &[
             Severity::Warn,
             "弱网自适应 (ABR) 调整编码画质时报错",
             "网络抖动恢复后会自动重试，如持续卡顿可手动调低码率。",
+            "src/session/data_channel.rs"
+        ),
+    },
+    LogCodeMeta {
+        code: LogCode::WifiVideoSendFailed,
+        id: "IDIS-3107",
+        rust_variant: Some("WifiVideoSendFailed"),
+        macos_trace_key: None,
+        diagnostic: diag!(
+            "wifi_transport",
+            Severity::Warn,
+            "Wi-Fi 视频帧写出超时或中断，会话已主动断开以防半帧死链",
+            "检查局域网 Wi-Fi 信号波动或 iPad 息屏/省电休眠，必要时切至 5GHz、适当降低码率或改用 USB 直连。",
             "src/session/data_channel.rs"
         ),
     },
@@ -1139,6 +1167,11 @@ pub enum LogEvent<'a> {
     UsbMaxConnectionsReached {
         session: Sensitive<&'a str>,
     },
+    UsbVideoSendFailed {
+        session: Sensitive<&'a str>,
+        sent_frames: Public<u64>,
+        err: Scrubbed<&'a dyn fmt::Display>,
+    },
 
     // 31xx
     WifiServerStartFailed {
@@ -1162,6 +1195,11 @@ pub enum LogEvent<'a> {
     },
     AbrQualityUpdateFailed {
         scope: Sensitive<&'a str>,
+        err: Scrubbed<&'a dyn fmt::Display>,
+    },
+    WifiVideoSendFailed {
+        session: Sensitive<&'a str>,
+        sent_frames: Public<u64>,
         err: Scrubbed<&'a dyn fmt::Display>,
     },
 
@@ -1254,12 +1292,14 @@ impl LogEvent<'_> {
             Self::UsbPreAuthDeadlineExceeded { .. } => LogCode::UsbPreAuthDeadlineExceeded,
             Self::UsbTelemetryPacketError { .. } => LogCode::UsbTelemetryPacketError,
             Self::UsbMaxConnectionsReached { .. } => LogCode::UsbMaxConnectionsReached,
+            Self::UsbVideoSendFailed { .. } => LogCode::UsbVideoSendFailed,
             Self::WifiServerStartFailed { .. } => LogCode::WifiServerStartFailed,
             Self::WifiDataPortTimeout { .. } => LogCode::WifiDataPortTimeout,
             Self::ClientActivityTimeout { .. } => LogCode::ClientActivityTimeout,
             Self::UdpCursorFallbackTelemetry { .. } => LogCode::UdpCursorFallbackTelemetry,
             Self::BonjourAdvertisementUnavailable { .. } => LogCode::BonjourAdvertisementUnavailable,
             Self::AbrQualityUpdateFailed { .. } => LogCode::AbrQualityUpdateFailed,
+            Self::WifiVideoSendFailed { .. } => LogCode::WifiVideoSendFailed,
             Self::WebViewerListenerBindFailed { .. } => LogCode::WebViewerListenerBindFailed,
             Self::WebWsPongTimeout { .. } => LogCode::WebWsPongTimeout,
             Self::StandaloneCaptureTerminated { .. } => LogCode::StandaloneCaptureTerminated,
@@ -1417,6 +1457,16 @@ impl LogEvent<'_> {
                 "[{}] USB connection rejected: max connection limit reached",
                 session.render_arg(mode)
             ),
+            Self::UsbVideoSendFailed {
+                session,
+                sent_frames,
+                err,
+            } => format!(
+                "[{}] USB video send failed after {} frames: {}",
+                session.render_arg(mode),
+                sent_frames.render_arg(mode),
+                err.render_arg(mode)
+            ),
             Self::WifiServerStartFailed { err } => format!(
                 "Failed to start Wi-Fi server: {}",
                 err.render_arg(mode)
@@ -1459,6 +1509,16 @@ impl LogEvent<'_> {
             Self::AbrQualityUpdateFailed { scope, err } => format!(
                 "[{}] ABR stream quality update failed (will retry): {}",
                 scope.render_arg(mode),
+                err.render_arg(mode)
+            ),
+            Self::WifiVideoSendFailed {
+                session,
+                sent_frames,
+                err,
+            } => format!(
+                "[{}] Wi-Fi video send failed after {} frames: {}",
+                session.render_arg(mode),
+                sent_frames.render_arg(mode),
                 err.render_arg(mode)
             ),
             Self::WebViewerListenerBindFailed { bind_addr, err } => format!(

@@ -718,23 +718,35 @@ console.log('PASS [1/6]: Static DOM ID, Preact single-file integrity & zero-CDN 
     assert.equal(curOverlay.style.transform, 'translate3d(500.0px, 300.0px, 0)', 'cursor overlay must align with letterboxed video rect');
     assert.equal(curStage.classList.contains('client-cursor-hide-local'), false, 'read-only mode must keep local browser cursor visible');
 
-    // Grant remote control -> local cursor MUST hide to eliminate double-cursor lag
+    // Grant remote control -> local cursor MUST hide by default (both with and without client cursor)
     wsCur.onmessage({ data: JSON.stringify({ type: 'control_state', granted: true }) });
-    assert.equal(curStage.classList.contains('client-cursor-hide-local'), true, 'remote control + visible client cursor must hide local cursor');
+    assert.equal(curStage.classList.contains('client-cursor-hide-local'), true, 'remote control must hide local browser cursor by default');
 
-    // Cursor leaves display (visible=0) -> overlay hides AND local browser cursor restores immediately
+    // Cursor leaves display (visible=0) -> overlay hides; local browser cursor remains hidden while controlling unless toggled on
     posBuf[1] = 0;
     wsCur.onmessage({ data: posBuf.buffer });
     assert.equal(curOverlay.classList.contains('hidden'), true, 'visible=0 must hide cursor overlay');
-    assert.equal(curStage.classList.contains('client-cursor-hide-local'), false, 'visible=0 must restore local browser cursor');
+    assert.equal(curStage.classList.contains('client-cursor-hide-local'), true, 'remote control keeps local cursor hidden by default');
 
-    // Disabling cursor_mode resets overlay cleanly
+    // Disabling cursor_mode resets overlay cleanly while remote control still hides local cursor by default
     posBuf[1] = 1;
     wsCur.onmessage({ data: posBuf.buffer });
     assert.equal(curOverlay.classList.contains('hidden'), false);
     wsCur.onmessage({ data: JSON.stringify({ type: 'cursor_mode', enabled: false }) });
     assert.equal(curOverlay.classList.contains('hidden'), true, 'cursor_mode=false must hide overlay');
-    assert.equal(curStage.classList.contains('client-cursor-hide-local'), false, 'cursor_mode=false must restore local cursor');
+    assert.equal(curStage.classList.contains('client-cursor-hide-local'), true, 'cursor_mode=false in remote control still hides local cursor by default');
+
+    // User can explicitly toggle local browser cursor visible & back to hidden (persisted in localStorage)
+    envCur.ctx.toggleControlLocalCursor();
+    assert.equal(curStage.classList.contains('client-cursor-hide-local'), false, 'toggleControlLocalCursor(on) must show local browser cursor');
+    assert.equal(envCur.ctx.localStorage.getItem('idis_ctrl_show_local_cursor_v1'), '1');
+    envCur.ctx.toggleControlLocalCursor();
+    assert.equal(curStage.classList.contains('client-cursor-hide-local'), true, 'toggleControlLocalCursor(off) must re-hide local browser cursor');
+    assert.equal(envCur.ctx.localStorage.getItem('idis_ctrl_show_local_cursor_v1'), '0');
+
+    // Exiting remote control restores local browser cursor immediately
+    wsCur.onmessage({ data: JSON.stringify({ type: 'control_state', granted: false }) });
+    assert.equal(curStage.classList.contains('client-cursor-hide-local'), false, 'exiting remote control must restore local browser cursor');
 
     // Unified viewer screen switcher: hidden for regular viewer, visible for preview/admin,
     // deduplicates `independent`, and sends per-viewer `switch_screen` over WS (NEVER mutates global settings)
@@ -1576,8 +1588,8 @@ console.log('PASS [4/6]: Trust policy draft/confirm, copy discipline & gesture b
   // 6) Cross-platform Windows clippy guard: Unix-only canal write helpers in wifi.rs must stay #[cfg(not(windows))]
   const wifiSrc = fs.readFileSync(path.join(repoRoot, 'src/transport/wifi.rs'), 'utf8');
   assert.ok(
-    /#\[cfg\(not\(windows\)\)\]\s*\nuse crate::protocol::framing::\{write_canal_block, write_canal_parts\};/.test(wifiSrc),
-    'src/transport/wifi.rs must gate write_canal_block/write_canal_parts under #[cfg(not(windows))] to keep Windows clippy clean'
+    /#\[cfg\(not\(windows\)\)\]\s*\nuse crate::protocol::framing::write_canal_tcp_parts;/.test(wifiSrc),
+    'src/transport/wifi.rs must gate write_canal_tcp_parts under #[cfg(not(windows))] to keep Windows clippy clean'
   );
 
   // 7) macOS main RunLoop & WindowServer anti-freeze guardrail (prevents Activity Monitor "Not Responding")
@@ -1692,8 +1704,29 @@ console.log('PASS [4/6]: Trust policy draft/confirm, copy discipline & gesture b
       && viewerHtml.includes('idis_fs_hud_pos_v1')
       && viewerHtml.includes('id="controlHotkeyPopover"')
       && viewerHtml.includes('idis_ctrl_toggle_hotkey_v1')
-      && viewerHtml.includes('matchesControlToggleHotkey'),
-    'viewer.html must support non-controller fullscreen HUD dragging and configurable control/view toggle shortcut'
+      && viewerHtml.includes('matchesControlToggleHotkey')
+      && viewerHtml.includes('id="btnToggleLocalCursor"')
+      && viewerHtml.includes('id="fsBtnToggleLocalCursor"')
+      && viewerHtml.includes('idis_ctrl_show_local_cursor_v1')
+      && viewerHtml.includes('toggleControlLocalCursor'),
+    'viewer.html must support non-controller fullscreen HUD dragging, configurable control/view toggle shortcut, and default-hidden local cursor toggle during remote control'
+  );
+  // Sidecar-style iPad touch safety invariants in macos/bridge.m:
+  // dedicated CGEventTap thread (never main RunLoop), injected event tagging, atexit & timeout restore, and SetsCursorInBackground via dlsym.
+  assert.ok(
+    bridgeSrc.includes('kIDInjectedEventMagic')
+      && bridgeSrc.includes('id_macos_set_sidecar_touch_enabled')
+      && bridgeSrc.includes('id_macos_restore_sidecar_cursor')
+      && bridgeSrc.includes('atexit(id_sidecar_atexit_restore)')
+      && bridgeSrc.includes('kCGEventTapDisabledByTimeout')
+      && bridgeSrc.includes('SetsCursorInBackground')
+      && bridgeSrc.includes('id_sidecar_tap_thread_main')
+      && bridgeSrc.includes('id_sidecar_show_cursor_locked'),
+    'macos/bridge.m must preserve Sidecar-style touch dedicated CGEventTap thread and zero-stuck-cursor safety invariants'
+  );
+  assert.ok(
+    adminHtml.includes('ipadSidecarTouchChips'),
+    'admin.html must mount the Sidecar-style touch SkuChips toggle'
   );
 }
 console.log('PASS [5/6]: macos/bridge.m static Objective-C selector & main RunLoop anti-freeze guardrails verified');

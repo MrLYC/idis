@@ -54,6 +54,7 @@ export function IpadScreenCard({ state, syncGen = 0, onRefresh }: IpadScreenCard
   const supportsHidpi = state.host.supports_hidpi !== false;
   const supportsVd = (state.host.capabilities?.virtual_display ?? state.host.supports_virtual_display) !== false;
   const supportsLiveAbr = state.host.capabilities?.live_abr_quality !== false;
+  const supportsSidecarTouch = state.host.capabilities?.sidecar_touch === true;
 
   const resPresets = useMemo(() => {
     const opts = [...BASE_IPAD_RES_PRESETS];
@@ -111,6 +112,7 @@ export function IpadScreenCard({ state, syncGen = 0, onRefresh }: IpadScreenCard
     abrSensitivity: (v.abr_sensitivity || 'balanced') as AbrSensitivity,
     halfFpsUnfocused: !!v.half_fps_when_unfocused,
     clientCursor: !!s.client_cursor,
+    sidecarTouch: s.sidecar_touch !== false,
     inFlightKey: inFlightKeyOf(srvAutoInFlight, srvMaxInFlight),
     autoInFlight: srvAutoInFlight,
     maxInFlight: String(srvMaxInFlight),
@@ -174,6 +176,7 @@ export function IpadScreenCard({ state, syncGen = 0, onRefresh }: IpadScreenCard
     if (draft.abrSensitivity !== serverObj.abrSensitivity) payload.abr_sensitivity = draft.abrSensitivity;
     if (draft.halfFpsUnfocused !== serverObj.halfFpsUnfocused) payload.half_fps_when_unfocused = draft.halfFpsUnfocused;
     if (draft.clientCursor !== serverObj.clientCursor) payload.client_cursor = draft.clientCursor;
+    if (draft.sidecarTouch !== serverObj.sidecarTouch) payload.sidecar_touch = draft.sidecarTouch;
     if (draft.autoInFlight !== serverObj.autoInFlight) {
       payload.auto_max_in_flight = draft.autoInFlight;
       if (!draft.autoInFlight) payload.max_in_flight = mif;
@@ -361,7 +364,7 @@ export function IpadScreenCard({ state, syncGen = 0, onRefresh }: IpadScreenCard
           <summary>
             <span>进阶画质与传输调优</span>
             <span style={{ fontWeight: 400, fontSize: '11px' }}>
-              {draft.integerScale ? '整数对齐' : '常规缩放'} · {draft.adaptiveQuality ? '弱网自适应开' : '固定画质'} · {draft.autoInFlight ? '缓冲自动' : `缓冲 ${draft.maxInFlight} 帧`}
+              {draft.integerScale ? '整数对齐' : '常规缩放'} · {draft.adaptiveQuality ? '弱网自适应开' : '固定画质'} · {draft.autoInFlight ? '缓冲自动' : `缓冲 ${draft.maxInFlight} 帧`}{supportsSidecarTouch ? (draft.sidecarTouch ? ' · 随航触控开' : ' · 随航触控关') : ''}
             </span>
           </summary>
           <div class="adv-section-body">
@@ -486,6 +489,26 @@ export function IpadScreenCard({ state, syncGen = 0, onRefresh }: IpadScreenCard
                 )}
               </div>
             </div>
+
+            {supportsSidecarTouch && (
+              <div class="sku-row">
+                <div class="sku-label">随航触控光标</div>
+                <div class="sku-body">
+                  <SkuChips
+                    id="ipadSidecarTouchChips"
+                    options={[
+                      { value: 'on', label: '触控隐藏光标 · 动鼠回原位（默认）', okStyle: true },
+                      { value: 'off', label: '跟随触控显示/移动光标' },
+                    ]}
+                    selected={draft.sidecarTouch ? 'on' : 'off'}
+                    onSelect={(val) => patchDraft({ sidecarTouch: val === 'on' })}
+                  />
+                  <div class="sku-note">
+                    默认开启：在 iPad 触控点击、滚动或触发快捷键手势时隐藏全局光标，不抢占 Mac 主屏鼠标；移动物理鼠标或触控板时立即回到原屏原位（仅 macOS，需辅助功能权限；可切回展示光标）。
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         </details>
 

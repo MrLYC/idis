@@ -46,6 +46,25 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "12.3"
         run: cargo clippy --locked --all-targets -- -D warnings
 
+      - name: Run Clang Static Analyzer on macos/bridge.m
+        if: matrix.os == 'macos-latest'
+        run: |
+          xcrun clang --analyze \
+            -fobjc-arc -fmodules -mmacosx-version-min=12.3 \
+            -Wno-deprecated-declarations \
+            -Xanalyzer -analyzer-output=text \
+            -Xanalyzer -analyzer-checker=core.NullDereference,core.DivideZero,core.UndefinedBinaryOperatorResult,unix.Malloc,osx.coreFoundation.CFNumber,osx.coreFoundation.CFRetainRelease \
+            -Xanalyzer -analyzer-werror \
+            macos/bridge.m
+
+      - name: Smoke-test macOS bridge under AddressSanitizer
+        if: matrix.os == 'macos-latest'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.3"
+          IDIS_BRIDGE_SANITIZER: "address"
+          ASAN_OPTIONS: "detect_leaks=0:abort_on_error=1"
+        run: cargo test --locked --lib -- platform::macos::
+
       - name: Run Web frontend & static integrity tests
         if: matrix.os == 'ubuntu-latest'
         run: |

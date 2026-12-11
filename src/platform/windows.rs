@@ -1478,6 +1478,7 @@ impl DisplayBackend for WindowsBackend {
             screen_recording_granted: !non_interactive,
             secure_desktop_capture: svc,
             can_send_sas: svc,
+            sidecar_touch: false,
         }
     }
 

@@ -575,7 +575,7 @@ impl SessionRegistry {
             let mut last_applied_stream: Option<(u32, u32, u32)> = None;
             let mut web_follow_needs_idr = true;
             let mut last_web_source_epoch = web_source_epoch_v.load(Ordering::Acquire);
-            const UNFOCUSED_GRACE: Duration = Duration::from_millis(1500);
+            const UNFOCUSED_GRACE: Duration = Duration::from_millis(2000);
 
             while !stop_v.load(Ordering::SeqCst) {
                 let is_paused = paused_v.load(Ordering::Acquire)
@@ -1038,7 +1038,20 @@ impl SessionRegistry {
                     );
                     let send_t0 = Instant::now();
                     if let Err(e) = dw.send_frame_parts(&[&hdr[..hdr_len], &frame.annex_b]) {
-                        warn!("[{key_v}] video send failed after {sent_frames} frames: {e:#}");
+                        let err_msg = format!("{e:#}");
+                        if is_usb_v {
+                            crate::log_events::emit(crate::log_events::LogEvent::UsbVideoSendFailed {
+                                session: crate::log_events::Sensitive(&key_v),
+                                sent_frames: crate::log_events::Public(sent_frames),
+                                err: crate::log_events::Scrubbed(&err_msg),
+                            });
+                        } else {
+                            crate::log_events::emit(crate::log_events::LogEvent::WifiVideoSendFailed {
+                                session: crate::log_events::Sensitive(&key_v),
+                                sent_frames: crate::log_events::Public(sent_frames),
+                                err: crate::log_events::Scrubbed(&err_msg),
+                            });
+                        }
                         dw.close();
                         send_failed = true;
                         break;
@@ -1157,7 +1170,7 @@ impl SessionRegistry {
                             {
                                 applied_unfocused_halved = desired_unfocused_halved;
                             } else {
-                                info!(
+                                debug!(
                                     "[{key_v}] Cursor focus {}: streaming FPS -> {eff_fps}fps (base={}fps)",
                                     if desired_unfocused_halved { "left iPad" } else { "entered iPad" },
                                     targets.fps
@@ -1287,13 +1300,13 @@ impl SessionRegistry {
                         if flow_v.max_in_flight() != inflight_ctrl.limit() {
                             flow_v.set_max_in_flight(inflight_ctrl.limit());
                         }
-                        if let Some(new_limit) = inflight_ctrl.evaluate(&sample, targets.fps, now) {
+                        if let Some(new_limit) = inflight_ctrl.evaluate(&sample, eff_fps, now) {
                             let old_limit = flow_v.max_in_flight();
                             flow_v.set_max_in_flight(new_limit);
                             info!(
                                 "[{key_v}] Auto max_in_flight {old_limit} -> {new_limit} ({}, fps={}, avg_send={:.1}ms, rtt={})",
                                 if is_usb_v { "USB" } else { "Wi-Fi" },
-                                targets.fps,
+                                eff_fps,
                                 sample.avg_send_ms,
                                 rtt_ms
                                     .map(|r| format!("{r:.0}ms"))
@@ -1307,7 +1320,7 @@ impl SessionRegistry {
                                     "transport": if is_usb_v { "usb" } else { "wifi" },
                                     "from": old_limit,
                                     "to": new_limit,
-                                    "target_fps": targets.fps,
+                                    "target_fps": eff_fps,
                                     "avg_send_ms": sample.avg_send_ms,
                                     "rtt_ms": rtt_ms,
                                 }),
@@ -1804,6 +1817,7 @@ impl SessionRegistry {
         for (hdl, pos) in pending {
             Self::release_stuck_mouse_handle(&hdl, Some(pos));
         }
+        self.backend.restore_sidecar_cursor();
     }
 
     /// Detach a session's Data channel & capture only if both `session_id` and `data_generation`
@@ -2129,7 +2143,7 @@ impl SessionRegistry {
                 if should_inject {
                     if let Some(ref hdl) = handle_opt {
                         if let Ok(g) = hdl.lock() {
-                            g.inject_input(&ev)?;
+                            g.inject_input_with_sidecar_touch(&ev, self.is_sidecar_touch())?;
                             self.input_counters.injected.fetch_add(1, Ordering::Relaxed);
                         }
                     }
@@ -2379,14 +2393,26 @@ impl SessionRegistry {
                         .unwrap_or_else(|| self.gestures_config().move_cursor_on_hotkey);
                     if let Some(ref hdl) = handle_opt {
                         if let Ok(g) = hdl.lock() {
-                            if move_cursor {
-                                if let Err(e) = g.move_cursor_to_display() {
-                                    warn!(
-                                        "[{key}] Gesture Hotkey({keys}) move_cursor_to_display failed: {e:#}"
-                                    );
+                            let fallback_restore = if move_cursor {
+                                match g.move_cursor_to_display_with_sidecar_touch(
+                                    self.is_sidecar_touch(),
+                                ) {
+                                    Ok(need_restore) => need_restore,
+                                    Err(e) => {
+                                        warn!(
+                                            "[{key}] Gesture Hotkey({keys}) move_cursor_to_display failed: {e:#}"
+                                        );
+                                        false
+                                    }
                                 }
+                            } else {
+                                false
+                            };
+                            let inject_res = g.inject_input(&parsed.to_input_event());
+                            if fallback_restore {
+                                self.backend.restore_sidecar_cursor();
                             }
-                            g.inject_input(&parsed.to_input_event())?;
+                            inject_res?;
                             self.input_counters.injected.fetch_add(1, Ordering::Relaxed);
                         }
                     }
@@ -2399,12 +2425,15 @@ impl SessionRegistry {
             GestureAction::RightClick => {
                 if let Some(ref hdl) = handle_opt {
                     if let Ok(g) = hdl.lock() {
-                        g.inject_input(&crate::protocol::messages::InputEvent::MouseDown {
-                            x: start_x,
-                            y: start_y,
-                            right_click: true,
-                            tap_count: 1,
-                        })?;
+                        g.inject_input_with_sidecar_touch(
+                            &crate::protocol::messages::InputEvent::MouseDown {
+                                x: start_x,
+                                y: start_y,
+                                right_click: true,
+                                tap_count: 1,
+                            },
+                            self.is_sidecar_touch(),
+                        )?;
                         self.input_counters.injected.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -2412,10 +2441,13 @@ impl SessionRegistry {
             GestureAction::Scroll { delta } => {
                 if let Some(ref hdl) = handle_opt {
                     if let Ok(g) = hdl.lock() {
-                        g.inject_input(&crate::protocol::messages::InputEvent::Scroll {
-                            dx: 0.0,
-                            dy: *delta as f64,
-                        })?;
+                        g.inject_input_with_sidecar_touch(
+                            &crate::protocol::messages::InputEvent::Scroll {
+                                dx: 0.0,
+                                dy: *delta as f64,
+                            },
+                            self.is_sidecar_touch(),
+                        )?;
                         self.input_counters.injected.fetch_add(1, Ordering::Relaxed);
                     }
                 }

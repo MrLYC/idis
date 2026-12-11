@@ -55,6 +55,14 @@ pub mod fuzz_hooks {
         http::read_ws_control_frame(&mut cursor)
     }
 
+    pub fn fuzz_verify_signed_admin_cookie(raw: &[u8]) -> bool {
+        let token = String::from_utf8_lossy(raw);
+        let mut store = super::auth_store::PersistentAuthStore::load_or_create(None, 1_700_000_000);
+        let ok = store.verify_admin_cookie(&token, 1_700_000_050, 720 * 3600, Some("fuzz-secret"), true);
+        store.revoke_cookie(&token, 1_700_000_050);
+        ok
+    }
+
     pub fn read_http_request_with_deadline(
         stream: &std::net::TcpStream,
         deadline: Instant,
@@ -152,7 +160,7 @@ pub(super) enum ListenerScope {
 
 struct ViewerListenerRuntime {
     addr: SocketAddr,
-    opened_at: Instant,
+    opened_at: std::time::SystemTime,
     stop: Arc<AtomicBool>,
     wake: Arc<crate::transport::WakePipe>,
     thread: Option<thread::JoinHandle<()>>,
@@ -885,7 +893,7 @@ impl WebState {
             return None;
         }
         let last = opened_at.max(self.registry.last_web_activity());
-        Some(last.elapsed())
+        Some(std::time::SystemTime::now().duration_since(last).unwrap_or_default())
     }
 
     pub(super) fn viewer_remaining_idle_close(&self) -> Option<Duration> {
@@ -987,7 +995,7 @@ impl WebState {
             };
             *self.viewer_listener.lock().unwrap() = Some(ViewerListenerRuntime {
                 addr: vaddr,
-                opened_at: Instant::now(),
+                opened_at: std::time::SystemTime::now(),
                 stop: local_stop,
                 wake,
                 thread: Some(thread),
@@ -1938,6 +1946,78 @@ mod tests {
         assert!(!st.is_web_viewer_approved(false, Some(fp)), "expired allow_once must fail");
         assert!(st.viewer_sessions.lock().unwrap().is_empty(), "expired viewer cookie must be pruned");
         assert!(st.web_once_approved.lock().unwrap().is_empty(), "expired allow_once must be pruned");
+        stop.store(true, Ordering::SeqCst);
+        web.stop();
+    }
+
+    #[test]
+    fn sleep_wake_does_not_reset_idle_ports_and_closes_overdue_ports_immediately() {
+        use super::*;
+        use clap::Parser;
+        let mut cfg = crate::config::AppConfig::try_parse_from(["idis"]).unwrap();
+        cfg.config_file = Some("none".to_string());
+        cfg.bind_addr = "127.0.0.1".to_string();
+        cfg.telemetry_port = 0;
+        cfg.data_port = 0;
+        cfg.no_bonjour = true;
+        cfg.max_web_viewers = 2;
+        cfg.port_idle_close_secs = 3600;
+        let reg = Arc::new(SessionRegistry::new(
+            cfg,
+            Arc::new(crate::platform::mock::MockBackend::new()),
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut web = start_web_server(
+            "127.0.0.1:0",
+            None,
+            Some("vw-pass".to_string()),
+            reg.clone(),
+            LogBuffer::new(),
+            stop.clone(),
+        )
+        .unwrap();
+        let st = web.state.clone();
+        st.wifi_controller.start().expect("open Wi-Fi listener");
+        assert!(st.wifi_controller.is_running());
+        assert!(st.viewer_addr().is_some());
+
+        // Simulate 2 hours of host sleep: monotonic clock freezes while wall clock advances 7200s.
+        let two_hours_ago = std::time::SystemTime::now() - Duration::from_secs(7200);
+        reg.set_port_activity_for_test(two_hours_ago, two_hours_ago);
+        st.wifi_controller.set_opened_at_for_test(two_hours_ago);
+        if let Some(ref mut rt) = *st.viewer_listener.lock().unwrap() {
+            rt.opened_at = two_hours_ago;
+        }
+
+        // Waking with 0 connected clients must NOT reset Wi-Fi / Web port timers and must wake
+        // `web-port-idle-watchdog` so both overdue ports close immediately!
+        reg.on_system_wake();
+        assert_eq!(
+            reg.last_wifi_activity(),
+            two_hours_ago,
+            "on_system_wake must NOT reset last_wifi_activity when 0 Wi-Fi iPads are connected"
+        );
+        assert_eq!(
+            reg.last_web_activity(),
+            two_hours_ago,
+            "on_system_wake must NOT reset last_web_activity when 0 Web viewers are connected"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline
+            && (st.wifi_controller.is_running() || st.viewer_addr().is_some())
+        {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !st.wifi_controller.is_running(),
+            "overdue Wi-Fi port must auto-close promptly on wake after overnight sleep"
+        );
+        assert!(
+            st.viewer_addr().is_none(),
+            "overdue Web viewer port must auto-close promptly on wake after overnight sleep"
+        );
+
         stop.store(true, Ordering::SeqCst);
         web.stop();
     }

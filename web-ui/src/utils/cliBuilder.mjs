@@ -52,6 +52,11 @@ export function buildCliCommand(d, opts = {}) {
 
   if (s.allow_input) pushFlag('--allow-input');
   if (s.client_cursor || c.client_cursor) pushFlag('--client-cursor');
+  if (s.sidecar_touch === false || c.sidecar_touch === false) {
+    pushFlag('--no-sidecar-touch');
+  } else if (showAll) {
+    pushFlag('--sidecar-touch');
+  }
   if (s.max_extended_screens !== undefined && (showAll || s.max_extended_screens !== 2)) {
     pushFlag('--max-extended-screens', s.max_extended_screens);
   }

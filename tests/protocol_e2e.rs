@@ -54,6 +54,8 @@ fn test_config() -> AppConfig {
         usbmuxd_addr: "127.0.0.1:0".to_string(),
         client_cursor: false,
         no_client_cursor: false,
+        sidecar_touch: false,
+        no_sidecar_touch: false,
         half_fps_unfocused: false,
         no_half_fps_unfocused: false,
         allow_fingerprints: Vec::new(),
@@ -9064,7 +9066,7 @@ fn diagnostics_all_13_nodes_fault_injection_matrix_e2e() {
     );
     assert!(has_node(&r, "root_cause_ids", "usb_transport"), "usb_transport must be root_cause: {r}");
 
-    // 9. wifi_transport
+    // 9. wifi_transport (Bonjour + video send deadline timeout IDIS-3107)
     let r = run_case(
         "wifi_transport",
         "cannot_connect",
@@ -9074,6 +9076,32 @@ fn diagnostics_all_13_nodes_fault_injection_matrix_e2e() {
         serde_json::json!([]),
     );
     assert!(has_node(&r, "root_cause_ids", "wifi_transport"), "wifi_transport must be root_cause: {r}");
+    let r = run_case(
+        "wifi_transport_send_timeout",
+        "auto",
+        &|_, logs, _, _, _| {
+            logs.push(
+                "WARN".into(),
+                "idis::events".into(),
+                "[IDIS-3107] [<redacted>] Wi-Fi video send failed after 137513 frames: write_vectored frame deadline exceeded (5001ms)".into(),
+            );
+        },
+        serde_json::json!([]),
+    );
+    assert!(has_node(&r, "root_cause_ids", "wifi_transport"), "IDIS-3107 must flag wifi_transport: {r}");
+    let r = run_case(
+        "usb_transport_send_failed",
+        "cannot_connect",
+        &|_, logs, _, _, _| {
+            logs.push(
+                "WARN".into(),
+                "idis::events".into(),
+                "[IDIS-3004] [<redacted>] USB video send failed after 42 frames: broken pipe".into(),
+            );
+        },
+        serde_json::json!([]),
+    );
+    assert!(has_node(&r, "root_cause_ids", "usb_transport"), "IDIS-3004 must flag usb_transport: {r}");
 
     // 10. web_stream (paused web viewing under cannot_connect)
     let r = run_case(
@@ -11489,4 +11517,299 @@ fn brute_force_login_metrics_listen_ip_and_diagnostics_e2e() {
     stop.store(true, Ordering::SeqCst);
     reg.close_all();
     web.stop();
+}
+
+#[test]
+fn sidecar_touch_admin_api_ipad_vs_web_routing_and_restore_e2e() {
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+    use std::time::Instant;
+
+    fn http_call_full(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, Vec<String>, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let b = body.unwrap_or("");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nConnection: close\r\n"
+        );
+        if let Some(c) = cookie {
+            req.push_str(&format!("Cookie: {c}\r\n"));
+        }
+        if !b.is_empty() {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(b);
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let set_cookies = head
+            .lines()
+            .filter_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.eq_ignore_ascii_case("set-cookie") {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        (code, set_cookies, resp_body.to_string())
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "idis-sidecar-touch-e2e-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let cfg_path = dir.join("idis.yaml");
+
+    let mut cfg = test_config();
+    cfg.config_file = Some(cfg_path.to_string_lossy().into_owned());
+    cfg.max_web_viewers = 2;
+
+    let backend = Arc::new(MockBackend::new());
+    let reg = Arc::new(SessionRegistry::new(cfg.clone(), backend.clone()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let logs = LogBuffer::new();
+
+    let mut wifi_srv =
+        start_wifi_server(cfg.clone(), backend.clone(), reg.clone(), stop.clone()).unwrap();
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("sidecar-admin-secret".to_string()),
+        None,
+        reg.clone(),
+        logs,
+        stop.clone(),
+    )
+    .unwrap();
+    let admin_addr = web.addr;
+    let (c_login, sc_login, _) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        Some(r#"{"token":"sidecar-admin-secret"}"#),
+    );
+    assert_eq!(c_login, 200);
+    let admin_cookie = sc_login
+        .iter()
+        .find(|h| h.starts_with("idis_admin="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 1) Initial state: sidecar_touch defaults to true, capability advertised as true on MockBackend
+    let (cs, _, st_body) =
+        http_call_full(admin_addr, "GET", "/api/admin/state", Some(&admin_cookie), None);
+    assert_eq!(cs, 200, "state failed: {st_body}");
+    let st_json: serde_json::Value = serde_json::from_str(&st_body).unwrap();
+    assert_eq!(st_json["settings"]["sidecar_touch"], true);
+    assert_eq!(st_json["host"]["capabilities"]["sidecar_touch"], true);
+    assert!(reg.is_sidecar_touch());
+    assert_eq!(
+        backend.sidecar_touch_enabled_calls.lock().unwrap().last().copied(),
+        Some(true)
+    );
+
+    // 2) Connect a simulated Wi-Fi iPad client
+    let mut tel = TcpStream::connect(wifi_srv.telemetry_addr).unwrap();
+    tel.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write_canal_block(&mut tel, &make_handshake_packet(1024, 768, "5")).unwrap();
+    let _ = read_canal_block(&mut tel).unwrap().unwrap(); // AccessConfirmed
+    let port_pkt = MessagePacket::decode(&read_canal_block(&mut tel).unwrap().unwrap()).unwrap();
+    let data_port = port_pkt.param.as_u64().unwrap() as u16;
+    let mut data = TcpStream::connect(("127.0.0.1", data_port)).unwrap();
+    data.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let _ = read_canal_block(&mut data).unwrap().unwrap(); // first video frame
+
+    // 3) Explicitly toggling sidecar_touch=false persists to YAML and notifies backend, then re-enable true
+    let (cd0, _, off0_body) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(r#"{"sidecar_touch":false}"#),
+    );
+    assert_eq!(cd0, 200, "disable sidecar_touch failed: {off0_body}");
+    assert!(!reg.is_sidecar_touch());
+    assert_eq!(
+        backend.sidecar_touch_enabled_calls.lock().unwrap().last().copied(),
+        Some(false)
+    );
+    let yaml_off = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(
+        yaml_off.contains("sidecar_touch: false"),
+        "expected sidecar_touch: false persisted in YAML:\n{yaml_off}"
+    );
+
+    let (cu, _, set_body) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(r#"{"sidecar_touch":true}"#),
+    );
+    assert_eq!(cu, 200, "re-enable sidecar_touch failed: {set_body}");
+    let set_json: serde_json::Value = serde_json::from_str(&set_body).unwrap();
+    assert_eq!(set_json["sidecar_touch"], true);
+    assert!(reg.is_sidecar_touch());
+    assert_eq!(
+        backend.sidecar_touch_enabled_calls.lock().unwrap().last().copied(),
+        Some(true)
+    );
+    let yaml_text = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(
+        yaml_text.contains("sidecar_touch: true"),
+        "expected sidecar_touch persisted in YAML:\n{yaml_text}"
+    );
+
+    // 4) iPad touch events MUST route with sidecar_touch=true
+    backend.recorded_sidecar_inputs.lock().unwrap().clear();
+    write_canal_block(&mut data, &make_touch_event_bytes(0, 320.0, 240.0)).unwrap();
+    write_canal_block(&mut data, &make_touch_event_bytes(3, 320.0, 240.0)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let len = backend.recorded_sidecar_inputs.lock().unwrap().len();
+        if len >= 2 || Instant::now() > deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let ipad_inputs = backend.recorded_sidecar_inputs.lock().unwrap().clone();
+    assert!(
+        ipad_inputs
+            .iter()
+            .any(|(ev, sc)| matches!(ev, InputEvent::MouseDown { .. }) && *sc),
+        "expected iPad MouseDown with sidecar_touch=true, got {ipad_inputs:?}"
+    );
+    assert!(
+        ipad_inputs
+            .iter()
+            .any(|(ev, sc)| matches!(ev, InputEvent::MouseUp { .. }) && *sc),
+        "expected iPad MouseUp with sidecar_touch=true, got {ipad_inputs:?}"
+    );
+
+    // 4b) iPad edge-gesture Hotkey with move_cursor_to_ipad=true MUST also route sidecar_touch=true
+    let (cg_cfg, _, cg_cfg_body) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(r#"{"gestures":{"enabled":true,"edge_zone_pct":10,"min_swipe_pct":8,"move_cursor_on_hotkey":true,"left_top_swipe_right":{"kind":"hotkey","keys":"ctrl+left","move_cursor_to_ipad":true}}}"#),
+    );
+    assert_eq!(cg_cfg, 200, "enable hotkey gesture failed: {cg_cfg_body}");
+    backend.recorded_move_cursor_sidecar.lock().unwrap().clear();
+    write_canal_block(&mut data, &make_touch_event_bytes(0, 12.0, 100.0)).unwrap();
+    write_canal_block(&mut data, &make_touch_event_bytes(1, 180.0, 100.0)).unwrap();
+    write_canal_block(&mut data, &make_touch_event_bytes(3, 180.0, 100.0)).unwrap();
+    let gesture_deadline = Instant::now() + Duration::from_secs(2);
+    while backend.recorded_move_cursor_sidecar.lock().unwrap().is_empty()
+        && Instant::now() < gesture_deadline
+    {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let moved_sidecar = backend.recorded_move_cursor_sidecar.lock().unwrap().clone();
+    assert!(
+        moved_sidecar.contains(&true),
+        "expected edge-gesture Hotkey move_cursor_to_display with sidecar_touch=true, got {moved_sidecar:?}"
+    );
+
+    // 5) Web remote control input MUST NEVER set sidecar_touch=true
+    let viewer = reg
+        .subscribe_web_stream("127.0.0.1:49999".to_string(), None)
+        .unwrap();
+    let viewer_id = viewer.id;
+    let (cg, _, cg_body) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/viewers/control",
+        Some(&admin_cookie),
+        Some(&format!(r#"{{"id":{viewer_id},"grant":true}}"#)),
+    );
+    assert_eq!(cg, 200, "grant control failed: {cg_body}");
+    backend.recorded_sidecar_inputs.lock().unwrap().clear();
+    let injected = reg
+        .inject_web_viewer_normalized_input(
+            viewer_id,
+            "down",
+            Some(0.5),
+            Some(0.5),
+            false,
+            0.0,
+            0.0,
+            None,
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+    assert!(injected, "web viewer click must be injected");
+    let web_inputs = backend.recorded_sidecar_inputs.lock().unwrap().clone();
+    assert!(
+        web_inputs
+            .iter()
+            .any(|(ev, sc)| matches!(ev, InputEvent::MouseDown { .. }) && !*sc),
+        "Web remote control input MUST keep sidecar_touch=false, got {web_inputs:?}"
+    );
+    drop(viewer);
+
+    // 6) Disconnecting iPad MUST restore any hidden sidecar cursor
+    let before_restore = backend.restore_sidecar_cursor_calls.load(Ordering::Acquire);
+    drop(data);
+    drop(tel);
+    let restore_deadline = Instant::now() + Duration::from_secs(3);
+    while backend.restore_sidecar_cursor_calls.load(Ordering::Acquire) <= before_restore
+        && Instant::now() < restore_deadline
+    {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        backend.restore_sidecar_cursor_calls.load(Ordering::Acquire) > before_restore,
+        "iPad disconnect must call backend.restore_sidecar_cursor()"
+    );
+
+    // 7) Disabling sidecar_touch updates backend & YAML
+    let (cd, _, off_body) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(r#"{"sidecar_touch":false}"#),
+    );
+    assert_eq!(cd, 200, "disable sidecar_touch failed: {off_body}");
+    assert!(!reg.is_sidecar_touch());
+    assert_eq!(
+        backend.sidecar_touch_enabled_calls.lock().unwrap().last().copied(),
+        Some(false)
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    wifi_srv.stop();
+    web.stop();
+    let _ = std::fs::remove_dir_all(&dir);
 }

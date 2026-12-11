@@ -4,12 +4,33 @@ fn main() {
         #[cfg(target_os = "macos")]
         {
             println!("cargo:rerun-if-changed=macos/bridge.m");
-            cc::Build::new()
+            println!("cargo:rerun-if-env-changed=IDIS_BRIDGE_SANITIZER");
+            let mut build = cc::Build::new();
+            build
                 .file("macos/bridge.m")
                 .flag("-fobjc-arc")
                 .flag("-fmodules")
-                .flag("-Wno-deprecated-declarations")
-                .compile("idis_macos_bridge");
+                .flag("-Wall")
+                .flag("-Wno-deprecated-declarations");
+            if let Ok(raw_san) = std::env::var("IDIS_BRIDGE_SANITIZER") {
+                let mut valid = Vec::new();
+                for part in raw_san.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    match part {
+                        "address" | "thread" | "undefined" => valid.push(part),
+                        other => panic!(
+                            "Unsupported IDIS_BRIDGE_SANITIZER={other:?} (expected address, thread, or undefined)"
+                        ),
+                    }
+                }
+                if !valid.is_empty() {
+                    let joined = valid.join(",");
+                    build
+                        .flag(format!("-fsanitize={joined}"))
+                        .flag("-fno-omit-frame-pointer");
+                    println!("cargo:rustc-link-arg=-fsanitize={joined}");
+                }
+            }
+            build.compile("idis_macos_bridge");
 
             for fw in [
                 "Foundation",

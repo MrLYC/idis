@@ -69,6 +69,7 @@
           <span class="row hidden" id="controlQuickKeys" style="gap:4px">
             <button type="button" class="primary" id="btnMobileKeyboard" onclick="toggleMobileKeyboard()" title="呼出移动端软键盘与常用功能键">⌨️ 键盘</button>
             <button type="button" id="btnClipboardSync" onclick="toggleClipboardDock()" title="主控专属剪贴板同步（手动读取或写入主机纯文本剪贴板）">📋 剪贴板</button>
+            <button type="button" id="btnToggleLocalCursor" aria-pressed="false" onclick="toggleControlLocalCursor()" title="当前主控已隐藏本机鼠标（避免双光标重影），点击切换为显示">🖱 隐本机鼠</button>
             <button type="button" onclick="sendQuickKeySpecial(0x35)" title="发送 Esc">Esc</button>
             <button type="button" onclick="sendQuickKeySpecial(0x30)" title="发送 Tab">Tab</button>
             <button type="button" onclick="sendQuickKeySpecial(0x33)" title="发送退格">⌫</button>
@@ -110,6 +111,7 @@
           <button type="button" class="hidden" id="fsBtnControlHotkeyCfg" onclick="toggleControlHotkeyPopover()" title="配置快速切换主控/观看模式的快捷键">⌨️ 热键</button>
           <button class="primary hidden" id="fsBtnMobileKeyboard" onclick="toggleMobileKeyboard()" title="呼出软键盘">⌨️ 键盘</button>
           <button class="hidden" id="fsBtnClipboardSync" onclick="toggleClipboardDock()" title="主控专属剪贴板同步">📋 剪贴板</button>
+          <button type="button" class="hidden" id="fsBtnToggleLocalCursor" aria-pressed="false" onclick="toggleControlLocalCursor()" title="切换主控时是否显示本机浏览器鼠标">🖱 隐本机鼠</button>
           <span class="zoom-group" id="fsZoomGroup">
             <button aria-label="缩小" onclick="stepViewZoom(-0.25)">−</button>
             <button id="fsBtnZoomReset" aria-label="重置缩放" onclick="resetViewZoom()">100%</button>

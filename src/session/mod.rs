@@ -372,6 +372,7 @@ pub struct SessionRegistry {
     close_web_sharing_handler: Mutex<Option<CloseWebSharingHandler>>,
     allow_input: AtomicBool,
     client_cursor: Arc<AtomicBool>,
+    sidecar_touch: Arc<AtomicBool>,
     web_client_cursor: Arc<AtomicBool>,
     web_require_approval: AtomicBool,
     input_counters: InputCounters,
@@ -447,8 +448,10 @@ pub struct SessionRegistry {
     web_lock_disconnecting: Arc<AtomicBool>,
     web_mode_lock: Mutex<()>,
     last_global_activity: Arc<Mutex<Instant>>,
-    last_wifi_activity: Arc<Mutex<Instant>>,
-    last_web_activity: Arc<Mutex<Instant>>,
+    /// Wall-clock timestamps (`SystemTime`) for Wi-Fi / Web port idle auto-close so host sleep
+    /// (which freezes macOS monotonic `Instant`) still counts toward port idle expiration.
+    last_wifi_activity: Arc<Mutex<std::time::SystemTime>>,
+    last_web_activity: Arc<Mutex<std::time::SystemTime>>,
     activity_signal: Arc<(Mutex<u64>, Condvar)>,
     wake_grace_until: Mutex<Option<Instant>>,
     confirm_lock: Mutex<()>,
@@ -630,6 +633,18 @@ impl SessionRegistry {
                 .unwrap_or(false)
         };
         let client_cursor = Arc::new(AtomicBool::new(eff_client_cursor));
+        let eff_sidecar_touch = if config.no_sidecar_touch || has_cli_flag("--no-sidecar-touch") {
+            false
+        } else if has_cli_flag("--sidecar-touch") || config.sidecar_touch {
+            true
+        } else {
+            loaded_yaml
+                .as_ref()
+                .map(|y| y.sidecar_touch)
+                .unwrap_or(true)
+        };
+        let sidecar_touch = Arc::new(AtomicBool::new(eff_sidecar_touch));
+        backend.set_sidecar_touch_enabled(eff_sidecar_touch);
         let eff_web_client_cursor =
             if config.no_web_client_cursor || has_cli_flag("--no-web-client-cursor") {
                 false
@@ -1085,6 +1100,7 @@ impl SessionRegistry {
             close_web_sharing_handler: Mutex::new(None),
             allow_input,
             client_cursor,
+            sidecar_touch,
             web_client_cursor,
             web_require_approval,
             input_counters: InputCounters::default(),
@@ -1154,8 +1170,8 @@ impl SessionRegistry {
             web_lock_disconnecting: Arc::new(AtomicBool::new(false)),
             web_mode_lock: Mutex::new(()),
             last_global_activity: Arc::new(Mutex::new(Instant::now())),
-            last_wifi_activity: Arc::new(Mutex::new(Instant::now())),
-            last_web_activity: Arc::new(Mutex::new(Instant::now())),
+            last_wifi_activity: Arc::new(Mutex::new(std::time::SystemTime::now())),
+            last_web_activity: Arc::new(Mutex::new(std::time::SystemTime::now())),
             activity_signal: Arc::new((Mutex::new(0), Condvar::new())),
             wake_grace_until: Mutex::new(None),
             confirm_lock: Mutex::new(()),
@@ -1486,22 +1502,32 @@ impl SessionRegistry {
 
     pub fn record_wifi_activity(&self) {
         if let Ok(mut ts) = self.last_wifi_activity.lock() {
-            *ts = Instant::now();
+            *ts = std::time::SystemTime::now();
         }
     }
 
-    pub fn last_wifi_activity(&self) -> Instant {
+    pub fn last_wifi_activity(&self) -> std::time::SystemTime {
         *self.last_wifi_activity.lock().unwrap()
     }
 
     pub fn record_web_activity(&self) {
         if let Ok(mut ts) = self.last_web_activity.lock() {
-            *ts = Instant::now();
+            *ts = std::time::SystemTime::now();
         }
     }
 
-    pub fn last_web_activity(&self) -> Instant {
+    pub fn last_web_activity(&self) -> std::time::SystemTime {
         *self.last_web_activity.lock().unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_port_activity_for_test(
+        &self,
+        wifi_ts: std::time::SystemTime,
+        web_ts: std::time::SystemTime,
+    ) {
+        *self.last_wifi_activity.lock().unwrap() = wifi_ts;
+        *self.last_web_activity.lock().unwrap() = web_ts;
     }
 
     pub fn host_info(&self) -> HostSystemInfo {

@@ -476,7 +476,7 @@ pub struct WebStreamSubscription {
     pub(super) host_lock_paused_web: Arc<AtomicBool>,
     pub(super) web_lock_disconnecting: Arc<AtomicBool>,
     pub(super) last_global_activity: Arc<Mutex<Instant>>,
-    pub(super) last_web_activity: Arc<Mutex<Instant>>,
+    pub(super) last_web_activity: Arc<Mutex<std::time::SystemTime>>,
     pub(super) activity_signal: Arc<(Mutex<u64>, Condvar)>,
     pub(super) auto_lock_on_disconnect_secs: Arc<AtomicU64>,
     pub(super) auto_lock_deadline: Arc<Mutex<Option<Instant>>>,
@@ -666,11 +666,12 @@ impl WebStreamSubscription {
         }
         self.finished = true;
         let now = Instant::now();
+        let now_wall = std::time::SystemTime::now();
         if let Ok(mut ts) = self.last_global_activity.lock() {
             *ts = now;
         }
         if let Ok(mut ts) = self.last_web_activity.lock() {
-            *ts = now;
+            *ts = now_wall;
         }
         {
             let mut subs = self.subscribers.lock().unwrap();

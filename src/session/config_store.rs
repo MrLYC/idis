@@ -149,6 +149,7 @@ impl SessionRegistry {
             low_power: self.is_low_power(),
             allow_input: self.is_input_allowed(),
             client_cursor: self.is_client_cursor(),
+            sidecar_touch: self.is_sidecar_touch(),
             max_extended_screens: self.max_extended_screens(),
             max_web_viewers: self.max_web_viewers(),
             auto_max_in_flight: self.is_auto_max_in_flight(),
@@ -462,6 +463,7 @@ impl SessionRegistry {
             self.release_all_stuck_mouse_buttons();
         }
         self.set_client_cursor_inner(eff_cfg.client_cursor, false);
+        self.set_sidecar_touch_inner(eff_cfg.sidecar_touch, false);
         self.set_web_client_cursor_inner(eff_cfg.web.client_cursor, false);
         self.web_require_approval
             .store(eff_cfg.web_require_approval, Ordering::Release);
@@ -1690,6 +1692,28 @@ impl SessionRegistry {
         }
         // Wake Web viewers mirroring an iPad session so their client-cursor overlay tracks iPad's `show_cursor` immediately.
         self.wake_all_web_viewers();
+    }
+
+    pub fn is_sidecar_touch(&self) -> bool {
+        self.sidecar_touch.load(Ordering::Acquire)
+    }
+
+    /// Dynamically toggle macOS Sidecar-style iPad touch (hide cursor during iPad touch; restore to previous screen/position on physical mouse move).
+    pub fn set_sidecar_touch(&self, enabled: bool) {
+        self.set_sidecar_touch_inner(enabled, true);
+    }
+
+    fn set_sidecar_touch_inner(&self, enabled: bool, persist: bool) {
+        let prev = self.sidecar_touch.swap(enabled, Ordering::AcqRel);
+        if prev != enabled {
+            info!("Runtime setting updated: sidecar_touch={enabled}");
+        }
+        self.backend.set_sidecar_touch_enabled(enabled);
+        if persist
+            && (prev != enabled || self.persisted_baseline.lock().unwrap().sidecar_touch != enabled)
+        {
+            self.persist_config_patch(|c| c.sidecar_touch = enabled);
+        }
     }
 
     pub fn is_web_client_cursor(&self) -> bool {

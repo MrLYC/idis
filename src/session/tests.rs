@@ -4033,3 +4033,98 @@ use std::time::Duration;
 
         reg.close_all();
     }
+
+    #[test]
+    fn continuous_screenshot_prevents_idle_exit_and_refreshes_idle_window_on_finish() {
+        use clap::Parser;
+        let dir = std::env::temp_dir().join(format!(
+            "idis-autoshot-idle-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut cfg = AppConfig::try_parse_from(["idis"]).unwrap();
+        cfg.config_file = Some("none".to_string());
+        cfg.trusted_devices_file = Some("none".to_string());
+        cfg.screenshot_dir = Some(dir.to_string_lossy().into_owned());
+        let backend = Arc::new(crate::platform::mock::MockBackend::new());
+        let reg = Arc::new(SessionRegistry::new(cfg, backend));
+
+        // 1) Before starting: 0 sessions/viewers/VDs/auto_screenshot -> idle_duration() is Some
+        assert!(!reg.has_any_sessions_or_viewers());
+        assert!(reg.idle_duration().is_some());
+
+        // 2) Start continuous screenshot targeting primary display with no connected clients
+        let auto_cfg = crate::user_config::AutoScreenshotConfig {
+            screen_id: "main".to_string(),
+            mode: crate::user_config::AutoScreenshotMode::Interval,
+            interval_secs: 60,
+            min_change_percent: 2,
+            duration_secs: 0,
+            max_count: 10,
+            stop_on_lock: true,
+            stop_on_screen_gone: true,
+        };
+        let st = reg.start_auto_screenshot(auto_cfg).unwrap();
+        assert!(st.running);
+        assert!(
+            reg.has_any_sessions_or_viewers(),
+            "running continuous screenshot must keep process active"
+        );
+        assert!(
+            reg.idle_duration().is_none(),
+            "idle_duration() must be None while continuous screenshot is running"
+        );
+
+        // Backdate last_global_activity to simulate a long-running continuous screenshot task
+        *reg.last_global_activity.lock().unwrap() = Instant::now() - Duration::from_secs(600);
+        assert!(reg.idle_duration().is_none());
+
+        // 3) Stop continuous screenshot -> returns to idle with a fresh idle countdown (< 5s)
+        let st_stopped = reg.stop_auto_screenshot("test_stop");
+        assert!(!st_stopped.running);
+        assert!(!reg.has_any_sessions_or_viewers());
+        let idle_after_stop = reg
+            .idle_duration()
+            .expect("idle_duration() must resume once continuous screenshot stops");
+        assert!(
+            idle_after_stop < Duration::from_secs(5),
+            "stopping continuous screenshot must refresh idle window, got {idle_after_stop:?}"
+        );
+
+        // 4) Auto-completion (`max_count: 1`) must also refresh idle_duration() and wake lifecycle
+        let one_shot_cfg = crate::user_config::AutoScreenshotConfig {
+            screen_id: "main".to_string(),
+            mode: crate::user_config::AutoScreenshotMode::Interval,
+            interval_secs: 1,
+            min_change_percent: 2,
+            duration_secs: 0,
+            max_count: 1,
+            stop_on_lock: false,
+            stop_on_screen_gone: true,
+        };
+        reg.start_auto_screenshot(one_shot_cfg).unwrap();
+        // Backdate right after start so only the worker's auto-finish refreshes the timestamp
+        *reg.last_global_activity.lock().unwrap() = Instant::now() - Duration::from_secs(600);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reg.is_auto_screenshot_running() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !reg.is_auto_screenshot_running(),
+            "one-shot continuous screenshot must auto-finish"
+        );
+        assert!(!reg.has_any_sessions_or_viewers());
+        let idle_after_auto_finish = reg
+            .idle_duration()
+            .expect("idle_duration() must resume after auto-finish");
+        assert!(
+            idle_after_auto_finish < Duration::from_secs(5),
+            "auto-finish must refresh idle window rather than triggering immediate idle exit, got {idle_after_auto_finish:?}"
+        );
+
+        reg.close_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }

@@ -149,6 +149,10 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
       const txt = `已为 ${okCount} 位观众恢复默认网页画面`;
       setMsg({ text: txt, kind: 'ok' });
       showToast(txt, 'ok');
+    } else {
+      const err = '恢复默认画面失败，请刷新确认观众状态';
+      setMsg({ text: err, kind: 'err' });
+      showToast(err, 'err');
     }
     await onRefresh();
   };
@@ -178,7 +182,7 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
     : previewIds.length > 0
       ? '当前无外部网页观众，点击可将所选窗口直接切换至已打开的预览窗'
       : (maxWebViewers === 0
-        ? '当前无在线观众（网页观看上限为 0，可先点「画中画」「预览窗」或在上方调大观看上限）'
+        ? '当前无在线观众（网页观看上限为 0，可先点「画中画」「预览窗」，或在「连接与总览」开启观看）'
         : '当前暂无在线网页观众（可先点「画中画」「预览窗」或让浏览器连入）');
 
   const sortedWindows = [...windows].sort((a, b) => {
@@ -277,7 +281,7 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
             id="btnActivateWindow"
             class={selWin && selWin.on_screen === false ? 'warn' : undefined}
             disabled={!selWin}
-            title="将所选窗口从台前调度/最小化状态唤起到主机前台，便于 ScreenCaptureKit 正常出帧"
+            title="将所选窗口从台前调度/最小化状态唤起到主机前台，避免画面黑屏或静止"
             onClick={() => void activateSelected()}
           >
             唤起到前台

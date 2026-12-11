@@ -196,6 +196,7 @@ struct UpdateSettingsReq {
     trust_ttl_hours: Option<u64>,
     trust_cleanup_mins: Option<u64>,
     admin_cookie_ttl_hours: Option<u64>,
+    tls_allow_http: Option<bool>,
     revoke_all_admin_sessions: Option<bool>,
     wifi_enabled: Option<bool>,
     p2p_relay_enabled: Option<bool>,
@@ -318,6 +319,35 @@ fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
     }
 }
 
+fn sanitize_http_host(raw: &str) -> Option<&str> {
+    let h = raw.trim();
+    if h.is_empty()
+        || h.len() > 255
+        || h.bytes().any(|b| {
+            b <= b' ' || b == b'/' || b == b'@' || b == b'?' || b == b'#' || b == b'\\'
+        })
+    {
+        return None;
+    }
+    Some(h)
+}
+
+fn host_header_hostname(safe_host: &str) -> &str {
+    if let Some(rest) = safe_host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(safe_host)
+    } else {
+        safe_host.split(':').next().unwrap_or(safe_host)
+    }
+}
+
+fn host_header_has_port(safe_host: &str) -> bool {
+    if safe_host.starts_with('[') {
+        safe_host.contains("]:")
+    } else {
+        safe_host.contains(':')
+    }
+}
+
 pub(super) fn handle_connection(
     mut stream: WebStream,
     peer: SocketAddr,
@@ -336,7 +366,89 @@ pub(super) fn handle_connection(
     let Some(req) = read_http_request_web(&mut stream)? else {
         return Ok(());
     };
-    let secure_attr = if state.tls_enabled() { "; Secure" } else { "" };
+    if state.tls_enabled() && !stream.is_tls() {
+        let local_port = stream
+            .raw_tcp()
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or_else(|_| match scope {
+                ListenerScope::Admin => state.web_addr.port(),
+                ListenerScope::Viewer => state
+                    .viewer_addr()
+                    .map(|a| a.port())
+                    .unwrap_or(state.web_addr.port()),
+            });
+        let tls_status = state.tls_status();
+        let tls_dns = tls_status
+            .dns_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let safe_host = req.headers.get("host").and_then(|s| sanitize_http_host(s));
+        let host_matches_dns = match (tls_dns, safe_host) {
+            (Some(dns), Some(h)) => host_header_hostname(h)
+                .trim_end_matches('.')
+                .eq_ignore_ascii_case(dns.trim_end_matches('.')),
+            _ => false,
+        };
+        let allow_plain_http = if host_matches_dns {
+            false
+        } else {
+            match scope {
+                ListenerScope::Viewer => tls_dns.is_some() || state.registry.is_tls_allow_http(),
+                ListenerScope::Admin => state.registry.is_tls_allow_http(),
+            }
+        };
+        if !allow_plain_http {
+            let req_target = if !req.path.is_empty() && req.path.starts_with('/') {
+                match req.query.as_deref() {
+                    Some(q) if !q.is_empty() => format!("{}?{q}", req.path),
+                    _ => req.path.clone(),
+                }
+            } else {
+                "/".to_string()
+            };
+            let redirect_host = if host_matches_dns {
+                match (safe_host, tls_dns) {
+                    (Some(h), _) if host_header_has_port(h) => Some(h.to_string()),
+                    (_, Some(dns)) => Some(if local_port == 443 {
+                        dns.to_string()
+                    } else {
+                        format!("{dns}:{local_port}")
+                    }),
+                    _ => safe_host.map(str::to_string),
+                }
+            } else if let Some(dns) = tls_dns {
+                Some(if local_port == 443 {
+                    dns.to_string()
+                } else {
+                    format!("{dns}:{local_port}")
+                })
+            } else {
+                safe_host
+                    .map(str::to_string)
+                    .or_else(|| Some(format!("127.0.0.1:{local_port}")))
+            };
+            if let Some(host_val) = redirect_host {
+                let status = if host_matches_dns {
+                    "301 Moved Permanently"
+                } else {
+                    "302 Found"
+                };
+                let loc = format!("Location: https://{host_val}{req_target}");
+                let _ = send_response(
+                    &mut stream,
+                    status,
+                    "text/plain; charset=utf-8",
+                    &[loc],
+                    b"",
+                );
+            }
+            stream.shutdown_both();
+            return Ok(());
+        }
+    }
+    let secure_attr = if stream.is_tls() { "; Secure" } else { "" };
     let listen_ip = stream
         .raw_tcp()
         .local_addr()
@@ -1936,6 +2048,7 @@ fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Result<()> {
     conn.apply_tls(
         tls_status.enabled,
         tls_status.dns_name.as_deref(),
+        state.registry.is_tls_allow_http(),
         Some(state.web_addr.port()),
         state.viewer_addr().map(|a| a.port()),
     );
@@ -2123,6 +2236,10 @@ fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Result<()> {
             "sidecar_touch".to_string(),
             serde_json::json!(state.registry.is_sidecar_touch()),
         );
+        obj.insert(
+            "tls_allow_http".to_string(),
+            serde_json::json!(state.registry.is_tls_allow_http()),
+        );
     }
     let mut cli_config_json = serde_json::json!({
         "mode": format!("{:?}", state.registry.effective_ipad_capture_mode()).to_lowercase(),
@@ -2171,6 +2288,10 @@ fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Result<()> {
         obj.insert(
             "sidecar_touch".to_string(),
             serde_json::json!(state.registry.is_sidecar_touch()),
+        );
+        obj.insert(
+            "tls_allow_http".to_string(),
+            serde_json::json!(state.registry.is_tls_allow_http()),
         );
     }
     let trust_ttl_secs = state.registry.trust_ttl_secs();
@@ -2391,11 +2512,11 @@ fn handle_admin_settings(
             );
         }
     }
-    if let Some(ref imirror) = payload.ipad_mirror_screen {
-        let _ = state.registry.set_ipad_mirror_screen(imirror);
-    }
     if let Some(imode) = payload.ipad_screen_mode {
         state.registry.set_ipad_screen_mode(imode);
+    }
+    if let Some(ref imirror) = payload.ipad_mirror_screen {
+        let _ = state.registry.set_ipad_mirror_screen(imirror);
     }
     if let Some(cc) = payload.client_cursor {
         state.registry.set_client_cursor(cc);
@@ -2487,6 +2608,9 @@ fn handle_admin_settings(
     if let Some(hours) = payload.admin_cookie_ttl_hours {
         state.registry.set_admin_cookie_ttl_hours(hours);
         refresh_admin_cookie = true;
+    }
+    if let Some(allow_http) = payload.tls_allow_http {
+        state.registry.set_tls_allow_http(allow_http);
     }
     if payload.revoke_all_admin_sessions == Some(true) {
         state.revoke_all_admin_cookies();
@@ -2672,6 +2796,7 @@ fn handle_admin_settings(
             "trust_ttl_hours": state.registry.trust_ttl_hours(),
             "trust_cleanup_mins": state.registry.trust_cleanup_mins(),
             "admin_cookie_ttl_hours": state.registry.admin_cookie_ttl_hours(),
+            "tls_allow_http": state.registry.is_tls_allow_http(),
             "max_extended_screens": state.registry.max_extended_screens(),
             "max_web_viewers": state.registry.max_web_viewers(),
             "client_cursor": state.registry.is_client_cursor(),

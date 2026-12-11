@@ -122,7 +122,7 @@ function initViewerPanZoom() {
   }
   window.addEventListener('resize', () => renderRemoteCursor());
 
-  const isStageOverlayTarget = (target) => !!(target && target.closest && target.closest('#fsHud, #fsHudPull, #mobileKbdDock, #clipboardDock, #stageOverlay'));
+  const isStageOverlayTarget = (target) => !!(target && target.closest && target.closest('#fsHud, #fsHudPull, #mobileKbdDock, #clipboardDock, #controlHotkeyPopover, #stageOverlay'));
 
   // Mouse wheel & trackpad pinch zoom (centered on cursor)
   stage.addEventListener('contextmenu', (e) => {
@@ -172,11 +172,16 @@ function initViewerPanZoom() {
   // Mouse remote-control (when controller) or click-and-drag pan (when zoomed in read-only)
   stage.addEventListener('mousedown', (e) => {
     if (isStageOverlayTarget(e.target)) return;
+    if (isVideoPipActive()) return;
     if (Date.now() - lastTouchControlAt < 650) return;
     if (isRemoteControlActive()) {
       if (e.button === 0 || e.button === 2) {
         const pt = clientToNormalizedVideo(e.clientX, e.clientY, false);
         if (!pt) return;
+        ctrlLastPtX = pt.x;
+        ctrlLastPtY = pt.y;
+        pointerInsideVideoContent = true;
+        syncRemoteCursorLocalHide();
         e.preventDefault();
         for (const tid of ['remoteTextInput', 'mobileKbdInput']) {
           const txtEl = document.getElementById(tid);
@@ -207,14 +212,35 @@ function initViewerPanZoom() {
 
   stage.addEventListener('mousemove', (e) => {
     if (Date.now() - lastTouchControlAt < 650) return;
+    if (isVideoPipActive()) return;
     if (!isRemoteControlActive() || ctrlPointerDown) return;
-    if (isStageOverlayTarget(e.target)) return;
+    if (isStageOverlayTarget(e.target)) {
+      if (pointerInsideVideoContent) {
+        pointerInsideVideoContent = false;
+        syncRemoteCursorLocalHide();
+      }
+      return;
+    }
+    const pt = clientToNormalizedVideo(e.clientX, e.clientY, false);
+    const nextInside = !!pt;
+    if (nextInside !== pointerInsideVideoContent) {
+      pointerInsideVideoContent = nextInside;
+      syncRemoteCursorLocalHide();
+    }
+    if (!pt) return;
+    ctrlLastPtX = pt.x;
+    ctrlLastPtY = pt.y;
     const now = Date.now();
     if (now - ctrlLastMoveSentAt < 25) return;
-    const pt = clientToNormalizedVideo(e.clientX, e.clientY, false);
-    if (!pt) return;
     ctrlLastMoveSentAt = now;
     sendWsJson({ type: 'input', kind: 'move', x: pt.x, y: pt.y });
+  });
+
+  stage.addEventListener('mouseleave', () => {
+    if (pointerInsideVideoContent) {
+      pointerInsideVideoContent = false;
+      syncRemoteCursorLocalHide();
+    }
   });
 
   window.addEventListener('mousemove', (e) => {
@@ -224,6 +250,8 @@ function initViewerPanZoom() {
       if (now - ctrlLastMoveSentAt < 16) return;
       const pt = clientToNormalizedVideo(e.clientX, e.clientY, true);
       if (!pt) return;
+      ctrlLastPtX = pt.x;
+      ctrlLastPtY = pt.y;
       ctrlLastMoveSentAt = now;
       sendWsJson({ type: 'input', kind: 'drag', x: pt.x, y: pt.y });
       return;
@@ -247,8 +275,8 @@ function initViewerPanZoom() {
         sendWsJson({
           type: 'input',
           kind: 'up',
-          x: pt ? pt.x : 0.5,
-          y: pt ? pt.y : 0.5,
+          x: pt ? pt.x : ctrlLastPtX,
+          y: pt ? pt.y : ctrlLastPtY,
         });
       }
     }

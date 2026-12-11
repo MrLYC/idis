@@ -202,6 +202,7 @@ impl SessionRegistry {
             tls_cert,
             tls_key,
             tls_tailscale,
+            tls_allow_http: self.is_tls_allow_http(),
             trusted_devices: self.trust_store.list(),
         }
     }
@@ -461,6 +462,7 @@ impl SessionRegistry {
         let prev_allow = self.allow_input.swap(eff_cfg.allow_input, Ordering::AcqRel);
         if prev_allow && !eff_cfg.allow_input {
             self.release_all_stuck_mouse_buttons();
+            self.revoke_web_controller("allow_input_disabled");
         }
         self.set_client_cursor_inner(eff_cfg.client_cursor, false);
         self.set_sidecar_touch_inner(eff_cfg.sidecar_touch, false);
@@ -534,6 +536,8 @@ impl SessionRegistry {
             ),
             Ordering::Release,
         );
+        self.tls_allow_http
+            .store(eff_cfg.tls_allow_http, Ordering::Release);
         self.notify_lifecycle_wakeup();
         self.refresh_lock_policy_if_locked();
         let _ = self.set_web_screen_mode_inner(eff_cfg.web_screen_mode, false);
@@ -1150,6 +1154,46 @@ impl SessionRegistry {
                 }
                 self.notify_lifecycle_wakeup();
             }
+            let custom_hdls: Vec<(String, super::flow_control::SharedCaptureHandle, (u32, u32))> = {
+                let guard = self.custom_web_captures.lock().unwrap();
+                guard
+                    .iter()
+                    .map(|(tid, c)| {
+                        let sz = c
+                            .actual_size
+                            .lock()
+                            .map(|g| *g)
+                            .unwrap_or((updated.web_width, updated.web_height));
+                        (tid.clone(), c.handle.clone(), sz)
+                    })
+                    .collect()
+            };
+            if !custom_hdls.is_empty() {
+                let web_hidpi = if supports_hidpi { updated.web_hidpi } else { 1 };
+                let web_edge = Self::effective_web_max_pixel_edge(&updated);
+                for (tid, hdl, (cur_w, cur_h)) in custom_hdls {
+                    let (rw, rh) = if tid == "independent" || tid == "main" {
+                        self.resolve_web_dimensions(&updated)
+                    } else if cur_w >= 320 && cur_h >= 240 {
+                        (cur_w, cur_h)
+                    } else {
+                        self.resolve_web_dimensions(&updated)
+                    };
+                    if let Ok(mut g) = hdl.lock() {
+                        if let Err(e) = g.reconfigure(
+                            rw,
+                            rh,
+                            updated.web_fps,
+                            updated.web_bitrate_mbps,
+                            web_hidpi,
+                            web_edge,
+                        ) {
+                            warn!("Live custom Web capture ({tid}) reconfigure failed: {e:#}");
+                        }
+                    }
+                }
+                self.notify_lifecycle_wakeup();
+            }
         }
 
         if persist {
@@ -1677,21 +1721,9 @@ impl SessionRegistry {
         {
             self.persist_config_patch(|c| c.client_cursor = enabled);
         }
-        let handles: Vec<_> = {
-            let map = self.sessions.lock().unwrap();
-            map.iter()
-                .filter_map(|(k, s)| Some((k.clone(), s.capture.as_ref()?.handle.clone())))
-                .collect()
-        };
-        for (key, hdl) in handles {
-            if let Ok(mut g) = hdl.lock() {
-                if let Err(e) = g.set_show_cursor(!enabled) {
-                    warn!("[{key}] Live set_show_cursor({}) failed: {e:#}", !enabled);
-                }
-            }
-        }
-        // Wake Web viewers mirroring an iPad session so their client-cursor overlay tracks iPad's `show_cursor` immediately.
-        self.wake_all_web_viewers();
+        // Re-sync cursor visibility across iPad + Web captures (preserving composited cursor when
+        // an iPad lacks a cursor channel or when a PiP window is watching the iPad) and wake viewers.
+        self.sync_web_captures_show_cursor();
     }
 
     pub fn is_sidecar_touch(&self) -> bool {
@@ -1860,6 +1892,7 @@ impl SessionRegistry {
         self.persist_config_patch(|c| c.ipad_screen_mode = mode);
         if prev != mode {
             info!("Runtime setting updated: ipad_screen_mode={:?}", mode);
+            self.restart_default_following_ipad_captures();
         }
     }
 

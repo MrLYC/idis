@@ -427,6 +427,14 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
                           <button
                             type="button"
                             class={`${v.can_control ? 'warn' : 'primary'} btn-toggle-control`}
+                            disabled={(!v.can_control && (lowPower || state.host.capabilities?.input_injection === false))}
+                            title={
+                              lowPower
+                                ? '省电模式下禁止授予远程控屏'
+                                : state.host.capabilities?.input_injection === false
+                                  ? '当前主机平台暂不支持远程键鼠输入注入'
+                                  : undefined
+                            }
                             onClick={() => void toggleViewerControl(v.id, !v.can_control)}
                           >
                             {v.can_control ? '收回控屏' : '允许控屏'}
@@ -437,7 +445,7 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
                           class="danger btn-kick-viewer"
                           onClick={() => void kickViewer(v.id)}
                         >
-                          踢出
+                          断开
                         </button>
                       </div>
                     </td>

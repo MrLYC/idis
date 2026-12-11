@@ -25,10 +25,12 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
   const [customW, setCustomW] = useState('640');
   const [customH, setCustomH] = useState('360');
   const [busyId, setBusyId] = useState<number | null>(null);
+  const [creating, setCreating] = useState(false);
   const [msg, setMsg] = useState<{ text: string; kind: '' | 'ok' | 'err' | 'warn' }>({ text: '', kind: '' });
   const activeCount = vds.filter((v) => v.active !== false).length;
 
   const createVd = async () => {
+    if (creating) return;
     let reqW = 0;
     let reqH = 0;
     if (sizeOpt === 'custom') {
@@ -47,21 +49,26 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
       reqW = Number(ws) || 0;
       reqH = Number(hs) || 0;
     }
-    const r = await apiPost('/api/admin/virtual-displays', {
-      name: name.trim() || '隐藏屏',
-      width: reqW,
-      height: reqH,
-    });
-    if (!r.ok) {
-      const err = r.data?.error || '创建虚拟屏失败';
-      setMsg({ text: err, kind: 'err' });
-      showToast(err, 'err');
-      return;
+    setCreating(true);
+    try {
+      const r = await apiPost('/api/admin/virtual-displays', {
+        name: name.trim() || `虚拟屏 ${vds.length + 1}`,
+        width: reqW,
+        height: reqH,
+      });
+      if (!r.ok) {
+        const err = r.data?.error || '创建虚拟屏失败';
+        setMsg({ text: err, kind: 'err' });
+        showToast(err, 'err');
+        return;
+      }
+      setName('');
+      setMsg({ text: '独立虚拟屏已创建并激活。', kind: 'ok' });
+      showToast('已创建并激活独立虚拟屏', 'ok');
+      await onRefresh();
+    } finally {
+      setCreating(false);
     }
-    setName('');
-    setMsg({ text: '独立虚拟屏已创建并激活。', kind: 'ok' });
-    showToast('已创建并激活独立虚拟屏', 'ok');
-    await onRefresh();
   };
 
   const toggleVd = async (vd: VirtualDisplayInfo, nextActive: boolean) => {
@@ -139,6 +146,10 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
       const txt = `已将虚拟屏「${vd.name}」推送给 ${okCount} 位在线网页观众`;
       setMsg({ text: txt, kind: 'ok' });
       showToast(txt, 'ok');
+    } else {
+      const err = `推送虚拟屏「${vd.name}」失败，请刷新确认观众是否在线`;
+      setMsg({ text: err, kind: 'err' });
+      showToast(err, 'err');
     }
     await onRefresh();
   };
@@ -216,8 +227,8 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
               />
             </span>
           )}
-          <button type="button" class="ok" id="btnCreateVd" disabled={!supportsVd} onClick={() => void createVd()}>
-            新建虚拟屏
+          <button type="button" class="ok" id="btnCreateVd" disabled={!supportsVd || creating} onClick={() => void createVd()}>
+            {creating ? '创建中…' : '新建虚拟屏'}
           </button>
         </div>
 

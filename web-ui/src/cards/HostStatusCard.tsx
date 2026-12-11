@@ -7,9 +7,9 @@ import { fmtUptime } from '../utils/format';
 
 interface HostStatusCardProps {
   state: AdminState;
-  showLogout: boolean;
+  showLogout?: boolean;
   onRefresh: () => Promise<void>;
-  onLoggedOut: () => void;
+  onLoggedOut?: () => void;
 }
 
 function daemonManagerLabel(mgr: string): string {
@@ -19,7 +19,7 @@ function daemonManagerLabel(mgr: string): string {
   return mgr || '后台服务';
 }
 
-export function HostStatusCard({ state, showLogout, onRefresh, onLoggedOut }: HostStatusCardProps) {
+export function HostStatusCard({ state, onRefresh }: HostStatusCardProps) {
   const showToast = useToast();
   const h = state.host;
   const s = state.settings;
@@ -27,6 +27,7 @@ export function HostStatusCard({ state, showLogout, onRefresh, onLoggedOut }: Ho
 
   const [sysStatus, setSysStatus] = useState<SystemOpStatus | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [submittingOp, setSubmittingOp] = useState(false);
   const [waitingReconnect, setWaitingReconnect] = useState(false);
   const [localBanner, setLocalBanner] = useState<{ text: string; kind: '' | 'ok' | 'warn' | 'err' }>({
     text: '',
@@ -95,7 +96,7 @@ export function HostStatusCard({ state, showLogout, onRefresh, onLoggedOut }: Ho
               if (elapsed > 30_000) {
                 stopPolling();
                 setWaitingReconnect(false);
-                setLocalBanner({ text: '等待重启超时，请点击「立即刷新」确认服务状态', kind: 'warn' });
+                setLocalBanner({ text: '等待重启超时，请点击顶部「刷新」确认服务状态', kind: 'warn' });
               }
               return;
             }
@@ -178,52 +179,64 @@ export function HostStatusCard({ state, showLogout, onRefresh, onLoggedOut }: Ho
   };
 
   const runSelfUpdate = async () => {
+    if (submittingOp) return;
+    setSubmittingOp(true);
     setLocalBanner({ text: '正在启动升级任务...', kind: 'warn' });
-    const r = await apiPost<{ status?: SystemOpStatus; mock?: boolean }>('/api/admin/system/update', {
-      migrate: true,
-      restart: true,
-      force: false,
-    });
-    if (r.data?.status) {
-      setSysStatus(r.data.status);
+    try {
+      const r = await apiPost<{ status?: SystemOpStatus; mock?: boolean }>('/api/admin/system/update', {
+        migrate: true,
+        restart: true,
+        force: false,
+      });
+      if (r.data?.status) {
+        setSysStatus(r.data.status);
+      }
+      if (!r.ok) {
+        const err = r.data?.error || '启动升级失败';
+        setLocalBanner({ text: err, kind: 'err' });
+        showToast(err, 'err');
+        return;
+      }
+      const st = r.data?.status;
+      if (st?.op_state === 'done') {
+        setLocalBanner({ text: st.message || '升级任务已完成', kind: 'ok' });
+        showToast(st.message || '升级任务已完成', 'ok');
+        await onRefresh();
+        return;
+      }
+      showToast('已开始后台升级，请勿关闭电源', 'info');
+      startStatusPolling(false);
+    } finally {
+      setSubmittingOp(false);
     }
-    if (!r.ok) {
-      const err = r.data?.error || '启动升级失败';
-      setLocalBanner({ text: err, kind: 'err' });
-      showToast(err, 'err');
-      return;
-    }
-    const st = r.data?.status;
-    if (st?.op_state === 'done') {
-      setLocalBanner({ text: st.message || '升级任务已完成', kind: 'ok' });
-      showToast(st.message || '升级任务已完成', 'ok');
-      await onRefresh();
-      return;
-    }
-    showToast('已开始后台升级，请勿关闭电源', 'info');
-    startStatusPolling(false);
   };
 
   const restartDaemon = async () => {
-    setLocalBanner({ text: '正在发送守护进程重启指令...', kind: 'warn' });
-    const r = await apiPost<{ status?: SystemOpStatus; message?: string; mock?: boolean }>(
-      '/api/admin/daemon/restart',
-      { migrate: false },
-    );
-    if (r.data?.status) {
-      setSysStatus(r.data.status);
-    }
-    if (!r.ok) {
-      const err = r.data?.error || '重启守护进程失败';
-      setLocalBanner({ text: err, kind: 'err' });
-      showToast(err, 'err');
-      return;
-    }
-    const msg = r.data?.message || '正在重启后台守护进程，管理页面将在数秒后自动重连...';
-    setLocalBanner({ text: msg, kind: 'warn' });
-    showToast(msg, 'info');
-    if (!r.data?.mock) {
-      startStatusPolling(true);
+    if (submittingOp) return;
+    setSubmittingOp(true);
+    setLocalBanner({ text: '正在发送后台服务重启指令...', kind: 'warn' });
+    try {
+      const r = await apiPost<{ status?: SystemOpStatus; message?: string; mock?: boolean }>(
+        '/api/admin/daemon/restart',
+        { migrate: false },
+      );
+      if (r.data?.status) {
+        setSysStatus(r.data.status);
+      }
+      if (!r.ok) {
+        const err = r.data?.error || '重启后台服务失败';
+        setLocalBanner({ text: err, kind: 'err' });
+        showToast(err, 'err');
+        return;
+      }
+      const msg = r.data?.message || '正在重启后台服务，管理页面将在数秒后自动重连...';
+      setLocalBanner({ text: msg, kind: 'warn' });
+      showToast(msg, 'info');
+      if (!r.data?.mock) {
+        startStatusPolling(true);
+      }
+    } finally {
+      setSubmittingOp(false);
     }
   };
 
@@ -256,11 +269,6 @@ export function HostStatusCard({ state, showLogout, onRefresh, onLoggedOut }: Ho
     showToast('已导出诊断包 JSON', 'ok');
   };
 
-  const adminLogout = async () => {
-    await apiPost('/api/admin/logout', {});
-    onLoggedOut();
-  };
-
   const authSessions = (state.sessions || []).filter((x) => x.authorized).length;
   const onlineViewers = (state.web_viewers || []).length;
   const modeLabel = s.ipad_screen_mode === 'main'
@@ -272,6 +280,7 @@ export function HostStatusCard({ state, showLogout, onRefresh, onLoggedOut }: Ho
 
   const opBusy =
     checkingUpdate ||
+    submittingOp ||
     waitingReconnect ||
     sysStatus?.op_state === 'updating' ||
     sysStatus?.op_state === 'restarting';
@@ -288,16 +297,13 @@ export function HostStatusCard({ state, showLogout, onRefresh, onLoggedOut }: Ho
           <button
             type="button"
             id="btnToggleDebug"
-            class={debugOn ? 'warn' : undefined}
+            class={`switch-btn ${debugOn ? 'warn' : ''}`}
             onClick={() => void toggleDebug()}
           >
-            调试日志: {debugOn ? '开' : '关'}
+            <span class="switch-dot" />
+            调试日志：{debugOn ? '开' : '关'}
           </button>
-          <button type="button" onClick={() => void downloadDebugBundle()}>导出诊断包</button>
-          <button type="button" onClick={() => void onRefresh()}>立即刷新</button>
-          {showLogout && (
-            <button type="button" id="btnAdminLogout" onClick={() => void adminLogout()}>退出登录</button>
-          )}
+          <button type="button" onClick={() => void downloadDebugBundle()}>导出原始诊断 JSON</button>
         </div>
       </h2>
       <div class="grid" id="hostStats">
@@ -313,7 +319,7 @@ export function HostStatusCard({ state, showLogout, onRefresh, onLoggedOut }: Ho
           <div class="val">
             {transports} · {modeLabel}
             <div style={{ color: 'var(--muted)', fontSize: '12px', fontWeight: 400 }}>
-              {s.low_power ? '极简省电模式运行中' : '正常运行'}
+              {s.low_power ? '省电模式运行中' : '正常运行'}
             </div>
           </div>
         </div>
@@ -322,7 +328,7 @@ export function HostStatusCard({ state, showLogout, onRefresh, onLoggedOut }: Ho
           <div class="val">
             iPad {authSessions} 台 · 网页 {onlineViewers} 位
             <div style={{ color: 'var(--muted)', fontSize: '12px', fontWeight: 400 }}>
-              输入控制：{s.allow_input ? '已开启' : '仅显示'}
+              远程控屏：{s.allow_input ? '已开启' : '仅观看'}
             </div>
           </div>
         </div>
@@ -350,19 +356,19 @@ export function HostStatusCard({ state, showLogout, onRefresh, onLoggedOut }: Ho
       >
         <div class="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
           <div class="row" style={{ gap: '6px', flexWrap: 'wrap' }}>
-            <strong style={{ fontSize: '13px' }}>版本升级与守护进程</strong>
+            <strong style={{ fontSize: '13px' }}>版本升级与后台服务</strong>
             {sysStatus && (
               <span class={`badge ${sysStatus.mise_managed ? 'info' : ''}`}>
                 {sysStatus.mise_managed
                   ? `mise 管理${sysStatus.mise_tool ? ` (${sysStatus.mise_tool})` : ''}`
-                  : '独立二进制'}
+                  : '单文件运行'}
               </span>
             )}
             {sysStatus && (
               <span class={`badge ${daemonInstalled ? 'ok' : ''}`}>
                 {daemonInstalled
-                  ? `守护进程已注册 · ${daemonManagerLabel(sysStatus.daemon_manager)}`
-                  : '未注册后台守护进程'}
+                  ? `后台服务已注册 · ${daemonManagerLabel(sysStatus.daemon_manager)}`
+                  : '未注册后台服务'}
               </span>
             )}
             {updateAvail && (

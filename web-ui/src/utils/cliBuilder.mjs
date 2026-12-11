@@ -126,6 +126,7 @@ export function buildCliCommand(d, opts = {}) {
   if (adminCookieTtl !== undefined && (showAll || adminCookieTtl !== 720)) {
     pushFlag('--admin-cookie-ttl-hours', adminCookieTtl);
   }
+  if (s.tls_allow_http || c.tls_allow_http) pushFlag('--tls-allow-http');
   if (c.web_width !== undefined && (showAll || c.web_width !== 1280)) pushFlag('--web-width', c.web_width);
   if (c.web_height !== undefined && (showAll || c.web_height !== 720)) pushFlag('--web-height', c.web_height);
   if (c.web_fps && (showAll || c.web_fps !== 30)) pushFlag('--web-fps', c.web_fps);

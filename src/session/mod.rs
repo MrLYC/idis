@@ -437,6 +437,7 @@ pub struct SessionRegistry {
     trust_ttl_hours: AtomicU64,
     trust_cleanup_mins: AtomicU64,
     admin_cookie_ttl_hours: AtomicU64,
+    tls_allow_http: AtomicBool,
     host_lock_mutex: Mutex<()>,
     lock_apply_mutex: Mutex<()>,
     lock_state_epoch: AtomicU64,
@@ -669,6 +670,17 @@ impl SessionRegistry {
                     .unwrap_or(false)
             };
         let web_require_approval = AtomicBool::new(eff_web_require_approval);
+        let eff_tls_allow_http = if config.no_tls_allow_http || has_cli_flag("--no-tls-allow-http") {
+            false
+        } else if has_cli_flag("--tls-allow-http") || config.tls_allow_http {
+            true
+        } else {
+            loaded_yaml
+                .as_ref()
+                .map(|y| y.tls_allow_http)
+                .unwrap_or(false)
+        };
+        let tls_allow_http = AtomicBool::new(eff_tls_allow_http);
         let eff_p2p = if eff_low_power {
             false
         } else {
@@ -1159,6 +1171,7 @@ impl SessionRegistry {
             trust_ttl_hours: AtomicU64::new(eff_trust_ttl_hours),
             trust_cleanup_mins: AtomicU64::new(eff_trust_cleanup_mins),
             admin_cookie_ttl_hours: AtomicU64::new(eff_admin_cookie_ttl_hours),
+            tls_allow_http,
             host_lock_mutex: Mutex::new(()),
             lock_apply_mutex: Mutex::new(()),
             lock_state_epoch: AtomicU64::new(1),
@@ -1464,6 +1477,18 @@ impl SessionRegistry {
         if prev != clamped {
             info!("Admin login cookie TTL updated: {prev}h -> {clamped}h");
             self.persist_config_patch(|c| c.admin_cookie_ttl_hours = clamped);
+        }
+    }
+
+    pub fn is_tls_allow_http(&self) -> bool {
+        self.tls_allow_http.load(Ordering::Acquire)
+    }
+
+    pub fn set_tls_allow_http(&self, allow: bool) {
+        let prev = self.tls_allow_http.swap(allow, Ordering::AcqRel);
+        if prev != allow {
+            info!("TLS Admin plain-HTTP fallback updated: {prev} -> {allow}");
+            self.persist_config_patch(|c| c.tls_allow_http = allow);
         }
     }
 

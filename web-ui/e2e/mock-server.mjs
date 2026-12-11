@@ -131,6 +131,7 @@ export function createInitialMockState() {
       trust_ttl_hours: 72,
       trust_cleanup_mins: 120,
       admin_cookie_ttl_hours: 720,
+      tls_allow_http: false,
       ffmpeg_path: '',
       screenshot_dir: '/mock/screenshots',
       wifi_enabled: true,
@@ -329,6 +330,7 @@ export function createInitialMockState() {
       trust_ttl_hours: 72,
       trust_cleanup_mins: 120,
       admin_cookie_ttl_hours: 720,
+      tls_allow_http: false,
     },
     logs: [
       { ts: nowSec - 5, level: 'INFO', target: 'idis::web', message: 'Mock server ready' },
@@ -665,6 +667,10 @@ export async function startMockAdminServer() {
           return sendJson(res, 400, { error: '管理员登录 Cookie 有效期需在 1 ~ 8760 小时之间' });
         }
         state.settings.admin_cookie_ttl_hours = h;
+      }
+      if ('tls_allow_http' in body) {
+        state.settings.tls_allow_http = !!body.tls_allow_http;
+        state.cli_config.tls_allow_http = !!body.tls_allow_http;
       }
       if ('ipad_screen_mode' in body && body.ipad_screen_mode !== 'extend' && body.ipad_screen_mode !== 'main') {
         return sendJson(res, 400, { error: 'invalid json' });

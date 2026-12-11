@@ -302,7 +302,7 @@ pub fn resolve_tls_runtime(opts: &TlsOptions) -> Result<Option<TlsRuntime>> {
 /// Result of accepting a TCP connection on an HTTP or HTTPS listener.
 pub(super) enum AcceptOutcome {
     Ready(WebStream),
-    /// Plain HTTP bytes arrived on a TLS-enabled listener; caller should return a 301 redirect to `https://`.
+    /// Plain HTTP bytes arrived on a TLS-enabled listener; caller handles smart HTTPS redirect or dual-mode HTTP fallback.
     PlainHttpOnHttpsPort(TcpStream),
 }
 
@@ -504,6 +504,10 @@ impl WebStream {
             WebStream::Plain(tcp) => tcp.set_write_timeout(dur),
             WebStream::Tls(t) => t.tcp.set_write_timeout(dur),
         }
+    }
+
+    pub(super) fn is_tls(&self) -> bool {
+        matches!(self, WebStream::Tls(_))
     }
 
     pub(super) fn raw_tcp(&self) -> &TcpStream {

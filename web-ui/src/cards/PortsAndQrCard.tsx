@@ -17,25 +17,37 @@ interface PortsAndQrCardProps {
 function QrImage({ text, preRenderedSvg, alt }: { text: string; preRenderedSvg?: string | null; alt: string }) {
   const [fetchedSvg, setFetchedSvg] = useState<string>('');
   const [fetchedFor, setFetchedFor] = useState<string>('');
+  const [failed, setFailed] = useState(false);
+  const [retryGen, setRetryGen] = useState(0);
 
   useEffect(() => {
     if (!text || preRenderedSvg) return;
     if (fetchedFor === text && fetchedSvg) return;
     let cancelled = false;
+    setFailed(false);
     void apiPost<{ svg?: string }>('/api/admin/qr', { text }).then((r) => {
-      if (!cancelled && r.ok && r.data?.svg) {
+      if (cancelled) return;
+      if (r.ok && r.data?.svg) {
         setFetchedSvg(r.data.svg);
         setFetchedFor(text);
+        setFailed(false);
+      } else {
+        setFailed(true);
       }
     });
     return () => { cancelled = true; };
-  }, [text, preRenderedSvg, fetchedFor, fetchedSvg]);
+  }, [text, preRenderedSvg, fetchedFor, fetchedSvg, retryGen]);
 
   const svg = preRenderedSvg || (fetchedFor === text ? fetchedSvg : '');
   if (!svg) {
     return (
-      <div style={{ fontSize: '11px', color: 'var(--muted)', textAlign: 'center' }}>
-        生成二维码中...
+      <div style={{ fontSize: '11px', color: 'var(--muted)', textAlign: 'center', display: 'flex', flexDirection: 'column', gap: '6px', alignItems: 'center' }}>
+        <span>{failed ? '二维码生成失败' : '生成二维码中…'}</span>
+        {failed && (
+          <button type="button" style={{ fontSize: '11px', padding: '2px 8px' }} onClick={() => setRetryGen((g) => g + 1)}>
+            重试
+          </button>
+        )}
       </div>
     );
   }
@@ -421,18 +433,9 @@ export function PortsAndQrCard({ state, onRefresh }: PortsAndQrCardProps) {
               <div class="qr-box empty">
                 <span>
                   {hasPublicWebToken
-                    ? (<>对外观看已暂停<br />原口令已保留</>)
-                    : (<>未开启浏览器观看<br />一键生成扫码链接</>)}
+                    ? (<>对外观看已暂停<br />点击左侧「恢复观看」恢复</>)
+                    : (<>未开启浏览器观看<br />点击左侧「开启观看」生成扫码链接</>)}
                 </span>
-                <button
-                  type="button"
-                  id="btnQuickGenWebQr"
-                  class="ok"
-                  style={{ fontSize: '12px', padding: '5px 10px' }}
-                  onClick={onQuickWebAction}
-                >
-                  {hasPublicWebToken ? '一键恢复' : '一键开启'}
-                </button>
               </div>
             )}
           </div>
@@ -529,16 +532,7 @@ export function PortsAndQrCard({ state, onRefresh }: PortsAndQrCardProps) {
               </div>
             ) : (
               <div class="qr-box empty">
-                <span>当前仅 USB 直连<br />按需开启无线连接</span>
-                <button
-                  type="button"
-                  id="btnQuickEnableWifiQr"
-                  class="ok"
-                  style={{ fontSize: '12px', padding: '5px 10px' }}
-                  onClick={() => void toggleWifi(true)}
-                >
-                  开启 Wi-Fi
-                </button>
+                <span>当前仅 USB 直连<br />点击左侧「开启 Wi-Fi」启用无线连接</span>
               </div>
             )}
           </div>

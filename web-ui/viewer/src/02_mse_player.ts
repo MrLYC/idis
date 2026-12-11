@@ -24,9 +24,11 @@ function setStreamStatus(text, cls) {
   if (cls === 'ok' && text === '实时画面中') {
     setStageOverlay(false);
   } else {
-    const needBtn = cls === 'err' || text.includes('断开') || text.includes('已满');
+    const needBtn = cls === 'err' || manualReconnectRequired || text.includes('断开') || text.includes('已满') || text.includes('重连');
     const sub = text.includes('锁屏')
-      ? '解锁主机后将自动恢复画面，无需刷新页面'
+      ? ((manualReconnectRequired || text.includes('断开'))
+        ? '当前策略为锁屏自动断开，主机解锁后请点击下方按钮重新连接'
+        : '解锁主机后将自动恢复画面，无需刷新页面')
       : (text.includes('连接') ? '支持鼠标滚轮 / 双指缩放与拖拽浏览（只读模式）' : '');
     setStageOverlay(true, text, sub, needBtn);
   }

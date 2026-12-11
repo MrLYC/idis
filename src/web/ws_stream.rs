@@ -466,6 +466,17 @@ pub(super) fn handle_ws_stream(
                                                 .unwrap_or(false);
                                             reader_registry.set_web_viewer_pip(viewer_id, active);
                                         }
+                                        Some("viewer_cursor_mode") => {
+                                            let prefer_client = val
+                                                .get("mode")
+                                                .and_then(|v| v.as_str())
+                                                .is_some_and(|m| m.eq_ignore_ascii_case("client"));
+                                            reader_registry
+                                                .set_web_viewer_prefer_client_cursor(
+                                                    viewer_id,
+                                                    prefer_client,
+                                                );
+                                        }
                                         Some("list_screens") if reader_is_admin => {
                                             let msg = serde_json::json!({
                                                 "type": "screens_list",

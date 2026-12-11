@@ -413,7 +413,7 @@ async function main() {
       srv.requests.length = 0;
       await page.locator('#btnPauseWebShare').click();
       await page.locator('#viewerConnCard button:has-text("确认暂停观看？")').click();
-      await page.waitForSelector('#btnQuickGenWebQr');
+      await page.waitForSelector('#btnEnableWebShare');
       assert.ok(
         srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.pause_web_viewers === true),
         'pausing web share must POST { pause_web_viewers: true } preserving token & baseline'
@@ -421,7 +421,7 @@ async function main() {
       assert.equal(await page.locator('#viewerQrSlot img').count(), 0, 'paused web share must hide QR image');
 
       srv.requests.length = 0;
-      await page.locator('#btnQuickGenWebQr').click();
+      await page.locator('#btnEnableWebShare').click();
       await page.waitForSelector('#viewerQrSlot img');
       assert.ok(
         srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.auto_open_web_viewers === true && !('rotate_view_token' in r.body)),
@@ -432,7 +432,7 @@ async function main() {
       srv.requests.length = 0;
       await page.locator('#btnClearWebToken').click();
       await page.locator('#viewerConnCard button:has-text("确认清空口令？")').click();
-      await page.waitForSelector('#btnQuickGenWebQr');
+      await page.waitForSelector('#btnEnableWebShare');
       assert.ok(
         srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.disable_view_token === true),
         'clearing view token must POST { disable_view_token: true }'
@@ -440,7 +440,7 @@ async function main() {
       assert.equal(await page.locator('#viewerQrSlot img').count(), 0, 'cleared view token must hide QR');
 
       srv.requests.length = 0;
-      await page.locator('#btnQuickGenWebQr').click();
+      await page.locator('#btnEnableWebShare').click();
       await page.waitForSelector('#viewerQrSlot img');
       assert.ok(
         srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.rotate_view_token === true),
@@ -792,16 +792,30 @@ async function main() {
       'browser_player scope item must be highlighted as 根因嫌疑'
     );
 
-    // Verify #hdrTlsBadge renders dynamically when Tailscale HTTPS is active
+    // Verify #hdrTlsBadge & #toggleTlsAllowHttpBtn render dynamically when Tailscale HTTPS is active
     srv.state.connection.tls_enabled = true;
     srv.state.connection.tls_mode = 'tailscale';
     srv.state.connection.tls_dns_name = 'demo-host.tail1234.ts.net';
+    srv.state.settings.tls_allow_http = false;
     await page.locator('#slimStatusBar button:has-text("刷新")').click();
     await page.locator('#hdrTlsBadge').waitFor({ state: 'visible', timeout: 3000 });
     assert.equal(await page.locator('#hdrTlsBadge').innerText(), 'HTTPS · Tailscale');
+    await page.locator('#toggleTlsAllowHttpBtn').waitFor({ state: 'visible', timeout: 3000 });
+    assert.equal(await page.locator('#tlsAllowHttpBadge').innerText(), '仅 HTTPS');
+    srv.requests.length = 0;
+    await page.locator('#toggleTlsAllowHttpBtn').click();
+    await page.waitForFunction(
+      () => document.querySelector('#tlsAllowHttpBadge')?.textContent?.trim() === '已允许',
+      { timeout: 3000 }
+    );
+    assert.ok(
+      srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.tls_allow_http === true),
+      'clicking #toggleTlsAllowHttpBtn must POST tls_allow_http: true'
+    );
     srv.state.connection.tls_enabled = false;
     srv.state.connection.tls_mode = 'none';
     srv.state.connection.tls_dns_name = null;
+    srv.state.settings.tls_allow_http = false;
 
     // Clear crash marker via UI button -> verify button disappears after re-analysis
     await page.locator('#btnClearCrashRecord').click();

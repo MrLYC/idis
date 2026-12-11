@@ -317,6 +317,7 @@ function toggleControlHotkeyPopover() {
   const pop = document.getElementById('controlHotkeyPopover');
   if (!pop) return;
   const opening = pop.classList.contains('hidden');
+  if (opening) closeClipboardDock();
   pop.classList.toggle('hidden', !opening);
   controlHotkeyRecording = false;
   updateControlHotkeyPopoverUi();
@@ -375,7 +376,12 @@ function wakeFsHud(evOrForce) {
     } else if (evOrForce && evOrForce.touches && evOrForce.touches[0] && typeof evOrForce.touches[0].clientY === 'number') {
       cy = evOrForce.touches[0].clientY;
     }
-    if (cy === null || cy > 44) return;
+    const hudAtBottom = !!(fsHudCustomPos && fsHudCustomPos.ry > 0.6) || hud.classList.contains('hud-bottom');
+    if (hudAtBottom) {
+      if (cy === null || cy < window.innerHeight - 24) return;
+    } else if (cy === null || cy > 20) {
+      return;
+    }
   }
   hud.classList.remove('idle');
   if (fsHudTimer) clearTimeout(fsHudTimer);
@@ -389,16 +395,17 @@ function wakeFsHud(evOrForce) {
 
 function updateFullscreenButton() {
   const fs = isPageFullscreen();
-  const escExitsLocally = !isRemoteControlActive();
-  const exitLabel = escExitsLocally ? '退出全屏 (Esc)' : '退出全屏';
+  const inCtrl = isRemoteControlActive();
+  const exitLabel = inCtrl ? '退出全屏' : '退出全屏 (Esc)';
+  const enterLabel = inCtrl ? '网页全屏' : '网页全屏 (F)';
   const btn = document.getElementById('btnFullscreen');
   if (btn) {
-    btn.textContent = fs ? exitLabel : '网页全屏 (F)';
+    btn.textContent = fs ? exitLabel : enterLabel;
     btn.setAttribute('aria-pressed', fs ? 'true' : 'false');
   }
   const fsBtn = document.getElementById('fsBtnFullscreen');
   if (fsBtn) {
-    fsBtn.textContent = fs ? exitLabel : '网页全屏 (F)';
+    fsBtn.textContent = fs ? exitLabel : enterLabel;
     fsBtn.setAttribute('aria-pressed', fs ? 'true' : 'false');
   }
 }
@@ -411,6 +418,7 @@ function toggleClipboardDock() {
   const dock = document.getElementById('clipboardDock');
   if (!dock) return;
   const opening = dock.classList.contains('hidden');
+  if (opening) closeControlHotkeyPopover();
   dock.classList.toggle('hidden', !opening);
   if (opening) {
     const area = document.getElementById('clipboardTextArea');
@@ -438,11 +446,22 @@ async function pushHostClipboard() {
   }
   const area = document.getElementById('clipboardTextArea') as HTMLTextAreaElement | null;
   let text = area ? area.value : '';
-  if (!text && navigator.clipboard && typeof navigator.clipboard.readText === 'function' && window.isSecureContext) {
-    try {
-      text = await navigator.clipboard.readText();
-      if (area && text) area.value = text;
-    } catch (_) {}
+  if (!text) {
+    if (navigator.clipboard && typeof navigator.clipboard.readText === 'function' && window.isSecureContext) {
+      try {
+        text = await navigator.clipboard.readText();
+        if (area && text) area.value = text;
+      } catch (_) {}
+    } else {
+      showToast('当前为 HTTP 连接，浏览器禁止自动读取剪贴板，请先在上方输入框粘贴后再点写入', 'warn');
+      if (area) area.focus();
+      return;
+    }
+  }
+  if (!text) {
+    showToast('剪贴板内容为空，请先在上方输入框粘贴文本后再写入主机', 'warn');
+    if (area) area.focus();
+    return;
   }
   if (new TextEncoder().encode(text).length > 64 * 1024) {
     showToast('剪贴板文本超出 64 KiB 上限', 'warn');
@@ -455,21 +474,25 @@ function copyClipboardBoxToLocal() {
   const area = document.getElementById('clipboardTextArea') as HTMLTextAreaElement | null;
   if (!area) return;
   const text = area.value || '';
-  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function' && window.isSecureContext) {
-    navigator.clipboard.writeText(text)
-      .then(() => showToast('已复制到本机剪贴板', 'ok'))
-      .catch(() => {
-        area.select();
-        try { document.execCommand('copy'); showToast('已复制到本机剪贴板', 'ok'); } catch (_) {}
-      });
-  } else {
+  if (!text) {
+    showToast('文本框为空，请先点「读取主机」获取剪贴板内容', 'info');
+    return;
+  }
+  const fallbackCopy = () => {
     area.select();
     try {
-      document.execCommand('copy');
-      showToast('已复制到本机剪贴板', 'ok');
+      const ok = document.execCommand('copy');
+      showToast(ok ? '已复制到本机剪贴板' : '浏览器阻止自动复制，请按 Ctrl/Cmd+C 手动复制', ok ? 'ok' : 'warn');
     } catch (_) {
       showToast('请长按或按 Ctrl/Cmd+C 手动复制', 'info');
     }
+  };
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function' && window.isSecureContext) {
+    navigator.clipboard.writeText(text)
+      .then(() => showToast('已复制到本机剪贴板', 'ok'))
+      .catch(fallbackCopy);
+  } else {
+    fallbackCopy();
   }
 }
 

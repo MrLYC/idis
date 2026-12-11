@@ -231,11 +231,16 @@ impl X11Handle {
             && ry >= rect.y
             && ry < rect.y + rect.height as i32;
         if inside {
-            let lx = ((rx - rect.x) as f64 * out_w as f64 / rect.width.max(1) as f64) as u32;
-            let ly = ((ry - rect.y) as f64 * out_h as f64 / rect.height.max(1) as f64) as u32;
+            let vp = compute_letterbox_viewport(rect.width, rect.height, out_w, out_h);
+            let lx = vp.pad_x
+                + ((rx - rect.x) as f64 * vp.content_w.max(1) as f64 / rect.width.max(1) as f64)
+                    .round() as u32;
+            let ly = vp.pad_y
+                + ((ry - rect.y) as f64 * vp.content_h.max(1) as f64 / rect.height.max(1) as f64)
+                    .round() as u32;
             Some(CursorState {
-                x: lx,
-                y: ly,
+                x: lx.min(out_w.saturating_sub(1)),
+                y: ly.min(out_h.saturating_sub(1)),
                 visible: true,
             })
         } else {

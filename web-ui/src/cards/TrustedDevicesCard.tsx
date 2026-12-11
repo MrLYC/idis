@@ -433,15 +433,15 @@ export function TrustedDevicesCard({ state, syncGen = 0, onRefresh }: TrustedDev
                             title="开启后该授信网页设备连接即自动获得主控，并可在观看页面开关控制权"
                             onClick={() => void toggleAutoCtrl(t.fingerprint, !isAutoCtrl)}
                           >
-                            {isAutoCtrl ? '固定主控: 开' : '设为固定主控'}
+                            {isAutoCtrl ? '取消固定主控' : '设为固定主控'}
                           </button>
                         )}
                         {prefTxt && (
                           <button type="button" onClick={() => void clearPrefs(t.fingerprint)}>清除偏好</button>
                         )}
                         <ConfirmButton
-                          label="撤销"
-                          confirmLabel="确认撤销？"
+                          label="移除信任"
+                          confirmLabel="确认移除信任？"
                           onConfirm={() => revokeTrusted(t.fingerprint)}
                         />
                       </div>

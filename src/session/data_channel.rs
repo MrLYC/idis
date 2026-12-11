@@ -2258,16 +2258,25 @@ impl SessionRegistry {
                 self.set_low_power(next);
             }
             GestureAction::CyclePreset => {
-                let (active, presets) = self.list_presets();
-                if let Some(next_name) = if presets.is_empty() {
+                let (active, custom_presets) = self.list_presets();
+                let mut merged: Vec<String> = crate::user_config::ConfigPreset::builtin_presets()
+                    .into_iter()
+                    .map(|p| p.name)
+                    .collect();
+                for p in custom_presets {
+                    if !merged.iter().any(|n| n == &p.name) {
+                        merged.push(p.name);
+                    }
+                }
+                if let Some(next_name) = if merged.is_empty() {
                     None
                 } else {
                     let next_idx = active
                         .as_deref()
-                        .and_then(|cur| presets.iter().position(|p| p.name == cur))
-                        .map(|i| (i + 1) % presets.len())
+                        .and_then(|cur| merged.iter().position(|n| n == cur))
+                        .map(|i| (i + 1) % merged.len())
                         .unwrap_or(0);
-                    Some(presets[next_idx].name.clone())
+                    Some(merged[next_idx].clone())
                 } {
                     if let Err(e) = self.apply_preset(&next_name) {
                         warn!("[{key}] Gesture CyclePreset({next_name}) failed: {e:#}");

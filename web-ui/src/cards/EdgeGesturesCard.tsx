@@ -50,12 +50,20 @@ const SLOTS: { key: SlotKey; edge: 'left' | 'right'; label: string }[] = [
   { key: 'right_bottom_swipe_left', edge: 'right', label: '右下' },
 ];
 
-const QUICK_HOTKEYS = [
+const QUICK_HOTKEYS_MAC = [
   { keys: 'ctrl+left', label: '左桌面' },
   { keys: 'ctrl+right', label: '右桌面' },
   { keys: 'ctrl+up', label: '调度中心' },
   { keys: 'cmd+tab', label: '切应用' },
   { keys: 'cmd+space', label: '聚焦搜索' },
+];
+
+const QUICK_HOTKEYS_NON_MAC = [
+  { keys: 'alt+tab', label: '切应用' },
+  { keys: 'ctrl+alt+left', label: '左桌面' },
+  { keys: 'ctrl+alt+right', label: '右桌面' },
+  { keys: 'ctrl+c', label: '复制' },
+  { keys: 'ctrl+v', label: '粘贴' },
 ];
 
 function sanitizeSlotAction(cfg: GestureSlotConfig | undefined): GestureSlotConfig {
@@ -186,26 +194,28 @@ export function EdgeGesturesCard({ state, syncGen = 0, onRefresh }: EdgeGestures
   };
 
   const toggleEnabledInstant = async (nextEnabled: boolean) => {
-    const nextCfg: GesturesConfig = { ...draft, enabled: nextEnabled };
+    const prevEnabled = draft.enabled;
     patchDraft({ enabled: nextEnabled });
     const r = await apiPost('/api/admin/settings', {
       gestures: {
-        ...nextCfg,
-        left_top_swipe_right: sanitizeSlotAction(nextCfg.left_top_swipe_right),
-        left_bottom_swipe_right: sanitizeSlotAction(nextCfg.left_bottom_swipe_right),
-        right_top_swipe_left: sanitizeSlotAction(nextCfg.right_top_swipe_left),
-        right_bottom_swipe_left: sanitizeSlotAction(nextCfg.right_bottom_swipe_left),
+        ...serverGestures,
+        enabled: nextEnabled,
+        left_top_swipe_right: sanitizeSlotAction(serverGestures.left_top_swipe_right),
+        left_bottom_swipe_right: sanitizeSlotAction(serverGestures.left_bottom_swipe_right),
+        right_top_swipe_left: sanitizeSlotAction(serverGestures.right_top_swipe_left),
+        right_bottom_swipe_left: sanitizeSlotAction(serverGestures.right_bottom_swipe_left),
       },
     });
     if (!r.ok) {
-      patchDraft({ enabled: serverGestures.enabled });
+      patchDraft({ enabled: prevEnabled });
       showToast(r.data?.error || '切换边缘手势开关失败', 'err');
       return;
     }
-    markSaved(nextCfg);
     showToast(nextEnabled ? '已开启 iPad 边缘手势' : '已关闭 iPad 边缘手势', 'ok');
     await onRefresh();
   };
+
+  const quickHotkeys = state.host.os === 'macos' ? QUICK_HOTKEYS_MAC : QUICK_HOTKEYS_NON_MAC;
 
   const lastG = state.settings.last_gesture;
   const edgeZoneSel = EDGE_ZONE_PRESETS.some((p) => p.value === draft.edge_zone_pct) ? draft.edge_zone_pct : -1;
@@ -263,7 +273,7 @@ export function EdgeGesturesCard({ state, syncGen = 0, onRefresh }: EdgeGestures
         </div>
 
         <div class="sku-row">
-          <div class="sku-label">快捷键鼠标</div>
+          <div class="sku-label">触发快捷键前光标</div>
           <div class="sku-body">
             <SkuChips
               id="gestureMoveCursorChips"
@@ -312,15 +322,15 @@ export function EdgeGesturesCard({ state, syncGen = 0, onRefresh }: EdgeGestures
                     <option value="none">无动作</option>
                     <option value="toggle_pause">暂停或恢复投屏</option>
                     <option value="disconnect">彻底断开投屏</option>
-                    <option value="toggle_input">开关远程触控</option>
-                    <option value="toggle_low_power">开关低电量模式</option>
+                    <option value="toggle_input">开关远程控屏</option>
+                    <option value="toggle_low_power">开关省电模式</option>
                     <option value="cycle_preset">循环切换预设</option>
                     <option value="apply_preset">应用指定预设</option>
-                    <option value="request_keyframe">刷新清晰关键帧</option>
+                    <option value="request_keyframe">立即刷新画面</option>
                     <option value="screenshot">截屏并保存</option>
                     <option value="toggle_auto_screenshot">开关持续截屏</option>
                     <option value="lock_host">锁定电脑屏幕</option>
-                    <option value="close_web_sharing">关闭网页分享</option>
+                    <option value="close_web_sharing">暂停网页观看</option>
                     <option value="hotkey">触发自定义快捷键</option>
                     <option value="right_click">模拟鼠标右键</option>
                     <option value="scroll">垂直滚轮滚动</option>
@@ -337,7 +347,7 @@ export function EdgeGesturesCard({ state, syncGen = 0, onRefresh }: EdgeGestures
                         />
                       </div>
                       <div class="gesture-extra">
-                        {QUICK_HOTKEYS.map((hk) => {
+                        {quickHotkeys.map((hk) => {
                           const sel = (cfg.keys || '').trim().toLowerCase() === hk.keys;
                           return (
                             <button
@@ -459,13 +469,16 @@ export function EdgeGesturesCard({ state, syncGen = 0, onRefresh }: EdgeGestures
                   })()}
                   {cfg.kind === 'toggle_auto_screenshot' && (
                     <div class="gesture-extra" style={{ alignItems: 'center', gap: '6px', marginTop: '2px' }}>
-                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px', cursor: 'pointer', color: 'var(--text)' }}>
+                      <label
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px', cursor: 'pointer', color: 'var(--text)' }}
+                        title="勾选后直接截取当前 iPad 屏幕；取消则使用「持续截屏」卡片中配置的目标屏幕"
+                      >
                         <input
                           type="checkbox"
                           checked={cfg.use_ipad_screen !== false}
                           onChange={(e) => updateSlot(slot.key, { use_ipad_screen: (e.currentTarget as HTMLInputElement).checked })}
                         />
-                        <span>选择当前 iPad 屏幕（取消则使用持续截屏配置目标）</span>
+                        <span>截取当前 iPad 屏</span>
                       </label>
                     </div>
                   )}

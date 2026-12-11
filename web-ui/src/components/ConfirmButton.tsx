@@ -5,6 +5,7 @@ interface ConfirmButtonProps {
   id?: string;
   label: string;
   confirmLabel: string;
+  busyLabel?: string;
   className?: string;
   disabled?: boolean;
   title?: string;
@@ -17,6 +18,7 @@ export function ConfirmButton({
   id,
   label,
   confirmLabel,
+  busyLabel = '处理中…',
   className = 'danger',
   disabled = false,
   title,
@@ -71,7 +73,7 @@ export function ConfirmButton({
       data-armed={armed ? '1' : undefined}
       onClick={() => void handleClick()}
     >
-      {armed ? confirmLabel : label}
+      {busy ? busyLabel : armed ? confirmLabel : label}
     </button>
   );
 }

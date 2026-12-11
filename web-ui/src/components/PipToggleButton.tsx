@@ -51,7 +51,7 @@ export function PipToggleButton({
     );
   }
 
-  const label = busy ? '取消启动…' : active ? '关闭画中画' : ready ? '弹出画中画' : '画中画';
+  const label = busy ? '取消画中画' : active ? '关闭画中画' : ready ? '弹出画中画' : '画中画';
   const tip = busy
     ? '画中画正在连接首帧，点击可立即取消'
     : active

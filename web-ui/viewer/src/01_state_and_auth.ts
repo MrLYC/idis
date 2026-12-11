@@ -270,6 +270,12 @@ function renderView() {
       if (fp) fp.textContent = authStatus.viewer_fingerprint || '-';
       if (!viewerApprovalInFlight && !viewerApprovalDenied) {
         requestViewerApproval(false);
+      } else if (viewerApprovalDenied && !viewerApprovalInFlight) {
+        const msg = document.getElementById('viewApprovalMsg');
+        if (msg) {
+          msg.className = 'msg warn';
+          msg.textContent = '访问权限已被管理员取消或拒绝，请点击下方「重新申请审批」。';
+        }
       }
       return;
     }
@@ -301,19 +307,37 @@ function renderView() {
     }
   }
 }
+let viewerLoginInFlight = false;
 async function viewerLogin() {
+  if (viewerLoginInFlight) return;
+  viewerLoginInFlight = true;
   manualReconnectRequired = false;
   const passEl = document.getElementById('viewPassInput') as HTMLInputElement;
+  const submitBtn = document.getElementById('btnViewerLoginSubmit') as HTMLButtonElement | null;
   const token = passEl.value;
   const msg = document.getElementById('viewLoginMsg');
-  const r = await api('/api/view/login', { method: 'POST', body: JSON.stringify({ token }) });
-  if (r.ok) {
-    passEl.value = '';
-    msg.textContent = '';
-    await checkAuth();
-  } else {
-    msg.className = 'msg err';
-    msg.textContent = r.data.error || '口令验证失败';
+  if (passEl) passEl.disabled = true;
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = '验证中…';
+  }
+  try {
+    const r = await api('/api/view/login', { method: 'POST', body: JSON.stringify({ token }) });
+    if (r.ok) {
+      passEl.value = '';
+      msg.textContent = '';
+      await checkAuth();
+    } else {
+      msg.className = 'msg err';
+      msg.textContent = r.data.error || '口令验证失败';
+    }
+  } finally {
+    viewerLoginInFlight = false;
+    if (passEl) passEl.disabled = false;
+    if (submitBtn) {
+      submitBtn.disabled = false;
+      submitBtn.textContent = '进入观看';
+    }
   }
 }
 
@@ -488,14 +512,17 @@ function renderViewerScreenSelects() {
   }
   const hasCur = !cur || groups.some((g) => g.options.some((o) => o.value === cur));
 
+  const nextSig = groups.map((g) => `${g.label}:${g.options.map((o) => `${o.value}=${o.label}`).join(',')}`).join('|');
   for (const id of ['viewerScreenSelect', 'fsViewerScreenSelect']) {
     const sel = document.getElementById(id) as HTMLSelectElement | null;
     if (!sel) continue;
     sel.classList.toggle('hidden', !show);
     if (!show) continue;
-    if (typeof document !== 'undefined' && document.activeElement === sel && sel.childNodes && sel.childNodes.length > 0) {
+    if (sel.dataset.optSig === nextSig && sel.childNodes && sel.childNodes.length > 0) {
+      sel.value = cur;
       continue;
     }
+    sel.dataset.optSig = nextSig;
     sel.textContent = '';
     for (const grp of groups) {
       const og = document.createElement('optgroup');
@@ -534,6 +561,7 @@ function updateViewerModeButton() {
 function onViewerScreenSelectChange(sel: HTMLSelectElement) {
   if (!sel || !canSwitchViewerScreen()) return;
   const nextScreen = String(sel.value || '').trim();
+  try { sel.blur(); } catch (_) {}
   if (nextScreen === (currentTargetScreen || '')) return;
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     showToast('当前未连接到主机，无法切换画面', 'warn');

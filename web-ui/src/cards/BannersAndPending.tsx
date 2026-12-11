@@ -19,8 +19,9 @@ export function BannersAndPending({ state, onRefresh, onOpenConfigCard }: Banner
   const needScreenRec =
     (!!caps.screen_recording_permission_required && !caps.screen_recording_granted) ||
     (lastCapErr?.code === 'screen_recording_denied');
+  const hasActiveWebController = (state.web_viewers || []).some((v) => v.can_control);
   const needAccessibility =
-    !!state.settings.allow_input &&
+    (!!state.settings.allow_input || hasActiveWebController) &&
     !!caps.accessibility_permission_required &&
     !caps.accessibility_granted;
   const showCapErr = !!lastCapErr && lastCapErr.code !== 'screen_recording_denied';

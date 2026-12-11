@@ -102,6 +102,8 @@ fn base_config() -> AppConfig {
         tls_cert: None,
         tls_key: None,
         tls_tailscale: false,
+        tls_allow_http: false,
+        no_tls_allow_http: false,
         web_width: 1280,
         web_height: 720,
         web_fps: 30,

@@ -70,7 +70,7 @@ async function toggleVideoPip() {
       if (exitErr || isVideoPipActive()) {
         reportViewerFault('pip_close_failed', { reason: (exitErr || 'pip_still_active').slice(0, 100) });
       }
-      updateVideoPipButtons(false);
+      updateVideoPipButtons(isVideoPipActive());
       syncViewerVisibilityState();
       return;
     }
@@ -292,26 +292,36 @@ document.addEventListener('keydown', (e) => {
     setControlToggleHotkey(nextHk, `切控快捷键已更新为 ${formatControlHotkey(nextHk)}`);
     return;
   }
-  if (tag === 'input' || tag === 'textarea' || tag === 'select') {
-    if (e.key === 'Escape' && tgt && tgt.id === 'mobileKbdInput' && isPageFullscreen() && !isRemoteControlActive()) {
+  if (e.key === 'Escape') {
+    const pop = document.getElementById('controlHotkeyPopover');
+    if (pop && !pop.classList.contains('hidden')) {
       e.preventDefault();
-      closeMobileKeyboard();
-      exitPageFullscreen();
+      closeControlHotkeyPopover();
+      return;
     }
-    return;
   }
   if ((remoteControlGranted || canSelfToggleControl) && matchesControlToggleHotkey(e)) {
     e.preventDefault();
     e.stopPropagation();
     const wasActive = isRemoteControlActive();
     toggleRemoteControlActive();
-    const label = formatControlHotkey(controlToggleHotkey);
-    showToast(
-      wasActive
-        ? `已切回缩放浏览模式（按 ${label} 切回远程控屏）`
-        : `正在切换至远程控屏模式（按 ${label} 切回缩放浏览）`,
-      'info'
-    );
+    if (!canSelfToggleControl) {
+      const label = formatControlHotkey(controlToggleHotkey);
+      showToast(
+        wasActive
+          ? `已切回缩放浏览模式（按 ${label} 切回远程控屏）`
+          : `已切换至远程控屏模式（按 ${label} 切回缩放浏览）`,
+        'info'
+      );
+    }
+    return;
+  }
+  if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+    if (e.key === 'Escape' && tgt && tgt.id === 'mobileKbdInput' && isPageFullscreen() && !isRemoteControlActive()) {
+      e.preventDefault();
+      closeMobileKeyboard();
+      exitPageFullscreen();
+    }
     return;
   }
   if (isRemoteControlActive()) {
@@ -453,13 +463,12 @@ window.addEventListener('pagehide', () => {
   if (pendingHashToken) {
     const tok = pendingHashToken;
     pendingHashToken = null;
-    try {
-      await api('/api/view/login', {
-        method: 'POST',
-        body: JSON.stringify({ token: tok }),
-      });
-    } catch (e) {
-      hashLoginError = e?.message || '分享链接中的观看口令无效或已过期，请重新扫码或输入口令';
+    const r = await api('/api/view/login', {
+      method: 'POST',
+      body: JSON.stringify({ token: tok }),
+    });
+    if (!r.ok) {
+      hashLoginError = r.data?.error || '分享链接中的观看口令无效或已过期，请重新扫码或输入口令';
     }
   }
   await checkAuth();

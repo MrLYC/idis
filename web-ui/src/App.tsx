@@ -362,7 +362,7 @@ function AdminAppInner() {
                 </button>
                 {auth.admin_auth_required && (
                   <button type="button" style={{ padding: '4px 9px', fontSize: '12px' }} onClick={() => void quickLogout()}>
-                    退出
+                    退出登录
                   </button>
                 )}
               </div>

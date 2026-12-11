@@ -1,3 +1,4 @@
+import { useState } from 'preact/hooks';
 import { apiPost } from '../api';
 import { ConfirmButton } from '../components/ConfirmButton';
 import { SkuChips } from '../components/SkuChips';
@@ -36,6 +37,7 @@ const POLLING_PRESETS = [
 
 export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfigCardProps) {
   const showToast = useToast();
+  const [saving, setSaving] = useState(false);
   const s = state.settings;
   const c = state.connection || {};
   const caps = state.host.capabilities || {};
@@ -79,19 +81,11 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
       String(pr.admin) === draft.pollAdmin,
   )?.key;
 
-  const toggleAllowInput = async () => {
-    const next = !s.allow_input;
-    const r = await apiPost('/api/admin/settings', { allow_input: next });
-    if (!r.ok) { showToast(r.data?.error || '切换远程控屏失败', 'err'); return; }
-    showToast(next ? '已允许远程键鼠控屏' : '已切换为仅观看模式', 'ok');
-    await onRefresh();
-  };
-
-  const toggleLowPower = async () => {
-    const next = !s.low_power;
-    const r = await apiPost('/api/admin/settings', { low_power: next });
-    if (!r.ok) { showToast(r.data?.error || '切换省电模式失败', 'err'); return; }
-    showToast(next ? '已开启极简省电模式' : '已关闭省电模式', 'ok');
+  const toggleTlsAllowHttp = async () => {
+    const next = !s.tls_allow_http;
+    const r = await apiPost('/api/admin/settings', { tls_allow_http: next });
+    if (!r.ok) { showToast(r.data?.error || '切换明文 HTTP 设置失败', 'err'); return; }
+    showToast(next ? '已允许管理端使用明文 HTTP（IP / 自定义域名）' : '已关闭管理端明文 HTTP（自动跳转 HTTPS）', 'ok');
     await onRefresh();
   };
 
@@ -106,28 +100,15 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
     await onRefresh();
   };
 
-  const resetPollingDefaults = async () => {
-    const r = await apiPost('/api/admin/settings', { reset_polling: true });
-    if (!r.ok) { showToast(r.data?.error || '重置轮询策略失败', 'err'); return; }
-    markSaved({
-      ...draft,
-      pollMain: '250',
-      pollCursor: '8',
-      pollUsb: '1000',
-      pollAdmin: '2000',
-    });
-    showToast('已恢复默认轮询策略', 'ok');
-    await onRefresh();
-  };
-
   const revokeOtherAdminSessions = async () => {
     const r = await apiPost('/api/admin/settings', { revoke_all_admin_sessions: true });
     if (!r.ok) { showToast(r.data?.error || '注销其他浏览器失败', 'err'); return; }
-    showToast('已轮换签名密钥，其他已登录浏览器需重新输入口令', 'ok');
+    showToast('已强制其他已登录浏览器退出，需重新输入口令', 'ok');
     await onRefresh();
   };
 
   const saveAllGlobalConfig = async () => {
+    if (saving) return;
     const portIdle = Number(draft.portIdleSecs);
     const adminCookieTtl = Number(draft.adminCookieTtlHours);
     const maxExt = Number(draft.maxExt);
@@ -196,30 +177,38 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
       return;
     }
 
-    const r = await apiPost('/api/admin/settings', payload);
-    if (!r.ok) {
-      showToast(r.data?.error || '保存全局配置失败', 'err');
-      return;
+    setSaving(true);
+    try {
+      const r = await apiPost('/api/admin/settings', payload);
+      if (!r.ok) {
+        showToast(r.data?.error || '保存全局配置失败', 'err');
+        return;
+      }
+      markSaved({
+        ...draft,
+        portIdleSecs: String(portIdle),
+        adminCookieTtlHours: String(adminCookieTtl),
+        maxExt: String(maxExt),
+        ffmpegPath: draft.ffmpegPath.trim(),
+        shotDir: draft.shotDir.trim(),
+        lockDelay: String(lockDelay),
+        autoLock: String(autoLock),
+        pollMain: String(main),
+        pollCursor: String(cursor),
+        pollUsb: String(usb),
+        pollAdmin: String(admin),
+      });
+      const extra = payload.port_idle_close_secs !== undefined
+        ? `（空闲关闭：${portIdle === 0 ? '已关闭' : fmtIdleCountdown(portIdle)}）`
+        : '';
+      const lowPowerNote = s.low_power && payload.main_loop_ms !== undefined
+        ? '（当前为省电模式，轮询配置将在退出省电后生效）'
+        : '';
+      showToast(`全局配置已保存${extra}${lowPowerNote}`, 'ok');
+      await onRefresh();
+    } finally {
+      setSaving(false);
     }
-    markSaved({
-      ...draft,
-      portIdleSecs: String(portIdle),
-      adminCookieTtlHours: String(adminCookieTtl),
-      maxExt: String(maxExt),
-      ffmpegPath: draft.ffmpegPath.trim(),
-      shotDir: draft.shotDir.trim(),
-      lockDelay: String(lockDelay),
-      autoLock: String(autoLock),
-      pollMain: String(main),
-      pollCursor: String(cursor),
-      pollUsb: String(usb),
-      pollAdmin: String(admin),
-    });
-    const extra = payload.port_idle_close_secs !== undefined
-      ? `（空闲关闭：${portIdle === 0 ? '已关闭' : fmtIdleCountdown(portIdle)}）`
-      : '';
-    showToast(`全局配置已保存并生效${extra}`, 'ok');
-    await onRefresh();
   };
 
   const lockIpad = (s.lock_action_ipad || 'pause') as LockAction;
@@ -256,32 +245,32 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
       </h2>
 
       <div class="grid">
-        {/* Column 1: Permissions, power & limits */}
+        {/* Column 1: Paths, limits & session */}
         <div class="stat">
-          <div class="label">权限与运行模式</div>
-          <div class="row" style={{ marginTop: '10px' }}>
-            <span>远程键鼠控屏：</span>
-            <span id="inputBadge" class={`badge ${s.allow_input ? 'warn' : 'ok'}`}>
-              {s.allow_input ? '已允许' : '仅观看'}
-            </span>
-            <button type="button" id="toggleInputBtn" onClick={() => void toggleAllowInput()}>
-              {s.allow_input ? '关闭' : '开启'}
-            </button>
-          </div>
+          <div class="label">扩展屏与会话设置</div>
           {inputDiagHint && (
-            <div id="inputDiagHint" style={{ color: 'var(--warn)', fontSize: '12px', marginTop: '4px' }}>
+            <div id="inputDiagHint" style={{ color: 'var(--warn)', fontSize: '12px', marginTop: '6px' }}>
               {inputDiagHint}
             </div>
           )}
-          <div class="row" style={{ marginTop: '10px' }}>
-            <span>极简省电模式：</span>
-            <span id="lowPowerBadge" class={`badge ${s.low_power ? 'ok' : 'info'}`}>
-              {s.low_power ? '已开启' : '关闭'}
-            </span>
-            <button type="button" id="toggleLowPowerBtn" onClick={() => void toggleLowPower()}>
-              {s.low_power ? '关闭' : '开启'}
-            </button>
-          </div>
+          {c.tls_enabled && (
+            <>
+              <div class="row" style={{ marginTop: '10px' }}>
+                <span>管理端允许 HTTP：</span>
+                <span id="tlsAllowHttpBadge" class={`badge ${s.tls_allow_http ? 'warn' : 'ok'}`}>
+                  {s.tls_allow_http ? '已允许' : '仅 HTTPS'}
+                </span>
+                <button type="button" id="toggleTlsAllowHttpBtn" onClick={() => void toggleTlsAllowHttp()}>
+                  {s.tls_allow_http ? '关闭' : '开启'}
+                </button>
+              </div>
+              <div id="tlsAllowHttpHint" style={{ color: 'var(--muted)', fontSize: '11px', marginTop: '4px' }}>
+                {c.tls_dns_name
+                  ? `默认关闭（用 IP 访问管理端将自动跳转 https://${c.tls_dns_name}）；开启后允许用 IP 或自定义域名经明文 HTTP 访问，局域网网页观看端口默认支持明文 HTTP。`
+                  : '默认关闭（明文 HTTP 访问将自动跳转 HTTPS）；开启后允许同端口回退明文 HTTP。'}
+              </div>
+            </>
+          )}
 
           <div class="row" style={{ marginTop: '12px' }}>
             <span>iPad 扩展屏上限：</span>
@@ -316,7 +305,7 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
 
           <div style={{ marginTop: '12px', paddingTop: '10px', borderTop: '1px dashed var(--border)' }}>
             <div class="row" style={{ justifyContent: 'space-between', marginBottom: '6px' }}>
-              <span class="label">管理后台登录有效期（跨重启 / 按需唤醒免登录）</span>
+              <span class="label">保持登录时长（重启后免重新登录）</span>
               <ConfirmButton
                 label="注销其他浏览器"
                 confirmLabel="确认使其他已登录浏览器失效？"
@@ -346,7 +335,7 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
               <span style={{ color: 'var(--muted)', fontSize: '12px' }}>小时</span>
             </div>
             <div style={{ color: 'var(--muted)', fontSize: '11px', marginTop: '4px' }}>
-              使用本地持久签名密钥签发 HttpOnly Cookie；重启或空闲唤醒后仍保持登录，修改管理员口令或点右上角退出会立即失效。
+              重启服务或空闲唤醒后仍保持登录；修改管理员口令或点击右上角退出登录会立即失效。
             </div>
           </div>
         </div>
@@ -409,26 +398,26 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
                 <span style={{ color: 'var(--muted)', fontSize: '12px' }}>秒（0 立即执行）</span>
               </div>
             )}
-            <div class="row" style={{ marginTop: '8px', paddingTop: '8px', borderTop: '1px dashed var(--border)' }}>
-              <span>全部退出后自动锁屏：</span>
-              <input
-                id="autoLockDisconnectInput"
-                type="number"
-                min={0}
-                max={3600}
-                style={{ width: '68px', minWidth: '68px' }}
-                title="网页主控和 iPad 全部退出后延迟多少秒自动锁屏，0 为关闭"
-                value={draft.autoLock}
-                onInput={(e) => patchDraft({ autoLock: (e.currentTarget as HTMLInputElement).value })}
-                onKeyDown={(e) => { if (e.key === 'Enter') void saveAllGlobalConfig(); }}
-              />
-              <span style={{ color: 'var(--muted)', fontSize: '12px' }}>秒（0 关闭）</span>
-              {typeof s.auto_lock_remaining_secs === 'number' && s.auto_lock_remaining_secs > 0 && (
-                <span class="badge warn" id="autoLockCountdownBadge">
-                  将在 {s.auto_lock_remaining_secs}s 后锁屏
-                </span>
-              )}
-            </div>
+          </div>
+          <div class="row" style={{ marginTop: '8px', paddingTop: '8px', borderTop: '1px dashed var(--border)' }}>
+            <span>全部退出后自动锁屏：</span>
+            <input
+              id="autoLockDisconnectInput"
+              type="number"
+              min={0}
+              max={3600}
+              style={{ width: '68px', minWidth: '68px' }}
+              title="网页主控和 iPad 全部退出后延迟多少秒自动锁屏，0 为关闭"
+              value={draft.autoLock}
+              onInput={(e) => patchDraft({ autoLock: (e.currentTarget as HTMLInputElement).value })}
+              onKeyDown={(e) => { if (e.key === 'Enter') void saveAllGlobalConfig(); }}
+            />
+            <span style={{ color: 'var(--muted)', fontSize: '12px' }}>秒（0 关闭）</span>
+            {typeof s.auto_lock_remaining_secs === 'number' && s.auto_lock_remaining_secs > 0 && (
+              <span class="badge warn" id="autoLockCountdownBadge">
+                将在 {s.auto_lock_remaining_secs}s 后锁屏
+              </span>
+            )}
           </div>
 
           <div style={{ marginTop: '10px', paddingTop: '10px', borderTop: '1px dashed var(--border)' }}>
@@ -488,13 +477,6 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
                   });
                 }
               }}
-            />
-            <ConfirmButton
-              label="恢复默认轮询"
-              confirmLabel="确认恢复默认？"
-              className="warn"
-              style={{ padding: '4px 10px', fontSize: '12px' }}
-              onConfirm={resetPollingDefaults}
             />
           </div>
           <div class="row" style={{ gap: '12px' }}>
@@ -582,9 +564,10 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
             type="button"
             id="btnSaveGlobalConfig"
             class={`primary${dirty ? ' pulse' : ''}`}
+            disabled={saving}
             onClick={() => void saveAllGlobalConfig()}
           >
-            保存全局配置
+            {saving ? '保存中…' : '保存全局配置'}
           </button>
           <button type="button" id="btnDiscardGlobalConfig" disabled={!dirty} onClick={reset}>
             放弃修改

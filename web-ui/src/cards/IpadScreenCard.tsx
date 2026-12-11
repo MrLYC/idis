@@ -6,7 +6,7 @@ import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
 import { useServerDraft } from '../hooks/useServerDraft';
 import type { AbrSensitivity, AdminState, IpadScreenMode } from '../types';
-import { buildGroupedScreenOptions } from '../utils/screenOptions';
+import { buildGroupedScreenOptions, resolveScreenDims } from '../utils/screenOptions';
 
 interface IpadScreenCardProps {
   state: AdminState;
@@ -39,8 +39,8 @@ const EDGE_PRESETS = [
 ];
 
 const IN_FLIGHT_PRESETS = [
-  { value: 'auto', label: '在途自动调控', okStyle: true },
-  { value: '0', label: '不限 (0)' },
+  { value: 'auto', label: '自动缓冲（推荐）', okStyle: true },
+  { value: '0', label: '不限' },
   { value: '2', label: '固定 2 帧（最低延迟）' },
   { value: '3', label: '固定 3 帧' },
   { value: '4', label: '固定 4 帧' },
@@ -119,7 +119,7 @@ export function IpadScreenCard({ state, syncGen = 0, onRefresh }: IpadScreenCard
   };
 
   const { draft, dirty, patchDraft, reset, markSaved } = useServerDraft(serverObj, syncGen);
-  const [msg, setMsg] = useState<{ text: string; kind: '' | 'ok' | 'err' }>({ text: '', kind: '' });
+  const [msg, setMsg] = useState<{ text: string; kind: '' | 'ok' | 'err' | 'warn' }>({ text: '', kind: '' });
 
   const hasWifiNoUdpCursor =
     draft.clientCursor &&
@@ -198,8 +198,14 @@ export function IpadScreenCard({ state, syncGen = 0, onRefresh }: IpadScreenCard
       return;
     }
     markSaved(draft);
-    setMsg({ text: 'iPad 扩展屏设置已生效', kind: 'ok' });
-    showToast('iPad 扩展屏设置已应用', 'ok');
+    const lowPowerClamped =
+      !!s.low_power &&
+      (payload.fps !== undefined || payload.bitrate_mbps !== undefined || payload.hidpi !== undefined);
+    const okMsg = lowPowerClamped
+      ? '设置已保存（当前处于省电模式，画质规格将在退出省电后生效）'
+      : 'iPad 扩展屏设置已生效';
+    setMsg({ text: okMsg, kind: lowPowerClamped ? 'warn' : 'ok' });
+    showToast(lowPowerClamped ? okMsg : 'iPad 扩展屏设置已应用', lowPowerClamped ? 'info' : 'ok');
     await onRefresh();
   };
 
@@ -364,7 +370,7 @@ export function IpadScreenCard({ state, syncGen = 0, onRefresh }: IpadScreenCard
           <summary>
             <span>进阶画质与传输调优</span>
             <span style={{ fontWeight: 400, fontSize: '11px' }}>
-              {draft.integerScale ? '整数对齐' : '常规缩放'} · {draft.adaptiveQuality ? '弱网自适应开' : '固定画质'} · {draft.autoInFlight ? '缓冲自动' : `缓冲 ${draft.maxInFlight} 帧`}{supportsSidecarTouch ? (draft.sidecarTouch ? ' · 随航触控开' : ' · 随航触控关') : ''}
+              {draft.integerScale ? '整数对齐' : '常规缩放'} · {draft.adaptiveQuality ? '弱网自适应开' : '固定画质'} · {draft.autoInFlight ? '自动缓冲' : `缓冲 ${draft.maxInFlight} 帧`}{supportsSidecarTouch ? (draft.sidecarTouch ? ' · 触控隐藏光标开' : ' · 触控隐藏光标关') : ''}
             </span>
           </summary>
           <div class="adv-section-body">
@@ -413,40 +419,44 @@ export function IpadScreenCard({ state, syncGen = 0, onRefresh }: IpadScreenCard
             </div>
 
             <div class="sku-row">
-              <div class="sku-label">弱网自适应 / 失焦</div>
+              <div class="sku-label">弱网自适应</div>
               <div class="sku-body">
-                <div class="row" style={{ gap: '8px' }}>
-                  <SkuChips
-                    id="ipadAbrChips"
-                    disabled={!supportsLiveAbr}
-                    options={[
-                      { value: 'off', label: '关闭自适应' },
-                      { value: 'conservative', label: '保守自适应', okStyle: true },
-                      { value: 'balanced', label: '均衡自适应', okStyle: true },
-                      { value: 'aggressive', label: '激进自适应', okStyle: true },
-                    ]}
-                    selected={draft.adaptiveQuality ? draft.abrSensitivity : 'off'}
-                    onSelect={(val) => {
-                      if (val === 'off') patchDraft({ adaptiveQuality: false });
-                      else patchDraft({ adaptiveQuality: true, abrSensitivity: val as AbrSensitivity });
-                    }}
-                  />
-                  <SkuChips
-                    id="ipadFocusChips"
-                    disabled={!supportsLiveAbr}
-                    options={[
-                      { value: 'off', label: '失焦保持原帧率' },
-                      { value: 'on', label: '失焦自动降半帧', okStyle: true },
-                    ]}
-                    selected={draft.halfFpsUnfocused ? 'on' : 'off'}
-                    onSelect={(val) => patchDraft({ halfFpsUnfocused: val === 'on' })}
-                  />
-                </div>
+                <SkuChips
+                  id="ipadAbrChips"
+                  disabled={!supportsLiveAbr}
+                  options={[
+                    { value: 'off', label: '关闭自适应' },
+                    { value: 'conservative', label: '保守自适应', okStyle: true },
+                    { value: 'balanced', label: '均衡自适应', okStyle: true },
+                    { value: 'aggressive', label: '激进自适应', okStyle: true },
+                  ]}
+                  selected={draft.adaptiveQuality ? draft.abrSensitivity : 'off'}
+                  onSelect={(val) => {
+                    if (val === 'off') patchDraft({ adaptiveQuality: false });
+                    else patchDraft({ adaptiveQuality: true, abrSensitivity: val as AbrSensitivity });
+                  }}
+                />
               </div>
             </div>
 
             <div class="sku-row">
-              <div class="sku-label">缓冲帧数 / 光标</div>
+              <div class="sku-label">失焦降帧</div>
+              <div class="sku-body">
+                <SkuChips
+                  id="ipadFocusChips"
+                  disabled={!supportsLiveAbr}
+                  options={[
+                    { value: 'off', label: '保持原帧率' },
+                    { value: 'on', label: '自动降半帧', okStyle: true },
+                  ]}
+                  selected={draft.halfFpsUnfocused ? 'on' : 'off'}
+                  onSelect={(val) => patchDraft({ halfFpsUnfocused: val === 'on' })}
+                />
+              </div>
+            </div>
+
+            <div class="sku-row">
+              <div class="sku-label">传输缓冲帧数</div>
               <div class="sku-body">
                 <div class="row" style={{ gap: '8px' }}>
                   <SkuChips
@@ -472,16 +482,22 @@ export function IpadScreenCard({ state, syncGen = 0, onRefresh }: IpadScreenCard
                       <span style={{ fontSize: '12px', color: 'var(--muted)' }}>帧</span>
                     </div>
                   )}
-                  <SkuChips
-                    id="ipadCursorChips"
-                    options={[
-                      { value: 'host', label: '画面内嵌鼠标' },
-                      { value: 'client', label: '客户端独立光标', okStyle: true },
-                    ]}
-                    selected={draft.clientCursor ? 'client' : 'host'}
-                    onSelect={(val) => patchDraft({ clientCursor: val === 'client' })}
-                  />
                 </div>
+              </div>
+            </div>
+
+            <div class="sku-row">
+              <div class="sku-label">鼠标光标模式</div>
+              <div class="sku-body">
+                <SkuChips
+                  id="ipadCursorChips"
+                  options={[
+                    { value: 'host', label: '服务端画面内嵌' },
+                    { value: 'client', label: '客户端独立绘制', okStyle: true },
+                  ]}
+                  selected={draft.clientCursor ? 'client' : 'host'}
+                  onSelect={(val) => patchDraft({ clientCursor: val === 'client' })}
+                />
                 {hasWifiNoUdpCursor && (
                   <div id="ipadCursorWarn" class="sku-note">
                     当前 Wi-Fi 连接未建立独立光标通道，已自动降级同步光标位置。
@@ -492,19 +508,19 @@ export function IpadScreenCard({ state, syncGen = 0, onRefresh }: IpadScreenCard
 
             {supportsSidecarTouch && (
               <div class="sku-row">
-                <div class="sku-label">随航触控光标</div>
+                <div class="sku-label">触控隐藏光标</div>
                 <div class="sku-body">
                   <SkuChips
                     id="ipadSidecarTouchChips"
                     options={[
-                      { value: 'on', label: '触控隐藏光标 · 动鼠回原位（默认）', okStyle: true },
-                      { value: 'off', label: '跟随触控显示/移动光标' },
+                      { value: 'on', label: '开启', okStyle: true },
+                      { value: 'off', label: '关闭' },
                     ]}
                     selected={draft.sidecarTouch ? 'on' : 'off'}
                     onSelect={(val) => patchDraft({ sidecarTouch: val === 'on' })}
                   />
                   <div class="sku-note">
-                    默认开启：在 iPad 触控点击、滚动或触发快捷键手势时隐藏全局光标，不抢占 Mac 主屏鼠标；移动物理鼠标或触控板时立即回到原屏原位（仅 macOS，需辅助功能权限；可切回展示光标）。
+                    开启后，在 iPad 触控或触发手势时隐藏光标，移动 Mac 鼠标时回到原屏原位（仅 macOS，需辅助功能权限）。
                   </div>
                 </div>
               </div>
@@ -514,7 +530,9 @@ export function IpadScreenCard({ state, syncGen = 0, onRefresh }: IpadScreenCard
 
         <div class="sku-actions">
           <span class="sku-preview">
-            {draft.screenMode === 'main' ? '镜像主屏' : '独立扩展屏'} · {draft.resKey === '0x0' ? '自动分辨率' : `${draft.width}×${draft.height}`} · {draft.fps}fps / {draft.bitrate}Mbps · {draft.hidpi}x
+            {draft.screenMode === 'main'
+              ? `镜像 · ${resolveScreenDims(draft.mirrorScreen, state.screens || [], state.windows || []).label}`
+              : '独立扩展屏'} · {draft.resKey === '0x0' ? '自动分辨率' : `${draft.width}×${draft.height}`} · {draft.fps}fps / {draft.bitrate}Mbps · {draft.hidpi}x
           </span>
           <span class="row">
             <button type="button" class={`primary${dirty ? ' pulse' : ''}`} id="btnApplyIpad" onClick={() => void applySettings()}>
@@ -525,7 +543,7 @@ export function IpadScreenCard({ state, syncGen = 0, onRefresh }: IpadScreenCard
             </button>
             <ConfirmButton
               label="重置默认"
-              confirmLabel="确认重置并清设备偏好？"
+              confirmLabel="确认重置并清除设备偏好？"
               className="warn"
               title="恢复 iPad 扩展屏默认设置，并清空各受信设备保存的独立画质偏好"
               onConfirm={resetDefaults}

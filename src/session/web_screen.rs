@@ -154,9 +154,6 @@ impl SessionRegistry {
         if self.is_host_lock_paused_web() || self.is_web_lock_disconnect_blocking() {
             anyhow::bail!("主机已锁屏，禁止读写主机剪贴板");
         }
-        if !self.is_input_allowed() {
-            anyhow::bail!("主机未开启远程控屏，禁止剪贴板同步");
-        }
         let target_screen = {
             let subs = self.web_subscribers.lock().unwrap();
             let Some(sub) = subs.iter().find(|s| s.id == viewer_id) else {
@@ -1042,6 +1039,7 @@ impl SessionRegistry {
         if let Some(w) = waker {
             w.wake();
         }
+        self.sync_web_captures_show_cursor_inner(false, None);
         info!("Web viewer #{prev} remote control revoked ({reason})");
         Some(prev)
     }
@@ -1064,6 +1062,7 @@ impl SessionRegistry {
                 if let Some(w) = waker {
                     w.wake();
                 }
+                self.sync_web_captures_show_cursor_inner(false, None);
                 info!("Web viewer #{viewer_id} remote control revoked by Admin");
             }
             return Ok(false);
@@ -1117,6 +1116,7 @@ impl SessionRegistry {
             });
         }
         self.cancel_auto_lock_on_disconnect("web_controller_granted");
+        self.sync_web_captures_show_cursor_inner(false, None);
         target_waker.wake();
         Ok(true)
     }
@@ -1246,6 +1246,7 @@ impl SessionRegistry {
         }
         info!("Web viewer #{viewer_id} turned ON remote control from viewer page (pinned trusted device)");
         self.cancel_auto_lock_on_disconnect("web_controller_granted");
+        self.sync_web_captures_show_cursor_inner(false, None);
         target_waker.wake();
         Ok(true)
     }
@@ -1277,27 +1278,83 @@ impl SessionRegistry {
         exclude_viewer_id: Option<u64>,
     ) {
         let web_cc = self.is_web_client_cursor();
+        let ipad_cc = self.is_client_cursor();
+        let web_mode = self.web_screen_mode();
+        let follow_owner_id = self.web_follow_ipad_session_id.load(Ordering::Acquire);
+        let ctrl_id = self.web_controller_id.load(Ordering::Acquire);
         let (targets, wakers): (Vec<(super::flow_control::SharedCaptureHandle, bool)>, Vec<_>) = {
+            // Canonical lock order: standalone_web_capture -> custom_web_captures -> sessions -> web_subscribers.
             let standalone = self.standalone_web_capture.lock().unwrap();
             let custom = self.custom_web_captures.lock().unwrap();
+            let sessions = self.sessions.lock().unwrap();
             let subs = self.web_subscribers.lock().unwrap();
             let mut out = Vec::new();
             if let Some(ref cap) = *standalone {
-                let has_pip = subs.iter().any(|s| {
-                    s.target_screen.is_none()
-                        && (s.is_admin_pip || s.is_video_pip.load(Ordering::Acquire))
-                });
-                out.push((cap.handle.clone(), !web_cc || has_pip));
+                let matching: Vec<_> = subs.iter().filter(|s| s.target_screen.is_none()).collect();
+                let has_pip = matching
+                    .iter()
+                    .any(|s| s.is_admin_pip || s.is_video_pip.load(Ordering::Acquire));
+                let sole_ctrl_prefers_client = ctrl_id != 0
+                    && !has_pip
+                    && !matching.is_empty()
+                    && matching.iter().all(|s| s.id == ctrl_id)
+                    && matching
+                        .iter()
+                        .any(|s| s.id == ctrl_id && s.prefer_client_cursor.load(Ordering::Acquire));
+                let want_show = if has_pip {
+                    true
+                } else if sole_ctrl_prefers_client {
+                    false
+                } else {
+                    !web_cc
+                };
+                out.push((cap.handle.clone(), want_show));
             }
             for (tid, cap) in custom.iter() {
                 if is_window_target_screen(Some(tid.as_str())) {
                     continue;
                 }
-                let has_pip = subs.iter().any(|s| {
-                    s.target_screen.as_deref() == Some(tid.as_str())
-                        && (s.is_admin_pip || s.is_video_pip.load(Ordering::Acquire))
+                let matching: Vec<_> = subs
+                    .iter()
+                    .filter(|s| s.target_screen.as_deref() == Some(tid.as_str()))
+                    .collect();
+                let has_pip = matching
+                    .iter()
+                    .any(|s| s.is_admin_pip || s.is_video_pip.load(Ordering::Acquire));
+                let sole_ctrl_prefers_client = ctrl_id != 0
+                    && !has_pip
+                    && !matching.is_empty()
+                    && matching.iter().all(|s| s.id == ctrl_id)
+                    && matching
+                        .iter()
+                        .any(|s| s.id == ctrl_id && s.prefer_client_cursor.load(Ordering::Acquire));
+                let want_show = if has_pip {
+                    true
+                } else if sole_ctrl_prefers_client {
+                    false
+                } else {
+                    !web_cc
+                };
+                out.push((cap.handle.clone(), want_show));
+            }
+            for sess in sessions.values() {
+                let Some(ref cap) = sess.capture else {
+                    continue;
+                };
+                let ipad_tid = sess
+                    .fingerprint
+                    .as_deref()
+                    .map(|fp| format!("ipad:{fp}"));
+                let is_follow_owner = follow_owner_id == sess.id;
+                let has_pip_on_ipad = subs.iter().any(|s| {
+                    (s.is_admin_pip || s.is_video_pip.load(Ordering::Acquire))
+                        && ((ipad_tid.is_some() && s.target_screen.as_deref() == ipad_tid.as_deref())
+                            || (s.target_screen.is_none()
+                                && is_follow_owner
+                                && web_mode == crate::config::WebScreenMode::FollowIpad))
                 });
-                out.push((cap.handle.clone(), !web_cc || has_pip));
+                let want_show = if has_pip_on_ipad { true } else { !ipad_cc };
+                out.push((cap.handle.clone(), want_show));
             }
             let wakers = if wake_viewers {
                 subs.iter()
@@ -1312,12 +1369,27 @@ impl SessionRegistry {
         for (hdl, want_show) in targets {
             if let Ok(mut g) = hdl.lock() {
                 if let Err(e) = g.set_show_cursor(want_show) {
-                    warn!("Web capture live set_show_cursor({want_show}) failed: {e:#}");
+                    warn!("Capture live set_show_cursor({want_show}) failed: {e:#}");
                 }
             }
         }
         for w in wakers {
             w.wake();
+        }
+    }
+
+    /// Record whether a browser viewer prefers its own client cursor (hiding host-composited cursor
+    /// when it is the sole active controller on that Web capture) and re-sync `show_cursor`.
+    pub fn set_web_viewer_prefer_client_cursor(&self, viewer_id: u64, prefer_client: bool) {
+        let changed = {
+            let subs = self.web_subscribers.lock().unwrap();
+            subs.iter()
+                .find(|s| s.id == viewer_id)
+                .map(|s| s.prefer_client_cursor.swap(prefer_client, Ordering::AcqRel) != prefer_client)
+                .unwrap_or(false)
+        };
+        if changed {
+            self.sync_web_captures_show_cursor();
         }
     }
 
@@ -3300,6 +3372,7 @@ impl SessionRegistry {
                 is_preview_only,
                 is_admin_pip: effective_admin_pip,
                 is_video_pip: Arc::new(AtomicBool::new(false)),
+                prefer_client_cursor: Arc::new(AtomicBool::new(false)),
                 target_screen: target_screen.clone(),
                 screen_epoch: screen_epoch.clone(),
                 connected_at: Instant::now(),

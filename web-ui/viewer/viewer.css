@@ -151,12 +151,16 @@
     image-rendering: -webkit-optimize-contrast;
   }
   .viewer-stage.client-cursor-hide-local { cursor: none !important; }
-  .viewer-stage.client-cursor-hide-local .fs-hud,
+  .viewer-stage.client-cursor-hide-local .fs-hud { cursor: grab; }
+  .viewer-stage.client-cursor-hide-local .fs-hud.hud-dragging { cursor: grabbing; }
   .viewer-stage.client-cursor-hide-local .fs-hud-pull,
   .viewer-stage.client-cursor-hide-local .mobile-kbd-dock,
   .viewer-stage.client-cursor-hide-local .clipboard-dock,
   .viewer-stage.client-cursor-hide-local .hotkey-popover,
   .viewer-stage.client-cursor-hide-local .stage-overlay { cursor: auto; }
+  @media (hover: none) and (pointer: coarse) {
+    .desktop-cursor-only { display: none !important; }
+  }
   .stage-overlay {
     position: absolute; inset: 0; z-index: 20;
     display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
@@ -304,9 +308,10 @@
   }
   .mobile-kbd-keys button { padding: 5px 9px; font-size: 12px; white-space: nowrap; flex: 0 0 auto; }
   .clipboard-dock {
-    position: absolute; right: 12px; top: 52px; z-index: 44; width: min(360px, calc(100vw - 24px));
-    background: rgba(22, 27, 34, .96); border: 1px solid var(--border); border-radius: 10px;
-    padding: 10px; box-shadow: 0 12px 32px rgba(0,0,0,.55); display: flex; flex-direction: column; gap: 8px;
+    position: fixed; right: 16px; top: max(60px, calc(env(safe-area-inset-top, 0px) + 56px)); z-index: 10004;
+    width: min(360px, calc(100vw - 24px));
+    background: rgba(22, 27, 34, .97); border: 1px solid var(--border); border-radius: 10px;
+    padding: 10px; box-shadow: 0 12px 32px rgba(0,0,0,.6); display: flex; flex-direction: column; gap: 8px;
     backdrop-filter: blur(8px);
   }
   .clipboard-dock.hidden { display: none !important; }
@@ -341,7 +346,9 @@
   body.popup-mode .fs-hud {
     top: 6px; right: 6px; max-width: calc(100vw - 12px);
     padding: 4px 6px; gap: 4px; border-radius: 8px; flex-wrap: nowrap; overflow-x: auto;
+    touch-action: pan-x; -webkit-overflow-scrolling: touch;
   }
+  body.mobile-kbd-top .fs-hud-pull { display: none !important; }
   body.popup-mode .fs-hud button { padding: 3px 7px; font-size: 11px; white-space: nowrap; }
   body.popup-mode #fsStreamMeta,
   body.popup-mode #fsStreamSourceBadge,

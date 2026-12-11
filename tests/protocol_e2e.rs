@@ -86,6 +86,8 @@ fn test_config() -> AppConfig {
         tls_cert: None,
         tls_key: None,
         tls_tailscale: false,
+        tls_allow_http: false,
+        no_tls_allow_http: false,
         web_width: 1280,
         web_height: 720,
         web_fps: 30,
@@ -9239,21 +9241,83 @@ E0rVc0xUC7oGxvDu5Jjwc0tH/fGSeJqg+rh1d4KzYa6JDWqAunsy6Pm6\n\
         web.viewer_addr().expect("viewer HTTPS listener active").port(),
     ));
 
-    // 1) Plain HTTP on HTTPS port must gracefully 301-redirect to https://
-    {
-        let mut raw = TcpStream::connect(admin_addr).expect("connect plain");
+    let plain_req = |addr: SocketAddr, host_hdr: &str, method: &str, path: &str, body: Option<&str>| -> (u16, String, String) {
+        let mut raw = TcpStream::connect(addr).expect("connect plain");
         raw.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        raw.write_all(
-            format!("GET /admin HTTP/1.1\r\nHost: demo-host.tail1234.ts.net:{}\r\n\r\n", admin_addr.port())
-                .as_bytes(),
-        )
-        .unwrap();
-        let mut resp = String::new();
-        let _ = raw.read_to_string(&mut resp);
-        assert!(resp.starts_with("HTTP/1.1 301"), "expected 301 redirect, got: {resp}");
+        raw.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        let b = body.unwrap_or("");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nOrigin: http://{host_hdr}\r\nConnection: close\r\n"
+        );
+        if !b.is_empty() {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(b);
+        raw.write_all(req.as_bytes()).unwrap();
+        let mut resp = Vec::new();
+        let _ = raw.read_to_end(&mut resp);
+        let text = String::from_utf8_lossy(&resp).into_owned();
+        let (hdr, body_part) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let code: u16 = hdr
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        (code, hdr.to_string(), body_part.to_string())
+    };
+
+    // 1a) Plain HTTP for the verified Tailscale cert DNS name must 301-redirect to https://
+    {
+        let host_hdr = format!("demo-host.tail1234.ts.net:{}", admin_addr.port());
+        let (code, hdr, _) = plain_req(admin_addr, &host_hdr, "GET", "/admin", None);
+        assert_eq!(code, 301, "expected 301 redirect for Tailscale DNS, got: {hdr}");
         assert!(
-            resp.contains(&format!("Location: https://demo-host.tail1234.ts.net:{}/admin", admin_addr.port())),
-            "expected https Location header, got: {resp}"
+            hdr.contains(&format!("Location: https://demo-host.tail1234.ts.net:{}/admin", admin_addr.port())),
+            "expected https Location header, got: {hdr}"
+        );
+    }
+
+    // 1b) Plain HTTP via IP on Admin port (default tls_allow_http=false) must 302-redirect to Tailscale DNS (never https://<IP>)
+    {
+        let host_hdr = format!("127.0.0.1:{}", admin_addr.port());
+        let (code, hdr, _) = plain_req(admin_addr, &host_hdr, "GET", "/admin?x=1", None);
+        assert_eq!(code, 302, "expected 302 redirect for Admin IP when tls_allow_http=false, got: {hdr}");
+        assert!(
+            hdr.contains(&format!("Location: https://demo-host.tail1234.ts.net:{}/admin?x=1", admin_addr.port())),
+            "Admin IP redirect must target verified Tailscale DNS (zero cert warning), got: {hdr}"
+        );
+    }
+
+    // 1c) Plain HTTP via IP on Viewer port MUST work directly (no cert warning for LAN viewers) & omit `; Secure`
+    {
+        let host_hdr = format!("127.0.0.1:{}", viewer_addr.port());
+        let (code, hdr, body) = plain_req(viewer_addr, &host_hdr, "GET", "/view", None);
+        assert_eq!(code, 200, "LAN HTTP GET /view must succeed directly in Tailscale dual-mode: {hdr}");
+        assert!(body.to_ascii_lowercase().contains("<!doctype html>"));
+        let (code, hdr, _) = plain_req(
+            viewer_addr,
+            &host_hdr,
+            "POST",
+            "/api/view/login",
+            Some(r#"{"token":"viewpass123"}"#),
+        );
+        assert_eq!(code, 200, "LAN HTTP viewer login must succeed: {hdr}");
+        assert!(hdr.contains("Set-Cookie: idis_view="), "expected idis_view cookie: {hdr}");
+        assert!(
+            !hdr.contains("; Secure"),
+            "plain HTTP Set-Cookie must NOT include `; Secure`: {hdr}"
+        );
+
+        // Tailscale DNS on Viewer port still 301-upgrades to https://<dns>:<viewer_port>/view
+        let dns_viewer_host = format!("demo-host.tail1234.ts.net:{}", viewer_addr.port());
+        let (code, hdr, _) = plain_req(viewer_addr, &dns_viewer_host, "GET", "/view", None);
+        assert_eq!(code, 301, "Tailscale DNS HTTP on Viewer port must 301-upgrade to HTTPS: {hdr}");
+        assert!(
+            hdr.contains(&format!("Location: https://demo-host.tail1234.ts.net:{}/view", viewer_addr.port())),
+            "Viewer redirect must preserve viewer_port, got: {hdr}"
         );
     }
 
@@ -9338,6 +9402,13 @@ E0rVc0xUC7oGxvDu5Jjwc0tH/fGSeJqg+rh1d4KzYa6JDWqAunsy6Pm6\n\
     assert_eq!(st_json["connection"]["tls_enabled"], true);
     assert_eq!(st_json["connection"]["tls_mode"], "tailscale");
     assert_eq!(st_json["connection"]["tls_dns_name"], "demo-host.tail1234.ts.net");
+    assert_eq!(st_json["settings"]["tls_allow_http"], false);
+    assert_eq!(
+        st_json["connection"]["web_admin_urls"].as_array().unwrap().len(),
+        1,
+        "when tls_allow_http=false, web_admin_urls should only advertise verified Tailscale HTTPS: {}",
+        st_json["connection"]["web_admin_urls"]
+    );
     assert!(
         st_json["connection"]["web_admin_urls"][0]
             .as_str()
@@ -9346,6 +9417,69 @@ E0rVc0xUC7oGxvDu5Jjwc0tH/fGSeJqg+rh1d4KzYa6JDWqAunsy6Pm6\n\
         "primary admin URL must be Tailscale HTTPS: {}",
         st_json["connection"]["web_admin_urls"]
     );
+
+    // 2c) Toggle tls_allow_http=true via Admin API -> plain HTTP Admin access via IP works & omits `; Secure`
+    let (code, _, set_body) = https_req(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(r#"{"tls_allow_http":true}"#),
+    );
+    assert_eq!(code, 200, "enabling tls_allow_http must succeed: {set_body}");
+    let set_json: serde_json::Value = serde_json::from_str(&set_body).unwrap();
+    assert_eq!(set_json["tls_allow_http"], true);
+
+    let (code, _, st_allow_body) = https_req(admin_addr, "GET", "/api/admin/state", Some(&admin_cookie), None);
+    assert_eq!(code, 200);
+    let st_allow_json: serde_json::Value = serde_json::from_str(&st_allow_body).unwrap();
+    assert_eq!(st_allow_json["settings"]["tls_allow_http"], true);
+    let admin_urls = st_allow_json["connection"]["web_admin_urls"].as_array().unwrap();
+    assert!(
+        admin_urls.iter().any(|u| u.as_str().unwrap_or("").starts_with("http://127.0.0.1:")),
+        "when tls_allow_http=true, IP admin URL must remain http:// (never https://<IP>): {admin_urls:?}"
+    );
+    assert!(
+        !admin_urls.iter().any(|u| u.as_str().unwrap_or("").starts_with("https://127.0.0.1:")),
+        "must never advertise broken https://<IP>: {admin_urls:?}"
+    );
+
+    {
+        let ip_host = format!("127.0.0.1:{}", admin_addr.port());
+        let (code, hdr, _) = plain_req(
+            admin_addr,
+            &ip_host,
+            "POST",
+            "/api/admin/login",
+            Some(r#"{"token":"adminpass123"}"#),
+        );
+        assert_eq!(code, 200, "plain HTTP Admin login via IP must succeed when tls_allow_http=true: {hdr}");
+        assert!(hdr.contains("Set-Cookie: idis_admin="));
+        assert!(
+            !hdr.contains("; Secure"),
+            "plain HTTP Admin Set-Cookie must NOT include `; Secure`: {hdr}"
+        );
+
+        // Verified Tailscale DNS still 301-upgrades to HTTPS even when tls_allow_http=true
+        let dns_host = format!("demo-host.tail1234.ts.net:{}", admin_addr.port());
+        let (code, hdr, _) = plain_req(admin_addr, &dns_host, "GET", "/admin", None);
+        assert_eq!(code, 301, "Tailscale DNS must still 301-upgrade to HTTPS: {hdr}");
+    }
+
+    // Turn tls_allow_http back off -> plain HTTP Admin via IP immediately returns 302 to Tailscale DNS again
+    let (code, _, _) = https_req(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(r#"{"tls_allow_http":false}"#),
+    );
+    assert_eq!(code, 200);
+    {
+        let ip_host = format!("127.0.0.1:{}", admin_addr.port());
+        let (code, hdr, _) = plain_req(admin_addr, &ip_host, "GET", "/admin", None);
+        assert_eq!(code, 302, "disabling tls_allow_http must immediately restore 302 redirect: {hdr}");
+    }
 
     // 3) POST /api/admin/windows/activate brings Stage Manager / off-screen window on_screen=true
     let (code, _, act_body) = https_req(

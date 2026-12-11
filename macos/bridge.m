@@ -5013,10 +5013,16 @@ static os_unfair_lock gSidecarLock = OS_UNFAIR_LOCK_INIT;
 static pthread_mutex_t gSidecarLifecycleMu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic BOOL gSidecarEnabled = NO;
 static _Atomic BOOL gSidecarActive = NO;
-static _Atomic BOOL gSidecarCursorHidden = NO;
 static _Atomic BOOL gSidecarTapReady = NO;
+static _Atomic BOOL gSidecarBgCursorAllowed = NO;
+static _Atomic BOOL gSidecarInTouchInjection = NO;
+static int32_t gSidecarHideCount = 0;
+static uint64_t gSidecarTouchGen = 0;
+static BOOL gSidecarButtonDown = NO;
+static BOOL gSidecarParkedAtOrigin = NO;
 static CGPoint gSidecarSavedOrigin = {0.0, 0.0};
-static uint64_t gSidecarLastWarpNs = 0;
+static uint64_t gSidecarRestoreGuardUntilNs = 0;
+static CGPoint gSidecarRestoreOrigin = {0.0, 0.0};
 static uint64_t gSidecarLastTapRetryNs = 0;
 
 static CFMachPortRef gSidecarEventTap = NULL;
@@ -5033,11 +5039,21 @@ typedef CGError (*IDCGSSetConnectionPropertyFn)(
     CFStringRef key,
     CFTypeRef value
 );
+typedef boolean_t (*IDCGCursorIsVisibleFn)(void);
 
 static inline void id_tag_injected_event(CGEventRef ev) {
     if (ev) {
         CGEventSetIntegerValueField(ev, kCGEventSourceUserData, kIDInjectedEventMagic);
     }
+}
+
+static dispatch_queue_t id_sidecar_park_queue(void) {
+    static dispatch_once_t once;
+    static dispatch_queue_t q = NULL;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("com.idis.sidecar.park", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
 }
 
 static BOOL id_sidecar_has_gui_session(void) {
@@ -5050,42 +5066,68 @@ static BOOL id_sidecar_has_gui_session(void) {
 }
 
 static void id_sidecar_show_cursor_locked(void) {
-    if (atomic_exchange_explicit(&gSidecarCursorHidden, NO, memory_order_acq_rel)) {
-        CGDisplayShowCursor(kCGNullDirectDisplay);
+    while (gSidecarHideCount > 0) {
+        CGDisplayShowCursor(CGMainDisplayID());
+        gSidecarHideCount--;
     }
 }
 
 static void id_sidecar_atexit_restore(void) {
     os_unfair_lock_lock(&gSidecarLock);
     atomic_store_explicit(&gSidecarActive, NO, memory_order_release);
+    gSidecarButtonDown = NO;
+    gSidecarParkedAtOrigin = NO;
+    gSidecarTouchGen++;
+    gSidecarRestoreGuardUntilNs = 0;
     id_sidecar_show_cursor_locked();
     os_unfair_lock_unlock(&gSidecarLock);
 }
 
 static BOOL id_sidecar_enable_background_cursor_control(void) {
-    static dispatch_once_t onceToken;
-    static BOOL sAllowed = NO;
-    dispatch_once(&onceToken, ^{
+    if (atomic_load_explicit(&gSidecarBgCursorAllowed, memory_order_acquire)) {
+        return YES;
+    }
+    static dispatch_once_t atexitOnce;
+    dispatch_once(&atexitOnce, ^{
         atexit(id_sidecar_atexit_restore);
-        IDCGSDefaultConnectionFn defaultConn =
-            (IDCGSDefaultConnectionFn)dlsym(RTLD_DEFAULT, "_CGSDefaultConnection");
-        if (!defaultConn) {
-            defaultConn = (IDCGSDefaultConnectionFn)dlsym(RTLD_DEFAULT, "CGSMainConnectionID");
-        }
-        IDCGSSetConnectionPropertyFn setProp =
-            (IDCGSSetConnectionPropertyFn)dlsym(RTLD_DEFAULT, "CGSSetConnectionProperty");
-        if (defaultConn && setProp) {
-            IDCGSConnectionID cid = defaultConn();
-            if (cid != 0) {
-                CGError err = setProp(cid, cid, CFSTR("SetsCursorInBackground"), kCFBooleanTrue);
-                sAllowed = (err == kCGErrorSuccess);
-                id_diag_log("sidecar_bg_cursor", @"cid=%u err=%d allowed=%d", cid, (int)err, sAllowed ? 1 : 0);
-            }
-        } else {
-            id_diag_log("sidecar_bg_cursor", @"symbols_unavailable");
-        }
     });
-    return sAllowed;
+    IDCGSDefaultConnectionFn defaultConn =
+        (IDCGSDefaultConnectionFn)dlsym(RTLD_DEFAULT, "_CGSDefaultConnection");
+    if (!defaultConn) {
+        defaultConn = (IDCGSDefaultConnectionFn)dlsym(RTLD_DEFAULT, "CGSMainConnectionID");
+    }
+    if (!defaultConn) {
+        defaultConn = (IDCGSDefaultConnectionFn)dlsym(RTLD_DEFAULT, "SLSMainConnectionID");
+    }
+    IDCGSSetConnectionPropertyFn setProp =
+        (IDCGSSetConnectionPropertyFn)dlsym(RTLD_DEFAULT, "CGSSetConnectionProperty");
+    if (!setProp) {
+        setProp = (IDCGSSetConnectionPropertyFn)dlsym(RTLD_DEFAULT, "SLSSetConnectionProperty");
+    }
+    if (defaultConn && setProp) {
+        IDCGSConnectionID cid = defaultConn();
+        if (cid != 0) {
+            CGError err = setProp(cid, cid, CFSTR("SetsCursorInBackground"), kCFBooleanTrue);
+            BOOL allowed = (err == kCGErrorSuccess);
+            if (allowed) {
+                atomic_store_explicit(&gSidecarBgCursorAllowed, YES, memory_order_release);
+            }
+            id_diag_log("sidecar_bg_cursor", @"cid=%u err=%d allowed=%d", cid, (int)err, allowed ? 1 : 0);
+            return allowed;
+        }
+    } else {
+        id_diag_log("sidecar_bg_cursor", @"symbols_unavailable");
+    }
+    return NO;
+}
+
+static BOOL id_sidecar_is_os_cursor_visible(void) {
+    static dispatch_once_t once;
+    static IDCGCursorIsVisibleFn fn = NULL;
+    dispatch_once(&once, ^{
+        fn = (IDCGCursorIsVisibleFn)dlsym(RTLD_DEFAULT, "CGCursorIsVisible");
+    });
+    return fn ? (fn() != 0) : NO;
 }
 
 static void id_sidecar_hide_cursor_locked(void) {
@@ -5095,9 +5137,46 @@ static void id_sidecar_hide_cursor_locked(void) {
     if (!id_sidecar_enable_background_cursor_control()) {
         return;
     }
-    if (!atomic_exchange_explicit(&gSidecarCursorHidden, YES, memory_order_acq_rel)) {
-        CGDisplayHideCursor(kCGNullDirectDisplay);
+    if (gSidecarHideCount == 0) {
+        CGDisplayHideCursor(CGMainDisplayID());
+        gSidecarHideCount = 1;
+    } else if (id_sidecar_is_os_cursor_visible()) {
+        // WindowServer or a newly activated foreground app unhid the cursor while we are still
+        // in Sidecar touch mode: re-assert hide without leaking unbounded hide counts.
+        if (gSidecarHideCount < 4) {
+            CGDisplayHideCursor(CGMainDisplayID());
+            gSidecarHideCount++;
+        } else {
+            CGDisplayShowCursor(CGMainDisplayID());
+            CGDisplayHideCursor(CGMainDisplayID());
+        }
     }
+}
+
+static void id_sidecar_schedule_park_at_origin(uint64_t expectedGen, uint64_t delayMs) {
+    if (!atomic_load_explicit(&gSidecarTapReady, memory_order_acquire)) {
+        return;
+    }
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delayMs * NSEC_PER_MSEC)),
+        id_sidecar_park_queue(),
+        ^{
+            os_unfair_lock_lock(&gSidecarLock);
+            if (atomic_load_explicit(&gSidecarActive, memory_order_acquire) &&
+                gSidecarTouchGen == expectedGen &&
+                !gSidecarButtonDown) {
+                CGPoint origin = gSidecarSavedOrigin;
+                atomic_store_explicit(&gSidecarInTouchInjection, YES, memory_order_release);
+                id_sidecar_hide_cursor_locked();
+                CGWarpMouseCursorPosition(origin);
+                CGAssociateMouseAndMouseCursorPosition(true);
+                id_sidecar_hide_cursor_locked();
+                gSidecarParkedAtOrigin = YES;
+                atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
+            }
+            os_unfair_lock_unlock(&gSidecarLock);
+        }
+    );
 }
 
 static CGEventRef id_sidecar_event_tap_cb(
@@ -5116,6 +5195,10 @@ static CGEventRef id_sidecar_event_tap_cb(
             CFRetain(tap);
         }
         BOOL wasActive = atomic_exchange_explicit(&gSidecarActive, NO, memory_order_acq_rel);
+        gSidecarButtonDown = NO;
+        gSidecarParkedAtOrigin = NO;
+        gSidecarTouchGen++;
+        gSidecarRestoreGuardUntilNs = 0;
         id_sidecar_show_cursor_locked();
         os_unfair_lock_unlock(&gSidecarLock);
         if (tap) {
@@ -5126,18 +5209,54 @@ static CGEventRef id_sidecar_event_tap_cb(
         return event;
     }
 
-    // Fast path: 0 lock / 0 syscall overhead during normal Mac mouse usage.
-    if (!atomic_load_explicit(&gSidecarActive, memory_order_acquire)) {
-        return event;
-    }
-
     // Ignore events synthesized by idis itself.
     if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == kIDInjectedEventMagic) {
         return event;
     }
 
+    // While idis is synchronously warping/posting a touch event, ignore synthetic WindowServer
+    // mouse-moved echoes so they never prematurely terminate Sidecar hidden mode.
+    if (type == kCGEventMouseMoved &&
+        atomic_load_explicit(&gSidecarInTouchInjection, memory_order_acquire)) {
+        return event;
+    }
+
     double dx = CGEventGetDoubleValueField(event, kCGMouseEventDeltaX);
     double dy = CGEventGetDoubleValueField(event, kCGMouseEventDeltaY);
+    BOOL active = atomic_load_explicit(&gSidecarActive, memory_order_acquire);
+
+    if (!active) {
+        // Post-restore guard (80ms): if physical mouse moved before the silent park-back completed,
+        // queued HID trackpad/mouse events already carrying stale iPad coordinates must not pull
+        // the cursor back onto the iPad display.
+        if (type == kCGEventMouseMoved) {
+            uint64_t nowNs = id_monotonic_ns();
+            os_unfair_lock_lock(&gSidecarLock);
+            if (gSidecarRestoreGuardUntilNs != 0) {
+                if (nowNs <= gSidecarRestoreGuardUntilNs) {
+                    CGPoint evLoc = CGEventGetLocation(event);
+                    double dist = fabs(evLoc.x - gSidecarRestoreOrigin.x) + fabs(evLoc.y - gSidecarRestoreOrigin.y);
+                    double deltaMag = fabs(dx) + fabs(dy);
+                    if (dist > 120.0 && deltaMag < 80.0) {
+                        gSidecarRestoreOrigin = CGPointMake(
+                            gSidecarRestoreOrigin.x + dx,
+                            gSidecarRestoreOrigin.y + dy
+                        );
+                        CGPoint clamped = gSidecarRestoreOrigin;
+                        CGWarpMouseCursorPosition(clamped);
+                        CGEventSetLocation(event, clamped);
+                    } else {
+                        gSidecarRestoreOrigin = evLoc;
+                    }
+                } else {
+                    gSidecarRestoreGuardUntilNs = 0;
+                }
+            }
+            os_unfair_lock_unlock(&gSidecarLock);
+        }
+        return event;
+    }
+
     if (type == kCGEventMouseMoved) {
         // Ignore zero-delta synthetic mouse-moved echoes triggered by CGWarpMouseCursorPosition.
         if (fabs(dx) < 0.001 && fabs(dy) < 0.001) {
@@ -5145,21 +5264,44 @@ static CGEventRef id_sidecar_event_tap_cb(
         }
     }
 
+    uint64_t nowNs = id_monotonic_ns();
     os_unfair_lock_lock(&gSidecarLock);
     BOOL stillActive = atomic_exchange_explicit(&gSidecarActive, NO, memory_order_acq_rel);
     CGPoint origin = gSidecarSavedOrigin;
+    BOOL parked = gSidecarParkedAtOrigin;
+    gSidecarButtonDown = NO;
+    gSidecarParkedAtOrigin = NO;
+    gSidecarTouchGen++;
     if (stillActive) {
-        CGPoint restored = origin;
-        if (type == kCGEventMouseMoved ||
-            type == kCGEventLeftMouseDragged ||
-            type == kCGEventRightMouseDragged ||
-            type == kCGEventOtherMouseDragged) {
-            restored = CGPointMake(origin.x + dx, origin.y + dy);
+        if (!parked) {
+            CGPoint restored = origin;
+            if (type == kCGEventMouseMoved ||
+                type == kCGEventLeftMouseDragged ||
+                type == kCGEventRightMouseDragged ||
+                type == kCGEventOtherMouseDragged) {
+                restored = CGPointMake(origin.x + dx, origin.y + dy);
+            }
+            gSidecarRestoreOrigin = restored;
+            gSidecarRestoreGuardUntilNs = nowNs + (80ULL * NSEC_PER_MSEC);
+            CGWarpMouseCursorPosition(restored);
+            CGAssociateMouseAndMouseCursorPosition(true);
+            CGEventSetLocation(event, restored);
+        } else {
+            // Cursor is already parked at Mac origin; let the physical move proceed naturally
+            // without warping, and arm a brief guard only if the event still carried a stale point.
+            CGPoint evLoc = CGEventGetLocation(event);
+            double dist = fabs(evLoc.x - origin.x) + fabs(evLoc.y - origin.y);
+            if (dist > 120.0) {
+                CGPoint restored = CGPointMake(origin.x + dx, origin.y + dy);
+                gSidecarRestoreOrigin = restored;
+                gSidecarRestoreGuardUntilNs = nowNs + (80ULL * NSEC_PER_MSEC);
+                CGWarpMouseCursorPosition(restored);
+                CGAssociateMouseAndMouseCursorPosition(true);
+                CGEventSetLocation(event, restored);
+            } else {
+                gSidecarRestoreGuardUntilNs = 0;
+            }
         }
-        gSidecarLastWarpNs = id_monotonic_ns();
-        CGWarpMouseCursorPosition(restored);
-        CGAssociateMouseAndMouseCursorPosition(true);
-        CGEventSetLocation(event, restored);
         id_sidecar_show_cursor_locked();
     } else {
         id_sidecar_show_cursor_locked();
@@ -5239,6 +5381,10 @@ static void *id_sidecar_tap_thread_main(void *arg) {
         os_unfair_lock_lock(&gSidecarLock);
         atomic_store_explicit(&gSidecarTapReady, NO, memory_order_release);
         atomic_store_explicit(&gSidecarActive, NO, memory_order_release);
+        gSidecarButtonDown = NO;
+        gSidecarParkedAtOrigin = NO;
+        gSidecarTouchGen++;
+        gSidecarRestoreGuardUntilNs = 0;
         id_sidecar_show_cursor_locked();
         CFMachPortRef oldTap = gSidecarEventTap;
         CFRunLoopSourceRef oldSrc = gSidecarTapSource;
@@ -5356,8 +5502,11 @@ void id_macos_restore_sidecar_cursor(void) {
     os_unfair_lock_lock(&gSidecarLock);
     BOOL wasActive = atomic_exchange_explicit(&gSidecarActive, NO, memory_order_acq_rel);
     CGPoint origin = gSidecarSavedOrigin;
+    gSidecarButtonDown = NO;
+    gSidecarParkedAtOrigin = NO;
+    gSidecarTouchGen++;
+    gSidecarRestoreGuardUntilNs = 0;
     if (wasActive) {
-        gSidecarLastWarpNs = id_monotonic_ns();
         CGWarpMouseCursorPosition(origin);
         CGAssociateMouseAndMouseCursorPosition(true);
     }
@@ -5377,16 +5526,21 @@ void id_macos_set_sidecar_touch_enabled(int32_t enabled) {
 }
 
 static void id_sidecar_clear_for_non_sidecar_input(void) {
-    if (atomic_load_explicit(&gSidecarActive, memory_order_acquire) ||
-        atomic_load_explicit(&gSidecarCursorHidden, memory_order_acquire)) {
-        os_unfair_lock_lock(&gSidecarLock);
-        atomic_store_explicit(&gSidecarActive, NO, memory_order_release);
-        id_sidecar_show_cursor_locked();
-        os_unfair_lock_unlock(&gSidecarLock);
-    }
+    os_unfair_lock_lock(&gSidecarLock);
+    atomic_store_explicit(&gSidecarActive, NO, memory_order_release);
+    gSidecarButtonDown = NO;
+    gSidecarParkedAtOrigin = NO;
+    gSidecarTouchGen++;
+    gSidecarRestoreGuardUntilNs = 0;
+    id_sidecar_show_cursor_locked();
+    os_unfair_lock_unlock(&gSidecarLock);
 }
 
-static void id_sidecar_begin_touch_if_needed(BOOL *outFallbackRestore, CGPoint *outFallbackOrigin) {
+static uint64_t id_sidecar_begin_touch_if_needed(
+    BOOL buttonDown,
+    BOOL *outFallbackRestore,
+    CGPoint *outFallbackOrigin
+) {
     if (outFallbackRestore) *outFallbackRestore = NO;
     BOOL tapReady = id_sidecar_ensure_tap_started();
     CGPoint curLoc = CGPointZero;
@@ -5400,12 +5554,17 @@ static void id_sidecar_begin_touch_if_needed(BOOL *outFallbackRestore, CGPoint *
         }
     }
     os_unfair_lock_lock(&gSidecarLock);
+    gSidecarRestoreGuardUntilNs = 0;
     if (!atomic_load_explicit(&gSidecarActive, memory_order_acquire)) {
         if (hasCur) {
             gSidecarSavedOrigin = curLoc;
             atomic_store_explicit(&gSidecarActive, YES, memory_order_release);
         }
     }
+    gSidecarTouchGen++;
+    uint64_t gen = gSidecarTouchGen;
+    gSidecarButtonDown = buttonDown;
+    gSidecarParkedAtOrigin = NO;
     if (tapReady) {
         id_sidecar_hide_cursor_locked();
     } else if (atomic_load_explicit(&gSidecarActive, memory_order_acquire)) {
@@ -5413,7 +5572,18 @@ static void id_sidecar_begin_touch_if_needed(BOOL *outFallbackRestore, CGPoint *
         if (outFallbackRestore) *outFallbackRestore = YES;
         if (outFallbackOrigin) *outFallbackOrigin = gSidecarSavedOrigin;
     }
-    gSidecarLastWarpNs = id_monotonic_ns();
+    os_unfair_lock_unlock(&gSidecarLock);
+    return gen;
+}
+
+static void id_sidecar_reassert_hidden_after_post(BOOL useSidecar, BOOL fallbackRestore) {
+    if (!useSidecar || fallbackRestore) {
+        return;
+    }
+    os_unfair_lock_lock(&gSidecarLock);
+    if (atomic_load_explicit(&gSidecarActive, memory_order_acquire)) {
+        id_sidecar_hide_cursor_locked();
+    }
     os_unfair_lock_unlock(&gSidecarLock);
 }
 
@@ -5423,7 +5593,9 @@ static void id_sidecar_finish_fallback_restore(BOOL shouldRestore, CGPoint origi
     }
     os_unfair_lock_lock(&gSidecarLock);
     atomic_store_explicit(&gSidecarActive, NO, memory_order_release);
-    gSidecarLastWarpNs = id_monotonic_ns();
+    gSidecarButtonDown = NO;
+    gSidecarParkedAtOrigin = NO;
+    gSidecarTouchGen++;
     CGWarpMouseCursorPosition(origin);
     CGAssociateMouseAndMouseCursorPosition(true);
     id_sidecar_show_cursor_locked();
@@ -5449,13 +5621,18 @@ int32_t id_macos_move_cursor_to_display(void *handle, int32_t sidecar_touch) {
         CFRelease(curEv);
         alreadyInside = CGRectContainsPoint(bounds, curLoc);
     }
+    BOOL useSidecar = (sidecar_touch != 0);
     BOOL fallbackRestore = NO;
-    if (sidecar_touch != 0) {
-        id_sidecar_begin_touch_if_needed(&fallbackRestore, NULL);
+    uint64_t touchGen = 0;
+    if (useSidecar) {
+        touchGen = id_sidecar_begin_touch_if_needed(NO, &fallbackRestore, NULL);
     } else {
         id_sidecar_clear_for_non_sidecar_input();
     }
     if (alreadyInside) {
+        if (useSidecar && !fallbackRestore) {
+            id_sidecar_schedule_park_at_origin(touchGen, 80);
+        }
         return 0;
     }
     CGPoint localPt = CGPointMake(bounds.size.width * 0.5, bounds.size.height * 0.5);
@@ -5463,18 +5640,23 @@ int32_t id_macos_move_cursor_to_display(void *handle, int32_t sidecar_touch) {
     ctrl->_lastInputLocalX = localPt.x;
     ctrl->_lastInputLocalY = localPt.y;
     ctrl->_hasLastInputPoint = YES;
-    os_unfair_lock_lock(&gSidecarLock);
-    gSidecarLastWarpNs = id_monotonic_ns();
-    os_unfair_lock_unlock(&gSidecarLock);
+    atomic_store_explicit(&gSidecarInTouchInjection, YES, memory_order_release);
     id_warp_cursor_to_display(targetDisplay, localPt, globalPt, usedFallback);
-    CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, globalPt, kCGMouseButtonLeft);
-    if (move) {
-        id_tag_injected_event(move);
-        CGEventPost(kCGHIDEventTap, move);
-        CFRelease(move);
+    if (!useSidecar) {
+        CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, globalPt, kCGMouseButtonLeft);
+        if (move) {
+            id_tag_injected_event(move);
+            CGEventPost(kCGHIDEventTap, move);
+            CFRelease(move);
+        }
     }
+    atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
+    id_sidecar_reassert_hidden_after_post(useSidecar, fallbackRestore);
     // Give WindowServer a brief moment to register the pointer on this display before hotkey injection.
     usleep(15000);
+    if (useSidecar && !fallbackRestore) {
+        id_sidecar_schedule_park_at_origin(touchGen, 80);
+    }
     return fallbackRestore ? 1 : 0;
 }
 
@@ -5546,11 +5728,20 @@ void id_macos_inject_mouse(
         return;
     }
 
+    if (kind == 1 && atomic_load_explicit(&ctrl->_suppressRightClickTail, memory_order_acquire)) {
+        return;
+    }
+    if ((kind == 2 || kind == 3) && atomic_exchange_explicit(&ctrl->_suppressRightClickTail, NO, memory_order_acq_rel)) {
+        return;
+    }
+
     BOOL useSidecar = (sidecar_touch != 0);
     BOOL fallbackRestore = NO;
     CGPoint fallbackOrigin = CGPointZero;
+    BOOL touchButtonDown = (kind == 0 || kind == 1 || kind == 5);
+    uint64_t touchGen = 0;
     if (useSidecar) {
-        id_sidecar_begin_touch_if_needed(&fallbackRestore, &fallbackOrigin);
+        touchGen = id_sidecar_begin_touch_if_needed(touchButtonDown, &fallbackRestore, &fallbackOrigin);
     } else {
         id_sidecar_clear_for_non_sidecar_input();
     }
@@ -5560,12 +5751,15 @@ void id_macos_inject_mouse(
     // menu is never disturbed or dismissed.
     if (kind == 4) {
         atomic_store_explicit(&ctrl->_suppressRightClickTail, YES, memory_order_release);
+        atomic_store_explicit(&gSidecarInTouchInjection, YES, memory_order_release);
         id_warp_cursor_to_display(targetDisplay, localPt, pt, usedFallback);
-        CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
-        if (move) {
-            id_tag_injected_event(move);
-            CGEventPost(kCGSessionEventTap, move);
-            CFRelease(move);
+        if (!useSidecar) {
+            CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+            if (move) {
+                id_tag_injected_event(move);
+                CGEventPost(kCGSessionEventTap, move);
+                CFRelease(move);
+            }
         }
         CGEventRef down = CGEventCreateMouseEvent(NULL, kCGEventRightMouseDown, pt, kCGMouseButtonRight);
         CGEventRef up = CGEventCreateMouseEvent(NULL, kCGEventRightMouseUp, pt, kCGMouseButtonRight);
@@ -5579,13 +5773,12 @@ void id_macos_inject_mouse(
             CGEventPost(kCGSessionEventTap, up);
             CFRelease(up);
         }
+        atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
+        id_sidecar_reassert_hidden_after_post(useSidecar, fallbackRestore);
+        if (useSidecar && !fallbackRestore) {
+            id_sidecar_schedule_park_at_origin(touchGen, 45);
+        }
         id_sidecar_finish_fallback_restore(fallbackRestore, fallbackOrigin);
-        return;
-    }
-    if (kind == 1 && atomic_load_explicit(&ctrl->_suppressRightClickTail, memory_order_acquire)) {
-        return;
-    }
-    if ((kind == 2 || kind == 3) && atomic_exchange_explicit(&ctrl->_suppressRightClickTail, NO, memory_order_acq_rel)) {
         return;
     }
     if (kind == 0 || kind == 5) {
@@ -5595,13 +5788,17 @@ void id_macos_inject_mouse(
     // Warp cursor onto target display before mouse-down (`kind == 0` / `5`) so WindowServer never
     // clamps clicks onto the primary Mac display. For drags (`kind == 1`), warp position only
     // without inserting a stray `kCGEventMouseMoved` that would break AppKit drag sessions.
+    // Under Sidecar touch, skip synthetic `kCGEventMouseMoved` so WindowServer does not unhide the cursor.
+    atomic_store_explicit(&gSidecarInTouchInjection, YES, memory_order_release);
     if (kind == 0 || kind == 5) {
         id_warp_cursor_to_display(targetDisplay, localPt, pt, usedFallback);
-        CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
-        if (move) {
-            id_tag_injected_event(move);
-            CGEventPost(kCGSessionEventTap, move);
-            CFRelease(move);
+        if (!useSidecar) {
+            CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+            if (move) {
+                id_tag_injected_event(move);
+                CGEventPost(kCGSessionEventTap, move);
+                CFRelease(move);
+            }
         }
     } else if (kind == 1) {
         CGEventRef curEv = CGEventCreate(NULL);
@@ -5640,6 +5837,11 @@ void id_macos_inject_mouse(
         CGEventPost(kCGSessionEventTap, ev);
         CFRelease(ev);
     }
+    atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
+    id_sidecar_reassert_hidden_after_post(useSidecar, fallbackRestore);
+    if (useSidecar && !fallbackRestore && (kind == 2 || kind == 3)) {
+        id_sidecar_schedule_park_at_origin(touchGen, 45);
+    }
     if (fallbackRestore && (kind == 2 || kind == 3)) {
         id_sidecar_finish_fallback_restore(YES, fallbackOrigin);
     }
@@ -5652,8 +5854,9 @@ void id_macos_inject_scroll(void *handle, double dx, double dy, int32_t sidecar_
     BOOL useSidecar = (sidecar_touch != 0);
     BOOL fallbackRestore = NO;
     CGPoint fallbackOrigin = CGPointZero;
+    uint64_t touchGen = 0;
     if (useSidecar) {
-        id_sidecar_begin_touch_if_needed(&fallbackRestore, &fallbackOrigin);
+        touchGen = id_sidecar_begin_touch_if_needed(NO, &fallbackRestore, &fallbackOrigin);
     } else {
         id_sidecar_clear_for_non_sidecar_input();
     }
@@ -5663,6 +5866,7 @@ void id_macos_inject_scroll(void *handle, double dx, double dy, int32_t sidecar_
     CGDirectDisplayID targetDisplay = (display_id != 0) ? display_id : CGMainDisplayID();
     BOOL usedFallback = NO;
     CGRect bounds = id_resolve_display_bounds(ctrl, targetDisplay, &usedFallback);
+    atomic_store_explicit(&gSidecarInTouchInjection, YES, memory_order_release);
     if (bounds.size.width > 0.0 && bounds.size.height > 0.0) {
         CGEventRef curEv = CGEventCreate(NULL);
         BOOL inside = NO;
@@ -5679,11 +5883,13 @@ void id_macos_inject_scroll(void *handle, double dx, double dy, int32_t sidecar_
                 : (bounds.size.height * 0.5);
             CGPoint pt = CGPointMake(bounds.origin.x + lx, bounds.origin.y + ly);
             id_warp_cursor_to_display(targetDisplay, CGPointMake(lx, ly), pt, usedFallback);
-            CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
-            if (move) {
-                id_tag_injected_event(move);
-                CGEventPost(kCGSessionEventTap, move);
-                CFRelease(move);
+            if (!useSidecar) {
+                CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+                if (move) {
+                    id_tag_injected_event(move);
+                    CGEventPost(kCGSessionEventTap, move);
+                    CFRelease(move);
+                }
             }
         }
     }
@@ -5692,6 +5898,11 @@ void id_macos_inject_scroll(void *handle, double dx, double dy, int32_t sidecar_
     int32_t ix = (int32_t)llround(ctrl->_scrollRemX);
     int32_t iy = (int32_t)llround(ctrl->_scrollRemY);
     if (ix == 0 && iy == 0) {
+        atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
+        id_sidecar_reassert_hidden_after_post(useSidecar, fallbackRestore);
+        if (useSidecar && !fallbackRestore) {
+            id_sidecar_schedule_park_at_origin(touchGen, 120);
+        }
         id_sidecar_finish_fallback_restore(fallbackRestore, fallbackOrigin);
         return;
     }
@@ -5702,6 +5913,11 @@ void id_macos_inject_scroll(void *handle, double dx, double dy, int32_t sidecar_
         id_tag_injected_event(ev);
         CGEventPost(kCGSessionEventTap, ev);
         CFRelease(ev);
+    }
+    atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
+    id_sidecar_reassert_hidden_after_post(useSidecar, fallbackRestore);
+    if (useSidecar && !fallbackRestore) {
+        id_sidecar_schedule_park_at_origin(touchGen, 120);
     }
     id_sidecar_finish_fallback_restore(fallbackRestore, fallbackOrigin);
 }

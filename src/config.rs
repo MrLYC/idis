@@ -553,6 +553,14 @@ pub struct AppConfig {
     #[arg(long, default_value_t = false, env = "IDIS_TLS_TAILSCALE", help_heading = "Web Console & P2P")]
     pub tls_tailscale: bool,
 
+    /// Allow plain HTTP fallback on the TLS-enabled Web Admin port when accessed via IP or custom hostname (default: false, redirects to HTTPS)
+    #[arg(long, default_value_t = false, env = "IDIS_TLS_ALLOW_HTTP", conflicts_with = "no_tls_allow_http", help_heading = "Web Console & P2P")]
+    pub tls_allow_http: bool,
+
+    /// Explicitly disable plain HTTP fallback on the TLS-enabled Web Admin port (overrides ~/.config/idis.yaml)
+    #[arg(long = "no-tls-allow-http", default_value_t = false, conflicts_with = "tls_allow_http", help_heading = "Web Console & P2P")]
+    pub no_tls_allow_http: bool,
+
     /// Default virtual/main display width for Web secondary screen (0 = auto match host main display / iPad; default: 1280)
     #[arg(long, default_value_t = 1280, help_heading = "Web Console & P2P")]
     pub web_width: u32,
@@ -677,6 +685,10 @@ mod tests {
         assert!(
             !cfg.use_system_proxy,
             "system/environment proxy must be disabled by default (opt-in via --use-system-proxy)"
+        );
+        assert!(
+            !cfg.tls_allow_http,
+            "plain HTTP fallback on TLS Admin port must be disabled by default"
         );
         assert!(!cfg.web, "Web control panel must be disabled by default");
         assert_eq!(cfg.web_bind, "127.0.0.1:8787", "Web panel must bind localhost by default");

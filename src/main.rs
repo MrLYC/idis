@@ -429,6 +429,7 @@ fn main() -> Result<()> {
         conn_info.apply_tls(
             ts.enabled,
             ts.dns_name.as_deref(),
+            registry.is_tls_allow_http(),
             Some(wh.addr.port()),
             wh.viewer_addr().map(|a| a.port()),
         );

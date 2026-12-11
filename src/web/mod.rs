@@ -1822,39 +1822,19 @@ fn run_web_accept_loop(
                                 debug!("[web {peer}] connection ended: {e:#}");
                             }
                         }
-                        Ok(tls::AcceptOutcome::PlainHttpOnHttpsPort(mut raw_tcp)) => {
-                            // Gracefully redirect accidental `http://` visits on an HTTPS listener to `https://`.
-                            let mut redirect_host = st_c
-                                .tls_status()
-                                .dns_name
-                                .map(|d| format!("{d}:{}", st_c.web_addr.port()));
-                            let mut req_path = "/".to_string();
-                            if let Ok(Some(req)) = http::read_http_request(&raw_tcp) {
-                                if !req.path.is_empty() && req.path.starts_with('/') {
-                                    req_path = match req.query {
-                                        Some(q) if !q.is_empty() => format!("{}?{q}", req.path),
-                                        _ => req.path,
-                                    };
-                                }
-                                if let Some(h) = req.headers.get("host").map(|s| s.trim()) {
-                                    let safe_host = !h.is_empty()
-                                        && h.len() <= 255
-                                        && !h.contains('\r')
-                                        && !h.contains('\n')
-                                        && !h.contains('/');
-                                    if safe_host {
-                                        redirect_host = Some(h.to_string());
-                                    }
-                                }
+                        Ok(tls::AcceptOutcome::PlainHttpOnHttpsPort(raw_tcp)) => {
+                            // Route plain HTTP on a TLS listener into `handle_connection`, which applies
+                            // scope- and policy-aware HTTPS redirect (301/302) or dual-mode HTTP/WS fallback.
+                            if let Err(e) = handle_connection(
+                                tls::WebStream::Plain(raw_tcp),
+                                peer,
+                                st_c,
+                                stop_c,
+                                stop_gc,
+                                scope,
+                            ) {
+                                debug!("[web {peer}] plain HTTP on TLS port ended: {e:#}");
                             }
-                            if let Some(host_val) = redirect_host {
-                                let loc = format!("https://{host_val}{req_path}");
-                                let resp = format!(
-                                    "HTTP/1.1 301 Moved Permanently\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                                );
-                                let _ = raw_tcp.write_all(resp.as_bytes());
-                            }
-                            let _ = raw_tcp.shutdown(Shutdown::Both);
                         }
                         Err(e) => {
                             debug!("[web {peer}] TLS accept failed: {e:#}");

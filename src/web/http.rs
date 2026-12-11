@@ -93,10 +93,6 @@ pub(super) fn read_http_request_with_deadline(
     })
 }
 
-pub(super) fn read_http_request(stream: &TcpStream) -> Result<Option<HttpRequest>> {
-    read_http_request_with_deadline(stream, Instant::now() + HTTP_REQUEST_DEADLINE)
-}
-
 pub(super) fn read_http_request_from<R: Read>(
     reader: &mut R,
     deadline: Instant,

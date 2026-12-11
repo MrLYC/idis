@@ -344,30 +344,37 @@ export function AutoScreenshotCard({ state, syncGen = 0, onRefresh }: AutoScreen
         </div>
 
         <div class="sku-row">
-          <div class="sku-label">自动停止条件</div>
+          <div class="sku-label">主机锁屏时</div>
           <div class="sku-body">
-            <div class="row" style={{ gap: '8px' }}>
-              <SkuChips
-                id="autoShotStopLockChips"
-                disabled={locked}
-                options={[
-                  { value: 'on', label: '主机锁屏自动停止', okStyle: true },
-                  { value: 'off', label: '锁屏继续' },
-                ]}
-                selected={draft.stopOnLock ? 'on' : 'off'}
-                onSelect={(val) => patchDraft({ stopOnLock: val === 'on' })}
-              />
-              <SkuChips
-                id="autoShotStopGoneChips"
-                disabled={locked}
-                options={[
-                  { value: 'on', label: '目标屏断开自动停止', okStyle: true },
-                  { value: 'off', label: '断开等待重连' },
-                ]}
-                selected={draft.stopOnScreenGone ? 'on' : 'off'}
-                onSelect={(val) => patchDraft({ stopOnScreenGone: val === 'on' })}
-              />
-            </div>
+            <SkuChips
+              id="autoShotStopLockChips"
+              disabled={locked}
+              options={[
+                { value: 'on', label: '自动停止', okStyle: true },
+                { value: 'off', label: '继续截屏' },
+              ]}
+              selected={draft.stopOnLock ? 'on' : 'off'}
+              onSelect={(val) => patchDraft({ stopOnLock: val === 'on' })}
+            />
+            {state.host.capabilities?.screen_lock_detection === false && (
+              <div class="sku-note">当前系统不支持自动检测系统手动锁屏，仅通过 idis 锁屏时会触发。</div>
+            )}
+          </div>
+        </div>
+
+        <div class="sku-row">
+          <div class="sku-label">目标屏断开时</div>
+          <div class="sku-body">
+            <SkuChips
+              id="autoShotStopGoneChips"
+              disabled={locked}
+              options={[
+                { value: 'on', label: '自动停止', okStyle: true },
+                { value: 'off', label: '等待重连' },
+              ]}
+              selected={draft.stopOnScreenGone ? 'on' : 'off'}
+              onSelect={(val) => patchDraft({ stopOnScreenGone: val === 'on' })}
+            />
           </div>
         </div>
 

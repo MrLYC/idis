@@ -101,16 +101,38 @@ impl HostConnectionInfo {
         self.web_viewer_urls.first().map(String::as_str)
     }
 
-    /// Upgrade Web Admin & Viewer URLs to `https://` when TLS is active, and prepend the verified
-    /// Tailscale MagicDNS URL as the primary endpoint when available.
+    /// Apply TLS URL policy:
+    /// - When a verified certificate DNS name is known (e.g. Tailscale MagicDNS `*.ts.net`),
+    ///   prepend `https://{dns}:{port}/...` as the primary endpoint without rewriting raw IP
+    ///   addresses to broken `https://<IP>` URLs (keeping LAN `http://<IP>/view` fallbacks for
+    ///   viewers, and keeping `http://<IP>/` admin fallbacks only when `tls_allow_http == true`).
+    /// - For custom certificates without a single `tls_dns_name`, upgrade URLs to `https://`.
     pub fn apply_tls(
         &mut self,
         tls_enabled: bool,
         tls_dns_name: Option<&str>,
+        tls_allow_http: bool,
         admin_port: Option<u16>,
         viewer_port: Option<u16>,
     ) {
         if !tls_enabled {
+            return;
+        }
+        if let Some(dns) = tls_dns_name.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(port) = admin_port {
+                let primary_admin = format!("https://{dns}:{port}/");
+                if tls_allow_http {
+                    self.web_admin_urls.retain(|u| u != &primary_admin);
+                    self.web_admin_urls.insert(0, primary_admin);
+                } else {
+                    self.web_admin_urls = vec![primary_admin];
+                }
+            }
+            if let Some(port) = viewer_port {
+                let primary_viewer = format!("https://{dns}:{port}/view");
+                self.web_viewer_urls.retain(|u| u != &primary_viewer);
+                self.web_viewer_urls.insert(0, primary_viewer);
+            }
             return;
         }
         for u in &mut self.web_admin_urls {
@@ -121,20 +143,6 @@ impl HostConnectionInfo {
         for u in &mut self.web_viewer_urls {
             if let Some(rest) = u.strip_prefix("http://") {
                 *u = format!("https://{rest}");
-            }
-        }
-        if let Some(dns) = tls_dns_name.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(port) = admin_port {
-                let primary_admin = format!("https://{dns}:{port}/");
-                if !self.web_admin_urls.contains(&primary_admin) {
-                    self.web_admin_urls.insert(0, primary_admin);
-                }
-            }
-            if let Some(port) = viewer_port {
-                let primary_viewer = format!("https://{dns}:{port}/view");
-                if !self.web_viewer_urls.contains(&primary_viewer) {
-                    self.web_viewer_urls.insert(0, primary_viewer);
-                }
             }
         }
     }
@@ -998,6 +1006,76 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
         assert!(!split_closed.web_viewer_listening);
         assert_eq!(split_closed.web_viewer_port, None);
         assert!(split_closed.web_viewer_urls.is_empty());
+    }
+
+    #[test]
+    fn apply_tls_tailscale_dual_mode_preserves_http_fallbacks_and_never_emits_https_ip() {
+        let lan = vec!["192.0.2.100".to_string()];
+        let mut strict = HostConnectionInfo::build_with_viewer(
+            lan.clone(),
+            None,
+            None,
+            Some(SocketAddr::from(([0, 0, 0, 0], 8787))),
+            Some(SocketAddr::from(([0, 0, 0, 0], 54321))),
+        );
+        strict.apply_tls(
+            true,
+            Some("demo-host.tail1234.ts.net"),
+            false,
+            Some(8787),
+            Some(54321),
+        );
+        assert_eq!(
+            strict.web_admin_urls,
+            vec!["https://demo-host.tail1234.ts.net:8787/"]
+        );
+        assert_eq!(
+            strict.web_viewer_urls,
+            vec![
+                "https://demo-host.tail1234.ts.net:54321/view",
+                "http://192.0.2.100:54321/view",
+            ]
+        );
+
+        let mut allow_http = HostConnectionInfo::build_with_viewer(
+            lan.clone(),
+            None,
+            None,
+            Some(SocketAddr::from(([0, 0, 0, 0], 8787))),
+            Some(SocketAddr::from(([0, 0, 0, 0], 54321))),
+        );
+        allow_http.apply_tls(
+            true,
+            Some("demo-host.tail1234.ts.net"),
+            true,
+            Some(8787),
+            Some(54321),
+        );
+        assert_eq!(
+            allow_http.web_admin_urls,
+            vec![
+                "https://demo-host.tail1234.ts.net:8787/",
+                "http://192.0.2.100:8787/",
+            ]
+        );
+        assert_eq!(
+            allow_http.web_viewer_urls,
+            vec![
+                "https://demo-host.tail1234.ts.net:54321/view",
+                "http://192.0.2.100:54321/view",
+            ]
+        );
+
+        let mut custom = HostConnectionInfo::build_with_viewer(
+            lan,
+            None,
+            None,
+            Some(SocketAddr::from(([0, 0, 0, 0], 8787))),
+            Some(SocketAddr::from(([0, 0, 0, 0], 54321))),
+        );
+        custom.apply_tls(true, None, false, Some(8787), Some(54321));
+        assert_eq!(custom.web_admin_urls, vec!["https://192.0.2.100:8787/"]);
+        assert_eq!(custom.web_viewer_urls, vec!["https://192.0.2.100:54321/view"]);
     }
 
     #[test]

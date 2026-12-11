@@ -4128,3 +4128,79 @@ use std::time::Duration;
         reg.close_all();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn viewer_cursor_mode_hides_server_cursor_for_sole_controller_and_restores_on_multi_viewer_or_revoke() {
+        use clap::Parser;
+        let mut cfg = AppConfig::try_parse_from(["idis"]).unwrap();
+        cfg.config_file = Some("none".to_string());
+        cfg.trusted_devices_file = Some("none".to_string());
+        cfg.max_web_viewers = 4;
+        cfg.web_screen_mode = Some(crate::config::WebScreenMode::Main);
+        let mock = Arc::new(crate::platform::mock::MockBackend::new());
+        let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+
+        let sub1 = reg
+            .subscribe_web_stream_with_identity(
+                "10.0.0.10:51001".to_string(),
+                None,
+                Some("fp:ctrlcursor1".to_string()),
+                Some("Chrome".to_string()),
+                false,
+            )
+            .unwrap();
+        let vid1 = sub1.id;
+
+        let last_show_cursor = || {
+            mock.recorded_show_cursor
+                .lock()
+                .unwrap()
+                .last()
+                .copied()
+                .unwrap_or(true)
+        };
+
+        // Default: composited server cursor is shown
+        assert!(last_show_cursor());
+
+        // Grant controller & switch Viewer preference to client cursor -> server cursor hides
+        assert!(reg.set_web_viewer_control(vid1, true).unwrap());
+        reg.set_web_viewer_prefer_client_cursor(vid1, true);
+        assert!(
+            !last_show_cursor(),
+            "sole active controller requesting client cursor must hide host-composited cursor"
+        );
+
+        // Authorized controller can also read/write clipboard even when global iPad allow_input=false
+        *mock.clipboard_text.lock().unwrap() = "from-host".to_string();
+        assert_eq!(reg.read_host_clipboard_for_viewer(vid1).unwrap(), "from-host");
+
+        // Second viewer joins same capture -> server cursor MUST restore so read-only viewer sees cursor
+        let sub2 = reg
+            .subscribe_web_stream_with_identity(
+                "10.0.0.11:51002".to_string(),
+                None,
+                Some("fp:readonly2".to_string()),
+                Some("Safari".to_string()),
+                false,
+            )
+            .unwrap();
+        reg.sync_web_captures_show_cursor();
+        assert!(
+            last_show_cursor(),
+            "when another viewer shares the capture, server cursor must be restored"
+        );
+        drop(sub2);
+        reg.sync_web_captures_show_cursor();
+        assert!(!last_show_cursor());
+
+        // Revoking controller immediately restores server cursor
+        assert!(!reg.set_web_viewer_control(vid1, false).unwrap());
+        assert!(
+            last_show_cursor(),
+            "revoking controller must immediately restore host-composited cursor"
+        );
+
+        drop(sub1);
+        reg.close_all();
+    }

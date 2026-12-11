@@ -273,6 +273,7 @@ function startStream() {
           }
           if (remoteControlGranted) {
             remoteControlActive = true;
+            sendViewerCursorModePref();
             if (!prevGranted) {
               resetViewZoom();
               showToast(
@@ -358,7 +359,12 @@ function startStream() {
             setStreamStatus('主机已锁屏，投屏已暂停（解锁后自动恢复）', 'warn');
           } else {
             if (video) video.style.opacity = '1';
-            setStreamStatus('主机已解锁，正在恢复画面...', 'ok');
+            syncRemoteCursorLocalHide();
+            if (video && (video as HTMLVideoElement).readyState >= 2) {
+              setStreamStatus('实时画面中', 'ok');
+            } else {
+              setStreamStatus('主机已解锁，正在恢复画面...', 'ok');
+            }
           }
           return;
         }
@@ -385,8 +391,12 @@ function startStream() {
   myWs.onclose = async (ev) => {
     if (ws !== myWs || streamGen !== myGen) return;
     ws = null;
+    remoteControlGranted = false;
+    remoteControlActive = false;
+    ctrlPointerDown = false;
     teardownP2p();
     resetRemoteCursorState();
+    updateControlUi();
     if (debugStatsTimer) { clearInterval(debugStatsTimer); debugStatsTimer = null; }
     if (wsWatchdogTimer) { clearInterval(wsWatchdogTimer); wsWatchdogTimer = null; }
     if (mseRecoverTimer) { clearTimeout(mseRecoverTimer); mseRecoverTimer = null; }
@@ -478,6 +488,8 @@ function stopStream(preserveMseCounter = false) {
   teardownP2p();
   remoteControlGranted = false;
   remoteControlActive = false;
+  canSelfToggleControl = false;
+  hostCanSendSas = false;
   ctrlPointerDown = false;
   updateControlUi();
   setStreamSourceBadge('', null);
@@ -540,16 +552,37 @@ function stopStream(preserveMseCounter = false) {
   resetViewZoom();
 }
 
+let lastReconnectClickAt = 0;
 function reconnectStream(preserveMseCounter = false) {
+  const now = Date.now();
+  if (!preserveMseCounter && now - lastReconnectClickAt < 500) return;
+  lastReconnectClickAt = now;
   manualReconnectRequired = false;
   reconnectAttempt = 0;
   stopStream(preserveMseCounter);
   checkAuth();
 }
 
+function syncFitButtonUi() {
+  const stage = document.getElementById('viewerStage');
+  const isFill = !!(stage && stage.classList.contains('fill'));
+  const label = isFill ? '铺满画面' : '适应画面';
+  for (const id of ['btnToggleFit', 'fsBtnToggleFit']) {
+    const btn = document.getElementById(id);
+    if (!btn) continue;
+    btn.textContent = label;
+    btn.setAttribute('aria-pressed', isFill ? 'true' : 'false');
+    btn.classList.toggle('primary', isFill);
+  }
+}
+
 function toggleFit() {
   if (isRemoteControlActive()) return;
-  document.getElementById('viewerStage').classList.toggle('fill');
+  const stage = document.getElementById('viewerStage');
+  if (!stage) return;
+  const isFill = stage.classList.toggle('fill');
+  syncFitButtonUi();
   resetViewZoom();
+  showToast(isFill ? '已切换为铺满裁剪显示' : '已切换为完整适应显示', 'info');
 }
 

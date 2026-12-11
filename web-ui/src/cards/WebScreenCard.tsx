@@ -152,8 +152,13 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
       return;
     }
     markSaved(draft);
-    setMsg({ text: '网页副屏设置已保存并生效', kind: 'ok' });
-    showToast('网页副屏设置已应用', 'ok');
+    const lowPowerClamped =
+      !!s.low_power && (payload.max_web_viewers !== undefined || payload.p2p_relay_enabled !== undefined);
+    const okMsg = lowPowerClamped
+      ? '设置已保存（当前处于省电模式，对外观看与 P2P 将在退出省电后生效）'
+      : '网页副屏设置已保存并生效';
+    setMsg({ text: okMsg, kind: lowPowerClamped ? 'warn' : 'ok' });
+    showToast(lowPowerClamped ? okMsg : '网页副屏设置已应用', lowPowerClamped ? 'info' : 'ok');
     await onRefresh();
   };
 
@@ -222,6 +227,7 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
         <span class="row">
           {dirty && <span class="badge warn" id="webDirtyBadge">待应用</span>}
           <span class="badge info" id="webScreenModeBadge">{modeBadgeLabel}</span>
+          <span style={{ color: 'var(--muted)', fontSize: '12px' }}>快速预览：</span>
           <ScreenSelect
             id="webQuickPreviewSelect"
             value={quickPreviewTarget}
@@ -478,12 +484,15 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
                 <SkuChips
                   id="webP2pChips"
                   options={[
-                    { value: 'on', label: '自动接力（≥2 人省上行）', okStyle: true },
-                    { value: 'off', label: '关闭（仅主机直推）' },
+                    { value: 'on', label: '自动开启（推荐）', okStyle: true },
+                    { value: 'off', label: '关闭' },
                   ]}
                   selected={draft.p2pEnabled ? 'on' : 'off'}
                   onSelect={(val) => patchDraft({ p2pEnabled: val === 'on' })}
                 />
+                <div class="sku-note">
+                  ≥2 位局域网观众同时观看时自动开启浏览器间 P2P 接力以节省主机上行；关闭则始终由主机直推。
+                </div>
               </div>
             </div>
 
@@ -493,14 +502,16 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
                 <SkuChips
                   id="webCursorChips"
                   options={[
-                    { value: 'host', label: '画面内嵌鼠标' },
-                    { value: 'client', label: '客户端独立光标', okStyle: true },
+                    { value: 'host', label: '服务端画面内嵌' },
+                    { value: 'client', label: '客户端独立绘制', okStyle: true },
                   ]}
                   selected={draft.webClientCursor ? 'client' : 'host'}
                   onSelect={(val) => patchDraft({ webClientCursor: val === 'client' })}
                 />
                 <div class="sku-note">
-                  开启后网页副屏隐藏视频内光标、由浏览器独立叠层高频渲染（远程控屏自动消双光标；进入视频画中画时自动回退为画面内嵌鼠标）。
+                  {draft.screenMode === 'follow_ipad'
+                    ? '当前为「跟随 iPad 屏幕」，有 iPad 在线时将沿用 iPad 卡片的光标模式；单窗口共享固定使用服务端画面内嵌。'
+                    : '客户端独立绘制会隐藏视频内光标、由浏览器高频独立渲染；进入视频画中画或单窗口共享时自动回退为服务端画面内嵌。'}
                 </div>
               </div>
             </div>

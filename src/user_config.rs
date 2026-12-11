@@ -1212,6 +1212,9 @@ pub struct UserConfigFile {
     /// Auto-provision & renew HTTPS certificate via `tailscale cert`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tls_tailscale: bool,
+    /// Allow plain HTTP fallback on the TLS-enabled Web Admin port when accessed via IP or custom hostname (default: false).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tls_allow_http: bool,
     #[serde(default)]
     pub trusted_devices: Vec<TrustedDevice>,
 }
@@ -1253,6 +1256,7 @@ impl Default for UserConfigFile {
             tls_cert: String::new(),
             tls_key: String::new(),
             tls_tailscale: false,
+            tls_allow_http: false,
             trusted_devices: Vec::new(),
         }
     }
@@ -1876,5 +1880,25 @@ gestures:
         assert!(target.sidecar_touch);
         parsed.presets[0].apply_into_config(&mut target);
         assert!(!target.sidecar_touch);
+    }
+
+    #[test]
+    fn tls_allow_http_yaml_roundtrip() {
+        let def = UserConfigFile::default();
+        assert!(!def.tls_allow_http, "tls_allow_http must default to false");
+        let def_yaml = def.to_yaml_string().unwrap();
+        assert!(
+            !def_yaml.contains("tls_allow_http"),
+            "default false tls_allow_http should be omitted from YAML"
+        );
+
+        let cfg = UserConfigFile {
+            tls_allow_http: true,
+            ..UserConfigFile::default()
+        };
+        let yaml = cfg.to_yaml_string().unwrap();
+        assert!(yaml.contains("tls_allow_http: true"));
+        let parsed = UserConfigFile::from_yaml_str(&yaml).unwrap();
+        assert!(parsed.tls_allow_http);
     }
 }

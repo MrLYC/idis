@@ -3823,6 +3823,7 @@ fn chaos_auth_rotation_dynamic_listener_low_power_preset_wifi_storm() {
     let last_wifi = wifi_ctrl.addrs().unwrap();
     stop.store(true, Ordering::SeqCst);
     web.stop();
+    wifi_ctrl.stop();
     assert!(web.viewer_addr().is_none());
     assert!(!wifi_ctrl.is_running());
     assert!(wifi_ctrl.addrs().is_none());

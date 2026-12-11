@@ -61,7 +61,7 @@ details.card[open] > summary { margin-bottom: 12px; }
 .table-wrap table { min-width: 560px; }
 .sub-panel {
   background: var(--panel-alt); border: 1px solid var(--border); border-radius: 8px;
-  padding: 10px 12px; margin-top: 10px;
+  padding: 10px 12px; margin-top: 10px; min-width: 0; max-width: 100%;
 }
 .seg-group {
   display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden;
@@ -472,9 +472,13 @@ details.adv-section[open] > summary { color: var(--text); margin-bottom: 10px; }
 }
 .metrics-two-col {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
   gap: 10px;
   margin-top: 10px;
+}
+.metrics-two-col > *,
+.metrics-kpi-grid > * {
+  min-width: 0;
 }
 .hist-mini-bars {
   display: inline-flex;

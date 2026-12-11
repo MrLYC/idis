@@ -30,25 +30,30 @@ node tests/web_frontend_test.mjs
 
 ## Dual-Mode End-to-End Client Simulator (`examples/client_sim.rs`)
 
-You can test a live `idis` host without a physical tablet or extra browser using the built-in `client_sim` example (supports multi-resolution presets, live rotation, weak-network profiles, real `ffmpeg` H.264/fMP4 decode verification, and `ffplay` live preview):
+You can test a live `idis` host (or a self-hosted loopback server) without a physical tablet or extra browser using the built-in `client_sim` example. It supports HTTP/WS and **HTTPS/WSS** (`--insecure-tls`, `--ca-cert`, `--test-dual-http`), remote password-protected Admin auth (`--admin-token`), Web remote control / scroll / cursor / clipboard / screen hot-switch / PiP (`--control`, `--switch-screens`, `--pip-cycle`), USB PeerTalk single-stream multiplexing (`--transport usb`), slow-decode ACK delay & 4-corner edge gestures (`--decode-delay-ms`, `--edge-gesture-every`), fault injection & brute-force probes (`--inject-fault`, `--bruteforce-probes`), automated self-check diagnostics & Prometheus `/metrics` assertions (`--check-diagnostics`, `--check-metrics`), real `ffmpeg` H.264/fMP4 decode verification, and long-running `soak` stability tests:
 
 ```bash
-# 1) Simulate 2 Web Extended Screen viewers with rotation, weak Wi-Fi profile, and real FFmpeg decode check
+# 1) Simulate 2 Web viewers over HTTPS/WSS with remote control, screen hot-switch, PiP, and diagnostics/metrics checks
 cargo run --example client_sim -- web \
-  --admin-url http://127.0.0.1:8787 \
-  --token "your-passcode" \
-  --clients 2 --p2p-hello \
-  --cycle-res 1280x720,720x1280,1920x1080 --rotate-every 5 \
-  --net-profile wifi-weak --verify-decode --duration 20
+  --admin-url https://127.0.0.1:8787 --insecure-tls --test-dual-http \
+  --admin-token "your-admin-pass" --token "your-viewer-pass" \
+  --clients 2 --p2p-hello --control --test-clipboard \
+  --switch-screens main,web --switch-every 5 --pip-cycle 4:2 \
+  --net-profile wifi-weak --verify-decode \
+  --check-diagnostics --check-metrics --duration 20
 
-# 2) Simulate a legacy iPad Air Wi-Fi client with orientation rotation, jitter/stalls, and live ffplay preview
+# 2) Simulate a USB PeerTalk or legacy iPad Wi-Fi client with slow-decode delay, edge gestures, and live ffplay preview
 cargo run --example client_sim -- ipad \
-  --host 127.0.0.1 --port 56845 \
-  --preset ipad-air --rotate-every 5 \
-  --net-profile lossy-burst --verify-decode --preview --duration 30
+  --transport usb --host 127.0.0.1 --port 2345 \
+  --preset ipad-air --decode-delay-ms 40 \
+  --edge-gesture-every 5 --edge-gesture-slot lt \
+  --verify-decode --preview --duration 30
 
-# 3) Run the 4D Pareto Scenario Matrix scorecard (self-hosted loopback or against a live host)
-cargo run --example client_sim -- matrix --self-host --target web --per-profile-secs 4
+# 3) Run the 4D Pareto Scenario Matrix scorecard (self-hosted loopback or live host; web / ipad / usb / both)
+cargo run --example client_sim -- matrix --self-host --target web --per-profile-secs 4 --check-metrics
+
+# 4) Run long-running Soak stability cycles (Active -> Pause -> Idle Disconnect -> Wake Reconnect + zero-leak metrics)
+cargo run --example client_sim -- soak --self-host --cycles 3 --active-secs 5 --pause-secs 2 --idle-secs 2 --control
 ```
 
 ## 3-Tier Pareto Fuzz Testing Suite

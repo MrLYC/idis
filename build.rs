@@ -28,6 +28,27 @@ fn main() {
                         .flag(format!("-fsanitize={joined}"))
                         .flag("-fno-omit-frame-pointer");
                     println!("cargo:rustc-link-arg=-fsanitize={joined}");
+                    // `rustc` passes `-nodefaultlibs` to Apple Clang, which causes Clang to skip
+                    // linking `libclang_rt.*_osx_dynamic.dylib` even when `-fsanitize=...` is set.
+                    // Link the matching runtime dylib and rpath explicitly from Clang's resource dir.
+                    if let Some(darwin_dir) = macos_clang_darwin_runtime_dir() {
+                        println!("cargo:rustc-link-arg=-Wl,-rpath,{}", darwin_dir.display());
+                        let mut dylibs: Vec<&str> = Vec::new();
+                        if valid.contains(&"address") {
+                            dylibs.push("libclang_rt.asan_osx_dynamic.dylib");
+                        } else if valid.contains(&"thread") {
+                            dylibs.push("libclang_rt.tsan_osx_dynamic.dylib");
+                        }
+                        if valid.contains(&"undefined") && !valid.contains(&"address") {
+                            dylibs.push("libclang_rt.ubsan_osx_dynamic.dylib");
+                        }
+                        for dylib in dylibs {
+                            let dylib_path = darwin_dir.join(dylib);
+                            if dylib_path.exists() {
+                                println!("cargo:rustc-link-arg={}", dylib_path.display());
+                            }
+                        }
+                    }
                 }
             }
             build.compile("idis_macos_bridge");
@@ -48,4 +69,30 @@ fn main() {
             }
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_clang_darwin_runtime_dir() -> Option<std::path::PathBuf> {
+    let candidates: &[(&str, &[&str])] = &[
+        ("xcrun", &["clang", "-print-resource-dir"]),
+        ("clang", &["-print-resource-dir"]),
+    ];
+    for (bin, args) in candidates {
+        let Ok(output) = std::process::Command::new(bin).args(*args).output() else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let raw = String::from_utf8_lossy(&output.stdout);
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let dir = std::path::PathBuf::from(trimmed).join("lib").join("darwin");
+        if dir.is_dir() {
+            return Some(dir);
+        }
+    }
+    None
 }

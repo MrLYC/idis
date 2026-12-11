@@ -10,11 +10,54 @@ function getRenderedVideoSize(stage, video) {
   const boxH = video.clientHeight || sh;
   const videoRatio = vw / vh;
   const boxRatio = boxW / boxH;
-  const isCover = stage.classList.contains('fill');
-  if (isCover ? (videoRatio > boxRatio) : (videoRatio < boxRatio)) {
+  if (videoRatio < boxRatio) {
     return { w: boxH * videoRatio, h: boxH };
   }
   return { w: boxW, h: boxW / videoRatio };
+}
+
+let lastFillCoverScale = 1;
+
+function computeFillCoverScale(stage, video) {
+  if (!stage || !video) return 1;
+  const sw = stage.clientWidth || 1;
+  const sh = stage.clientHeight || 1;
+  const rendered = getRenderedVideoSize(stage, video);
+  if (!rendered || rendered.w <= 1 || rendered.h <= 1) return 1;
+  const rawScale = Math.max(sw / rendered.w, sh / rendered.h);
+  if (!Number.isFinite(rawScale) || rawScale <= 1.001) return 1;
+  return Math.max(VIEW_MIN_SCALE, Math.min(VIEW_MAX_SCALE, rawScale));
+}
+
+function applyFillZoom(resetPan = true) {
+  const stage = document.getElementById('viewerStage');
+  const video = document.getElementById('screenVideo');
+  if (!stage || !video || isRemoteControlActive()) return 1;
+  const coverScale = computeFillCoverScale(stage, video);
+  lastFillCoverScale = coverScale;
+  viewScale = coverScale;
+  if (resetPan) {
+    viewTx = 0;
+    viewTy = 0;
+  }
+  mouseDragging = false;
+  touchMode = 'none';
+  applyViewTransform();
+  return coverScale;
+}
+
+function syncFillScaleIfActive() {
+  const stage = document.getElementById('viewerStage');
+  if (!stage || !stage.classList.contains('fill') || isRemoteControlActive()) {
+    applyViewTransform();
+    return;
+  }
+  // If user is still tracking the auto-computed fill scale (or hasn't zoomed yet), re-fit on resize.
+  if (viewScale <= 1.001 || Math.abs(viewScale - lastFillCoverScale) < 0.03) {
+    applyFillZoom(false);
+  } else {
+    applyViewTransform();
+  }
 }
 
 function clampViewTransform() {
@@ -81,8 +124,14 @@ function resetViewZoom() {
   viewScale = 1;
   viewTx = 0;
   viewTy = 0;
+  lastFillCoverScale = 1;
   mouseDragging = false;
   touchMode = 'none';
+  const stage = document.getElementById('viewerStage');
+  if (stage && stage.classList.contains('fill')) {
+    stage.classList.remove('fill');
+    syncFitButtonUi();
+  }
   applyViewTransform();
 }
 
@@ -99,6 +148,11 @@ function zoomViewAt(nextScale, clientX, clientY) {
     viewTy = py - (py - viewTy) * ratio;
   }
   viewScale = clamped;
+  if (stage && clamped <= VIEW_MIN_SCALE + 0.001 && stage.classList.contains('fill')) {
+    stage.classList.remove('fill');
+    lastFillCoverScale = 1;
+    syncFitButtonUi();
+  }
   applyViewTransform();
 }
 
@@ -117,8 +171,8 @@ function initViewerPanZoom() {
   stage._panZoomBound = true;
 
   if (video) {
-    video.addEventListener('loadedmetadata', () => applyViewTransform());
-    video.addEventListener('resize', () => applyViewTransform());
+    video.addEventListener('loadedmetadata', () => syncFillScaleIfActive());
+    video.addEventListener('resize', () => syncFillScaleIfActive());
   }
   window.addEventListener('resize', () => renderRemoteCursor());
 
@@ -638,7 +692,7 @@ function initViewerPanZoom() {
   };
   stage.addEventListener('touchend', onTouchEndOrCancel);
   stage.addEventListener('touchcancel', onTouchEndOrCancel);
-  window.addEventListener('resize', () => applyViewTransform());
+  window.addEventListener('resize', () => syncFillScaleIfActive());
 }
 initViewerPanZoom();
 

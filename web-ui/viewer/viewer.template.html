@@ -84,7 +84,7 @@
             <button aria-label="放大" onclick="stepViewZoom(0.25)">+</button>
           </span>
           <button onclick="reconnectStream()">重连画面</button>
-          <button id="btnToggleFit" aria-pressed="false" onclick="toggleFit()" title="切换适应窗口或铺满裁剪显示">适应画面</button>
+          <button id="btnToggleFit" aria-pressed="false" onclick="toggleFit()" title="当前 100% 适应画面，点击放大至铺满画面（可拖动查看）">适应画面</button>
           <button id="btnVideoPip" aria-pressed="false" onclick="toggleVideoPip()" title="弹出无边框置顶视频画中画小窗（纯观看）">画中画</button>
           <button class="primary" id="btnFullscreen" aria-pressed="false" onclick="togglePageFullscreen()">网页全屏 (F)</button>
           <button onclick="viewerLogout()">退出观看</button>
@@ -100,7 +100,7 @@
           <button class="primary hidden" id="stageOverlayBtn" onclick="reconnectStream()">重连画面</button>
         </div>
         <div class="fs-hud" id="fsHud" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()">
-          <span class="fs-hud-drag" id="fsHudDragHandle" title="按住拖动控制栏位置（双击恢复默认右上角）" aria-label="拖动全屏控制栏">⋮⋮</span>
+          <span class="fs-hud-drag" id="fsHudDragHandle" title="按住拖动控制栏，松手自动就近贴靠左/右侧边（双击恢复默认）" aria-label="拖动全屏控制栏">⋮⋮</span>
           <span class="badge info" id="fsStreamStatus">未连接</span>
           <span class="badge info hidden" id="fsStreamSourceBadge"></span>
           <span class="badge ok hidden" id="fsStreamP2pBadge"></span>
@@ -117,12 +117,12 @@
             <button id="fsBtnZoomReset" aria-label="重置缩放" onclick="resetViewZoom()">100%</button>
             <button aria-label="放大" onclick="stepViewZoom(0.25)">+</button>
           </span>
-          <button type="button" class="fs-icon-btn" id="fsBtnToggleFit" aria-label="切换适应窗口或铺满裁剪显示" aria-pressed="false" onclick="toggleFit()" title="切换适应窗口或铺满裁剪显示">⤢</button>
+          <button type="button" class="fs-icon-btn" id="fsBtnToggleFit" aria-label="适应画面" aria-pressed="false" onclick="toggleFit()" title="当前 100% 适应画面，点击放大至铺满画面（可拖动查看）">⤢</button>
           <button type="button" class="fs-icon-btn" id="fsBtnVideoPip" aria-label="视频画中画" aria-pressed="false" onclick="toggleVideoPip()" title="弹出无边框置顶画中画小窗">⧉</button>
           <button type="button" class="fs-icon-btn" id="fsBtnReconnect" aria-label="重连画面" onclick="reconnectStream()" title="重连画面">↻</button>
           <button class="primary" id="fsBtnFullscreen" aria-pressed="true" onclick="togglePageFullscreen()">退出全屏 (Esc)</button>
         </div>
-        <button type="button" class="fs-hud-pull" id="fsHudPull" aria-label="展开控制栏" title="点击展开控制栏；按住拖动位置；双击恢复默认">⋯</button>
+        <button type="button" class="fs-hud-pull" id="fsHudPull" aria-label="展开控制栏" title="点击展开控制栏；按住拖动并贴靠左/右侧边；双击恢复默认">⋯</button>
         <div class="clipboard-dock hidden" id="clipboardDock" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()" onpointerdown="event.stopPropagation()" onpointermove="event.stopPropagation()" onpointerup="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()" onkeydown="event.stopPropagation()" onkeyup="event.stopPropagation()">
           <div class="row" style="justify-content:space-between;align-items:center">
             <strong style="font-size:13px">主控剪贴板同步</strong>

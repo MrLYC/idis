@@ -511,7 +511,7 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
                 <div class="sku-note">
                   {draft.screenMode === 'follow_ipad'
                     ? '当前为「跟随 iPad 屏幕」，有 iPad 在线时将沿用 iPad 卡片的光标模式；单窗口共享固定使用服务端画面内嵌。'
-                    : '客户端独立绘制会隐藏视频内光标、由浏览器高频独立渲染；进入视频画中画或单窗口共享时自动回退为服务端画面内嵌。'}
+                    : '客户端独立绘制仅隐藏服务端视频内的鼠标光标，直接使用客户端设备自身的光标（不额外叠加绘制）；进入视频画中画或单窗口共享时自动回退为服务端画面内嵌。'}
                 </div>
               </div>
             </div>

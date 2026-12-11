@@ -1,6 +1,6 @@
 // ==================== READ-ONLY VIEWER PAN & ZOOM ====================
 const VIEW_MIN_SCALE = 1;
-const VIEW_MAX_SCALE = 5;
+const VIEW_MAX_SCALE = 6;
 let viewScale = 1;
 let viewTx = 0;
 let viewTy = 0;
@@ -19,7 +19,7 @@ let pinchPrevMidY = 0;
 let hostCanSendSas = false;
 let canSelfToggleControl = false;
 const FS_HUD_POS_STORAGE_KEY = 'idis_fs_hud_pos_v1';
-let fsHudCustomPos = null; // { rx: 0..1, ry: 0..1 } normalized viewport coordinates
+let fsHudCustomPos: { side: 'left' | 'right'; ry: number } | null = null; // snapped left/right edge + vertical ratio 0..1
 let fsHudDragState = null;
 const CTRL_TOGGLE_HOTKEY_STORAGE_KEY = 'idis_ctrl_toggle_hotkey_v1';
 const CTRL_SHOW_LOCAL_CURSOR_STORAGE_KEY = 'idis_ctrl_show_local_cursor_v1';
@@ -251,72 +251,21 @@ let remoteCursorPngNatH = 0;
 function syncRemoteCursorLocalHide() {
   const stage = document.getElementById('viewerStage');
   if (!stage) return;
-  const hideLocal = isRemoteControlActive() && !showLocalCursorInControl && !p2pHostLocked && pointerInsideVideoContent;
+  // When client-side cursor mode is active, the host video already hides the server cursor,
+  // so keep the client device's own native cursor visible without overlaying a broken bitmap.
+  const hideLocal = isRemoteControlActive()
+    && !showLocalCursorInControl
+    && !clientCursorEnabled
+    && !p2pHostLocked
+    && pointerInsideVideoContent;
   stage.classList.toggle('client-cursor-hide-local', hideLocal);
 }
 
 function renderRemoteCursor() {
   const overlay = document.getElementById('remoteCursorOverlay') as HTMLImageElement | null;
-  const stage = document.getElementById('viewerStage');
-  const video = document.getElementById('screenVideo') as HTMLVideoElement | null;
-  if (!overlay || !stage || !video) return;
-  if (
-    !clientCursorEnabled
-    || !remoteCursorVisible
-    || remoteCursorVw <= 0
-    || remoteCursorVh <= 0
-    || p2pHostLocked
-    || (isRemoteControlActive() && showLocalCursorInControl)
-  ) {
+  if (overlay) {
     overlay.classList.add('hidden');
-    syncRemoteCursorLocalHide();
-    return;
   }
-  const sRect = stage.getBoundingClientRect();
-  const vRect = video.getBoundingClientRect();
-  if (!vRect || vRect.width <= 1 || vRect.height <= 1) {
-    overlay.classList.add('hidden');
-    syncRemoteCursorLocalHide();
-    return;
-  }
-  const vw = video.videoWidth || remoteCursorVw;
-  const vh = video.videoHeight || remoteCursorVh;
-  let rw = vRect.width;
-  let rh = vRect.height;
-  if (vw > 0 && vh > 0) {
-    const videoRatio = vw / vh;
-    const boxRatio = vRect.width / vRect.height;
-    const isCover = stage.classList.contains('fill');
-    if (isCover ? (videoRatio > boxRatio) : (videoRatio < boxRatio)) {
-      rw = vRect.height * videoRatio;
-      rh = vRect.height;
-    } else {
-      rw = vRect.width;
-      rh = vRect.width / videoRatio;
-    }
-  }
-  if (rw <= 1 || rh <= 1) {
-    overlay.classList.add('hidden');
-    syncRemoteCursorLocalHide();
-    return;
-  }
-  const left = (vRect.left - sRect.left) + (vRect.width - rw) / 2;
-  const top = (vRect.top - sRect.top) + (vRect.height - rh) / 2;
-  const px = left + (remoteCursorX / remoteCursorVw) * rw;
-  const py = top + (remoteCursorY / remoteCursorVh) * rh;
-  let drawW = 22;
-  let drawH = 22;
-  if (remoteCursorPngUrl && remoteCursorPngNatW > 0 && remoteCursorPngNatH > 0 && remoteCursorPngRefW > 0 && remoteCursorPngRefH > 0) {
-    drawW = Math.max(10, Math.min(128, (remoteCursorPngNatW / remoteCursorPngRefW) * rw));
-    drawH = Math.max(10, Math.min(128, (remoteCursorPngNatH / remoteCursorPngRefH) * rh));
-  }
-  if (!overlay.getAttribute('src')) {
-    overlay.src = remoteCursorPngUrl || FALLBACK_CURSOR_SVG_URI;
-  }
-  overlay.style.width = `${drawW.toFixed(1)}px`;
-  overlay.style.height = `${drawH.toFixed(1)}px`;
-  overlay.style.transform = `translate3d(${px.toFixed(1)}px, ${py.toFixed(1)}px, 0)`;
-  overlay.classList.remove('hidden');
   syncRemoteCursorLocalHide();
 }
 
@@ -370,37 +319,14 @@ function handleRemoteCursorPosPacket(payload: Uint8Array) {
   remoteCursorVw = view.getUint16(5, false);
   remoteCursorVh = view.getUint16(7, false);
   clientCursorEnabled = true;
-  const overlay = document.getElementById('remoteCursorOverlay') as HTMLImageElement | null;
-  if (overlay && !remoteCursorPngUrl && overlay.getAttribute('src') !== FALLBACK_CURSOR_SVG_URI) {
-    overlay.src = FALLBACK_CURSOR_SVG_URI;
-  }
   renderRemoteCursor();
 }
 
 function handleRemoteCursorPngPacket(payload: Uint8Array) {
   if (!payload || payload.length <= 4) return;
-  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-  const refW = view.getUint16(0, false);
-  const refH = view.getUint16(2, false);
-  const pngBytes = payload.subarray(4);
-  if (refW <= 0 || refH <= 0 || pngBytes.length === 0) return;
   clientCursorEnabled = true;
   revokeRemoteCursorPng();
-  remoteCursorPngRefW = refW;
-  remoteCursorPngRefH = refH;
-  const overlay = document.getElementById('remoteCursorOverlay') as HTMLImageElement | null;
-  if (!overlay || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function' || typeof Blob === 'undefined') {
-    return;
-  }
-  const url = URL.createObjectURL(new Blob([new Uint8Array(pngBytes)], { type: 'image/png' }));
-  remoteCursorPngUrl = url;
-  overlay.onload = () => {
-    if (remoteCursorPngUrl !== url) return;
-    remoteCursorPngNatW = overlay.naturalWidth || 0;
-    remoteCursorPngNatH = overlay.naturalHeight || 0;
-    renderRemoteCursor();
-  };
-  overlay.src = url;
+  renderRemoteCursor();
 }
 
 const MOBILE_KBD_POS_STORAGE_KEY = 'idis_mobile_kbd_pos_v1';
@@ -852,8 +778,7 @@ function clientToNormalizedVideo(clientX, clientY, clampOutside) {
   if (vw > 0 && vh > 0) {
     const videoRatio = vw / vh;
     const boxRatio = vRect.width / vRect.height;
-    const isCover = stage.classList.contains('fill');
-    if (isCover ? (videoRatio > boxRatio) : (videoRatio < boxRatio)) {
+    if (videoRatio < boxRatio) {
       rw = vRect.height * videoRatio;
       rh = vRect.height;
     } else {

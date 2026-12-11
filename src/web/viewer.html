@@ -150,7 +150,6 @@
     width: 100%; max-height: 82vh; background: #000; display: block; object-fit: contain;
     transform-origin: center center; will-change: transform; pointer-events: none;
   }
-  .viewer-stage.fill video { object-fit: cover; }
   .remote-cursor-overlay {
     position: absolute; left: 0; top: 0; z-index: 6;
     pointer-events: none; user-select: none; -webkit-user-select: none;
@@ -213,12 +212,15 @@
   }
   a.btn-link:hover { border-color: #6e7681; }
   .fs-hud {
-    display: none; position: fixed; top: max(14px, env(safe-area-inset-top, 0px)); right: 16px; z-index: 10001;
-    width: max-content; max-width: min(760px, calc(100vw - 24px));
+    display: none; position: fixed;
+    top: max(18vh, calc(env(safe-area-inset-top, 0px) + 52px));
+    right: max(10px, env(safe-area-inset-right, 0px));
+    left: auto; z-index: 10001;
+    width: max-content; max-width: min(760px, calc(100vw - 20px));
     background: rgba(13, 17, 23, 0.82); backdrop-filter: blur(8px);
     border: 1px solid rgba(255,255,255,0.16); border-radius: 10px;
     padding: 6px 9px; gap: 6px; align-items: center; flex-wrap: wrap;
-    transition: opacity 0.25s ease;
+    transition: opacity 0.25s ease, left 0.2s cubic-bezier(0.22, 1, 0.36, 1), top 0.2s cubic-bezier(0.22, 1, 0.36, 1);
     touch-action: none; user-select: none; -webkit-user-select: none;
     cursor: grab;
   }
@@ -345,24 +347,29 @@
   body.page-fullscreen .fs-hud, body.popup-mode .fs-hud { display: flex; }
   body.page-fullscreen .fs-hud.idle, body.popup-mode .fs-hud.idle { opacity: 0; pointer-events: none; }
   .fs-hud-pull {
-    display: none; position: fixed; top: max(6px, env(safe-area-inset-top, 0px)); left: 50%; transform: translateX(-50%); z-index: 10003;
+    display: none; position: fixed;
+    top: max(18vh, calc(env(safe-area-inset-top, 0px) + 52px));
+    right: max(10px, env(safe-area-inset-right, 0px));
+    left: auto; transform: none; z-index: 10003;
     width: 28px; height: 22px; padding: 0; border-radius: 999px; font-size: 14px; line-height: 1;
     justify-content: center; align-items: center;
     background: rgba(13, 17, 23, 0.58); color: rgba(230, 237, 243, 0.86);
     border: 1px solid rgba(255, 255, 255, 0.16); backdrop-filter: blur(6px);
+    transition: opacity 0.2s ease, left 0.2s cubic-bezier(0.22, 1, 0.36, 1), top 0.2s cubic-bezier(0.22, 1, 0.36, 1);
     cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none;
   }
   .fs-hud-pull.hud-custom-pos { transform: none; }
   .fs-hud-pull.hud-bottom {
     top: auto;
-    bottom: max(8px, env(safe-area-inset-bottom, 0px));
+    bottom: max(12px, env(safe-area-inset-bottom, 0px));
   }
   .fs-hud-pull.hud-dragging {
     border-color: var(--accent);
+    transition: none;
     cursor: grabbing;
   }
   body.popup-mode .fs-hud {
-    top: 6px; right: 6px; max-width: calc(100vw - 12px);
+    right: max(6px, env(safe-area-inset-right, 0px)); max-width: calc(100vw - 12px);
     padding: 4px 6px; gap: 4px; border-radius: 8px; flex-wrap: nowrap; overflow-x: auto;
     touch-action: pan-x; -webkit-overflow-scrolling: touch;
   }
@@ -372,7 +379,7 @@
   body.popup-mode #fsStreamSourceBadge,
   body.popup-mode #fsStreamP2pBadge { display: none !important; }
   @media (max-height: 360px), (max-width: 520px) {
-    .fs-hud { top: 6px; right: 6px; max-width: calc(100vw - 12px); padding: 4px 6px; gap: 4px; }
+    .fs-hud { right: max(6px, env(safe-area-inset-right, 0px)); max-width: calc(100vw - 12px); padding: 4px 6px; gap: 4px; }
     .fs-hud button { padding: 3px 7px; font-size: 11px; }
     #fsStreamMeta, #fsStreamSourceBadge, #fsStreamP2pBadge { display: none !important; }
   }
@@ -419,7 +426,7 @@
     .sku-label { flex: 1 1 100%; padding-top: 0; }
     .viewer-stage { min-height: 260px; }
     .viewer-stage video { max-height: 70vh; }
-    .fs-hud { left: auto; right: 10px; top: 10px; width: max-content; max-width: calc(100vw - 20px); justify-content: center; }
+    .fs-hud { left: auto; right: max(8px, env(safe-area-inset-right, 0px)); width: max-content; max-width: calc(100vw - 16px); justify-content: center; }
   }
 </style>
 </head>
@@ -499,7 +506,7 @@
             <button aria-label="放大" onclick="stepViewZoom(0.25)">+</button>
           </span>
           <button onclick="reconnectStream()">重连画面</button>
-          <button id="btnToggleFit" aria-pressed="false" onclick="toggleFit()" title="切换适应窗口或铺满裁剪显示">适应画面</button>
+          <button id="btnToggleFit" aria-pressed="false" onclick="toggleFit()" title="当前 100% 适应画面，点击放大至铺满画面（可拖动查看）">适应画面</button>
           <button id="btnVideoPip" aria-pressed="false" onclick="toggleVideoPip()" title="弹出无边框置顶视频画中画小窗（纯观看）">画中画</button>
           <button class="primary" id="btnFullscreen" aria-pressed="false" onclick="togglePageFullscreen()">网页全屏 (F)</button>
           <button onclick="viewerLogout()">退出观看</button>
@@ -515,7 +522,7 @@
           <button class="primary hidden" id="stageOverlayBtn" onclick="reconnectStream()">重连画面</button>
         </div>
         <div class="fs-hud" id="fsHud" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()">
-          <span class="fs-hud-drag" id="fsHudDragHandle" title="按住拖动控制栏位置（双击恢复默认右上角）" aria-label="拖动全屏控制栏">⋮⋮</span>
+          <span class="fs-hud-drag" id="fsHudDragHandle" title="按住拖动控制栏，松手自动就近贴靠左/右侧边（双击恢复默认）" aria-label="拖动全屏控制栏">⋮⋮</span>
           <span class="badge info" id="fsStreamStatus">未连接</span>
           <span class="badge info hidden" id="fsStreamSourceBadge"></span>
           <span class="badge ok hidden" id="fsStreamP2pBadge"></span>
@@ -532,12 +539,12 @@
             <button id="fsBtnZoomReset" aria-label="重置缩放" onclick="resetViewZoom()">100%</button>
             <button aria-label="放大" onclick="stepViewZoom(0.25)">+</button>
           </span>
-          <button type="button" class="fs-icon-btn" id="fsBtnToggleFit" aria-label="切换适应窗口或铺满裁剪显示" aria-pressed="false" onclick="toggleFit()" title="切换适应窗口或铺满裁剪显示">⤢</button>
+          <button type="button" class="fs-icon-btn" id="fsBtnToggleFit" aria-label="适应画面" aria-pressed="false" onclick="toggleFit()" title="当前 100% 适应画面，点击放大至铺满画面（可拖动查看）">⤢</button>
           <button type="button" class="fs-icon-btn" id="fsBtnVideoPip" aria-label="视频画中画" aria-pressed="false" onclick="toggleVideoPip()" title="弹出无边框置顶画中画小窗">⧉</button>
           <button type="button" class="fs-icon-btn" id="fsBtnReconnect" aria-label="重连画面" onclick="reconnectStream()" title="重连画面">↻</button>
           <button class="primary" id="fsBtnFullscreen" aria-pressed="true" onclick="togglePageFullscreen()">退出全屏 (Esc)</button>
         </div>
-        <button type="button" class="fs-hud-pull" id="fsHudPull" aria-label="展开控制栏" title="点击展开控制栏；按住拖动位置；双击恢复默认">⋯</button>
+        <button type="button" class="fs-hud-pull" id="fsHudPull" aria-label="展开控制栏" title="点击展开控制栏；按住拖动并贴靠左/右侧边；双击恢复默认">⋯</button>
         <div class="clipboard-dock hidden" id="clipboardDock" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()" onpointerdown="event.stopPropagation()" onpointermove="event.stopPropagation()" onpointerup="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()" onkeydown="event.stopPropagation()" onkeyup="event.stopPropagation()">
           <div class="row" style="justify-content:space-between;align-items:center">
             <strong style="font-size:13px">主控剪贴板同步</strong>
@@ -2844,7 +2851,9 @@ function syncFitButtonUi() {
         if (!btn)
             continue;
         btn.textContent = id === 'fsBtnToggleFit' ? icon : label;
-        btn.title = isFill ? '当前铺满裁剪，点击切换为适应画面' : '当前适应画面，点击切换为铺满裁剪';
+        btn.title = isFill
+            ? '当前已放大铺满画面（可拖动查看），点击恢复 100% 适应画面'
+            : '当前 100% 适应画面，点击放大至铺满画面（可拖动查看）';
         btn.setAttribute('aria-label', label);
         btn.setAttribute('aria-pressed', isFill ? 'true' : 'false');
         btn.classList.toggle('primary', isFill);
@@ -2856,14 +2865,26 @@ function toggleFit() {
     const stage = document.getElementById('viewerStage');
     if (!stage)
         return;
-    const isFill = stage.classList.toggle('fill');
-    syncFitButtonUi();
-    resetViewZoom();
-    showToast(isFill ? '已切换为铺满裁剪显示' : '已切换为完整适应显示', 'info');
+    const nextFill = !stage.classList.contains('fill');
+    if (nextFill) {
+        stage.classList.add('fill');
+        const sc = applyFillZoom(true);
+        syncFitButtonUi();
+        if (sc > 1.005) {
+            showToast(`已放大至 ${Math.round(sc * 100)}% 铺满画面（可拖动查看）`, 'info');
+        }
+        else {
+            showToast('当前画面比例已铺满窗口（100%）', 'info');
+        }
+    }
+    else {
+        resetViewZoom();
+        showToast('已恢复 100% 适应画面', 'info');
+    }
 }
 // ==================== READ-ONLY VIEWER PAN & ZOOM ====================
 const VIEW_MIN_SCALE = 1;
-const VIEW_MAX_SCALE = 5;
+const VIEW_MAX_SCALE = 6;
 let viewScale = 1;
 let viewTx = 0;
 let viewTy = 0;
@@ -2882,7 +2903,7 @@ let pinchPrevMidY = 0;
 let hostCanSendSas = false;
 let canSelfToggleControl = false;
 const FS_HUD_POS_STORAGE_KEY = 'idis_fs_hud_pos_v1';
-let fsHudCustomPos = null; // { rx: 0..1, ry: 0..1 } normalized viewport coordinates
+let fsHudCustomPos = null; // snapped left/right edge + vertical ratio 0..1
 let fsHudDragState = null;
 const CTRL_TOGGLE_HOTKEY_STORAGE_KEY = 'idis_ctrl_toggle_hotkey_v1';
 const CTRL_SHOW_LOCAL_CURSOR_STORAGE_KEY = 'idis_ctrl_show_local_cursor_v1';
@@ -3127,71 +3148,20 @@ function syncRemoteCursorLocalHide() {
     const stage = document.getElementById('viewerStage');
     if (!stage)
         return;
-    const hideLocal = isRemoteControlActive() && !showLocalCursorInControl && !p2pHostLocked && pointerInsideVideoContent;
+    // When client-side cursor mode is active, the host video already hides the server cursor,
+    // so keep the client device's own native cursor visible without overlaying a broken bitmap.
+    const hideLocal = isRemoteControlActive()
+        && !showLocalCursorInControl
+        && !clientCursorEnabled
+        && !p2pHostLocked
+        && pointerInsideVideoContent;
     stage.classList.toggle('client-cursor-hide-local', hideLocal);
 }
 function renderRemoteCursor() {
     const overlay = document.getElementById('remoteCursorOverlay');
-    const stage = document.getElementById('viewerStage');
-    const video = document.getElementById('screenVideo');
-    if (!overlay || !stage || !video)
-        return;
-    if (!clientCursorEnabled
-        || !remoteCursorVisible
-        || remoteCursorVw <= 0
-        || remoteCursorVh <= 0
-        || p2pHostLocked
-        || (isRemoteControlActive() && showLocalCursorInControl)) {
+    if (overlay) {
         overlay.classList.add('hidden');
-        syncRemoteCursorLocalHide();
-        return;
     }
-    const sRect = stage.getBoundingClientRect();
-    const vRect = video.getBoundingClientRect();
-    if (!vRect || vRect.width <= 1 || vRect.height <= 1) {
-        overlay.classList.add('hidden');
-        syncRemoteCursorLocalHide();
-        return;
-    }
-    const vw = video.videoWidth || remoteCursorVw;
-    const vh = video.videoHeight || remoteCursorVh;
-    let rw = vRect.width;
-    let rh = vRect.height;
-    if (vw > 0 && vh > 0) {
-        const videoRatio = vw / vh;
-        const boxRatio = vRect.width / vRect.height;
-        const isCover = stage.classList.contains('fill');
-        if (isCover ? (videoRatio > boxRatio) : (videoRatio < boxRatio)) {
-            rw = vRect.height * videoRatio;
-            rh = vRect.height;
-        }
-        else {
-            rw = vRect.width;
-            rh = vRect.width / videoRatio;
-        }
-    }
-    if (rw <= 1 || rh <= 1) {
-        overlay.classList.add('hidden');
-        syncRemoteCursorLocalHide();
-        return;
-    }
-    const left = (vRect.left - sRect.left) + (vRect.width - rw) / 2;
-    const top = (vRect.top - sRect.top) + (vRect.height - rh) / 2;
-    const px = left + (remoteCursorX / remoteCursorVw) * rw;
-    const py = top + (remoteCursorY / remoteCursorVh) * rh;
-    let drawW = 22;
-    let drawH = 22;
-    if (remoteCursorPngUrl && remoteCursorPngNatW > 0 && remoteCursorPngNatH > 0 && remoteCursorPngRefW > 0 && remoteCursorPngRefH > 0) {
-        drawW = Math.max(10, Math.min(128, (remoteCursorPngNatW / remoteCursorPngRefW) * rw));
-        drawH = Math.max(10, Math.min(128, (remoteCursorPngNatH / remoteCursorPngRefH) * rh));
-    }
-    if (!overlay.getAttribute('src')) {
-        overlay.src = remoteCursorPngUrl || FALLBACK_CURSOR_SVG_URI;
-    }
-    overlay.style.width = `${drawW.toFixed(1)}px`;
-    overlay.style.height = `${drawH.toFixed(1)}px`;
-    overlay.style.transform = `translate3d(${px.toFixed(1)}px, ${py.toFixed(1)}px, 0)`;
-    overlay.classList.remove('hidden');
     syncRemoteCursorLocalHide();
 }
 function revokeRemoteCursorPng() {
@@ -3245,39 +3215,14 @@ function handleRemoteCursorPosPacket(payload) {
     remoteCursorVw = view.getUint16(5, false);
     remoteCursorVh = view.getUint16(7, false);
     clientCursorEnabled = true;
-    const overlay = document.getElementById('remoteCursorOverlay');
-    if (overlay && !remoteCursorPngUrl && overlay.getAttribute('src') !== FALLBACK_CURSOR_SVG_URI) {
-        overlay.src = FALLBACK_CURSOR_SVG_URI;
-    }
     renderRemoteCursor();
 }
 function handleRemoteCursorPngPacket(payload) {
     if (!payload || payload.length <= 4)
         return;
-    const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-    const refW = view.getUint16(0, false);
-    const refH = view.getUint16(2, false);
-    const pngBytes = payload.subarray(4);
-    if (refW <= 0 || refH <= 0 || pngBytes.length === 0)
-        return;
     clientCursorEnabled = true;
     revokeRemoteCursorPng();
-    remoteCursorPngRefW = refW;
-    remoteCursorPngRefH = refH;
-    const overlay = document.getElementById('remoteCursorOverlay');
-    if (!overlay || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function' || typeof Blob === 'undefined') {
-        return;
-    }
-    const url = URL.createObjectURL(new Blob([new Uint8Array(pngBytes)], { type: 'image/png' }));
-    remoteCursorPngUrl = url;
-    overlay.onload = () => {
-        if (remoteCursorPngUrl !== url)
-            return;
-        remoteCursorPngNatW = overlay.naturalWidth || 0;
-        remoteCursorPngNatH = overlay.naturalHeight || 0;
-        renderRemoteCursor();
-    };
-    overlay.src = url;
+    renderRemoteCursor();
 }
 const MOBILE_KBD_POS_STORAGE_KEY = 'idis_mobile_kbd_pos_v1';
 let mobileKbdMode = 'bottom'; // 'bottom' | 'top' | 'custom'
@@ -3764,8 +3709,7 @@ function clientToNormalizedVideo(clientX, clientY, clampOutside) {
     if (vw > 0 && vh > 0) {
         const videoRatio = vw / vh;
         const boxRatio = vRect.width / vRect.height;
-        const isCover = stage.classList.contains('fill');
-        if (isCover ? (videoRatio > boxRatio) : (videoRatio < boxRatio)) {
+        if (videoRatio < boxRatio) {
             rw = vRect.height * videoRatio;
             rh = vRect.height;
         }
@@ -3817,11 +3761,55 @@ function getRenderedVideoSize(stage, video) {
     const boxH = video.clientHeight || sh;
     const videoRatio = vw / vh;
     const boxRatio = boxW / boxH;
-    const isCover = stage.classList.contains('fill');
-    if (isCover ? (videoRatio > boxRatio) : (videoRatio < boxRatio)) {
+    if (videoRatio < boxRatio) {
         return { w: boxH * videoRatio, h: boxH };
     }
     return { w: boxW, h: boxW / videoRatio };
+}
+let lastFillCoverScale = 1;
+function computeFillCoverScale(stage, video) {
+    if (!stage || !video)
+        return 1;
+    const sw = stage.clientWidth || 1;
+    const sh = stage.clientHeight || 1;
+    const rendered = getRenderedVideoSize(stage, video);
+    if (!rendered || rendered.w <= 1 || rendered.h <= 1)
+        return 1;
+    const rawScale = Math.max(sw / rendered.w, sh / rendered.h);
+    if (!Number.isFinite(rawScale) || rawScale <= 1.001)
+        return 1;
+    return Math.max(VIEW_MIN_SCALE, Math.min(VIEW_MAX_SCALE, rawScale));
+}
+function applyFillZoom(resetPan = true) {
+    const stage = document.getElementById('viewerStage');
+    const video = document.getElementById('screenVideo');
+    if (!stage || !video || isRemoteControlActive())
+        return 1;
+    const coverScale = computeFillCoverScale(stage, video);
+    lastFillCoverScale = coverScale;
+    viewScale = coverScale;
+    if (resetPan) {
+        viewTx = 0;
+        viewTy = 0;
+    }
+    mouseDragging = false;
+    touchMode = 'none';
+    applyViewTransform();
+    return coverScale;
+}
+function syncFillScaleIfActive() {
+    const stage = document.getElementById('viewerStage');
+    if (!stage || !stage.classList.contains('fill') || isRemoteControlActive()) {
+        applyViewTransform();
+        return;
+    }
+    // If user is still tracking the auto-computed fill scale (or hasn't zoomed yet), re-fit on resize.
+    if (viewScale <= 1.001 || Math.abs(viewScale - lastFillCoverScale) < 0.03) {
+        applyFillZoom(false);
+    }
+    else {
+        applyViewTransform();
+    }
 }
 function clampViewTransform() {
     if (viewScale <= VIEW_MIN_SCALE + 0.001) {
@@ -3887,8 +3875,14 @@ function resetViewZoom() {
     viewScale = 1;
     viewTx = 0;
     viewTy = 0;
+    lastFillCoverScale = 1;
     mouseDragging = false;
     touchMode = 'none';
+    const stage = document.getElementById('viewerStage');
+    if (stage && stage.classList.contains('fill')) {
+        stage.classList.remove('fill');
+        syncFitButtonUi();
+    }
     applyViewTransform();
 }
 function zoomViewAt(nextScale, clientX, clientY) {
@@ -3905,6 +3899,11 @@ function zoomViewAt(nextScale, clientX, clientY) {
         viewTy = py - (py - viewTy) * ratio;
     }
     viewScale = clamped;
+    if (stage && clamped <= VIEW_MIN_SCALE + 0.001 && stage.classList.contains('fill')) {
+        stage.classList.remove('fill');
+        lastFillCoverScale = 1;
+        syncFitButtonUi();
+    }
     applyViewTransform();
 }
 function stepViewZoom(delta) {
@@ -3923,8 +3922,8 @@ function initViewerPanZoom() {
         return;
     stage._panZoomBound = true;
     if (video) {
-        video.addEventListener('loadedmetadata', () => applyViewTransform());
-        video.addEventListener('resize', () => applyViewTransform());
+        video.addEventListener('loadedmetadata', () => syncFillScaleIfActive());
+        video.addEventListener('resize', () => syncFillScaleIfActive());
     }
     window.addEventListener('resize', () => renderRemoteCursor());
     const isStageOverlayTarget = (target) => !!(target && target.closest && target.closest('#fsHud, #fsHudPull, #mobileKbdDock, #clipboardDock, #controlHotkeyPopover, #stageOverlay'));
@@ -4481,7 +4480,7 @@ function initViewerPanZoom() {
     };
     stage.addEventListener('touchend', onTouchEndOrCancel);
     stage.addEventListener('touchcancel', onTouchEndOrCancel);
-    window.addEventListener('resize', () => applyViewTransform());
+    window.addEventListener('resize', () => syncFillScaleIfActive());
 }
 initViewerPanZoom();
 function isFloatingHudMode() {
@@ -4501,11 +4500,14 @@ function loadFsHudCustomPosition() {
         if (!raw)
             return;
         const p = JSON.parse(raw);
-        if (p && typeof p.rx === 'number' && typeof p.ry === 'number' && Number.isFinite(p.rx) && Number.isFinite(p.ry)) {
-            fsHudCustomPos = {
-                rx: Math.max(0, Math.min(1, p.rx)),
-                ry: Math.max(0, Math.min(1, p.ry)),
-            };
+        if (!p || typeof p.ry !== 'number' || !Number.isFinite(p.ry))
+            return;
+        const ry = Math.max(0, Math.min(1, p.ry));
+        if (p.side === 'left' || p.side === 'right') {
+            fsHudCustomPos = { side: p.side, ry };
+        }
+        else if (typeof p.rx === 'number' && Number.isFinite(p.rx)) {
+            fsHudCustomPos = { side: p.rx < 0.5 ? 'left' : 'right', ry };
         }
     }
     catch (_) { }
@@ -4518,7 +4520,7 @@ function saveFsHudCustomPosition() {
             localStorage.removeItem(FS_HUD_POS_STORAGE_KEY);
         }
         else {
-            localStorage.setItem(FS_HUD_POS_STORAGE_KEY, JSON.stringify({ rx: Number(fsHudCustomPos.rx.toFixed(4)), ry: Number(fsHudCustomPos.ry.toFixed(4)) }));
+            localStorage.setItem(FS_HUD_POS_STORAGE_KEY, JSON.stringify({ side: fsHudCustomPos.side, ry: Number(fsHudCustomPos.ry.toFixed(4)) }));
         }
     }
     catch (_) { }
@@ -4543,6 +4545,8 @@ function clearFsHudInlinePosition(hud) {
     hud.style.right = '';
     hud.style.bottom = '';
     hud.classList.remove('hud-custom-pos');
+    hud.classList.remove('hud-side-left');
+    hud.classList.remove('hud-side-right');
 }
 function applyNormalizedPosToFloatingEl(el, fallbackW, fallbackH) {
     if (!el || !fsHudCustomPos)
@@ -4556,10 +4560,12 @@ function applyNormalizedPosToFloatingEl(el, fallbackW, fallbackH) {
     const minTop = vp.top + pad;
     const maxLeft = Math.max(minLeft, vp.left + vp.width - elW - pad);
     const maxTop = Math.max(minTop, vp.top + vp.height - elH - pad);
-    const left = Math.round(minLeft + (maxLeft - minLeft) * fsHudCustomPos.rx);
+    const left = Math.round(fsHudCustomPos.side === 'left' ? minLeft : maxLeft);
     const top = Math.round(minTop + (maxTop - minTop) * fsHudCustomPos.ry);
     el.classList.remove('hud-bottom');
     el.classList.add('hud-custom-pos');
+    el.classList.toggle('hud-side-left', fsHudCustomPos.side === 'left');
+    el.classList.toggle('hud-side-right', fsHudCustomPos.side === 'right');
     el.style.left = `${left}px`;
     el.style.top = `${top}px`;
     el.style.right = 'auto';
@@ -4583,13 +4589,11 @@ function resetFsHudPosition() {
     fsHudCustomPos = null;
     saveFsHudCustomPosition();
     syncFsHudCustomPosition();
-    showToast('已恢复控制栏默认位置', 'info');
+    showToast('已恢复控制栏默认右侧位置', 'info');
 }
-function setFsHudElementPositionPx(el, desiredLeft, desiredTop, fallbackW, fallbackH) {
-    if (!el)
-        return;
+function computeSnappedFsHudPos(el, desiredLeft, desiredTop, fallbackW, fallbackH, pointerClientX) {
     const vp = getFloatingHudViewportRect();
-    const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: fallbackW, height: fallbackH };
+    const rect = el && el.getBoundingClientRect ? el.getBoundingClientRect() : { width: fallbackW, height: fallbackH };
     const elW = Math.max(24, rect.width || fallbackW);
     const elH = Math.max(20, rect.height || fallbackH);
     const pad = 8;
@@ -4599,22 +4603,33 @@ function setFsHudElementPositionPx(el, desiredLeft, desiredTop, fallbackW, fallb
     const maxTop = Math.max(minTop, vp.top + vp.height - elH - pad);
     const clampedLeft = Math.max(minLeft, Math.min(maxLeft, desiredLeft));
     const clampedTop = Math.max(minTop, Math.min(maxTop, desiredTop));
-    fsHudCustomPos = {
-        rx: maxLeft > minLeft ? (clampedLeft - minLeft) / (maxLeft - minLeft) : 1,
-        ry: maxTop > minTop ? (clampedTop - minTop) / (maxTop - minTop) : 0,
-    };
+    const vpMidX = vp.left + vp.width / 2;
+    const refX = (maxLeft - minLeft < 48 && typeof pointerClientX === 'number' && Number.isFinite(pointerClientX))
+        ? pointerClientX
+        : (clampedLeft + elW / 2);
+    const side = refX < vpMidX ? 'left' : 'right';
+    const ry = maxTop > minTop ? Math.max(0, Math.min(1, (clampedTop - minTop) / (maxTop - minTop))) : 0;
+    return { clampedLeft, clampedTop, side, ry };
+}
+function moveFsHudElementFreePx(el, desiredLeft, desiredTop, fallbackW, fallbackH) {
+    if (!el)
+        return null;
+    const metrics = computeSnappedFsHudPos(el, desiredLeft, desiredTop, fallbackW, fallbackH);
     el.classList.remove('hud-bottom');
     el.classList.add('hud-custom-pos');
-    el.style.left = `${Math.round(clampedLeft)}px`;
-    el.style.top = `${Math.round(clampedTop)}px`;
+    el.style.left = `${Math.round(metrics.clampedLeft)}px`;
+    el.style.top = `${Math.round(metrics.clampedTop)}px`;
     el.style.right = 'auto';
     el.style.bottom = 'auto';
+    return metrics;
 }
-function setFsHudPositionPx(desiredLeft, desiredTop) {
+function setFsHudPositionPx(desiredLeft, desiredTop, pointerClientX) {
     const hud = document.getElementById('fsHud');
-    setFsHudElementPositionPx(hud, desiredLeft, desiredTop, 320, 40);
-    const pull = document.getElementById('fsHudPull');
-    applyNormalizedPosToFloatingEl(pull, 28, 22);
+    if (!hud)
+        return;
+    const metrics = computeSnappedFsHudPos(hud, desiredLeft, desiredTop, 320, 40, pointerClientX);
+    fsHudCustomPos = { side: metrics.side, ry: metrics.ry };
+    syncFsHudCustomPosition();
 }
 (function initFsHudHoverAndDrag() {
     loadFsHudCustomPosition();
@@ -4663,6 +4678,9 @@ function setFsHudPositionPx(desiredLeft, desiredTop) {
             startY: clientY,
             startLeft: rect.left,
             startTop: rect.top,
+            lastLeft: rect.left,
+            lastTop: rect.top,
+            lastClientX: clientX,
             moved: false,
         };
         el.classList.add('hud-dragging');
@@ -4683,11 +4701,15 @@ function setFsHudPositionPx(desiredLeft, desiredTop) {
         if (!fsHudDragState.moved && Math.hypot(dx, dy) < threshold)
             return;
         fsHudDragState.moved = true;
-        if (fsHudDragState.kind === 'pull') {
-            setFsHudElementPositionPx(fsHudDragState.el, fsHudDragState.startLeft + dx, fsHudDragState.startTop + dy, 28, 22);
-        }
-        else {
-            setFsHudPositionPx(fsHudDragState.startLeft + dx, fsHudDragState.startTop + dy);
+        fsHudDragState.lastClientX = clientX;
+        const desiredLeft = fsHudDragState.startLeft + dx;
+        const desiredTop = fsHudDragState.startTop + dy;
+        const fallbackW = fsHudDragState.kind === 'pull' ? 28 : 320;
+        const fallbackH = fsHudDragState.kind === 'pull' ? 22 : 40;
+        const metrics = moveFsHudElementFreePx(fsHudDragState.el, desiredLeft, desiredTop, fallbackW, fallbackH);
+        if (metrics) {
+            fsHudDragState.lastLeft = metrics.clampedLeft;
+            fsHudDragState.lastTop = metrics.clampedTop;
         }
     };
     const endDrag = (isCancel) => {
@@ -4698,6 +4720,10 @@ function setFsHudPositionPx(desiredLeft, desiredTop) {
         if (state.el)
             state.el.classList.remove('hud-dragging');
         if (state.moved) {
+            const fallbackW = state.kind === 'pull' ? 28 : 320;
+            const fallbackH = state.kind === 'pull' ? 22 : 40;
+            const snapped = computeSnappedFsHudPos(state.el, state.lastLeft, state.lastTop, fallbackW, fallbackH, state.lastClientX);
+            fsHudCustomPos = { side: snapped.side, ry: snapped.ry };
             saveFsHudCustomPosition();
             syncFsHudCustomPosition();
             if (state.kind === 'pull')
@@ -5000,23 +5026,25 @@ function wakeFsHud(evOrForce) {
             return;
     }
     // While remote control is active, normal pointer/touch events on the remote desktop must NOT
-    // pop up the floating HUD over the top-right screen area (only top-edge hover <= 44px or explicit
-    // pull-tab / force wakes it), eliminating accidental clicks on fullscreen/screen controls.
+    // pop up the floating HUD over the screen area (only docked left/right edge hover <= 20px or
+    // explicit pull-tab / force wakes it), eliminating accidental clicks on fullscreen/screen controls.
     if (evOrForce !== true && isRemoteControlActive()) {
-        let cy = null;
-        if (evOrForce && typeof evOrForce.clientY === 'number') {
-            cy = evOrForce.clientY;
+        let cx = null;
+        if (evOrForce && typeof evOrForce.clientX === 'number') {
+            cx = evOrForce.clientX;
         }
-        else if (evOrForce && evOrForce.touches && evOrForce.touches[0] && typeof evOrForce.touches[0].clientY === 'number') {
-            cy = evOrForce.touches[0].clientY;
+        else if (evOrForce && evOrForce.touches && evOrForce.touches[0] && typeof evOrForce.touches[0].clientX === 'number') {
+            cx = evOrForce.touches[0].clientX;
         }
-        const hudAtBottom = !!(fsHudCustomPos && fsHudCustomPos.ry > 0.6) || hud.classList.contains('hud-bottom');
-        if (hudAtBottom) {
-            if (cy === null || cy < window.innerHeight - 24)
+        const dockedSide = fsHudCustomPos ? fsHudCustomPos.side : 'right';
+        if (dockedSide === 'left') {
+            if (cx === null || cx > 20)
                 return;
         }
-        else if (cy === null || cy > 20) {
-            return;
+        else {
+            const vp = getFloatingHudViewportRect();
+            if (cx === null || cx < vp.left + vp.width - 20)
+                return;
         }
     }
     hud.classList.remove('idle');
@@ -5338,7 +5366,7 @@ function enterPageFullscreen() {
     updateFullscreenButton();
     wakeFsHud(true);
     syncFsHudCustomPosition();
-    setTimeout(() => { applyViewTransform(); syncFsHudCustomPosition(); }, 60);
+    setTimeout(() => { syncFillScaleIfActive(); syncFsHudCustomPosition(); }, 60);
     const root = document.documentElement;
     if (root.requestFullscreen) {
         root.requestFullscreen().catch(() => { });
@@ -5371,7 +5399,7 @@ function exitPageFullscreen() {
     updateFullscreenButton();
     if (document.body.classList.contains('popup-mode'))
         wakeFsHud(true);
-    setTimeout(applyViewTransform, 60);
+    setTimeout(syncFillScaleIfActive, 60);
     if (document.fullscreenElement && document.exitFullscreen) {
         document.exitFullscreen().catch(() => { });
     }

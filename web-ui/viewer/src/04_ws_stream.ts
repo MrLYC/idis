@@ -572,7 +572,9 @@ function syncFitButtonUi() {
     const btn = document.getElementById(id);
     if (!btn) continue;
     btn.textContent = id === 'fsBtnToggleFit' ? icon : label;
-    btn.title = isFill ? '当前铺满裁剪，点击切换为适应画面' : '当前适应画面，点击切换为铺满裁剪';
+    btn.title = isFill
+      ? '当前已放大铺满画面（可拖动查看），点击恢复 100% 适应画面'
+      : '当前 100% 适应画面，点击放大至铺满画面（可拖动查看）';
     btn.setAttribute('aria-label', label);
     btn.setAttribute('aria-pressed', isFill ? 'true' : 'false');
     btn.classList.toggle('primary', isFill);
@@ -583,9 +585,19 @@ function toggleFit() {
   if (isRemoteControlActive()) return;
   const stage = document.getElementById('viewerStage');
   if (!stage) return;
-  const isFill = stage.classList.toggle('fill');
-  syncFitButtonUi();
-  resetViewZoom();
-  showToast(isFill ? '已切换为铺满裁剪显示' : '已切换为完整适应显示', 'info');
+  const nextFill = !stage.classList.contains('fill');
+  if (nextFill) {
+    stage.classList.add('fill');
+    const sc = applyFillZoom(true);
+    syncFitButtonUi();
+    if (sc > 1.005) {
+      showToast(`已放大至 ${Math.round(sc * 100)}% 铺满画面（可拖动查看）`, 'info');
+    } else {
+      showToast('当前画面比例已铺满窗口（100%）', 'info');
+    }
+  } else {
+    resetViewZoom();
+    showToast('已恢复 100% 适应画面', 'info');
+  }
 }
 

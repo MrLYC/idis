@@ -678,8 +678,9 @@ console.log('PASS [1/6]: Static DOM ID, Preact single-file integrity & zero-CDN 
     await new Promise((r) => setImmediate(r));
     assert.equal(postedHashToken, 'frag-pass-999', '#token= fragment must POST /api/view/login');
 
-    // Web client-cursor overlay: positioning, double-cursor local hide in control mode,
-    // P2P direct WS passthrough, PNG shape scaling, and clean teardown
+    // Web client-cursor mode: hides server cursor in video and keeps client's own native cursor
+    // visible without rendering a broken bitmap overlay; server-cursor mode hides local cursor
+    // in remote control by default to avoid double cursors.
     const envCur = createDomEnv(viewerHtml, {
       fetchImpl: async (url) => {
         if (url === '/api/auth/status') {
@@ -696,45 +697,41 @@ console.log('PASS [1/6]: Static DOM ID, Preact single-file integrity & zero-CDN 
       'viewer.html must render #remoteCursorOverlay hidden by default'
     );
     curOverlay.classList.add('hidden');
+    curStage.clientWidth = 1000;
+    curStage.clientHeight = 600;
+    curVideo.clientWidth = 1000;
+    curVideo.clientHeight = 600;
     curStage.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1000, height: 600 });
     curVideo.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1000, height: 600 });
     curVideo.videoWidth = 1000;
-    curVideo.videoHeight = 500; // letterboxed: rw=1000, rh=500, left=0, top=50
+    curVideo.videoHeight = 500; // letterboxed: rw=1000, rh=500, cover scale=1.2
     await envCur.ctx.checkAuth();
     const wsCur = envCur.wsInstances[envCur.wsInstances.length - 1];
     assert.equal(curOverlay.classList.contains('hidden'), true, 'cursor overlay starts hidden');
 
-    // Simulate cursor_mode=true + 0x04 cursor position frame
+    // Simulate cursor_mode=true + 0x04 cursor position frame -> overlay stays hidden (no broken cursor bitmap)
     wsCur.onmessage({ data: JSON.stringify({ type: 'cursor_mode', enabled: true }) });
     const posBuf = new Uint8Array(10);
-    posBuf[0] = 0x04; // kind = cursor pos
-    posBuf[1] = 1; // visible
-    new DataView(posBuf.buffer).setUint16(2, 500, false); // x = 500 / 1000 -> px = 500
-    new DataView(posBuf.buffer).setUint16(4, 250, false); // y = 250 / 500  -> py = 50 + 250 = 300
+    posBuf[0] = 0x04;
+    posBuf[1] = 1;
+    new DataView(posBuf.buffer).setUint16(2, 500, false);
+    new DataView(posBuf.buffer).setUint16(4, 250, false);
     new DataView(posBuf.buffer).setUint16(6, 1000, false);
     new DataView(posBuf.buffer).setUint16(8, 500, false);
     wsCur.onmessage({ data: posBuf.buffer });
-    assert.equal(curOverlay.classList.contains('hidden'), false, '0x04 cursor packet must show overlay');
-    assert.equal(curOverlay.style.transform, 'translate3d(500.0px, 300.0px, 0)', 'cursor overlay must align with letterboxed video rect');
+    assert.equal(curOverlay.classList.contains('hidden'), true, 'client-cursor mode must NEVER show broken #remoteCursorOverlay');
     assert.equal(curStage.classList.contains('client-cursor-hide-local'), false, 'read-only mode must keep local browser cursor visible');
 
-    // Grant remote control -> local cursor MUST hide by default (both with and without client cursor)
+    // Grant remote control while cursor_mode=true -> server cursor is hidden in video,
+    // so client's own native cursor MUST stay visible (never hidden with cursor:none)
     wsCur.onmessage({ data: JSON.stringify({ type: 'control_state', granted: true }) });
-    assert.equal(curStage.classList.contains('client-cursor-hide-local'), true, 'remote control must hide local browser cursor by default');
+    assert.equal(curOverlay.classList.contains('hidden'), true, '#remoteCursorOverlay stays hidden in remote control');
+    assert.equal(curStage.classList.contains('client-cursor-hide-local'), false, 'client-cursor mode must keep client native cursor visible');
 
-    // Cursor leaves display (visible=0) -> overlay hides; local browser cursor remains hidden while controlling unless toggled on
-    posBuf[1] = 0;
-    wsCur.onmessage({ data: posBuf.buffer });
-    assert.equal(curOverlay.classList.contains('hidden'), true, 'visible=0 must hide cursor overlay');
-    assert.equal(curStage.classList.contains('client-cursor-hide-local'), true, 'remote control keeps local cursor hidden by default');
-
-    // Disabling cursor_mode resets overlay cleanly while remote control still hides local cursor by default
-    posBuf[1] = 1;
-    wsCur.onmessage({ data: posBuf.buffer });
-    assert.equal(curOverlay.classList.contains('hidden'), false);
+    // Disabling cursor_mode (server renders cursor in video) -> remote control hides local browser cursor by default
     wsCur.onmessage({ data: JSON.stringify({ type: 'cursor_mode', enabled: false }) });
-    assert.equal(curOverlay.classList.contains('hidden'), true, 'cursor_mode=false must hide overlay');
-    assert.equal(curStage.classList.contains('client-cursor-hide-local'), true, 'cursor_mode=false in remote control still hides local cursor by default');
+    assert.equal(curOverlay.classList.contains('hidden'), true, 'cursor_mode=false keeps overlay hidden');
+    assert.equal(curStage.classList.contains('client-cursor-hide-local'), true, 'server-cursor mode in remote control hides local cursor by default');
 
     // User can explicitly toggle local browser cursor visible & back to hidden (persisted in localStorage)
     envCur.ctx.toggleControlLocalCursor();
@@ -747,6 +744,48 @@ console.log('PASS [1/6]: Static DOM ID, Preact single-file integrity & zero-CDN 
     // Exiting remote control restores local browser cursor immediately
     wsCur.onmessage({ data: JSON.stringify({ type: 'control_state', granted: false }) });
     assert.equal(curStage.classList.contains('client-cursor-hide-local'), false, 'exiting remote control must restore local browser cursor');
+
+    // Fit vs Fill must operate via zoom scale (object-fit: contain + scale) so Fill mode is pannable!
+    assert.equal(
+      viewerHtml.includes('.viewer-stage.fill video { object-fit: cover'),
+      false,
+      'viewer.html must NOT use un-pannable CSS object-fit: cover for fill mode'
+    );
+    envCur.ctx.toggleFit();
+    assert.equal(curStage.classList.contains('fill'), true, 'toggleFit() enters fill mode');
+    assert.equal(curStage.classList.contains('zoomed'), true, 'fill mode with mismatched aspect ratio must zoom > 100%');
+    assert.equal(envCur.elements.get('btnZoomReset').textContent, '120%', 'fill mode cover scale must match 600/500 = 120%');
+    assert.ok(curVideo.style.transform.includes('scale(1.2000)'), `fill mode must apply transform scale, got ${curVideo.style.transform}`);
+    envCur.ctx.toggleFit();
+    assert.equal(curStage.classList.contains('fill'), false, 'second toggleFit() returns to fit mode');
+    assert.equal(curStage.classList.contains('zoomed'), false, 'fit mode resets zoom to 100%');
+    assert.equal(envCur.elements.get('btnZoomReset').textContent, '100%');
+    assert.equal(curVideo.style.transform, '');
+
+    // Floating HUD & collapsed pull pill must dock to left/right edge (never top-center notch area)
+    // and auto-snap to nearest left/right edge when repositioned.
+    assert.equal(
+      /\.fs-hud-pull\s*\{[^}]*left:\s*50%/.test(viewerHtml),
+      false,
+      '.fs-hud-pull must NOT be pinned to top-center (left: 50%) where phone notches block it'
+    );
+    const curHud = envCur.elements.get('fsHud');
+    const curPull = envCur.elements.get('fsHudPull');
+    curHud.getBoundingClientRect = () => ({ left: 952, top: 160, width: 320, height: 40 });
+    curPull.getBoundingClientRect = () => ({ left: 1244, top: 160, width: 28, height: 22 });
+    envCur.ctx.enterPageFullscreen();
+    envCur.ctx.setFsHudPositionPx(120, 260);
+    assert.equal(curHud.style.left, '8px', 'dragging HUD to left half must snap to left edge');
+    assert.equal(curPull.style.left, '8px', 'collapsed pull pill must snap to matching left edge');
+    assert.equal(curHud.classList.contains('hud-side-left'), true);
+    envCur.ctx.setFsHudPositionPx(820, 400);
+    assert.equal(curHud.style.left, `${1280 - 320 - 8}px`, 'dragging HUD to right half must snap to right edge');
+    assert.equal(curPull.style.left, `${1280 - 28 - 8}px`, 'collapsed pull pill must snap to matching right edge');
+    assert.equal(curHud.classList.contains('hud-side-right'), true);
+    envCur.ctx.resetFsHudPosition();
+    assert.equal(curHud.style.left, '');
+    assert.equal(curHud.classList.contains('hud-side-right'), false);
+    envCur.ctx.exitPageFullscreen();
 
     // Unified viewer screen switcher: hidden for regular viewer, visible for preview/admin,
     // deduplicates `independent`, and sends per-viewer `switch_screen` over WS (NEVER mutates global settings)
@@ -1227,10 +1266,10 @@ console.log('PASS [1/6]: Static DOM ID, Preact single-file integrity & zero-CDN 
   assert.equal(stageEl.classList.contains('fill'), false, 'toggleFit must be blocked while controlling');
   const fsHudEl = envQ.elements.get('fsHud');
   fsHudEl.classList.add('idle');
-  envQ.ctx.wakeFsHud({ clientY: 220 });
+  envQ.ctx.wakeFsHud({ clientX: 600, clientY: 220 });
   assert.equal(fsHudEl.classList.contains('idle'), true, 'mid-screen pointer move while controlling must NOT wake fsHud');
-  envQ.ctx.wakeFsHud({ clientY: 18 });
-  assert.equal(fsHudEl.classList.contains('idle'), false, 'top-edge hover (clientY <= 44) must wake fsHud');
+  envQ.ctx.wakeFsHud({ clientX: 1270, clientY: 220 });
+  assert.equal(fsHudEl.classList.contains('idle'), false, 'docked right-edge hover must wake fsHud');
   const dblListeners = stageEl._listeners.get('dblclick') || [];
   for (const fn of dblListeners) {
     fn({ target: stageEl, preventDefault: () => {} });

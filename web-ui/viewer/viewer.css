@@ -143,7 +143,6 @@
     width: 100%; max-height: 82vh; background: #000; display: block; object-fit: contain;
     transform-origin: center center; will-change: transform; pointer-events: none;
   }
-  .viewer-stage.fill video { object-fit: cover; }
   .remote-cursor-overlay {
     position: absolute; left: 0; top: 0; z-index: 6;
     pointer-events: none; user-select: none; -webkit-user-select: none;
@@ -206,12 +205,15 @@
   }
   a.btn-link:hover { border-color: #6e7681; }
   .fs-hud {
-    display: none; position: fixed; top: max(14px, env(safe-area-inset-top, 0px)); right: 16px; z-index: 10001;
-    width: max-content; max-width: min(760px, calc(100vw - 24px));
+    display: none; position: fixed;
+    top: max(18vh, calc(env(safe-area-inset-top, 0px) + 52px));
+    right: max(10px, env(safe-area-inset-right, 0px));
+    left: auto; z-index: 10001;
+    width: max-content; max-width: min(760px, calc(100vw - 20px));
     background: rgba(13, 17, 23, 0.82); backdrop-filter: blur(8px);
     border: 1px solid rgba(255,255,255,0.16); border-radius: 10px;
     padding: 6px 9px; gap: 6px; align-items: center; flex-wrap: wrap;
-    transition: opacity 0.25s ease;
+    transition: opacity 0.25s ease, left 0.2s cubic-bezier(0.22, 1, 0.36, 1), top 0.2s cubic-bezier(0.22, 1, 0.36, 1);
     touch-action: none; user-select: none; -webkit-user-select: none;
     cursor: grab;
   }
@@ -338,24 +340,29 @@
   body.page-fullscreen .fs-hud, body.popup-mode .fs-hud { display: flex; }
   body.page-fullscreen .fs-hud.idle, body.popup-mode .fs-hud.idle { opacity: 0; pointer-events: none; }
   .fs-hud-pull {
-    display: none; position: fixed; top: max(6px, env(safe-area-inset-top, 0px)); left: 50%; transform: translateX(-50%); z-index: 10003;
+    display: none; position: fixed;
+    top: max(18vh, calc(env(safe-area-inset-top, 0px) + 52px));
+    right: max(10px, env(safe-area-inset-right, 0px));
+    left: auto; transform: none; z-index: 10003;
     width: 28px; height: 22px; padding: 0; border-radius: 999px; font-size: 14px; line-height: 1;
     justify-content: center; align-items: center;
     background: rgba(13, 17, 23, 0.58); color: rgba(230, 237, 243, 0.86);
     border: 1px solid rgba(255, 255, 255, 0.16); backdrop-filter: blur(6px);
+    transition: opacity 0.2s ease, left 0.2s cubic-bezier(0.22, 1, 0.36, 1), top 0.2s cubic-bezier(0.22, 1, 0.36, 1);
     cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none;
   }
   .fs-hud-pull.hud-custom-pos { transform: none; }
   .fs-hud-pull.hud-bottom {
     top: auto;
-    bottom: max(8px, env(safe-area-inset-bottom, 0px));
+    bottom: max(12px, env(safe-area-inset-bottom, 0px));
   }
   .fs-hud-pull.hud-dragging {
     border-color: var(--accent);
+    transition: none;
     cursor: grabbing;
   }
   body.popup-mode .fs-hud {
-    top: 6px; right: 6px; max-width: calc(100vw - 12px);
+    right: max(6px, env(safe-area-inset-right, 0px)); max-width: calc(100vw - 12px);
     padding: 4px 6px; gap: 4px; border-radius: 8px; flex-wrap: nowrap; overflow-x: auto;
     touch-action: pan-x; -webkit-overflow-scrolling: touch;
   }
@@ -365,7 +372,7 @@
   body.popup-mode #fsStreamSourceBadge,
   body.popup-mode #fsStreamP2pBadge { display: none !important; }
   @media (max-height: 360px), (max-width: 520px) {
-    .fs-hud { top: 6px; right: 6px; max-width: calc(100vw - 12px); padding: 4px 6px; gap: 4px; }
+    .fs-hud { right: max(6px, env(safe-area-inset-right, 0px)); max-width: calc(100vw - 12px); padding: 4px 6px; gap: 4px; }
     .fs-hud button { padding: 3px 7px; font-size: 11px; }
     #fsStreamMeta, #fsStreamSourceBadge, #fsStreamP2pBadge { display: none !important; }
   }
@@ -412,5 +419,5 @@
     .sku-label { flex: 1 1 100%; padding-top: 0; }
     .viewer-stage { min-height: 260px; }
     .viewer-stage video { max-height: 70vh; }
-    .fs-hud { left: auto; right: 10px; top: 10px; width: max-content; max-width: calc(100vw - 20px); justify-content: center; }
+    .fs-hud { left: auto; right: max(8px, env(safe-area-inset-right, 0px)); width: max-content; max-width: calc(100vw - 16px); justify-content: center; }
   }

@@ -17,11 +17,12 @@ function loadFsHudCustomPosition() {
     const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(FS_HUD_POS_STORAGE_KEY) : null;
     if (!raw) return;
     const p = JSON.parse(raw);
-    if (p && typeof p.rx === 'number' && typeof p.ry === 'number' && Number.isFinite(p.rx) && Number.isFinite(p.ry)) {
-      fsHudCustomPos = {
-        rx: Math.max(0, Math.min(1, p.rx)),
-        ry: Math.max(0, Math.min(1, p.ry)),
-      };
+    if (!p || typeof p.ry !== 'number' || !Number.isFinite(p.ry)) return;
+    const ry = Math.max(0, Math.min(1, p.ry));
+    if (p.side === 'left' || p.side === 'right') {
+      fsHudCustomPos = { side: p.side, ry };
+    } else if (typeof p.rx === 'number' && Number.isFinite(p.rx)) {
+      fsHudCustomPos = { side: p.rx < 0.5 ? 'left' : 'right', ry };
     }
   } catch (_) {}
 }
@@ -34,7 +35,7 @@ function saveFsHudCustomPosition() {
     } else {
       localStorage.setItem(
         FS_HUD_POS_STORAGE_KEY,
-        JSON.stringify({ rx: Number(fsHudCustomPos.rx.toFixed(4)), ry: Number(fsHudCustomPos.ry.toFixed(4)) })
+        JSON.stringify({ side: fsHudCustomPos.side, ry: Number(fsHudCustomPos.ry.toFixed(4)) })
       );
     }
   } catch (_) {}
@@ -60,6 +61,8 @@ function clearFsHudInlinePosition(hud) {
   hud.style.right = '';
   hud.style.bottom = '';
   hud.classList.remove('hud-custom-pos');
+  hud.classList.remove('hud-side-left');
+  hud.classList.remove('hud-side-right');
 }
 
 function applyNormalizedPosToFloatingEl(el, fallbackW, fallbackH) {
@@ -73,10 +76,12 @@ function applyNormalizedPosToFloatingEl(el, fallbackW, fallbackH) {
   const minTop = vp.top + pad;
   const maxLeft = Math.max(minLeft, vp.left + vp.width - elW - pad);
   const maxTop = Math.max(minTop, vp.top + vp.height - elH - pad);
-  const left = Math.round(minLeft + (maxLeft - minLeft) * fsHudCustomPos.rx);
+  const left = Math.round(fsHudCustomPos.side === 'left' ? minLeft : maxLeft);
   const top = Math.round(minTop + (maxTop - minTop) * fsHudCustomPos.ry);
   el.classList.remove('hud-bottom');
   el.classList.add('hud-custom-pos');
+  el.classList.toggle('hud-side-left', fsHudCustomPos.side === 'left');
+  el.classList.toggle('hud-side-right', fsHudCustomPos.side === 'right');
   el.style.left = `${left}px`;
   el.style.top = `${top}px`;
   el.style.right = 'auto';
@@ -101,13 +106,12 @@ function resetFsHudPosition() {
   fsHudCustomPos = null;
   saveFsHudCustomPosition();
   syncFsHudCustomPosition();
-  showToast('已恢复控制栏默认位置', 'info');
+  showToast('已恢复控制栏默认右侧位置', 'info');
 }
 
-function setFsHudElementPositionPx(el, desiredLeft, desiredTop, fallbackW, fallbackH) {
-  if (!el) return;
+function computeSnappedFsHudPos(el, desiredLeft, desiredTop, fallbackW, fallbackH, pointerClientX?: number) {
   const vp = getFloatingHudViewportRect();
-  const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { width: fallbackW, height: fallbackH };
+  const rect = el && el.getBoundingClientRect ? el.getBoundingClientRect() : { width: fallbackW, height: fallbackH };
   const elW = Math.max(24, rect.width || fallbackW);
   const elH = Math.max(20, rect.height || fallbackH);
   const pad = 8;
@@ -117,23 +121,33 @@ function setFsHudElementPositionPx(el, desiredLeft, desiredTop, fallbackW, fallb
   const maxTop = Math.max(minTop, vp.top + vp.height - elH - pad);
   const clampedLeft = Math.max(minLeft, Math.min(maxLeft, desiredLeft));
   const clampedTop = Math.max(minTop, Math.min(maxTop, desiredTop));
-  fsHudCustomPos = {
-    rx: maxLeft > minLeft ? (clampedLeft - minLeft) / (maxLeft - minLeft) : 1,
-    ry: maxTop > minTop ? (clampedTop - minTop) / (maxTop - minTop) : 0,
-  };
-  el.classList.remove('hud-bottom');
-  el.classList.add('hud-custom-pos');
-  el.style.left = `${Math.round(clampedLeft)}px`;
-  el.style.top = `${Math.round(clampedTop)}px`;
-  el.style.right = 'auto';
-  el.style.bottom = 'auto';
+  const vpMidX = vp.left + vp.width / 2;
+  const refX = (maxLeft - minLeft < 48 && typeof pointerClientX === 'number' && Number.isFinite(pointerClientX))
+    ? pointerClientX
+    : (clampedLeft + elW / 2);
+  const side: 'left' | 'right' = refX < vpMidX ? 'left' : 'right';
+  const ry = maxTop > minTop ? Math.max(0, Math.min(1, (clampedTop - minTop) / (maxTop - minTop))) : 0;
+  return { clampedLeft, clampedTop, side, ry };
 }
 
-function setFsHudPositionPx(desiredLeft, desiredTop) {
+function moveFsHudElementFreePx(el, desiredLeft, desiredTop, fallbackW, fallbackH) {
+  if (!el) return null;
+  const metrics = computeSnappedFsHudPos(el, desiredLeft, desiredTop, fallbackW, fallbackH);
+  el.classList.remove('hud-bottom');
+  el.classList.add('hud-custom-pos');
+  el.style.left = `${Math.round(metrics.clampedLeft)}px`;
+  el.style.top = `${Math.round(metrics.clampedTop)}px`;
+  el.style.right = 'auto';
+  el.style.bottom = 'auto';
+  return metrics;
+}
+
+function setFsHudPositionPx(desiredLeft, desiredTop, pointerClientX?: number) {
   const hud = document.getElementById('fsHud');
-  setFsHudElementPositionPx(hud, desiredLeft, desiredTop, 320, 40);
-  const pull = document.getElementById('fsHudPull');
-  applyNormalizedPosToFloatingEl(pull, 28, 22);
+  if (!hud) return;
+  const metrics = computeSnappedFsHudPos(hud, desiredLeft, desiredTop, 320, 40, pointerClientX);
+  fsHudCustomPos = { side: metrics.side, ry: metrics.ry };
+  syncFsHudCustomPosition();
 }
 
 (function initFsHudHoverAndDrag() {
@@ -183,6 +197,9 @@ function setFsHudPositionPx(desiredLeft, desiredTop) {
       startY: clientY,
       startLeft: rect.left,
       startTop: rect.top,
+      lastLeft: rect.left,
+      lastTop: rect.top,
+      lastClientX: clientX,
       moved: false,
     };
     el.classList.add('hud-dragging');
@@ -202,16 +219,15 @@ function setFsHudPositionPx(desiredLeft, desiredTop) {
     const threshold = fsHudDragState.kind === 'pull' ? 5 : 3;
     if (!fsHudDragState.moved && Math.hypot(dx, dy) < threshold) return;
     fsHudDragState.moved = true;
-    if (fsHudDragState.kind === 'pull') {
-      setFsHudElementPositionPx(
-        fsHudDragState.el,
-        fsHudDragState.startLeft + dx,
-        fsHudDragState.startTop + dy,
-        28,
-        22,
-      );
-    } else {
-      setFsHudPositionPx(fsHudDragState.startLeft + dx, fsHudDragState.startTop + dy);
+    fsHudDragState.lastClientX = clientX;
+    const desiredLeft = fsHudDragState.startLeft + dx;
+    const desiredTop = fsHudDragState.startTop + dy;
+    const fallbackW = fsHudDragState.kind === 'pull' ? 28 : 320;
+    const fallbackH = fsHudDragState.kind === 'pull' ? 22 : 40;
+    const metrics = moveFsHudElementFreePx(fsHudDragState.el, desiredLeft, desiredTop, fallbackW, fallbackH);
+    if (metrics) {
+      fsHudDragState.lastLeft = metrics.clampedLeft;
+      fsHudDragState.lastTop = metrics.clampedTop;
     }
   };
 
@@ -221,6 +237,17 @@ function setFsHudPositionPx(desiredLeft, desiredTop) {
     fsHudDragState = null;
     if (state.el) state.el.classList.remove('hud-dragging');
     if (state.moved) {
+      const fallbackW = state.kind === 'pull' ? 28 : 320;
+      const fallbackH = state.kind === 'pull' ? 22 : 40;
+      const snapped = computeSnappedFsHudPos(
+        state.el,
+        state.lastLeft,
+        state.lastTop,
+        fallbackW,
+        fallbackH,
+        state.lastClientX,
+      );
+      fsHudCustomPos = { side: snapped.side, ry: snapped.ry };
       saveFsHudCustomPosition();
       syncFsHudCustomPosition();
       if (state.kind === 'pull') lastPullDragEndAt = Date.now();
@@ -471,20 +498,21 @@ function wakeFsHud(evOrForce) {
     if (evOrForce && evOrForce.target && evOrForce.target.closest && evOrForce.target.closest('#fsHudPull')) return;
   }
   // While remote control is active, normal pointer/touch events on the remote desktop must NOT
-  // pop up the floating HUD over the top-right screen area (only top-edge hover <= 44px or explicit
-  // pull-tab / force wakes it), eliminating accidental clicks on fullscreen/screen controls.
+  // pop up the floating HUD over the screen area (only docked left/right edge hover <= 20px or
+  // explicit pull-tab / force wakes it), eliminating accidental clicks on fullscreen/screen controls.
   if (evOrForce !== true && isRemoteControlActive()) {
-    let cy = null;
-    if (evOrForce && typeof evOrForce.clientY === 'number') {
-      cy = evOrForce.clientY;
-    } else if (evOrForce && evOrForce.touches && evOrForce.touches[0] && typeof evOrForce.touches[0].clientY === 'number') {
-      cy = evOrForce.touches[0].clientY;
+    let cx = null;
+    if (evOrForce && typeof evOrForce.clientX === 'number') {
+      cx = evOrForce.clientX;
+    } else if (evOrForce && evOrForce.touches && evOrForce.touches[0] && typeof evOrForce.touches[0].clientX === 'number') {
+      cx = evOrForce.touches[0].clientX;
     }
-    const hudAtBottom = !!(fsHudCustomPos && fsHudCustomPos.ry > 0.6) || hud.classList.contains('hud-bottom');
-    if (hudAtBottom) {
-      if (cy === null || cy < window.innerHeight - 24) return;
-    } else if (cy === null || cy > 20) {
-      return;
+    const dockedSide = fsHudCustomPos ? fsHudCustomPos.side : 'right';
+    if (dockedSide === 'left') {
+      if (cx === null || cx > 20) return;
+    } else {
+      const vp = getFloatingHudViewportRect();
+      if (cx === null || cx < vp.left + vp.width - 20) return;
     }
   }
   hud.classList.remove('idle');

@@ -184,7 +184,7 @@ function enterPageFullscreen() {
   updateFullscreenButton();
   wakeFsHud(true);
   syncFsHudCustomPosition();
-  setTimeout(() => { applyViewTransform(); syncFsHudCustomPosition(); }, 60);
+  setTimeout(() => { syncFillScaleIfActive(); syncFsHudCustomPosition(); }, 60);
   const root = document.documentElement;
   if (root.requestFullscreen) {
     root.requestFullscreen().catch(() => {});
@@ -210,7 +210,7 @@ function exitPageFullscreen() {
   fsHudDragState = null;
   updateFullscreenButton();
   if (document.body.classList.contains('popup-mode')) wakeFsHud(true);
-  setTimeout(applyViewTransform, 60);
+  setTimeout(syncFillScaleIfActive, 60);
   if (document.fullscreenElement && document.exitFullscreen) {
     document.exitFullscreen().catch(() => {});
   } else if (document.webkitFullscreenElement && document.webkitExitFullscreen) {

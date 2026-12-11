@@ -718,21 +718,28 @@ async function main() {
     // Fullscreen non-controller HUD drag + configurable control/view toggle hotkey verification
     await pipViewPage.locator('#btnFullscreen').click();
     await pipViewPage.waitForFunction(() => document.body.classList.contains('page-fullscreen'), undefined, { timeout: 3000 });
+    const vpSize = pipViewPage.viewportSize() || { width: 1280, height: 800 };
     const hudBefore = await pipViewPage.locator('#fsHud').boundingBox();
     const handleBox = await pipViewPage.locator('#fsHudDragHandle').boundingBox();
     assert.ok(hudBefore && handleBox && handleBox.width > 4, 'fullscreen HUD drag handle must be visible in non-controller mode');
+    assert.ok(
+      hudBefore.x + hudBefore.width >= vpSize.width - 28 && hudBefore.y >= 48,
+      `fullscreen HUD must default to right edge below top notch area, got ${JSON.stringify(hudBefore)}`
+    );
     await pipViewPage.mouse.move(handleBox.x + handleBox.width / 2, handleBox.y + handleBox.height / 2);
     await pipViewPage.mouse.down();
-    await pipViewPage.mouse.move(handleBox.x - 180, handleBox.y + 140, { steps: 6 });
+    await pipViewPage.mouse.move(160, hudBefore.y + 140, { steps: 8 });
     await pipViewPage.mouse.up();
+    await pipViewPage.waitForTimeout(260);
     const hudAfter = await pipViewPage.locator('#fsHud').boundingBox();
     assert.ok(
-      hudAfter && Math.abs(hudAfter.x - hudBefore.x) > 80 && Math.abs(hudAfter.y - hudBefore.y) > 60,
-      `dragging #fsHudDragHandle in non-controller mode must move #fsHud: before=${JSON.stringify(hudBefore)} after=${JSON.stringify(hudAfter)}`
+      hudAfter && hudAfter.x <= 24 && Math.abs(hudAfter.y - hudBefore.y) > 60,
+      `dragging #fsHudDragHandle to left half must snap #fsHud to left edge: before=${JSON.stringify(hudBefore)} after=${JSON.stringify(hudAfter)}`
     );
 
     // Grant remote control -> HUD drag handle MUST remain visible & draggable (never locks out HUD),
-    // Ctrl+Shift+M toggles view-only <-> remote control, and changing shortcut to F8 works seamlessly!
+    // dragging across midline snaps to right edge, Ctrl+Shift+M toggles view-only <-> remote control,
+    // and changing shortcut to F8 works seamlessly!
     srv.pushControlGrantToViewers(true);
     await pipViewPage.waitForFunction(() => document.body.classList.contains('remote-control-active'), undefined, { timeout: 3000 });
     assert.equal(await pipViewPage.locator('#fsHudDragHandle').isVisible(), true, 'HUD drag handle must remain visible during remote control');
@@ -741,12 +748,13 @@ async function main() {
     assert.ok(hudCtrlBefore && hdlCtrlBox && hdlCtrlBox.width > 4, 'HUD drag handle must have valid box during remote control');
     await pipViewPage.mouse.move(hdlCtrlBox.x + hdlCtrlBox.width / 2, hdlCtrlBox.y + hdlCtrlBox.height / 2);
     await pipViewPage.mouse.down();
-    await pipViewPage.mouse.move(hdlCtrlBox.x + 90, hdlCtrlBox.y + 80, { steps: 6 });
+    await pipViewPage.mouse.move(vpSize.width - 180, hdlCtrlBox.y + 80, { steps: 8 });
     await pipViewPage.mouse.up();
+    await pipViewPage.waitForTimeout(260);
     const hudCtrlAfter = await pipViewPage.locator('#fsHud').boundingBox();
     assert.ok(
-      hudCtrlAfter && Math.abs(hudCtrlAfter.x - hudCtrlBefore.x) > 40 && Math.abs(hudCtrlAfter.y - hudCtrlBefore.y) > 40,
-      `dragging #fsHudDragHandle during remote control must still move #fsHud: before=${JSON.stringify(hudCtrlBefore)} after=${JSON.stringify(hudCtrlAfter)}`
+      hudCtrlAfter && (hudCtrlAfter.x + hudCtrlAfter.width) >= vpSize.width - 28 && Math.abs(hudCtrlAfter.y - hudCtrlBefore.y) > 40,
+      `dragging #fsHudDragHandle to right half during remote control must snap #fsHud to right edge: before=${JSON.stringify(hudCtrlBefore)} after=${JSON.stringify(hudCtrlAfter)}`
     );
     await pipViewPage.keyboard.press('Control+Shift+KeyM');
     await pipViewPage.waitForFunction(() => !document.body.classList.contains('remote-control-active'), undefined, { timeout: 3000 });
@@ -758,8 +766,40 @@ async function main() {
     await pipViewPage.waitForFunction(() => document.body.classList.contains('remote-control-active'), undefined, { timeout: 3000 });
     await pipViewPage.keyboard.press('F8');
     await pipViewPage.waitForFunction(() => !document.body.classList.contains('remote-control-active'), undefined, { timeout: 3000 });
+
+    // Fit vs Fill toggle in fullscreen: 320x240 (4:3) in 1280x800 (16:10) zooms to 120% cover scale
+    // and supports mouse dragging/panning across the enlarged video, then resets cleanly to 100%.
+    await pipViewPage.locator('#fsBtnToggleFit').click();
+    await pipViewPage.waitForFunction(() => {
+      const st = document.getElementById('viewerStage');
+      return !!st && st.classList.contains('fill') && st.classList.contains('zoomed');
+    }, undefined, { timeout: 3000 });
+    const fillZoomText = (await pipViewPage.locator('#fsBtnZoomReset').textContent() || '').trim();
+    assert.ok(
+      parseInt(fillZoomText, 10) > 105,
+      `fill mode must zoom above 100% to cover stage, got ${JSON.stringify(fillZoomText)}`
+    );
+    const fillTransformBeforePan = await pipViewPage.evaluate(() => document.getElementById('screenVideo')?.style.transform || '');
+    await pipViewPage.mouse.move(vpSize.width / 2, vpSize.height / 2);
+    await pipViewPage.mouse.down();
+    await pipViewPage.mouse.move(vpSize.width / 2, vpSize.height / 2 - 70, { steps: 5 });
+    await pipViewPage.mouse.up();
+    await pipViewPage.waitForTimeout(80);
+    const fillTransformAfterPan = await pipViewPage.evaluate(() => document.getElementById('screenVideo')?.style.transform || '');
+    assert.notEqual(
+      fillTransformAfterPan,
+      fillTransformBeforePan,
+      `fill mode must allow dragging/panning video: before=${fillTransformBeforePan} after=${fillTransformAfterPan}`
+    );
+    await pipViewPage.locator('#fsBtnToggleFit').click();
+    await pipViewPage.waitForFunction(() => {
+      const st = document.getElementById('viewerStage');
+      return !!st && !st.classList.contains('fill') && !st.classList.contains('zoomed');
+    }, undefined, { timeout: 3000 });
+
     // Zoom in (viewScale > 1.5), collapse HUD to icon-only #fsHudPull, verify it has NO "控制栏" text,
-    // is minimal width, is draggable to a new position without prematurely expanding #fsHud, and tap expands #fsHud!
+    // is minimal width, snaps to nearest left/right edge when dragged without prematurely expanding #fsHud,
+    // and tap expands #fsHud!
     await pipViewPage.evaluate(() => {
       window.stepViewZoom(0.75);
       document.getElementById('fsHud').classList.add('idle');
@@ -773,14 +813,19 @@ async function main() {
     assert.equal(pullText, '⋯', `collapsed #fsHudPull must be icon-only "⋯", got ${JSON.stringify(pullText)}`);
     const pullBefore = await pipViewPage.locator('#fsHudPull').boundingBox();
     assert.ok(pullBefore && pullBefore.width <= 36, `collapsed #fsHudPull must be minimal width, got ${JSON.stringify(pullBefore)}`);
+    assert.ok(
+      pullBefore.x + pullBefore.width >= vpSize.width - 28,
+      `collapsed #fsHudPull must inherit right-edge dock, got ${JSON.stringify(pullBefore)}`
+    );
     await pipViewPage.mouse.move(pullBefore.x + pullBefore.width / 2, pullBefore.y + pullBefore.height / 2);
     await pipViewPage.mouse.down();
-    await pipViewPage.mouse.move(pullBefore.x - 160, pullBefore.y + 110, { steps: 6 });
+    await pipViewPage.mouse.move(180, pullBefore.y + 110, { steps: 8 });
     await pipViewPage.mouse.up();
+    await pipViewPage.waitForTimeout(260);
     const pullAfter = await pipViewPage.locator('#fsHudPull').boundingBox();
     assert.ok(
-      pullAfter && Math.abs(pullAfter.x - pullBefore.x) > 80 && Math.abs(pullAfter.y - pullBefore.y) > 50,
-      `dragging collapsed #fsHudPull while zoomed must move its position: before=${JSON.stringify(pullBefore)} after=${JSON.stringify(pullAfter)}`
+      pullAfter && pullAfter.x <= 24 && Math.abs(pullAfter.y - pullBefore.y) > 50,
+      `dragging collapsed #fsHudPull to left half while zoomed must snap to left edge: before=${JSON.stringify(pullBefore)} after=${JSON.stringify(pullAfter)}`
     );
     assert.equal(
       await pipViewPage.evaluate(() => document.getElementById('fsHud').classList.contains('idle')),

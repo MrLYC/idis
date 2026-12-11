@@ -1,5 +1,11 @@
 fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if target_os == "windows" && target_env == "msvc" {
+        // Match Linux/macOS 8 MiB main-thread stack on Windows (default MSVC stack is only 1 MiB,
+        // which debug clap/server frames can overflow).
+        println!("cargo:rustc-link-arg-bins=/STACK:8388608");
+    }
     if target_os == "macos" {
         #[cfg(target_os = "macos")]
         {

@@ -274,18 +274,18 @@ pub fn default_usbmuxd_addr() -> String {
 pub enum CliCommand {
     /// Manage OS background daemon service (install / uninstall / status / reload)
     #[command(alias = "deamon")]
-    Daemon(crate::daemon::DaemonArgs),
+    Daemon(Box<crate::daemon::DaemonArgs>),
     /// Update idis itself (auto-uses mise when mise-managed, otherwise replaces the current binary in place)
     #[command(alias = "upgrade")]
-    Update(crate::update::UpdateArgs),
+    Update(Box<crate::update::UpdateArgs>),
     /// Show live host, iPad, Web sharing, and power-policy status of a running idis server
-    Status(crate::cli_ctl::StatusArgs),
+    Status(Box<crate::cli_ctl::StatusArgs>),
     /// Manage iPad sharing (on / off / status / qr / mode / input / kick)
-    Ipad(crate::cli_ctl::IpadArgs),
+    Ipad(Box<crate::cli_ctl::IpadArgs>),
     /// Manage Web sharing (on / off / status / qr / token / mode / kick)
-    Web(crate::cli_ctl::WebArgs),
+    Web(Box<crate::cli_ctl::WebArgs>),
     /// Print scannable connection QR code in the terminal (web / ipad / admin / all)
-    Qr(crate::cli_ctl::QrArgs),
+    Qr(Box<crate::cli_ctl::QrArgs>),
 }
 
 #[derive(Debug, Clone, Parser)]
@@ -812,35 +812,41 @@ mod tests {
             AppConfig::try_parse_from(["idis", "daemon", "start", "--label", "com.idis.custom"])
                 .unwrap();
         assert!(matches!(
-            d_start.command,
-            Some(CliCommand::Daemon(crate::daemon::DaemonArgs {
-                action: crate::daemon::DaemonAction::Start(crate::daemon::DaemonTargetArgs {
-                    label: Some(ref lbl),
-                })
-            })) if lbl == "com.idis.custom"
+            d_start.command.as_ref(),
+            Some(CliCommand::Daemon(d))
+                if matches!(
+                    &d.action,
+                    crate::daemon::DaemonAction::Start(crate::daemon::DaemonTargetArgs {
+                        label: Some(lbl),
+                    }) if lbl == "com.idis.custom"
+                )
         ));
 
         let d_stop =
             AppConfig::try_parse_from(["idis", "daemon", "stop", "--label", "com.idis.custom"])
                 .unwrap();
         assert!(matches!(
-            d_stop.command,
-            Some(CliCommand::Daemon(crate::daemon::DaemonArgs {
-                action: crate::daemon::DaemonAction::Stop(crate::daemon::DaemonTargetArgs {
-                    label: Some(ref lbl),
-                })
-            })) if lbl == "com.idis.custom"
+            d_stop.command.as_ref(),
+            Some(CliCommand::Daemon(d))
+                if matches!(
+                    &d.action,
+                    crate::daemon::DaemonAction::Stop(crate::daemon::DaemonTargetArgs {
+                        label: Some(lbl),
+                    }) if lbl == "com.idis.custom"
+                )
         ));
 
         let mig_dry = AppConfig::try_parse_from(["idis", "daemon", "migrate", "--dry-run"]).unwrap();
         assert!(matches!(
-            mig_dry.command,
-            Some(CliCommand::Daemon(crate::daemon::DaemonArgs {
-                action: crate::daemon::DaemonAction::Migrate(crate::daemon::DaemonMigrateArgs {
-                    dry_run: true,
-                    ..
-                })
-            }))
+            mig_dry.command.as_ref(),
+            Some(CliCommand::Daemon(d))
+                if matches!(
+                    &d.action,
+                    crate::daemon::DaemonAction::Migrate(crate::daemon::DaemonMigrateArgs {
+                        dry_run: true,
+                        ..
+                    })
+                )
         ));
 
         let upd = AppConfig::try_parse_from([
@@ -886,11 +892,9 @@ mod tests {
 
         let ipad_on = AppConfig::try_parse_from(["idis", "ipad", "on", "--qr"]).unwrap();
         assert!(matches!(
-            ipad_on.command,
-            Some(CliCommand::Ipad(crate::cli_ctl::IpadArgs {
-                action: Some(crate::cli_ctl::IpadAction::On { qr: true }),
-                ..
-            }))
+            ipad_on.command.as_ref(),
+            Some(CliCommand::Ipad(a))
+                if matches!(a.action, Some(crate::cli_ctl::IpadAction::On { qr: true }))
         ));
 
         let web_on = AppConfig::try_parse_from([
@@ -905,28 +909,25 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(
-            web_on.command,
-            Some(CliCommand::Web(crate::cli_ctl::WebArgs {
-                action: Some(crate::cli_ctl::WebAction::On {
-                    max_viewers: Some(6),
-                    view_token: Some(ref vt),
-                    qr: true,
-                    ..
-                }),
-                ..
-            })) if vt == "abcd1234"
+            web_on.command.as_ref(),
+            Some(CliCommand::Web(w))
+                if matches!(
+                    &w.action,
+                    Some(crate::cli_ctl::WebAction::On {
+                        max_viewers: Some(6),
+                        view_token: Some(vt),
+                        qr: true,
+                        ..
+                    }) if vt == "abcd1234"
+                )
         ));
 
         let qr_cmd =
             AppConfig::try_parse_from(["idis", "qr", "all", "--auto-open", "--no-token"]).unwrap();
         assert!(matches!(
-            qr_cmd.command,
-            Some(CliCommand::Qr(crate::cli_ctl::QrArgs {
-                target: crate::cli_ctl::QrTarget::All,
-                auto_open: true,
-                no_token: true,
-                ..
-            }))
+            qr_cmd.command.as_ref(),
+            Some(CliCommand::Qr(q))
+                if q.target == crate::cli_ctl::QrTarget::All && q.auto_open && q.no_token
         ));
     }
 }

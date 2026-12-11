@@ -17,6 +17,11 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
 
+#[inline(never)]
+fn parse_cli_config() -> AppConfig {
+    AppConfig::parse()
+}
+
 fn main() -> Result<()> {
     // Fast-path internal helper on macOS: select exact CGDisplayMode from a fresh process before
     // any CoreGraphics/Tokio/logging initialization so CGDisplayCopyAllDisplayModes sees virtual
@@ -43,19 +48,21 @@ fn main() -> Result<()> {
     }
     platform::init_process_runtime();
     let raw_cli_args: Vec<String> = std::env::args().skip(1).collect();
-    let config = AppConfig::parse();
+    let config = parse_cli_config();
     if let Some(cmd) = config.command {
         return match cmd {
             idis::config::CliCommand::Daemon(daemon_args) => {
-                idis::daemon::run_daemon_command(daemon_args)
+                idis::daemon::run_daemon_command(*daemon_args)
             }
             idis::config::CliCommand::Update(update_args) => {
-                idis::update::run_update_command(update_args)
+                idis::update::run_update_command(*update_args)
             }
-            idis::config::CliCommand::Status(status_args) => idis::cli_ctl::run_status(status_args),
-            idis::config::CliCommand::Ipad(ipad_args) => idis::cli_ctl::run_ipad(ipad_args),
-            idis::config::CliCommand::Web(web_args) => idis::cli_ctl::run_web(web_args),
-            idis::config::CliCommand::Qr(qr_args) => idis::cli_ctl::run_qr(qr_args),
+            idis::config::CliCommand::Status(status_args) => {
+                idis::cli_ctl::run_status(*status_args)
+            }
+            idis::config::CliCommand::Ipad(ipad_args) => idis::cli_ctl::run_ipad(*ipad_args),
+            idis::config::CliCommand::Web(web_args) => idis::cli_ctl::run_web(*web_args),
+            idis::config::CliCommand::Qr(qr_args) => idis::cli_ctl::run_qr(*qr_args),
         };
     }
     if config.windows_service {

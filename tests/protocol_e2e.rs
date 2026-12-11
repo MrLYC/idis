@@ -12395,3 +12395,132 @@ fn power_policy_unplug_closes_and_charge_opens_ipad_and_web_independently_e2e() 
     web.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_ctl_manages_ipad_web_and_qr_end_to_end() {
+    use idis::web::{start_web_server, LogBuffer};
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!(
+        "idis_cli_ctl_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let cfg_path = dir.join("idis.yaml");
+
+    let mut cfg = test_config();
+    cfg.config_file = Some(cfg_path.to_string_lossy().into_owned());
+    cfg.trusted_devices_file = Some(cfg_path.to_string_lossy().into_owned());
+    cfg.max_web_viewers = 0;
+    cfg.port_idle_close_secs = 0;
+
+    let mock = Arc::new(MockBackend::new());
+    let reg = Arc::new(SessionRegistry::new(cfg, mock));
+    let stop = Arc::new(AtomicBool::new(false));
+    let logs = LogBuffer::new();
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("clitok99".to_string()),
+        None,
+        reg.clone(),
+        logs,
+        stop.clone(),
+    )
+    .unwrap();
+    let base_url = format!("http://{}", web.addr);
+    let wifi_ctrl = web.wifi_controller();
+    assert!(!wifi_ctrl.is_running());
+    assert!(web.viewer_addr().is_none());
+
+    let run_cli = |extra: &[&str]| -> (bool, String, String) {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_idis"));
+        cmd.args(extra)
+            .args(["--url", &base_url, "--token", "clitok99"]);
+        let out = cmd.output().expect("execute idis CLI");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // 1) `idis status --json` authenticates and reads live server state
+    let (ok, out, err) = run_cli(&["status", "--json"]);
+    assert!(ok, "idis status --json failed: {err}");
+    let st: serde_json::Value = serde_json::from_str(&out).expect("valid status JSON");
+    assert_eq!(st["connection"]["wifi_enabled"], false);
+    assert_eq!(st["connection"]["web_viewer_listening"], false);
+
+    // 2) `idis ipad on --qr` opens Wi-Fi listener & prints terminal QR code
+    let (ok, out, err) = run_cli(&["ipad", "on", "--qr"]);
+    assert!(ok, "idis ipad on --qr failed: {err}");
+    assert!(wifi_ctrl.is_running(), "Wi-Fi listener must be running after `idis ipad on`");
+    assert!(
+        out.contains("\x1b[47;30m"),
+        "expected ANSI terminal QR code in `idis ipad on --qr` output:\n{out}"
+    );
+
+    // 3) `idis ipad mode main` + `idis ipad input on` + `idis ipad off`
+    let (ok, _, err) = run_cli(&["ipad", "mode", "main"]);
+    assert!(ok, "idis ipad mode main failed: {err}");
+    assert_eq!(reg.ipad_screen_mode(), idis::config::IpadScreenMode::Main);
+    let (ok, _, err) = run_cli(&["ipad", "input", "on"]);
+    assert!(ok, "idis ipad input on failed: {err}");
+    assert!(reg.is_input_allowed());
+    let (ok, _, err) = run_cli(&["ipad", "off"]);
+    assert!(ok, "idis ipad off failed: {err}");
+    assert!(!wifi_ctrl.is_running(), "Wi-Fi listener must stop after `idis ipad off`");
+
+    // 4) `idis web on --max-viewers 3 --view-token cli8899 --qr` opens Web sharing & renders QR
+    let (ok, out, err) = run_cli(&[
+        "web",
+        "on",
+        "--max-viewers",
+        "3",
+        "--view-token",
+        "cli8899",
+        "--qr",
+    ]);
+    assert!(ok, "idis web on failed: {err}");
+    assert!(web.viewer_addr().is_some(), "Web viewer listener must be open");
+    assert_eq!(reg.max_web_viewers(), 3);
+    assert!(out.contains("cli8899"), "output must display passcode:\n{out}");
+    assert!(
+        out.contains("\x1b[47;30m"),
+        "expected ANSI terminal QR code in `idis web on --qr` output:\n{out}"
+    );
+
+    // 5) `idis web mode independent` + `idis qr web` + `idis qr ipad --auto-open`
+    let (ok, _, err) = run_cli(&["web", "mode", "independent"]);
+    assert!(ok, "idis web mode independent failed: {err}");
+    assert_eq!(
+        reg.web_screen_mode(),
+        idis::config::WebScreenMode::Independent
+    );
+    let (ok, out, err) = run_cli(&["qr", "web"]);
+    assert!(ok, "idis qr web failed: {err}");
+    assert!(out.contains("#token=cli8899"), "default web QR must include #token=:\n{out}");
+    assert!(out.contains("\x1b[47;30m"));
+
+    let (ok, out, err) = run_cli(&["qr", "ipad", "--auto-open"]);
+    assert!(ok, "idis qr ipad --auto-open failed: {err}");
+    assert!(wifi_ctrl.is_running(), "`idis qr ipad --auto-open` must open Wi-Fi listener");
+    assert!(out.contains("\x1b[47;30m"));
+
+    // 6) `idis web off` closes Web sharing port while preserving passcode
+    let (ok, _, err) = run_cli(&["web", "off"]);
+    assert!(ok, "idis web off failed: {err}");
+    assert!(web.viewer_addr().is_none(), "Web viewer listener must close after `idis web off`");
+    let (ok, out, err) = run_cli(&["web", "token"]);
+    assert!(ok, "idis web token failed: {err}");
+    assert!(out.contains("cli8899"), "view token must remain preserved after `idis web off`");
+
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}

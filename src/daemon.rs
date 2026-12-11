@@ -942,6 +942,129 @@ pub fn parse_sc_qc_binary_path(sc_qc_output: &str) -> Option<String> {
     None
 }
 
+/// Discovered local daemon Web Admin connection details extracted from the installed OS service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredDaemonEndpoint {
+    pub url: String,
+    pub admin_token: Option<String>,
+    pub tls_expected: bool,
+}
+
+/// Extract Web Admin connection URL, optional `--web-admin-token`, and TLS hint from daemon args.
+pub fn extract_admin_endpoint_from_args(args: &[String]) -> DiscoveredDaemonEndpoint {
+    let (raw_host, port) = extract_web_bind(args);
+    let trimmed = raw_host.trim().trim_matches(|c| c == '[' || c == ']');
+    let connect_host = if trimmed.is_empty() || trimmed == "0.0.0.0" || trimmed == "::" {
+        "127.0.0.1".to_string()
+    } else if is_likely_interface_name(trimmed) {
+        crate::netinfo::resolve_interface_ip(trimmed)
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|_| "127.0.0.1".to_string())
+    } else {
+        trimmed.to_string()
+    };
+
+    let mut admin_token: Option<String> = None;
+    let mut tls_expected = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--web-admin-token" {
+            if let Some(v) = args.get(i + 1) {
+                let t = v.trim();
+                if !t.is_empty() {
+                    admin_token = Some(t.to_string());
+                }
+                i += 2;
+                continue;
+            }
+        } else if let Some(v) = a.strip_prefix("--web-admin-token=") {
+            let t = v.trim();
+            if !t.is_empty() {
+                admin_token = Some(t.to_string());
+            }
+        } else if a == "--tls-tailscale"
+            || a == "--tls-cert"
+            || a.starts_with("--tls-cert=")
+        {
+            tls_expected = true;
+        }
+        i += 1;
+    }
+
+    let is_ip_literal = connect_host.parse::<std::net::IpAddr>().is_ok();
+    let formatted_host = if connect_host.contains(':') && !connect_host.starts_with('[') {
+        format!("[{connect_host}]")
+    } else {
+        connect_host
+    };
+    let scheme = if tls_expected && !is_ip_literal {
+        "https"
+    } else {
+        "http"
+    };
+    DiscoveredDaemonEndpoint {
+        url: format!("{scheme}://{formatted_host}:{port}"),
+        admin_token,
+        tls_expected,
+    }
+}
+
+/// Auto-discover the local `idis` daemon's Web Admin URL and configured `--web-admin-token`
+/// from the installed macOS LaunchAgent / Linux systemd user unit / Windows service.
+pub fn discover_local_daemon_admin_endpoint() -> Option<DiscoveredDaemonEndpoint> {
+    #[cfg(target_os = "macos")]
+    {
+        let path = macos_plist_path(DEFAULT_MACOS_LABEL).ok()?;
+        let bytes = std::fs::read(&path).ok()?;
+        let val = plist::Value::from_reader(std::io::Cursor::new(&bytes)).ok()?;
+        let prog = val
+            .as_dictionary()?
+            .get("ProgramArguments")?
+            .as_array()?;
+        let args: Vec<String> = prog
+            .iter()
+            .skip(1)
+            .filter_map(|v| v.as_string().map(str::to_string))
+            .collect();
+        Some(extract_admin_endpoint_from_args(&args))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let dir = linux_systemd_user_dir().ok()?;
+        let content = std::fs::read_to_string(dir.join(format!("{DEFAULT_LINUX_UNIT}.service"))).ok()?;
+        let exec_line = content
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("ExecStart="))?;
+        let parts = split_command_line(exec_line);
+        if parts.is_empty() {
+            return None;
+        }
+        Some(extract_admin_endpoint_from_args(&parts[1..]))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let out = Command::new("sc.exe")
+            .args(["qc", DEFAULT_WINDOWS_SERVICE])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let bin = parse_sc_qc_binary_path(&stdout)?;
+        let parts = split_command_line(&bin);
+        if parts.is_empty() {
+            return None;
+        }
+        Some(extract_admin_endpoint_from_args(&parts[1..]))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        None
+    }
+}
+
 fn print_migration_summary(summary: &MigrationSummary, dry_run: bool) {
     let prefix = if dry_run { "[dry-run] " } else { "" };
     println!("{prefix}可执行文件: {} -> {}", summary.old_exe, summary.new_exe);

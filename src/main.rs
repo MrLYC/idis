@@ -52,6 +52,10 @@ fn main() -> Result<()> {
             idis::config::CliCommand::Update(update_args) => {
                 idis::update::run_update_command(update_args)
             }
+            idis::config::CliCommand::Status(status_args) => idis::cli_ctl::run_status(status_args),
+            idis::config::CliCommand::Ipad(ipad_args) => idis::cli_ctl::run_ipad(ipad_args),
+            idis::config::CliCommand::Web(web_args) => idis::cli_ctl::run_web(web_args),
+            idis::config::CliCommand::Qr(qr_args) => idis::cli_ctl::run_qr(qr_args),
         };
     }
     if config.windows_service {

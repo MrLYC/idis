@@ -278,6 +278,14 @@ pub enum CliCommand {
     /// Update idis itself (auto-uses mise when mise-managed, otherwise replaces the current binary in place)
     #[command(alias = "upgrade")]
     Update(crate::update::UpdateArgs),
+    /// Show live host, iPad, Web sharing, and power-policy status of a running idis server
+    Status(crate::cli_ctl::StatusArgs),
+    /// Manage iPad sharing (on / off / status / qr / mode / input / kick)
+    Ipad(crate::cli_ctl::IpadArgs),
+    /// Manage Web sharing (on / off / status / qr / token / mode / kick)
+    Web(crate::cli_ctl::WebArgs),
+    /// Print scannable connection QR code in the terminal (web / ipad / admin / all)
+    Qr(crate::cli_ctl::QrArgs),
 }
 
 #[derive(Debug, Clone, Parser)]
@@ -287,7 +295,7 @@ pub enum CliCommand {
     about = "Cross-platform Web Extended Screen, macOS virtual display & window routing host (with optional legacy USB/Wi-Fi display client compatibility)"
 )]
 pub struct AppConfig {
-    /// Optional management subcommand (`daemon` / `deamon`, `update`)
+    /// Optional management subcommand (`status`, `ipad`, `web`, `qr`, `daemon`, `update`)
     #[command(subcommand)]
     pub command: Option<CliCommand>,
 
@@ -854,5 +862,71 @@ mod tests {
             }
             other => panic!("expected Update, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn status_ipad_web_and_qr_subcommands_parse() {
+        let st = AppConfig::try_parse_from([
+            "idis",
+            "status",
+            "--url",
+            "http://127.0.0.1:8787",
+            "--token",
+            "tok123",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            st.command,
+            Some(CliCommand::Status(ref s))
+                if s.conn.url.as_deref() == Some("http://127.0.0.1:8787")
+                    && s.conn.token.as_deref() == Some("tok123")
+                    && s.conn.json
+        ));
+
+        let ipad_on = AppConfig::try_parse_from(["idis", "ipad", "on", "--qr"]).unwrap();
+        assert!(matches!(
+            ipad_on.command,
+            Some(CliCommand::Ipad(crate::cli_ctl::IpadArgs {
+                action: Some(crate::cli_ctl::IpadAction::On { qr: true }),
+                ..
+            }))
+        ));
+
+        let web_on = AppConfig::try_parse_from([
+            "idis",
+            "web",
+            "on",
+            "--max-viewers",
+            "6",
+            "--view-token",
+            "abcd1234",
+            "--qr",
+        ])
+        .unwrap();
+        assert!(matches!(
+            web_on.command,
+            Some(CliCommand::Web(crate::cli_ctl::WebArgs {
+                action: Some(crate::cli_ctl::WebAction::On {
+                    max_viewers: Some(6),
+                    view_token: Some(ref vt),
+                    qr: true,
+                    ..
+                }),
+                ..
+            })) if vt == "abcd1234"
+        ));
+
+        let qr_cmd =
+            AppConfig::try_parse_from(["idis", "qr", "all", "--auto-open", "--no-token"]).unwrap();
+        assert!(matches!(
+            qr_cmd.command,
+            Some(CliCommand::Qr(crate::cli_ctl::QrArgs {
+                target: crate::cli_ctl::QrTarget::All,
+                auto_open: true,
+                no_token: true,
+                ..
+            }))
+        ));
     }
 }

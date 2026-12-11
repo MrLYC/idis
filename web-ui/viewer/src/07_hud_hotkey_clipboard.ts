@@ -10,6 +10,7 @@ function isPageFullscreen() {
 }
 
 let fsHudHovered = false;
+let lastPullDragEndAt = 0;
 
 function loadFsHudCustomPosition() {
   try {
@@ -214,7 +215,6 @@ function setFsHudPositionPx(desiredLeft, desiredTop) {
     }
   };
 
-  let lastPullDragEndAt = 0;
   const endDrag = (isCancel) => {
     if (!fsHudDragState) return;
     const state = fsHudDragState;
@@ -463,6 +463,13 @@ function wakeFsHud(evOrForce) {
   if (!isFloatingHudMode()) return;
   const hud = document.getElementById('fsHud');
   if (!hud) return;
+  // Never expand #fsHud while the user is grabbing/dragging the collapsed #fsHudPull icon
+  // (moving the pointer across #viewerStage would otherwise hide #fsHudPull mid-drag).
+  if (evOrForce !== true) {
+    if (fsHudDragState && fsHudDragState.kind === 'pull') return;
+    if (Date.now() - lastPullDragEndAt < 500) return;
+    if (evOrForce && evOrForce.target && evOrForce.target.closest && evOrForce.target.closest('#fsHudPull')) return;
+  }
   // While remote control is active, normal pointer/touch events on the remote desktop must NOT
   // pop up the floating HUD over the top-right screen area (only top-edge hover <= 44px or explicit
   // pull-tab / force wakes it), eliminating accidental clicks on fullscreen/screen controls.

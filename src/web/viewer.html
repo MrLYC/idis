@@ -4494,6 +4494,7 @@ function isPageFullscreen() {
         || !!(document.fullscreenElement || document.webkitFullscreenElement);
 }
 let fsHudHovered = false;
+let lastPullDragEndAt = 0;
 function loadFsHudCustomPosition() {
     try {
         const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(FS_HUD_POS_STORAGE_KEY) : null;
@@ -4689,7 +4690,6 @@ function setFsHudPositionPx(desiredLeft, desiredTop) {
             setFsHudPositionPx(fsHudDragState.startLeft + dx, fsHudDragState.startTop + dy);
         }
     };
-    let lastPullDragEndAt = 0;
     const endDrag = (isCancel) => {
         if (!fsHudDragState)
             return;
@@ -4989,6 +4989,16 @@ function wakeFsHud(evOrForce) {
     const hud = document.getElementById('fsHud');
     if (!hud)
         return;
+    // Never expand #fsHud while the user is grabbing/dragging the collapsed #fsHudPull icon
+    // (moving the pointer across #viewerStage would otherwise hide #fsHudPull mid-drag).
+    if (evOrForce !== true) {
+        if (fsHudDragState && fsHudDragState.kind === 'pull')
+            return;
+        if (Date.now() - lastPullDragEndAt < 500)
+            return;
+        if (evOrForce && evOrForce.target && evOrForce.target.closest && evOrForce.target.closest('#fsHudPull'))
+            return;
+    }
     // While remote control is active, normal pointer/touch events on the remote desktop must NOT
     // pop up the floating HUD over the top-right screen area (only top-edge hover <= 44px or explicit
     // pull-tab / force wakes it), eliminating accidental clicks on fullscreen/screen controls.

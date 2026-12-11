@@ -5016,6 +5016,7 @@ static _Atomic BOOL gSidecarActive = NO;
 static _Atomic BOOL gSidecarTapReady = NO;
 static _Atomic BOOL gSidecarBgCursorAllowed = NO;
 static _Atomic BOOL gSidecarInTouchInjection = NO;
+static _Atomic BOOL gSidecarCursorHidden = NO;
 static int32_t gSidecarHideCount = 0;
 static uint64_t gSidecarTouchGen = 0;
 static BOOL gSidecarButtonDown = NO;
@@ -5070,6 +5071,7 @@ static void id_sidecar_show_cursor_locked(void) {
         CGDisplayShowCursor(CGMainDisplayID());
         gSidecarHideCount--;
     }
+    atomic_store_explicit(&gSidecarCursorHidden, NO, memory_order_release);
 }
 
 static void id_sidecar_atexit_restore(void) {
@@ -5151,6 +5153,7 @@ static void id_sidecar_hide_cursor_locked(void) {
             CGDisplayHideCursor(CGMainDisplayID());
         }
     }
+    atomic_store_explicit(&gSidecarCursorHidden, YES, memory_order_release);
 }
 
 static void id_sidecar_schedule_park_at_origin(uint64_t expectedGen, uint64_t delayMs) {

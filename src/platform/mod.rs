@@ -585,32 +585,6 @@ pub struct PlatformCapabilities {
     pub secure_desktop_capture: bool,
     pub can_send_sas: bool,
     pub sidecar_touch: bool,
-    pub bluetooth_proximity: bool,
-}
-
-/// A discovered nearby BLE peripheral or paired Classic Bluetooth device candidate.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct BluetoothDeviceCandidate {
-    /// `"ble"` | `"classic"`
-    pub kind: String,
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ble_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub classic_mac: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub rssi_dbm: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub age_ms: Option<u64>,
-    pub connected: bool,
-    pub is_apple: bool,
-}
-
-/// Passive BLE RSSI observation returned by the OS Bluetooth stack.
-#[derive(Debug, Clone, Copy)]
-pub struct BluetoothRssiSample {
-    pub rssi_dbm: i32,
-    pub age_ms: u64,
 }
 
 /// Platform abstraction implemented natively on macOS, Linux, and Windows, plus Mock for tests.
@@ -640,7 +614,6 @@ pub trait DisplayBackend: Send + Sync {
             secure_desktop_capture: false,
             can_send_sas: false,
             sidecar_touch: false,
-            bluetooth_proximity: self.supports_bluetooth_proximity(),
         }
     }
 
@@ -653,34 +626,6 @@ pub trait DisplayBackend: Send + Sync {
     /// Re-assert Sidecar-style cursor hiding & schedule post-animation guards right after an iPad
     /// edge-gesture hotkey (such as macOS Spaces `Ctrl+Left/Right`) finishes injecting.
     fn finish_sidecar_hotkey(&self) {}
-
-    /// Whether this host platform supports Bluetooth proximity detection (BLE + Classic BT).
-    fn supports_bluetooth_proximity(&self) -> bool {
-        false
-    }
-
-    /// Current OS Bluetooth permission state: `"granted"` | `"not_determined"` | `"denied"` | `"unsupported"`.
-    fn bluetooth_permission_status(&self) -> &'static str {
-        "unsupported"
-    }
-
-    /// Enable or disable passive BLE scanning for proximity monitoring / device discovery.
-    fn set_bluetooth_ble_scanning(&self, _enabled: bool) {}
-
-    /// List recently discovered BLE peripherals and paired Classic Bluetooth devices.
-    fn list_bluetooth_devices(&self) -> Vec<BluetoothDeviceCandidate> {
-        Vec::new()
-    }
-
-    /// Read the most recent passive BLE RSSI sample for a bound `ble_id` (CoreBluetooth UUID).
-    fn get_ble_rssi(&self, _ble_id: &str) -> Option<BluetoothRssiSample> {
-        None
-    }
-
-    /// Perform a short, bounded Classic Bluetooth ACL probe to read `rawRSSI` for `mac` (`AA:BB:CC:DD:EE:FF`).
-    fn probe_classic_bt_rssi(&self, _mac: &str, _timeout_ms: u32) -> Option<i32> {
-        None
-    }
 
     /// Trigger Windows Secure Attention Sequence (`Ctrl+Alt+Del`) to wake/unlock the lock screen.
     fn send_secure_attention_sequence(&self) -> Result<()> {

@@ -41,13 +41,6 @@ pub struct MockBackend {
     pub sidecar_touch_enabled_calls: Arc<Mutex<Vec<bool>>>,
     pub restore_sidecar_cursor_calls: Arc<AtomicUsize>,
     pub finish_sidecar_hotkey_calls: Arc<AtomicUsize>,
-    pub supports_bluetooth_proximity: Arc<AtomicBool>,
-    pub bt_permission_status: Arc<Mutex<String>>,
-    pub bt_ble_scanning: Arc<AtomicBool>,
-    pub bt_devices: Arc<Mutex<Vec<crate::platform::BluetoothDeviceCandidate>>>,
-    pub bt_ble_rssi: Arc<Mutex<HashMap<String, crate::platform::BluetoothRssiSample>>>,
-    pub bt_classic_rssi: Arc<Mutex<HashMap<String, i32>>>,
-    pub bt_classic_probe_calls: Arc<AtomicUsize>,
     pub recorded_resizes: Arc<Mutex<Vec<(u32, u32)>>>,
     pub recorded_reconfigures: Arc<Mutex<Vec<ReconfigureRecord>>>,
     pub recorded_show_cursor: Arc<Mutex<Vec<bool>>>,
@@ -103,13 +96,6 @@ impl Default for MockBackend {
             sidecar_touch_enabled_calls: Arc::new(Mutex::new(Vec::new())),
             restore_sidecar_cursor_calls: Arc::new(AtomicUsize::new(0)),
             finish_sidecar_hotkey_calls: Arc::new(AtomicUsize::new(0)),
-            supports_bluetooth_proximity: Arc::new(AtomicBool::new(true)),
-            bt_permission_status: Arc::new(Mutex::new("granted".to_string())),
-            bt_ble_scanning: Arc::new(AtomicBool::new(false)),
-            bt_devices: Arc::new(Mutex::new(Vec::new())),
-            bt_ble_rssi: Arc::new(Mutex::new(HashMap::new())),
-            bt_classic_rssi: Arc::new(Mutex::new(HashMap::new())),
-            bt_classic_probe_calls: Arc::new(AtomicUsize::new(0)),
             recorded_resizes: Arc::new(Mutex::new(Vec::new())),
             recorded_reconfigures: Arc::new(Mutex::new(Vec::new())),
             recorded_show_cursor: Arc::new(Mutex::new(Vec::new())),
@@ -545,39 +531,7 @@ impl DisplayBackend for MockBackend {
             secure_desktop_capture: self.secure_desktop_capture.load(Ordering::Acquire),
             can_send_sas: self.can_send_sas.load(Ordering::Acquire),
             sidecar_touch: self.supports_sidecar_touch.load(Ordering::Acquire),
-            bluetooth_proximity: self.supports_bluetooth_proximity.load(Ordering::Acquire),
         }
-    }
-
-    fn supports_bluetooth_proximity(&self) -> bool {
-        self.supports_bluetooth_proximity.load(Ordering::Acquire)
-    }
-
-    fn bluetooth_permission_status(&self) -> &'static str {
-        match self.bt_permission_status.lock().unwrap().as_str() {
-            "granted" => "granted",
-            "not_determined" => "not_determined",
-            "denied" => "denied",
-            _ => "unsupported",
-        }
-    }
-
-    fn set_bluetooth_ble_scanning(&self, enabled: bool) {
-        self.bt_ble_scanning.store(enabled, Ordering::Release);
-    }
-
-    fn list_bluetooth_devices(&self) -> Vec<crate::platform::BluetoothDeviceCandidate> {
-        self.bt_devices.lock().unwrap().clone()
-    }
-
-    fn get_ble_rssi(&self, ble_id: &str) -> Option<crate::platform::BluetoothRssiSample> {
-        self.bt_ble_rssi.lock().unwrap().get(ble_id).copied()
-    }
-
-    fn probe_classic_bt_rssi(&self, mac: &str, _timeout_ms: u32) -> Option<i32> {
-        self.bt_classic_probe_calls.fetch_add(1, Ordering::AcqRel);
-        let upper = mac.trim().to_ascii_uppercase();
-        self.bt_classic_rssi.lock().unwrap().get(&upper).copied()
     }
 
     fn set_sidecar_touch_enabled(&self, enabled: bool) {

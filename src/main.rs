@@ -385,24 +385,13 @@ fn main() -> Result<()> {
     let wifi_ctrl = if let Some(wh) = web_handle.as_ref() {
         wh.wifi_controller()
     } else {
-        let wc = Arc::new(wifi::WifiServerController::new(
+        Arc::new(wifi::WifiServerController::new(
             config.clone(),
             backend.clone(),
             registry.clone(),
             stop.clone(),
-        ));
-        let wc_reopen = wc.clone();
-        let stop_reopen = stop.clone();
-        registry.set_wifi_reopen_handler(Arc::new(move || {
-            if stop_reopen.load(Ordering::Acquire) || wc_reopen.is_running() {
-                return Ok(false);
-            }
-            wc_reopen.start()?;
-            Ok(true)
-        }));
-        wc
+        ))
     };
-    let _bt_proximity_worker = registry.start_bluetooth_proximity_worker(stop.clone());
 
     if enable_wifi {
         if let Err(e) = wifi_ctrl.start_with_prebound(

@@ -103,7 +103,6 @@ export function createInitialMockState() {
         accessibility_permission_required: true,
         accessibility_granted: false,
         sidecar_touch: true,
-        bluetooth_proximity: true,
       },
       last_capture_error: null,
     },
@@ -130,7 +129,6 @@ export function createInitialMockState() {
       auto_lock_on_disconnect_secs: 0,
       port_idle_close_secs: 0,
       wifi_send_timeout_secs: 8,
-      bluetooth_proximity: { enabled: false, bindings: [] },
       trust_ttl_hours: 72,
       trust_cleanup_mins: 120,
       admin_cookie_ttl_hours: 720,
@@ -326,13 +324,6 @@ export function createInitialMockState() {
       skipped_unchanged: 0,
       last_error: null,
       last_saved_path: null,
-    },
-    bluetooth_proximity: {
-      supported: true,
-      permission: 'granted',
-      enabled: false,
-      ble_scanning: false,
-      bindings: [],
     },
     cli_config: {
       has_explicit_admin_token: false,
@@ -688,36 +679,6 @@ export async function startMockAdminServer() {
         state.settings.wifi_send_timeout_secs = w;
         state.cli_config.wifi_send_timeout_secs = w;
       }
-      if ('bluetooth_proximity' in body && body.bluetooth_proximity && typeof body.bluetooth_proximity === 'object') {
-        const bp = body.bluetooth_proximity;
-        state.settings.bluetooth_proximity = {
-          enabled: !!bp.enabled,
-          bindings: Array.isArray(bp.bindings) ? bp.bindings : [],
-        };
-        state.bluetooth_proximity.enabled = !!bp.enabled;
-        state.bluetooth_proximity.bindings = state.settings.bluetooth_proximity.bindings.map((b) => ({
-          id: b.id || 'bt-1',
-          enabled: b.enabled !== false,
-          label: b.label || '',
-          device_fingerprint: b.device_fingerprint || null,
-          mode: b.mode || 'hybrid',
-          state: 'nearby',
-          current_rssi_dbm: b.baseline_rssi_dbm ?? -50,
-          smoothed_rssi_dbm: b.baseline_rssi_dbm ?? -50,
-          current_strength_pct: 71.4,
-          baseline_rssi_dbm: b.baseline_rssi_dbm ?? -50,
-          baseline_strength_pct: 71.4,
-          drop_pct: 0,
-          last_source: b.mode === 'classic' ? 'classic' : 'ble',
-          weak_streak: 0,
-          strong_streak: 1,
-          classic_probes: 0,
-          away_disconnects: 0,
-          return_reopens: 0,
-          last_checked_unix: Math.floor(Date.now() / 1000),
-          last_transition_unix: null,
-        }));
-      }
       if ('tls_allow_http' in body) {
         state.settings.tls_allow_http = !!body.tls_allow_http;
         state.cli_config.tls_allow_http = !!body.tls_allow_http;
@@ -781,43 +742,6 @@ export async function startMockAdminServer() {
       target.name = body.new_name;
       if (state.active_preset === body.old_name) state.active_preset = body.new_name;
       return sendJson(res, 200, { ok: true });
-    }
-    if (p === '/api/admin/bluetooth/scan') {
-      return sendJson(res, 200, {
-        ok: true,
-        supported: true,
-        permission: 'granted',
-        devices: [
-          {
-            kind: 'classic',
-            name: 'iPad Air (Mock)',
-            classic_mac: 'AA:BB:CC:DD:EE:FF',
-            rssi_dbm: -48,
-            age_ms: 0,
-            connected: false,
-            is_apple: true,
-          },
-          {
-            kind: 'ble',
-            name: 'iPad Air BLE',
-            ble_id: 'BLE-MOCK-0001',
-            rssi_dbm: -49,
-            age_ms: 120,
-            connected: false,
-            is_apple: true,
-          },
-        ],
-      });
-    }
-    if (p === '/api/admin/bluetooth/probe') {
-      return sendJson(res, 200, {
-        ok: true,
-        rssi_dbm: -47,
-        strength_pct: 75.7,
-        source: body.classic_mac ? 'classic' : 'ble',
-        permission: 'granted',
-        message: '经典蓝牙测距成功：-47 dBm（信号强度 76%）',
-      });
     }
     if (p === '/api/admin/presets/save') {
       const idx = state.presets.findIndex((x) => x.name === body.name);

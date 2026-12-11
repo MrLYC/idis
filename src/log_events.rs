@@ -108,7 +108,6 @@ pub enum LogCode {
     // 10xx — Permissions
     ScreenRecordingDenied = 1001,
     AccessibilityNotGranted = 1002,
-    BluetoothPermissionDenied = 1003,
     MacScPermissionDenied = 1011,
     MacScProbeDenied = 1012,
 
@@ -170,8 +169,6 @@ pub enum LogCode {
     AbrQualityUpdateFailed = 3106,
     WifiVideoSendFailed = 3107,
     MacBonjourPublishErr = 3111,
-    BluetoothProximityAway = 3112,
-    BluetoothProximityReturned = 3113,
 
     // 32xx — Web Stream / WS / TLS
     WebViewerListenerBindFailed = 3201,
@@ -268,19 +265,6 @@ pub const CATALOG: &[LogCodeMeta] = &[
             "缺少 macOS「辅助功能」权限，远程键鼠控制将被系统忽略",
             "前往系统设置 → 隐私与安全性 → 辅助功能，勾选 idis（无需重启）。",
             "src/session/data_channel.rs"
-        ),
-    },
-    LogCodeMeta {
-        code: LogCode::BluetoothPermissionDenied,
-        id: "IDIS-1003",
-        rust_variant: Some("BluetoothPermissionDenied"),
-        macos_trace_key: None,
-        diagnostic: diag!(
-            "permissions",
-            Severity::Warn,
-            "缺少 macOS「蓝牙」权限，蓝牙接近自动断连与靠近重连已暂停",
-            "前往系统设置 → 隐私与安全性 → 蓝牙，勾选 idis 后重新启用检测。",
-            "src/proximity.rs"
         ),
     },
     LogCodeMeta {
@@ -876,32 +860,6 @@ pub const CATALOG: &[LogCodeMeta] = &[
             "macos/bridge.m"
         ),
     },
-    LogCodeMeta {
-        code: LogCode::BluetoothProximityAway,
-        id: "IDIS-3112",
-        rust_variant: Some("BluetoothProximityAway"),
-        macos_trace_key: None,
-        diagnostic: diag!(
-            "wifi_transport",
-            Severity::Info,
-            "蓝牙接近感应判定 iPad 已远离，已自动断开对应投屏会话",
-            "属于正常安全策略；若误判可在「全局配置 → 蓝牙接近感应」调高远离衰减阈值或重新校准基准信号。",
-            "src/proximity.rs"
-        ),
-    },
-    LogCodeMeta {
-        code: LogCode::BluetoothProximityReturned,
-        id: "IDIS-3113",
-        rust_variant: Some("BluetoothProximityReturned"),
-        macos_trace_key: None,
-        diagnostic: diag!(
-            "wifi_transport",
-            Severity::Info,
-            "蓝牙接近感应检测到 iPad 重新靠近，已恢复就绪（如 Wi-Fi 端口已关则已自动重开）",
-            "iPad 端打开 iDisplay 即可自动重连。",
-            "src/proximity.rs"
-        ),
-    },
     // ==================== 32xx: Web Stream / WS / TLS ====================
     LogCodeMeta {
         code: LogCode::WebViewerListenerBindFailed,
@@ -1123,7 +1081,6 @@ pub enum LogEvent<'a> {
     AccessibilityNotGranted {
         context: Public<&'a str>,
     },
-    BluetoothPermissionDenied,
 
     // 11xx
     ConfigReadOnlyFallback {
@@ -1245,17 +1202,6 @@ pub enum LogEvent<'a> {
         sent_frames: Public<u64>,
         err: Scrubbed<&'a dyn fmt::Display>,
     },
-    BluetoothProximityAway {
-        label: Sensitive<&'a str>,
-        source: Public<&'a str>,
-        drop_pct: Public<u32>,
-        disconnected: Public<usize>,
-    },
-    BluetoothProximityReturned {
-        label: Sensitive<&'a str>,
-        source: Public<&'a str>,
-        reopened_wifi: Public<bool>,
-    },
 
     // 32xx
     WebViewerListenerBindFailed {
@@ -1325,7 +1271,6 @@ impl LogEvent<'_> {
         match self {
             Self::ScreenRecordingDenied => LogCode::ScreenRecordingDenied,
             Self::AccessibilityNotGranted { .. } => LogCode::AccessibilityNotGranted,
-            Self::BluetoothPermissionDenied => LogCode::BluetoothPermissionDenied,
             Self::ConfigReadOnlyFallback { .. } => LogCode::ConfigReadOnlyFallback,
             Self::ConfigSkipAutoWrite { .. } => LogCode::ConfigSkipAutoWrite,
             Self::ConfigPersistFailed { .. } => LogCode::ConfigPersistFailed,
@@ -1355,8 +1300,6 @@ impl LogEvent<'_> {
             Self::BonjourAdvertisementUnavailable { .. } => LogCode::BonjourAdvertisementUnavailable,
             Self::AbrQualityUpdateFailed { .. } => LogCode::AbrQualityUpdateFailed,
             Self::WifiVideoSendFailed { .. } => LogCode::WifiVideoSendFailed,
-            Self::BluetoothProximityAway { .. } => LogCode::BluetoothProximityAway,
-            Self::BluetoothProximityReturned { .. } => LogCode::BluetoothProximityReturned,
             Self::WebViewerListenerBindFailed { .. } => LogCode::WebViewerListenerBindFailed,
             Self::WebWsPongTimeout { .. } => LogCode::WebWsPongTimeout,
             Self::StandaloneCaptureTerminated { .. } => LogCode::StandaloneCaptureTerminated,
@@ -1380,8 +1323,6 @@ impl LogEvent<'_> {
             | Self::WinDdagrabProbeTimeout { .. }
             | Self::WinDdagrabFallbackGdigrab { .. }
             | Self::P2pFallbackWsDirect { .. }
-            | Self::BluetoothProximityAway { .. }
-            | Self::BluetoothProximityReturned { .. }
             | Self::HandshakeReceived { .. } => LogLevel::Info,
             Self::UdpCursorFallbackTelemetry {
                 is_client_request: Public(true),
@@ -1402,9 +1343,6 @@ impl LogEvent<'_> {
                 "{}, but OS Accessibility permission is NOT granted — remote mouse/keyboard input will be ignored until granted in System Settings -> Privacy & Security -> Accessibility (add your Terminal app / idis).",
                 context.render_arg(mode)
             ),
-            Self::BluetoothPermissionDenied => {
-                "Bluetooth proximity monitoring is enabled, but OS Bluetooth permission is denied — grant permission in System Settings -> Privacy & Security -> Bluetooth.".to_string()
-            }
             Self::ConfigReadOnlyFallback { path, err } => format!(
                 "Failed to parse config file {}: {}; entering read-only fallback mode to protect existing file from being overwritten",
                 path.render_arg(mode),
@@ -1582,28 +1520,6 @@ impl LogEvent<'_> {
                 session.render_arg(mode),
                 sent_frames.render_arg(mode),
                 err.render_arg(mode)
-            ),
-            Self::BluetoothProximityAway {
-                label,
-                source,
-                drop_pct,
-                disconnected,
-            } => format!(
-                "Bluetooth proximity Away for {} (source={}, drop={}%): disconnected {} iPad session(s)",
-                label.render_arg(mode),
-                source.render_arg(mode),
-                drop_pct.render_arg(mode),
-                disconnected.render_arg(mode)
-            ),
-            Self::BluetoothProximityReturned {
-                label,
-                source,
-                reopened_wifi,
-            } => format!(
-                "Bluetooth proximity Returned nearby for {} (source={}, reopened_wifi={})",
-                label.render_arg(mode),
-                source.render_arg(mode),
-                reopened_wifi.render_arg(mode)
             ),
             Self::WebViewerListenerBindFailed { bind_addr, err } => format!(
                 "Failed to bind dynamic Web Viewer listener on {}: {}",

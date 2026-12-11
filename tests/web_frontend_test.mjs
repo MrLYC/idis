@@ -1627,14 +1627,6 @@ console.log('PASS [4/6]: Trust policy draft/confirm, copy discipline & gesture b
       && bridgeSrc.includes('id_sidecar_schedule_hide_reassert'),
     'macos/bridge.m must include post-hotkey cursor-hide re-assert & post-warp echo suppression guards'
   );
-  // 6c) macOS Hybrid Bluetooth proximity bridge symbols
-  assert.ok(
-    bridgeSrc.includes('id_macos_bt_set_ble_scanning')
-      && bridgeSrc.includes('id_macos_bt_get_ble_rssi')
-      && bridgeSrc.includes('id_macos_bt_probe_classic_rssi')
-      && bridgeSrc.includes('id_macos_bt_list_devices_json'),
-    'macos/bridge.m must expose CoreBluetooth + IOBluetooth proximity bridge symbols'
-  );
 
   // 7) macOS main RunLoop & WindowServer anti-freeze guardrail (prevents Activity Monitor "Not Responding")
   assert.ok(

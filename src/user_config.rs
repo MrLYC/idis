@@ -47,240 +47,6 @@ fn default_wifi_send_timeout_secs() -> u64 {
     DEFAULT_WIFI_SEND_TIMEOUT_SECS
 }
 
-pub const DEFAULT_BT_POLL_INTERVAL_SECS: u64 = 5;
-pub const MIN_BT_POLL_INTERVAL_SECS: u64 = 2;
-pub const MAX_BT_POLL_INTERVAL_SECS: u64 = 60;
-pub const DEFAULT_BT_BASELINE_RSSI_DBM: i32 = -50;
-pub const MIN_BT_BASELINE_RSSI_DBM: i32 = -95;
-pub const MAX_BT_BASELINE_RSSI_DBM: i32 = -20;
-pub const DEFAULT_BT_AWAY_DROP_PCT: u8 = 35;
-pub const DEFAULT_BT_RETURN_DROP_PCT: u8 = 20;
-pub const DEFAULT_BT_AWAY_CONFIRM: u8 = 3;
-pub const DEFAULT_BT_RETURN_CONFIRM: u8 = 2;
-pub const MAX_BT_PROXIMITY_BINDINGS: usize = 16;
-
-fn default_bt_poll_interval_secs() -> u64 {
-    DEFAULT_BT_POLL_INTERVAL_SECS
-}
-fn default_bt_baseline_rssi_dbm() -> i32 {
-    DEFAULT_BT_BASELINE_RSSI_DBM
-}
-fn default_bt_away_drop_pct() -> u8 {
-    DEFAULT_BT_AWAY_DROP_PCT
-}
-fn default_bt_return_drop_pct() -> u8 {
-    DEFAULT_BT_RETURN_DROP_PCT
-}
-fn default_bt_away_confirm() -> u8 {
-    DEFAULT_BT_AWAY_CONFIRM
-}
-fn default_bt_return_confirm() -> u8 {
-    DEFAULT_BT_RETURN_CONFIRM
-}
-
-/// Normalize a Classic Bluetooth MAC address (`AA:BB:CC:DD:EE:FF` or `AA-BB-CC-DD-EE-FF`).
-pub fn normalize_bluetooth_mac(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    let sep = if trimmed.contains(':') {
-        ':'
-    } else if trimmed.contains('-') {
-        '-'
-    } else {
-        return Err(anyhow!(
-            "经典蓝牙 MAC 格式无效（应为 AA:BB:CC:DD:EE:FF）: {trimmed:?}"
-        ));
-    };
-    let parts: Vec<&str> = trimmed.split(sep).collect();
-    if parts.len() != 6
-        || parts
-            .iter()
-            .any(|p| p.len() != 2 || !p.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        return Err(anyhow!(
-            "经典蓝牙 MAC 格式无效（应为 AA:BB:CC:DD:EE:FF）: {trimmed:?}"
-        ));
-    }
-    Ok(parts
-        .iter()
-        .map(|p| p.to_ascii_uppercase())
-        .collect::<Vec<_>>()
-        .join(":"))
-}
-
-/// Normalize a BLE peripheral identifier (CoreBluetooth UUID / OS handle).
-pub fn normalize_ble_identifier(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 96 {
-        return Err(anyhow!("BLE 设备标识长度无效（1..=96 字符）"));
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b':' | b'_' | b'.'))
-    {
-        return Err(anyhow!("BLE 设备标识包含非法字符"));
-    }
-    Ok(trimmed.to_string())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum BluetoothProbeMode {
-    /// Default: passive BLE monitoring; triggers short Classic BT ACL range probe only when BLE
-    /// weakens near the threshold, goes stale, or requires distance confirmation.
-    #[default]
-    Hybrid,
-    /// Passive BLE RSSI monitoring only.
-    Ble,
-    /// Classic BT fixed MAC (`AA:BB:CC:DD:EE:FF`) periodic ACL RSSI probing only.
-    Classic,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct BluetoothProximityBinding {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    /// Optional target iPad fingerprint (`fp:...`). When `None`, matches any active Wi-Fi iPad.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_fingerprint: Option<String>,
-    /// Friendly display label (e.g. iPad name or custom note).
-    #[serde(default)]
-    pub label: String,
-    /// CoreBluetooth peripheral UUID (macOS) for low-power passive BLE monitoring.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ble_id: Option<String>,
-    /// Classic Bluetooth fixed MAC (`AA:BB:CC:DD:EE:FF`) for on-demand range verification.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub classic_mac: Option<String>,
-    #[serde(default)]
-    pub mode: BluetoothProbeMode,
-    /// Detection interval in seconds (default: 5s; range: 2..=60s).
-    #[serde(default = "default_bt_poll_interval_secs")]
-    pub poll_interval_secs: u64,
-    /// Reference RSSI baseline in dBm when iPad is at normal desk distance (default: -50 dBm; range: -95..=-20).
-    #[serde(default = "default_bt_baseline_rssi_dbm")]
-    pub baseline_rssi_dbm: i32,
-    /// Signal strength drop percentage relative to baseline to classify as Away (default: 35%; range: 10..=90).
-    #[serde(default = "default_bt_away_drop_pct")]
-    pub away_drop_pct: u8,
-    /// Hysteresis recovery drop percentage relative to baseline to classify as Nearby again (default: 20%; always < away_drop_pct).
-    #[serde(default = "default_bt_return_drop_pct")]
-    pub return_drop_pct: u8,
-    /// Consecutive weak/missing checks required before disconnecting (default: 3; range: 1..=10).
-    #[serde(default = "default_bt_away_confirm")]
-    pub away_confirm_count: u8,
-    /// Consecutive recovered checks required before transitioning Away -> Nearby (default: 2; range: 1..=10).
-    #[serde(default = "default_bt_return_confirm")]
-    pub return_confirm_count: u8,
-    /// Re-open the iPad Wi-Fi listener if it was closed when returning nearby (default: true).
-    #[serde(default = "default_true")]
-    pub reopen_wifi_on_return: bool,
-}
-
-impl Default for BluetoothProximityBinding {
-    fn default() -> Self {
-        Self {
-            id: "bt-1".to_string(),
-            enabled: true,
-            device_fingerprint: None,
-            label: String::new(),
-            ble_id: None,
-            classic_mac: None,
-            mode: BluetoothProbeMode::Hybrid,
-            poll_interval_secs: DEFAULT_BT_POLL_INTERVAL_SECS,
-            baseline_rssi_dbm: DEFAULT_BT_BASELINE_RSSI_DBM,
-            away_drop_pct: DEFAULT_BT_AWAY_DROP_PCT,
-            return_drop_pct: DEFAULT_BT_RETURN_DROP_PCT,
-            away_confirm_count: DEFAULT_BT_AWAY_CONFIRM,
-            return_confirm_count: DEFAULT_BT_RETURN_CONFIRM,
-            reopen_wifi_on_return: true,
-        }
-    }
-}
-
-impl BluetoothProximityBinding {
-    pub fn validate_and_normalize(&mut self, fallback_idx: usize) -> Result<()> {
-        let trimmed_id = self.id.trim().to_string();
-        if trimmed_id.is_empty() {
-            self.id = format!("bt-{}", fallback_idx + 1);
-        } else {
-            self.id = trimmed_id.chars().take(48).collect();
-        }
-        self.label = self.label.trim().chars().take(64).collect();
-        self.device_fingerprint = self
-            .device_fingerprint
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_ascii_lowercase());
-        self.ble_id = match self
-            .ble_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(v) => Some(normalize_ble_identifier(v)?),
-            None => None,
-        };
-        self.classic_mac = match self
-            .classic_mac
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(v) => Some(normalize_bluetooth_mac(v)?),
-            None => None,
-        };
-        self.poll_interval_secs = self
-            .poll_interval_secs
-            .clamp(MIN_BT_POLL_INTERVAL_SECS, MAX_BT_POLL_INTERVAL_SECS);
-        self.baseline_rssi_dbm = self
-            .baseline_rssi_dbm
-            .clamp(MIN_BT_BASELINE_RSSI_DBM, MAX_BT_BASELINE_RSSI_DBM);
-        self.away_drop_pct = self.away_drop_pct.clamp(10, 90);
-        let max_return = self.away_drop_pct.saturating_sub(5);
-        self.return_drop_pct = self.return_drop_pct.min(max_return);
-        self.away_confirm_count = self.away_confirm_count.clamp(1, 10);
-        self.return_confirm_count = self.return_confirm_count.clamp(1, 10);
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub struct BluetoothProximityConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub bindings: Vec<BluetoothProximityBinding>,
-}
-
-impl BluetoothProximityConfig {
-    pub fn is_default(&self) -> bool {
-        !self.enabled && self.bindings.is_empty()
-    }
-
-    pub fn validate_and_normalize(&mut self) -> Result<()> {
-        let mut out = Vec::with_capacity(self.bindings.len().min(MAX_BT_PROXIMITY_BINDINGS));
-        let mut seen_ids = std::collections::HashSet::new();
-        for (idx, mut b) in std::mem::take(&mut self.bindings).into_iter().enumerate() {
-            if out.len() >= MAX_BT_PROXIMITY_BINDINGS {
-                return Err(anyhow!(
-                    "蓝牙接近绑定数量不能超过 {MAX_BT_PROXIMITY_BINDINGS} 个"
-                ));
-            }
-            b.validate_and_normalize(idx)?;
-            if !seen_ids.insert(b.id.clone()) {
-                b.id = format!("bt-{}", idx + 1);
-                seen_ids.insert(b.id.clone());
-            }
-            out.push(b);
-        }
-        self.bindings = out;
-        Ok(())
-    }
-}
-
 fn default_trust_ttl_hours() -> u64 {
     DEFAULT_TRUST_TTL_HOURS
 }
@@ -1461,9 +1227,6 @@ pub struct UserConfigFile {
     /// Allow plain HTTP fallback on the TLS-enabled Web Admin port when accessed via IP or custom hostname (default: false).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tls_allow_http: bool,
-    /// Bluetooth proximity auto-disconnect & wake-reconnect rules (Hybrid BLE + Classic BT).
-    #[serde(default, skip_serializing_if = "BluetoothProximityConfig::is_default")]
-    pub bluetooth_proximity: BluetoothProximityConfig,
     #[serde(default)]
     pub trusted_devices: Vec<TrustedDevice>,
 }
@@ -1507,7 +1270,6 @@ impl Default for UserConfigFile {
             tls_key: String::new(),
             tls_tailscale: false,
             tls_allow_http: false,
-            bluetooth_proximity: BluetoothProximityConfig::default(),
             trusted_devices: Vec::new(),
         }
     }
@@ -1651,7 +1413,6 @@ impl UserConfigFile {
         };
         self.web.mirror_screen = normalize_mirror_screen_id(&self.web.mirror_screen);
         self.polling.normalize();
-        self.bluetooth_proximity.validate_and_normalize()?;
         self.active_preset = self
             .active_preset
             .as_deref()

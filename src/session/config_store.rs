@@ -160,6 +160,7 @@ impl SessionRegistry {
             auto_lock_on_disconnect_secs: self.auto_lock_on_disconnect_secs(),
             port_idle_close_secs: self.port_idle_close_secs(),
             wifi_send_timeout_secs: self.wifi_send_timeout_secs(),
+            power_policy: self.power_policy(),
             web_independent_screen: self.is_web_independent_screen(),
             ipad_screen_mode: self.ipad_screen_mode(),
             web_screen_mode: self.web_screen_mode(),
@@ -533,6 +534,7 @@ impl SessionRegistry {
             ),
             Ordering::Release,
         );
+        *self.power_policy.lock().unwrap() = eff_cfg.power_policy.clone();
         self.trust_ttl_hours
             .store(eff_cfg.trust_ttl_hours.min(8_760), Ordering::Release);
         self.trust_cleanup_mins

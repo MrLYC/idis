@@ -336,6 +336,34 @@ async function main() {
         srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.main_loop_ms === 100 && r.body.port_idle_close_secs === 600 && r.body.admin_cookie_ttl_hours === 168 && r.body.wifi_send_timeout_secs === 12 && !('polling' in r.body)),
         'unified GlobalConfig save must POST port_idle_close_secs, admin_cookie_ttl_hours, wifi_send_timeout_secs, and flat main_loop_ms in one request'
       );
+
+      // Power policy switches: enabling auto-checks both iPad & Web, and each port can be toggled independently
+      srv.requests.length = 0;
+      await page.locator('#powerPolicyEnabledChk').click();
+      await page.waitForTimeout(150);
+      assert.ok(
+        srv.requests.some(
+          (r) =>
+            r.path === '/api/admin/settings' &&
+            r.body.power_policy?.enabled === true &&
+            r.body.power_policy?.toggle_ipad_wifi === true &&
+            r.body.power_policy?.toggle_web_sharing === true
+        ),
+        'enabling #powerPolicyEnabledChk when both sub-switches are off must enable both iPad and Web toggles'
+      );
+      srv.requests.length = 0;
+      await page.locator('#powerPolicyWebChk').click();
+      await page.waitForTimeout(150);
+      assert.ok(
+        srv.requests.some(
+          (r) =>
+            r.path === '/api/admin/settings' &&
+            r.body.power_policy?.enabled === true &&
+            r.body.power_policy?.toggle_ipad_wifi === true &&
+            r.body.power_policy?.toggle_web_sharing === false
+        ),
+        'unchecking #powerPolicyWebChk must independently disable web sharing power toggle while keeping iPad Wi-Fi enabled'
+      );
     }
     console.log('PASS [E2E 5/11]: Trusted policy anti-clobber & shrink confirm + unified GlobalConfig save');
 

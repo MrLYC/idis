@@ -115,6 +115,8 @@ pub enum LogCode {
     ConfigReadOnlyFallback = 1101,
     ConfigSkipAutoWrite = 1102,
     ConfigPersistFailed = 1103,
+    PowerPolicyUnpluggedPortsClosed = 1104,
+    PowerPolicyChargingPortsOpened = 1105,
 
     // 12xx — Auth & Lock Policy
     AdminLoginFailed = 1201,
@@ -332,6 +334,20 @@ pub const CATALOG: &[LogCodeMeta] = &[
             "检查 ~/.config/idis.yaml 所在目录权限与磁盘剩余空间。",
             "src/session/config_store.rs"
         ),
+    },
+    LogCodeMeta {
+        code: LogCode::PowerPolicyUnpluggedPortsClosed,
+        id: "IDIS-1104",
+        rust_variant: Some("PowerPolicyUnpluggedPortsClosed"),
+        macos_trace_key: None,
+        diagnostic: None,
+    },
+    LogCodeMeta {
+        code: LogCode::PowerPolicyChargingPortsOpened,
+        id: "IDIS-1105",
+        rust_variant: Some("PowerPolicyChargingPortsOpened"),
+        macos_trace_key: None,
+        diagnostic: None,
     },
     // ==================== 12xx: Auth & Lock Policy ====================
     LogCodeMeta {
@@ -1094,6 +1110,14 @@ pub enum LogEvent<'a> {
         path: Sensitive<&'a str>,
         err: Scrubbed<&'a dyn fmt::Display>,
     },
+    PowerPolicyUnpluggedPortsClosed {
+        ipad_wifi: Public<bool>,
+        web_sharing: Public<bool>,
+    },
+    PowerPolicyChargingPortsOpened {
+        ipad_wifi: Public<bool>,
+        web_sharing: Public<bool>,
+    },
 
     // 12xx
     AdminLoginFailed {
@@ -1274,6 +1298,10 @@ impl LogEvent<'_> {
             Self::ConfigReadOnlyFallback { .. } => LogCode::ConfigReadOnlyFallback,
             Self::ConfigSkipAutoWrite { .. } => LogCode::ConfigSkipAutoWrite,
             Self::ConfigPersistFailed { .. } => LogCode::ConfigPersistFailed,
+            Self::PowerPolicyUnpluggedPortsClosed { .. } => {
+                LogCode::PowerPolicyUnpluggedPortsClosed
+            }
+            Self::PowerPolicyChargingPortsOpened { .. } => LogCode::PowerPolicyChargingPortsOpened,
             Self::AdminLoginFailed { .. } => LogCode::AdminLoginFailed,
             Self::ViewerPasscodeFailed { .. } => LogCode::ViewerPasscodeFailed,
             Self::HandshakeRejectedHostLocked { .. } => LogCode::HandshakeRejectedHostLocked,
@@ -1320,6 +1348,8 @@ impl LogEvent<'_> {
                 LogLevel::Error
             }
             Self::HostScreenLocked { .. }
+            | Self::PowerPolicyUnpluggedPortsClosed { .. }
+            | Self::PowerPolicyChargingPortsOpened { .. }
             | Self::WinDdagrabProbeTimeout { .. }
             | Self::WinDdagrabFallbackGdigrab { .. }
             | Self::P2pFallbackWsDirect { .. }
@@ -1356,6 +1386,22 @@ impl LogEvent<'_> {
                 "Failed to persist config to {}: {}",
                 path.render_arg(mode),
                 err.render_arg(mode)
+            ),
+            Self::PowerPolicyUnpluggedPortsClosed {
+                ipad_wifi,
+                web_sharing,
+            } => format!(
+                "Host switched to battery power — auto-closed ports (ipad_wifi={}, web_sharing={})",
+                ipad_wifi.render_arg(mode),
+                web_sharing.render_arg(mode)
+            ),
+            Self::PowerPolicyChargingPortsOpened {
+                ipad_wifi,
+                web_sharing,
+            } => format!(
+                "Host connected to AC power / charging — auto-opened ports (ipad_wifi={}, web_sharing={})",
+                ipad_wifi.render_arg(mode),
+                web_sharing.render_arg(mode)
             ),
             Self::AdminLoginFailed { peer } => format!(
                 "[web {}] Failed admin login attempt",

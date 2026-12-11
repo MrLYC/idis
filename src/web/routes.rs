@@ -194,6 +194,7 @@ struct UpdateSettingsReq {
     auto_lock_on_disconnect_secs: Option<u64>,
     port_idle_close_secs: Option<u64>,
     wifi_send_timeout_secs: Option<u64>,
+    power_policy: Option<crate::user_config::PowerPolicyConfig>,
     trust_ttl_hours: Option<u64>,
     trust_cleanup_mins: Option<u64>,
     admin_cookie_ttl_hours: Option<u64>,
@@ -2245,6 +2246,10 @@ fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Result<()> {
             "wifi_send_timeout_secs".to_string(),
             serde_json::json!(state.registry.wifi_send_timeout_secs()),
         );
+        obj.insert(
+            "power_policy".to_string(),
+            serde_json::json!(state.registry.power_policy()),
+        );
     }
     let mut cli_config_json = serde_json::json!({
         "mode": format!("{:?}", state.registry.effective_ipad_capture_mode()).to_lowercase(),
@@ -2395,6 +2400,7 @@ fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Result<()> {
             "connection": connection_json,
             "video": video,
             "settings": settings_json,
+            "power_status": state.registry.power_policy_snapshot(),
             "polling": state.registry.polling_config(),
             "web_screen": state.registry.web_screen_info(),
             "web_p2p": web_p2p,
@@ -2610,6 +2616,9 @@ fn handle_admin_settings(
     if let Some(secs) = payload.wifi_send_timeout_secs {
         state.registry.set_wifi_send_timeout_secs(secs);
     }
+    if let Some(pp) = payload.power_policy {
+        state.registry.set_power_policy(pp);
+    }
     if let Some(hours) = payload.trust_ttl_hours {
         state.registry.set_trust_ttl_hours(hours);
     }
@@ -2806,6 +2815,7 @@ fn handle_admin_settings(
             "wifi_enabled": state.effective_wifi_addrs().is_some(),
             "port_idle_close_secs": state.registry.port_idle_close_secs(),
             "wifi_send_timeout_secs": state.registry.wifi_send_timeout_secs(),
+            "power_policy": state.registry.power_policy(),
             "trust_ttl_hours": state.registry.trust_ttl_hours(),
             "trust_cleanup_mins": state.registry.trust_cleanup_mins(),
             "admin_cookie_ttl_hours": state.registry.admin_cookie_ttl_hours(),

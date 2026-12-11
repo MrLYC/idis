@@ -569,6 +569,37 @@ pub trait BonjourHandle: Send {
     fn stop(&mut self);
 }
 
+/// Host AC / battery power-source classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerSourceKind {
+    AcPower,
+    Battery,
+    Unknown,
+}
+
+/// Snapshot of host external power / battery status for power-policy automation & Admin UI display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HostPowerStatus {
+    pub supported: bool,
+    pub has_battery: bool,
+    pub source: PowerSourceKind,
+    pub is_charging: bool,
+    pub battery_percent: Option<u8>,
+}
+
+impl HostPowerStatus {
+    pub fn unsupported() -> Self {
+        Self {
+            supported: false,
+            has_battery: false,
+            source: PowerSourceKind::Unknown,
+            is_charging: false,
+            battery_percent: None,
+        }
+    }
+}
+
 /// Runtime platform capability matrix advertised by the active [`DisplayBackend`].
 /// Eliminates scattered `#[cfg(target_os = ...)]` checks across session, main, and Web UI layers.
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -728,6 +759,11 @@ pub trait DisplayBackend: Send + Sync {
         data_port: u16,
     ) -> Result<Box<dyn BonjourHandle>>;
 
+    /// Query current host AC / battery power status (overridable in `MockBackend` for tests).
+    fn power_status(&self) -> HostPowerStatus {
+        query_host_power_status()
+    }
+
     fn start_capture(
         &self,
         params: &CaptureParams,
@@ -863,6 +899,147 @@ pub fn is_host_screen_locked() -> bool {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         false
+    }
+}
+
+/// Query host external power / battery state natively (macOS IOKit, Linux sysfs, Windows Win32).
+pub fn query_host_power_status() -> HostPowerStatus {
+    #[cfg(target_os = "macos")]
+    {
+        macos::query_power_status()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        query_linux_power_status()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        query_windows_power_status()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        HostPowerStatus::unsupported()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn query_linux_power_status() -> HostPowerStatus {
+    let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") else {
+        return HostPowerStatus::unsupported();
+    };
+    let mut has_battery = false;
+    let mut mains_online: Option<bool> = None;
+    let mut is_charging = false;
+    let mut battery_percent: Option<u8> = None;
+    let mut battery_discharging = false;
+    let mut battery_not_discharging = false;
+
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let kind = std::fs::read_to_string(dir.join("type"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if kind == "battery" {
+            has_battery = true;
+            if let Ok(cap) = std::fs::read_to_string(dir.join("capacity")) {
+                if let Ok(v) = cap.trim().parse::<u8>() {
+                    battery_percent = Some(v.min(100));
+                }
+            }
+            let st = std::fs::read_to_string(dir.join("status"))
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            if st == "charging" {
+                is_charging = true;
+                battery_not_discharging = true;
+            } else if st == "discharging" {
+                battery_discharging = true;
+            } else if st == "full" || st == "not charging" {
+                battery_not_discharging = true;
+            }
+        } else if kind == "mains" || kind == "usb" {
+            if let Ok(online) = std::fs::read_to_string(dir.join("online")) {
+                match online.trim() {
+                    "1" => mains_online = Some(true),
+                    "0" if mains_online != Some(true) => mains_online = Some(false),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if !has_battery && mains_online.is_none() {
+        return HostPowerStatus::unsupported();
+    }
+    let source = match mains_online {
+        Some(true) => PowerSourceKind::AcPower,
+        Some(false) => PowerSourceKind::Battery,
+        None => {
+            if battery_discharging {
+                PowerSourceKind::Battery
+            } else if battery_not_discharging {
+                PowerSourceKind::AcPower
+            } else {
+                PowerSourceKind::Unknown
+            }
+        }
+    };
+    HostPowerStatus {
+        supported: true,
+        has_battery,
+        source,
+        is_charging,
+        battery_percent,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn query_windows_power_status() -> HostPowerStatus {
+    #[repr(C)]
+    struct SystemPowerStatus {
+        ac_line_status: u8,
+        battery_flag: u8,
+        battery_life_percent: u8,
+        system_status_flag: u8,
+        battery_life_time: u32,
+        battery_full_life_time: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemPowerStatus(lp_system_power_status: *mut SystemPowerStatus) -> i32;
+    }
+    let mut sps = SystemPowerStatus {
+        ac_line_status: 255,
+        battery_flag: 255,
+        battery_life_percent: 255,
+        system_status_flag: 0,
+        battery_life_time: u32::MAX,
+        battery_full_life_time: u32::MAX,
+    };
+    let ok = unsafe { GetSystemPowerStatus(&mut sps) };
+    if ok == 0 {
+        return HostPowerStatus::unsupported();
+    }
+    let source = match sps.ac_line_status {
+        1 => PowerSourceKind::AcPower,
+        0 => PowerSourceKind::Battery,
+        _ => PowerSourceKind::Unknown,
+    };
+    let has_battery = sps.battery_flag != 255 && (sps.battery_flag & 128) == 0;
+    let is_charging = has_battery && (sps.battery_flag & 8) != 0;
+    let battery_percent = if sps.battery_life_percent <= 100 {
+        Some(sps.battery_life_percent)
+    } else {
+        None
+    };
+    HostPowerStatus {
+        supported: true,
+        has_battery,
+        source,
+        is_charging,
+        battery_percent,
     }
 }
 

@@ -1596,6 +1596,62 @@ pub fn start_web_server_with_options(
                 false
             }
         }));
+        let st_pwr_wifi_weak = Arc::downgrade(&state);
+        registry.set_power_wifi_toggle_handler(Arc::new(move |open| {
+            let Some(st) = st_pwr_wifi_weak.upgrade() else {
+                return false;
+            };
+            if open {
+                if st.stopping.load(Ordering::Acquire) || st.global_stop.load(Ordering::Acquire) {
+                    return false;
+                }
+                if st.wifi_controller.is_running() {
+                    return false;
+                }
+                match st.wifi_controller.start() {
+                    Ok(_) => true,
+                    Err(e) => {
+                        warn!("Power policy failed to reopen iPad Wi-Fi listener: {e:#}");
+                        false
+                    }
+                }
+            } else if st.wifi_controller.is_running() {
+                st.wifi_controller.stop()
+            } else {
+                false
+            }
+        }));
+        let st_pwr_web_weak = Arc::downgrade(&state);
+        registry.set_power_web_toggle_handler(Arc::new(move |open| {
+            let Some(st) = st_pwr_web_weak.upgrade() else {
+                return false;
+            };
+            if open {
+                if st.stopping.load(Ordering::Acquire)
+                    || st.global_stop.load(Ordering::Acquire)
+                    || st.registry.is_low_power()
+                {
+                    return false;
+                }
+                if st.viewer_addr().is_some() && st.registry.max_web_viewers() > 0 {
+                    return false;
+                }
+                if st.view_token.lock().unwrap().is_none() {
+                    st.set_view_token(Some(generate_random_hex(8)));
+                }
+                st.registry.auto_open_web_viewers_runtime();
+                st.sync_viewer_listener();
+                st.viewer_addr().is_some()
+            } else {
+                let was_open = st.viewer_addr().is_some() || st.registry.max_web_viewers() > 0;
+                if !was_open {
+                    return false;
+                }
+                st.registry.set_max_web_viewers_runtime(0);
+                st.sync_viewer_listener();
+                true
+            }
+        }));
     }
     // Open the dedicated 0.0.0.0 random-port Web Viewer listener immediately if startup already
     // enables Web viewing (`max_web_viewers > 0` and a view passcode is configured).
@@ -1702,6 +1758,13 @@ pub fn start_web_server_with_options(
                 // Always reconcile the ephemeral Viewer listener after pruning expired tickets /
                 // detached preview sessions, even when `port_idle_close_secs == 0` (`SEC-4`).
                 st_watch.sync_viewer_listener();
+                // Evaluate AC / Battery power-source automation (edge-triggered on plug/unplug).
+                let pwr_cfg = st_watch.registry.power_policy();
+                if pwr_cfg.enabled && (pwr_cfg.toggle_ipad_wifi || pwr_cfg.toggle_web_sharing) {
+                    st_watch.registry.tick_power_policy();
+                    let pwr_wait = Duration::from_secs(2);
+                    next_wait = Some(next_wait.map_or(pwr_wait, |cur| cur.min(pwr_wait)));
+                }
                 if limit > 0 {
                     let limit_dur = Duration::from_secs(limit);
                     if let Some(v_idle) = st_watch.viewer_idle_duration() {

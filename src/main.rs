@@ -385,12 +385,27 @@ fn main() -> Result<()> {
     let wifi_ctrl = if let Some(wh) = web_handle.as_ref() {
         wh.wifi_controller()
     } else {
-        Arc::new(wifi::WifiServerController::new(
+        let ctrl = Arc::new(wifi::WifiServerController::new(
             config.clone(),
             backend.clone(),
             registry.clone(),
             stop.clone(),
-        ))
+        ));
+        let ctrl_pwr = ctrl.clone();
+        let stop_pwr = stop.clone();
+        registry.set_power_wifi_toggle_handler(Arc::new(move |open| {
+            if open {
+                if stop_pwr.load(Ordering::Acquire) || ctrl_pwr.is_running() {
+                    return false;
+                }
+                ctrl_pwr.start().is_ok()
+            } else if ctrl_pwr.is_running() {
+                ctrl_pwr.stop()
+            } else {
+                false
+            }
+        }));
+        ctrl
     };
 
     if enable_wifi {
@@ -572,6 +587,17 @@ fn main() -> Result<()> {
             } else {
                 None
             };
+            let power_policy_wait = if web_handle.is_none() {
+                let pwr_cfg = registry.power_policy();
+                if pwr_cfg.enabled && pwr_cfg.toggle_ipad_wifi {
+                    registry.tick_power_policy();
+                    Some(Duration::from_secs(2))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let idle_exit_wait = if config.idle_exit_secs > 0 {
                 let limit = Duration::from_secs(config.idle_exit_secs);
                 if let Some(idle) = registry.idle_duration() {
@@ -596,10 +622,16 @@ fn main() -> Result<()> {
             } else {
                 None
             };
-            let max_wait = [idle_exit_wait, wifi_port_wait, auto_lock_wait, macos_runloop_wait]
-                .into_iter()
-                .flatten()
-                .min();
+            let max_wait = [
+                idle_exit_wait,
+                wifi_port_wait,
+                power_policy_wait,
+                auto_lock_wait,
+                macos_runloop_wait,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             let pre_mono = std::time::Instant::now();
             let pre_wall = std::time::SystemTime::now();
             registry.wait_idle(&stop, max_wait);
@@ -689,6 +721,10 @@ fn main() -> Result<()> {
                 let port_limit = registry.port_idle_close_secs();
                 if port_limit > 0 {
                     wifi_ctrl.tick_idle_close(port_limit);
+                }
+                let pwr_cfg = registry.power_policy();
+                if pwr_cfg.enabled && pwr_cfg.toggle_ipad_wifi {
+                    registry.tick_power_policy();
                 }
             }
             // Also enforce `--idle-exit-secs` here so an idle pre-handshake USB iPad (which

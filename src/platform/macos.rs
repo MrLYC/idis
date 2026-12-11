@@ -158,6 +158,12 @@ extern "C" {
     fn id_macos_is_screen_locked() -> i32;
     fn id_macos_lock_screen() -> i32;
     fn id_macos_pump_main_runloop();
+    fn id_macos_power_status(
+        out_source: *mut i32,
+        out_has_battery: *mut i32,
+        out_is_charging: *mut i32,
+        out_percent: *mut i32,
+    ) -> i32;
     fn id_macos_resolve_iface_ip(
         iface_name: *const c_char,
         out_addr: *mut u8,
@@ -258,6 +264,40 @@ pub fn is_screen_locked() -> bool {
 /// display bounds & display modes across virtual display reconnects/recreates.
 pub fn pump_main_runloop() {
     unsafe { id_macos_pump_main_runloop() };
+}
+
+pub fn query_power_status() -> crate::platform::HostPowerStatus {
+    let mut source_code: i32 = 0;
+    let mut has_battery: i32 = 0;
+    let mut is_charging: i32 = 0;
+    let mut percent: i32 = -1;
+    let ok = unsafe {
+        id_macos_power_status(
+            &mut source_code,
+            &mut has_battery,
+            &mut is_charging,
+            &mut percent,
+        )
+    };
+    if ok == 0 {
+        return crate::platform::HostPowerStatus::unsupported();
+    }
+    let source = match source_code {
+        1 => crate::platform::PowerSourceKind::AcPower,
+        2 => crate::platform::PowerSourceKind::Battery,
+        _ => crate::platform::PowerSourceKind::Unknown,
+    };
+    crate::platform::HostPowerStatus {
+        supported: true,
+        has_battery: has_battery != 0,
+        source,
+        is_charging: is_charging != 0,
+        battery_percent: if (0..=100).contains(&percent) {
+            Some(percent as u8)
+        } else {
+            None
+        },
+    }
 }
 
 /// Resolve a macOS network interface name (e.g. `lo0`, `en0`, `utun4`) to its IP address via `getifaddrs`.
@@ -1129,5 +1169,9 @@ mod tests {
 
         // Main-thread RunLoop guard must never crash when invoked from a test worker thread.
         pump_main_runloop();
+
+        // Native IOKit power-source query must be safe under headless CI & ASan.
+        let pwr = backend.power_status();
+        assert!(pwr.battery_percent.is_none_or(|p| p <= 100));
     }
 }

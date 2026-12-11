@@ -1,7 +1,7 @@
 use crate::platform::{
     bounded_frame_channel, latest_frame_channel, BonjourHandle, CaptureHandle, CaptureParams,
-    CursorState, DisplayBackend, EncodedFrame, FrameReceiver, FrameSender, HostSystemInfo,
-    StandaloneVirtualDisplayHandle,
+    CursorState, DisplayBackend, EncodedFrame, FrameReceiver, FrameSender, HostPowerStatus,
+    HostSystemInfo, PowerSourceKind, StandaloneVirtualDisplayHandle,
 };
 use crate::protocol::messages::InputEvent;
 use anyhow::{anyhow, Result};
@@ -83,6 +83,7 @@ pub struct MockBackend {
     pub additional_displays: AdditionalDisplayList,
     pub screenshot_version: Arc<AtomicU64>,
     pub recorded_virtual_display_creations: VirtualDisplayCreationList,
+    pub power_status_state: Arc<Mutex<HostPowerStatus>>,
 }
 
 impl Default for MockBackend {
@@ -138,6 +139,13 @@ impl Default for MockBackend {
             additional_displays: Arc::new(Mutex::new(Vec::new())),
             screenshot_version: Arc::new(AtomicU64::new(1)),
             recorded_virtual_display_creations: Arc::new(Mutex::new(Vec::new())),
+            power_status_state: Arc::new(Mutex::new(HostPowerStatus {
+                supported: true,
+                has_battery: true,
+                source: PowerSourceKind::AcPower,
+                is_charging: true,
+                battery_percent: Some(85),
+            })),
         }
     }
 }
@@ -187,6 +195,11 @@ impl MockBackend {
         } else {
             false
         }
+    }
+
+    /// Set simulated host AC / battery power status for deterministic power-policy tests.
+    pub fn set_power_status(&self, status: HostPowerStatus) {
+        *self.power_status_state.lock().unwrap() = status;
     }
 }
 
@@ -730,5 +743,9 @@ impl DisplayBackend for MockBackend {
             }),
             rx,
         ))
+    }
+
+    fn power_status(&self) -> HostPowerStatus {
+        *self.power_status_state.lock().unwrap()
     }
 }

@@ -8,6 +8,8 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <IOKit/IOMessage.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
+#import <IOKit/ps/IOPowerSources.h>
+#import <IOKit/ps/IOPSKeys.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
@@ -6641,5 +6643,104 @@ void id_macos_virtual_display_destroy(void *handle) {
         vd.displayObj = nil;
         id_mark_virtual_display_topology_change();
         id_reassert_active_virtual_displays_after_topology_change();
+    }
+}
+
+// ============================================================================
+// Native macOS Power Source Status (IOKit IOPowerSources)
+// ============================================================================
+// Returns 1 on success, 0 if power-source info is unavailable.
+// out_source: 1 = AC Power (plugged in / charging / full), 2 = Battery Power (unplugged), 0 = Unknown.
+// out_has_battery: 1 if an internal battery is present, 0 otherwise (e.g. Mac mini / Studio / iMac).
+// out_is_charging: 1 if currently charging, 0 otherwise.
+// out_percent: 0..100 if known, -1 otherwise.
+int32_t id_macos_power_status(
+    int32_t *out_source,
+    int32_t *out_has_battery,
+    int32_t *out_is_charging,
+    int32_t *out_percent
+) {
+    @autoreleasepool {
+        int32_t source = 0;
+        int32_t hasBattery = 0;
+        int32_t isCharging = 0;
+        int32_t percent = -1;
+
+        CFTypeRef blob = IOPSCopyPowerSourcesInfo();
+        if (!blob) {
+            if (out_source) *out_source = 0;
+            if (out_has_battery) *out_has_battery = 0;
+            if (out_is_charging) *out_is_charging = 0;
+            if (out_percent) *out_percent = -1;
+            return 0;
+        }
+
+        CFStringRef providing = IOPSGetProvidingPowerSourceType(blob);
+        if (providing && CFGetTypeID(providing) == CFStringGetTypeID()) {
+            if (CFStringCompare(providing, CFSTR(kIOPSACPowerValue), 0) == kCFCompareEqualTo) {
+                source = 1;
+            } else if (CFStringCompare(providing, CFSTR(kIOPSBatteryPowerValue), 0) == kCFCompareEqualTo) {
+                source = 2;
+            }
+        }
+
+        CFArrayRef list = IOPSCopyPowerSourcesList(blob);
+        if (list) {
+            CFIndex count = CFArrayGetCount(list);
+            for (CFIndex i = 0; i < count; i++) {
+                CFTypeRef elem = CFArrayGetValueAtIndex(list, i);
+                if (!elem) continue;
+                CFDictionaryRef desc = IOPSGetPowerSourceDescription(blob, elem);
+                if (!desc || CFGetTypeID(desc) != CFDictionaryGetTypeID()) continue;
+
+                CFTypeRef psType = CFDictionaryGetValue(desc, CFSTR(kIOPSTypeKey));
+                if (psType && CFGetTypeID(psType) == CFStringGetTypeID() &&
+                    CFStringCompare((CFStringRef)psType, CFSTR(kIOPSInternalBatteryType), 0) == kCFCompareEqualTo) {
+                    hasBattery = 1;
+                }
+
+                CFTypeRef stateObj = CFDictionaryGetValue(desc, CFSTR(kIOPSPowerSourceStateKey));
+                if (stateObj && CFGetTypeID(stateObj) == CFStringGetTypeID()) {
+                    if (CFStringCompare((CFStringRef)stateObj, CFSTR(kIOPSACPowerValue), 0) == kCFCompareEqualTo) {
+                        source = 1;
+                    } else if (CFStringCompare((CFStringRef)stateObj, CFSTR(kIOPSBatteryPowerValue), 0) == kCFCompareEqualTo) {
+                        source = 2;
+                    }
+                }
+
+                CFTypeRef chargingObj = CFDictionaryGetValue(desc, CFSTR(kIOPSIsChargingKey));
+                if (chargingObj && CFGetTypeID(chargingObj) == CFBooleanGetTypeID() &&
+                    CFBooleanGetValue((CFBooleanRef)chargingObj)) {
+                    isCharging = 1;
+                    hasBattery = 1;
+                }
+
+                CFTypeRef curObj = CFDictionaryGetValue(desc, CFSTR(kIOPSCurrentCapacityKey));
+                CFTypeRef maxObj = CFDictionaryGetValue(desc, CFSTR(kIOPSMaxCapacityKey));
+                if (curObj && maxObj &&
+                    CFGetTypeID(curObj) == CFNumberGetTypeID() &&
+                    CFGetTypeID(maxObj) == CFNumberGetTypeID()) {
+                    int32_t curCap = 0;
+                    int32_t maxCap = 0;
+                    if (CFNumberGetValue((CFNumberRef)curObj, kCFNumberSInt32Type, &curCap) &&
+                        CFNumberGetValue((CFNumberRef)maxObj, kCFNumberSInt32Type, &maxCap) &&
+                        maxCap > 0) {
+                        int32_t pct = (int32_t)(((int64_t)curCap * 100LL) / (int64_t)maxCap);
+                        if (pct < 0) pct = 0;
+                        if (pct > 100) pct = 100;
+                        percent = pct;
+                        hasBattery = 1;
+                    }
+                }
+            }
+            CFRelease(list);
+        }
+        CFRelease(blob);
+
+        if (out_source) *out_source = source;
+        if (out_has_battery) *out_has_battery = hasBattery;
+        if (out_is_charging) *out_is_charging = isCharging;
+        if (out_percent) *out_percent = percent;
+        return 1;
     }
 }

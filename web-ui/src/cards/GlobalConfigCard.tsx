@@ -4,7 +4,7 @@ import { ConfirmButton } from '../components/ConfirmButton';
 import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
 import { useServerDraft } from '../hooks/useServerDraft';
-import type { AdminState, LockAction } from '../types';
+import type { AdminState, LockAction, PowerPolicyConfig } from '../types';
 import { fmtIdleCountdown } from '../utils/format';
 
 interface GlobalConfigCardProps {
@@ -46,6 +46,7 @@ const POLLING_PRESETS = [
 export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfigCardProps) {
   const showToast = useToast();
   const [saving, setSaving] = useState(false);
+  const [powerBusy, setPowerBusy] = useState(false);
   const s = state.settings;
   const c = state.connection || {};
   const caps = state.host.capabilities || {};
@@ -114,6 +115,29 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
     }
     showToast('锁屏策略已更新', 'ok');
     await onRefresh();
+  };
+
+  const powerPolicy: PowerPolicyConfig = {
+    enabled: !!s.power_policy?.enabled,
+    toggle_ipad_wifi: !!s.power_policy?.toggle_ipad_wifi,
+    toggle_web_sharing: !!s.power_policy?.toggle_web_sharing,
+  };
+  const powerStatus = state.power_status;
+
+  const savePowerPolicy = async (next: PowerPolicyConfig, msg: string) => {
+    if (powerBusy) return;
+    setPowerBusy(true);
+    try {
+      const r = await apiPost('/api/admin/settings', { power_policy: next });
+      if (!r.ok) {
+        showToast(r.data?.error || '更新电源联动失败', 'err');
+        return;
+      }
+      showToast(msg, 'ok');
+      await onRefresh();
+    } finally {
+      setPowerBusy(false);
+    }
   };
 
   const revokeOtherAdminSessions = async () => {
@@ -493,6 +517,115 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
             </div>
             <div style={{ color: 'var(--muted)', fontSize: '11px', marginTop: '4px' }}>
               单帧写出阻塞超过该阈值时主动断开重连以防半帧卡死；若偶发 5~10 秒 Wi-Fi 抖动断连可适当调高（即时生效）。
+            </div>
+          </div>
+
+          <div
+            id="powerPolicySection"
+            style={{ marginTop: '10px', paddingTop: '10px', borderTop: '1px dashed var(--border)' }}
+          >
+            <div class="row" style={{ justifyContent: 'space-between', marginBottom: '6px', gap: '6px' }}>
+              <span class="label">电源状态联动（拔掉电源关端口 · 充电开端口）</span>
+              {powerStatus && (
+                <span
+                  id="powerSourceBadge"
+                  class={`badge ${
+                    !powerStatus.supported
+                      ? 'info'
+                      : powerStatus.source === 'battery'
+                        ? 'warn'
+                        : powerStatus.has_battery
+                          ? 'ok'
+                          : 'info'
+                  }`}
+                >
+                  {!powerStatus.supported
+                    ? '暂不支持电源检测'
+                    : powerStatus.source === 'battery'
+                      ? `电池供电${typeof powerStatus.battery_percent === 'number' ? ` · ${powerStatus.battery_percent}%` : ''}`
+                      : !powerStatus.has_battery
+                        ? '外接电源（无电池）'
+                        : powerStatus.is_charging
+                          ? `外接电源 · 充电中${typeof powerStatus.battery_percent === 'number' ? ` ${powerStatus.battery_percent}%` : ''}`
+                          : `外接电源${typeof powerStatus.battery_percent === 'number' ? ` · ${powerStatus.battery_percent}%` : ''}`}
+                </span>
+              )}
+            </div>
+            <div class="row" style={{ gap: '12px', flexWrap: 'wrap' }}>
+              <label class="row" style={{ gap: '5px', fontSize: '12px', cursor: 'pointer' }}>
+                <input
+                  id="powerPolicyEnabledChk"
+                  type="checkbox"
+                  disabled={powerBusy}
+                  checked={powerPolicy.enabled}
+                  onChange={(e) => {
+                    const checked = (e.currentTarget as HTMLInputElement).checked;
+                    const autoBoth =
+                      checked && !powerPolicy.toggle_ipad_wifi && !powerPolicy.toggle_web_sharing;
+                    void savePowerPolicy(
+                      {
+                        enabled: checked,
+                        toggle_ipad_wifi: autoBoth ? true : powerPolicy.toggle_ipad_wifi,
+                        toggle_web_sharing: autoBoth ? true : powerPolicy.toggle_web_sharing,
+                      },
+                      checked ? '已开启电源状态联动' : '已关闭电源状态联动',
+                    );
+                  }}
+                />
+                <strong>开启电源联动</strong>
+              </label>
+              <label
+                class="row"
+                style={{
+                  gap: '5px',
+                  fontSize: '12px',
+                  cursor: 'pointer',
+                  opacity: powerPolicy.enabled ? 1 : 0.65,
+                }}
+              >
+                <input
+                  id="powerPolicyIpadChk"
+                  type="checkbox"
+                  disabled={powerBusy}
+                  checked={powerPolicy.toggle_ipad_wifi}
+                  onChange={(e) => {
+                    const checked = (e.currentTarget as HTMLInputElement).checked;
+                    void savePowerPolicy(
+                      { ...powerPolicy, toggle_ipad_wifi: checked },
+                      checked ? '已开启 iPad Wi-Fi 端口电源联动' : '已取消 iPad Wi-Fi 端口电源联动',
+                    );
+                  }}
+                />
+                <span>iPad Wi-Fi 端口</span>
+              </label>
+              <label
+                class="row"
+                style={{
+                  gap: '5px',
+                  fontSize: '12px',
+                  cursor: 'pointer',
+                  opacity: powerPolicy.enabled ? 1 : 0.65,
+                }}
+              >
+                <input
+                  id="powerPolicyWebChk"
+                  type="checkbox"
+                  disabled={powerBusy}
+                  checked={powerPolicy.toggle_web_sharing}
+                  onChange={(e) => {
+                    const checked = (e.currentTarget as HTMLInputElement).checked;
+                    void savePowerPolicy(
+                      { ...powerPolicy, toggle_web_sharing: checked },
+                      checked ? '已开启网页分享端口电源联动' : '已取消网页分享端口电源联动',
+                    );
+                  }}
+                />
+                <span>网页分享端口</span>
+              </label>
+            </div>
+            <div style={{ color: 'var(--muted)', fontSize: '11px', marginTop: '4px' }}>
+              拔掉电源时自动关闭勾选的端口，重新插电开始充电时自动打开；仅在电源切换瞬间触发，不干扰平时手动开关。
+              {powerStatus?.last_action ? ` 最近联动：${powerStatus.last_action}。` : ''}
             </div>
           </div>
         </div>

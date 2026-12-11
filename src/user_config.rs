@@ -1140,6 +1140,27 @@ pub fn normalize_ffmpeg_path(raw: &str) -> Result<String> {
     }
 }
 
+/// Automatic port toggling when host power source switches between AC power (charging/plugged)
+/// and battery power (unplugged).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PowerPolicyConfig {
+    /// Master switch enabling automatic AC <-> Battery port toggling.
+    pub enabled: bool,
+    /// When unplugged (Battery), close the iPad Wi-Fi sharing port;
+    /// when plugged in / charging (AC), reopen the iPad Wi-Fi sharing port.
+    pub toggle_ipad_wifi: bool,
+    /// When unplugged (Battery), close the Web sharing viewer port;
+    /// when plugged in / charging (AC), reopen the Web sharing viewer port.
+    pub toggle_web_sharing: bool,
+}
+
+impl PowerPolicyConfig {
+    pub fn is_default(&self) -> bool {
+        !self.enabled && !self.toggle_ipad_wifi && !self.toggle_web_sharing
+    }
+}
+
 /// Unified YAML configuration model saved at `~/.config/idis.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserConfigFile {
@@ -1173,6 +1194,9 @@ pub struct UserConfigFile {
     /// data channel to avoid half-frame desync (default: 8s; range: 3..=30s).
     #[serde(default = "default_wifi_send_timeout_secs")]
     pub wifi_send_timeout_secs: u64,
+    /// Automatic AC / Battery power-source port toggling policy.
+    #[serde(default, skip_serializing_if = "PowerPolicyConfig::is_default")]
+    pub power_policy: PowerPolicyConfig,
     #[serde(default)]
     pub web_independent_screen: bool,
     #[serde(default)]
@@ -1248,6 +1272,7 @@ impl Default for UserConfigFile {
             auto_lock_on_disconnect_secs: 0,
             port_idle_close_secs: default_port_idle_close_secs(),
             wifi_send_timeout_secs: default_wifi_send_timeout_secs(),
+            power_policy: PowerPolicyConfig::default(),
             web_independent_screen: false,
             ipad_screen_mode: IpadScreenMode::Extend,
             web_screen_mode: WebScreenMode::FollowIpad,
@@ -1916,5 +1941,32 @@ gestures:
         assert!(yaml.contains("tls_allow_http: true"));
         let parsed = UserConfigFile::from_yaml_str(&yaml).unwrap();
         assert!(parsed.tls_allow_http);
+    }
+
+    #[test]
+    fn power_policy_yaml_roundtrip() {
+        let def = UserConfigFile::default();
+        assert!(!def.power_policy.enabled);
+        assert!(!def.power_policy.toggle_ipad_wifi);
+        assert!(!def.power_policy.toggle_web_sharing);
+        let def_yaml = def.to_yaml_string().unwrap();
+        assert!(
+            !def_yaml.contains("power_policy"),
+            "default disabled power_policy should be omitted from YAML"
+        );
+
+        let cfg = UserConfigFile {
+            power_policy: PowerPolicyConfig {
+                enabled: true,
+                toggle_ipad_wifi: true,
+                toggle_web_sharing: false,
+            },
+            ..UserConfigFile::default()
+        };
+        let yaml = cfg.to_yaml_string().unwrap();
+        assert!(yaml.contains("power_policy:"));
+        assert!(yaml.contains("toggle_ipad_wifi: true"));
+        let parsed = UserConfigFile::from_yaml_str(&yaml).unwrap();
+        assert_eq!(parsed.power_policy, cfg.power_policy);
     }
 }

@@ -349,6 +349,20 @@ pub struct CaptureErrorNotice {
     pub ts_unix: u64,
 }
 
+pub type PowerPortToggleHandler = Arc<dyn Fn(bool) -> bool + Send + Sync>;
+
+/// Live host power status & most recent power-policy transition summary for Web Admin display.
+#[derive(Debug, Clone, Serialize)]
+pub struct PowerPolicyRuntimeSnapshot {
+    pub supported: bool,
+    pub has_battery: bool,
+    pub source: crate::platform::PowerSourceKind,
+    pub is_charging: bool,
+    pub battery_percent: Option<u8>,
+    pub last_action: Option<String>,
+    pub last_transition_unix: Option<u64>,
+}
+
 /// Central session coordinator shared by Wi-Fi, USB, and Web transports.
 pub(super) type CachedWebFrameSlot = Arc<Mutex<Option<(u64, Arc<EncodedFrame>)>>>;
 pub(super) type CustomWebLastFramesMap =
@@ -370,6 +384,8 @@ pub struct SessionRegistry {
     cancel_pending_handler: Mutex<Option<CancelPendingHandler>>,
     web_viewer_limit_handler: Mutex<Option<WebViewerLimitHandler>>,
     close_web_sharing_handler: Mutex<Option<CloseWebSharingHandler>>,
+    power_wifi_toggle_handler: Mutex<Option<PowerPortToggleHandler>>,
+    power_web_toggle_handler: Mutex<Option<PowerPortToggleHandler>>,
     allow_input: AtomicBool,
     client_cursor: Arc<AtomicBool>,
     sidecar_touch: Arc<AtomicBool>,
@@ -435,6 +451,11 @@ pub struct SessionRegistry {
     auto_lock_deadline: Arc<Mutex<Option<Instant>>>,
     port_idle_close_secs: AtomicU64,
     wifi_send_timeout_secs: Arc<AtomicU64>,
+    power_policy: Mutex<crate::user_config::PowerPolicyConfig>,
+    last_observed_power_source: Mutex<Option<crate::platform::PowerSourceKind>>,
+    last_power_status: Mutex<crate::platform::HostPowerStatus>,
+    power_policy_last_action: Mutex<Option<String>>,
+    power_policy_last_transition_unix: AtomicU64,
     trust_ttl_hours: AtomicU64,
     trust_cleanup_mins: AtomicU64,
     admin_cookie_ttl_hours: AtomicU64,
@@ -930,6 +951,15 @@ impl SessionRegistry {
             crate::user_config::MIN_WIFI_SEND_TIMEOUT_SECS,
             crate::user_config::MAX_WIFI_SEND_TIMEOUT_SECS,
         );
+        let eff_power_policy = loaded_yaml
+            .as_ref()
+            .map(|y| y.power_policy.clone())
+            .unwrap_or_default();
+        let init_power_status = backend.power_status();
+        let init_power_source = match init_power_status.source {
+            crate::platform::PowerSourceKind::Unknown => None,
+            s => Some(s),
+        };
         let eff_trust_ttl_hours = if has_cli_flag("--trust-ttl-hours")
             || config.trust_ttl_hours != crate::user_config::DEFAULT_TRUST_TTL_HOURS
         {
@@ -1125,6 +1155,8 @@ impl SessionRegistry {
             cancel_pending_handler: Mutex::new(None),
             web_viewer_limit_handler: Mutex::new(None),
             close_web_sharing_handler: Mutex::new(None),
+            power_wifi_toggle_handler: Mutex::new(None),
+            power_web_toggle_handler: Mutex::new(None),
             allow_input,
             client_cursor,
             sidecar_touch,
@@ -1184,6 +1216,11 @@ impl SessionRegistry {
             auto_lock_deadline: Arc::new(Mutex::new(None)),
             port_idle_close_secs: AtomicU64::new(eff_port_idle_close),
             wifi_send_timeout_secs: Arc::new(AtomicU64::new(eff_wifi_send_timeout)),
+            power_policy: Mutex::new(eff_power_policy),
+            last_observed_power_source: Mutex::new(init_power_source),
+            last_power_status: Mutex::new(init_power_status),
+            power_policy_last_action: Mutex::new(None),
+            power_policy_last_transition_unix: AtomicU64::new(0),
             trust_ttl_hours: AtomicU64::new(eff_trust_ttl_hours),
             trust_cleanup_mins: AtomicU64::new(eff_trust_cleanup_mins),
             admin_cookie_ttl_hours: AtomicU64::new(eff_admin_cookie_ttl_hours),
@@ -1462,6 +1499,178 @@ impl SessionRegistry {
             info!("Wi-Fi video send timeout updated: {prev}s -> {clamped}s");
             self.persist_config_patch(|c| c.wifi_send_timeout_secs = clamped);
         }
+    }
+
+    pub fn power_policy(&self) -> crate::user_config::PowerPolicyConfig {
+        self.power_policy.lock().unwrap().clone()
+    }
+
+    pub fn set_power_policy(&self, policy: crate::user_config::PowerPolicyConfig) {
+        let changed = {
+            let mut guard = self.power_policy.lock().unwrap();
+            if *guard != policy {
+                *guard = policy.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            info!(
+                "Power policy updated: enabled={}, toggle_ipad_wifi={}, toggle_web_sharing={}",
+                policy.enabled, policy.toggle_ipad_wifi, policy.toggle_web_sharing
+            );
+            // Seed current observed power source when enabling so we only act on real future
+            // plug/unplug transitions rather than firing retroactively on stale state.
+            let cur = self.backend.power_status();
+            *self.last_power_status.lock().unwrap() = cur;
+            if cur.source != crate::platform::PowerSourceKind::Unknown {
+                *self.last_observed_power_source.lock().unwrap() = Some(cur.source);
+            }
+            self.persist_config_patch(|c| c.power_policy = policy);
+            self.notify_lifecycle_wakeup();
+        }
+    }
+
+    pub fn set_power_wifi_toggle_handler(&self, handler: PowerPortToggleHandler) {
+        *self.power_wifi_toggle_handler.lock().unwrap() = Some(handler);
+    }
+
+    pub fn set_power_web_toggle_handler(&self, handler: PowerPortToggleHandler) {
+        *self.power_web_toggle_handler.lock().unwrap() = Some(handler);
+    }
+
+    /// Refresh and return live host power status plus the latest power-policy transition summary.
+    pub fn power_policy_snapshot(&self) -> PowerPolicyRuntimeSnapshot {
+        let cur = self.backend.power_status();
+        *self.last_power_status.lock().unwrap() = cur;
+        let ts = self
+            .power_policy_last_transition_unix
+            .load(Ordering::Acquire);
+        PowerPolicyRuntimeSnapshot {
+            supported: cur.supported,
+            has_battery: cur.has_battery,
+            source: cur.source,
+            is_charging: cur.is_charging,
+            battery_percent: cur.battery_percent,
+            last_action: self.power_policy_last_action.lock().unwrap().clone(),
+            last_transition_unix: (ts > 0).then_some(ts),
+        }
+    }
+
+    /// Poll host AC/battery power source and apply edge-triggered port toggling on transitions:
+    /// - `AcPower -> Battery` (unplugged): close enabled iPad Wi-Fi / Web sharing ports.
+    /// - `Battery -> AcPower` (charging / plugged in): open enabled iPad Wi-Fi / Web sharing ports.
+    ///
+    /// Never overrides manual user port toggles while the power source stays unchanged.
+    pub fn tick_power_policy(&self) -> Option<String> {
+        use crate::platform::PowerSourceKind;
+
+        let cur = self.backend.power_status();
+        *self.last_power_status.lock().unwrap() = cur;
+        if cur.source == PowerSourceKind::Unknown {
+            return None;
+        }
+        let transition = {
+            let mut obs = self.last_observed_power_source.lock().unwrap();
+            match *obs {
+                None => {
+                    *obs = Some(cur.source);
+                    None
+                }
+                Some(prev) if prev == cur.source => None,
+                Some(prev) => {
+                    *obs = Some(cur.source);
+                    Some((prev, cur.source))
+                }
+            }
+        };
+        let (prev, next) = transition?;
+        let policy = self.power_policy();
+        if !policy.enabled || (!policy.toggle_ipad_wifi && !policy.toggle_web_sharing) {
+            return None;
+        }
+
+        let invoke_wifi = |open: bool| -> bool {
+            let cb = self
+                .power_wifi_toggle_handler
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            cb.is_some_and(|f| f(open))
+        };
+        let invoke_web = |open: bool| -> bool {
+            let cb = self
+                .power_web_toggle_handler
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            cb.is_some_and(|f| f(open))
+        };
+
+        let summary = match (prev, next) {
+            (PowerSourceKind::AcPower, PowerSourceKind::Battery) => {
+                let ipad_closed = if policy.toggle_ipad_wifi {
+                    invoke_wifi(false)
+                } else {
+                    false
+                };
+                let web_closed = if policy.toggle_web_sharing {
+                    invoke_web(false)
+                } else {
+                    false
+                };
+                if !ipad_closed && !web_closed {
+                    return None;
+                }
+                crate::log_events::emit(crate::log_events::LogEvent::PowerPolicyUnpluggedPortsClosed {
+                    ipad_wifi: crate::log_events::Public(ipad_closed),
+                    web_sharing: crate::log_events::Public(web_closed),
+                });
+                let mut parts = Vec::new();
+                if ipad_closed {
+                    parts.push("iPad Wi-Fi");
+                }
+                if web_closed {
+                    parts.push("网页分享");
+                }
+                format!("拔掉电源：已自动关闭 {} 端口", parts.join("、"))
+            }
+            (PowerSourceKind::Battery, PowerSourceKind::AcPower) => {
+                let ipad_opened = if policy.toggle_ipad_wifi {
+                    invoke_wifi(true)
+                } else {
+                    false
+                };
+                let web_opened = if policy.toggle_web_sharing {
+                    invoke_web(true)
+                } else {
+                    false
+                };
+                if !ipad_opened && !web_opened {
+                    return None;
+                }
+                crate::log_events::emit(crate::log_events::LogEvent::PowerPolicyChargingPortsOpened {
+                    ipad_wifi: crate::log_events::Public(ipad_opened),
+                    web_sharing: crate::log_events::Public(web_opened),
+                });
+                let mut parts = Vec::new();
+                if ipad_opened {
+                    parts.push("iPad Wi-Fi");
+                }
+                if web_opened {
+                    parts.push("网页分享");
+                }
+                format!("开始充电：已自动打开 {} 端口", parts.join("、"))
+            }
+            _ => return None,
+        };
+
+        *self.power_policy_last_action.lock().unwrap() = Some(summary.clone());
+        self.power_policy_last_transition_unix
+            .store(unix_now_secs(), Ordering::Release);
+        self.notify_lifecycle_wakeup();
+        Some(summary)
     }
 
     pub fn trust_ttl_hours(&self) -> u64 {

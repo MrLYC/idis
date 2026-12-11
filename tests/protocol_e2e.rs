@@ -12146,3 +12146,252 @@ fn wifi_send_timeout_global_config_and_diagnostics_closed_loop_e2e() {
     web.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn power_policy_unplug_closes_and_charge_opens_ipad_and_web_independently_e2e() {
+    use idis::platform::{HostPowerStatus, PowerSourceKind};
+    use idis::web::{start_web_server, LogBuffer};
+
+    fn http_call_full(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, Vec<String>, String) {
+        use std::io::{Read, Write};
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let b = body.unwrap_or("");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nConnection: close\r\n"
+        );
+        if let Some(c) = cookie {
+            req.push_str(&format!("Cookie: {c}\r\n"));
+        }
+        if !b.is_empty() {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(b);
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let set_cookies = head
+            .lines()
+            .filter_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.eq_ignore_ascii_case("set-cookie") {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        (code, set_cookies, resp_body.to_string())
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "idis_power_policy_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let cfg_path = dir.join("idis.yaml");
+
+    let mut cfg = test_config();
+    cfg.config_file = Some(cfg_path.to_string_lossy().into_owned());
+    cfg.trusted_devices_file = Some(cfg_path.to_string_lossy().into_owned());
+    cfg.max_web_viewers = 4;
+    cfg.port_idle_close_secs = 0;
+
+    let mock = Arc::new(MockBackend::new());
+    mock.set_power_status(HostPowerStatus {
+        supported: true,
+        has_battery: true,
+        source: PowerSourceKind::AcPower,
+        is_charging: true,
+        battery_percent: Some(90),
+    });
+    let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let logs = LogBuffer::new();
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("pwrtok88".to_string()),
+        Some("view8899".to_string()),
+        reg.clone(),
+        logs.clone(),
+        stop.clone(),
+    )
+    .unwrap();
+    let admin_addr = web.addr;
+    let wifi_ctrl = web.wifi_controller();
+    wifi_ctrl.start().expect("open initial Wi-Fi listener");
+    assert!(wifi_ctrl.is_running());
+    assert!(web.viewer_addr().is_some());
+
+    // Login as Admin
+    let (cl, hl, _) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        Some(r#"{"token":"pwrtok88"}"#),
+    );
+    assert_eq!(cl, 200);
+    let admin_cookie = hl
+        .iter()
+        .find_map(|h| h.split(';').next().filter(|p| p.starts_with("idis_admin=")))
+        .expect("admin cookie")
+        .to_string();
+
+    // 1) Enable power policy for iPad Wi-Fi ONLY (toggle_web_sharing = false)
+    let (cs1, _, sb1) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(r#"{"power_policy":{"enabled":true,"toggle_ipad_wifi":true,"toggle_web_sharing":false}}"#),
+    );
+    assert_eq!(cs1, 200, "save power_policy failed: {sb1}");
+    let yaml_text = std::fs::read_to_string(&cfg_path).expect("read persisted yaml");
+    assert!(yaml_text.contains("power_policy:"));
+    assert!(yaml_text.contains("toggle_ipad_wifi: true"));
+
+    // Simulate unplug (AC -> Battery): ONLY iPad Wi-Fi closes; Web sharing stays open!
+    mock.set_power_status(HostPowerStatus {
+        supported: true,
+        has_battery: true,
+        source: PowerSourceKind::Battery,
+        is_charging: false,
+        battery_percent: Some(88),
+    });
+    let act1 = reg.tick_power_policy();
+    assert!(
+        act1.as_deref().is_some_and(|s| s.contains("iPad Wi-Fi")),
+        "expected iPad Wi-Fi close summary, got {act1:?}"
+    );
+    assert!(!wifi_ctrl.is_running(), "iPad Wi-Fi must close when unplugged");
+    assert!(
+        web.viewer_addr().is_some(),
+        "Web sharing must remain open when toggle_web_sharing=false"
+    );
+
+    // Simulate plug-in / charging (Battery -> AC): iPad Wi-Fi automatically reopens!
+    mock.set_power_status(HostPowerStatus {
+        supported: true,
+        has_battery: true,
+        source: PowerSourceKind::AcPower,
+        is_charging: true,
+        battery_percent: Some(89),
+    });
+    let act2 = reg.tick_power_policy();
+    assert!(
+        act2.as_deref().is_some_and(|s| s.contains("iPad Wi-Fi")),
+        "expected iPad Wi-Fi reopen summary, got {act2:?}"
+    );
+    assert!(wifi_ctrl.is_running(), "iPad Wi-Fi must reopen when charging starts");
+
+    // 2) Enable BOTH iPad Wi-Fi and Web sharing power toggles
+    let (cs2, _, sb2) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(r#"{"power_policy":{"enabled":true,"toggle_ipad_wifi":true,"toggle_web_sharing":true}}"#),
+    );
+    assert_eq!(cs2, 200, "update power_policy failed: {sb2}");
+
+    // Unplug (AC -> Battery): BOTH iPad Wi-Fi and Web sharing ports close!
+    mock.set_power_status(HostPowerStatus {
+        supported: true,
+        has_battery: true,
+        source: PowerSourceKind::Battery,
+        is_charging: false,
+        battery_percent: Some(85),
+    });
+    let act3 = reg.tick_power_policy();
+    assert!(
+        act3.as_deref()
+            .is_some_and(|s| s.contains("iPad Wi-Fi") && s.contains("网页分享")),
+        "expected both ports closed, got {act3:?}"
+    );
+    assert!(!wifi_ctrl.is_running(), "iPad Wi-Fi must close on battery");
+    assert!(web.viewer_addr().is_none(), "Web sharing port must close on battery");
+    assert_eq!(reg.max_web_viewers(), 0);
+
+    // Edge-triggered guarantee: manually reopening Web sharing while STILL on battery must NOT be
+    // overridden by subsequent ticks!
+    let (cm, _, _) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(r#"{"auto_open_web_viewers":true}"#),
+    );
+    assert_eq!(cm, 200);
+    assert!(web.viewer_addr().is_some());
+    assert!(
+        reg.tick_power_policy().is_none(),
+        "steady battery state must never fight manual user toggle"
+    );
+    assert!(web.viewer_addr().is_some());
+
+    // Close Web sharing again, then simulate charging (Battery -> AC): BOTH ports reopen!
+    reg.set_max_web_viewers_runtime(0);
+    assert!(web.viewer_addr().is_none());
+    mock.set_power_status(HostPowerStatus {
+        supported: true,
+        has_battery: true,
+        source: PowerSourceKind::AcPower,
+        is_charging: true,
+        battery_percent: Some(86),
+    });
+    let act4 = reg.tick_power_policy();
+    assert!(
+        act4.as_deref()
+            .is_some_and(|s| s.contains("iPad Wi-Fi") && s.contains("网页分享")),
+        "expected both ports reopened on charging, got {act4:?}"
+    );
+    assert!(wifi_ctrl.is_running(), "iPad Wi-Fi must reopen on charging");
+    assert!(web.viewer_addr().is_some(), "Web sharing must reopen on charging");
+    assert!(reg.max_web_viewers() >= 1);
+
+    // Verify /api/admin/state reports live power_status & settings.power_policy
+    let (cst, _, st_body) = http_call_full(
+        admin_addr,
+        "GET",
+        "/api/admin/state",
+        Some(&admin_cookie),
+        None,
+    );
+    assert_eq!(cst, 200);
+    let st_json: serde_json::Value = serde_json::from_str(&st_body).unwrap();
+    assert_eq!(st_json["settings"]["power_policy"]["enabled"], true);
+    assert_eq!(st_json["settings"]["power_policy"]["toggle_ipad_wifi"], true);
+    assert_eq!(st_json["settings"]["power_policy"]["toggle_web_sharing"], true);
+    assert_eq!(st_json["power_status"]["source"], "ac_power");
+    assert_eq!(st_json["power_status"]["is_charging"], true);
+    assert_eq!(st_json["power_status"]["battery_percent"], 86);
+    assert!(st_json["power_status"]["last_action"]
+        .as_str()
+        .is_some_and(|s| s.contains("开始充电")));
+
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}

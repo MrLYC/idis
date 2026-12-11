@@ -170,6 +170,24 @@ export interface VideoSettings {
   web_max_pixel_edge: number;
 }
 
+export type PowerSourceKind = 'ac_power' | 'battery' | 'unknown';
+
+export interface PowerPolicyConfig {
+  enabled: boolean;
+  toggle_ipad_wifi: boolean;
+  toggle_web_sharing: boolean;
+}
+
+export interface HostPowerStatusSnapshot {
+  supported: boolean;
+  has_battery: boolean;
+  source: PowerSourceKind;
+  is_charging: boolean;
+  battery_percent?: number | null;
+  last_action?: string | null;
+  last_transition_unix?: number | null;
+}
+
 export interface PollingConfig {
   main_loop_ms: number;
   cursor_poll_ms: number;
@@ -230,6 +248,7 @@ export interface AdminSettings {
   host_lock_paused_web?: boolean;
   p2p_relay_enabled?: boolean;
   low_power: boolean;
+  power_policy?: PowerPolicyConfig;
   polling?: PollingConfig;
   ffmpeg_path?: string;
 }
@@ -492,6 +511,7 @@ export interface AdminState {
   connection: ConnectionInfo;
   video: VideoSettings;
   settings: AdminSettings;
+  power_status?: HostPowerStatusSnapshot;
   polling: PollingConfig;
   web_screen: WebScreenSnapshot;
   web_p2p: WebP2pSummary;

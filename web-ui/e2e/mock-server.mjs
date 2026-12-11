@@ -129,6 +129,7 @@ export function createInitialMockState() {
       auto_lock_on_disconnect_secs: 0,
       port_idle_close_secs: 0,
       wifi_send_timeout_secs: 8,
+      power_policy: { enabled: false, toggle_ipad_wifi: false, toggle_web_sharing: false },
       trust_ttl_hours: 72,
       trust_cleanup_mins: 120,
       admin_cookie_ttl_hours: 720,
@@ -324,6 +325,15 @@ export function createInitialMockState() {
       skipped_unchanged: 0,
       last_error: null,
       last_saved_path: null,
+    },
+    power_status: {
+      supported: true,
+      has_battery: true,
+      source: 'ac_power',
+      is_charging: true,
+      battery_percent: 85,
+      last_action: null,
+      last_transition_unix: null,
     },
     cli_config: {
       has_explicit_admin_token: false,
@@ -678,6 +688,14 @@ export async function startMockAdminServer() {
         }
         state.settings.wifi_send_timeout_secs = w;
         state.cli_config.wifi_send_timeout_secs = w;
+      }
+      if ('power_policy' in body && body.power_policy && typeof body.power_policy === 'object') {
+        const pp = body.power_policy;
+        state.settings.power_policy = {
+          enabled: !!pp.enabled,
+          toggle_ipad_wifi: !!pp.toggle_ipad_wifi,
+          toggle_web_sharing: !!pp.toggle_web_sharing,
+        };
       }
       if ('tls_allow_http' in body) {
         state.settings.tls_allow_http = !!body.tls_allow_http;

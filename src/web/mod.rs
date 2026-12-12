@@ -252,6 +252,10 @@ pub(super) struct SystemOpSnapshot {
     pub daemon_installed: bool,
     pub daemon_manager: String,
     pub daemon_label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub macos_tcc_stable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub macos_codesign_summary: Option<String>,
     pub checked_at: Option<u64>,
     pub updated_at: u64,
 }
@@ -259,6 +263,12 @@ pub(super) struct SystemOpSnapshot {
 impl SystemOpSnapshot {
     fn initial() -> Self {
         let env = crate::update::inspect_update_env();
+        let cs = crate::macos_codesign::inspect_codesign_status();
+        let (macos_tcc_stable, macos_codesign_summary) = if cs.supported {
+            (Some(cs.tcc_stable), Some(cs.summary))
+        } else {
+            (None, None)
+        };
         Self {
             op_state: "idle".to_string(),
             message: String::new(),
@@ -275,6 +285,8 @@ impl SystemOpSnapshot {
             daemon_installed: env.daemon_installed,
             daemon_manager: env.daemon_manager.to_string(),
             daemon_label: env.daemon_label.to_string(),
+            macos_tcc_stable,
+            macos_codesign_summary,
             checked_at: None,
             updated_at: unix_now_secs(),
         }

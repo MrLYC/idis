@@ -90,6 +90,32 @@ jobs:
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
         run: cargo build --release --locked --target ${{ matrix.target }}
 
+      - name: Sign macOS binary with Apple Developer ID (optional)
+        if: ${{ runner.os == 'macOS' && secrets.APPLE_DEVELOPER_ID_CERT_P12 != '' && secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD != '' }}
+        shell: bash
+        env:
+          CERT_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
+        run: |
+          set -euo pipefail
+          KC_PATH="$RUNNER_TEMP/idis-release-signing.keychain-db"
+          KC_PASS="$(openssl rand -hex 24)"
+          P12_PATH="$RUNNER_TEMP/dev-id.p12"
+          trap 'security delete-keychain "$KC_PATH" >/dev/null 2>&1 || true; rm -f "$P12_PATH"' EXIT
+          echo "$CERT_P12_BASE64" | base64 --decode > "$P12_PATH"
+          security create-keychain -p "$KC_PASS" "$KC_PATH"
+          security set-keychain-settings "$KC_PATH"
+          security unlock-keychain -p "$KC_PASS" "$KC_PATH"
+          security import "$P12_PATH" -k "$KC_PATH" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KC_PASS" "$KC_PATH"
+          ID="${SIGN_IDENTITY:-$(security find-identity -v -p codesigning "$KC_PATH" | awk -F'"' '/Developer ID Application/{print $2; exit}')}"
+          test -n "$ID"
+          codesign --force --sign "$ID" --keychain "$KC_PATH" \
+            --identifier "io.idisplay.idis" --options runtime --timestamp \
+            "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          codesign --verify --strict "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+
       - name: Package artifact (tar.gz)
         if: ${{ matrix.archive == 'tar.gz' }}
         shell: bash

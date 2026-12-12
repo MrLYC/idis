@@ -306,6 +306,20 @@ export function SystemLifecyclePanel({ state, onRefresh }: SystemLifecyclePanelP
                 : '未注册后台服务'}
             </span>
           )}
+          {sysStatus && typeof sysStatus.macos_tcc_stable === 'boolean' && (
+            <span
+              class={`badge ${sysStatus.macos_tcc_stable ? 'ok' : 'warn'}`}
+              title={
+                sysStatus.macos_tcc_stable
+                  ? '已通过稳定应用包 (idis.app) + 持久签名运行，升级后自动保留录屏/辅助功能权限'
+                  : '在终端运行 `idis daemon codesign-setup` 即可开启升级免重授权限'
+              }
+            >
+              {sysStatus.macos_tcc_stable
+                ? '升级免重授权'
+                : '临时签名 · 升级需重授权'}
+            </span>
+          )}
           {updateAvail && (
             <span class="badge warn">发现新版本 v{sysStatus?.latest_version}</span>
           )}

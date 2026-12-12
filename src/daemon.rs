@@ -39,6 +39,31 @@ pub enum DaemonAction {
     Reload(DaemonTargetArgs),
     /// Migrate an existing registered service to the current binary (strip deprecated flags, refresh env & restart)
     Migrate(DaemonMigrateArgs),
+    /// (macOS) One-time setup of a persistent Code Signing identity + stable `idis.app` wrapper so TCC permissions survive upgrades
+    #[command(name = "codesign-setup")]
+    CodesignSetup(DaemonCodesignSetupArgs),
+    /// (macOS) Inspect whether the current binary / `idis.app` uses a TCC-stable persistent code signature
+    #[command(name = "codesign-status")]
+    CodesignStatus,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct DaemonCodesignSetupArgs {
+    /// Optional existing macOS Keychain signing identity (e.g. "Developer ID Application: ..."); omit to auto-generate a local 10-year self-signed Code Signing cert
+    #[arg(long)]
+    pub identity: Option<String>,
+    /// Recreate the local self-signed signing certificate and keychain even if one already exists
+    #[arg(long)]
+    pub force: bool,
+    /// Trust the generated local certificate in System.keychain via `sudo security add-trusted-cert` (useful over headless SSH)
+    #[arg(long)]
+    pub sudo_trust: bool,
+    /// Skip migrating an existing LaunchAgent plist to `idis.app`
+    #[arg(long)]
+    pub no_migrate: bool,
+    /// LaunchAgent label to migrate if already registered (default: com.idis.agent)
+    #[arg(long)]
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -534,6 +559,8 @@ pub fn run_daemon_command(daemon_args: DaemonArgs) -> Result<()> {
         DaemonAction::Status(target) => run_status(target),
         DaemonAction::Reload(target) => run_reload(target),
         DaemonAction::Migrate(args) => run_migrate(args),
+        DaemonAction::CodesignSetup(args) => run_codesign_setup(args),
+        DaemonAction::CodesignStatus => run_codesign_status(),
     }
 }
 
@@ -1248,6 +1275,27 @@ fn run_install(args: DaemonInstallArgs) -> Result<()> {
         let label = validate_label(args.label.as_deref().unwrap_or(DEFAULT_MACOS_LABEL))?;
         let plist_path = macos_plist_path(&label)?;
         let log_dir = macos_log_dir();
+        let effective_exe = if !args.dry_run {
+            match crate::macos_codesign::ensure_macos_stable_bundle_if_configured(
+                &exe,
+                env!("CARGO_PKG_VERSION"),
+            )? {
+                Some(bundle_exe) => {
+                    println!(
+                        "已同步并复用持久签名应用包（升级免重授录屏/辅助功能权限）: {}",
+                        bundle_exe.display()
+                    );
+                    bundle_exe
+                }
+                None => exe.clone(),
+            }
+        } else if crate::macos_codesign::is_persistent_codesign_configured() {
+            crate::macos_codesign::default_app_bundle_dir()
+                .map(|b| b.join("Contents").join("MacOS").join("idis"))
+                .unwrap_or_else(|_| exe.clone())
+        } else {
+            exe.clone()
+        };
         let resolved_bind = if keep_alive {
             None
         } else {
@@ -1265,7 +1313,7 @@ fn run_install(args: DaemonInstallArgs) -> Result<()> {
         };
         let xml = render_macos_plist_with_bind(
             &label,
-            &exe,
+            &effective_exe,
             &effective_args,
             keep_alive,
             &log_dir,
@@ -1300,8 +1348,13 @@ fn run_install(args: DaemonInstallArgs) -> Result<()> {
             } else {
                 "按需拉起 (Socket Activation)"
             },
-            exe.display(),
+            effective_exe.display(),
         );
+        if !crate::macos_codesign::is_persistent_codesign_configured() {
+            println!(
+                "提示: 如需后续升级免重授 macOS 录屏/辅助功能权限，可运行一次性配置: `idis daemon codesign-setup`"
+            );
+        }
         Ok(())
     }
 
@@ -2083,9 +2136,30 @@ fn run_migrate(args: DaemonMigrateArgs) -> Result<()> {
                 plist_path.display()
             );
         }
+        let target_exe = if !args.dry_run {
+            match crate::macos_codesign::ensure_macos_stable_bundle_if_configured(
+                &new_exe,
+                env!("CARGO_PKG_VERSION"),
+            )? {
+                Some(bundle_exe) => {
+                    println!(
+                        "已同步新版本至持久签名应用包并完成无感重签: {}",
+                        bundle_exe.display()
+                    );
+                    bundle_exe
+                }
+                None => new_exe.clone(),
+            }
+        } else if crate::macos_codesign::is_persistent_codesign_configured() {
+            crate::macos_codesign::default_app_bundle_dir()
+                .map(|b| b.join("Contents").join("MacOS").join("idis"))
+                .unwrap_or_else(|_| new_exe.clone())
+        } else {
+            new_exe.clone()
+        };
         let raw = std::fs::read(&plist_path)
             .with_context(|| format!("读取 {} 失败", plist_path.display()))?;
-        let (migrated_xml, summary) = migrate_macos_plist_bytes(&raw, &new_exe)?;
+        let (migrated_xml, summary) = migrate_macos_plist_bytes(&raw, &target_exe)?;
         print_migration_summary(&summary, args.dry_run);
         if args.dry_run {
             println!("# Migrated plist ({}):\n{migrated_xml}", plist_path.display());
@@ -2236,6 +2310,107 @@ fn run_migrate(args: DaemonMigrateArgs) -> Result<()> {
         let _ = (args, new_exe);
         anyhow::bail!("当前操作系统暂不支持 `idis daemon migrate`")
     }
+}
+
+fn run_codesign_setup(args: DaemonCodesignSetupArgs) -> Result<()> {
+    let exe = current_exe_resolved()?;
+    let res = crate::macos_codesign::setup_macos_codesign(
+        &exe,
+        args.identity.as_deref(),
+        args.force,
+        args.sudo_trust,
+    )?;
+
+    println!("macOS 升级免重授权限（持久签名）配置完成：");
+    println!("  应用包路径: {}", res.bundle_dir.display());
+    println!("  应用包程序: {}", res.bundle_exe.display());
+    println!("  签名身份  : {}", res.identity);
+    if res.created_new_cert {
+        println!("  证书状态  : 已新建 10 年期本地代码签名证书并配置无弹窗签名钥匙串");
+    }
+    if let Some(ref cert) = res.cert_path {
+        println!(
+            "  公钥证书  : {} ({})",
+            cert.display(),
+            if res.cert_trusted {
+                "已受系统代码签名信任"
+            } else {
+                "待手动信任（见下方提示）"
+            }
+        );
+    }
+    if let Some(ref dr) = res.designated_requirement {
+        println!(
+            "  签名锚点  : {} ({})",
+            dr,
+            if res.tcc_stable {
+                "TCC 跨版本稳定（无 cdhash）"
+            } else {
+                "警告：仍含易变哈希，请检查证书"
+            }
+        );
+    }
+    if let Some(ref hint) = res.trust_hint {
+        println!("\n[需要一次性信任本地代码签名证书]");
+        println!("  当前环境未能自动弹出信任确认框（如 SSH 会话），请执行以下命令一次性信任：");
+        println!("  {hint}");
+    }
+
+    if !args.no_migrate && is_daemon_installed(args.label.as_deref()) {
+        println!("\n检测到已注册的 LaunchAgent，正在自动迁移至持久签名应用包并重启...");
+        run_migrate(DaemonMigrateArgs {
+            label: args.label,
+            dry_run: false,
+        })?;
+    }
+
+    println!("\n[最后一步（仅需操作这一次）]");
+    println!("  请打开「系统设置 → 隐私与安全性」：");
+    println!("  1) 在「屏幕录制」中勾选 `idis`（或点击 `+` 选择 {}）", res.bundle_dir.display());
+    println!("  2) 在「辅助功能」中勾选 `idis`（如需网页/iPad 控屏）");
+    println!("  此后无论是通过网页管理端一键升级，还是运行 `idis update --migrate --reload-daemon`，");
+    println!("  都会自动复用同一签名身份与 Bundle ID，不再要求重新授权。");
+    Ok(())
+}
+
+fn run_codesign_status() -> Result<()> {
+    let st = crate::macos_codesign::inspect_codesign_status();
+    if !st.supported {
+        println!("当前平台（{}）无需 macOS TCC 代码签名配置。", std::env::consts::OS);
+        return Ok(());
+    }
+    println!("macOS 升级免重授权限状态：");
+    println!("  状态摘要  : {}", st.summary);
+    println!("  持久签名  : {}", if st.configured { "已配置" } else { "未配置" });
+    println!(
+        "  运行载体  : {}",
+        if st.running_in_bundle {
+            "稳定应用包 (idis.app)"
+        } else {
+            "裸命令行可执行文件"
+        }
+    );
+    println!(
+        "  TCC 稳定性: {}",
+        if st.tcc_stable {
+            "稳定（升级后无需重新授权）"
+        } else {
+            "不稳定（升级后可能需重授录屏/辅助功能权限）"
+        }
+    );
+    if let Some(ref id) = st.identity {
+        println!("  签名身份  : {id}");
+    }
+    if let Some(ref bp) = st.bundle_path {
+        println!("  应用包目录: {bp}");
+    }
+    if let Some(ref dr) = st.designated_requirement {
+        println!("  签名锚点  : {dr}");
+    }
+    if !st.tcc_stable {
+        println!("\n提示: 运行 `idis daemon codesign-setup` 即可一键开启升级免重授权。");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

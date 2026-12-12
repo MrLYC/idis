@@ -145,7 +145,7 @@ pub const GRAPH_NODES: &[NodeSpec] = &[
         layer: 0,
         topo_rank: 1,
         source_files: &["src/platform/macos.rs", "macos/bridge.m", "src/session/data_channel.rs"],
-        default_hint: "检查系统「屏幕录制」与「辅助功能」授权并在授权后重启或重检。",
+        default_hint: "检查系统「屏幕录制」与「辅助功能」授权并在授权后重启或重检；macOS 可运行 `idis daemon codesign-setup` 启用持久签名以实现升级免重授权。",
     },
     NodeSpec {
         id: "config_lifecycle",

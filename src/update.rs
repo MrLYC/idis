@@ -643,9 +643,19 @@ pub fn find_mise_tool_in_ls_json(json_str: &str, exe_path: &Path) -> Option<Stri
     None
 }
 
+/// Resolve the effective source executable path used for `mise` detection:
+/// when running inside the macOS persistent `.app` wrapper (`idis.app/Contents/MacOS/idis`),
+/// follows the sibling `bundle-source.txt` breadcrumb back to the upstream `mise` binary.
+pub fn resolve_effective_source_exe(exe_path: &Path) -> PathBuf {
+    crate::macos_codesign::read_bundle_source_binary(exe_path)
+        .unwrap_or_else(|| exe_path.to_path_buf())
+}
+
 /// Detect whether the currently running `idis` binary is managed by `mise`.
 pub fn detect_mise_management(exe_path: &Path) -> Option<MiseManagedInfo> {
-    let path_hint = infer_mise_tool_from_path(exe_path);
+    let effective_exe = resolve_effective_source_exe(exe_path);
+    let path_hint = infer_mise_tool_from_path(&effective_exe)
+        .or_else(|| infer_mise_tool_from_path(exe_path));
     let mise_bin = find_mise_cli()?;
 
     // Query `mise ls --json` to retrieve the exact tool spec (`github:MrLYC/idis`, `ubi:...`, etc.).
@@ -656,14 +666,15 @@ pub fn detect_mise_management(exe_path: &Path) -> Option<MiseManagedInfo> {
         .filter(|o| o.status.success())
         .and_then(|o| {
             let txt = String::from_utf8_lossy(&o.stdout);
-            find_mise_tool_in_ls_json(&txt, exe_path)
+            find_mise_tool_in_ls_json(&txt, &effective_exe)
+                .or_else(|| find_mise_tool_in_ls_json(&txt, exe_path))
         });
 
     if let Some(hint) = path_hint {
         return Some(MiseManagedInfo {
             mise_bin,
             tool_spec: ls_tool.unwrap_or(hint),
-            reason: format!("当前二进制位于 mise 目录 ({})", exe_path.display()),
+            reason: format!("当前二进制位于 mise 目录 ({})", effective_exe.display()),
         });
     }
 
@@ -674,9 +685,9 @@ pub fn detect_mise_management(exe_path: &Path) -> Option<MiseManagedInfo> {
             if !which_str.is_empty() {
                 let which_path = PathBuf::from(&which_str);
                 let canon_which = which_path.canonicalize().unwrap_or(which_path);
-                let canon_exe = exe_path
+                let canon_exe = effective_exe
                     .canonicalize()
-                    .unwrap_or_else(|_| exe_path.to_path_buf());
+                    .unwrap_or_else(|_| effective_exe.clone());
                 if canon_which == canon_exe {
                     return Some(MiseManagedInfo {
                         mise_bin,
@@ -1213,6 +1224,13 @@ fn perform_self_update_structured_with_options<F: FnMut(&str)>(
                 );
             }
             let changed = force || probed_ver != current_ver || next_exe != exe_canon;
+            if changed && crate::macos_codesign::is_persistent_codesign_configured() {
+                on_stage("正在同步新版本至持久签名应用包并无感重签（保留 macOS 权限）...");
+                crate::macos_codesign::ensure_macos_stable_bundle_if_configured(
+                    &next_exe,
+                    &probed_ver,
+                )?;
+            }
             let msg = if changed {
                 format!("已通过 mise 更新：v{current_ver} -> v{probed_ver}")
             } else {
@@ -1354,6 +1372,16 @@ fn perform_self_update_structured_with_options<F: FnMut(&str)>(
     })();
     let _ = std::fs::remove_dir_all(&tmp_dir);
     result?;
+
+    if crate::macos_codesign::is_persistent_codesign_configured() {
+        on_stage("正在复用持久签名身份重签应用包（保留 macOS 权限）...");
+        if !crate::macos_codesign::resign_current_bundle_in_place(&target_ver)? {
+            let _ = crate::macos_codesign::ensure_macos_stable_bundle_if_configured(
+                &exe_canon,
+                &target_ver,
+            )?;
+        }
+    }
 
     Ok(UpdateApplyResult {
         updated: true,
@@ -1632,5 +1660,34 @@ fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *idis-windows-x
 
         assert_eq!(entries[1].version, "0.6.3");
         assert_eq!(entries[1].notes, "Old release");
+    }
+
+    #[test]
+    fn resolve_effective_source_exe_follows_macos_app_bundle_breadcrumb_for_mise() {
+        let tmp = crate::util::create_private_temp_dir("idis-upd-bundle").unwrap();
+        let mise_bin = tmp
+            .join("mise")
+            .join("installs")
+            .join("github-mr-lyc-idis")
+            .join("0.6.4")
+            .join("idis");
+        std::fs::create_dir_all(mise_bin.parent().unwrap()).unwrap();
+        std::fs::write(&mise_bin, b"bin").unwrap();
+
+        let bundle_dir = tmp.join("app_support").join("idis.app");
+        let bundle_exe = crate::macos_codesign::sync_app_bundle_files(
+            &bundle_dir,
+            &mise_bin,
+            "0.6.4",
+            crate::macos_codesign::MACOS_BUNDLE_ID,
+        )
+        .unwrap();
+
+        let effective = resolve_effective_source_exe(&bundle_exe);
+        assert_eq!(
+            infer_mise_tool_from_path(&effective).as_deref(),
+            Some("github:MrLYC/idis")
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

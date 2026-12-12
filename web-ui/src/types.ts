@@ -584,6 +584,8 @@ export interface SystemOpStatus {
   daemon_installed: boolean;
   daemon_manager: string;
   daemon_label: string;
+  macos_tcc_stable?: boolean | null;
+  macos_codesign_summary?: string | null;
   checked_at?: number | null;
   updated_at?: number;
 }

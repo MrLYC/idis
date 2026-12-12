@@ -1775,6 +1775,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(miri))] // Static 90k-LOC filesystem scanner; zero unsafe code, always verified by native CI
     fn all_catalog_events_are_emitted_in_codebase() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut rust_corpus = String::new();

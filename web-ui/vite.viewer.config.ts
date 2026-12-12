@@ -61,6 +61,7 @@ const VIEWER_WINDOW_EXPORTS = [
   'resetFsHudPosition',
   'setFsHudPositionPx',
   'setMobileKeyboardCustomTop',
+  'syncFsHudCustomPosition',
   'syncViewerVisibilityState',
   'tryRecoverMediaSource',
 ];

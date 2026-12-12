@@ -1000,6 +1000,9 @@ mod tests {
             out
         }
 
+        let fast_ms: u128 = if cfg!(miri) { 10_000 } else { 200 };
+        let slow_secs: u64 = if cfg!(miri) { 30 } else { 2 };
+
         // 1) Self-cycle: obj[1] = [Uid(1)]
         let self_cycle = encode_raw_archive(
             vec![Value::String("$null".into()), Value::Array(vec![Value::Uid(Uid::new(1))])],
@@ -1007,7 +1010,7 @@ mod tests {
         );
         let t0 = Instant::now();
         assert!(unarchive(&self_cycle).is_err(), "self-cycle must error");
-        assert!(t0.elapsed().as_millis() < 200);
+        assert!(t0.elapsed().as_millis() < fast_ms);
 
         // 2) Branching 2-node cycle: obj[1] = [Uid(1), Uid(1)] (previously 2^32 blowup!)
         let branch_cycle = encode_raw_archive(
@@ -1019,7 +1022,7 @@ mod tests {
         );
         let t1 = Instant::now();
         assert!(unarchive(&branch_cycle).is_err(), "branching cycle must error");
-        assert!(t1.elapsed().as_millis() < 200);
+        assert!(t1.elapsed().as_millis() < fast_ms);
 
         // 3) 25-level diamond DAG (2^25 = 33M nodes if unbudgeted, <500B on wire!)
         let mut dag = vec![Value::String("$null".into())];
@@ -1033,7 +1036,7 @@ mod tests {
         let diamond_dag = encode_raw_archive(dag, 1);
         let t2 = Instant::now();
         assert!(unarchive(&diamond_dag).is_err(), "diamond DAG must trip node budget");
-        assert!(t2.elapsed().as_millis() < 200);
+        assert!(t2.elapsed().as_millis() < fast_ms);
 
         // 4) Out-of-bounds UID
         let oob = encode_raw_archive(vec![Value::String("$null".into())], 99);
@@ -1055,7 +1058,7 @@ mod tests {
             unarchive(&leaf_amp).is_err(),
             "large-leaf UID amplification must trip decoded byte budget"
         );
-        assert!(t3.elapsed().as_millis() < 200);
+        assert!(t3.elapsed().as_millis() < fast_ms);
 
         // 6) P1-A3: Oversized $classes array (>64 entries) must fail fast
         let mut cls_dict = Dictionary::new();
@@ -1112,7 +1115,7 @@ mod tests {
             unarchive(&raw_dag).is_err(),
             "P0-A1: raw bplist00 28-level diamond DAG must fail fast before plist::Value::from_reader"
         );
-        assert!(t4.elapsed() < std::time::Duration::from_secs(2));
+        assert!(t4.elapsed() < std::time::Duration::from_secs(slow_secs));
 
         // 8) P0-A1: Raw bplist00 2-level leaf amplification (1000 x 1000 x 40 KiB = 40 GiB!)
         let mut arr1000 = vec![0xAF, 0x11, 0x03, 0xE8]; // Array of 1000 items (2-byte length 0x03E8)
@@ -1131,7 +1134,7 @@ mod tests {
             unarchive(&raw_amp).is_err(),
             "P0-A1: raw bplist00 2-level leaf amplification bomb must fail fast"
         );
-        assert!(t5.elapsed() < std::time::Duration::from_secs(2));
+        assert!(t5.elapsed() < std::time::Duration::from_secs(slow_secs));
 
         // 9) P0-A1: Deep XML plist nesting (200 nested <array> tags) must fail fast
         let mut deep_xml = String::from("<?xml version=\"1.0\"?><plist version=\"1.0\">");
@@ -1158,7 +1161,7 @@ mod tests {
             err_ascii.contains("unsupported plist format"),
             "Iter-6 P0-A1: legacy ASCII array plist must fail in prevalidator, got: {err_ascii}"
         );
-        assert!(t6.elapsed() < std::time::Duration::from_secs(2));
+        assert!(t6.elapsed() < std::time::Duration::from_secs(slow_secs));
         assert!(unarchive(b"{ a = (1, 2, 3); }").is_err());
 
         // 11) Iter-6 P0-A2: XML quoted-attribute `/>` depth bypass (`<array a="/>">`) MUST fail in prevalidator!

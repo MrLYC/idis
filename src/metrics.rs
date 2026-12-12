@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -194,6 +194,98 @@ const DIAG_TUNING_CATEGORIES: [&str; 6] = [
 static DIAG_TUNING_TOTAL: [AtomicU64; 6] = [ZERO_U64; 6];
 static DIAG_TUNING_APPLIED_TOTAL: [AtomicU64; 6] = [ZERO_U64; 6];
 static DIAG_TUNING_UNDONE_TOTAL: [AtomicU64; 6] = [ZERO_U64; 6];
+
+// ==================== Lock-Free USB / usbmuxd Metrics ====================
+static USB_USBMUXD_UP: AtomicBool = AtomicBool::new(false);
+static USB_ATTACHED_DEVICES: AtomicU64 = AtomicU64::new(0);
+static USB_USBMUXD_RECONNECTS_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+const USB_DEVICE_EVENTS: [&str; 2] = ["attached", "detached"];
+static USB_DEVICE_EVENTS_TOTAL: [AtomicU64; 2] = [ZERO_U64; 2];
+
+const USB_CONNECT_OUTCOMES: [&str; 3] = ["ok", "refused", "io_error"];
+static USB_CONNECT_ATTEMPTS_TOTAL: [AtomicU64; 3] = [ZERO_U64; 3];
+
+const USB_DISCONNECT_REASONS: [&str; 5] = [
+    "eof",
+    "read_error",
+    "write_error",
+    "preauth_timeout",
+    "detached",
+];
+static USB_DISCONNECTS_TOTAL: [AtomicU64; 5] = [ZERO_U64; 5];
+
+/// Lock-free snapshot of USB / usbmuxd health and lifecycle counters (used by `/metrics` & self-check).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UsbMetricsSnapshot {
+    pub usbmuxd_up: bool,
+    pub attached_devices: u64,
+    pub usbmuxd_reconnects_total: u64,
+    pub attached_events_total: u64,
+    pub detached_events_total: u64,
+    pub connect_ok_total: u64,
+    pub connect_refused_total: u64,
+    pub connect_io_error_total: u64,
+    pub disconnect_eof_total: u64,
+    pub disconnect_read_error_total: u64,
+    pub disconnect_write_error_total: u64,
+    pub disconnect_preauth_timeout_total: u64,
+    pub disconnect_detached_total: u64,
+}
+
+#[inline]
+pub fn set_usb_usbmuxd_up(up: bool) {
+    USB_USBMUXD_UP.store(up, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn set_usb_attached_devices(count: usize) {
+    USB_ATTACHED_DEVICES.store(count as u64, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn inc_usb_usbmuxd_reconnect() {
+    USB_USBMUXD_RECONNECTS_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn inc_usb_device_event(event: &str) {
+    if let Some(idx) = USB_DEVICE_EVENTS.iter().position(|&e| e == event) {
+        USB_DEVICE_EVENTS_TOTAL[idx].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub fn inc_usb_connect_attempt(outcome: &str) {
+    if let Some(idx) = USB_CONNECT_OUTCOMES.iter().position(|&o| o == outcome) {
+        USB_CONNECT_ATTEMPTS_TOTAL[idx].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub fn inc_usb_disconnect(reason: &str) {
+    if let Some(idx) = USB_DISCONNECT_REASONS.iter().position(|&r| r == reason) {
+        USB_DISCONNECTS_TOTAL[idx].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub fn usb_metrics_snapshot() -> UsbMetricsSnapshot {
+    UsbMetricsSnapshot {
+        usbmuxd_up: USB_USBMUXD_UP.load(Ordering::Relaxed),
+        attached_devices: USB_ATTACHED_DEVICES.load(Ordering::Relaxed),
+        usbmuxd_reconnects_total: USB_USBMUXD_RECONNECTS_TOTAL.load(Ordering::Relaxed),
+        attached_events_total: USB_DEVICE_EVENTS_TOTAL[0].load(Ordering::Relaxed),
+        detached_events_total: USB_DEVICE_EVENTS_TOTAL[1].load(Ordering::Relaxed),
+        connect_ok_total: USB_CONNECT_ATTEMPTS_TOTAL[0].load(Ordering::Relaxed),
+        connect_refused_total: USB_CONNECT_ATTEMPTS_TOTAL[1].load(Ordering::Relaxed),
+        connect_io_error_total: USB_CONNECT_ATTEMPTS_TOTAL[2].load(Ordering::Relaxed),
+        disconnect_eof_total: USB_DISCONNECTS_TOTAL[0].load(Ordering::Relaxed),
+        disconnect_read_error_total: USB_DISCONNECTS_TOTAL[1].load(Ordering::Relaxed),
+        disconnect_write_error_total: USB_DISCONNECTS_TOTAL[2].load(Ordering::Relaxed),
+        disconnect_preauth_timeout_total: USB_DISCONNECTS_TOTAL[3].load(Ordering::Relaxed),
+        disconnect_detached_total: USB_DISCONNECTS_TOTAL[4].load(Ordering::Relaxed),
+    }
+}
 
 /// Hard upper bound on distinct local `listen_ip` label values tracked in auth metrics so
 /// Prometheus cardinality remains strictly bounded even on hosts with many virtual NICs.
@@ -479,6 +571,7 @@ pub fn sample_process_resources() -> ProcessResourceSnapshot {
 #[derive(Debug, Default, Clone)]
 pub struct MetricsRuntimeSnapshot {
     pub uptime_secs: u64,
+    pub usb_enabled: bool,
     pub ipad_sessions_usb: usize,
     pub ipad_sessions_wifi: usize,
     pub web_viewers: usize,
@@ -832,6 +925,91 @@ pub fn render_prometheus(snap: &MetricsRuntimeSnapshot) -> String {
         );
     }
 
+    // 4c. USB / usbmuxd transport health & lifecycle metrics (zero PII, strictly bounded static labels)
+    let usb = usb_metrics_snapshot();
+    let _ = writeln!(
+        out,
+        "# HELP idis_usb_enabled Whether the USB wired iPad watcher is enabled (1=enabled, 0=--no-usb)."
+    );
+    let _ = writeln!(out, "# TYPE idis_usb_enabled gauge");
+    let _ = writeln!(out, "idis_usb_enabled {}", u8::from(snap.usb_enabled));
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_usb_usbmuxd_up Whether the local usbmuxd listen stream is connected (1=up, 0=down)."
+    );
+    let _ = writeln!(out, "# TYPE idis_usb_usbmuxd_up gauge");
+    let _ = writeln!(
+        out,
+        "idis_usb_usbmuxd_up {}",
+        u8::from(snap.usb_enabled && usb.usbmuxd_up)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_usb_attached_devices Number of Apple USB devices currently attached via usbmuxd."
+    );
+    let _ = writeln!(out, "# TYPE idis_usb_attached_devices gauge");
+    let _ = writeln!(
+        out,
+        "idis_usb_attached_devices {}",
+        if snap.usb_enabled {
+            usb.attached_devices
+        } else {
+            0
+        }
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_usb_usbmuxd_reconnects_total Process-lifetime usbmuxd listen-loop reconnect retries."
+    );
+    let _ = writeln!(out, "# TYPE idis_usb_usbmuxd_reconnects_total counter");
+    let _ = writeln!(
+        out,
+        "idis_usb_usbmuxd_reconnects_total {}",
+        usb.usbmuxd_reconnects_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_usb_device_events_total Process-lifetime USB device attach/detach events."
+    );
+    let _ = writeln!(out, "# TYPE idis_usb_device_events_total counter");
+    for (idx, event) in USB_DEVICE_EVENTS.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "idis_usb_device_events_total{{event=\"{event}\"}} {}",
+            USB_DEVICE_EVENTS_TOTAL[idx].load(Ordering::Relaxed)
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_usb_connect_attempts_total Process-lifetime USB PeerTalk port 2345 connection attempts by outcome."
+    );
+    let _ = writeln!(out, "# TYPE idis_usb_connect_attempts_total counter");
+    for (idx, outcome) in USB_CONNECT_OUTCOMES.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "idis_usb_connect_attempts_total{{outcome=\"{outcome}\"}} {}",
+            USB_CONNECT_ATTEMPTS_TOTAL[idx].load(Ordering::Relaxed)
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_usb_disconnects_total Process-lifetime USB PeerTalk session disconnects by reason."
+    );
+    let _ = writeln!(out, "# TYPE idis_usb_disconnects_total counter");
+    for (idx, reason) in USB_DISCONNECT_REASONS.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "idis_usb_disconnects_total{{reason=\"{reason}\"}} {}",
+            USB_DISCONNECTS_TOTAL[idx].load(Ordering::Relaxed)
+        );
+    }
+
     // 5. Lock-free Histograms (tail latency, frame interval jank, frame size & RunLoop responsiveness)
     let _ = writeln!(
         out,
@@ -1041,5 +1219,59 @@ mod tests {
         let before_mse = BROWSER_FAULTS_TOTAL[0].load(Ordering::Relaxed);
         inc_browser_fault("sourcebuffer_error");
         assert_eq!(BROWSER_FAULTS_TOTAL[0].load(Ordering::Relaxed), before_mse + 1);
+    }
+
+    #[test]
+    fn usb_metrics_track_gauges_counters_and_reject_untrusted_labels() {
+        set_usb_usbmuxd_up(true);
+        set_usb_attached_devices(2);
+        inc_usb_usbmuxd_reconnect();
+        inc_usb_device_event("attached");
+        inc_usb_device_event("detached");
+        inc_usb_device_event("untrusted_usb_event");
+        inc_usb_connect_attempt("ok");
+        inc_usb_connect_attempt("refused");
+        inc_usb_connect_attempt("io_error");
+        inc_usb_connect_attempt("untrusted_outcome");
+        inc_usb_disconnect("eof");
+        inc_usb_disconnect("read_error");
+        inc_usb_disconnect("write_error");
+        inc_usb_disconnect("preauth_timeout");
+        inc_usb_disconnect("detached");
+        inc_usb_disconnect("untrusted_reason");
+
+        let snap = MetricsRuntimeSnapshot {
+            usb_enabled: true,
+            ..Default::default()
+        };
+        let body = render_prometheus(&snap);
+        assert!(body.contains("idis_usb_enabled 1\n"));
+        assert!(body.contains("idis_usb_usbmuxd_up 1\n"));
+        assert!(body.contains("idis_usb_attached_devices 2\n"));
+        assert!(body.contains("# TYPE idis_usb_usbmuxd_reconnects_total counter\n"));
+        assert!(body.contains("idis_usb_device_events_total{event=\"attached\"} "));
+        assert!(body.contains("idis_usb_device_events_total{event=\"detached\"} "));
+        assert!(body.contains("idis_usb_connect_attempts_total{outcome=\"ok\"} "));
+        assert!(body.contains("idis_usb_connect_attempts_total{outcome=\"refused\"} "));
+        assert!(body.contains("idis_usb_connect_attempts_total{outcome=\"io_error\"} "));
+        assert!(body.contains("idis_usb_disconnects_total{reason=\"read_error\"} "));
+        assert!(body.contains("idis_usb_disconnects_total{reason=\"write_error\"} "));
+        assert!(body.contains("idis_usb_disconnects_total{reason=\"preauth_timeout\"} "));
+        assert!(!body.contains("untrusted_usb_event"));
+        assert!(!body.contains("untrusted_outcome"));
+        assert!(!body.contains("untrusted_reason"));
+
+        // When USB is disabled (--no-usb), live gauges report 0 cleanly
+        let disabled_body = render_prometheus(&MetricsRuntimeSnapshot {
+            usb_enabled: false,
+            ..Default::default()
+        });
+        assert!(disabled_body.contains("idis_usb_enabled 0\n"));
+        assert!(disabled_body.contains("idis_usb_usbmuxd_up 0\n"));
+        assert!(disabled_body.contains("idis_usb_attached_devices 0\n"));
+
+        // Reset gauges so parallel unit tests don't see stale test state
+        set_usb_usbmuxd_up(false);
+        set_usb_attached_devices(0);
     }
 }

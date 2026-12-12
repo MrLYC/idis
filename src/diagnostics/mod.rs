@@ -328,6 +328,101 @@ pub fn analyze_at_with_client_events(
             },
         );
     }
+    if rt.usb_enabled
+        && !rt.usb_usbmuxd_up
+        && (rt.usb_usbmuxd_reconnects > 0
+            || (rt.uptime_secs >= 5 && symptom == DiagnosticSymptom::CannotConnect))
+    {
+        let os_hint = match rt.os.as_str() {
+            "windows" => "Windows 请安装并启动 Apple Mobile Device Service（Apple Devices / iTunes），确保 127.0.0.1:27015 监听正常。",
+            "linux" => "Linux 请确认 `usbmuxd` 服务已安装并运行（`sudo systemctl status usbmuxd`）。",
+            _ => "macOS 请确认系统 `usbmuxd` 服务正常并尝试重新插拔 USB 数据线。",
+        };
+        push_evidence(
+            &mut evidence_map,
+            "usb_transport",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Warn,
+                event_id: None,
+                summary: "USB 有线监听服务（usbmuxd）当前离线".into(),
+                detail: format!(
+                    "已启用 USB 模式但未能连接到 usbmuxd（累计重连尝试 {} 次）。",
+                    rt.usb_usbmuxd_reconnects
+                ),
+                remediation: os_hint.into(),
+                source_hint: "src/transport/usbmux.rs".into(),
+                count: rt.usb_usbmuxd_reconnects.max(1) as usize,
+            },
+        );
+    }
+    if rt.usb_enabled
+        && rt.usb_usbmuxd_up
+        && rt.usb_attached_devices > 0
+        && rt.active_usb_sessions == 0
+        && rt.usb_connect_refused >= 3
+    {
+        let sev = if symptom == DiagnosticSymptom::CannotConnect {
+            Severity::Warn
+        } else {
+            Severity::Info
+        };
+        push_evidence(
+            &mut evidence_map,
+            "usb_transport",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: sev,
+                event_id: None,
+                summary: format!(
+                    "已检测到 {} 台 USB 设备接入，但 iPad 客户端尚未就绪（端口 2345 拒连 {} 次）",
+                    rt.usb_attached_devices, rt.usb_connect_refused
+                ),
+                detail: "物理数据线与 usbmuxd 均正常，但 iPad 端未监听 PeerTalk 2345 端口。".into(),
+                remediation: "请解锁 iPad、点按「信任此电脑」并打开 iPad 投屏客户端 App。".into(),
+                source_hint: "src/transport/usbmux.rs".into(),
+                count: rt.usb_connect_refused as usize,
+            },
+        );
+    }
+    if rt.usb_enabled && rt.usb_detach_events >= 3 {
+        push_evidence(
+            &mut evidence_map,
+            "usb_transport",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Warn,
+                event_id: None,
+                summary: format!(
+                    "USB 物理链路频繁闪断（累计拔出/断开 {} 次）",
+                    rt.usb_detach_events
+                ),
+                detail: "短时间内检测到多次 USB 设备 Detached，通常由数据线老化、转接头接触不良或扩展坞供电不足引起。".into(),
+                remediation: "更换支持高速数据传输的 USB-C/Lightning 线缆，并尽量直连电脑主板接口。".into(),
+                source_hint: "src/transport/usbmux.rs".into(),
+                count: rt.usb_detach_events as usize,
+            },
+        );
+    }
+    if rt.usb_enabled && (rt.usb_connect_io_errors >= 3 || rt.usb_disconnect_errors >= 2) {
+        push_evidence(
+            &mut evidence_map,
+            "usb_transport",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Warn,
+                event_id: None,
+                summary: format!(
+                    "USB 通道出现多次读写或建连错误（建连 IO 错 {} 次，异常断开 {} 次）",
+                    rt.usb_connect_io_errors, rt.usb_disconnect_errors
+                ),
+                detail: "PeerTalk 数据流在传输或握手期间发生读写超时/重置，可能导致画面卡顿或掉线。".into(),
+                remediation: "检查 USB 线缆与主机接口稳定性，必要时重插数据线或重启 usbmuxd。".into(),
+                source_hint: "src/transport/usbmux.rs".into(),
+                count: (rt.usb_connect_io_errors + rt.usb_disconnect_errors) as usize,
+            },
+        );
+    }
     if !rt.low_power && rt.view_token_enabled && rt.max_web_viewers > 0 && !rt.viewer_listener_active {
         push_evidence(
             &mut evidence_map,

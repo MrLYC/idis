@@ -513,6 +513,13 @@ async function main() {
       );
       const authTableText = await page.locator('#metricsAuthTable').innerText();
       assert.ok(authTableText.includes('127.0.0.1'), `metrics auth table must render listen_ip series, got:\n${authTableText}`);
+      const usbPanelText = await page.locator('#metricsUsbPanel').innerText();
+      assert.ok(
+        usbPanelText.includes('usbmuxd 在线') && usbPanelText.includes('1 / 2 / 1'),
+        `metrics USB panel must render usbmuxd health and attach/detach counts, got:\n${usbPanelText}`
+      );
+      const usbBadgeText = await page.locator('#metricsUsbStatusBadge').innerText();
+      assert.ok(usbBadgeText.includes('USB：在线'), `USB status badge mismatch: ${usbBadgeText}`);
       // Wait briefly and refresh metrics to verify real-time delta FPS calculation
       await page.waitForTimeout(300);
       await page.locator('#btnRefreshMetrics').click();

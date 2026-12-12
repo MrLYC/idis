@@ -314,8 +314,17 @@ impl FrameWriter for PeerTalkWriter {
     }
 }
 
-fn connect_usbmux_device_port(addr: &str, device_id: i64, port: u16) -> Result<UsbmuxStream> {
-    let mut stream = UsbmuxStream::connect(addr)?;
+enum UsbmuxConnectErr {
+    Refused,
+    Io,
+}
+
+fn connect_usbmux_device_port(
+    addr: &str,
+    device_id: i64,
+    port: u16,
+) -> std::result::Result<UsbmuxStream, UsbmuxConnectErr> {
+    let mut stream = UsbmuxStream::connect(addr).map_err(|_| UsbmuxConnectErr::Io)?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     let mut req = Dictionary::new();
@@ -337,15 +346,16 @@ fn connect_usbmux_device_port(addr: &str, device_id: i64, port: u16) -> Result<U
     );
     req.insert("kLibUSBMuxVersion".to_string(), Value::Integer(3i64.into()));
 
-    write_usbmux_plist(&mut stream, 1, &req)?;
-    let (_, resp) = read_usbmux_plist(&mut stream)?
-        .ok_or_else(|| anyhow!("EOF waiting for usbmuxd Connect response"))?;
+    write_usbmux_plist(&mut stream, 1, &req).map_err(|_| UsbmuxConnectErr::Io)?;
+    let (_, resp) = read_usbmux_plist(&mut stream)
+        .map_err(|_| UsbmuxConnectErr::Io)?
+        .ok_or(UsbmuxConnectErr::Io)?;
     let number = resp
         .get("Number")
         .and_then(|v| v.as_signed_integer())
         .unwrap_or(-1);
     if number != 0 {
-        bail!("usbmuxd Connect to device {device_id} port {port} refused (Number={number})");
+        return Err(UsbmuxConnectErr::Refused);
     }
     let _ = stream.set_read_timeout(None);
     Ok(stream)
@@ -442,6 +452,7 @@ fn serve_peertalk_stream_with_guard(
         } else {
             let rem = preauth_deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
+                crate::metrics::inc_usb_disconnect("preauth_timeout");
                 crate::log_events::emit(crate::log_events::LogEvent::UsbPreAuthDeadlineExceeded {
                     session: crate::log_events::Sensitive(session_key.as_str()),
                 });
@@ -546,11 +557,32 @@ fn serve_peertalk_stream_with_guard(
                 }
             },
             Ok(None) => {
+                let detached = still_active.is_some_and(|(m, dev_id, expected_gen)| {
+                    m.lock().unwrap().get(&dev_id) != Some(&expected_gen)
+                });
+                crate::metrics::inc_usb_disconnect(if detached { "detached" } else { "eof" });
                 info!("[{session_key}] USB PeerTalk connection closed (EOF)");
                 break;
             }
             Err(e) => {
-                debug!("[{session_key}] USB PeerTalk read ended: {e:#}");
+                let detached = still_active.is_some_and(|(m, dev_id, expected_gen)| {
+                    m.lock().unwrap().get(&dev_id) != Some(&expected_gen)
+                });
+                if detached {
+                    crate::metrics::inc_usb_disconnect("detached");
+                    debug!("[{session_key}] USB PeerTalk read ended after detach: {e:#}");
+                } else {
+                    crate::metrics::inc_usb_disconnect("read_error");
+                    if is_authed && registry.has_session_id(&session_key, session_id) {
+                        let err_msg = format!("{e:#}");
+                        crate::log_events::emit(crate::log_events::LogEvent::UsbPeerTalkReadError {
+                            session: crate::log_events::Sensitive(session_key.as_str()),
+                            err: crate::log_events::Scrubbed(&err_msg),
+                        });
+                    } else {
+                        debug!("[{session_key}] USB PeerTalk read ended: {e:#}");
+                    }
+                }
                 break;
             }
         }
@@ -620,6 +652,7 @@ pub fn start_usbmux_watcher(
                         && !local_stop_t.load(Ordering::SeqCst)
                         && !wake_t.is_woken()
                     {
+                        crate::metrics::inc_usb_usbmuxd_reconnect();
                         debug!("usbmuxd listen stream closed (EOF); retrying in 2s");
                         sleep_interruptible(&stop_t, &wake_t, Duration::from_secs(2));
                     }
@@ -630,6 +663,7 @@ pub fn start_usbmux_watcher(
                         && !local_stop_t.load(Ordering::SeqCst)
                         && !wake_t.is_woken()
                     {
+                        crate::metrics::inc_usb_usbmuxd_reconnect();
                         let base_secs = (2u64 << fail_streak.min(3)).min(15);
                         let wait_secs = if registry.is_low_power() {
                             base_secs.clamp(15, 30)
@@ -638,6 +672,13 @@ pub fn start_usbmux_watcher(
                         };
                         if !logged_unavailable && fail_streak >= 2 {
                             logged_unavailable = true;
+                            let err_msg = format!("{e:#}");
+                            crate::log_events::emit(
+                                crate::log_events::LogEvent::UsbUsbmuxdUnavailable {
+                                    addr: crate::log_events::Sensitive(addr.as_str()),
+                                    err: crate::log_events::Scrubbed(&err_msg),
+                                },
+                            );
                             #[cfg(target_os = "windows")]
                             info!(
                                 "usbmuxd ({addr}) unavailable — USB wired iPad mode requires Apple Mobile Device Service (iTunes / Apple Devices); backing off retries to {wait_secs}s"
@@ -690,6 +731,8 @@ fn run_listen_loop(
     write_usbmux_plist(&mut stream, 1, &req)?;
 
     info!("USB watcher listening on {addr} (PeerTalk port {PEERTALK_USB_PORT})");
+    crate::metrics::set_usb_usbmuxd_up(true);
+    crate::metrics::set_usb_attached_devices(0);
 
     // Track `DeviceID -> attach_gen` with a process-wide monotonic counter so neither rapid
     // unplug/replug nor a `run_listen_loop` restart across usbmuxd sleep/wake can reuse a
@@ -706,6 +749,8 @@ fn run_listen_loop(
     }
     impl Drop for ActiveDevicesGuard {
         fn drop(&mut self) {
+            crate::metrics::set_usb_usbmuxd_up(false);
+            crate::metrics::set_usb_attached_devices(0);
             let entries: Vec<(i64, u64)> = self
                 .active
                 .lock()
@@ -765,8 +810,10 @@ fn run_listen_loop(
                         }
                         let g = NEXT_USB_ATTACH_GEN.fetch_add(1, Ordering::Relaxed);
                         guard.insert(device_id, g);
+                        crate::metrics::set_usb_attached_devices(guard.len());
                         g
                     };
+                    crate::metrics::inc_usb_device_event("attached");
 
                     info!("USB iOS device attached (DeviceID={device_id}, gen={my_gen}); polling iDisplay app on port {PEERTALK_USB_PORT}");
                     let addr_c = addr.to_string();
@@ -801,6 +848,7 @@ fn run_listen_loop(
                                         let _ = pt_stream.shutdown(Shutdown::Both);
                                         break;
                                     }
+                                    crate::metrics::inc_usb_connect_attempt("ok");
                                     info!("[{key}] Connected to iDisplay over USB PeerTalk!");
                                     let started = Instant::now();
                                     let _ = serve_peertalk_stream_with_guard(
@@ -824,7 +872,15 @@ fn run_listen_loop(
                                     };
                                     sleep_interruptible(&stop_c, &wake_c, wait);
                                 }
-                                Err(_) => {
+                                Err(err) => {
+                                    match err {
+                                        UsbmuxConnectErr::Refused => {
+                                            crate::metrics::inc_usb_connect_attempt("refused");
+                                        }
+                                        UsbmuxConnectErr::Io => {
+                                            crate::metrics::inc_usb_connect_attempt("io_error");
+                                        }
+                                    }
                                     // iDisplay app not open yet on iPad; retry using configured interval
                                     let retry_wait =
                                         Duration::from_millis(reg.polling_config().usb_retry_ms);
@@ -837,7 +893,14 @@ fn run_listen_loop(
                     if let Some(device_id) = dict.get("DeviceID").and_then(|v| v.as_signed_integer())
                     {
                         info!("USB iOS device detached (DeviceID={device_id})");
-                        if let Some(old_gen) = active_devices.lock().unwrap().remove(&device_id) {
+                        let removed_gen = {
+                            let mut guard = active_devices.lock().unwrap();
+                            let old = guard.remove(&device_id);
+                            crate::metrics::set_usb_attached_devices(guard.len());
+                            old
+                        };
+                        if let Some(old_gen) = removed_gen {
+                            crate::metrics::inc_usb_device_event("detached");
                             let reg_close = registry.clone();
                             let key = format!("127.0.0.1:usb-{device_id}-{old_gen}");
                             // Run teardown off the usbmuxd listen thread; generation-scoped key guarantees

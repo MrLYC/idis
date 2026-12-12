@@ -325,6 +325,22 @@ export function MetricsDashboardCard({ state, active, onRefresh }: MetricsDashbo
     const diagAppliedTotal = sumMetric(parsed, 'idis_diagnostics_tuning_actions_total', { action: 'apply' });
     const diagUndoneTotal = sumMetric(parsed, 'idis_diagnostics_tuning_actions_total', { action: 'undo' });
 
+    const usbEnabled = (getScalar(parsed, 'idis_usb_enabled') ?? (state.host.usb !== false ? 1 : 0)) >= 1;
+    const usbUsbmuxdUp = (getScalar(parsed, 'idis_usb_usbmuxd_up') ?? 0) >= 1;
+    const usbAttached = getScalar(parsed, 'idis_usb_attached_devices') ?? 0;
+    const usbReconnects = getScalar(parsed, 'idis_usb_usbmuxd_reconnects_total') ?? 0;
+    const usbAttachEvents = getScalar(parsed, 'idis_usb_device_events_total', { event: 'attached' }) ?? 0;
+    const usbDetachEvents = getScalar(parsed, 'idis_usb_device_events_total', { event: 'detached' }) ?? 0;
+    const usbConnOk = getScalar(parsed, 'idis_usb_connect_attempts_total', { outcome: 'ok' }) ?? 0;
+    const usbConnRefused = getScalar(parsed, 'idis_usb_connect_attempts_total', { outcome: 'refused' }) ?? 0;
+    const usbConnIoErr = getScalar(parsed, 'idis_usb_connect_attempts_total', { outcome: 'io_error' }) ?? 0;
+    const usbDiscEof = getScalar(parsed, 'idis_usb_disconnects_total', { reason: 'eof' }) ?? 0;
+    const usbDiscReadErr = getScalar(parsed, 'idis_usb_disconnects_total', { reason: 'read_error' }) ?? 0;
+    const usbDiscWriteErr = getScalar(parsed, 'idis_usb_disconnects_total', { reason: 'write_error' }) ?? 0;
+    const usbDiscPreauth = getScalar(parsed, 'idis_usb_disconnects_total', { reason: 'preauth_timeout' }) ?? 0;
+    const usbDiscDetached = getScalar(parsed, 'idis_usb_disconnects_total', { reason: 'detached' }) ?? 0;
+    const usbErrorTotal = usbConnIoErr + usbDiscReadErr + usbDiscWriteErr + usbDiscPreauth;
+
     return {
       uptime,
       rssBytes,
@@ -364,8 +380,23 @@ export function MetricsDashboardCard({ state, active, onRefresh }: MetricsDashbo
       diagRunsTotal,
       diagAppliedTotal,
       diagUndoneTotal,
+      usbEnabled,
+      usbUsbmuxdUp,
+      usbAttached,
+      usbReconnects,
+      usbAttachEvents,
+      usbDetachEvents,
+      usbConnOk,
+      usbConnRefused,
+      usbConnIoErr,
+      usbDiscEof,
+      usbDiscReadErr,
+      usbDiscWriteErr,
+      usbDiscPreauth,
+      usbDiscDetached,
+      usbErrorTotal,
     };
-  }, [parsed, state.host.uptime_secs]);
+  }, [parsed, state.host.uptime_secs, state.host.usb]);
 
   const rssSeries = useMemo(
     () => history.map((p) => p.rssMb).filter((v): v is number => v !== null),
@@ -443,6 +474,24 @@ export function MetricsDashboardCard({ state, active, onRefresh }: MetricsDashbo
             </span>
             <span class={`badge ${kpis.totalBlockedIps > 0 ? 'err' : kpis.totalAuthInvalid > 0 ? 'warn' : 'ok'}`}>
               防爆破拦截：{kpis.totalBlockedIps > 0 ? `${kpis.totalBlockedIps} IP 限流中` : '正常'}
+            </span>
+            <span
+              id="metricsUsbStatusBadge"
+              class={`badge ${
+                !kpis.usbEnabled
+                  ? ''
+                  : !kpis.usbUsbmuxdUp
+                    ? 'warn'
+                    : kpis.usbErrorTotal > 0 || kpis.usbDetachEvents >= 3
+                      ? 'warn'
+                      : 'ok'
+              }`}
+            >
+              USB：{!kpis.usbEnabled
+                ? '已关闭'
+                : !kpis.usbUsbmuxdUp
+                  ? 'usbmuxd 离线'
+                  : `在线 (${fmtInt(kpis.usbAttached)} 设备)`}
             </span>
             <span class="badge info">已运行 {fmtUptime(kpis.uptime)}</span>
           </div>
@@ -629,6 +678,54 @@ export function MetricsDashboardCard({ state, active, onRefresh }: MetricsDashbo
                     {fmtInt(kpis.diagRunsTotal)} / {fmtInt(kpis.diagAppliedTotal)} / {fmtInt(kpis.diagUndoneTotal)}
                   </strong>
                 </div>
+              </div>
+            </div>
+          </div>
+
+          {/* USB / usbmuxd Wired Channel Telemetry */}
+          <div class="sub-panel" id="metricsUsbPanel" style={{ marginTop: '12px' }}>
+            <div class="metrics-section-head">
+              <strong>USB 有线通道与 usbmuxd 监控</strong>
+              <span
+                class={`badge ${
+                  !kpis.usbEnabled
+                    ? ''
+                    : !kpis.usbUsbmuxdUp
+                      ? 'warn'
+                      : kpis.usbErrorTotal > 0 || kpis.usbDetachEvents >= 3
+                        ? 'warn'
+                        : 'ok'
+                }`}
+              >
+                {!kpis.usbEnabled
+                  ? 'USB 监听未启用 (--no-usb)'
+                  : !kpis.usbUsbmuxdUp
+                    ? `usbmuxd 离线 · 重连 ${fmtInt(kpis.usbReconnects)} 次`
+                    : `usbmuxd 在线 · 接入 ${fmtInt(kpis.usbAttached)} 台 · 异常 ${fmtInt(kpis.usbErrorTotal)}`}
+              </span>
+            </div>
+            <div class="metrics-fault-list" style={{ marginTop: '8px' }}>
+              <div class="metrics-fault-row">
+                <span>物理设备插拔（当前接入 / 累计接入 / 累计拔出）</span>
+                <strong style={{ color: kpis.usbDetachEvents >= 3 ? 'var(--warn)' : undefined }}>
+                  {fmtInt(kpis.usbAttached)} / {fmtInt(kpis.usbAttachEvents)} / {fmtInt(kpis.usbDetachEvents)}
+                </strong>
+              </div>
+              <div class="metrics-fault-row">
+                <span>PeerTalk 2345 建连（成功 / 未开 App 拒连 / IO 错）</span>
+                <strong style={{ color: kpis.usbConnIoErr > 0 ? 'var(--warn)' : undefined }}>
+                  {fmtInt(kpis.usbConnOk)} / {fmtInt(kpis.usbConnRefused)} / {fmtInt(kpis.usbConnIoErr)}
+                </strong>
+              </div>
+              <div class="metrics-fault-row">
+                <span>会话断开分布（EOF / 读错 / 写错 / 握手超时 / 拔出）</span>
+                <strong style={{ color: kpis.usbDiscReadErr + kpis.usbDiscWriteErr + kpis.usbDiscPreauth > 0 ? 'var(--warn)' : undefined }}>
+                  {fmtInt(kpis.usbDiscEof)} / {fmtInt(kpis.usbDiscReadErr)} / {fmtInt(kpis.usbDiscWriteErr)} / {fmtInt(kpis.usbDiscPreauth)} / {fmtInt(kpis.usbDiscDetached)}
+                </strong>
+              </div>
+              <div class="metrics-fault-row">
+                <span>usbmuxd 监听重连累计</span>
+                <strong>{fmtInt(kpis.usbReconnects)}</strong>
               </div>
             </div>
           </div>

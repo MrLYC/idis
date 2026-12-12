@@ -1040,6 +1040,7 @@ impl SessionRegistry {
                     if let Err(e) = dw.send_frame_parts(&[&hdr[..hdr_len], &frame.annex_b]) {
                         let err_msg = format!("{e:#}");
                         if is_usb_v {
+                            crate::metrics::inc_usb_disconnect("write_error");
                             crate::log_events::emit(crate::log_events::LogEvent::UsbVideoSendFailed {
                                 session: crate::log_events::Sensitive(&key_v),
                                 sent_frames: crate::log_events::Public(sent_frames),

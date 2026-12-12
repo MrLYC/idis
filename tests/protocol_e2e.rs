@@ -2947,8 +2947,13 @@ fn iter1_web_security_instant_approval_kick_csrf_and_corrupt_reset() {
     let _ = std::fs::remove_file(&tmp_bad);
 }
 
+static USB_WATCHER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn iter2_usbmux_watcher_lifecycle_split_frames_and_detach_race() {
+    let _usb_test_guard = USB_WATCHER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     use idis::transport::usbmux::start_usbmux_watcher;
     use plist::{Dictionary, Value};
     use std::io::{Read, Write};
@@ -12600,4 +12605,189 @@ fn admin_sse_events_push_realtime_state_changes_e2e() {
     reg.close_all();
     web.stop();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn usb_metrics_and_diagnostics_closed_loop_e2e() {
+    let _usb_test_guard = USB_WATCHER_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    use idis::transport::usbmux::start_usbmux_watcher;
+    use idis::web::{start_web_server, LogBuffer};
+    use plist::{Dictionary, Value};
+    use std::io::{Read, Write};
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Instant;
+
+    fn read_usbmux_msg(s: &mut TcpStream) -> Option<(u32, Dictionary)> {
+        let mut hdr = [0u8; 16];
+        s.read_exact(&mut hdr).ok()?;
+        let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        let tag = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+        let mut body = vec![0u8; len.saturating_sub(16)];
+        s.read_exact(&mut body).ok()?;
+        let val = Value::from_reader(std::io::Cursor::new(&body)).ok()?;
+        Some((tag, val.into_dictionary()?))
+    }
+
+    fn write_usbmux_msg(s: &mut TcpStream, tag: u32, dict: &Dictionary) {
+        let mut xml = Vec::new();
+        Value::Dictionary(dict.clone()).to_writer_xml(&mut xml).unwrap();
+        let total = (16 + xml.len()) as u32;
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&total.to_le_bytes());
+        hdr[4..8].copy_from_slice(&1u32.to_le_bytes());
+        hdr[8..12].copy_from_slice(&8u32.to_le_bytes());
+        hdr[12..16].copy_from_slice(&tag.to_le_bytes());
+        s.write_all(&hdr).unwrap();
+        s.write_all(&xml).unwrap();
+        s.flush().unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mux_addr = listener.local_addr().unwrap();
+    let srv_stop = Arc::new(AtomicBool::new(false));
+    let srv_stop_c = srv_stop.clone();
+    let send_detach = Arc::new(AtomicBool::new(false));
+    let send_detach_c = send_detach.clone();
+    let refused_seen = Arc::new(AtomicUsize::new(0));
+    let refused_seen_c = refused_seen.clone();
+
+    let mux_srv = thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let mut listen_sock: Option<TcpStream> = None;
+        let mut sent_detach_flag = false;
+        let start = Instant::now();
+        while !srv_stop_c.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(10) {
+            if let Ok((mut s, _)) = listener.accept() {
+                let _ = s.set_nonblocking(false);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                if let Some((tag, dict)) = read_usbmux_msg(&mut s) {
+                    let mt = dict.get("MessageType").and_then(|v| v.as_string()).unwrap_or("");
+                    if mt == "Listen" {
+                        let mut ok = Dictionary::new();
+                        ok.insert("MessageType".into(), Value::String("Result".into()));
+                        ok.insert("Number".into(), Value::Integer(0i64.into()));
+                        write_usbmux_msg(&mut s, tag, &ok);
+
+                        let mut props = Dictionary::new();
+                        props.insert("ConnectionType".into(), Value::String("USB".into()));
+                        let mut att = Dictionary::new();
+                        att.insert("MessageType".into(), Value::String("Attached".into()));
+                        att.insert("DeviceID".into(), Value::Integer(77i64.into()));
+                        att.insert("Properties".into(), Value::Dictionary(props));
+                        write_usbmux_msg(&mut s, 0, &att);
+                        listen_sock = Some(s);
+                    } else if mt == "Connect" {
+                        // Refuse port 2345 (simulate iPad plugged in but app not opened)
+                        let mut refused = Dictionary::new();
+                        refused.insert("MessageType".into(), Value::String("Result".into()));
+                        refused.insert("Number".into(), Value::Integer(3i64.into()));
+                        write_usbmux_msg(&mut s, tag, &refused);
+                        refused_seen_c.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+            if !sent_detach_flag && send_detach_c.load(Ordering::Acquire) {
+                if let Some(ref mut ls) = listen_sock {
+                    let mut det = Dictionary::new();
+                    det.insert("MessageType".into(), Value::String("Detached".into()));
+                    det.insert("DeviceID".into(), Value::Integer(77i64.into()));
+                    write_usbmux_msg(ls, 0, &det);
+                    sent_detach_flag = true;
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+    });
+
+    let mut cfg = test_config();
+    cfg.no_usb = false;
+    cfg.wifi = false;
+    cfg.web = true;
+    cfg.web_bind = "127.0.0.1:0".to_string();
+    let mock = Arc::new(MockBackend::new());
+    let reg = Arc::new(SessionRegistry::new(cfg, mock));
+    let _ = reg.update_polling_config(idis::session::PollingPatch {
+        usb_retry_ms: Some(500),
+        ..Default::default()
+    });
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut watcher = start_usbmux_watcher(mux_addr.to_string(), reg.clone(), stop.clone());
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        None,
+        None,
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .expect("start web server");
+    let admin_addr = web.addr;
+
+    // Wait for >= 3 refused Connect attempts on DeviceID=77
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && refused_seen.load(Ordering::SeqCst) < 3 {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        refused_seen.load(Ordering::SeqCst) >= 3,
+        "expected >= 3 USB PeerTalk refused connect attempts"
+    );
+
+    // 1) Scrape GET /metrics and verify all USB gauges & counters reflect live usbmuxd state
+    let http_req = |req_str: String| -> String {
+        let mut s = TcpStream::connect(admin_addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(req_str.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        resp
+    };
+    let metrics_resp = http_req(format!(
+        "GET /metrics HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(metrics_resp.contains("idis_usb_enabled 1\n"), "metrics:\n{metrics_resp}");
+    assert!(metrics_resp.contains("idis_usb_usbmuxd_up 1\n"), "metrics:\n{metrics_resp}");
+    assert!(metrics_resp.contains("idis_usb_attached_devices 1\n"), "metrics:\n{metrics_resp}");
+    assert!(metrics_resp.contains("idis_usb_device_events_total{event=\"attached\"} "), "metrics:\n{metrics_resp}");
+    assert!(metrics_resp.contains("idis_usb_connect_attempts_total{outcome=\"refused\"} "), "metrics:\n{metrics_resp}");
+
+    // 2) Run Self-Check diagnostics with symptom=cannot_connect -> must surface `usb_transport`
+    let diag_body = r#"{"symptom":"cannot_connect"}"#;
+    let diag_resp = http_req(format!(
+        "POST /api/admin/diagnostics/analyze HTTP/1.1\r\nHost: {admin_addr}\r\nOrigin: http://{admin_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{diag_body}",
+        diag_body.len()
+    ));
+    let diag_json: serde_json::Value =
+        serde_json::from_str(diag_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let roots: Vec<&str> = diag_json["root_cause_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        roots.contains(&"usb_transport"),
+        "self-check must attribute refused USB port 2345 to usb_transport, got: {diag_json}"
+    );
+
+    // 3) Trigger Detached and verify attached gauge drops back to 0 cleanly
+    send_detach.store(true, Ordering::Release);
+    let detach_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < detach_deadline
+        && idis::metrics::usb_metrics_snapshot().attached_devices > 0
+    {
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(idis::metrics::usb_metrics_snapshot().attached_devices, 0);
+    assert!(idis::metrics::usb_metrics_snapshot().detached_events_total >= 1);
+
+    srv_stop.store(true, Ordering::Release);
+    stop.store(true, Ordering::SeqCst);
+    watcher.stop();
+    reg.close_all();
+    web.stop();
+    let _ = mux_srv.join();
 }

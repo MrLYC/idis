@@ -161,6 +161,8 @@ pub enum LogCode {
     UsbTelemetryPacketError = 3002,
     UsbMaxConnectionsReached = 3003,
     UsbVideoSendFailed = 3004,
+    UsbUsbmuxdUnavailable = 3005,
+    UsbPeerTalkReadError = 3006,
 
     // 31xx — Wi-Fi / Bonjour / ABR
     WifiServerStartFailed = 3101,
@@ -771,6 +773,32 @@ pub const CATALOG: &[LogCodeMeta] = &[
             "src/session/data_channel.rs"
         ),
     },
+    LogCodeMeta {
+        code: LogCode::UsbUsbmuxdUnavailable,
+        id: "IDIS-3005",
+        rust_variant: Some("UsbUsbmuxdUnavailable"),
+        macos_trace_key: None,
+        diagnostic: diag!(
+            "usb_transport",
+            Severity::Warn,
+            "无法连接本地 usbmuxd（USB 有线监听离线）",
+            "macOS 请确认系统 usbmuxd 正常；Windows 请安装/启动 Apple Mobile Device Service (Apple Devices / iTunes)；Linux 请启动 usbmuxd 服务。",
+            "src/transport/usbmux.rs"
+        ),
+    },
+    LogCodeMeta {
+        code: LogCode::UsbPeerTalkReadError,
+        id: "IDIS-3006",
+        rust_variant: Some("UsbPeerTalkReadError"),
+        macos_trace_key: None,
+        diagnostic: diag!(
+            "usb_transport",
+            Severity::Warn,
+            "USB PeerTalk 连接读取异常断开",
+            "检查 USB 数据线或转接头接触是否松动，尽量直连主机 USB 接口避免无源扩展坞。",
+            "src/transport/usbmux.rs"
+        ),
+    },
     // ==================== 31xx: Wi-Fi / Bonjour / ABR ====================
     LogCodeMeta {
         code: LogCode::WifiServerStartFailed,
@@ -1196,6 +1224,14 @@ pub enum LogEvent<'a> {
         sent_frames: Public<u64>,
         err: Scrubbed<&'a dyn fmt::Display>,
     },
+    UsbUsbmuxdUnavailable {
+        addr: Sensitive<&'a str>,
+        err: Scrubbed<&'a dyn fmt::Display>,
+    },
+    UsbPeerTalkReadError {
+        session: Sensitive<&'a str>,
+        err: Scrubbed<&'a dyn fmt::Display>,
+    },
 
     // 31xx
     WifiServerStartFailed {
@@ -1321,6 +1357,8 @@ impl LogEvent<'_> {
             Self::UsbTelemetryPacketError { .. } => LogCode::UsbTelemetryPacketError,
             Self::UsbMaxConnectionsReached { .. } => LogCode::UsbMaxConnectionsReached,
             Self::UsbVideoSendFailed { .. } => LogCode::UsbVideoSendFailed,
+            Self::UsbUsbmuxdUnavailable { .. } => LogCode::UsbUsbmuxdUnavailable,
+            Self::UsbPeerTalkReadError { .. } => LogCode::UsbPeerTalkReadError,
             Self::WifiServerStartFailed { .. } => LogCode::WifiServerStartFailed,
             Self::WifiDataPortTimeout { .. } => LogCode::WifiDataPortTimeout,
             Self::ClientActivityTimeout { .. } => LogCode::ClientActivityTimeout,
@@ -1511,6 +1549,16 @@ impl LogEvent<'_> {
                 "[{}] USB video send failed after {} frames: {}",
                 session.render_arg(mode),
                 sent_frames.render_arg(mode),
+                err.render_arg(mode)
+            ),
+            Self::UsbUsbmuxdUnavailable { addr, err } => format!(
+                "usbmuxd ({}) unavailable: {}",
+                addr.render_arg(mode),
+                err.render_arg(mode)
+            ),
+            Self::UsbPeerTalkReadError { session, err } => format!(
+                "[{}] USB PeerTalk read error: {}",
+                session.render_arg(mode),
                 err.render_arg(mode)
             ),
             Self::WifiServerStartFailed { err } => format!(

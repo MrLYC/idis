@@ -50,6 +50,7 @@ pub(super) fn handle_admin_metrics(stream: &mut WebStream, state: &WebState) -> 
 
     let snap = crate::metrics::MetricsRuntimeSnapshot {
         uptime_secs: state.started_at.elapsed().as_secs(),
+        usb_enabled: !state.registry.config().no_usb,
         ipad_sessions_usb,
         ipad_sessions_wifi,
         web_viewers: web_viewers.iter().filter(|v| !v.is_admin_pip).count(),
@@ -102,6 +103,12 @@ pub(super) fn build_diagnostic_report(
     let view_token_enabled = state.view_token.lock().unwrap().is_some();
     let lan_ip_count = state.cached_lan_ipv4s().len();
     let wifi_enabled = state.effective_wifi_addrs().is_some();
+    let usb_enabled = !state.registry.config().no_usb;
+    let usb_metrics = crate::metrics::usb_metrics_snapshot();
+    let active_usb_sessions = sessions
+        .iter()
+        .filter(|s| s.authorized && s.transport == "usb")
+        .count();
     let pending_approvals_count = state.list_pending_approvals().len();
     let ipad_sessions: Vec<crate::diagnostics::SessionTelemetryInput> = sessions
         .iter()
@@ -150,6 +157,17 @@ pub(super) fn build_diagnostic_report(
         viewer_listener_active: state.viewer_addr().is_some(),
         wifi_enabled,
         lan_ip_count,
+        usb_enabled,
+        usb_usbmuxd_up: usb_metrics.usbmuxd_up,
+        usb_usbmuxd_reconnects: usb_metrics.usbmuxd_reconnects_total,
+        usb_attached_devices: usb_metrics.attached_devices as usize,
+        usb_detach_events: usb_metrics.detached_events_total,
+        usb_connect_refused: usb_metrics.connect_refused_total,
+        usb_connect_io_errors: usb_metrics.connect_io_error_total,
+        usb_disconnect_errors: usb_metrics.disconnect_read_error_total
+            + usb_metrics.disconnect_write_error_total
+            + usb_metrics.disconnect_preauth_timeout_total,
+        active_usb_sessions,
         pending_approvals_count,
         active_ipad_sessions: sessions.iter().filter(|s| s.authorized).count(),
         max_abr_tier: sessions

@@ -1267,3 +1267,99 @@ fn wifi_send_timeout_diagnostics_detects_disconnect_and_converges_in_one_click()
         "Broken pipe must not false-recommend raising wifi_send_timeout_secs"
     );
 }
+
+#[test]
+fn usb_live_probes_and_log_codes_detect_usbmuxd_offline_app_closed_flapping_and_io_errors() {
+    let now = 1_700_009_000u64;
+    let healthy_rt = RuntimeDiagnosticInput {
+        version: "0.7.0".into(),
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        uptime_secs: 60,
+        screen_recording_required: true,
+        screen_recording_granted: true,
+        accessibility_required: true,
+        accessibility_granted: true,
+        usb_enabled: true,
+        usb_usbmuxd_up: true,
+        ..Default::default()
+    };
+    let r_ok = analyze_at(now, DiagnosticSymptom::Auto, &healthy_rt, &[], &[]);
+    assert_eq!(r_ok.overall_status, Severity::Ok);
+    assert!(!r_ok.root_cause_ids.contains(&"usb_transport".to_string()));
+
+    // 1) usbmuxd offline after reconnect failures -> Warn on usb_transport
+    let rt_down = RuntimeDiagnosticInput {
+        usb_usbmuxd_up: false,
+        usb_usbmuxd_reconnects: 2,
+        ..healthy_rt.clone()
+    };
+    let r_down = analyze_at(now, DiagnosticSymptom::Auto, &rt_down, &[], &[]);
+    assert_eq!(r_down.overall_status, Severity::Warn);
+    assert!(r_down.root_cause_ids.contains(&"usb_transport".to_string()));
+    let usb_node = r_down.nodes.iter().find(|n| n.id == "usb_transport").unwrap();
+    assert!(usb_node.evidence.iter().any(|e| e.summary.contains("usbmuxd")));
+
+    // 2) Device attached via USB, usbmuxd up, but iPad app not open (port 2345 refused >= 3)
+    let rt_app_closed = RuntimeDiagnosticInput {
+        usb_attached_devices: 1,
+        active_usb_sessions: 0,
+        usb_connect_refused: 4,
+        ..healthy_rt.clone()
+    };
+    let r_refused = analyze_at(
+        now,
+        DiagnosticSymptom::CannotConnect,
+        &rt_app_closed,
+        &[],
+        &[],
+    );
+    assert_eq!(r_refused.overall_status, Severity::Warn);
+    assert!(r_refused.root_cause_ids.contains(&"usb_transport".to_string()));
+    let usb_node2 = r_refused.nodes.iter().find(|n| n.id == "usb_transport").unwrap();
+    assert!(usb_node2.evidence.iter().any(|e| e.summary.contains("2345")));
+
+    // 3) Frequent physical cable detach flapping (>= 3)
+    let rt_flap = RuntimeDiagnosticInput {
+        usb_detach_events: 4,
+        ..healthy_rt.clone()
+    };
+    let r_flap = analyze_at(now, DiagnosticSymptom::Auto, &rt_flap, &[], &[]);
+    assert_eq!(r_flap.overall_status, Severity::Warn);
+    assert!(r_flap.root_cause_ids.contains(&"usb_transport".to_string()));
+    let usb_node3 = r_flap.nodes.iter().find(|n| n.id == "usb_transport").unwrap();
+    assert!(usb_node3.evidence.iter().any(|e| e.summary.contains("频繁闪断")));
+
+    // 4) USB IO / read / write disconnect errors + structured log events IDIS-3005 / IDIS-3006
+    let rt_io = RuntimeDiagnosticInput {
+        usb_connect_io_errors: 3,
+        usb_disconnect_errors: 2,
+        ..healthy_rt.clone()
+    };
+    let r_io = analyze_at(now, DiagnosticSymptom::Auto, &rt_io, &[], &[]);
+    assert_eq!(r_io.overall_status, Severity::Warn);
+    assert!(r_io.root_cause_ids.contains(&"usb_transport".to_string()));
+
+    let usb_logs = vec![
+        LogEntry {
+            ts: now - 5,
+            level: "WARN".into(),
+            target: "idis::events".into(),
+            event_id: Some("IDIS-3005".into()),
+            message: "[IDIS-3005] usbmuxd (<redacted>) unavailable: connection refused".into(),
+        },
+        LogEntry {
+            ts: now - 3,
+            level: "WARN".into(),
+            target: "idis::events".into(),
+            event_id: Some("IDIS-3006".into()),
+            message: "[IDIS-3006] [<redacted>] USB PeerTalk read error: Connection reset by peer".into(),
+        },
+    ];
+    let r_logs = analyze_at(now, DiagnosticSymptom::Auto, &healthy_rt, &usb_logs, &[]);
+    assert_eq!(r_logs.overall_status, Severity::Warn);
+    assert!(r_logs.root_cause_ids.contains(&"usb_transport".to_string()));
+    let usb_node_logs = r_logs.nodes.iter().find(|n| n.id == "usb_transport").unwrap();
+    assert!(usb_node_logs.evidence.iter().any(|e| e.event_id.as_deref() == Some("IDIS-3005")));
+    assert!(usb_node_logs.evidence.iter().any(|e| e.event_id.as_deref() == Some("IDIS-3006")));
+}

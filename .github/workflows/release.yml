@@ -91,7 +91,7 @@ jobs:
         run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Sign macOS binary with Apple Developer ID (optional)
-        if: ${{ runner.os == 'macOS' && secrets.APPLE_DEVELOPER_ID_CERT_P12 != '' && secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD != '' }}
+        if: ${{ runner.os == 'macOS' }}
         shell: bash
         env:
           CERT_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
@@ -99,6 +99,10 @@ jobs:
           SIGN_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
         run: |
           set -euo pipefail
+          if [ -z "${CERT_P12_BASE64:-}" ] || [ -z "${CERT_PASSWORD:-}" ]; then
+            echo "Apple Developer ID signing secrets not configured; skipping release signing."
+            exit 0
+          fi
           KC_PATH="$RUNNER_TEMP/idis-release-signing.keychain-db"
           KC_PASS="$(openssl rand -hex 24)"
           P12_PATH="$RUNNER_TEMP/dev-id.p12"

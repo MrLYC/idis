@@ -105,8 +105,10 @@ async function main() {
     });
 
     // 1. Load REAL Admin UI served directly from compiled Rust binary
-    await page.goto(adminUrl, { waitUntil: 'networkidle' });
+    // Note: Admin UI maintains a persistent SSE EventSource (`/api/admin/events`), so `networkidle` never settles.
+    await page.goto(adminUrl, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector('#wsTab-overview');
+    await page.waitForSelector('#btnEnableWebShare');
     console.log('PASS [Full-Stack 1/8]: Real Rust binary booted & served Admin UI cleanly');
 
     // 2. Real Admin feature flows: enable web viewing with passcode, verify dynamic viewer port opens,

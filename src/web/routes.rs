@@ -4721,4 +4721,19 @@ mod route_policy_tests {
         assert!(route_policy("POST", "/api/admin/window-rules/upsert").is_none());
         assert!(route_policy("DELETE", "/api/admin/state").is_none());
     }
+
+    #[test]
+    fn embedded_gzip_html_inflates_cleanly_and_accept_encoding_parses() {
+        let admin = std::str::from_utf8(admin_html_plain()).expect("admin utf8");
+        assert!(admin.contains("<div id=\"app\">"));
+        let viewer = std::str::from_utf8(viewer_html_plain()).expect("viewer utf8");
+        assert!(viewer.contains("id=\"screenVideo\""));
+
+        let mut h = std::collections::HashMap::new();
+        assert!(!client_accepts_gzip(&h));
+        h.insert("accept-encoding".into(), "br, gzip;q=0.8".into());
+        assert!(client_accepts_gzip(&h));
+        h.insert("accept-encoding".into(), "identity".into());
+        assert!(!client_accepts_gzip(&h));
+    }
 }

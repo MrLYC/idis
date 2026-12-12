@@ -916,3 +916,31 @@ pub fn generate_random_hex(num_bytes: usize) -> String {
 pub(super) fn ct_eq(a: &str, b: &str) -> bool {
     crate::util::ct_eq(a, b)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_and_loopback_host_enforce_tls_scheme_and_default_ports() {
+        let mut h = HashMap::new();
+        h.insert("host".into(), "demo.ts.net".into());
+        h.insert("origin".into(), "https://demo.ts.net".into());
+        assert!(origin_matches_host(&h, true));
+        assert!(!origin_matches_host(&h, false));
+
+        h.insert("origin".into(), "https://demo.ts.net:443".into());
+        assert!(origin_matches_host(&h, true));
+        h.insert("origin".into(), "http://demo.ts.net".into());
+        assert!(!origin_matches_host(&h, true));
+        assert!(origin_matches_host(&h, false));
+
+        let mut lb = HashMap::new();
+        lb.insert("host".into(), "localhost".into());
+        assert!(is_safe_loopback_host(&lb, 443, true));
+        assert!(!is_safe_loopback_host(&lb, 8787, true));
+        assert!(is_safe_loopback_host(&lb, 80, false));
+        lb.insert("host".into(), "127.0.0.1:8787".into());
+        assert!(is_safe_loopback_host(&lb, 8787, true));
+    }
+}

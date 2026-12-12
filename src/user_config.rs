@@ -1943,4 +1943,21 @@ gestures:
         let parsed = UserConfigFile::from_yaml_str(&yaml).unwrap();
         assert_eq!(parsed.power_policy, cfg.power_policy);
     }
+
+    #[test]
+    fn normalize_ffmpeg_path_enforces_binary_name_and_blocks_unc_and_traversal() {
+        assert_eq!(normalize_ffmpeg_path("").unwrap(), "");
+        assert_eq!(normalize_ffmpeg_path("ffmpeg").unwrap(), "");
+        assert_eq!(normalize_ffmpeg_path("ffmpeg.exe").unwrap(), "");
+        let abs_ffmpeg = std::env::temp_dir().join("ffmpeg");
+        let abs_str = abs_ffmpeg.to_string_lossy().into_owned();
+        assert_eq!(normalize_ffmpeg_path(&abs_str).unwrap(), abs_str);
+        assert!(normalize_ffmpeg_path(r"\\attacker\share\ffmpeg.exe").is_err());
+        assert!(normalize_ffmpeg_path("//attacker/share/ffmpeg").is_err());
+        assert!(normalize_ffmpeg_path("/usr/bin/../bin/ffmpeg").is_err());
+        assert!(normalize_ffmpeg_path("-malicious").is_err());
+        assert!(normalize_ffmpeg_path("./ffmpeg").is_err());
+        assert!(normalize_ffmpeg_path("/bin/sh").is_err());
+        assert!(normalize_ffmpeg_path("python3").is_err());
+    }
 }

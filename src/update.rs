@@ -1337,4 +1337,24 @@ fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *idis-windows-x
         assert_eq!(std::fs::read(&target).unwrap(), b"new-binary-v0.5.6");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn release_url_and_tag_validation_block_non_github_and_traversal() {
+        assert!(validate_github_release_url(
+            "https://api.github.com/repos/MrLYC/idis/releases/latest"
+        )
+        .is_ok());
+        assert!(validate_github_release_url(
+            "https://objects.githubusercontent.com/github-production-release-asset-123/foo"
+        )
+        .is_ok());
+        assert!(validate_github_release_url("http://github.com/MrLYC/idis").is_err());
+        assert!(validate_github_release_url("file:///etc/passwd").is_err());
+        assert!(validate_github_release_url("https://evil.example.com/idis.tar.gz").is_err());
+
+        assert_eq!(normalize_release_tag("0.6.4").unwrap(), "v0.6.4");
+        assert_eq!(normalize_release_tag("v0.6.4-rc.1").unwrap(), "v0.6.4-rc.1");
+        assert!(normalize_release_tag("../evil").is_err());
+        assert!(normalize_release_tag("").is_err());
+    }
 }

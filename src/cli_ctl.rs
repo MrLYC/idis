@@ -1493,6 +1493,10 @@ mod tests {
         let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n6\r\n{\"ok\":\r\n5\r\ntrue}\r\n0\r\n\r\n";
         let rc = parse_http_response(chunked).unwrap();
         assert_eq!(rc.body, br#"{"ok":true}"#);
+
+        // Overflowing chunk length must fail cleanly without panicking or wrapping
+        let overflow_chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nabc\r\n0\r\n\r\n";
+        assert!(parse_http_response(overflow_chunked).is_err());
     }
 
     #[test]

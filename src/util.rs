@@ -304,3 +304,48 @@ pub fn create_private_temp_dir(prefix: &str) -> anyhow::Result<std::path::PathBu
     }
     anyhow::bail!("无法创建安全临时目录（重试耗尽）")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crypto_hex_and_atomic_private_io_work() {
+        assert_eq!(
+            hex_lower(&sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex_lower(&hmac_sha256(b"Jefe", b"what do ya want for nothing?")),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        assert!(ct_eq("abc123", "abc123"));
+        assert!(!ct_eq("abc123", "abc124"));
+        assert!(!ct_eq("abc", "abcd"));
+
+        let h = generate_random_hex(32);
+        assert_eq!(h.len(), 64);
+        assert!(decode_hex_32(&h).is_some());
+        assert!(decode_hex_32("not-hex").is_none());
+
+        let dir = create_private_temp_dir("idis-util-test").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+        let target = dir.join("secret.txt");
+        write_file_atomic_private(&target, b"v1").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"v1");
+        write_file_atomic_private(&target, b"v2-replaced").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"v2-replaced");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -1023,5 +1023,23 @@ mod tests {
         ));
         assert!(body.contains("idis_auth_rate_limited_ips{listen_ip=\"192.0.2.11\",scope=\"admin\"} 2\n"));
         assert!(!body.contains("untrusted_scope"));
+
+        // Prometheus OpenMetrics grouping invariant: `# HELP idis_auth_invalid_cookie_total`
+        // MUST appear AFTER all `idis_auth_attempts_total` samples (never interleaved before them).
+        let last_attempt_pos = body
+            .rfind("idis_auth_attempts_total{")
+            .expect("expected idis_auth_attempts_total samples");
+        let invalid_cookie_help_pos = body
+            .find("# HELP idis_auth_invalid_cookie_total")
+            .expect("expected idis_auth_invalid_cookie_total HELP");
+        assert!(
+            invalid_cookie_help_pos > last_attempt_pos,
+            "Prometheus HELP/TYPE for idis_auth_invalid_cookie_total must not precede idis_auth_attempts_total samples"
+        );
+
+        // `sourcebuffer_error` MUST map into the `mse_error` bucket (not `other`).
+        let before_mse = BROWSER_FAULTS_TOTAL[0].load(Ordering::Relaxed);
+        inc_browser_fault("sourcebuffer_error");
+        assert_eq!(BROWSER_FAULTS_TOTAL[0].load(Ordering::Relaxed), before_mse + 1);
     }
 }

@@ -2606,4 +2606,14 @@ gui/501/com.idis.agent = {
         assert!(sc_output_has_code("", "[SC] ControlService FAILED 1062:", 1062));
         assert!(!sc_output_has_code("[SC] StartService FAILED 10560:", "", 1056));
     }
+
+    #[test]
+    fn systemd_quote_arg_escapes_dollar_and_strips_newlines() {
+        assert_eq!(systemd_quote_arg("pass$HOME"), "\"pass$$HOME\"");
+        assert_eq!(
+            systemd_quote_arg("tok\nExecStart=/bin/sh"),
+            "tokExecStart=/bin/sh"
+        );
+        assert_eq!(systemd_quote_arg("a \"b\" $1\r\n"), "\"a \\\"b\\\" $$1\"");
+    }
 }

@@ -646,5 +646,14 @@ mod tests {
         assert_eq!(bundle["trusted_devices"][0]["name"], "<redacted>");
         assert_eq!(bundle["trusted_devices"][0]["mac"], "<redacted>");
         assert_eq!(bundle["sessions"][0]["name"], "<redacted>");
+
+        // Regression test: password=/secret=/authorization=/Bearer tokens must be redacted
+        let creds = sanitize_log_message(
+            "login failed password=supersecret secret=xyz123 authorization=BasicAAA Bearer eyJhbGciOi",
+        );
+        assert!(!creds.contains("supersecret"));
+        assert!(!creds.contains("xyz123"));
+        assert!(!creds.contains("BasicAAA"));
+        assert!(!creds.contains("eyJhbGciOi"));
     }
 }

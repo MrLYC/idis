@@ -682,4 +682,33 @@ mod tests {
         assert!(c_complex.init_segment.is_some());
         assert!(c_complex.is_keyframe);
     }
+
+    #[test]
+    fn mux_frame_ws_matches_single_alloc_rfc6455_framing_byte_for_byte() {
+        let mut m_raw = Fmp4Muxer::new(30);
+        let mut m_ws = Fmp4Muxer::new(30);
+        let c_raw = m_raw
+            .mux_frame(640, 480, SYNTHETIC_H264_ANNEX_B)
+            .expect("raw mux");
+        let c_ws = m_ws
+            .mux_frame_ws(640, 480, SYNTHETIC_H264_ANNEX_B)
+            .expect("ws mux");
+        assert_eq!(c_ws.init_segment, c_raw.init_segment);
+        assert_eq!(c_ws.is_keyframe, c_raw.is_keyframe);
+        let payload_len = 1 + c_raw.media_segment.len();
+        let mut expected_ws = Vec::with_capacity(10 + payload_len);
+        expected_ws.push(0x82);
+        if payload_len < 126 {
+            expected_ws.push(payload_len as u8);
+        } else if payload_len <= u16::MAX as usize {
+            expected_ws.push(126);
+            expected_ws.extend_from_slice(&(payload_len as u16).to_be_bytes());
+        } else {
+            expected_ws.push(127);
+            expected_ws.extend_from_slice(&(payload_len as u64).to_be_bytes());
+        }
+        expected_ws.push(0x02);
+        expected_ws.extend_from_slice(&c_raw.media_segment);
+        assert_eq!(c_ws.media_ws_frame, expected_ws);
+    }
 }

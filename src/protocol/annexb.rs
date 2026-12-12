@@ -333,5 +333,26 @@ mod tests {
         let out = cap_sp.push(&big);
         assert!(out.is_empty());
         assert!(cap_sp.buf.is_empty(), "buffer must clear when exceeding 8 MiB after single start code");
+
+        // Regression test for incremental `scan_cursor`: feeding 1 byte at a time across split
+        // 3-byte/4-byte start codes must produce identical tagged Access Units as `push`.
+        let mut byte_sp = AnnexBSplitter::new();
+        let mut tagged = Vec::new();
+        for b in stream.chunks(1) {
+            tagged.extend(byte_sp.push_tagged(b));
+        }
+        let tail = byte_sp.finish();
+        assert_eq!(tagged.len(), 2);
+        assert!(tagged[0].1, "AU0 tagged IDR");
+        assert!(!tagged[1].1, "AU1 tagged P-frame");
+        assert_eq!(tail.len(), 2);
+        assert!(!is_self_contained_idr(&tail[0]), "AU2 P-frame");
+        assert!(is_self_contained_idr(&tail[1]), "AU3 auto-prepended IDR");
+        let combined: Vec<Vec<u8>> = tagged
+            .into_iter()
+            .map(|(au, _)| au)
+            .chain(tail)
+            .collect();
+        assert_eq!(combined, frames, "1-byte chunked push_tagged must match 3-byte push byte-for-byte");
     }
 }

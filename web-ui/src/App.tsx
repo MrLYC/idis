@@ -143,9 +143,14 @@ function AdminAppInner() {
 
     const schedule = () => {
       if (cancelled) return;
-      // When SSE real-time push is active, relax fallback polling to 10s (keeps live FPS/bitrate
-      // telemetry fresh with minimal HTTP chatter); immediately resume full poll speed if SSE drops.
-      const delay = sseConnected ? Math.max(pollMsRef.current, 10_000) : pollMsRef.current;
+      // When SSE real-time push is active and default/relaxed polling (>=2s) is configured,
+      // stretch fallback telemetry polling to 10s (keeps live FPS/bitrate fresh with 5x fewer
+      // idle requests); honor explicit sub-2s high-frequency telemetry intervals and drop right
+      // back to pollMsRef if SSE disconnects.
+      const delay =
+        sseConnected && pollMsRef.current >= 2000
+          ? Math.max(pollMsRef.current, 10_000)
+          : pollMsRef.current;
       timer = window.setTimeout(async () => {
         if (!document.hidden && !cancelled) {
           await refreshAdmin();

@@ -11,14 +11,14 @@
 //! How this module solves both permanently (zero-cost local self-signed cert OR custom Apple
 //! Developer ID):
 //! - Wraps the daemon binary into a stable `.app` bundle at
-//!   `~/Library/Application Support/idis/idis.app` (`CFBundleIdentifier = io.idisplay.idis`,
+//!   `~/Library/Application Support/idis/idis.app` (`CFBundleIdentifier = com.mrlyc.idis`,
 //!   `client_type = 0` in `TCC.db`) and records the upstream binary path (such as a `mise`
 //!   install) in a sibling breadcrumb file `bundle-source.txt` outside the sealed bundle.
 //! - Creates a dedicated per-user Keychain (`~/Library/Keychains/idis-codesign.keychain-db`)
 //!   with a 10-year self-signed Code Signing certificate (`CN=idis Local Code Signing`) and
 //!   configures `set-key-partition-list -S apple-tool:,apple:` so future background upgrades
 //!   (CLI or Web Admin UI) unlock and re-sign `idis.app` completely unattended with ZERO
-//!   Keychain GUI prompts, preserving an identical `csreq` (`identifier "io.idisplay.idis"
+//!   Keychain GUI prompts, preserving an identical `csreq` (`identifier "com.mrlyc.idis"
 //!   and certificate root = H"<sha1>"`, no `cdhash`) across every version.
 
 use anyhow::{Context, Result};
@@ -26,7 +26,7 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 
 /// Stable macOS Bundle Identifier used by `idis.app` for TCC (`client_type = 0`).
-pub const MACOS_BUNDLE_ID: &str = "io.idisplay.idis";
+pub const MACOS_BUNDLE_ID: &str = "com.mrlyc.idis";
 /// Default Common Name for the locally generated persistent self-signed Code Signing certificate.
 pub const DEFAULT_LOCAL_CERT_NAME: &str = "idis Local Code Signing";
 /// Environment variable allowing an explicit Apple Developer ID or local keychain signing identity.
@@ -942,7 +942,7 @@ mod tests {
     #[test]
     fn info_plist_and_openssl_config_render_cleanly() {
         let plist = render_app_info_plist("0.6.5", MACOS_BUNDLE_ID);
-        assert!(plist.contains("<string>io.idisplay.idis</string>"));
+        assert!(plist.contains("<string>com.mrlyc.idis</string>"));
         assert!(plist.contains("<string>0.6.5</string>"));
         assert!(plist.contains("<key>LSUIElement</key>"));
         assert!(plist.contains("<key>NSScreenCaptureUsageDescription</key>"));
@@ -955,7 +955,7 @@ mod tests {
 
     #[test]
     fn designated_requirement_parsing_and_tcc_stability_checks() {
-        let local_out = "Executable=/Users/test/Library/Application Support/idis/idis.app/Contents/MacOS/idis\ndesignated => identifier \"io.idisplay.idis\" and certificate root = H\"0123456789abcdef0123456789abcdef01234567\"\n";
+        let local_out = "Executable=/Users/test/Library/Application Support/idis/idis.app/Contents/MacOS/idis\ndesignated => identifier \"com.mrlyc.idis\" and certificate root = H\"0123456789abcdef0123456789abcdef01234567\"\n";
         let parsed = parse_designated_requirement(local_out).expect("parse local DR");
         assert!(is_requirement_tcc_stable(&parsed, MACOS_BUNDLE_ID));
         assert_eq!(
@@ -963,7 +963,7 @@ mod tests {
             CodesignMode::LocalSelfSigned
         );
 
-        let dev_id_out = "designated => anchor apple generic and identifier \"io.idisplay.idis\" and (certificate leaf[field.1.2.840.113635.100.6.1.9] or certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"ABCDE12345\")\n";
+        let dev_id_out = "designated => anchor apple generic and identifier \"com.mrlyc.idis\" and (certificate leaf[field.1.2.840.113635.100.6.1.9] or certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"ABCDE12345\")\n";
         let dev_parsed = parse_designated_requirement(dev_id_out).expect("parse dev DR");
         assert!(is_requirement_tcc_stable(&dev_parsed, MACOS_BUNDLE_ID));
         assert_eq!(

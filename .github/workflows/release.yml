@@ -116,7 +116,7 @@ jobs:
           ID="${SIGN_IDENTITY:-$(security find-identity -v -p codesigning "$KC_PATH" | awk -F'"' '/Developer ID Application/{print $2; exit}')}"
           test -n "$ID"
           codesign --force --sign "$ID" --keychain "$KC_PATH" \
-            --identifier "io.idisplay.idis" --options runtime --timestamp \
+            --identifier "com.mrlyc.idis" --options runtime --timestamp \
             "target/${{ matrix.target }}/release/${{ matrix.bin }}"
           codesign --verify --strict "target/${{ matrix.target }}/release/${{ matrix.bin }}"
 

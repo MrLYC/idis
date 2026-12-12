@@ -7,25 +7,47 @@
 
 ---
 
-## 1. macOS `launchd` 托管
+## 1. macOS `launchd` 托管与升级免重授权限
 
-仓库已提供开箱即用的模板：[docs/hosting/com.idis.agent.plist](hosting/com.idis.agent.plist)。
+推荐直接使用内置命令一键注册与管理后台服务（支持按需拉起与 `--keep-alive` 常驻）：
 
 ```bash
-# 1. 复制模板到用户 LaunchAgents 目录
-cp docs/hosting/com.idis.agent.plist ~/Library/LaunchAgents/
+# 1. 注册并加载 LaunchAgent（默认按需拉起；如使用 --tls-tailscale 或 --wifi 建议加 --keep-alive）
+idis daemon install --keep-alive -- --web --web-bind 127.0.0.1:8787 --wifi
 
-# 2. 按需编辑 ProgramArguments 中的 idis 绝对路径与参数
-#    默认监听 127.0.0.1:8787（管理端按需唤醒，观看端开启后动态分配 0.0.0.0 随机端口）
-
-# 3. 加载启用
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.idis.agent.plist
-
-# 4. 卸载停用
-launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.idis.agent.plist
+# 2. 查看状态 / 重启 / 升级后迁移配置 / 卸载
+idis daemon status
+idis daemon reload
+idis daemon migrate
+idis daemon uninstall
 ```
 
-> 提示：如需通过 `launchd` 后台采集屏幕或移动窗口，请确保对应可执行文件已获得 macOS「屏幕录制」与「辅助功能」权限。
+### 升级免重授 macOS「屏幕录制 / 辅助功能」权限（一次性配置）
+
+裸命令行二进制每次通过 `mise` 或原地替换升级时，文件路径与临时签名哈希（`cdhash`）都会改变，导致 macOS TCC 判定为新程序并要求重新勾选「屏幕录制」与「辅助功能」。运行一次持久签名配置即可永久解决：
+
+```bash
+# 本地桌面终端（会弹一次 Touch ID / 密码框信任本地代码签名证书）
+idis daemon codesign-setup
+
+# 若通过 SSH 远程连接 Mac，可加 --sudo-trust 走终端 sudo 写入信任
+idis daemon codesign-setup --sudo-trust
+
+# 如有自有 Apple Developer ID 证书，也可显式指定签名身份
+idis daemon codesign-setup --identity "Developer ID Application: Your Name (TEAMID)"
+
+# 随时查看当前签名与 TCC 稳定性状态
+idis daemon codesign-status
+```
+
+执行后，`idis` 会：
+1. 创建独立无弹窗签名钥匙串 `~/Library/Keychains/idis-codesign.keychain-db`（10 年期本地代码签名证书，不触碰用户 `login.keychain-db` 密码）；
+2. 将当前二进制原子封装进固定 Bundle ID（`com.mrlyc.idis`）的 `~/Library/Application Support/idis/idis.app` 并校验签名锚点不含 `cdhash`；
+3. 自动迁移已注册的 LaunchAgent 指向 `idis.app/Contents/MacOS/idis` 并重启服务。
+
+完成上述配置并在 **系统设置 → 隐私与安全性** 中最后一次勾选 `idis` 后，后续通过 Web 管理端「系统状态」一键升级（实时 SSE 推送状态 + GitHub Releases RSS 精确版本解析）或执行 `idis update --migrate --reload-daemon`（含 `mise` 托管），都会自动把新版本同步进 `idis.app` 并复用同一签名身份无感重签，无需再次授权。
+
+> 若偏好手动管理 plist，仓库也保留了模板：[docs/hosting/com.idis.agent.plist](hosting/com.idis.agent.plist)，可复制至 `~/Library/LaunchAgents/` 后用 `launchctl bootstrap` / `bootout` 加载与卸载。
 
 ---
 

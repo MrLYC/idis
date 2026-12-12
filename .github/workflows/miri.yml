@@ -61,7 +61,7 @@ jobs:
             filters: "log_events:: metrics::"
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust nightly with Miri
         uses: dtolnay/rust-toolchain@nightly

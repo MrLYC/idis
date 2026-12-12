@@ -1049,7 +1049,7 @@ void id_macos_inject_stylus_proximity(
         id_tag_injected_event(ev);
         CGEventSetIntegerValueField(ev, kCGTabletProximityEventDeviceID, 1);
         CGEventSetIntegerValueField(ev, kCGTabletProximityEventEnterProximity, entering != 0 ? 1 : 0);
-        CGEventSetIntegerValueField(ev, kCGTabletProximityEventPointingDeviceType, 1);
+        CGEventSetIntegerValueField(ev, kCGTabletProximityEventPointerType, 1);
         CGEventPost(kCGSessionEventTap, ev);
         CFRelease(ev);
     }

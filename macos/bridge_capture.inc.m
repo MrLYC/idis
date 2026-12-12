@@ -826,13 +826,14 @@ static void id_configure_sc_capture_resolution(
         return NULL;
     }
 
+    OSStatus profSt = noErr;
     if (self.useHEVC) {
-        VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel);
+        profSt = VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel);
     } else {
         // Main Profile + CABAC gives ~15-25% higher sharpness/efficiency than Baseline CAVLC at the
         // same intra-only bitrate while remaining universally supported by iOS 12 A7 VTDecompressionSession
         // and all desktop/mobile MSE browsers.
-        OSStatus profSt = VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
+        profSt = VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
         if (profSt == noErr) {
             VTSessionSetProperty(session, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CABAC);
         } else {
@@ -3334,8 +3335,10 @@ int32_t id_macos_supports_hardware_hevc(void) {
                 NULL,
                 &probe
             );
-            if (st == noErr && probe) {
-                gSupported = 1;
+            if (probe) {
+                if (st == noErr) {
+                    gSupported = 1;
+                }
                 VTCompressionSessionInvalidate(probe);
                 CFRelease(probe);
             }

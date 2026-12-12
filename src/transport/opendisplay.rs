@@ -37,7 +37,7 @@ use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -46,9 +46,10 @@ const RECEIVER_SILENCE_TIMEOUT: Duration = Duration::from_secs(6);
 const SENDER_PING_INTERVAL: Duration = Duration::from_secs(2);
 const CURSOR_POLL_INTERVAL: Duration = Duration::from_millis(16);
 
+#[cfg(not(target_os = "macos"))]
 fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
 }

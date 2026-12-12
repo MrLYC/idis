@@ -251,9 +251,14 @@ pub fn write_file_atomic_private(path: &Path, content: &[u8]) -> anyhow::Result<
     }
     #[cfg(windows)]
     {
-        // Match Unix `rename(2)` EISDIR semantics: never rename an existing directory out of the way.
-        if let Ok(meta) = fs::symlink_metadata(path) {
-            if meta.is_dir() {
+        // Rust's `std::fs::rename` on Windows uses `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` /
+        // `SetFileInformationByHandle(FileRenameInfo)` so replacing an existing file is single-step
+        // atomic with ZERO `NotFound` gap for concurrent readers. Retry briefly only on transient
+        // sharing locks (`ERROR_SHARING_VIOLATION` = 32 / `ERROR_ACCESS_DENIED` = 5), never when
+        // target is a directory.
+        let mut last_err = None;
+        for attempt in 0..8u32 {
+            if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
                 let _ = fs::remove_file(&tmp_path);
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
@@ -261,21 +266,24 @@ pub fn write_file_atomic_private(path: &Path, content: &[u8]) -> anyhow::Result<
                 )
                 .into());
             }
-            // `std::fs::rename` fails on Windows when `path` already exists; swap via backup with rollback.
-            let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-            let backup = path.with_file_name(format!(".{base_name}.{pid}.{seq}.bak"));
-            let _ = fs::remove_file(&backup);
-            if let Err(e) = fs::rename(path, &backup) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(e.into());
+            match fs::rename(&tmp_path, path) {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e)
+                    if matches!(e.raw_os_error(), Some(5 | 32)) && attempt + 1 < 8 =>
+                {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(2 * (attempt as u64 + 1)));
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    break;
+                }
             }
-            if let Err(e) = fs::rename(&tmp_path, path) {
-                let _ = fs::rename(&backup, path);
-                let _ = fs::remove_file(&tmp_path);
-                return Err(e.into());
-            }
-            let _ = fs::remove_file(&backup);
-        } else if let Err(e) = fs::rename(&tmp_path, path) {
+        }
+        if let Some(e) = last_err {
             let _ = fs::remove_file(&tmp_path);
             return Err(e.into());
         }

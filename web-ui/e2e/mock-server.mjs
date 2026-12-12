@@ -562,6 +562,20 @@ export async function startMockAdminServer() {
       res.end(metricsText);
       return;
     }
+    if (req.method === 'GET' && p === '/api/admin/events') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-store',
+        Connection: 'keep-alive',
+      });
+      res.write('retry: 3000\nevent: ready\ndata: {"seq":1,"pending":0}\n\n');
+      const keepalive = setInterval(() => {
+        if (!res.writableEnded) res.write(': ping\n\n');
+      }, 15000);
+      keepalive.unref();
+      req.on('close', () => clearInterval(keepalive));
+      return;
+    }
     if (req.method === 'GET' && p === '/api/admin/state') {
       pollCount += 1;
       return sendJson(res, 200, state);

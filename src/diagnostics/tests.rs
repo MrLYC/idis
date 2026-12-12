@@ -1,0 +1,1269 @@
+use super::*;
+use std::path::Path;
+
+#[test]
+fn knowledge_graph_integrity_is_valid() {
+    let mut ids = HashSet::new();
+    for n in GRAPH_NODES {
+        assert!(ids.insert(n.id), "duplicate node id: {}", n.id);
+        assert!(!n.source_files.is_empty(), "node {} missing source_files", n.id);
+        assert!(n.layer <= 2, "node {} layer must be 0..=2", n.id);
+    }
+    for e in GRAPH_EDGES {
+        assert!(ids.contains(e.from), "dangling edge.from: {}", e.from);
+        assert!(ids.contains(e.to), "dangling edge.to: {}", e.to);
+        assert_ne!(e.from, e.to, "self-loop edge on {}", e.from);
+    }
+    for entry in crate::log_events::CATALOG {
+        if let Some(diag) = &entry.diagnostic {
+            assert!(
+                ids.contains(diag.node_id),
+                "catalog event {} points to unknown node: {}",
+                entry.id,
+                diag.node_id
+            );
+        }
+    }
+}
+
+#[test]
+fn direct_event_id_binds_knowledge_graph_without_substring_matching() {
+    let now = 1_700_000_500u64;
+    let rt = RuntimeDiagnosticInput {
+        version: "0.5.6".into(),
+        os: "macos".into(),
+        arch: "arm64".into(),
+        screen_recording_required: true,
+        screen_recording_granted: true,
+        accessibility_required: true,
+        accessibility_granted: true,
+        ..Default::default()
+    };
+    // Intentionally use completely arbitrary reworded text that matches ZERO legacy substrings:
+    // direct `event_id` binding must still attribute `web_stream` (IDIS-3206) and `permissions` -> `input_gestures` (IDIS-3401).
+    let logs = vec![
+        LogEntry {
+            ts: now - 3,
+            level: "WARN".into(),
+            target: "idis::events".into(),
+            event_id: Some("IDIS-3206".into()),
+            message: "[IDIS-3206] completely reworded tls warning".into(),
+        },
+        LogEntry {
+            ts: now - 2,
+            level: "WARN".into(),
+            target: "idis::events".into(),
+            event_id: Some("IDIS-3401".into()),
+            message: "[IDIS-3401] completely reworded input drop".into(),
+        },
+    ];
+    let report = analyze_at(now, DiagnosticSymptom::Auto, &rt, &logs, &[]);
+    assert_eq!(report.overall_status, Severity::Warn);
+    assert!(
+        report.root_cause_ids.contains(&"web_stream".to_string()),
+        "IDIS-3206 must directly bind web_stream: {:?}",
+        report.root_cause_ids
+    );
+    assert!(
+        report.root_cause_ids.contains(&"permissions".to_string()),
+        "IDIS-3401 also_implicates must surface permissions root cause: {:?}",
+        report.root_cause_ids
+    );
+    assert!(
+        report.downstream_ids.contains(&"input_gestures".to_string()),
+        "IDIS-3401 must mark input_gestures downstream of permissions: {:?}",
+        report.downstream_ids
+    );
+    let ws_node = report.nodes.iter().find(|n| n.id == "web_stream").unwrap();
+    assert_eq!(ws_node.evidence[0].event_id.as_deref(), Some("IDIS-3206"));
+
+    // Plain uncoded text without `event_id` or `[IDIS-XXXX]` must NOT trigger substring matches.
+    let uncoded = vec![LogEntry {
+        ts: now - 1,
+        level: "WARN".into(),
+        target: "idis::web::routes".into(),
+        event_id: None,
+        message: "TLS initialization failed without event code".into(),
+    }];
+    let r_uncoded = analyze_at(now, DiagnosticSymptom::Auto, &rt, &uncoded, &[]);
+    assert_eq!(r_uncoded.overall_status, Severity::Ok);
+    assert!(r_uncoded.root_cause_ids.is_empty());
+}
+
+#[test]
+fn causal_attribution_separates_root_cause_from_downstream() {
+    let now = 1_700_000_500u64;
+    let rt = RuntimeDiagnosticInput {
+        version: "0.5.3".into(),
+        os: "macos".into(),
+        arch: "arm64".into(),
+        screen_recording_required: true,
+        screen_recording_granted: false,
+        ..Default::default()
+    };
+    let logs = vec![
+        LogEntry {
+            ts: now - 10,
+            level: "ERROR".into(),
+            target: "idis::events".into(),
+            event_id: Some("IDIS-2202".into()),
+            message: "[IDIS-2202] failed to start display capture/encoder: denied".into(),
+        },
+        LogEntry {
+            ts: now - 5,
+            level: "WARN".into(),
+            target: "idis::events".into(),
+            event_id: Some("IDIS-3203".into()),
+            message: "[IDIS-3203] Standalone capture backend terminated unexpectedly".into(),
+        },
+    ];
+    let report = analyze_at(now, DiagnosticSymptom::BlackScreen, &rt, &logs, &[]);
+    assert_eq!(report.overall_status, Severity::Error);
+    assert!(
+        report.root_cause_ids.contains(&"permissions".to_string()),
+        "permissions must be identified as root cause: {:?}",
+        report.root_cause_ids
+    );
+    assert!(
+        report.downstream_ids.contains(&"capture_macos".to_string()),
+        "capture_macos must be attributed as downstream of permissions: {:?}",
+        report.downstream_ids
+    );
+    assert!(
+        report.downstream_ids.contains(&"web_stream".to_string()),
+        "web_stream must be attributed as downstream of capture_macos: {:?}",
+        report.downstream_ids
+    );
+    assert!(report.issue_url.starts_with(GITHUB_NEW_ISSUE_BASE));
+    assert!(report.feedback_markdown.contains("系统权限门禁"));
+    assert!(
+        !report.feedback_markdown.contains("涉及代码")
+            && !report.feedback_markdown.contains("定位代码")
+            && !report.feedback_markdown.contains("src/platform/macos.rs"),
+        "self-check feedback_markdown must not expose source code locations:\n{}",
+        report.feedback_markdown
+    );
+}
+
+#[test]
+fn stale_logs_beyond_window_do_not_trigger_false_red_alert() {
+    let now = 1_700_005_000u64;
+    let rt = RuntimeDiagnosticInput {
+        version: "0.5.3".into(),
+        os: "macos".into(),
+        arch: "arm64".into(),
+        screen_recording_required: true,
+        screen_recording_granted: true,
+        accessibility_required: true,
+        accessibility_granted: true,
+        ..Default::default()
+    };
+    let old_logs = vec![LogEntry {
+        ts: now - 1800, // 30 minutes ago
+        level: "ERROR".into(),
+        target: "idis::events".into(),
+        event_id: Some("IDIS-2301".into()),
+        message: "[IDIS-2301] FFmpeg capture process exited unexpectedly".into(),
+    }];
+    let report = analyze_at(now, DiagnosticSymptom::Auto, &rt, &old_logs, &[]);
+    assert_eq!(report.overall_status, Severity::Info);
+    assert!(report.root_cause_ids.is_empty());
+}
+
+#[test]
+fn feedback_report_and_issue_url_scrub_all_pii() {
+    let now = 1_700_000_500u64;
+    let rt = RuntimeDiagnosticInput {
+        version: "0.5.3".into(),
+        os: "macos".into(),
+        arch: "arm64".into(),
+        config_corrupt: true,
+        config_parse_error: Some(
+            "failed to parse /Users/alice/secret.yaml with token=supersecret99 from 192.168.1.42".into(),
+        ),
+        ..Default::default()
+    };
+    let logs = vec![LogEntry {
+        ts: now - 2,
+        level: "WARN".into(),
+        target: "idis::events".into(),
+        event_id: Some("IDIS-1202".into()),
+        message: "[IDIS-1202] Failed viewer passcode attempt from 100.88.12.34 fp:aabbccddeeff0011".into(),
+    }];
+    let report = analyze_at(now, DiagnosticSymptom::CannotConnect, &rt, &logs, &[]);
+    for secret in ["alice", "supersecret99", "192.168.1.42", "100.88.12.34", "aabbccddeeff0011"] {
+        assert!(
+            !report.feedback_markdown.contains(secret),
+            "feedback_markdown leaked PII `{secret}`:\n{}",
+            report.feedback_markdown
+        );
+        assert!(
+            !report.issue_url.contains(secret),
+            "issue_url leaked PII `{secret}`"
+        );
+    }
+}
+
+#[test]
+fn browser_player_causal_attribution_distinguishes_root_cause_and_downstream() {
+    let now = 1_700_000_500u64;
+    let rt = RuntimeDiagnosticInput {
+        version: "0.5.4".into(),
+        os: "macos".into(),
+        arch: "arm64".into(),
+        screen_recording_required: true,
+        screen_recording_granted: true,
+        accessibility_required: true,
+        accessibility_granted: true,
+        ..Default::default()
+    };
+
+    // Case 1: Standalone browser MSE error -> browser_player is root_cause
+    let client_events = vec![ClientDiagnosticEvent {
+        ts_ms: (now - 3) * 1000,
+        kind: "mse_error".into(),
+        summary: "MSE SourceBuffer appendBuffer 失败".into(),
+        detail: "QuotaExceededError on /Users/alice/app".into(),
+    }];
+    let r1 = analyze_at_with_client_events(
+        now,
+        DiagnosticSymptom::BlackScreen,
+        &rt,
+        &[],
+        &[],
+        &client_events,
+    );
+    assert_eq!(r1.nodes.len(), 13);
+    assert_eq!(r1.analyzed_client_event_count, 1);
+    assert!(
+        r1.root_cause_ids.contains(&"browser_player".to_string()),
+        "standalone browser fault must be root_cause: {:?}",
+        r1.root_cause_ids
+    );
+    assert!(!r1.feedback_markdown.contains("alice"));
+
+    // Case 2: Backend web_stream error + viewer trace mse_error -> web_stream is root_cause, browser_player is downstream
+    let backend_logs = vec![LogEntry {
+        ts: now - 4,
+        level: "ERROR".into(),
+        target: "idis::web::mod".into(),
+        event_id: Some("IDIS-3201".into()),
+        message: "[IDIS-3201] Web viewer listener failed to bind".into(),
+    }];
+    let trace_events = vec![serde_json::json!({
+        "ts_unix_ms": (now - 2) * 1000,
+        "cat": "browser_fault",
+        "event": "ws_error",
+        "data": {"code": 1006}
+    })];
+    let r2 = analyze_at_with_client_events(
+        now,
+        DiagnosticSymptom::CannotConnect,
+        &rt,
+        &backend_logs,
+        &trace_events,
+        &[],
+    );
+    assert!(
+        r2.root_cause_ids.contains(&"web_stream".to_string()),
+        "web_stream should be root cause: {:?}",
+        r2.root_cause_ids
+    );
+    assert!(
+        r2.downstream_ids.contains(&"browser_player".to_string()),
+        "browser_player should be downstream of web_stream: {:?}",
+        r2.downstream_ids
+    );
+}
+
+#[test]
+fn crash_record_round_trip_and_pii_redaction() {
+    let dir = std::env::temp_dir().join(format!(
+        "idis-crash-test-{}",
+        std::process::id()
+    ));
+    let path = dir.join("last-crash.log");
+    let _ = std::fs::remove_file(&path);
+
+    write_crash_record_to(
+        &path,
+        "/Users/bob/src/session/mod.rs:42",
+        "panic in /Users/bob/project token=secret123 192.168.1.99",
+    );
+    let loaded = read_last_crash_record(&path).expect("crash record should load");
+    assert!(!loaded.message.contains("bob"));
+    assert!(!loaded.message.contains("secret123"));
+    assert!(!loaded.message.contains("192.168.1.99"));
+    assert!(!loaded.location.contains("bob"));
+    assert!(loaded.location.contains("src/session/mod.rs:42"));
+
+    let rt = RuntimeDiagnosticInput {
+        version: "0.5.4".into(),
+        os: "macos".into(),
+        arch: "arm64".into(),
+        last_crash: Some(loaded),
+        ..Default::default()
+    };
+    let report = analyze_at(1_700_000_500, DiagnosticSymptom::Auto, &rt, &[], &[]);
+    assert!(report.has_crash_record);
+    assert_eq!(report.overall_status, Severity::Error);
+    assert!(report.root_cause_ids.contains(&"config_lifecycle".to_string()));
+    assert!(report.feedback_markdown.contains("进程崩溃"));
+
+    clear_last_crash_record(&path);
+    assert!(read_last_crash_record(&path).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rust_backtrace_and_macos_ips_crash_parsing_attribution_and_dismissal() {
+    // 1) Rust backtrace skips panic-hook boilerplate & scrubs PII
+    let raw_bt = "\
+   0: std::backtrace::Backtrace::force_capture
+         at /rustc/hash/library/std/src/backtrace.rs:330:18
+   1: idis::diagnostics::install_panic_hook::{{closure}}
+         at /Users/alice/idis/src/diagnostics.rs:140:22
+   2: std::panicking::rust_panic_with_hook
+         at /rustc/hash/library/std/src/panicking.rs:800:13
+   3: idis::web::ws_stream::handle_ws_stream
+         at /Users/alice/idis/src/web/ws_stream.rs:1330:9
+   4: idis::web::routes::handle_connection
+         at /home/bob/work/src/web/routes.rs:1600:5
+";
+    let frames = parse_scrubbed_rust_backtrace(raw_bt);
+    assert_eq!(frames.len(), 2, "boilerplate frames should be trimmed: {frames:?}");
+    assert!(frames[0].contains("handle_ws_stream") && frames[0].contains("src/web/ws_stream.rs:1330:9"));
+    assert!(!frames[0].contains("alice"));
+    assert!(!frames[1].contains("bob"));
+
+    let dir = std::env::temp_dir().join(format!("idis-ips-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let panic_path = dir.join("idis-last-crash.log");
+    write_crash_record_with_backtrace(
+        &panic_path,
+        "/Users/alice/src/web/ws_stream.rs:1330:9",
+        "index out of bounds",
+        &frames,
+    );
+    let panic_rec = read_last_crash_record(&panic_path).expect("panic record with backtrace");
+    assert_eq!(panic_rec.backtrace.len(), 2);
+    assert_eq!(classify_crash_node(&panic_rec), "web_stream");
+
+    // 2) macOS .ips native crash parsing + attribution to capture_macos + stack in markdown
+    let ips_dir = dir.join("DiagnosticReports");
+    std::fs::create_dir_all(&ips_dir).unwrap();
+    let other_ips = ips_dir.join("Safari-2026-01-01.ips");
+    std::fs::write(&other_ips, "{\"app_name\":\"Safari\"}\n{\"procName\":\"Safari\"}").unwrap();
+
+    let idis_ips_content = r#"{"app_name":"idis","app_version":"0.5.6","bug_type":"309"}
+{
+  "procName": "idis",
+  "app_version": "0.5.6",
+  "cpuType": "ARM-64",
+  "faultingThread": 0,
+  "exception": {
+"type": "EXC_BAD_ACCESS",
+"signal": "SIGSEGV",
+"subtype": "KERN_INVALID_ADDRESS at 0x0000000000000018 from /Users/carol/idis"
+  },
+  "termination": {
+"reasons": ["Namespace SIGNAL, Code 11 Segmentation fault: 11"]
+  },
+  "usedImages": [
+{ "name": "libsystem_kernel.dylib", "path": "/usr/lib/system/libsystem_kernel.dylib" },
+{ "name": "idis", "path": "/Users/carol/.local/bin/idis" },
+{ "name": "ScreenCaptureKit", "path": "/System/Library/Frameworks/ScreenCaptureKit.framework/ScreenCaptureKit" }
+  ],
+  "threads": [
+{
+  "triggered": true,
+  "frames": [
+    { "imageIndex": 0, "symbol": "__pthread_kill", "symbolLocation": 8 },
+    { "imageIndex": 1, "symbol": "id_macos_capture_start", "symbolLocation": 144 },
+    { "imageIndex": 2, "symbol": "-[SCStream startCaptureWithCompletionHandler:]", "symbolLocation": 52 }
+  ]
+}
+  ]
+}"#;
+    let ips_path = ips_dir.join("idis-2026-12-06-104500.ips");
+    std::fs::write(&ips_path, idis_ips_content).unwrap();
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let parsed = scan_macos_ips_reports_in(&ips_dir, now, 0).expect("must find & parse idis .ips");
+    assert_eq!(parsed.kind, "macos_ips");
+    assert_eq!(parsed.signal.as_deref(), Some("EXC_BAD_ACCESS (SIGSEGV)"));
+    assert!(parsed.location.contains("id_macos_capture_start+144"), "got {}", parsed.location);
+    assert!(!parsed.message.contains("carol"), "must scrub username in .ips message");
+    assert_eq!(parsed.backtrace.len(), 3);
+    assert_eq!(classify_crash_node(&parsed), "capture_macos");
+
+    let rt = RuntimeDiagnosticInput {
+        version: "0.5.6".into(),
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        screen_recording_required: true,
+        screen_recording_granted: true,
+        last_crash: Some(parsed),
+        ..Default::default()
+    };
+    let report = analyze_at(now, DiagnosticSymptom::BlackScreen, &rt, &[], &[]);
+    assert!(report.has_crash_record);
+    assert_eq!(report.overall_status, Severity::Error);
+    assert!(
+        report.root_cause_ids.contains(&"capture_macos".to_string()),
+        "native ScreenCaptureKit crash must attribute capture_macos: {:?}",
+        report.root_cause_ids
+    );
+    assert!(report.feedback_markdown.contains("最近崩溃调用栈"));
+    assert!(report.feedback_markdown.contains("id_macos_capture_start+144"));
+    assert!(!report.feedback_markdown.contains("carol"));
+
+    // 3) Dismissing crash suppresses older .ips reports without deleting the system .ips file!
+    clear_last_crash_record(&panic_path);
+    let dismissed = read_crash_dismissed_ts(&panic_path);
+    assert!(dismissed >= now.saturating_sub(2));
+    assert!(
+        scan_macos_ips_reports_in(&ips_dir, now, dismissed + 1).is_none(),
+        "dismissed .ips must no longer re-trigger crash alert"
+    );
+    assert!(ips_path.exists(), "must never delete Apple's system .ips file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn quantitative_tuning_covers_resolution_mismatch_slow_decode_network_and_browser() {
+    let now = 1_700_000_500u64;
+
+    // Case 1: iPad resolution oversampling (5120x2880 coded vs 2360x1640 native) + aspect mismatch
+    let rt_res = RuntimeDiagnosticInput {
+        version: "0.5.6".into(),
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        screen_recording_required: true,
+        screen_recording_granted: true,
+        active_ipad_sessions: 1,
+        cfg_width: 2560,
+        cfg_height: 1440,
+        cfg_fps: 60,
+        cfg_bitrate_mbps: 24,
+        cfg_hidpi: 2,
+        cfg_max_pixel_edge: 0,
+        cfg_adaptive_quality: true,
+        cfg_auto_max_in_flight: true,
+        ipad_sessions: vec![SessionTelemetryInput {
+            transport: "wifi".into(),
+            native_width: 2360,
+            native_height: 1640,
+            logical_width: 2560,
+            logical_height: 1440,
+            coded_width: 5120,
+            coded_height: 2880,
+            hidpi: 2,
+            frames_sent: 300,
+            dropped_frames: 0,
+            actual_fps: 60.0,
+            actual_bitrate_kbps: 20000,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let r_res = analyze_at(now, DiagnosticSymptom::LagStutter, &rt_res, &[], &[]);
+    let res_rec = r_res
+        .recommended_tuning
+        .iter()
+        .find(|r| r.category == "resolution_mismatch")
+        .expect("must recommend resolution alignment for 3.8x oversampled iPad");
+    assert_eq!(res_rec.settings_patch["hidpi"], 1);
+    assert_eq!(res_rec.settings_patch["max_pixel_edge"], 2360);
+    assert!(r_res.root_cause_ids.contains(&"virtual_display".to_string()));
+
+    // Case 2: Slow client hardware decoder over USB (high RTT + low actual_fps)
+    let rt_dec = RuntimeDiagnosticInput {
+        version: "0.5.6".into(),
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        screen_recording_required: true,
+        screen_recording_granted: true,
+        active_ipad_sessions: 1,
+        cfg_fps: 60,
+        cfg_bitrate_mbps: 16,
+        cfg_hidpi: 2,
+        cfg_max_pixel_edge: 0,
+        cfg_adaptive_quality: true,
+        cfg_auto_max_in_flight: false,
+        cfg_max_in_flight: 6,
+        ipad_sessions: vec![SessionTelemetryInput {
+            transport: "usb".into(),
+            native_width: 2048,
+            native_height: 1536,
+            logical_width: 1024,
+            logical_height: 768,
+            coded_width: 2048,
+            coded_height: 1536,
+            hidpi: 2,
+            frames_sent: 120,
+            dropped_frames: 5,
+            actual_fps: 22.0,
+            actual_bitrate_kbps: 5000,
+            in_flight: 6,
+            max_in_flight: 6,
+            auto_max_in_flight: false,
+            abr_tier: 0,
+            rtt_ms: Some(190),
+        }],
+        ..Default::default()
+    };
+    let r_dec = analyze_at(now, DiagnosticSymptom::LagStutter, &rt_dec, &[], &[]);
+    let dec_rec = r_dec
+        .recommended_tuning
+        .iter()
+        .find(|r| r.category == "client_decode_slow")
+        .expect("must detect slow USB client decoder");
+    assert_eq!(dec_rec.settings_patch["hidpi"], 1);
+    assert_eq!(dec_rec.settings_patch["max_pixel_edge"], 1600);
+    assert_eq!(dec_rec.settings_patch["fps"], 24);
+    assert_eq!(dec_rec.settings_patch["auto_max_in_flight"], true);
+    let rt_dec_applied = RuntimeDiagnosticInput {
+        cfg_hidpi: 1,
+        cfg_max_pixel_edge: 1600,
+        cfg_fps: 24,
+        cfg_auto_max_in_flight: true,
+        ..rt_dec
+    };
+    let r_dec2 = analyze_at(now, DiagnosticSymptom::LagStutter, &rt_dec_applied, &[], &[]);
+    assert!(
+        !r_dec2.recommended_tuning.iter().any(|r| r.category == "client_decode_slow"),
+        "client_decode_slow must converge in 1 click after applying its patch"
+    );
+
+    // Case 2b: Moderate RTT (<180ms) on a 2048x1536 iPad already aligned at max_pixel_edge=2048
+    // must NOT nag the user to shrink 2048px -> 1920px (non-integer scaling blur for ~12% pixels);
+    // and static low-RTT desktop with zero drops must NOT false-positive as client_decode_slow.
+    let rt_2048_aligned = RuntimeDiagnosticInput {
+        version: "0.6.4".into(),
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        screen_recording_required: true,
+        screen_recording_granted: true,
+        active_ipad_sessions: 1,
+        cfg_fps: 30,
+        cfg_bitrate_mbps: 12,
+        cfg_hidpi: 1,
+        cfg_max_pixel_edge: 2048,
+        cfg_adaptive_quality: true,
+        cfg_auto_max_in_flight: true,
+        cfg_max_in_flight: 4,
+        ipad_sessions: vec![SessionTelemetryInput {
+            transport: "usb".into(),
+            native_width: 2048,
+            native_height: 1536,
+            logical_width: 1024,
+            logical_height: 768,
+            coded_width: 2048,
+            coded_height: 1536,
+            hidpi: 1,
+            frames_sent: 200,
+            dropped_frames: 0,
+            actual_fps: 28.0,
+            actual_bitrate_kbps: 6000,
+            in_flight: 2,
+            max_in_flight: 4,
+            auto_max_in_flight: true,
+            abr_tier: 0,
+            rtt_ms: Some(120),
+        }],
+        ..Default::default()
+    };
+    let r_2048 = analyze_at(now, DiagnosticSymptom::LagStutter, &rt_2048_aligned, &[], &[]);
+    assert!(
+        !r_2048
+            .recommended_tuning
+            .iter()
+            .any(|r| r.settings_patch.get("max_pixel_edge").is_some()),
+        "must not recommend shrinking 2048px -> 1920px when already 1:1 aligned and RTT < 180ms"
+    );
+    let rt_static_desktop = RuntimeDiagnosticInput {
+        cfg_fps: 60,
+        cfg_max_pixel_edge: 2048,
+        cfg_auto_max_in_flight: true,
+        ipad_sessions: vec![SessionTelemetryInput {
+            transport: "wifi".into(),
+            native_width: 2048,
+            native_height: 1536,
+            logical_width: 1024,
+            logical_height: 768,
+            coded_width: 2048,
+            coded_height: 1536,
+            hidpi: 2,
+            frames_sent: 100,
+            dropped_frames: 0,
+            actual_fps: 10.0,
+            actual_bitrate_kbps: 2000,
+            in_flight: 3,
+            max_in_flight: 4,
+            auto_max_in_flight: true,
+            abr_tier: 0,
+            rtt_ms: Some(25),
+        }],
+        ..rt_2048_aligned
+    };
+    let r_static = analyze_at(now, DiagnosticSymptom::Auto, &rt_static_desktop, &[], &[]);
+    assert!(
+        !r_static
+            .recommended_tuning
+            .iter()
+            .any(|r| r.category == "client_decode_slow"),
+        "static low-RTT desktop with zero drops must not trigger client_decode_slow"
+    );
+
+    // Case 3: Wi-Fi network congestion (ABR T2 + 15% drop ratio + ABR disabled)
+    let rt_net = RuntimeDiagnosticInput {
+        version: "0.5.6".into(),
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        screen_recording_required: true,
+        screen_recording_granted: true,
+        active_ipad_sessions: 1,
+        max_abr_tier: 2,
+        total_dropped_frames: 45,
+        cfg_fps: 60,
+        cfg_bitrate_mbps: 20,
+        cfg_hidpi: 1,
+        cfg_max_pixel_edge: 0,
+        cfg_adaptive_quality: false,
+        cfg_auto_max_in_flight: false,
+        cfg_max_in_flight: 6,
+        ipad_sessions: vec![SessionTelemetryInput {
+            transport: "wifi".into(),
+            native_width: 2360,
+            native_height: 1640,
+            logical_width: 1180,
+            logical_height: 820,
+            coded_width: 1180,
+            coded_height: 820,
+            hidpi: 1,
+            frames_sent: 255,
+            dropped_frames: 45,
+            actual_fps: 36.0,
+            actual_bitrate_kbps: 9500,
+            in_flight: 5,
+            max_in_flight: 6,
+            auto_max_in_flight: false,
+            abr_tier: 2,
+            rtt_ms: Some(145),
+        }],
+        ..Default::default()
+    };
+    let r_net = analyze_at(now, DiagnosticSymptom::LagStutter, &rt_net, &[], &[]);
+    let net_rec = r_net
+        .recommended_tuning
+        .iter()
+        .find(|r| r.category == "network_congestion")
+        .expect("must compute concrete Wi-Fi tuning values");
+    let rec_br = net_rec.settings_patch["bitrate_mbps"].as_u64().unwrap();
+    assert!((4..=8).contains(&rec_br), "expected safe bitrate 4..=8 Mbps, got {rec_br}");
+    assert_eq!(net_rec.settings_patch["fps"], 30);
+    assert_eq!(net_rec.settings_patch["adaptive_quality"], true);
+    assert_eq!(net_rec.settings_patch["auto_max_in_flight"], true);
+
+    // Case 4: Browser OOM tab_crash triggers concrete web viewer downgrade patch
+    let rt_web = RuntimeDiagnosticInput {
+        version: "0.5.6".into(),
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        screen_recording_required: true,
+        screen_recording_granted: true,
+        cfg_web_fps: 60,
+        cfg_web_bitrate_mbps: 16,
+        cfg_web_hidpi: 2,
+        cfg_web_max_pixel_edge: 0,
+        ..Default::default()
+    };
+    let ce = vec![ClientDiagnosticEvent {
+        ts_ms: (now - 5) * 1000,
+        kind: "tab_crash".into(),
+        summary: "标签页崩溃重载".into(),
+        detail: "age=12s".into(),
+    }];
+    let r_web = analyze_at_with_client_events(now, DiagnosticSymptom::LagStutter, &rt_web, &[], &[], &ce);
+    let web_rec = r_web
+        .recommended_tuning
+        .iter()
+        .find(|r| r.category == "browser_decode_pressure")
+        .expect("tab_crash must recommend concrete web viewer settings");
+    assert_eq!(web_rec.settings_patch["web_bitrate_mbps"], 6);
+    assert_eq!(web_rec.settings_patch["web_fps"], 24);
+    assert_eq!(web_rec.settings_patch["web_hidpi"], 1);
+    assert_eq!(web_rec.settings_patch["web_max_pixel_edge"], 1600);
+    assert!(r_web.feedback_markdown.contains("自检定量调优建议"));
+    // Verify 1-click fixed-point idempotency after applying browser_decode_pressure patch
+    let rt_web_applied = RuntimeDiagnosticInput {
+        cfg_web_fps: 24,
+        cfg_web_bitrate_mbps: 6,
+        cfg_web_hidpi: 1,
+        cfg_web_max_pixel_edge: 1600,
+        ..rt_web
+    };
+    let r_web2 = analyze_at_with_client_events(now, DiagnosticSymptom::LagStutter, &rt_web_applied, &[], &[], &ce);
+    assert!(
+        !r_web2.recommended_tuning.iter().any(|r| r.category == "browser_decode_pressure"),
+        "browser_decode_pressure must converge in 1 click after applying its patch"
+    );
+}
+
+#[test]
+fn all_node_source_files_and_unique_topo_ranks_exist() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut ranks = HashSet::new();
+    for n in GRAPH_NODES {
+        assert!(
+            ranks.insert(n.topo_rank),
+            "duplicate topo_rank {} on node {}",
+            n.topo_rank,
+            n.id
+        );
+        assert!(
+            (n.topo_rank as usize) < GRAPH_NODES.len(),
+            "topo_rank {} out of bounds for node {}",
+            n.topo_rank,
+            n.id
+        );
+        for rel in n.source_files {
+            let p = root.join(rel);
+            assert!(
+                p.exists(),
+                "DRIFT GUARD FAILED: node {} references non-existent source file `{}`",
+                n.id,
+                rel
+            );
+        }
+    }
+    assert_eq!(ranks.len(), GRAPH_NODES.len());
+}
+
+#[test]
+fn critical_browser_faults_bidirectional_parity_with_frontend() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let files = [
+        "src/web/viewer.html",
+        "web-ui/src/utils/clientDiagnostics.ts",
+        "web-ui/src/api.ts",
+        "web-ui/src/utils/directPip.ts",
+    ];
+    let mut emitted = HashSet::new();
+    for rel in files {
+        let content = std::fs::read_to_string(root.join(rel))
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        for (marker, quote) in [
+            ("reportViewerFault('", '\''),
+            ("reportViewerFault(\"", '"'),
+            ("recordClientFault('", '\''),
+            ("recordClientFault(\"", '"'),
+        ] {
+            let mut rest = content.as_str();
+            while let Some(idx) = rest.find(marker) {
+                let after = &rest[idx + marker.len()..];
+                if let Some(end) = after.find(quote) {
+                    emitted.insert(after[..end].to_string());
+                    rest = &after[end + 1..];
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    let backend: HashSet<String> = CRITICAL_BROWSER_FAULTS.iter().map(|s| (*s).to_string()).collect();
+    for f in &backend {
+        assert!(
+            emitted.contains(f),
+            "DRIFT GUARD FAILED: backend CRITICAL_BROWSER_FAULTS entry `{f}` is never emitted by frontend"
+        );
+    }
+    for f in &emitted {
+        assert!(
+            backend.contains(f),
+            "DRIFT GUARD FAILED: frontend emits `{f}` which is missing from CRITICAL_BROWSER_FAULTS"
+        );
+    }
+}
+
+#[test]
+fn tla_diagnostics_spec_matches_rust_graph_topology() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tla = std::fs::read_to_string(root.join("docs/tla/DiagnosticsCausalGraph.tla"))
+        .expect("docs/tla/DiagnosticsCausalGraph.tla must exist");
+
+    // 1) Verify every node id & exact topo_rank matches TLA+ Nodes & TopoRank.
+    let mut tla_edge_count = 0usize;
+    for line in tla.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("<<\"") && trimmed.contains("\", \"") {
+            tla_edge_count += 1;
+        }
+    }
+    assert_eq!(
+        tla_edge_count,
+        GRAPH_EDGES.len(),
+        "TLA+ Edges cardinality ({tla_edge_count}) diverged from GRAPH_EDGES ({})",
+        GRAPH_EDGES.len()
+    );
+    for n in GRAPH_NODES {
+        let node_lit = format!("\"{}\"", n.id);
+        assert!(
+            tla.contains(&node_lit),
+            "TLA+ DiagnosticsCausalGraph.tla missing node `{}`",
+            n.id
+        );
+        let rank_pattern = format!("|-> {}", n.topo_rank);
+        let has_rank_line = tla.lines().any(|l| {
+            let t = l.trim();
+            t.starts_with(n.id) && t.contains(&rank_pattern)
+        });
+        assert!(
+            has_rank_line,
+            "TLA+ DiagnosticsCausalGraph.tla TopoRank mismatch for `{}` (expected {})",
+            n.id,
+            n.topo_rank
+        );
+    }
+    for e in GRAPH_EDGES {
+        let edge_lit = format!("<<\"{}\", \"{}\">>", e.from, e.to);
+        assert!(
+            tla.contains(&edge_lit),
+            "TLA+ DiagnosticsCausalGraph.tla missing edge {edge_lit}"
+        );
+    }
+}
+
+#[test]
+fn same_layer_cycle_and_exhaustive_attribution_invariants() {
+    // 1) Explicit regression test for the same-layer mutual cycle `web_stream <-> p2p_relay`
+    let now = 1_700_000_500u64;
+    let rt = RuntimeDiagnosticInput {
+        version: "0.5.4".into(),
+        os: "macos".into(),
+        arch: "arm64".into(),
+        screen_recording_required: true,
+        screen_recording_granted: true,
+        accessibility_required: true,
+        accessibility_granted: true,
+        p2p_enabled: true,
+        p2p_total_viewers: 2,
+        p2p_fallback_viewers: 1,
+        ..Default::default()
+    };
+    let warn_logs = vec![LogEntry {
+        ts: now - 3,
+        level: "WARN".into(),
+        target: "idis::events".into(),
+        event_id: Some("IDIS-3202".into()),
+        message: "[IDIS-3202] Viewer WS timeout: no Pong received for >45s".into(),
+    }];
+    let report = analyze_at(now, DiagnosticSymptom::LagStutter, &rt, &warn_logs, &[]);
+    assert_eq!(report.overall_status, Severity::Warn);
+    assert_eq!(
+        report.root_cause_ids,
+        vec!["web_stream".to_string()],
+        "equal-severity web_stream<->p2p_relay cycle must elect web_stream as root cause, never empty!"
+    );
+    assert_eq!(report.downstream_ids, vec!["p2p_relay".to_string()]);
+    assert!(
+        report.summary.contains("定位到 1 处疑似根因"),
+        "summary must reflect located fault: {}",
+        report.summary
+    );
+
+    // 2) Exhaustive invariant check over ALL 2^13 = 8,192 (Ok/Warn) subsets of all 13 nodes
+    let rank_lookup: HashMap<&'static str, u8> =
+        GRAPH_NODES.iter().map(|n| (n.id, n.topo_rank)).collect();
+    for mask in 1u32..(1u32 << GRAPH_NODES.len()) {
+        let mut status = HashMap::with_capacity(GRAPH_NODES.len());
+        for (i, n) in GRAPH_NODES.iter().enumerate() {
+            let s = if (mask & (1 << i)) != 0 { Severity::Warn } else { Severity::Ok };
+            status.insert(n.id, s);
+        }
+        let caused_by = compute_causal_attribution(&status);
+        let roots: Vec<&str> = GRAPH_NODES
+            .iter()
+            .filter(|n| status[n.id] >= Severity::Warn && !caused_by.contains_key(n.id))
+            .map(|n| n.id)
+            .collect();
+        assert!(!roots.is_empty(), "mask={mask:#x} had abnormal nodes but empty root_cause_ids!");
+        // Verify strict dominance asymmetry
+        for (to, froms) in &caused_by {
+            for from in froms {
+                assert!(
+                    !caused_by.get(from).is_some_and(|v| v.contains(to)),
+                    "mutual dominance cycle between {from} and {to} at mask={mask:#x}"
+                );
+            }
+        }
+    }
+
+    // 3) Exhaustive mixed-severity (Ok/Warn/Error = 3^6 = 729) over the entire cyclic core
+    let cyclic_core = [
+        "virtual_display",
+        "capture_macos",
+        "usb_transport",
+        "wifi_transport",
+        "web_stream",
+        "p2p_relay",
+    ];
+    let sevs = [Severity::Ok, Severity::Warn, Severity::Error];
+    for mut code in 1usize..729usize {
+        let mut status: HashMap<&'static str, Severity> =
+            GRAPH_NODES.iter().map(|n| (n.id, Severity::Ok)).collect();
+        for node in cyclic_core {
+            status.insert(node, sevs[code % 3]);
+            code /= 3;
+        }
+        let caused_by = compute_causal_attribution(&status);
+        let roots: Vec<&str> = GRAPH_NODES
+            .iter()
+            .filter(|n| status[n.id] >= Severity::Warn && !caused_by.contains_key(n.id))
+            .map(|n| n.id)
+            .collect();
+        assert!(!roots.is_empty(), "mixed-severity cyclic core produced empty root causes!");
+        for (to, froms) in &caused_by {
+            for from in froms {
+                assert!(edge_dominates(status[from], rank_lookup[from], status[to], rank_lookup[to]));
+                assert!(!edge_dominates(status[to], rank_lookup[to], status[from], rank_lookup[from]));
+            }
+        }
+    }
+}
+
+#[test]
+fn offscreen_window_log_triggers_capture_macos_root_cause() {
+    let now = 1_700_000_500u64;
+    let rt = RuntimeDiagnosticInput {
+        version: "0.5.4".into(),
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        screen_recording_required: true,
+        screen_recording_granted: true,
+        ..Default::default()
+    };
+    let logs = vec![LogEntry {
+        ts: now - 5,
+        level: "WARN".to_string(),
+        target: "idis::events".to_string(),
+        event_id: Some("IDIS-2201".into()),
+        message: "[IDIS-2201] [web-screen:window:42] Target window is off-screen or minimized (on_screen=false) — macOS ScreenCaptureKit cannot deliver frames until restored".to_string(),
+    }];
+    let report = analyze_at(now, DiagnosticSymptom::Auto, &rt, &logs, &[]);
+    assert_eq!(report.overall_status, Severity::Warn);
+    assert!(
+        report.root_cause_ids.contains(&"capture_macos".to_string()),
+        "expected capture_macos root cause, got: {:?}",
+        report.root_cause_ids
+    );
+}
+
+#[test]
+fn gray_failure_probes_surface_in_self_check() {
+    let now = 1_700_000_500u64;
+    let rt = RuntimeDiagnosticInput {
+        version: "0.5.4".into(),
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        screen_recording_required: true,
+        screen_recording_granted: true,
+        ..Default::default()
+    };
+    // 1) Universal backend 3s zero-frame WARN -> web_stream root cause
+    let zero_logs = vec![LogEntry {
+        ts: now - 2,
+        level: "WARN".into(),
+        target: "idis::events".into(),
+        event_id: Some("IDIS-3205".into()),
+        message: "[IDIS-3205] [web-stream] WebSocket viewer #7 received zero video frames after 3s (target=standalone)".into(),
+    }];
+    let r1 = analyze_at(now, DiagnosticSymptom::Auto, &rt, &zero_logs, &[]);
+    assert_eq!(r1.overall_status, Severity::Warn);
+    assert!(
+        r1.root_cause_ids.contains(&"web_stream".to_string()),
+        "expected web_stream root cause for 3s zero-frame WARN, got: {:?}",
+        r1.root_cause_ids
+    );
+
+    // 2) Frontend gray-failure probes (pip_black_frame, pip_close_failed, mse_stall) -> browser_player root cause
+    for kind in ["pip_black_frame", "pip_close_failed", "mse_stall"] {
+        let ce = vec![ClientDiagnosticEvent {
+            ts_ms: (now - 1) * 1000,
+            kind: kind.into(),
+            summary: format!("probe {kind}"),
+            detail: "synthetic".into(),
+        }];
+        let r = analyze_at_with_client_events(now, DiagnosticSymptom::Auto, &rt, &[], &[], &ce);
+        assert_eq!(r.overall_status, Severity::Warn, "kind={kind} must elevate status to Warn");
+        assert!(
+            r.root_cause_ids.contains(&"browser_player".to_string()),
+            "kind={kind} must surface browser_player root cause, got: {:?}",
+            r.root_cause_ids
+        );
+    }
+
+    // 3) TLS/Tailscale cert init failure log -> web_stream root cause
+    let tls_logs = vec![LogEntry {
+        ts: now - 3,
+        level: "WARN".into(),
+        target: "idis::events".into(),
+        event_id: Some("IDIS-3206".into()),
+        message: "[IDIS-3206] TLS initialization failed (falling back to plain HTTP): tailscale cert failed".into(),
+    }];
+    let r_tls = analyze_at(now, DiagnosticSymptom::CannotConnect, &rt, &tls_logs, &[]);
+    assert_eq!(r_tls.overall_status, Severity::Warn);
+    assert!(
+        r_tls.root_cause_ids.contains(&"web_stream".to_string()),
+        "TLS init failure must surface web_stream root cause, got: {:?}",
+        r_tls.root_cause_ids
+    );
+
+    // 4) Auth brute-force 429 rate-limit log (IDIS-1205) -> auth_lock Error root cause
+    let bf_logs = vec![LogEntry {
+        ts: now - 2,
+        level: "WARN".into(),
+        target: "idis::events".into(),
+        event_id: Some("IDIS-1205".into()),
+        message: "[IDIS-1205] [web <redacted> -> <redacted>] Rate-limited brute-force authentication attempt (scope=admin, entry=login)".into(),
+    }];
+    let r_bf = analyze_at(now, DiagnosticSymptom::Auto, &rt, &bf_logs, &[]);
+    assert_eq!(r_bf.overall_status, Severity::Error);
+    assert!(
+        r_bf.root_cause_ids.contains(&"auth_lock".to_string()),
+        "IDIS-1205 brute-force 429 must surface auth_lock root cause, got: {:?}",
+        r_bf.root_cause_ids
+    );
+
+    // 5) Wi-Fi / USB video send deadline failure logs (IDIS-3107 / IDIS-3004)
+    let wifi_send_logs = vec![LogEntry {
+        ts: now - 2,
+        level: "WARN".into(),
+        target: "idis::events".into(),
+        event_id: Some("IDIS-3107".into()),
+        message: "[IDIS-3107] [<redacted>] Wi-Fi video send failed after 137513 frames: write_vectored frame deadline exceeded (5001ms)".into(),
+    }];
+    let r_wsend = analyze_at(now, DiagnosticSymptom::Auto, &rt, &wifi_send_logs, &[]);
+    assert_eq!(r_wsend.overall_status, Severity::Warn);
+    assert!(
+        r_wsend.root_cause_ids.contains(&"wifi_transport".to_string()),
+        "IDIS-3107 video send failure must surface wifi_transport root cause, got: {:?}",
+        r_wsend.root_cause_ids
+    );
+
+    let usb_send_logs = vec![LogEntry {
+        ts: now - 2,
+        level: "WARN".into(),
+        target: "idis::events".into(),
+        event_id: Some("IDIS-3004".into()),
+        message: "[IDIS-3004] [<redacted>] USB video send failed after 500 frames: broken pipe".into(),
+    }];
+    let r_usend = analyze_at(now, DiagnosticSymptom::CannotConnect, &rt, &usb_send_logs, &[]);
+    assert_eq!(r_usend.overall_status, Severity::Warn);
+    assert!(
+        r_usend.root_cause_ids.contains(&"usb_transport".to_string()),
+        "IDIS-3004 video send failure must surface usb_transport root cause, got: {:?}",
+        r_usend.root_cause_ids
+    );
+}
+
+#[test]
+fn long_session_low_drop_ratio_does_not_false_positive_or_downgrade_bitrate() {
+    let now = 1_796_958_217u64;
+    // 1) Long-running 66-minute session: 53,931 frames sent, 148 cumulative drops (0.27%),
+    //    ABR back at T0, steady Wi-Fi RTT 72ms -> must be healthy with zero bitrate downgrade.
+    let rt_long = RuntimeDiagnosticInput {
+        version: "0.6.1".into(),
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        screen_recording_required: true,
+        screen_recording_granted: true,
+        active_ipad_sessions: 1,
+        max_abr_tier: 0,
+        total_dropped_frames: 148,
+        cfg_fps: 30,
+        cfg_bitrate_mbps: 10,
+        cfg_hidpi: 2,
+        cfg_adaptive_quality: true,
+        cfg_auto_max_in_flight: true,
+        cfg_max_in_flight: 4,
+        ipad_sessions: vec![SessionTelemetryInput {
+            transport: "wifi".into(),
+            native_width: 2048,
+            native_height: 1536,
+            logical_width: 1024,
+            logical_height: 768,
+            coded_width: 2048,
+            coded_height: 1536,
+            hidpi: 2,
+            frames_sent: 53_931,
+            dropped_frames: 148,
+            actual_fps: 15.0,
+            actual_bitrate_kbps: 200,
+            in_flight: 1,
+            max_in_flight: 3,
+            auto_max_in_flight: true,
+            abr_tier: 0,
+            rtt_ms: Some(72),
+        }],
+        ..Default::default()
+    };
+    let r_long = analyze_at(now, DiagnosticSymptom::Auto, &rt_long, &[], &[]);
+    assert_eq!(
+        r_long.overall_status,
+        Severity::Ok,
+        "0.27% lifetime drop ratio at ABR T0 must not false-warn: {:?}",
+        r_long.root_cause_ids
+    );
+    assert!(
+        !r_long.root_cause_ids.contains(&"wifi_transport".to_string()),
+        "wifi_transport must not be flagged for 0.27% lifetime drops"
+    );
+    assert!(
+        !r_long
+            .recommended_tuning
+            .iter()
+            .any(|r| r.category == "network_congestion"),
+        "must not repeatedly recommend bitrate downgrade on healthy long-running session: {:?}",
+        r_long.recommended_tuning
+    );
+
+    // 2) Genuine high drop ratio (45 drops / 195 total = 23.1%) while ABR is still T0:
+    //    must flag wifi_transport AND distinguish ABR T0 vs congestion tier T2 cleanly.
+    let rt_drop = RuntimeDiagnosticInput {
+        total_dropped_frames: 45,
+        ipad_sessions: vec![SessionTelemetryInput {
+            frames_sent: 150,
+            dropped_frames: 45,
+            ..rt_long.ipad_sessions[0].clone()
+        }],
+        ..rt_long.clone()
+    };
+    let r_drop = analyze_at(now, DiagnosticSymptom::Auto, &rt_drop, &[], &[]);
+    assert_eq!(r_drop.overall_status, Severity::Warn);
+    assert!(r_drop.root_cause_ids.contains(&"wifi_transport".to_string()));
+    let rec = r_drop
+        .recommended_tuning
+        .iter()
+        .find(|r| r.category == "network_congestion")
+        .expect("23% drop ratio must trigger network_congestion recommendation");
+    assert!(
+        rec.summary.contains("ABR 档位 T0 · 拥塞等级 T2"),
+        "summary must not mislabel congestion tier as ABR tier: {}",
+        rec.summary
+    );
+
+    // 3) Zero-delivered stalled stream fallback (>= 30 drops, 0 frames sent) still warns.
+    let rt_stalled = RuntimeDiagnosticInput {
+        total_dropped_frames: 40,
+        ipad_sessions: vec![SessionTelemetryInput {
+            frames_sent: 0,
+            dropped_frames: 40,
+            ..rt_long.ipad_sessions[0].clone()
+        }],
+        ..rt_long
+    };
+    let r_stalled = analyze_at(now, DiagnosticSymptom::Auto, &rt_stalled, &[], &[]);
+    assert_eq!(r_stalled.overall_status, Severity::Warn);
+    assert!(r_stalled.root_cause_ids.contains(&"wifi_transport".to_string()));
+}
+
+#[test]
+fn wifi_send_timeout_diagnostics_detects_disconnect_and_converges_in_one_click() {
+    let now = 1_700_005_000u64;
+    let base_rt = RuntimeDiagnosticInput {
+        version: "0.6.4".into(),
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        screen_recording_required: true,
+        screen_recording_granted: true,
+        accessibility_required: true,
+        accessibility_granted: true,
+        wifi_enabled: true,
+        cfg_wifi_send_timeout_secs: 8,
+        ..Default::default()
+    };
+
+    // 1) Recent IDIS-3107 write timeout at SO_SNDTIMEO=8s -> recommends 12s, converges in 1 click
+    let recent_logs = vec![LogEntry {
+        ts: now - 10,
+        level: "WARN".into(),
+        target: "idis::events".into(),
+        event_id: Some("IDIS-3107".into()),
+        message: "[IDIS-3107] [<redacted>] Wi-Fi video send failed after 65321 frames: write timeout (SO_SNDTIMEO=8s, elapsed=8003ms): Resource temporarily unavailable (os error 35)".into(),
+    }];
+    let r1 = analyze_at(now, DiagnosticSymptom::Auto, &base_rt, &recent_logs, &[]);
+    assert_eq!(r1.overall_status, Severity::Warn);
+    assert!(r1.root_cause_ids.contains(&"wifi_transport".to_string()));
+    let rec1 = r1
+        .recommended_tuning
+        .iter()
+        .find(|r| r.category == "wifi_send_timeout")
+        .expect("IDIS-3107 write timeout must emit wifi_send_timeout tuning recommendation");
+    assert_eq!(rec1.settings_patch["wifi_send_timeout_secs"], 12);
+
+    // Apply 1-click patch (8s -> 12s) and re-analyze -> must converge cleanly!
+    let rt_applied = RuntimeDiagnosticInput {
+        cfg_wifi_send_timeout_secs: 12,
+        ..base_rt.clone()
+    };
+    let r1_after = analyze_at(now, DiagnosticSymptom::Auto, &rt_applied, &recent_logs, &[]);
+    assert!(
+        !r1_after
+            .recommended_tuning
+            .iter()
+            .any(|r| r.category == "wifi_send_timeout"),
+        "wifi_send_timeout recommendation must converge in 1 click after applying 12s, got {:?}",
+        r1_after.recommended_tuning
+    );
+
+    // 2) Historical (>15m ago) legacy v0.6.3 `os error 35` IDIS-3107 log while still at 8s
+    //    must STILL surface actionable Warn + tuning recommendation, and converge once raised to 12s.
+    let legacy_hist_logs = vec![LogEntry {
+        ts: now - 2400, // 40 minutes ago
+        level: "WARN".into(),
+        target: "idis::events".into(),
+        event_id: Some("IDIS-3107".into()),
+        message: "[IDIS-3107] [<redacted>] Wi-Fi video send failed after 65321 frames: Resource temporarily unavailable (os error 35)".into(),
+    }];
+    let r_hist = analyze_at(now, DiagnosticSymptom::Auto, &base_rt, &legacy_hist_logs, &[]);
+    assert_eq!(r_hist.overall_status, Severity::Warn);
+    assert!(r_hist.root_cause_ids.contains(&"wifi_transport".to_string()));
+    let rec_hist = r_hist
+        .recommended_tuning
+        .iter()
+        .find(|r| r.category == "wifi_send_timeout")
+        .expect("historical legacy EAGAIN disconnect must still suggest raising wifi_send_timeout_secs");
+    assert_eq!(rec_hist.settings_patch["wifi_send_timeout_secs"], 12);
+
+    let r_hist_after = analyze_at(now, DiagnosticSymptom::Auto, &rt_applied, &legacy_hist_logs, &[]);
+    assert!(
+        !r_hist_after
+            .recommended_tuning
+            .iter()
+            .any(|r| r.category == "wifi_send_timeout"),
+        "historical legacy disconnect must clear once timeout raised to 12s"
+    );
+
+    // 3) Non-timeout peer reset (Broken pipe / Connection reset) must NOT suggest raising timeout
+    let reset_logs = vec![LogEntry {
+        ts: now - 5,
+        level: "WARN".into(),
+        target: "idis::events".into(),
+        event_id: Some("IDIS-3107".into()),
+        message: "[IDIS-3107] [<redacted>] Wi-Fi video send failed after 100 frames: Broken pipe (os error 32)".into(),
+    }];
+    let r_reset = analyze_at(now, DiagnosticSymptom::Auto, &base_rt, &reset_logs, &[]);
+    assert!(
+        !r_reset
+            .recommended_tuning
+            .iter()
+            .any(|r| r.category == "wifi_send_timeout"),
+        "Broken pipe must not false-recommend raising wifi_send_timeout_secs"
+    );
+}

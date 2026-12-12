@@ -1,0 +1,842 @@
+//! Code-derived log knowledge graph & causal self-check analyzer.
+//!
+//! Combines strong-typed runtime state probes (permissions, lock state, config corruption,
+//! capture errors, ABR/P2P/input telemetry) with time-windowed log & structured debug-trace
+//! pattern matching across 13 orthogonal fault domains and directed causal propagation edges.
+//!
+//! All output excerpts and pre-filled GitHub Issue reports are strictly scrubbed through
+//! `crate::debug_trace` sanitizers to guarantee zero PII leakage.
+
+use crate::debug_trace::{redact_bundle_network_text, sanitize_log_message};
+use crate::log_events::LogCode;
+use crate::web::LogEntry;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(super) const GITHUB_NEW_ISSUE_BASE: &str = "https://github.com/MrLYC/idis/issues/new";
+pub(super) const RECENT_WINDOW_SECS: u64 = 300;
+pub(super) const CRASH_RECENT_WINDOW_SECS: u64 = 7 * 24 * 3600;
+const MAX_EVIDENCE_PER_NODE: usize = 6;
+pub(super) const MAX_ISSUE_BODY_CHARS: usize = 3600;
+
+/// Canonical list of browser-side critical fault event names accepted by `/api/debug/event`
+/// even when `--debug` is off so frontend MSE/PiP/JS crashes are captured automatically.
+/// Guarded by `critical_browser_faults_bidirectional_parity_with_frontend` unit test.
+pub const CRITICAL_BROWSER_FAULTS: &[&str] = &[
+    "mse_unsupported",
+    "codec_unsupported",
+    "mse_error",
+    "mse_stall",
+    "sourcebuffer_error",
+    "quota_exceeded",
+    "pip_error",
+    "pip_black_frame",
+    "pip_close_failed",
+    "ws_error",
+    "js_error",
+    "tab_crash",
+    "p2p_ice_failed",
+    "api_error",
+];
+
+pub fn is_critical_browser_fault(event_name: &str) -> bool {
+    CRITICAL_BROWSER_FAULTS.contains(&event_name)
+}
+
+
+mod crash;
+mod graph;
+mod tuning;
+#[cfg(test)]
+mod tests;
+
+pub use crash::*;
+pub use graph::*;
+use tuning::{
+    build_feedback_and_issue_url, classify_browser_fault, compute_causal_attribution,
+    compute_drop_congestion, compute_tuning_recommendations, edge_dominates, truncate_chars,
+};
+
+fn scrub_text(input: &str) -> String {
+    let s1 = sanitize_log_message(input);
+    redact_bundle_network_text(&s1)
+}
+
+pub(super) fn percent_encode_uri(input: &str) -> String {
+    crate::web::percent_encode_query_val(input)
+}
+
+pub(super) fn push_evidence(
+    map: &mut HashMap<&'static str, Vec<DiagnosticEvidence>>,
+    node_id: &'static str,
+    ev: DiagnosticEvidence,
+) {
+    let list = map.entry(node_id).or_default();
+    if let Some(existing) = list
+        .iter_mut()
+        .find(|x| x.kind == ev.kind && x.summary == ev.summary)
+    {
+        existing.count += ev.count;
+        if ev.severity > existing.severity {
+            existing.severity = ev.severity;
+        }
+        return;
+    }
+    if list.len() < MAX_EVIDENCE_PER_NODE {
+        list.push(ev);
+    }
+}
+
+/// Run the knowledge-graph self-check analyzer over runtime state, recent logs, and debug events.
+pub fn analyze(
+    symptom: DiagnosticSymptom,
+    rt: &RuntimeDiagnosticInput,
+    logs: &[LogEntry],
+    trace_events: &[Value],
+) -> DiagnosticReport {
+    analyze_with_client_events(symptom, rt, logs, trace_events, &[])
+}
+
+pub fn analyze_with_client_events(
+    symptom: DiagnosticSymptom,
+    rt: &RuntimeDiagnosticInput,
+    logs: &[LogEntry],
+    trace_events: &[Value],
+    client_events: &[ClientDiagnosticEvent],
+) -> DiagnosticReport {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    analyze_at_with_client_events(now_secs, symptom, rt, logs, trace_events, client_events)
+}
+
+pub fn analyze_at(
+    now_secs: u64,
+    symptom: DiagnosticSymptom,
+    rt: &RuntimeDiagnosticInput,
+    logs: &[LogEntry],
+    trace_events: &[Value],
+) -> DiagnosticReport {
+    analyze_at_with_client_events(now_secs, symptom, rt, logs, trace_events, &[])
+}
+
+pub fn analyze_at_with_client_events(
+    now_secs: u64,
+    symptom: DiagnosticSymptom,
+    rt: &RuntimeDiagnosticInput,
+    logs: &[LogEntry],
+    trace_events: &[Value],
+    client_events: &[ClientDiagnosticEvent],
+) -> DiagnosticReport {
+    let mut evidence_map: HashMap<&'static str, Vec<DiagnosticEvidence>> = HashMap::new();
+
+    // ==================== 1. Strong-typed Live Runtime Probes ====================
+    if rt.screen_recording_required && !rt.screen_recording_granted {
+        push_evidence(
+            &mut evidence_map,
+            "permissions",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Error,
+                event_id: None,
+                summary: "未授予 macOS「屏幕录制」权限".into(),
+                detail: "当前进程无屏幕录制授权，无法采集桌面或应用窗口画面。".into(),
+                remediation: "前往系统设置 → 隐私与安全性 → 屏幕录制，启用 idis 后重启应用。".into(),
+                source_hint: "src/platform/macos.rs".into(),
+                count: 1,
+            },
+        );
+    }
+    if rt.accessibility_required && !rt.accessibility_granted && (rt.allow_input || symptom == DiagnosticSymptom::InputFailed) {
+        push_evidence(
+            &mut evidence_map,
+            "permissions",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: if rt.allow_input { Severity::Warn } else { Severity::Info },
+                event_id: None,
+                summary: "未授予 macOS「辅助功能」权限".into(),
+                detail: "远程鼠标点击、键盘输入与边缘手势会被系统静默丢弃。".into(),
+                remediation: "前往系统设置 → 隐私与安全性 → 辅助功能，启用 idis（立即生效）。".into(),
+                source_hint: "src/platform/macos.rs".into(),
+                count: 1,
+            },
+        );
+    }
+    if let Some(ref code) = rt.last_capture_error_code {
+        let target_node = if code == "screen_recording_denied" {
+            "permissions"
+        } else if rt.os == "macos" {
+            "capture_macos"
+        } else {
+            "capture_ffmpeg"
+        };
+        let detail = scrub_text(rt.last_capture_error_msg.as_deref().unwrap_or(code));
+        push_evidence(
+            &mut evidence_map,
+            target_node,
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Error,
+                event_id: None,
+                summary: format!("最近一次屏幕采集报错 ({code})"),
+                detail,
+                remediation: if code == "screen_recording_denied" {
+                    "请先授予系统屏幕录制权限后重连。".into()
+                } else {
+                    "检查目标屏幕是否在线或尝试切换为镜像主屏后重连。".into()
+                },
+                source_hint: if rt.os == "macos" {
+                    "macos/bridge.m".into()
+                } else {
+                    "src/platform/ffmpeg_capture.rs".into()
+                },
+                count: 1,
+            },
+        );
+    }
+    if let Some(ref crash) = rt.last_crash {
+        let target_node = classify_crash_node(crash);
+        let crash_label = if crash.kind == "macos_ips" {
+            let sig = crash.signal.as_deref().unwrap_or("原生异常");
+            format!("检测到上次运行发生原生进程崩溃 ({sig} @ {})", scrub_text(&crash.location))
+        } else {
+            format!("检测到上次运行发生进程崩溃 (panic @ {})", scrub_text(&crash.location))
+        };
+        let detail_with_frame = if let Some(top_frame) = crash.backtrace.first() {
+            format!(
+                "{} | 栈顶: {}",
+                scrub_text(&crash.message),
+                scrub_text(top_frame)
+            )
+        } else {
+            scrub_text(&crash.message)
+        };
+        push_evidence(
+            &mut evidence_map,
+            target_node,
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Error,
+                event_id: None,
+                summary: crash_label,
+                detail: truncate_chars(&detail_with_frame, 200),
+                remediation: "建议点击「一键提 GitHub Issue」将脱敏崩溃定位与调用栈反馈给开发者，反馈后可清除此崩溃标记。".into(),
+                source_hint: scrub_text(&crash.location),
+                count: 1,
+            },
+        );
+    }
+    if rt.config_corrupt {
+        let detail = scrub_text(
+            rt.config_parse_error
+                .as_deref()
+                .unwrap_or("配置文件语法解析失败，当前已进入只读保护"),
+        );
+        push_evidence(
+            &mut evidence_map,
+            "config_lifecycle",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Error,
+                event_id: None,
+                summary: "配置文件 idis.yaml 语法损坏（只读保护中）".into(),
+                detail,
+                remediation: "在「全局配置 → 配置文件」中修正 YAML 语法，或点击「强制重建默认配置」。".into(),
+                source_hint: "src/session/mod.rs".into(),
+                count: 1,
+            },
+        );
+    }
+    if rt.low_power {
+        let sev = if matches!(
+            symptom,
+            DiagnosticSymptom::CannotConnect
+                | DiagnosticSymptom::BlackScreen
+                | DiagnosticSymptom::LagStutter
+        ) {
+            Severity::Warn
+        } else {
+            Severity::Info
+        };
+        push_evidence(
+            &mut evidence_map,
+            "config_lifecycle",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: sev,
+                event_id: None,
+                summary: "极简省电模式当前已开启".into(),
+                detail: "省电模式会暂停所有对外网页观看、关闭 P2P 并限制 iPad 为 15fps / 4Mbps。".into(),
+                remediation: "如需恢复网页观看或高帧率画质，点击顶部状态条「省电模式」关闭。".into(),
+                source_hint: "src/session/config_store.rs".into(),
+                count: 1,
+            },
+        );
+    }
+    if rt.host_screen_locked {
+        push_evidence(
+            &mut evidence_map,
+            "auth_lock",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: if rt.host_lock_enforced { Severity::Warn } else { Severity::Info },
+                event_id: None,
+                summary: if rt.host_lock_enforced {
+                    "主机当前已锁屏，锁屏保护策略已生效".into()
+                } else {
+                    "主机当前已锁屏（策略延迟计时中）".into()
+                },
+                detail: "锁屏期间投屏可能会暂停或断开，并拦截远程输入。".into(),
+                remediation: "解锁主机屏幕后自动恢复，或在「全局配置 → 锁屏后策略」中调整。".into(),
+                source_hint: "src/session/lock_policy.rs".into(),
+                count: 1,
+            },
+        );
+    }
+    if rt.pending_approvals_count > 0 {
+        push_evidence(
+            &mut evidence_map,
+            "auth_lock",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Warn,
+                event_id: None,
+                summary: format!("有 {} 个设备/浏览器正在等待管理员审批", rt.pending_approvals_count),
+                detail: "未点允许前，等待端会停留在等待审批页而看不到画面。".into(),
+                remediation: "点击页面顶部待审批横幅中的「本次允许」或「允许并信任」。".into(),
+                source_hint: "src/web/mod.rs".into(),
+                count: rt.pending_approvals_count,
+            },
+        );
+    }
+    if rt.wifi_enabled && rt.lan_ip_count == 0 {
+        push_evidence(
+            &mut evidence_map,
+            "wifi_transport",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Warn,
+                event_id: None,
+                summary: "iPad Wi-Fi 已开启但未检测到局域网 IPv4 地址".into(),
+                detail: "电脑可能未接入局域网 Wi-Fi，其他设备无法通过局域网地址连入。".into(),
+                remediation: "检查电脑 Wi-Fi/有线网络连接，确保与 iPad 处于同一局域网。".into(),
+                source_hint: "src/netinfo.rs".into(),
+                count: 1,
+            },
+        );
+    }
+    if !rt.low_power && rt.view_token_enabled && rt.max_web_viewers > 0 && !rt.viewer_listener_active {
+        push_evidence(
+            &mut evidence_map,
+            "web_stream",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Error,
+                event_id: None,
+                summary: "对外浏览器观看已启用但观看端口未在监听".into(),
+                detail: format!("上限={} · 口令=已设置 · 端口监听=关", rt.max_web_viewers),
+                remediation: "前往「连接与总览」尝试先暂停再恢复观看，或重启 idis 重新绑定端口。".into(),
+                source_hint: "src/web/mod.rs".into(),
+                count: 1,
+            },
+        );
+    } else if !rt.low_power
+        && (!rt.view_token_enabled || rt.max_web_viewers == 0 || !rt.viewer_listener_active)
+        && symptom == DiagnosticSymptom::CannotConnect
+    {
+        push_evidence(
+            &mut evidence_map,
+            "web_stream",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Warn,
+                event_id: None,
+                summary: "对外浏览器观看当前未开启或已暂停".into(),
+                detail: format!(
+                    "口令={} · 上限={} · 端口监听={}",
+                    if rt.view_token_enabled { "已设置" } else { "未设置" },
+                    rt.max_web_viewers,
+                    if rt.viewer_listener_active { "开" } else { "关" }
+                ),
+                remediation: "前往「连接与总览」点击「开启观看 / 恢复观看」即可重新生成扫码链接。".into(),
+                source_hint: "src/web/mod.rs".into(),
+                count: 1,
+            },
+        );
+    }
+    let (total_frames, drop_ratio, drop_tier) = compute_drop_congestion(rt);
+    if rt.max_abr_tier > 0 || drop_tier > 0 {
+        push_evidence(
+            &mut evidence_map,
+            "wifi_transport",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Warn,
+                event_id: None,
+                summary: if total_frames >= 20 && drop_ratio >= 0.01 {
+                    format!(
+                        "检测到传输拥塞信号（ABR 档位 T{} · 累计丢帧 {} / {:.1}%）",
+                        rt.max_abr_tier,
+                        rt.total_dropped_frames,
+                        drop_ratio * 100.0
+                    )
+                } else {
+                    format!(
+                        "检测到传输拥塞信号（ABR 档位 T{} · 累计丢帧 {}）",
+                        rt.max_abr_tier, rt.total_dropped_frames
+                    )
+                },
+                detail: "局域网带宽波动或 RTT 升高会触发降档与丢帧。".into(),
+                remediation: "靠近路由器、切至 5GHz Wi-Fi 或改用 USB 数据线直连，也可适当调低码率。".into(),
+                source_hint: "src/session/data_channel.rs".into(),
+                count: 1,
+            },
+        );
+    }
+    if rt.any_session_paused && symptom == DiagnosticSymptom::BlackScreen {
+        push_evidence(
+            &mut evidence_map,
+            "wifi_transport",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Info,
+                event_id: None,
+                summary: "当前存在处于「已暂停」状态的 iPad 投屏会话".into(),
+                detail: "可能由边缘手势暂停或主机锁屏暂停触发。".into(),
+                remediation: "通过边缘手势恢复投屏，或断开后重连。".into(),
+                source_hint: "src/session/flow_control.rs".into(),
+                count: 1,
+            },
+        );
+    }
+    if rt.input_dropped_no_permission > 0 {
+        push_evidence(
+            &mut evidence_map,
+            "input_gestures",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Warn,
+                event_id: None,
+                summary: format!("已有 {} 次远程输入因缺少系统权限被丢弃", rt.input_dropped_no_permission),
+                detail: "主机收到了远程点击/按键，但无法注入到操作系统。".into(),
+                remediation: "请授予系统「辅助功能」权限。".into(),
+                source_hint: "src/session/data_channel.rs".into(),
+                count: rt.input_dropped_no_permission as usize,
+            },
+        );
+    }
+    if !rt.allow_input && (rt.input_dropped_view_only > 0 || symptom == DiagnosticSymptom::InputFailed) {
+        push_evidence(
+            &mut evidence_map,
+            "input_gestures",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Warn,
+                event_id: None,
+                summary: "全局「远程控屏」总开关当前为关闭状态（仅观看）".into(),
+                detail: format!(
+                    "当前处于仅观看模式（已忽略只读输入 {} 次）。",
+                    rt.input_dropped_view_only
+                ),
+                remediation: "点击顶部状态条「远程控屏」开启总开关，并在「在线连接」为对应观众点「允许控屏」。".into(),
+                source_hint: "src/session/data_channel.rs".into(),
+                count: 1,
+            },
+        );
+    }
+    if rt.input_decode_errors > 0 {
+        push_evidence(
+            &mut evidence_map,
+            "input_gestures",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Warn,
+                event_id: None,
+                summary: format!("发生 {} 次远程输入数据包解码失败", rt.input_decode_errors),
+                detail: "请反馈日志与客户端版本给开发者排查协议兼容问题。".into(),
+                remediation: "尝试重连设备，若持续出现请点击下方按钮提交 Issue。".into(),
+                source_hint: "src/session/data_channel.rs".into(),
+                count: rt.input_decode_errors as usize,
+            },
+        );
+    }
+    if rt.p2p_enabled && (rt.p2p_fallback_viewers > 0 || (rt.p2p_total_viewers >= 2 && rt.p2p_inactive_reason.is_some())) {
+        let reason = rt
+            .p2p_inactive_reason
+            .as_deref()
+            .unwrap_or("部分观众已回退直连");
+        push_evidence(
+            &mut evidence_map,
+            "p2p_relay",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Warn,
+                event_id: None,
+                summary: format!("局域网 P2P 接力未完全激活或发生回退（{reason}）"),
+                detail: format!(
+                    "在线 {} 位观众中，{} 位曾发生 P2P 回退直连。",
+                    rt.p2p_total_viewers, rt.p2p_fallback_viewers
+                ),
+                remediation: "已自动回退 WS 直连保底；如局域网屏蔽 WebRTC，可在「显示与手势 → 进阶调优」关闭 P2P。".into(),
+                source_hint: "src/web/p2p.rs".into(),
+                count: rt.p2p_fallback_viewers.max(1),
+            },
+        );
+    }
+    if let Some(ref err) = rt.auto_screenshot_error {
+        if !err.trim().is_empty() {
+            push_evidence(
+                &mut evidence_map,
+                "capture_ffmpeg",
+                DiagnosticEvidence {
+                    kind: "live_state",
+                    severity: Severity::Warn,
+                    event_id: None,
+                    summary: "持续截屏最近一次执行报错".into(),
+                    detail: scrub_text(err),
+                    remediation: "检查「全局配置 → 截屏保存路径」写入权限及目标屏幕是否在线。".into(),
+                    source_hint: "src/session/auto_screenshot.rs".into(),
+                    count: 1,
+                },
+            );
+        }
+    }
+
+    // ==================== 2. Time-Windowed Log Buffer Scan (Strict IDIS-XXXX Event ID Binding) ====================
+    let push_code_evidence = |evidence_map: &mut HashMap<&'static str, Vec<DiagnosticEvidence>>,
+                              code: LogCode,
+                              is_recent: bool,
+                              kind_recent: &'static str,
+                              kind_hist: &'static str,
+                              hist_suffix: &'static str,
+                              detail: String| {
+        let mut stack = vec![code];
+        while let Some(c) = stack.pop() {
+            let Some(diag) = c.diagnostic() else {
+                continue;
+            };
+            let effective_sev = if is_recent {
+                diag.severity
+            } else {
+                // Historical log (>5 min ago): keep as low-noise reference, never trigger false red alert!
+                Severity::Info
+            };
+            push_evidence(
+                evidence_map,
+                diag.node_id,
+                DiagnosticEvidence {
+                    kind: if is_recent { kind_recent } else { kind_hist },
+                    severity: effective_sev,
+                    event_id: Some(c.as_str().to_string()),
+                    summary: if is_recent {
+                        diag.summary.to_string()
+                    } else {
+                        format!("{}{hist_suffix}", diag.summary)
+                    },
+                    detail: detail.clone(),
+                    remediation: diag.remediation.to_string(),
+                    source_hint: diag.source_hint.to_string(),
+                    count: 1,
+                },
+            );
+            if let Some(extra) = diag.also_implicates {
+                stack.push(extra);
+            }
+        }
+    };
+
+    let recent_cutoff = now_secs.saturating_sub(RECENT_WINDOW_SECS);
+    for entry in logs {
+        let Some(code) = entry
+            .event_id
+            .as_deref()
+            .and_then(LogCode::from_code_str)
+            .or_else(|| LogCode::extract_from_message(&entry.message))
+        else {
+            continue;
+        };
+        let is_recent = entry.ts == 0 || entry.ts >= recent_cutoff;
+        let clean_detail = truncate_chars(&scrub_text(&entry.message), 160);
+        push_code_evidence(
+            &mut evidence_map,
+            code,
+            is_recent,
+            "recent_log",
+            "history_log",
+            "（历史记录）",
+            clean_detail,
+        );
+    }
+
+    // ==================== 3. Structured Debug Trace & Browser Fault Events Scan ====================
+    let recent_cutoff_ms = recent_cutoff.saturating_mul(1000);
+    for ev in trace_events {
+        let ts_ms = ev.get("ts_unix_ms").and_then(Value::as_u64).unwrap_or(0);
+        let is_recent = ts_ms == 0 || ts_ms >= recent_cutoff_ms;
+        let cat = ev.get("cat").and_then(Value::as_str).unwrap_or("");
+        let name = ev.get("event").and_then(Value::as_str).unwrap_or("");
+        let data_str = ev.get("data").map(|v| v.to_string()).unwrap_or_default();
+        if cat == "browser_fault" || is_critical_browser_fault(name) {
+            let (sev, sum, rem, hint) = classify_browser_fault(name);
+            let effective_sev = if is_recent { sev } else { Severity::Info };
+            push_evidence(
+                &mut evidence_map,
+                "browser_player",
+                DiagnosticEvidence {
+                    kind: "trace_event",
+                    severity: effective_sev,
+                    event_id: None,
+                    summary: if is_recent {
+                        sum.to_string()
+                    } else {
+                        format!("{sum}（历史事件）")
+                    },
+                    detail: truncate_chars(&scrub_text(&format!("[browser] {name}: {data_str}")), 160),
+                    remediation: rem.to_string(),
+                    source_hint: hint.to_string(),
+                    count: 1,
+                },
+            );
+            continue;
+        }
+        let Some(code) = ev
+            .get("data")
+            .and_then(|d| d.get("event_id"))
+            .and_then(Value::as_str)
+            .and_then(LogCode::from_code_str)
+            .or_else(|| LogCode::from_macos_trace_event(name))
+        else {
+            continue;
+        };
+        let clean_detail = truncate_chars(&scrub_text(&format!("[{cat}] {name}: {data_str}")), 160);
+        push_code_evidence(
+            &mut evidence_map,
+            code,
+            is_recent,
+            "trace_event",
+            "trace_event",
+            "（历史事件）",
+            clean_detail,
+        );
+    }
+
+    // ==================== 3b. Admin Browser Client-Side Diagnostic Events ====================
+    for cev in client_events.iter().take(40) {
+        let is_recent = cev.ts_ms == 0 || cev.ts_ms >= recent_cutoff_ms;
+        let (sev, default_sum, rem, hint) = classify_browser_fault(&cev.kind);
+        let effective_sev = if is_recent { sev } else { Severity::Info };
+        let clean_sum = if cev.summary.trim().is_empty() {
+            default_sum.to_string()
+        } else {
+            truncate_chars(&scrub_text(cev.summary.trim()), 100)
+        };
+        push_evidence(
+            &mut evidence_map,
+            "browser_player",
+            DiagnosticEvidence {
+                kind: "client_event",
+                severity: effective_sev,
+                event_id: None,
+                summary: if is_recent {
+                    clean_sum
+                } else {
+                    format!("{clean_sum}（历史记录）")
+                },
+                detail: truncate_chars(&scrub_text(&cev.detail), 160),
+                remediation: rem.to_string(),
+                source_hint: hint.to_string(),
+                count: 1,
+            },
+        );
+    }
+
+    // ==================== 3c. Quantitative Resolution, Decode & Network Tuning Advisor ====================
+    let recommended_tuning = compute_tuning_recommendations(
+        symptom,
+        rt,
+        logs,
+        trace_events,
+        client_events,
+        recent_cutoff,
+        recent_cutoff_ms,
+        &mut evidence_map,
+    );
+
+    // ==================== 4. Node Scoring & Causal Root-Cause Attribution ====================
+    let focus_set: HashSet<&str> = symptom.focus_nodes().iter().copied().collect();
+    let mut node_status: HashMap<&'static str, Severity> = HashMap::new();
+    let mut node_score: HashMap<&'static str, u32> = HashMap::new();
+
+    for spec in GRAPH_NODES {
+        let evs = evidence_map.get(spec.id).map(Vec::as_slice).unwrap_or(&[]);
+        let mut max_sev = Severity::Ok;
+        let mut score = 0u32;
+        for e in evs {
+            if e.severity > max_sev {
+                max_sev = e.severity;
+            }
+            score = score.saturating_add(e.severity.weight().saturating_mul((e.count.min(5)) as u32));
+        }
+        if focus_set.contains(spec.id) && max_sev >= Severity::Warn {
+            score = score.saturating_add(15);
+        }
+        node_status.insert(spec.id, max_sev);
+        node_score.insert(spec.id, score);
+    }
+
+    // Determine causal attribution using strict total-order dominance on (Severity, -topo_rank):
+    // guarantees the active dominance graph is ALWAYS a strict DAG (zero mutual-suppression cycles),
+    // so any non-empty set of >= Warn nodes ALWAYS yields >= 1 root_cause (verified by TLA+).
+    let caused_by_map = compute_causal_attribution(&node_status);
+
+    let mut nodes: Vec<DiagnosticNodeResult> = Vec::with_capacity(GRAPH_NODES.len());
+    let mut root_cause_ids = Vec::new();
+    let mut downstream_ids = Vec::new();
+
+    for spec in GRAPH_NODES {
+        let status = node_status.get(spec.id).copied().unwrap_or(Severity::Ok);
+        let score = node_score.get(spec.id).copied().unwrap_or(0);
+        let mut evs = evidence_map.remove(spec.id).unwrap_or_default();
+        evs.sort_by(|a, b| b.severity.cmp(&a.severity).then_with(|| b.count.cmp(&a.count)));
+        let caused_by: Vec<String> = caused_by_map
+            .get(spec.id)
+            .map(|v| v.iter().map(|s| (*s).to_string()).collect())
+            .unwrap_or_default();
+        let role = if status >= Severity::Warn {
+            if caused_by.is_empty() {
+                root_cause_ids.push(spec.id.to_string());
+                "root_cause".to_string()
+            } else {
+                downstream_ids.push(spec.id.to_string());
+                "downstream".to_string()
+            }
+        } else if status == Severity::Info {
+            "historical".to_string()
+        } else {
+            "healthy".to_string()
+        };
+        let remediation = evs
+            .first()
+            .map(|e| e.remediation.clone())
+            .unwrap_or_else(|| spec.default_hint.to_string());
+
+        nodes.push(DiagnosticNodeResult {
+            id: spec.id.to_string(),
+            label: spec.label.to_string(),
+            short_label: spec.short_label.to_string(),
+            layer: spec.layer,
+            status,
+            role,
+            score,
+            symptom_relevant: focus_set.is_empty() || focus_set.contains(spec.id),
+            caused_by,
+            source_files: spec.source_files.iter().map(|s| (*s).to_string()).collect(),
+            remediation,
+            evidence: evs,
+        });
+    }
+
+    // Sort root_cause_ids & downstream_ids by score descending for deterministic ranking
+    let score_lookup: HashMap<String, u32> = nodes.iter().map(|n| (n.id.clone(), n.score)).collect();
+    root_cause_ids.sort_by(|a, b| {
+        score_lookup
+            .get(b)
+            .copied()
+            .unwrap_or(0)
+            .cmp(&score_lookup.get(a).copied().unwrap_or(0))
+    });
+    downstream_ids.sort_by(|a, b| {
+        score_lookup
+            .get(b)
+            .copied()
+            .unwrap_or(0)
+            .cmp(&score_lookup.get(a).copied().unwrap_or(0))
+    });
+
+    let rank_lookup: HashMap<&'static str, u8> =
+        GRAPH_NODES.iter().map(|n| (n.id, n.topo_rank)).collect();
+    let edges: Vec<DiagnosticEdgeResult> = GRAPH_EDGES
+        .iter()
+        .map(|e| {
+            let from_sev = node_status.get(e.from).copied().unwrap_or(Severity::Ok);
+            let to_sev = node_status.get(e.to).copied().unwrap_or(Severity::Ok);
+            let from_rank = rank_lookup.get(e.from).copied().unwrap_or(u8::MAX);
+            let to_rank = rank_lookup.get(e.to).copied().unwrap_or(u8::MAX);
+            DiagnosticEdgeResult {
+                from: e.from.to_string(),
+                to: e.to.to_string(),
+                reason: e.reason.to_string(),
+                active: edge_dominates(from_sev, from_rank, to_sev, to_rank),
+            }
+        })
+        .collect();
+
+    let overall_status = nodes
+        .iter()
+        .map(|n| n.status)
+        .max()
+        .unwrap_or(Severity::Ok);
+
+    let label_map: BTreeMap<&str, &str> = GRAPH_NODES.iter().map(|n| (n.id, n.label)).collect();
+    let summary = if !root_cause_ids.is_empty() {
+        let top_labels: Vec<&str> = root_cause_ids
+            .iter()
+            .take(2)
+            .filter_map(|id| label_map.get(id.as_str()).copied())
+            .collect();
+        if downstream_ids.is_empty() {
+            format!("定位到 {} 处疑似根因：{}", root_cause_ids.len(), top_labels.join("、"))
+        } else {
+            format!(
+                "定位到 {} 处疑似根因（{}），并连带影响 {} 个下游模块",
+                root_cause_ids.len(),
+                top_labels.join("、"),
+                downstream_ids.len()
+            )
+        }
+    } else if overall_status == Severity::Info {
+        "当前运行状态正常，仅检测到少量常规状态提示或早期历史记录".to_string()
+    } else {
+        "未在当前运行态与近期日志中检测到异常（若问题刚发生，建议开启「调试日志」复现后再点击分析）"
+            .to_string()
+    };
+
+    let (issue_title, feedback_markdown, issue_url) = build_feedback_and_issue_url(
+        symptom,
+        overall_status,
+        &summary,
+        rt,
+        &nodes,
+        &root_cause_ids,
+        &downstream_ids,
+        &recommended_tuning,
+        logs.len(),
+        trace_events.len(),
+        client_events.len(),
+    );
+
+    DiagnosticReport {
+        generated_at: now_secs,
+        symptom,
+        symptom_label: symptom.label_zh().to_string(),
+        overall_status,
+        summary,
+        root_cause_ids,
+        downstream_ids,
+        nodes,
+        edges,
+        analyzed_log_count: logs.len(),
+        analyzed_event_count: trace_events.len(),
+        analyzed_client_event_count: client_events.len(),
+        has_crash_record: rt.last_crash.is_some(),
+        recent_window_secs: RECENT_WINDOW_SECS,
+        recommended_tuning,
+        feedback_markdown,
+        issue_title,
+        issue_url,
+    }
+}
+

@@ -1325,7 +1325,7 @@ pub const MAX_TRUSTED_DEVICES: usize = 256;
 pub const MAX_YAML_CONFIG_BYTES: usize = 256 * 1024;
 
 /// Reject YAML anchors (`&name`) and aliases (`*name`) outside quoted strings before passing
-/// untrusted YAML to `serde_yaml::from_str`, preventing exponential "Billion Laughs" OOM bombs.
+/// untrusted YAML to `serde_yaml_ng::from_str`, preventing exponential "Billion Laughs" OOM bombs.
 fn contains_yaml_anchor_or_alias(raw: &str) -> bool {
     for line in raw.lines() {
         let bytes = line.as_bytes();
@@ -1399,7 +1399,7 @@ impl UserConfigFile {
         let mut cfg: Self = if trimmed.is_empty() {
             Self::default()
         } else {
-            serde_yaml::from_str(trimmed).context("YAML 语法或字段格式错误")?
+            serde_yaml_ng::from_str(trimmed).context("YAML 语法或字段格式错误")?
         };
         cfg.validate_and_normalize()?;
         Ok(cfg)
@@ -1582,7 +1582,7 @@ impl UserConfigFile {
     }
 
     pub fn to_yaml_string(&self) -> Result<String> {
-        let body = serde_yaml::to_string(self).context("failed to serialize idis.yaml")?;
+        let body = serde_yaml_ng::to_string(self).context("failed to serialize idis.yaml")?;
         Ok(format!(
             "# idis 配置文件 (~/.config/idis.yaml)\n\
              # 包含全局连接偏好、画质配置与受信设备列表（基于握手属性 SHA-256 指纹认证，每台设备可独立记录偏好）\n\n\

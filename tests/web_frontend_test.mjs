@@ -1365,7 +1365,7 @@ console.log('PASS [1/6]: Static DOM ID, Preact single-file integrity & zero-CDN 
     'UX-F3 regression: explicit Escape must exit page-fullscreen cleanly without getting trapped'
   );
   assert.ok(
-    viewerHtml.includes('z-index: 10003')
+    /z-index:\s*10003/.test(viewerHtml)
       && viewerHtml.includes('body.popup-mode #fsStreamMeta'),
     'UX-F3/F6 regression: fs-hud-pull must sit above mobile-kbd-dock and popup-mode must compact HUD'
   );
@@ -1435,7 +1435,10 @@ console.log('PASS [4/6]: Trust policy draft/confirm, copy discipline & gesture b
 // 5. Static Objective-C Selector Integrity Check on macos/bridge.m (BUG-B2-1 Guard)
 // =========================================================================
 {
-  const bridgeSrc = fs.readFileSync(path.join(repoRoot, 'macos/bridge.m'), 'utf8');
+  const rawBridgeSrc = fs.readFileSync(path.join(repoRoot, 'macos/bridge.m'), 'utf8');
+  const bridgeSrc = rawBridgeSrc.replace(/^#include\s+"(bridge_[^"]+\.inc\.m)"\s*$/gm, (_, inc) =>
+    fs.readFileSync(path.join(repoRoot, 'macos', inc), 'utf8')
+  );
   const definedSelectors = new Set();
   // Collect every `- (ret)selPart1:(T)a selPart2:(T)b` method definition (including multi-line headers) & @property accessor
   const propSetters = new Set();

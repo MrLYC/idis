@@ -7,14 +7,14 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "src/protocol/**"
-      - "src/diagnostics.rs"
+      - "src/diagnostics/**"
       - "src/log_events.rs"
       - "src/metrics.rs"
       - "src/user_config.rs"
       - "src/web/auth_store.rs"
       - "src/web/http.rs"
       - "src/web/p2p.rs"
-      - "src/web/routes.rs"
+      - "src/web/routes/**"
       - "src/session/gestures.rs"
       - ".github/workflows/miri.yml"
   pull_request:
@@ -22,14 +22,14 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "src/protocol/**"
-      - "src/diagnostics.rs"
+      - "src/diagnostics/**"
       - "src/log_events.rs"
       - "src/metrics.rs"
       - "src/user_config.rs"
       - "src/web/auth_store.rs"
       - "src/web/http.rs"
       - "src/web/p2p.rs"
-      - "src/web/routes.rs"
+      - "src/web/routes/**"
       - "src/session/gestures.rs"
       - ".github/workflows/miri.yml"
   schedule:
@@ -46,9 +46,19 @@ concurrency:
 
 jobs:
   miri:
-    name: Miri Pure-Rust UB Suite
+    name: Miri UB (${{ matrix.shard }})
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: protocol-and-parser
+            filters: "protocol:: user_config:: session::gestures::tests::"
+          - shard: crypto-and-web
+            filters: "web::auth_store:: web::p2p::tests:: web::routes::route_policy_tests:: web::tests::constant_time_eq_works web::tests::rfc6455_websocket_accept_vector web::tls::tests::parse_"
+          - shard: logs-and-metrics
+            filters: "log_events:: metrics::"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -61,21 +71,9 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          key: miri
+          key: miri-${{ matrix.shard }}
 
-      - name: Run Miri on pure-Rust protocol, crypto, parser, and metrics tests
+      - name: Run Miri shard (${{ matrix.shard }})
         env:
           MIRIFLAGS: "-Zmiri-disable-isolation -Zmiri-strict-provenance"
-        run: |
-          cargo +nightly miri test --locked --lib -- \
-            protocol:: \
-            log_events:: \
-            user_config:: \
-            metrics:: \
-            web::auth_store:: \
-            web::p2p::tests:: \
-            web::routes::route_policy_tests:: \
-            web::tests::constant_time_eq_works \
-            web::tests::rfc6455_websocket_accept_vector \
-            web::tls::tests::parse_ \
-            session::gestures::tests::
+        run: cargo +nightly miri test --locked --lib -- ${{ matrix.filters }}

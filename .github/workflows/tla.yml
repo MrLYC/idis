@@ -6,7 +6,7 @@ on:
     paths:
       - "docs/architecture.md"
       - "docs/tla/**"
-      - "src/diagnostics.rs"
+      - "src/diagnostics/**"
       - "src/log_events.rs"
       - "src/session/**"
       - "src/web/**"
@@ -14,13 +14,13 @@ on:
       - "src/user_config.rs"
       - "src/trust.rs"
       - "src/platform/**"
-      - "macos/bridge.m"
+      - "macos/**"
       - ".github/workflows/tla.yml"
   pull_request:
     paths:
       - "docs/architecture.md"
       - "docs/tla/**"
-      - "src/diagnostics.rs"
+      - "src/diagnostics/**"
       - "src/log_events.rs"
       - "src/session/**"
       - "src/web/**"
@@ -28,7 +28,7 @@ on:
       - "src/user_config.rs"
       - "src/trust.rs"
       - "src/platform/**"
-      - "macos/bridge.m"
+      - "macos/**"
       - ".github/workflows/tla.yml"
   workflow_dispatch:
 

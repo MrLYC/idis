@@ -10,7 +10,16 @@ fn main() {
     if target_os == "macos" {
         #[cfg(target_os = "macos")]
         {
-            println!("cargo:rerun-if-changed=macos/bridge.m");
+            for f in [
+                "macos/bridge.m",
+                "macos/bridge_bonjour_display.inc.m",
+                "macos/bridge_capture.inc.m",
+                "macos/bridge_windows_clipboard.inc.m",
+                "macos/bridge_input_sidecar.inc.m",
+                "macos/bridge_topology_power.inc.m",
+            ] {
+                println!("cargo:rerun-if-changed={f}");
+            }
             println!("cargo:rerun-if-env-changed=IDIS_BRIDGE_SANITIZER");
             let mut build = cc::Build::new();
             build

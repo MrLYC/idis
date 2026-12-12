@@ -137,15 +137,47 @@ function AdminAppInner() {
     if (!auth?.admin_logged_in) return;
     let cancelled = false;
     let timer: number | null = null;
+    let sseConnected = false;
+    let sseRefreshTimer: number | null = null;
+    let es: EventSource | null = null;
+
     const schedule = () => {
       if (cancelled) return;
+      // When SSE real-time push is active, relax fallback polling to 10s (keeps live FPS/bitrate
+      // telemetry fresh with minimal HTTP chatter); immediately resume full poll speed if SSE drops.
+      const delay = sseConnected ? Math.max(pollMsRef.current, 10_000) : pollMsRef.current;
       timer = window.setTimeout(async () => {
         if (!document.hidden && !cancelled) {
           await refreshAdmin();
         }
         schedule();
-      }, pollMsRef.current);
+      }, delay);
     };
+
+    if (typeof EventSource !== 'undefined') {
+      try {
+        es = new EventSource('/api/admin/events');
+        es.onopen = () => {
+          sseConnected = true;
+        };
+        es.addEventListener('state', () => {
+          if (cancelled || document.hidden) return;
+          if (sseRefreshTimer !== null) return;
+          sseRefreshTimer = window.setTimeout(() => {
+            sseRefreshTimer = null;
+            if (!cancelled && !document.hidden) {
+              void refreshAdmin();
+            }
+          }, 80);
+        });
+        es.onerror = () => {
+          sseConnected = false;
+        };
+      } catch {
+        sseConnected = false;
+      }
+    }
+
     schedule();
     const onVis = () => {
       if (!document.hidden) void refreshAdmin();
@@ -154,6 +186,10 @@ function AdminAppInner() {
     return () => {
       cancelled = true;
       if (timer !== null) window.clearTimeout(timer);
+      if (sseRefreshTimer !== null) window.clearTimeout(sseRefreshTimer);
+      if (es) {
+        try { es.close(); } catch { /* ignore */ }
+      }
       document.removeEventListener('visibilitychange', onVis);
     };
   }, [auth?.admin_logged_in, refreshAdmin]);

@@ -12512,3 +12512,105 @@ fn cli_ctl_manages_ipad_web_and_qr_end_to_end() {
     web.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn admin_sse_events_push_realtime_state_changes_e2e() {
+    use clap::Parser;
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::time::Instant;
+
+    let dir = std::env::temp_dir().join(format!(
+        "idis-admin-sse-e2e-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let mut cfg = AppConfig::try_parse_from(["idis", "--mock"]).unwrap();
+    cfg.config_file = Some(dir.join("idis.yaml").to_string_lossy().into_owned());
+    cfg.port_idle_close_secs = 0;
+
+    let reg = Arc::new(SessionRegistry::new(cfg, Arc::new(MockBackend::new())));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        None,
+        None,
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .unwrap();
+    let admin_addr = web.addr;
+
+    // 1) Open real TCP SSE stream to GET /api/admin/events
+    let mut sse = TcpStream::connect(admin_addr).unwrap();
+    sse.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    sse.write_all(
+        format!(
+            "GET /api/admin/events HTTP/1.1\r\nHost: {admin_addr}\r\nAccept: text/event-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+
+    let mut initial = String::new();
+    let mut buf = [0u8; 1024];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && !initial.contains("event: ready") {
+        let n = sse.read(&mut buf).unwrap();
+        assert!(n > 0, "SSE stream closed unexpectedly before ready event");
+        initial.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+    assert!(
+        initial.contains("200 OK") && initial.contains("text/event-stream"),
+        "expected HTTP 200 text/event-stream response, got: {initial}"
+    );
+    assert!(
+        initial.contains("event: ready"),
+        "expected initial SSE ready event, got: {initial}"
+    );
+
+    // 2) Mutate server state via POST /api/admin/settings and confirm immediate `event: state` push
+    let mut post_sock = TcpStream::connect(admin_addr).unwrap();
+    post_sock
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let json_body = r#"{"allow_input":false}"#;
+    post_sock
+        .write_all(
+            format!(
+                "POST /api/admin/settings HTTP/1.1\r\nHost: {admin_addr}\r\nOrigin: http://{admin_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+                json_body.len()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut post_resp = String::new();
+    let _ = post_sock.read_to_string(&mut post_resp);
+    assert!(
+        post_resp.starts_with("HTTP/1.1 200"),
+        "settings update failed: {post_resp}"
+    );
+
+    let mut pushed = String::new();
+    let push_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < push_deadline && !pushed.contains("event: state") {
+        let n = sse.read(&mut buf).unwrap();
+        assert!(n > 0, "SSE stream closed before delivering state push");
+        pushed.push_str(&String::from_utf8_lossy(&buf[..n]));
+    }
+    assert!(
+        pushed.contains("event: state"),
+        "expected real-time `event: state` push after settings mutation, got: {pushed}"
+    );
+
+    drop(sse);
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}

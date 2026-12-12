@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit && tsc -p viewer/tsconfig.json --noEmit",
-    "build": "vite build && node scripts/sync-admin.mjs && node scripts/build-viewer.mjs",
+    "build": "vite build && node scripts/sync-admin.mjs && vite build --config vite.viewer.config.ts && node scripts/build-viewer.mjs",
     "test:unit": "node --test tests/*_test.mjs",
     "test:e2e": "node e2e/run.mjs"
   },
@@ -19,5 +19,8 @@
     "typescript": "^5.7.3",
     "vite": "^6.1.1",
     "vite-plugin-singlefile": "^2.2.0"
+  },
+  "overrides": {
+    "css-what": "^8.1.0"
   }
 }

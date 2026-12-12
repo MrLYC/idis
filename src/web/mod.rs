@@ -230,6 +230,7 @@ struct WebState {
     p2p: Arc<P2pRelayHub>,
     tls: Option<tls::TlsRuntime>,
     system_op: Mutex<SystemOpSnapshot>,
+    active_admin_sse: AtomicUsize,
 }
 
 /// Live state of self-update & daemon restart operations exposed to Web Admin.
@@ -1151,7 +1152,7 @@ impl WebState {
         // Supersede any stale pending slots for the same peer address & channel so retries or
         // rotating browser cookies from a single IP can never pile up zombies or exhaust all 8 slots.
         let mut superseded = Vec::new();
-        {
+        let pending_count_before = {
             let mut list = self.pending_approvals.lock().unwrap();
             list.retain(|slot| {
                 let same_peer = slot.device.addr == device.addr
@@ -1177,7 +1178,10 @@ impl WebState {
                 tty_prompted,
                 decision: pair.clone(),
             });
-        }
+            list.len()
+        };
+        let _ = pending_count_before;
+        self.registry.notify_lifecycle_wakeup();
         for (old_id, old_tty, old_pair) in superseded {
             let (lock, cvar) = &*old_pair;
             let mut guard = lock.lock().unwrap();
@@ -1566,6 +1570,7 @@ pub fn start_web_server_with_options(
         p2p: Arc::new(P2pRelayHub::new(registry.is_p2p_relay_enabled())),
         tls: tls_runtime,
         system_op: Mutex::new(SystemOpSnapshot::initial()),
+        active_admin_sse: AtomicUsize::new(0),
     });
 
     // Wire Web Admin approval queue, cancellation hook & dynamic Viewer listener lifecycle hook into SessionRegistry

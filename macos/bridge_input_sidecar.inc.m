@@ -1,0 +1,1530 @@
+// ============================================================================
+// Sidecar-style iPad Touch (hide global cursor during iPad touch; restore to
+// previous screen & position immediately when physical Mac mouse/trackpad moves)
+// ============================================================================
+
+static const int64_t kIDInjectedEventMagic = 0x49444953544F5543LL; // "IDISTOUC"
+static os_unfair_lock gSidecarLock = OS_UNFAIR_LOCK_INIT;
+static pthread_mutex_t gSidecarLifecycleMu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic BOOL gSidecarEnabled = NO;
+static _Atomic BOOL gSidecarActive = NO;
+static _Atomic BOOL gSidecarTapReady = NO;
+static _Atomic BOOL gSidecarBgCursorAllowed = NO;
+static _Atomic BOOL gSidecarInTouchInjection = NO;
+static _Atomic BOOL gSidecarCursorHidden = NO;
+static _Atomic uint64_t gSidecarWarpSuppressUntilNs = 0;
+static int32_t gSidecarHideCount = 0;
+static uint64_t gSidecarTouchGen = 0;
+static BOOL gSidecarButtonDown = NO;
+static BOOL gSidecarParkedAtOrigin = NO;
+static CGPoint gSidecarSavedOrigin = {0.0, 0.0};
+static uint64_t gSidecarRestoreGuardUntilNs = 0;
+static CGPoint gSidecarRestoreOrigin = {0.0, 0.0};
+static uint64_t gSidecarLastTapRetryNs = 0;
+
+static CFMachPortRef gSidecarEventTap = NULL;
+static CFRunLoopSourceRef gSidecarTapSource = NULL;
+static CFRunLoopRef gSidecarTapRunLoop = NULL;
+static pthread_t gSidecarTapThread;
+static BOOL gSidecarTapThreadRunning = NO;
+
+typedef uint32_t IDCGSConnectionID;
+typedef IDCGSConnectionID (*IDCGSDefaultConnectionFn)(void);
+typedef CGError (*IDCGSSetConnectionPropertyFn)(
+    IDCGSConnectionID cid,
+    IDCGSConnectionID targetCid,
+    CFStringRef key,
+    CFTypeRef value
+);
+typedef boolean_t (*IDCGCursorIsVisibleFn)(void);
+
+static inline void id_tag_injected_event(CGEventRef ev) {
+    if (ev) {
+        CGEventSetIntegerValueField(ev, kCGEventSourceUserData, kIDInjectedEventMagic);
+    }
+}
+
+static dispatch_queue_t id_sidecar_park_queue(void) {
+    static dispatch_once_t once;
+    static dispatch_queue_t q = NULL;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("com.idis.sidecar.park", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
+}
+
+static BOOL id_sidecar_has_gui_session(void) {
+    CFDictionaryRef sess = CGSessionCopyCurrentDictionary();
+    if (!sess) {
+        return NO;
+    }
+    CFRelease(sess);
+    return YES;
+}
+
+static void id_sidecar_show_cursor_locked(void) {
+    while (gSidecarHideCount > 0) {
+        CGDisplayShowCursor(CGMainDisplayID());
+        gSidecarHideCount--;
+    }
+    atomic_store_explicit(&gSidecarCursorHidden, NO, memory_order_release);
+}
+
+static void id_sidecar_atexit_restore(void) {
+    os_unfair_lock_lock(&gSidecarLock);
+    atomic_store_explicit(&gSidecarActive, NO, memory_order_release);
+    gSidecarButtonDown = NO;
+    gSidecarParkedAtOrigin = NO;
+    gSidecarTouchGen++;
+    gSidecarRestoreGuardUntilNs = 0;
+    id_sidecar_show_cursor_locked();
+    os_unfair_lock_unlock(&gSidecarLock);
+}
+
+static BOOL id_sidecar_enable_background_cursor_control(void) {
+    if (atomic_load_explicit(&gSidecarBgCursorAllowed, memory_order_acquire)) {
+        return YES;
+    }
+    static dispatch_once_t atexitOnce;
+    dispatch_once(&atexitOnce, ^{
+        atexit(id_sidecar_atexit_restore);
+    });
+    IDCGSDefaultConnectionFn defaultConn =
+        (IDCGSDefaultConnectionFn)dlsym(RTLD_DEFAULT, "_CGSDefaultConnection");
+    if (!defaultConn) {
+        defaultConn = (IDCGSDefaultConnectionFn)dlsym(RTLD_DEFAULT, "CGSMainConnectionID");
+    }
+    if (!defaultConn) {
+        defaultConn = (IDCGSDefaultConnectionFn)dlsym(RTLD_DEFAULT, "SLSMainConnectionID");
+    }
+    IDCGSSetConnectionPropertyFn setProp =
+        (IDCGSSetConnectionPropertyFn)dlsym(RTLD_DEFAULT, "CGSSetConnectionProperty");
+    if (!setProp) {
+        setProp = (IDCGSSetConnectionPropertyFn)dlsym(RTLD_DEFAULT, "SLSSetConnectionProperty");
+    }
+    if (defaultConn && setProp) {
+        IDCGSConnectionID cid = defaultConn();
+        if (cid != 0) {
+            CGError err = setProp(cid, cid, CFSTR("SetsCursorInBackground"), kCFBooleanTrue);
+            BOOL allowed = (err == kCGErrorSuccess);
+            if (allowed) {
+                atomic_store_explicit(&gSidecarBgCursorAllowed, YES, memory_order_release);
+            }
+            id_diag_log("sidecar_bg_cursor", @"cid=%u err=%d allowed=%d", cid, (int)err, allowed ? 1 : 0);
+            return allowed;
+        }
+    } else {
+        id_diag_log("sidecar_bg_cursor", @"symbols_unavailable");
+    }
+    return NO;
+}
+
+static BOOL id_sidecar_is_os_cursor_visible(void) {
+    static dispatch_once_t once;
+    static IDCGCursorIsVisibleFn fn = NULL;
+    dispatch_once(&once, ^{
+        fn = (IDCGCursorIsVisibleFn)dlsym(RTLD_DEFAULT, "CGCursorIsVisible");
+    });
+    return fn ? (fn() != 0) : NO;
+}
+
+static void id_sidecar_hide_cursor_locked(void) {
+    if (!atomic_load_explicit(&gSidecarTapReady, memory_order_acquire)) {
+        return;
+    }
+    if (!id_sidecar_enable_background_cursor_control()) {
+        return;
+    }
+    if (gSidecarHideCount == 0) {
+        CGDisplayHideCursor(CGMainDisplayID());
+        gSidecarHideCount = 1;
+    } else if (id_sidecar_is_os_cursor_visible()) {
+        // WindowServer or a newly activated foreground app / Spaces transition unhid the cursor
+        // while we are still in Sidecar touch mode: drain any stale hide count and perform a clean
+        // 0 -> 1 hide transition so repeated Space switches never exhaust the hide cap.
+        while (gSidecarHideCount > 0) {
+            CGDisplayShowCursor(CGMainDisplayID());
+            gSidecarHideCount--;
+        }
+        CGDisplayHideCursor(CGMainDisplayID());
+        gSidecarHideCount = 1;
+    }
+    atomic_store_explicit(&gSidecarCursorHidden, YES, memory_order_release);
+}
+
+static void id_sidecar_arm_warp_suppress(uint64_t durationMs) {
+    uint64_t untilNs = id_monotonic_ns() + (durationMs * NSEC_PER_MSEC);
+    atomic_store_explicit(&gSidecarWarpSuppressUntilNs, untilNs, memory_order_release);
+}
+
+static void id_sidecar_schedule_hide_reassert(uint64_t expectedGen, uint64_t delayMs) {
+    if (!atomic_load_explicit(&gSidecarTapReady, memory_order_acquire)) {
+        return;
+    }
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delayMs * NSEC_PER_MSEC)),
+        id_sidecar_park_queue(),
+        ^{
+            os_unfair_lock_lock(&gSidecarLock);
+            if (atomic_load_explicit(&gSidecarActive, memory_order_acquire) &&
+                gSidecarTouchGen == expectedGen &&
+                !gSidecarButtonDown) {
+                id_sidecar_hide_cursor_locked();
+            }
+            os_unfair_lock_unlock(&gSidecarLock);
+        }
+    );
+}
+
+static void id_sidecar_schedule_park_at_origin(uint64_t expectedGen, uint64_t delayMs) {
+    if (!atomic_load_explicit(&gSidecarTapReady, memory_order_acquire)) {
+        return;
+    }
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delayMs * NSEC_PER_MSEC)),
+        id_sidecar_park_queue(),
+        ^{
+            os_unfair_lock_lock(&gSidecarLock);
+            if (atomic_load_explicit(&gSidecarActive, memory_order_acquire) &&
+                gSidecarTouchGen == expectedGen &&
+                !gSidecarButtonDown) {
+                CGPoint origin = gSidecarSavedOrigin;
+                atomic_store_explicit(&gSidecarInTouchInjection, YES, memory_order_release);
+                id_sidecar_hide_cursor_locked();
+                CGWarpMouseCursorPosition(origin);
+                CGAssociateMouseAndMouseCursorPosition(true);
+                id_sidecar_hide_cursor_locked();
+                gSidecarParkedAtOrigin = YES;
+                id_sidecar_arm_warp_suppress(45);
+                atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
+            }
+            os_unfair_lock_unlock(&gSidecarLock);
+        }
+    );
+}
+
+static CGEventRef id_sidecar_event_tap_cb(
+    CGEventTapProxy proxy,
+    CGEventType type,
+    CGEventRef event,
+    void *userInfo
+) {
+    (void)proxy;
+    (void)userInfo;
+
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        os_unfair_lock_lock(&gSidecarLock);
+        CFMachPortRef tap = gSidecarEventTap;
+        if (tap) {
+            CFRetain(tap);
+        }
+        BOOL wasActive = atomic_exchange_explicit(&gSidecarActive, NO, memory_order_acq_rel);
+        gSidecarButtonDown = NO;
+        gSidecarParkedAtOrigin = NO;
+        gSidecarTouchGen++;
+        gSidecarRestoreGuardUntilNs = 0;
+        id_sidecar_show_cursor_locked();
+        os_unfair_lock_unlock(&gSidecarLock);
+        if (tap) {
+            CGEventTapEnable(tap, true);
+            CFRelease(tap);
+        }
+        id_diag_log("sidecar_tap_reenabled", @"type=%u was_active=%d", (unsigned)type, wasActive ? 1 : 0);
+        return event;
+    }
+
+    // Ignore events synthesized by idis itself.
+    if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == kIDInjectedEventMagic) {
+        return event;
+    }
+
+    // While idis is synchronously warping/posting a touch event, ignore synthetic WindowServer
+    // mouse-moved echoes so they never prematurely terminate Sidecar hidden mode.
+    if (type == kCGEventMouseMoved &&
+        atomic_load_explicit(&gSidecarInTouchInjection, memory_order_acquire)) {
+        return event;
+    }
+
+    double dx = CGEventGetDoubleValueField(event, kCGMouseEventDeltaX);
+    double dy = CGEventGetDoubleValueField(event, kCGMouseEventDeltaY);
+    BOOL active = atomic_load_explicit(&gSidecarActive, memory_order_acquire);
+
+    // Suppress brief post-warp WindowServer async cross-display / Space-switch mouse-moved echoes
+    // (small delta < 18px within 45ms of a synthetic warp), while letting real physical mouse
+    // sweeps break out immediately.
+    if (active && type == kCGEventMouseMoved) {
+        uint64_t suppressUntil = atomic_load_explicit(&gSidecarWarpSuppressUntilNs, memory_order_acquire);
+        if (suppressUntil != 0 && id_monotonic_ns() <= suppressUntil) {
+            if ((fabs(dx) + fabs(dy)) < 18.0) {
+                return event;
+            }
+        }
+    }
+
+    if (!active) {
+        // Post-restore guard (80ms): if physical mouse moved before the silent park-back completed,
+        // queued HID trackpad/mouse events already carrying stale iPad coordinates must not pull
+        // the cursor back onto the iPad display.
+        if (type == kCGEventMouseMoved) {
+            uint64_t nowNs = id_monotonic_ns();
+            os_unfair_lock_lock(&gSidecarLock);
+            if (gSidecarRestoreGuardUntilNs != 0) {
+                if (nowNs <= gSidecarRestoreGuardUntilNs) {
+                    CGPoint evLoc = CGEventGetLocation(event);
+                    double dist = fabs(evLoc.x - gSidecarRestoreOrigin.x) + fabs(evLoc.y - gSidecarRestoreOrigin.y);
+                    double deltaMag = fabs(dx) + fabs(dy);
+                    if (dist > 120.0 && deltaMag < 80.0) {
+                        gSidecarRestoreOrigin = CGPointMake(
+                            gSidecarRestoreOrigin.x + dx,
+                            gSidecarRestoreOrigin.y + dy
+                        );
+                        CGPoint clamped = gSidecarRestoreOrigin;
+                        CGWarpMouseCursorPosition(clamped);
+                        CGEventSetLocation(event, clamped);
+                    } else {
+                        gSidecarRestoreOrigin = evLoc;
+                    }
+                } else {
+                    gSidecarRestoreGuardUntilNs = 0;
+                }
+            }
+            os_unfair_lock_unlock(&gSidecarLock);
+        }
+        return event;
+    }
+
+    if (type == kCGEventMouseMoved) {
+        // Ignore zero-delta synthetic mouse-moved echoes triggered by CGWarpMouseCursorPosition.
+        if (fabs(dx) < 0.001 && fabs(dy) < 0.001) {
+            return event;
+        }
+    }
+
+    uint64_t nowNs = id_monotonic_ns();
+    os_unfair_lock_lock(&gSidecarLock);
+    BOOL stillActive = atomic_exchange_explicit(&gSidecarActive, NO, memory_order_acq_rel);
+    CGPoint origin = gSidecarSavedOrigin;
+    BOOL parked = gSidecarParkedAtOrigin;
+    gSidecarButtonDown = NO;
+    gSidecarParkedAtOrigin = NO;
+    gSidecarTouchGen++;
+    if (stillActive) {
+        if (!parked) {
+            CGPoint restored = origin;
+            if (type == kCGEventMouseMoved ||
+                type == kCGEventLeftMouseDragged ||
+                type == kCGEventRightMouseDragged ||
+                type == kCGEventOtherMouseDragged) {
+                restored = CGPointMake(origin.x + dx, origin.y + dy);
+            }
+            gSidecarRestoreOrigin = restored;
+            gSidecarRestoreGuardUntilNs = nowNs + (80ULL * NSEC_PER_MSEC);
+            CGWarpMouseCursorPosition(restored);
+            CGAssociateMouseAndMouseCursorPosition(true);
+            CGEventSetLocation(event, restored);
+        } else {
+            // Cursor is already parked at Mac origin; let the physical move proceed naturally
+            // without warping, and arm a brief guard only if the event still carried a stale point.
+            CGPoint evLoc = CGEventGetLocation(event);
+            double dist = fabs(evLoc.x - origin.x) + fabs(evLoc.y - origin.y);
+            if (dist > 120.0) {
+                CGPoint restored = CGPointMake(origin.x + dx, origin.y + dy);
+                gSidecarRestoreOrigin = restored;
+                gSidecarRestoreGuardUntilNs = nowNs + (80ULL * NSEC_PER_MSEC);
+                CGWarpMouseCursorPosition(restored);
+                CGAssociateMouseAndMouseCursorPosition(true);
+                CGEventSetLocation(event, restored);
+            } else {
+                gSidecarRestoreGuardUntilNs = 0;
+            }
+        }
+        id_sidecar_show_cursor_locked();
+    } else {
+        id_sidecar_show_cursor_locked();
+    }
+    os_unfair_lock_unlock(&gSidecarLock);
+
+    return event;
+}
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    BOOL ready;
+    BOOL startedOk;
+} IDSidecarTapStartCtx;
+
+static void id_sidecar_signal_start(IDSidecarTapStartCtx *ctx, BOOL ok) {
+    pthread_mutex_lock(&ctx->mu);
+    ctx->startedOk = ok;
+    ctx->ready = YES;
+    pthread_cond_signal(&ctx->cv);
+    pthread_mutex_unlock(&ctx->mu);
+}
+
+static void *id_sidecar_tap_thread_main(void *arg) {
+    IDSidecarTapStartCtx *ctx = (IDSidecarTapStartCtx *)arg;
+    @autoreleasepool {
+        CGEventMask mask =
+            CGEventMaskBit(kCGEventMouseMoved) |
+            CGEventMaskBit(kCGEventLeftMouseDown) |
+            CGEventMaskBit(kCGEventLeftMouseDragged) |
+            CGEventMaskBit(kCGEventRightMouseDown) |
+            CGEventMaskBit(kCGEventRightMouseDragged) |
+            CGEventMaskBit(kCGEventOtherMouseDown) |
+            CGEventMaskBit(kCGEventOtherMouseDragged) |
+            CGEventMaskBit(kCGEventScrollWheel);
+
+        CFMachPortRef tap = CGEventTapCreate(
+            kCGSessionEventTap,
+            kCGHeadInsertEventTap,
+            kCGEventTapOptionDefault,
+            mask,
+            id_sidecar_event_tap_cb,
+            NULL
+        );
+        if (!tap) {
+            id_diag_log("sidecar_tap_failed", @"CGEventTapCreate returned NULL");
+            id_sidecar_signal_start(ctx, NO);
+            return NULL;
+        }
+
+        CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
+        CFRunLoopRef rl = CFRunLoopGetCurrent();
+        if (!src || !rl) {
+            if (src) CFRelease(src);
+            CFMachPortInvalidate(tap);
+            CFRelease(tap);
+            id_sidecar_signal_start(ctx, NO);
+            return NULL;
+        }
+
+        CFRetain(rl);
+        CFRunLoopAddSource(rl, src, kCFRunLoopCommonModes);
+        CGEventTapEnable(tap, true);
+
+        os_unfair_lock_lock(&gSidecarLock);
+        gSidecarEventTap = tap;
+        gSidecarTapSource = src;
+        gSidecarTapRunLoop = rl;
+        atomic_store_explicit(&gSidecarTapReady, YES, memory_order_release);
+        os_unfair_lock_unlock(&gSidecarLock);
+
+        id_sidecar_signal_start(ctx, YES);
+
+        CFRunLoopRun();
+
+        os_unfair_lock_lock(&gSidecarLock);
+        atomic_store_explicit(&gSidecarTapReady, NO, memory_order_release);
+        atomic_store_explicit(&gSidecarActive, NO, memory_order_release);
+        gSidecarButtonDown = NO;
+        gSidecarParkedAtOrigin = NO;
+        gSidecarTouchGen++;
+        gSidecarRestoreGuardUntilNs = 0;
+        id_sidecar_show_cursor_locked();
+        CFMachPortRef oldTap = gSidecarEventTap;
+        CFRunLoopSourceRef oldSrc = gSidecarTapSource;
+        CFRunLoopRef oldRl = gSidecarTapRunLoop;
+        gSidecarEventTap = NULL;
+        gSidecarTapSource = NULL;
+        gSidecarTapRunLoop = NULL;
+        os_unfair_lock_unlock(&gSidecarLock);
+
+        if (oldTap) {
+            CGEventTapEnable(oldTap, false);
+            CFMachPortInvalidate(oldTap);
+        }
+        if (oldRl && oldSrc) {
+            CFRunLoopRemoveSource(oldRl, oldSrc, kCFRunLoopCommonModes);
+        }
+        if (oldSrc) CFRelease(oldSrc);
+        if (oldTap) CFRelease(oldTap);
+        if (oldRl) CFRelease(oldRl);
+    }
+    return NULL;
+}
+
+static BOOL id_sidecar_ensure_tap_started(void) {
+    if (atomic_load_explicit(&gSidecarTapReady, memory_order_acquire)) {
+        return YES;
+    }
+    if (!id_sidecar_has_gui_session() || !AXIsProcessTrusted()) {
+        return NO;
+    }
+    pthread_mutex_lock(&gSidecarLifecycleMu);
+    if (atomic_load_explicit(&gSidecarTapReady, memory_order_acquire)) {
+        pthread_mutex_unlock(&gSidecarLifecycleMu);
+        return YES;
+    }
+    if (gSidecarTapThreadRunning) {
+        // Previous thread exited without clearing flag or is tearing down; reap cleanly.
+        pthread_t prev = gSidecarTapThread;
+        gSidecarTapThreadRunning = NO;
+        pthread_mutex_unlock(&gSidecarLifecycleMu);
+        pthread_join(prev, NULL);
+        pthread_mutex_lock(&gSidecarLifecycleMu);
+        if (atomic_load_explicit(&gSidecarTapReady, memory_order_acquire)) {
+            pthread_mutex_unlock(&gSidecarLifecycleMu);
+            return YES;
+        }
+    }
+    uint64_t nowNs = id_monotonic_ns();
+    if (gSidecarLastTapRetryNs != 0 && (nowNs - gSidecarLastTapRetryNs) < (3000ULL * NSEC_PER_MSEC)) {
+        pthread_mutex_unlock(&gSidecarLifecycleMu);
+        return NO;
+    }
+    gSidecarLastTapRetryNs = nowNs;
+
+    IDSidecarTapStartCtx ctx;
+    pthread_mutex_init(&ctx.mu, NULL);
+    pthread_cond_init(&ctx.cv, NULL);
+    ctx.ready = NO;
+    ctx.startedOk = NO;
+    int rc = pthread_create(&gSidecarTapThread, NULL, id_sidecar_tap_thread_main, &ctx);
+    if (rc != 0) {
+        pthread_cond_destroy(&ctx.cv);
+        pthread_mutex_destroy(&ctx.mu);
+        pthread_mutex_unlock(&gSidecarLifecycleMu);
+        return NO;
+    }
+    pthread_mutex_lock(&ctx.mu);
+    while (!ctx.ready) {
+        pthread_cond_wait(&ctx.cv, &ctx.mu);
+    }
+    BOOL startedOk = ctx.startedOk;
+    pthread_mutex_unlock(&ctx.mu);
+    pthread_cond_destroy(&ctx.cv);
+    pthread_mutex_destroy(&ctx.mu);
+
+    if (startedOk) {
+        gSidecarTapThreadRunning = YES;
+        gSidecarLastTapRetryNs = 0;
+        pthread_mutex_unlock(&gSidecarLifecycleMu);
+        return YES;
+    }
+    pthread_t failedTh = gSidecarTapThread;
+    pthread_mutex_unlock(&gSidecarLifecycleMu);
+    pthread_join(failedTh, NULL);
+    return NO;
+}
+
+static void id_sidecar_stop_tap(void) {
+    pthread_mutex_lock(&gSidecarLifecycleMu);
+    BOOL running = gSidecarTapThreadRunning;
+    pthread_t th = gSidecarTapThread;
+    gSidecarTapThreadRunning = NO;
+    gSidecarLastTapRetryNs = 0;
+
+    os_unfair_lock_lock(&gSidecarLock);
+    CFRunLoopRef rl = gSidecarTapRunLoop;
+    if (rl) {
+        CFRetain(rl);
+    }
+    atomic_store_explicit(&gSidecarTapReady, NO, memory_order_release);
+    os_unfair_lock_unlock(&gSidecarLock);
+
+    if (rl) {
+        CFRunLoopStop(rl);
+        CFRelease(rl);
+    }
+    pthread_mutex_unlock(&gSidecarLifecycleMu);
+
+    if (running) {
+        pthread_join(th, NULL);
+    }
+}
+
+void id_macos_restore_sidecar_cursor(void) {
+    os_unfair_lock_lock(&gSidecarLock);
+    BOOL wasActive = atomic_exchange_explicit(&gSidecarActive, NO, memory_order_acq_rel);
+    CGPoint origin = gSidecarSavedOrigin;
+    gSidecarButtonDown = NO;
+    gSidecarParkedAtOrigin = NO;
+    gSidecarTouchGen++;
+    gSidecarRestoreGuardUntilNs = 0;
+    atomic_store_explicit(&gSidecarWarpSuppressUntilNs, 0, memory_order_release);
+    if (wasActive) {
+        CGWarpMouseCursorPosition(origin);
+        CGAssociateMouseAndMouseCursorPosition(true);
+    }
+    id_sidecar_show_cursor_locked();
+    os_unfair_lock_unlock(&gSidecarLock);
+}
+
+void id_macos_finish_sidecar_hotkey(void) {
+    if (!atomic_load_explicit(&gSidecarTapReady, memory_order_acquire)) {
+        return;
+    }
+    os_unfair_lock_lock(&gSidecarLock);
+    BOOL isActive = atomic_load_explicit(&gSidecarActive, memory_order_acquire);
+    uint64_t gen = gSidecarTouchGen;
+    if (isActive && !gSidecarButtonDown) {
+        id_sidecar_arm_warp_suppress(45);
+        id_sidecar_hide_cursor_locked();
+    }
+    os_unfair_lock_unlock(&gSidecarLock);
+    if (isActive) {
+        // Park cursor back to Mac origin after WindowServer processes the hotkey, and re-assert
+        // cursor hiding across the macOS Spaces transition animation (~300-500ms) where Dock /
+        // newly activated apps may otherwise unhide the cursor.
+        id_sidecar_schedule_park_at_origin(gen, 70);
+        id_sidecar_schedule_hide_reassert(gen, 180);
+        id_sidecar_schedule_hide_reassert(gen, 320);
+        id_sidecar_schedule_hide_reassert(gen, 520);
+    }
+}
+
+void id_macos_set_sidecar_touch_enabled(int32_t enabled) {
+    BOOL on = (enabled != 0);
+    atomic_store_explicit(&gSidecarEnabled, on, memory_order_release);
+    if (on) {
+        (void)id_sidecar_ensure_tap_started();
+    } else {
+        id_macos_restore_sidecar_cursor();
+        id_sidecar_stop_tap();
+    }
+}
+
+static void id_sidecar_clear_for_non_sidecar_input(void) {
+    os_unfair_lock_lock(&gSidecarLock);
+    atomic_store_explicit(&gSidecarActive, NO, memory_order_release);
+    gSidecarButtonDown = NO;
+    gSidecarParkedAtOrigin = NO;
+    gSidecarTouchGen++;
+    gSidecarRestoreGuardUntilNs = 0;
+    id_sidecar_show_cursor_locked();
+    os_unfair_lock_unlock(&gSidecarLock);
+}
+
+static uint64_t id_sidecar_begin_touch_if_needed(
+    BOOL buttonDown,
+    BOOL *outFallbackRestore,
+    CGPoint *outFallbackOrigin
+) {
+    if (outFallbackRestore) *outFallbackRestore = NO;
+    BOOL tapReady = id_sidecar_ensure_tap_started();
+    CGPoint curLoc = CGPointZero;
+    BOOL hasCur = NO;
+    if (!atomic_load_explicit(&gSidecarActive, memory_order_acquire)) {
+        CGEventRef curEv = CGEventCreate(NULL);
+        if (curEv) {
+            curLoc = CGEventGetLocation(curEv);
+            CFRelease(curEv);
+            hasCur = YES;
+        }
+    }
+    os_unfair_lock_lock(&gSidecarLock);
+    gSidecarRestoreGuardUntilNs = 0;
+    if (!atomic_load_explicit(&gSidecarActive, memory_order_acquire)) {
+        if (hasCur) {
+            gSidecarSavedOrigin = curLoc;
+            atomic_store_explicit(&gSidecarActive, YES, memory_order_release);
+        }
+    }
+    gSidecarTouchGen++;
+    uint64_t gen = gSidecarTouchGen;
+    gSidecarButtonDown = buttonDown;
+    gSidecarParkedAtOrigin = NO;
+    if (tapReady) {
+        id_sidecar_hide_cursor_locked();
+    } else if (atomic_load_explicit(&gSidecarActive, memory_order_acquire)) {
+        // Fallback when CGEventTap is unavailable: never hide cursor; caller warps back after click/scroll.
+        if (outFallbackRestore) *outFallbackRestore = YES;
+        if (outFallbackOrigin) *outFallbackOrigin = gSidecarSavedOrigin;
+    }
+    os_unfair_lock_unlock(&gSidecarLock);
+    return gen;
+}
+
+static void id_sidecar_reassert_hidden_after_post(BOOL useSidecar, BOOL fallbackRestore) {
+    if (!useSidecar || fallbackRestore) {
+        return;
+    }
+    os_unfair_lock_lock(&gSidecarLock);
+    if (atomic_load_explicit(&gSidecarActive, memory_order_acquire)) {
+        id_sidecar_hide_cursor_locked();
+    }
+    os_unfair_lock_unlock(&gSidecarLock);
+}
+
+static void id_sidecar_finish_fallback_restore(BOOL shouldRestore, CGPoint origin) {
+    if (!shouldRestore) {
+        return;
+    }
+    os_unfair_lock_lock(&gSidecarLock);
+    atomic_store_explicit(&gSidecarActive, NO, memory_order_release);
+    gSidecarButtonDown = NO;
+    gSidecarParkedAtOrigin = NO;
+    gSidecarTouchGen++;
+    CGWarpMouseCursorPosition(origin);
+    CGAssociateMouseAndMouseCursorPosition(true);
+    id_sidecar_show_cursor_locked();
+    os_unfair_lock_unlock(&gSidecarLock);
+}
+
+int32_t id_macos_move_cursor_to_display(void *handle, int32_t sidecar_touch) {
+    if (!handle) {
+        return 0;
+    }
+    IDCaptureController *ctrl = (__bridge IDCaptureController *)handle;
+    uint32_t display_id = atomic_load_explicit(&ctrl->_atomicDisplayID, memory_order_acquire);
+    CGDirectDisplayID targetDisplay = (display_id != 0) ? display_id : CGMainDisplayID();
+    BOOL usedFallback = NO;
+    CGRect bounds = id_resolve_display_bounds(ctrl, targetDisplay, &usedFallback);
+    if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) {
+        return 0;
+    }
+    BOOL alreadyInside = NO;
+    CGEventRef curEv = CGEventCreate(NULL);
+    if (curEv) {
+        CGPoint curLoc = CGEventGetLocation(curEv);
+        CFRelease(curEv);
+        alreadyInside = CGRectContainsPoint(bounds, curLoc);
+    }
+    BOOL useSidecar = (sidecar_touch != 0);
+    BOOL fallbackRestore = NO;
+    uint64_t touchGen = 0;
+    if (useSidecar) {
+        touchGen = id_sidecar_begin_touch_if_needed(NO, &fallbackRestore, NULL);
+    } else {
+        id_sidecar_clear_for_non_sidecar_input();
+    }
+    if (alreadyInside) {
+        if (useSidecar && !fallbackRestore) {
+            id_sidecar_arm_warp_suppress(45);
+            id_sidecar_reassert_hidden_after_post(useSidecar, fallbackRestore);
+            id_sidecar_schedule_park_at_origin(touchGen, 100);
+        }
+        return 0;
+    }
+    CGPoint localPt = CGPointMake(bounds.size.width * 0.5, bounds.size.height * 0.5);
+    CGPoint globalPt = CGPointMake(bounds.origin.x + localPt.x, bounds.origin.y + localPt.y);
+    ctrl->_lastInputLocalX = localPt.x;
+    ctrl->_lastInputLocalY = localPt.y;
+    ctrl->_hasLastInputPoint = YES;
+    atomic_store_explicit(&gSidecarInTouchInjection, YES, memory_order_release);
+    id_warp_cursor_to_display(targetDisplay, localPt, globalPt, usedFallback);
+    if (!useSidecar) {
+        CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, globalPt, kCGMouseButtonLeft);
+        if (move) {
+            id_tag_injected_event(move);
+            CGEventPost(kCGHIDEventTap, move);
+            CFRelease(move);
+        }
+    }
+    if (useSidecar && !fallbackRestore) {
+        id_sidecar_arm_warp_suppress(45);
+    }
+    atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
+    id_sidecar_reassert_hidden_after_post(useSidecar, fallbackRestore);
+    // Give WindowServer a brief moment to register the pointer on this display before hotkey injection.
+    usleep(15000);
+    if (useSidecar && !fallbackRestore) {
+        id_sidecar_schedule_park_at_origin(touchGen, 100);
+    }
+    return fallbackRestore ? 1 : 0;
+}
+
+void id_macos_inject_mouse(
+    void *handle,
+    uint32_t video_w,
+    uint32_t video_h,
+    int32_t kind,
+    double x,
+    double y,
+    int32_t sidecar_touch
+) {
+    if (!handle || !isfinite(x) || !isfinite(y)) {
+        return;
+    }
+    IDCaptureController *ctrl = (__bridge IDCaptureController *)handle;
+    uint32_t display_id = atomic_load_explicit(&ctrl->_atomicDisplayID, memory_order_acquire);
+    CGDirectDisplayID targetDisplay = (display_id != 0) ? display_id : CGMainDisplayID();
+    BOOL usedFallback = NO;
+    CGRect bounds = id_resolve_display_bounds(ctrl, targetDisplay, &usedFallback);
+    if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) {
+        static _Atomic uint32_t gZeroBoundsDiag = 0;
+        if (atomic_fetch_add_explicit(&gZeroBoundsDiag, 1, memory_order_relaxed) < 8) {
+            id_diag_log(
+                "inject_mouse_zero_bounds",
+                @"displayID=%u video=%ux%u raw=(%.1f,%.1f) kind=%d",
+                targetDisplay, video_w, video_h, x, y, kind
+            );
+        }
+        return;
+    }
+    double maxX = (video_w > 0) ? (double)video_w : bounds.size.width;
+    double maxY = (video_h > 0) ? (double)video_h : bounds.size.height;
+    double cx = x < 0.0 ? 0.0 : (x > maxX ? maxX : x);
+    double cy = y < 0.0 ? 0.0 : (y > maxY ? maxY : y);
+    double scaleX = (video_w > 0) ? (bounds.size.width / (double)video_w) : 1.0;
+    double scaleY = (video_h > 0) ? (bounds.size.height / (double)video_h) : 1.0;
+    double localX = cx * scaleX;
+    double localY = cy * scaleY;
+    if (localX >= bounds.size.width) localX = bounds.size.width - 1.0;
+    if (localY >= bounds.size.height) localY = bounds.size.height - 1.0;
+    CGPoint localPt = CGPointMake(localX, localY);
+    CGPoint pt = CGPointMake(bounds.origin.x + localX, bounds.origin.y + localY);
+
+    ctrl->_lastInputLocalX = localX;
+    ctrl->_lastInputLocalY = localY;
+    ctrl->_hasLastInputPoint = YES;
+
+    static _Atomic uint32_t gInjectDiagCount = 0;
+    if (atomic_fetch_add_explicit(&gInjectDiagCount, 1, memory_order_relaxed) < 8) {
+        id_diag_log(
+            "inject_mouse",
+            @"displayID=%u fallback=%d bounds=(%.0f,%.0f %.0fx%.0f) video=%ux%u raw=(%.1f,%.1f) local=(%.1f,%.1f) global=(%.1f,%.1f) kind=%d sidecar=%d",
+            targetDisplay, usedFallback ? 1 : 0, bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height,
+            video_w, video_h, x, y, localX, localY, pt.x, pt.y, kind, sidecar_touch
+        );
+    }
+
+    // Hover pointer move (`kind == 6`, used by Web remote control).
+    if (kind == 6) {
+        id_sidecar_clear_for_non_sidecar_input();
+        id_warp_cursor_to_display(targetDisplay, localPt, pt, usedFallback);
+        CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+        if (move) {
+            id_tag_injected_event(move);
+            CGEventPost(kCGSessionEventTap, move);
+            CFRelease(move);
+        }
+        return;
+    }
+
+    if (kind == 1 && atomic_load_explicit(&ctrl->_suppressRightClickTail, memory_order_acquire)) {
+        return;
+    }
+    if ((kind == 2 || kind == 3) && atomic_exchange_explicit(&ctrl->_suppressRightClickTail, NO, memory_order_acq_rel)) {
+        return;
+    }
+
+    BOOL useSidecar = (sidecar_touch != 0);
+    BOOL fallbackRestore = NO;
+    CGPoint fallbackOrigin = CGPointZero;
+    BOOL touchButtonDown = (kind == 0 || kind == 1 || kind == 5);
+    uint64_t touchGen = 0;
+    if (useSidecar) {
+        touchGen = id_sidecar_begin_touch_if_needed(touchButtonDown, &fallbackRestore, &fallbackOrigin);
+    } else {
+        id_sidecar_clear_for_non_sidecar_input();
+    }
+
+    // Right-click fires down+up immediately on Began (`kind == 4`). Suppress both micro-drags
+    // (`kind == 1`) and the trailing release (`kind == 2`) until the finger lifts so the context
+    // menu is never disturbed or dismissed.
+    if (kind == 4) {
+        atomic_store_explicit(&ctrl->_suppressRightClickTail, YES, memory_order_release);
+        atomic_store_explicit(&gSidecarInTouchInjection, YES, memory_order_release);
+        id_warp_cursor_to_display(targetDisplay, localPt, pt, usedFallback);
+        if (!useSidecar) {
+            CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+            if (move) {
+                id_tag_injected_event(move);
+                CGEventPost(kCGSessionEventTap, move);
+                CFRelease(move);
+            }
+        }
+        CGEventRef down = CGEventCreateMouseEvent(NULL, kCGEventRightMouseDown, pt, kCGMouseButtonRight);
+        CGEventRef up = CGEventCreateMouseEvent(NULL, kCGEventRightMouseUp, pt, kCGMouseButtonRight);
+        if (down) {
+            id_tag_injected_event(down);
+            CGEventPost(kCGSessionEventTap, down);
+            CFRelease(down);
+        }
+        if (up) {
+            id_tag_injected_event(up);
+            CGEventPost(kCGSessionEventTap, up);
+            CFRelease(up);
+        }
+        if (useSidecar && !fallbackRestore) {
+            id_sidecar_arm_warp_suppress(45);
+        }
+        atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
+        id_sidecar_reassert_hidden_after_post(useSidecar, fallbackRestore);
+        if (useSidecar && !fallbackRestore) {
+            id_sidecar_schedule_park_at_origin(touchGen, 45);
+        }
+        id_sidecar_finish_fallback_restore(fallbackRestore, fallbackOrigin);
+        return;
+    }
+    if (kind == 0 || kind == 5) {
+        atomic_store_explicit(&ctrl->_suppressRightClickTail, NO, memory_order_release);
+    }
+
+    // Warp cursor onto target display before mouse-down (`kind == 0` / `5`) so WindowServer never
+    // clamps clicks onto the primary Mac display. For drags (`kind == 1`), warp position only
+    // without inserting a stray `kCGEventMouseMoved` that would break AppKit drag sessions.
+    // Under Sidecar touch, skip synthetic `kCGEventMouseMoved` so WindowServer does not unhide the cursor.
+    atomic_store_explicit(&gSidecarInTouchInjection, YES, memory_order_release);
+    if (kind == 0 || kind == 5) {
+        id_warp_cursor_to_display(targetDisplay, localPt, pt, usedFallback);
+        if (!useSidecar) {
+            CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+            if (move) {
+                id_tag_injected_event(move);
+                CGEventPost(kCGSessionEventTap, move);
+                CFRelease(move);
+            }
+        }
+    } else if (kind == 1) {
+        CGEventRef curEv = CGEventCreate(NULL);
+        if (curEv) {
+            CGPoint curLoc = CGEventGetLocation(curEv);
+            CFRelease(curEv);
+            if (!CGRectContainsPoint(bounds, curLoc)) {
+                id_warp_cursor_to_display(targetDisplay, localPt, pt, usedFallback);
+            }
+        }
+    }
+
+    // Exact 2-click sequence for double-tap:
+    // Tap 1: kind=0 (Down clickState=1) -> kind=2 (Up clickState=1)
+    // Tap 2: kind=5 (Down clickState=2) -> kind=3 (Up clickState=2)
+    CGEventType evType = kCGEventLeftMouseDown;
+    int64_t clickState = 1;
+    if (kind == 1) {
+        evType = kCGEventLeftMouseDragged;
+    } else if (kind == 2) {
+        evType = kCGEventLeftMouseUp;
+    } else if (kind == 5) {
+        evType = kCGEventLeftMouseDown;
+        clickState = 2;
+    } else if (kind == 3) {
+        evType = kCGEventLeftMouseUp;
+        clickState = 2;
+    }
+
+    CGEventRef ev = CGEventCreateMouseEvent(NULL, evType, pt, kCGMouseButtonLeft);
+    if (ev) {
+        id_tag_injected_event(ev);
+        if (kind == 0 || kind == 2 || kind == 3 || kind == 5) {
+            CGEventSetIntegerValueField(ev, kCGMouseEventClickState, clickState);
+        }
+        CGEventPost(kCGSessionEventTap, ev);
+        CFRelease(ev);
+    }
+    if (useSidecar && !fallbackRestore) {
+        id_sidecar_arm_warp_suppress(45);
+    }
+    atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
+    id_sidecar_reassert_hidden_after_post(useSidecar, fallbackRestore);
+    if (useSidecar && !fallbackRestore && (kind == 2 || kind == 3)) {
+        id_sidecar_schedule_park_at_origin(touchGen, 45);
+    }
+    if (fallbackRestore && (kind == 2 || kind == 3)) {
+        id_sidecar_finish_fallback_restore(YES, fallbackOrigin);
+    }
+}
+
+void id_macos_inject_scroll(void *handle, double dx, double dy, int32_t sidecar_touch) {
+    if (!handle || !isfinite(dx) || !isfinite(dy)) {
+        return;
+    }
+    BOOL useSidecar = (sidecar_touch != 0);
+    BOOL fallbackRestore = NO;
+    CGPoint fallbackOrigin = CGPointZero;
+    uint64_t touchGen = 0;
+    if (useSidecar) {
+        touchGen = id_sidecar_begin_touch_if_needed(NO, &fallbackRestore, &fallbackOrigin);
+    } else {
+        id_sidecar_clear_for_non_sidecar_input();
+    }
+
+    IDCaptureController *ctrl = (__bridge IDCaptureController *)handle;
+    uint32_t display_id = atomic_load_explicit(&ctrl->_atomicDisplayID, memory_order_acquire);
+    CGDirectDisplayID targetDisplay = (display_id != 0) ? display_id : CGMainDisplayID();
+    BOOL usedFallback = NO;
+    CGRect bounds = id_resolve_display_bounds(ctrl, targetDisplay, &usedFallback);
+    atomic_store_explicit(&gSidecarInTouchInjection, YES, memory_order_release);
+    if (bounds.size.width > 0.0 && bounds.size.height > 0.0) {
+        CGEventRef curEv = CGEventCreate(NULL);
+        BOOL inside = NO;
+        if (curEv) {
+            inside = CGRectContainsPoint(bounds, CGEventGetLocation(curEv));
+            CFRelease(curEv);
+        }
+        if (!inside) {
+            double lx = ctrl->_hasLastInputPoint
+                ? MIN(ctrl->_lastInputLocalX, bounds.size.width - 1.0)
+                : (bounds.size.width * 0.5);
+            double ly = ctrl->_hasLastInputPoint
+                ? MIN(ctrl->_lastInputLocalY, bounds.size.height - 1.0)
+                : (bounds.size.height * 0.5);
+            CGPoint pt = CGPointMake(bounds.origin.x + lx, bounds.origin.y + ly);
+            id_warp_cursor_to_display(targetDisplay, CGPointMake(lx, ly), pt, usedFallback);
+            if (!useSidecar) {
+                CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+                if (move) {
+                    id_tag_injected_event(move);
+                    CGEventPost(kCGSessionEventTap, move);
+                    CFRelease(move);
+                }
+            }
+        }
+    }
+    ctrl->_scrollRemX += dx;
+    ctrl->_scrollRemY += dy;
+    int32_t ix = (int32_t)llround(ctrl->_scrollRemX);
+    int32_t iy = (int32_t)llround(ctrl->_scrollRemY);
+    if (ix == 0 && iy == 0) {
+        atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
+        id_sidecar_reassert_hidden_after_post(useSidecar, fallbackRestore);
+        if (useSidecar && !fallbackRestore) {
+            id_sidecar_schedule_park_at_origin(touchGen, 120);
+        }
+        id_sidecar_finish_fallback_restore(fallbackRestore, fallbackOrigin);
+        return;
+    }
+    ctrl->_scrollRemX -= (double)ix;
+    ctrl->_scrollRemY -= (double)iy;
+    CGEventRef ev = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, iy, ix);
+    if (ev) {
+        id_tag_injected_event(ev);
+        CGEventPost(kCGSessionEventTap, ev);
+        CFRelease(ev);
+    }
+    atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
+    id_sidecar_reassert_hidden_after_post(useSidecar, fallbackRestore);
+    if (useSidecar && !fallbackRestore) {
+        id_sidecar_schedule_park_at_origin(touchGen, 120);
+    }
+    id_sidecar_finish_fallback_restore(fallbackRestore, fallbackOrigin);
+}
+
+static CGEventFlags id_mods_to_cg_flags(uint8_t mods) {
+    CGEventFlags f = 0;
+    if (mods & (1u << 0)) f |= kCGEventFlagMaskShift;
+    if (mods & (1u << 1)) f |= kCGEventFlagMaskControl;
+    if (mods & (1u << 2)) f |= kCGEventFlagMaskAlternate;
+    if (mods & (1u << 3)) f |= kCGEventFlagMaskCommand;
+    return f;
+}
+
+static int32_t id_ascii_to_ansi_keycode(uint16_t ch) {
+    if (ch >= 'A' && ch <= 'Z') ch = (uint16_t)(ch - 'A' + 'a');
+    switch (ch) {
+        case 'a': return 0x00; case 's': return 0x01; case 'd': return 0x02; case 'f': return 0x03;
+        case 'h': return 0x04; case 'g': return 0x05; case 'z': return 0x06; case 'x': return 0x07;
+        case 'c': return 0x08; case 'v': return 0x09; case 'b': return 0x0B; case 'q': return 0x0C;
+        case 'w': return 0x0D; case 'e': return 0x0E; case 'r': return 0x0F; case 'y': return 0x10;
+        case 't': return 0x11; case '1': return 0x12; case '2': return 0x13; case '3': return 0x14;
+        case '4': return 0x15; case '6': return 0x16; case '5': return 0x17; case '=': return 0x18;
+        case '9': return 0x19; case '7': return 0x1A; case '-': return 0x1B; case '8': return 0x1C;
+        case '0': return 0x1D; case ']': return 0x1E; case 'o': return 0x1F; case 'u': return 0x20;
+        case '[': return 0x21; case 'i': return 0x22; case 'p': return 0x23; case 'l': return 0x25;
+        case 'j': return 0x26; case '\'': return 0x27; case 'k': return 0x28; case ';': return 0x29;
+        case '\\': return 0x2A; case ',': return 0x2B; case '/': return 0x2C; case 'n': return 0x2D;
+        case 'm': return 0x2E; case '.': return 0x2F; case ' ': return 0x31; case '`': return 0x32;
+        default: return -1;
+    }
+}
+
+static CGEventFlags id_extra_flags_for_keycode(uint16_t key_code) {
+    switch (key_code) {
+        case 0x7B: // Left Arrow
+        case 0x7C: // Right Arrow
+        case 0x7D: // Down Arrow
+        case 0x7E: // Up Arrow
+            return kCGEventFlagMaskNumericPad | kCGEventFlagMaskSecondaryFn;
+        case 0x73: // Home
+        case 0x74: // PageUp
+        case 0x75: // ForwardDelete
+        case 0x77: // End
+        case 0x79: // PageDown
+        case 0x7A: case 0x78: case 0x63: case 0x76: // F1-F4
+        case 0x60: case 0x61: case 0x62: case 0x64: // F5-F8
+        case 0x65: case 0x6D: case 0x67: case 0x6F: // F9-F12
+            return kCGEventFlagMaskSecondaryFn;
+        default:
+            return 0;
+    }
+}
+
+void id_macos_inject_key_code_mods(uint16_t key_code, uint8_t mods) {
+    CGEventFlags modFlags = id_mods_to_cg_flags(mods);
+    CGEventFlags keyFlags = modFlags | id_extra_flags_for_keycode(key_code);
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    // Global macOS Symbolic Hotkeys (Spaces Ctrl+Left/Right, Mission Control Ctrl+Up, Cmd+Tab)
+    // are intercepted at kCGHIDEventTap and require SecondaryFn/NumericPad flags on arrow keys
+    // plus explicit kCGEventFlagsChanged modifier press/release transitions.
+    CGEventTapLocation tap = (mods != 0) ? kCGHIDEventTap : kCGSessionEventTap;
+
+    CGKeyCode modKeys[4];
+    CGEventFlags modKeyFlags[4];
+    int modCount = 0;
+    if (mods & (1u << 1)) { modKeys[modCount] = 0x3B; modKeyFlags[modCount] = kCGEventFlagMaskControl; modCount++; }
+    if (mods & (1u << 2)) { modKeys[modCount] = 0x3A; modKeyFlags[modCount] = kCGEventFlagMaskAlternate; modCount++; }
+    if (mods & (1u << 0)) { modKeys[modCount] = 0x38; modKeyFlags[modCount] = kCGEventFlagMaskShift; modCount++; }
+    if (mods & (1u << 3)) { modKeys[modCount] = 0x37; modKeyFlags[modCount] = kCGEventFlagMaskCommand; modCount++; }
+
+    CGEventFlags heldFlags = 0;
+    for (int i = 0; i < modCount; i++) {
+        heldFlags |= modKeyFlags[i];
+        CGEventRef mDown = CGEventCreateKeyboardEvent(src, modKeys[i], true);
+        if (mDown) {
+            CGEventSetType(mDown, kCGEventFlagsChanged);
+            CGEventSetFlags(mDown, heldFlags);
+            CGEventPost(tap, mDown);
+            CFRelease(mDown);
+        }
+    }
+    if (modCount > 0) {
+        usleep(4000);
+    }
+
+    CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)key_code, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(src, (CGKeyCode)key_code, false);
+    if (down) {
+        if (keyFlags != 0) CGEventSetFlags(down, keyFlags);
+        CGEventPost(tap, down);
+        CFRelease(down);
+    }
+    if (modCount > 0) {
+        usleep(12000);
+    }
+    if (up) {
+        if (keyFlags != 0) CGEventSetFlags(up, keyFlags);
+        CGEventPost(tap, up);
+        CFRelease(up);
+    }
+
+    if (modCount > 0) {
+        usleep(4000);
+        for (int i = modCount - 1; i >= 0; i--) {
+            heldFlags &= ~modKeyFlags[i];
+            CGEventRef mUp = CGEventCreateKeyboardEvent(src, modKeys[i], false);
+            if (mUp) {
+                CGEventSetType(mUp, kCGEventFlagsChanged);
+                CGEventSetFlags(mUp, heldFlags);
+                CGEventPost(tap, mUp);
+                CFRelease(mUp);
+            }
+        }
+    }
+    if (src) CFRelease(src);
+}
+
+void id_macos_inject_key_code(uint16_t key_code) {
+    id_macos_inject_key_code_mods(key_code, 0);
+}
+
+void id_macos_inject_unicode_mods(uint16_t ch, uint8_t mods) {
+    if (mods != 0) {
+        int32_t kc = id_ascii_to_ansi_keycode(ch);
+        if (kc >= 0) {
+            id_macos_inject_key_code_mods((uint16_t)kc, mods);
+            return;
+        }
+    }
+    UniChar uc = (UniChar)ch;
+    CGEventFlags flags = id_mods_to_cg_flags(mods);
+    CGEventRef down = CGEventCreateKeyboardEvent(NULL, 0, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(NULL, 0, false);
+    if (down) {
+        if (flags != 0) CGEventSetFlags(down, flags);
+        CGEventKeyboardSetUnicodeString(down, 1, &uc);
+        CGEventPost(kCGSessionEventTap, down);
+        CFRelease(down);
+    }
+    if (up) {
+        if (flags != 0) CGEventSetFlags(up, flags);
+        CGEventKeyboardSetUnicodeString(up, 1, &uc);
+        CGEventPost(kCGSessionEventTap, up);
+        CFRelease(up);
+    }
+}
+
+void id_macos_inject_unicode(uint16_t ch) {
+    id_macos_inject_unicode_mods(ch, 0);
+}
+
+void id_macos_inject_text(const uint16_t *units, size_t len) {
+    if (!units || len == 0) return;
+    if (len > 64) len = 64;
+    // CoreGraphics caps a single CGEvent's inline Unicode string at 20 UniChars.
+    // Chunk safely without ever splitting a UTF-16 surrogate pair across events.
+    size_t offset = 0;
+    while (offset < len) {
+        size_t chunk = len - offset;
+        if (chunk > 20) {
+            chunk = 20;
+            uint16_t last = units[offset + chunk - 1];
+            if (last >= 0xD800 && last <= 0xDBFF && chunk > 1) {
+                chunk -= 1;
+            }
+        }
+        CGEventRef down = CGEventCreateKeyboardEvent(NULL, 0, true);
+        CGEventRef up = CGEventCreateKeyboardEvent(NULL, 0, false);
+        if (down) {
+            CGEventKeyboardSetUnicodeString(down, (UniCharCount)chunk, (const UniChar *)(units + offset));
+            CGEventPost(kCGSessionEventTap, down);
+            CFRelease(down);
+        }
+        if (up) {
+            CGEventKeyboardSetUnicodeString(up, (UniCharCount)chunk, (const UniChar *)(units + offset));
+            CGEventPost(kCGSessionEventTap, up);
+            CFRelease(up);
+        }
+        offset += chunk;
+    }
+}
+
+int32_t id_macos_query_cursor(void *handle, uint32_t video_w, uint32_t video_h, uint32_t *out_x, uint32_t *out_y, int32_t *out_visible) {
+    if (!handle) return 0;
+    if (atomic_load_explicit(&gSidecarActive, memory_order_acquire) &&
+        atomic_load_explicit(&gSidecarCursorHidden, memory_order_acquire)) {
+        if (out_visible) *out_visible = 0;
+        if (out_x) *out_x = 0;
+        if (out_y) *out_y = 0;
+        return 1;
+    }
+    CGEventRef ev = CGEventCreate(NULL);
+    if (!ev) return 0;
+    CGPoint loc = CGEventGetLocation(ev);
+    CFRelease(ev);
+
+    IDCaptureController *ctrl = (__bridge IDCaptureController *)handle;
+    uint32_t display_id = atomic_load_explicit(&ctrl->_atomicDisplayID, memory_order_acquire);
+    CGDirectDisplayID targetDisplay = (display_id != 0) ? display_id : CGMainDisplayID();
+    CGRect bounds = id_resolve_display_bounds(ctrl, targetDisplay, NULL);
+    BOOL inside = (bounds.size.width > 0.0 && bounds.size.height > 0.0) && CGRectContainsPoint(bounds, loc);
+    if (out_visible) *out_visible = inside ? 1 : 0;
+    if (inside) {
+        double scaleX = (video_w > 0 && bounds.size.width > 0.0) ? ((double)video_w / bounds.size.width) : 1.0;
+        double scaleY = (video_h > 0 && bounds.size.height > 0.0) ? ((double)video_h / bounds.size.height) : 1.0;
+        uint64_t packedHot = atomic_load_explicit(&ctrl->_cursorHotPacked, memory_order_acquire);
+        double hotX = (double)(int32_t)(packedHot >> 32);
+        double hotY = (double)(int32_t)(packedHot & 0xFFFFFFFFu);
+        // Compensate for cursor hotspot (stored in rendered video-pixel PNG coordinates so the
+        // scaled PNG's hotspot aligns 1:1 with the logical pointer position in video pixel space).
+        double vx = (loc.x - bounds.origin.x) * scaleX - hotX;
+        double vy = (loc.y - bounds.origin.y) * scaleY - hotY;
+        if (out_x) *out_x = (uint32_t)MAX(0.0, vx);
+        if (out_y) *out_y = (uint32_t)MAX(0.0, vy);
+    } else {
+        if (out_x) *out_x = 0;
+        if (out_y) *out_y = 0;
+    }
+    return 1;
+}
+
+int32_t id_macos_cursor_png_if_changed(
+    void *handle,
+    uint32_t video_w,
+    uint32_t video_h,
+    uint64_t *in_out_hash,
+    uint8_t **out_ptr,
+    size_t *out_len
+) {
+    @autoreleasepool {
+        if (!out_ptr || !out_len) return 0;
+        *out_ptr = NULL;
+        *out_len = 0;
+        NSCursor *cursor = [NSCursor currentSystemCursor];
+        NSImage *img = cursor ? cursor.image : nil;
+        if (!img) {
+            cursor = [NSCursor arrowCursor];
+            img = cursor ? cursor.image : nil;
+        }
+        if (!img) {
+            id_diag_log("cursor_png_err", @"stage=no_image");
+            return 0;
+        }
+
+        // Scale the cursor PNG from logical points into the active video pixel coordinate space
+        // (`video_w / bounds.size.width`), because legacy clients draw `ChangeCursorImage` PNGs
+        // 1:1 in video pixel space.
+        // Without this scaling, 2x HiDPI (2048x1536) renders a 1x cursor at 50% size and ABR
+        // resolution tier changes make the cursor shrink and grow erratically.
+        double scaleX = 1.0;
+        double scaleY = 1.0;
+        CGRect bounds = CGRectZero;
+        IDCaptureController *ctrl = handle ? (__bridge IDCaptureController *)handle : nil;
+        if (ctrl) {
+            uint32_t display_id = atomic_load_explicit(&ctrl->_atomicDisplayID, memory_order_acquire);
+            CGDirectDisplayID targetDisplay = (display_id != 0) ? display_id : CGMainDisplayID();
+            bounds = id_resolve_display_bounds(ctrl, targetDisplay, NULL);
+            if (video_w > 0 && bounds.size.width > 0.0) {
+                scaleX = (double)video_w / bounds.size.width;
+            }
+            if (video_h > 0 && bounds.size.height > 0.0) {
+                scaleY = (double)video_h / bounds.size.height;
+            }
+            if (scaleX < 0.25 || scaleX > 4.0) scaleX = 1.0;
+            if (scaleY < 0.25 || scaleY > 4.0) scaleY = 1.0;
+        }
+
+        // Preserve exact logical aspect ratio (including macOS Accessibility enlarged cursors up
+        // to 96pt) and render into video-scaled pixel coordinates using thread-safe CoreGraphics.
+        NSSize ptSize = img.size;
+        double origW = ptSize.width > 0 ? ptSize.width : 24.0;
+        double origH = ptSize.height > 0 ? ptSize.height : 24.0;
+        double logicalCap = 1.0;
+        if (origW > 96.0 || origH > 96.0) {
+            logicalCap = 96.0 / MAX(origW, origH);
+        }
+        double targetW = origW * logicalCap * scaleX;
+        double targetH = origH * logicalCap * scaleY;
+        double pixelCap = 1.0;
+        if (targetW > 192.0 || targetH > 192.0) {
+            pixelCap = 192.0 / MAX(targetW, targetH);
+        }
+        double effScaleX = logicalCap * scaleX * pixelCap;
+        double effScaleY = logicalCap * scaleY * pixelCap;
+        size_t w = (size_t)MAX(4, llround(origW * effScaleX));
+        size_t h = (size_t)MAX(4, llround(origH * effScaleY));
+
+        NSPoint hot = cursor.hotSpot;
+        int32_t hotX = (int32_t)llround(hot.x * effScaleX);
+        int32_t hotY = (int32_t)llround(hot.y * effScaleY);
+        if (ctrl) {
+            uint64_t packed = ((uint64_t)(uint32_t)hotX << 32) | (uint32_t)hotY;
+            atomic_store_explicit(&ctrl->_cursorHotPacked, packed, memory_order_release);
+            uint64_t diagKey = ((uint64_t)(w & 0xFFFF) << 48)
+                             | ((uint64_t)(h & 0xFFFF) << 32)
+                             | ((uint64_t)(video_w & 0xFFFF) << 16)
+                             | (uint64_t)(video_h & 0xFFFF);
+            uint64_t prevKey = atomic_exchange_explicit(&ctrl->_lastCursorDiagKey, diagKey, memory_order_relaxed);
+            if (prevKey != diagKey) {
+                id_diag_log("cursor_png_scale", @"pt=%.0fx%.0f bounds=%.0fx%.0f video=%ux%u scale=%.2fx%.2f png=%zux%zu hot=%.1f,%.1f",
+                            origW, origH, bounds.size.width, bounds.size.height, video_w, video_h, scaleX, scaleY, w, h,
+                            hot.x * effScaleX, hot.y * effScaleY);
+            }
+        }
+
+        NSRect proposed = NSMakeRect(0, 0, (CGFloat)w, (CGFloat)h);
+        CGImageRef srcImg = [img CGImageForProposedRect:&proposed context:nil hints:nil];
+        if (!srcImg) {
+            srcImg = [img CGImageForProposedRect:NULL context:nil hints:nil];
+        }
+        NSBitmapImageRep *tiffRep = nil;
+        if (!srcImg) {
+            NSData *tiff = [img TIFFRepresentation];
+            if (tiff.length > 0) {
+                tiffRep = [NSBitmapImageRep imageRepWithData:tiff];
+                srcImg = tiffRep.CGImage;
+            }
+        }
+        if (!srcImg && cursor != [NSCursor arrowCursor]) {
+            NSCursor *fallback = [NSCursor arrowCursor];
+            NSImage *fbImg = fallback ? fallback.image : nil;
+            if (fbImg) {
+                srcImg = [fbImg CGImageForProposedRect:&proposed context:nil hints:nil]
+                    ?: [fbImg CGImageForProposedRect:NULL context:nil hints:nil];
+            }
+        }
+        if (!srcImg) {
+            id_diag_log("cursor_png_err", @"stage=no_cgimage pt=%.0fx%.0f target=%zux%zu", origW, origH, w, h);
+            return 0;
+        }
+
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        if (!cs) return 0;
+        CGContextRef cgCtx = CGBitmapContextCreate(
+            NULL,
+            w,
+            h,
+            8,
+            w * 4,
+            cs,
+            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
+        );
+        CGColorSpaceRelease(cs);
+        if (!cgCtx) return 0;
+
+        CGContextSetInterpolationQuality(cgCtx, kCGInterpolationHigh);
+        CGContextClearRect(cgCtx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h));
+        CGContextDrawImage(cgCtx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), srcImg);
+
+        // Compute FNV-1a hash of (w, h, hotX, hotY, raw RGBA pixels) BEFORE expensive PNG zlib
+        // compression so unchanged cursors skip PNG encoding ~99% of ticks.
+        uint64_t computed_hash = 0;
+        if (in_out_hash) {
+            uint64_t hv = 14695981039346656037ULL;
+            uint32_t meta[4] = { (uint32_t)w, (uint32_t)h, (uint32_t)hotX, (uint32_t)hotY };
+            for (size_t m = 0; m < 4; m++) {
+                uint32_t v = meta[m];
+                for (int b = 0; b < 4; b++) {
+                    hv ^= (uint64_t)((v >> (b * 8)) & 0xFFu);
+                    hv *= 1099511628211ULL;
+                }
+            }
+            const uint8_t *px = (const uint8_t *)CGBitmapContextGetData(cgCtx);
+            if (px) {
+                size_t stride = CGBitmapContextGetBytesPerRow(cgCtx);
+                size_t rowBytes = w * 4;
+                for (size_t y = 0; y < h; y++) {
+                    const uint8_t *row = px + y * stride;
+                    for (size_t x = 0; x < rowBytes; x++) {
+                        hv ^= (uint64_t)row[x];
+                        hv *= 1099511628211ULL;
+                    }
+                }
+            }
+            if (hv == 0) hv = 1;
+            if (*in_out_hash == hv) {
+                CGContextRelease(cgCtx);
+                return 2;
+            }
+            computed_hash = hv;
+        }
+
+        CGImageRef scaledImg = CGBitmapContextCreateImage(cgCtx);
+        CGContextRelease(cgCtx);
+        if (!scaledImg) return 0;
+
+        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:scaledImg];
+        CGImageRelease(scaledImg);
+        if (!rep) return 0;
+
+        NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        if (!png || png.length == 0) return 0;
+        uint8_t *buf = (uint8_t *)malloc(png.length);
+        if (!buf) return 0;
+        memcpy(buf, png.bytes, png.length);
+        if (in_out_hash && computed_hash != 0) {
+            *in_out_hash = computed_hash;
+        }
+        *out_ptr = buf;
+        *out_len = png.length;
+        return 1;
+    }
+}
+
+int32_t id_macos_cursor_png(void *handle, uint32_t video_w, uint32_t video_h, uint8_t **out_ptr, size_t *out_len) {
+    return id_macos_cursor_png_if_changed(handle, video_w, video_h, NULL, out_ptr, out_len) == 1 ? 1 : 0;
+}
+
+static int32_t id_png_from_cgimage(CGImageRef cgImg, uint8_t **out_ptr, size_t *out_len) {
+    if (!cgImg || !out_ptr || !out_len) return 0;
+    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:cgImg];
+    if (!rep) return 0;
+    NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    if (!png || png.length == 0) return 0;
+    uint8_t *buf = (uint8_t *)malloc(png.length);
+    if (!buf) return 0;
+    memcpy(buf, png.bytes, png.length);
+    *out_ptr = buf;
+    *out_len = png.length;
+    return 1;
+}
+
+int32_t id_macos_capture_screenshot_png(void *handle, uint8_t **out_ptr, size_t *out_len) {
+    @autoreleasepool {
+        if (!handle || !out_ptr || !out_len) return 0;
+        *out_ptr = NULL;
+        *out_len = 0;
+        IDCaptureController *ctrl = (__bridge IDCaptureController *)handle;
+        if (!ctrl.queue) return 0;
+        CGImageRef cgImg = NULL;
+        OSStatus st = noErr;
+        {
+            __block id pbObj = nil;
+            dispatch_sync(ctrl.queue, ^{
+                if (!atomic_load_explicit(&ctrl->_stopped, memory_order_acquire) && ctrl.lastPixelBuffer) {
+                    pbObj = ctrl.lastPixelBuffer;
+                }
+            });
+            if (!pbObj) return 0;
+            st = VTCreateCGImageFromCVPixelBuffer((__bridge CVPixelBufferRef)pbObj, NULL, &cgImg);
+        }
+        if (st != noErr || !cgImg) {
+            if (cgImg) CGImageRelease(cgImg);
+            return 0;
+        }
+        int32_t ok = id_png_from_cgimage(cgImg, out_ptr, out_len);
+        CGImageRelease(cgImg);
+        return ok;
+    }
+}
+
+int32_t id_macos_display_screenshot_png(uint32_t display_id, uint8_t **out_ptr, size_t *out_len) {
+    @autoreleasepool {
+        if (!out_ptr || !out_len) return 0;
+        *out_ptr = NULL;
+        *out_len = 0;
+        CGDirectDisplayID targetID = display_id != 0 ? (CGDirectDisplayID)display_id : CGMainDisplayID();
+        // 1) Prefer macOS 14+ in-process ScreenCaptureKit SCScreenshotManager (works cleanly on
+        //    physical & CGVirtualDisplay screens, including negative coordinates, with zero CLI quirks).
+        if (@available(macOS 14.0, *)) {
+            Class ssCls = NSClassFromString(@"SCScreenshotManager");
+            if (ssCls != Nil && [ssCls respondsToSelector:@selector(captureImageWithFilter:configuration:completionHandler:)]) {
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                __block SCDisplay *matchedDisplay = nil;
+                [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                           onScreenWindowsOnly:NO
+                                                             completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
+                    if (!error && content) {
+                        for (SCDisplay *d in content.displays) {
+                            if (d.displayID == targetID) {
+                                matchedDisplay = d;
+                                break;
+                            }
+                        }
+                    }
+                    dispatch_semaphore_signal(sem);
+                }];
+                if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC))) == 0 && matchedDisplay) {
+                    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:matchedDisplay excludingWindows:@[]];
+                    SCStreamConfiguration *cfg = [SCStreamConfiguration new];
+                    size_t pixW = (size_t)matchedDisplay.width;
+                    size_t pixH = (size_t)matchedDisplay.height;
+                    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(targetID);
+                    if (mode) {
+                        size_t mw = CGDisplayModeGetPixelWidth(mode);
+                        size_t mh = CGDisplayModeGetPixelHeight(mode);
+                        CGDisplayModeRelease(mode);
+                        if (mw >= 64 && mh >= 64) {
+                            pixW = mw;
+                            pixH = mh;
+                        }
+                    }
+                    cfg.width = MAX((size_t)64, pixW);
+                    cfg.height = MAX((size_t)64, pixH);
+                    cfg.showsCursor = YES;
+                    dispatch_semaphore_t capSem = dispatch_semaphore_create(0);
+                    __block CGImageRef capturedImg = NULL;
+                    __block _Atomic BOOL capTimedOut = NO;
+                    [(Class<IDSCScreenshotManagerProto>)ssCls captureImageWithFilter:filter
+                                                                       configuration:cfg
+                                                                   completionHandler:^(CGImageRef _Nullable img, NSError * _Nullable err) {
+                        (void)err;
+                        if (img && !atomic_load_explicit(&capTimedOut, memory_order_acquire)) {
+                            capturedImg = CGImageRetain(img);
+                        }
+                        dispatch_semaphore_signal(capSem);
+                    }];
+                    long waitRc = dispatch_semaphore_wait(capSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)));
+                    if (waitRc != 0) {
+                        atomic_store_explicit(&capTimedOut, YES, memory_order_release);
+                    }
+                    if (waitRc == 0 && capturedImg) {
+                        int32_t ok = id_png_from_cgimage(capturedImg, out_ptr, out_len);
+                        CGImageRelease(capturedImg);
+                        if (ok != 0) return 1;
+                    } else if (capturedImg) {
+                        CGImageRelease(capturedImg);
+                    }
+                }
+            }
+        }
+        // 2) Fallback: CoreGraphics CGDisplayCreateImage via dlsym (avoids macOS 15 SDK deprecation error).
+        IDCGDisplayCreateImageFn cgCreateImage = (IDCGDisplayCreateImageFn)dlsym(RTLD_DEFAULT, "CGDisplayCreateImage");
+        if (cgCreateImage) {
+            CGImageRef cgImg = cgCreateImage(targetID);
+            if (cgImg) {
+                int32_t ok = id_png_from_cgimage(cgImg, out_ptr, out_len);
+                CGImageRelease(cgImg);
+                if (ok != 0) return 1;
+            }
+        }
+        return 0;
+    }
+}
+
+void id_macos_free_bytes(uint8_t *ptr) {
+    if (ptr) free(ptr);
+}
+

@@ -360,7 +360,7 @@ pub const CATALOG: &[LogCodeMeta] = &[
             Severity::Warn,
             "管理后台出现失败的口令登录尝试",
             "核对管理员口令是否正确，注意连续输错会触发临时限流。",
-            "src/web/routes.rs"
+            "src/web/routes/mod.rs"
         ),
     },
     LogCodeMeta {
@@ -373,7 +373,7 @@ pub const CATALOG: &[LogCodeMeta] = &[
             Severity::Warn,
             "网页观看端出现口令错误",
             "重新扫码或在「连接与总览」核对最新观看口令。",
-            "src/web/routes.rs"
+            "src/web/routes/mod.rs"
         ),
     },
     LogCodeMeta {
@@ -412,7 +412,7 @@ pub const CATALOG: &[LogCodeMeta] = &[
             Severity::Error,
             "检测到连续口令错误并已触发 429 防爆破限流",
             "若非本人操作，请检查 --web-bind 是否暴露在不可信网络，及时更换管理员或观看口令并收紧监听地址。",
-            "src/web/routes.rs"
+            "src/web/routes/mod.rs"
         ),
     },
     // ==================== 20xx: Virtual Display & Topology ====================
@@ -505,7 +505,7 @@ pub const CATALOG: &[LogCodeMeta] = &[
             Severity::Warn,
             "解锁或切换后恢复自定义网页屏幕采集失败",
             "在「在线连接」中重新为观众选择目标屏幕或窗口。",
-            "src/session/web_screen.rs"
+            "src/session/web_screen/mod.rs"
         ),
     },
     LogCodeMeta {
@@ -913,7 +913,7 @@ pub const CATALOG: &[LogCodeMeta] = &[
             Severity::Error,
             "独立网页副屏采集后端意外终止",
             "结合上方系统权限或虚拟屏告警排查，并尝试点击「重连画面」。",
-            "src/session/web_screen.rs"
+            "src/session/web_screen/mod.rs"
         ),
     },
     LogCodeMeta {
@@ -1783,11 +1783,13 @@ mod tests {
                 for entry in entries.flatten() {
                     let p = entry.path();
                     if p.is_dir() {
-                        collect(&p, out);
+                        if p.file_name().and_then(|n| n.to_str()) != Some("diagnostics") {
+                            collect(&p, out);
+                        }
                     } else if p.extension().and_then(|e| e.to_str()) == Some("rs")
                         && !matches!(
                             p.file_name().and_then(|n| n.to_str()),
-                            Some("log_events.rs" | "diagnostics.rs")
+                            Some("log_events.rs")
                         )
                     {
                         if let Ok(text) = std::fs::read_to_string(&p) {
@@ -1799,7 +1801,18 @@ mod tests {
             }
         }
         collect(&root.join("src"), &mut rust_corpus);
-        let bridge_m = std::fs::read_to_string(root.join("macos/bridge.m")).unwrap_or_default();
+        let mut bridge_m = String::new();
+        if let Ok(entries) = std::fs::read_dir(root.join("macos")) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("m") {
+                    if let Ok(text) = std::fs::read_to_string(&p) {
+                        bridge_m.push_str(&text);
+                        bridge_m.push('\n');
+                    }
+                }
+            }
+        }
 
         for entry in CATALOG {
             if let Some(variant) = entry.rust_variant {

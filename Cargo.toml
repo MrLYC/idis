@@ -6,7 +6,6 @@ description = "Cross-platform Web Extended Screen, macOS virtual display & windo
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/MrLYC/idis"
-homepage = "https://github.com/MrLYC/idis"
 keywords = ["extended-display", "virtual-display", "screen-sharing", "h264", "webrtc"]
 categories = ["multimedia::video", "network-programming"]
 

@@ -231,16 +231,17 @@ use std::time::Duration;
         // FFmpeg executable path runtime update, validation, persistence & reset to default
         assert_eq!(reg.ffmpeg_path(), "ffmpeg");
         assert!(reg.set_ffmpeg_path("/bad/path\nnewline").is_err());
+        let custom_ffmpeg = std::env::temp_dir().join("ffmpeg").to_string_lossy().into_owned();
         assert_eq!(
-            reg.set_ffmpeg_path("  /opt/homebrew/bin/ffmpeg  ").unwrap(),
-            "/opt/homebrew/bin/ffmpeg"
+            reg.set_ffmpeg_path(&format!("  {custom_ffmpeg}  ")).unwrap(),
+            custom_ffmpeg
         );
-        assert_eq!(reg.ffmpeg_path(), "/opt/homebrew/bin/ffmpeg");
+        assert_eq!(reg.ffmpeg_path(), custom_ffmpeg);
         let on_disk3 = crate::user_config::UserConfigFile::from_yaml_str(
             &std::fs::read_to_string(&tmp).unwrap(),
         )
         .unwrap();
-        assert_eq!(on_disk3.ffmpeg_path, "/opt/homebrew/bin/ffmpeg");
+        assert_eq!(on_disk3.ffmpeg_path, custom_ffmpeg);
         assert_eq!(reg.set_ffmpeg_path("").unwrap(), "ffmpeg");
         assert_eq!(reg.ffmpeg_path(), "ffmpeg");
         let on_disk4 = crate::user_config::UserConfigFile::from_yaml_str(

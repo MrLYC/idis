@@ -107,12 +107,14 @@ trusted_devices: []
 | `--trust-ttl-hours <H>` | `72` | 全局信任设备滑动有效期（小时）；在线活跃或重新连接时自动续期，`0` 表示永不过期 |
 | `--trust-cleanup-mins <M>` | `120` | 定期续期活跃客户端并清理过期信任设备的检查间隔（分钟，`0` = 关闭定时器） |
 
-### Windows 系统服务管理（仅 Windows）
-| 参数 | 默认值 | 说明 |
-|---|---|---|
-| `--install-service` | `false` | 以管理员权限安装/更新并启动 `idis` `LocalSystem` 服务（自动转发当前参数、固化 `--config` / `--ffmpeg-path`、默认 `--idle-exit-secs 0` 与 `--on-lock-web keep`，并启用 `Ctrl+Alt+Del` SAS 策略） |
-| `--uninstall-service` | `false` | 以管理员权限停止并卸载 `idis` 系统服务 |
-| `--service-status` | `false` | 只读查询系统服务状态、当前进程会话、活跃控制台桌面及 `SoftwareSASGeneration` 状态 |
+### 后台服务管理（`idis daemon` 子命令）
+| 子命令 | 说明 |
+|---|---|
+| `idis daemon install [--keep-alive] [-- <ARGS>...]` | 注册并启动平台后台服务（macOS `launchd` / Linux `systemd --user` / Windows `LocalSystem` 服务，Windows 下自动固化 `--config` / `--ffmpeg-path`、启用 `Ctrl+Alt+Del` SAS 策略） |
+| `idis daemon uninstall` | 停止并卸载已注册的后台服务 |
+| `idis daemon status` | 查看后台服务运行状态（Windows 下同步显示会话与 `SoftwareSASGeneration` 状态） |
+| `idis daemon migrate` | 升级后自动更新二进制路径、清理已废弃参数并重启后台服务 |
+| `idis daemon codesign-setup` | （macOS）一次性配置本地持久签名与稳定 `idis.app`（`com.mrlyc.idis`），实现升级免重授录屏/辅助功能权限 |
 
 ### 端口空闲、待机与锁屏策略
 | 参数 | 默认值 | 说明 |

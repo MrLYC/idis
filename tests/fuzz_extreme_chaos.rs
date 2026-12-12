@@ -77,7 +77,6 @@ fn base_config() -> AppConfig {
         allow_fingerprints: Vec::new(),
         allow_ips: Vec::new(),
         config_file: Some("none".to_string()),
-        trusted_devices_file: Some("none".to_string()),
         max_extended_screens: 2,
         max_web_viewers: 4,
         idle_exit_secs: 300,
@@ -88,7 +87,6 @@ fn base_config() -> AppConfig {
         admin_cookie_ttl_hours: 720,
         auto_accept: true,
         no_confirm: false,
-        trust_usb: false,
         require_usb_confirm: false,
         low_power: false,
         no_low_power: false,
@@ -111,7 +109,6 @@ fn base_config() -> AppConfig {
         web_bitrate_mbps: 16,
         web_hidpi: 1,
         web_max_pixel_edge: 0,
-        web_independent_screen: false,
         web_screen_mode: None,
         web_require_approval: false,
         no_web_require_approval: false,
@@ -120,9 +117,6 @@ fn base_config() -> AppConfig {
         qr: false,
         debug: false,
         mock: true,
-        install_service: false,
-        uninstall_service: false,
-        service_status: false,
         windows_service: false,
         windows_service_worker: false,
         windows_service_stop_event: None,
@@ -1504,7 +1498,6 @@ fn spawn_idis_mock_subprocess(
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_idis"));
     for var in [
         "IDIS_CONFIG",
-        "IDIS_TRUSTED_DEVICES",
         "IDIS_WEB_ADMIN_TOKEN",
         "IDIS_WEB_VIEW_TOKEN",
         "LISTEN_FDS",
@@ -1536,8 +1529,6 @@ fn spawn_idis_mock_subprocess(
         "--auto-accept",
         "--config",
         &cfg_path.to_string_lossy(),
-        "--trusted-devices-file",
-        "none",
     ]);
     cmd.args(extra_args);
     // Chaos subprocesses may be intentionally SIGKILL'd mid-flight; under cargo-llvm-cov,
@@ -2230,7 +2221,6 @@ fn chaos_concurrent_atomic_persistence_and_truncation_recovery() {
         std::fs::write(&corrupt_path, content).unwrap();
         let mut cfg = base_config();
         cfg.config_file = Some(corrupt_path.to_string_lossy().to_string());
-        cfg.trusted_devices_file = Some("none".to_string());
         let reg = SessionRegistry::new(cfg, Arc::new(MockBackend::new()));
         assert!(
             reg.is_config_corrupt(),

@@ -575,7 +575,7 @@ impl SessionRegistry {
         }
         if is_usb && self.config.is_usb_auto_trusted() {
             info!(
-                "[{key}] USB device auto-approved via --trust-usb (name={:?}, fp={fingerprint})",
+                "[{key}] USB device auto-approved (name={:?}, fp={fingerprint})",
                 hs.name
             );
             crate::debug_trace::record(

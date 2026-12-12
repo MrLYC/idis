@@ -1833,7 +1833,6 @@ mod tests {
 
         let mut cfg = crate::config::AppConfig::try_parse_from(["idis"]).unwrap();
         cfg.config_file = Some("none".to_string());
-        cfg.trusted_devices_file = Some("none".to_string());
         let mock = Arc::new(crate::platform::mock::MockBackend::new());
         let reg = Arc::new(SessionRegistry::new(cfg, mock));
         let vd = reg

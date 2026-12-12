@@ -50,7 +50,7 @@
 | 独立虚拟副屏、跨桌面单窗共享与画中画 | ✅（`CGVirtualDisplay` + 原生窗口采集） | 镜像 / 主屏 | 镜像 / 主屏 |
 | 零编码临时虚拟屏 & 一键弹窗浏览 | ✅ | — | — |
 | 13 节点因果图自检、崩溃定位与一键定量调优 | ✅（含 `.ips` 原生崩溃解析） | ✅（Rust 崩溃栈 + 诊断图谱） | ✅（Rust 崩溃栈 + 诊断图谱） |
-| 锁屏自动暂停 / 断开 / 远程解锁 | ✅ | ✅（logind / D-Bus） | ✅（OpenInputDesktop 真暂停；`--install-service` 系统服务支持锁屏 Winlogon / UAC 画面与 `Ctrl+Alt+Del` 远程解锁） |
+| 锁屏自动暂停 / 断开 / 远程解锁 | ✅ | ✅（logind / D-Bus） | ✅（OpenInputDesktop 真暂停；`idis daemon install` 系统服务支持锁屏 Winlogon / UAC 画面与 `Ctrl+Alt+Del` 远程解锁） |
 | 后台托管与一键自升级（`idis daemon` / `idis update`） | ✅（`launchd` + `mise`） | ✅（`systemd --user` + `mise`） | ✅（Windows 服务） |
 | 可选传统 USB / Wi-Fi 客户端兼容 | ✅ | ✅ | ✅ |
 
@@ -87,7 +87,7 @@ idis --web
 
 - **macOS（12.3+）**：首次使用时请在 **系统设置 → 隐私与安全性** 中授予 **屏幕录制** 权限；如需开启远程输入控制，还需授予 **辅助功能** 权限。如需后续通过 `idis update` 或管理端一键升级时**免重授权限**，运行一次 `idis daemon codesign-setup` 启用本地持久签名（`idis.app`）即可。
 - **Linux / Windows**：请确保 `ffmpeg` 位于 `PATH` 中（或通过 `--ffmpeg-path` / Web 后台指定路径）。
-  - **Windows 运行模式说明**：绿色直接运行 `idis.exe` 时必须在**本地可交互桌面**中启动（若在 SSH / Session 0 非交互会话中启动，程序会在终端与管理端自动告警）；如需通过 SSH 远程安装、开机自启或在 **Windows 锁屏 / UAC 界面下直接观看并输入密码解锁**，请以管理员身份执行 `idis.exe --install-service --web --web-bind 0.0.0.0:8787`。
+  - **Windows 运行模式说明**：绿色直接运行 `idis.exe` 时必须在**本地可交互桌面**中启动（若在 SSH / Session 0 非交互会话中启动，程序会在终端与管理端自动告警）；如需通过 SSH 远程安装、开机自启或在 **Windows 锁屏 / UAC 界面下直接观看并输入密码解锁**，请以管理员身份执行 `idis.exe daemon install -- --web --web-bind 0.0.0.0:8787`。
 
 ---
 

@@ -3671,7 +3671,6 @@ fn run_pareto_matrix(args: &MatrixArgs, stop: Arc<AtomicBool>) -> Result<()> {
         cfg.max_web_viewers = 4;
         cfg.web_view_token = Some("matrix-pass".to_string());
         cfg.config_file = Some("none".to_string());
-        cfg.trusted_devices_file = Some("none".to_string());
 
         let backend = Arc::new(MockBackend::new());
         let registry = Arc::new(SessionRegistry::new(cfg.clone(), backend.clone()));
@@ -3984,7 +3983,6 @@ fn run_soak_mode(args: &SoakArgs, stop: Arc<AtomicBool>) -> Result<SoakSummary> 
         cfg.max_web_viewers = 4;
         cfg.web_view_token = Some("soak-pass".to_string());
         cfg.config_file = Some("none".to_string());
-        cfg.trusted_devices_file = Some("none".to_string());
 
         let backend = Arc::new(MockBackend::new());
         let registry = Arc::new(SessionRegistry::new(cfg.clone(), backend));
@@ -4383,7 +4381,6 @@ mod tests {
         cfg.max_web_viewers = 4;
         cfg.web_view_token = Some("sim-pass-2026".to_string());
         cfg.config_file = Some("none".to_string());
-        cfg.trusted_devices_file = Some("none".to_string());
         cfg
     }
 

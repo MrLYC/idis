@@ -575,9 +575,16 @@ pub struct MigrationSummary {
     pub socket_bind_repaired: Option<(String, String)>,
 }
 
-const KNOWN_DEPRECATED_VALUE_FLAGS: &[&str] = &["--sentry-dsn", "--sentry-env", "--debug-log"];
+const KNOWN_DEPRECATED_VALUE_FLAGS: &[&str] = &[
+    "--sentry-dsn",
+    "--sentry-env",
+    "--debug-log",
+    "--trusted-devices-file",
+];
 const KNOWN_DEPRECATED_BOOL_FLAGS: &[&str] = &[
     "--no-sentry",
+    "--trust-usb",
+    "--web-independent-screen",
     "--install-service",
     "--uninstall-service",
     "--service-status",
@@ -2492,6 +2499,11 @@ mod tests {
             "/tmp/old-trace.jsonl".to_string(),
             "--legacy-removed-flag".to_string(),
             "stale-val".to_string(),
+            "--trusted-devices-file".to_string(),
+            "/tmp/old-trust.txt".to_string(),
+            "--trust-usb".to_string(),
+            "--web-independent-screen".to_string(),
+            "--install-service".to_string(),
             "--web-bind".to_string(),
             "0.0.0.0:8787".to_string(),
             "--tls-tailscale".to_string(),
@@ -2508,6 +2520,11 @@ mod tests {
         assert!(removed.contains(&"/tmp/old-trace.jsonl".to_string()));
         assert!(removed.contains(&"--legacy-removed-flag".to_string()));
         assert!(removed.contains(&"stale-val".to_string()));
+        assert!(removed.contains(&"--trusted-devices-file".to_string()));
+        assert!(removed.contains(&"/tmp/old-trust.txt".to_string()));
+        assert!(removed.contains(&"--trust-usb".to_string()));
+        assert!(removed.contains(&"--web-independent-screen".to_string()));
+        assert!(removed.contains(&"--install-service".to_string()));
     }
 
     #[test]

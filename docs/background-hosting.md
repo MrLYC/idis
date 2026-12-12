@@ -80,18 +80,18 @@ systemctl --user status idis.socket idis.service
 
 ```powershell
 # 1. 安装（或更新）并立即启动 LocalSystem 系统服务（本地或管理员 SSH 均可执行）
-idis.exe --install-service --web --web-bind 0.0.0.0:8787 --web-admin-token "your-admin-token"
+idis.exe daemon install -- --web --web-bind 0.0.0.0:8787 --web-admin-token "your-admin-token"
 
 # 2. 查看服务运行状态、活跃控制台会话与 Ctrl+Alt+Del (SAS) 策略状态
-idis.exe --service-status
+idis.exe daemon status
 
 # 3. 停止并卸载系统服务
-idis.exe --uninstall-service
+idis.exe daemon uninstall
 ```
 
 系统服务模式的工作机制与自动配置：
 - **双进程会话桥接**：SCM 在 Session 0 运行轻量守护进程，自动追踪活跃控制台会话（`WTSGetActiveConsoleSessionId`）并以 `NT AUTHORITY\SYSTEM` 权限将工作进程注入对应交互会话（如 Session 1），随用户切换自动迁移并由 Win32 Job Object 防止孤儿进程。
-- **自动保留配置与 FFmpeg 路径**：`--install-service` 会自动固化当前用户的 `--config`（共享 `~/.config/idis.yaml` 中的信任设备与配置）及已解析的 `--ffmpeg-path` 绝对路径，默认注入 `--idle-exit-secs 0`（服务常驻）与 `--on-lock-web keep`（锁屏保持推流），并启用注册表 `SoftwareSASGeneration` 使网页端主控工具栏可一键发送 **`Ctrl+Alt+Del`**。
+- **自动保留配置与 FFmpeg 路径**：`idis daemon install` 会自动固化当前用户的 `--config`（共享 `~/.config/idis.yaml` 中的信任设备与配置）及已解析的 `--ffmpeg-path` 绝对路径，默认注入 `--idle-exit-secs 0`（服务常驻）与 `--on-lock-web keep`（锁屏保持推流），并启用注册表 `SoftwareSASGeneration` 使网页端主控工具栏可一键发送 **`Ctrl+Alt+Del`**。
 - **桌面无缝热切换**：锁屏或弹出 UAC 时不断开浏览器 WebSocket，自动热切至 `WinSta0\Winlogon` 采集并支持直接点击/键入密码或 Windows Hello PIN；解锁后自动切回 `WinSta0\Default` 并升级回 DXGI `ddagrab` 硬件采集。
 
 ---

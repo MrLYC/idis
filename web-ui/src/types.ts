@@ -484,7 +484,6 @@ export interface CliConfigInfo {
   idle_exit_secs?: number;
   port_idle_close_secs?: number;
   wifi_send_timeout_secs?: number;
-  trust_usb?: boolean;
   require_usb_confirm?: boolean;
   low_power?: boolean;
   auto_accept?: boolean;

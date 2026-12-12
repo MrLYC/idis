@@ -1492,13 +1492,13 @@ impl DisplayBackend for WindowsBackend {
             );
         }
         let _ = kind;
-        Ok("Windows 本地可交互桌面检测通过。如需在锁屏界面或 UAC 弹窗下继续查看并远程解锁，请以管理员身份运行 `idis --install-service`。".to_string())
+        Ok("Windows 本地可交互桌面检测通过。如需在锁屏界面或 UAC 弹窗下继续查看并远程解锁，请以管理员身份运行 `idis daemon install`。".to_string())
     }
 
     fn send_secure_attention_sequence(&self) -> Result<()> {
         if !windows_service::is_service_worker_mode() {
             anyhow::bail!(
-                "发送 Ctrl+Alt+Del (SAS) 需要 Windows 系统服务模式：请以管理员身份运行 `idis --install-service` 安装并启动服务"
+                "发送 Ctrl+Alt+Del (SAS) 需要 Windows 系统服务模式：请以管理员身份运行 `idis daemon install` 安装并启动服务"
             );
         }
         windows_service::send_sas()

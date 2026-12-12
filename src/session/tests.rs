@@ -179,7 +179,6 @@ use std::time::Duration;
         ])
         .unwrap();
         cfg.config_file = Some(tmp.display().to_string());
-        cfg.trusted_devices_file = Some("none".to_string());
         let reg = SessionRegistry::new(cfg, Arc::new(crate::platform::mock::MockBackend::new()));
         assert!(reg.is_client_cursor());
         assert!(reg.video_settings().half_fps_when_unfocused);
@@ -270,7 +269,7 @@ use std::time::Duration;
     fn host_screen_lock_policies_pause_disconnect_and_keep() {
         use clap::Parser;
         let mut cfg = AppConfig::try_parse_from(["idis"]).unwrap();
-        cfg.trusted_devices_file = Some("none".to_string());
+        cfg.config_file = Some("none".to_string());
         let backend = Arc::new(crate::platform::mock::MockBackend::new());
         let reg = SessionRegistry::new(cfg, backend.clone());
         assert_eq!(reg.max_extended_screens(), 2);
@@ -393,7 +392,6 @@ use std::time::Duration;
         use clap::Parser;
         let mut cfg = AppConfig::try_parse_from(["idis"]).unwrap();
         cfg.config_file = Some("none".to_string());
-        cfg.trusted_devices_file = Some("none".to_string());
         cfg.max_web_viewers = 2;
         let backend = Arc::new(crate::platform::mock::MockBackend::new());
         let reg = Arc::new(SessionRegistry::new(cfg, backend));
@@ -1794,7 +1792,6 @@ use std::time::Duration;
         // Launch with CLI `--fps 60` override: migration must save migrated fps=45 to disk, NOT CLI 60 (CFG-1)!
         let mut cfg_mig = AppConfig::try_parse_from(["idis", "--fps", "60"]).unwrap();
         cfg_mig.config_file = Some(cfg_file.display().to_string());
-        cfg_mig.trusted_devices_file = Some(legacy_trusted.display().to_string());
         let reg_mig = SessionRegistry::new(cfg_mig, Arc::new(MockBackend::new()));
         assert_eq!(reg_mig.video_settings().fps, 60, "runtime honors CLI --fps 60");
         assert_eq!(
@@ -2951,7 +2948,6 @@ use std::time::Duration;
         use clap::Parser;
         let mut cfg = AppConfig::try_parse_from(["idis"]).unwrap();
         cfg.config_file = Some("none".to_string());
-        cfg.trusted_devices_file = Some("none".to_string());
         let mock = Arc::new(crate::platform::mock::MockBackend::new());
         let main_id = mock.main_display_id();
         let (_, _, main_w, main_h) = mock.display_bounds(main_id).unwrap();
@@ -2992,7 +2988,6 @@ use std::time::Duration;
         ])
         .unwrap();
         cfg.config_file = Some("none".to_string());
-        cfg.trusted_devices_file = Some("none".to_string());
         cfg.max_web_viewers = 2;
         let mock = Arc::new(crate::platform::mock::MockBackend::new());
         mock.secure_desktop_capture.store(true, Ordering::Release);
@@ -3050,7 +3045,6 @@ use std::time::Duration;
         use clap::Parser;
         let mut cfg = AppConfig::try_parse_from(["idis"]).unwrap();
         cfg.config_file = Some("none".to_string());
-        cfg.trusted_devices_file = Some("none".to_string());
         cfg.max_web_viewers = 3;
         let mock = Arc::new(crate::platform::mock::MockBackend::new());
         let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
@@ -3163,7 +3157,6 @@ use std::time::Duration;
         use clap::Parser;
         let mut cfg = AppConfig::try_parse_from(["idis"]).unwrap();
         cfg.config_file = Some("none".to_string());
-        cfg.trusted_devices_file = Some("none".to_string());
         let mock = Arc::new(crate::platform::mock::MockBackend::new());
         let reg = Arc::new(SessionRegistry::new(cfg, mock));
 
@@ -3256,7 +3249,6 @@ use std::time::Duration;
 
         let mut cfg = AppConfig::try_parse_from(["idis"]).unwrap();
         cfg.config_file = Some("none".to_string());
-        cfg.trusted_devices_file = Some("none".to_string());
         cfg.auto_accept = true;
         cfg.allow_input = true;
         cfg.max_extended_screens = 4;
@@ -3533,7 +3525,6 @@ use std::time::Duration;
 
         let mut cfg = AppConfig::try_parse_from(["idis"]).unwrap();
         cfg.config_file = Some("none".to_string());
-        cfg.trusted_devices_file = Some("none".to_string());
         cfg.auto_accept = true;
         cfg.allow_input = true;
         cfg.max_extended_screens = 4;
@@ -3798,7 +3789,6 @@ use std::time::Duration;
         let make_cfg = || {
             let mut cfg = AppConfig::try_parse_from(["idis"]).unwrap();
             cfg.config_file = Some(yaml_path.to_string_lossy().to_string());
-            cfg.trusted_devices_file = Some("none".to_string());
             cfg
         };
 
@@ -3924,8 +3914,7 @@ use std::time::Duration;
                 self.0.store(true, Ordering::Release);
             }
         }
-        let mut cfg = AppConfig::try_parse_from(["idis", "--auto-accept", "--config", "none"]).unwrap();
-        cfg.trusted_devices_file = Some("none".to_string());
+        let cfg = AppConfig::try_parse_from(["idis", "--auto-accept", "--config", "none"]).unwrap();
         let mock = Arc::new(crate::platform::mock::MockBackend::new());
         mock.additional_displays.lock().unwrap().push((
             2,
@@ -4048,7 +4037,6 @@ use std::time::Duration;
         let _ = std::fs::create_dir_all(&dir);
         let mut cfg = AppConfig::try_parse_from(["idis"]).unwrap();
         cfg.config_file = Some("none".to_string());
-        cfg.trusted_devices_file = Some("none".to_string());
         cfg.screenshot_dir = Some(dir.to_string_lossy().into_owned());
         let backend = Arc::new(crate::platform::mock::MockBackend::new());
         let reg = Arc::new(SessionRegistry::new(cfg, backend));
@@ -4135,7 +4123,6 @@ use std::time::Duration;
         use clap::Parser;
         let mut cfg = AppConfig::try_parse_from(["idis"]).unwrap();
         cfg.config_file = Some("none".to_string());
-        cfg.trusted_devices_file = Some("none".to_string());
         cfg.max_web_viewers = 4;
         cfg.web_screen_mode = Some(crate::config::WebScreenMode::Main);
         let mock = Arc::new(crate::platform::mock::MockBackend::new());

@@ -160,7 +160,7 @@ pub fn is_non_interactive_desktop() -> bool {
     }
 }
 
-/// Build a clear startup/runtime diagnostic warning when running on Windows without `--install-service`
+/// Build a clear startup/runtime diagnostic warning when running on Windows without `idis daemon install`
 /// inside a non-interactive desktop session (Session 0 or non-`WinSta0`).
 pub fn non_interactive_desktop_warning() -> Option<String> {
     if is_service_worker_mode() || !is_non_interactive_desktop() {
@@ -169,7 +169,7 @@ pub fn non_interactive_desktop_warning() -> Option<String> {
     let sid = current_session_id();
     let winsta = process_window_station_name().unwrap_or_else(|| "unknown".to_string());
     Some(format!(
-        "检测到 idis 运行在 Windows 非交互会话中（Session {sid}，WindowStation={winsta}，常见于 SSH 远程终端或后台计划任务）。未安装系统服务时，idis 必须在本地可交互桌面（Session >= 1 / WinSta0）运行，否则无法抓取屏幕（仅见 1024x768 且报 error 5）。解决方式：(1) 推荐以管理员运行 `idis --install-service --web --web-bind 0.0.0.0:8787` 安装系统服务（支持 SSH 远程管理与锁屏/UAC 解锁）；(2) 或在本地已登录的 Windows 桌面终端中直接启动 idis。"
+        "检测到 idis 运行在 Windows 非交互会话中（Session {sid}，WindowStation={winsta}，常见于 SSH 远程终端或后台计划任务）。未安装系统服务时，idis 必须在本地可交互桌面（Session >= 1 / WinSta0）运行，否则无法抓取屏幕（仅见 1024x768 且报 error 5）。解决方式：(1) 推荐以管理员运行 `idis daemon install -- --web --web-bind 0.0.0.0:8787` 安装系统服务（支持 SSH 远程管理与锁屏/UAC 解锁）；(2) 或在本地已登录的 Windows 桌面终端中直接启动 idis。"
     ))
 }
 
@@ -956,7 +956,7 @@ pub fn install_service(
     println!("  启动命令   : {bin_path}");
     println!("  Ctrl+Alt+Del: {sas_status}");
     println!("  查看状态   : idis --service-status");
-    println!("  卸载服务   : idis --uninstall-service（需管理员权限）");
+    println!("  卸载服务   : idis daemon uninstall（需管理员权限）");
     Ok(())
 }
 
@@ -1044,7 +1044,7 @@ pub fn query_service_status() -> Result<()> {
             CloseServiceHandle(scm);
         }
         if err == ERROR_SERVICE_DOES_NOT_EXIST {
-            println!("系统服务状态 : 未安装（管理员终端执行 `idis --install-service --web --web-bind 0.0.0.0:8787` 可安装）");
+            println!("系统服务状态 : 未安装（管理员终端执行 `idis daemon install -- --web --web-bind 0.0.0.0:8787` 可安装）");
             return Ok(());
         }
         return Err(format_scm_error("查询 idis 系统服务", err));
@@ -1508,7 +1508,7 @@ pub fn run_service_supervisor(raw_args: Vec<String>) -> Result<()> {
         let err = unsafe { GetLastError() };
         if err == ERROR_FAILED_SERVICE_CONTROLLER_CONNECT {
             bail!(
-                "`--windows-service` 仅供 Windows 服务管理器 (SCM) 启动。请以管理员身份运行 `idis --install-service ...` 安装并启动服务。"
+                "`--windows-service` 仅供 Windows 服务管理器 (SCM) 启动。请以管理员身份运行 `idis daemon install -- ...` 安装并启动服务。"
             );
         }
         bail!("StartServiceCtrlDispatcherW 失败（Win32 错误码 {err}）");

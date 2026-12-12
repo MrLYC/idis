@@ -488,16 +488,9 @@ pub struct SessionRegistry {
 
 impl SessionRegistry {
     pub fn new(config: AppConfig, backend: Arc<dyn DisplayBackend>) -> Self {
-        let explicit_legacy_trust = config
-            .trusted_devices_file
-            .as_deref()
-            .map(str::trim);
-        let legacy_none = explicit_legacy_trust
-            .is_some_and(|p| p.is_empty() || p.eq_ignore_ascii_case("none"));
         let config_path = match config.config_file.as_deref().map(str::trim) {
             Some(p) if p.is_empty() || p.eq_ignore_ascii_case("none") => None,
             Some(p) => Some(PathBuf::from(p)),
-            None if legacy_none => None,
             None => default_config_path(),
         };
 
@@ -541,9 +534,10 @@ impl SessionRegistry {
                 } else {
                 let mut migrated = UserConfigFile::default();
                 let mut had_legacy = false;
-                let legacy_trust_path = explicit_legacy_trust
-                    .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("none"))
-                    .map(PathBuf::from)
+                let legacy_trust_path = cp
+                    .parent()
+                    .map(|d| d.join("trusted_devices.txt"))
+                    .filter(|p| p.exists())
                     .or_else(default_trusted_devices_path);
                 if let Some(ref ltp) = legacy_trust_path {
                     if ltp.exists() {
@@ -626,8 +620,6 @@ impl SessionRegistry {
                 config_path.clone(),
                 y.trusted_devices.clone(),
             ))
-        } else if let Some(p) = explicit_legacy_trust.filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("none")) {
-            Arc::new(TrustStore::load(Some(PathBuf::from(p))))
         } else {
             Arc::new(TrustStore::from_devices(None, Vec::new()))
         };
@@ -716,8 +708,6 @@ impl SessionRegistry {
         };
         let p2p_relay_enabled = AtomicBool::new(eff_p2p);
         let eff_max_ext = if has_cli_flag("--max-extended-screens")
-            || has_cli_flag("--max-screen-connections")
-            || has_cli_flag("--max-connections")
             || config.max_extended_screens != 2
         {
             config.max_extended_screens
@@ -756,12 +746,6 @@ impl SessionRegistry {
             backend.supports_virtual_display() && config.mode == crate::config::CaptureMode::Extend;
         let requested_web_mode = if let Some(m) = config.web_screen_mode {
             m
-        } else if config.web_independent_screen || has_cli_flag("--web-independent-screen") {
-            if config.web_independent_screen {
-                WebScreenMode::Independent
-            } else {
-                WebScreenMode::FollowIpad
-            }
         } else if let Some(ref y) = loaded_yaml {
             if y.web_screen_mode == WebScreenMode::FollowIpad && y.web_independent_screen {
                 WebScreenMode::Independent
@@ -775,7 +759,7 @@ impl SessionRegistry {
         };
         let eff_web_mode = if requested_web_mode == WebScreenMode::Independent && !can_web_independent {
             warn!(
-                "--web-independent-screen / --web-screen-mode independent ignored: independent virtual display is only supported in macOS Extend mode"
+                "--web-screen-mode independent ignored: independent virtual display is only supported in macOS Extend mode"
             );
             WebScreenMode::FollowIpad
         } else {

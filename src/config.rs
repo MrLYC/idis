@@ -455,15 +455,9 @@ pub struct AppConfig {
     #[arg(long = "config", env = "IDIS_CONFIG", help_heading = "Security & Access")]
     pub config_file: Option<String>,
 
-    /// Legacy path override for trusted devices file (deprecated: trusted devices now live in ~/.config/idis.yaml)
-    #[arg(long, env = "IDIS_TRUSTED_DEVICES", hide = true)]
-    pub trusted_devices_file: Option<String>,
-
     /// Maximum number of concurrent extended screens (iPad + standalone Web extended display; default: 2, 0 = unlimited)
     #[arg(
         long = "max-extended-screens",
-        alias = "max-screen-connections",
-        alias = "max-connections",
         default_value_t = 2,
         help_heading = "Security & Access"
     )]
@@ -510,12 +504,8 @@ pub struct AppConfig {
     #[arg(long, default_value_t = false, help_heading = "Security & Access")]
     pub no_confirm: bool,
 
-    /// Auto-trust physically connected USB devices without confirmation (enabled by default; kept for CLI compatibility)
-    #[arg(long, default_value_t = false, conflicts_with = "require_usb_confirm", hide = true)]
-    pub trust_usb: bool,
-
     /// Require manual confirmation even for physically connected USB devices (default: false; USB is auto-trusted)
-    #[arg(long, default_value_t = false, conflicts_with = "trust_usb", help_heading = "Security & Access")]
+    #[arg(long, default_value_t = false, help_heading = "Security & Access")]
     pub require_usb_confirm: bool,
 
     /// Low-power basic mode: allow only already-trusted devices with saved settings, disable Web viewing & P2P, use 4M/15fps eco preset unless overridden, and reduce background polling
@@ -602,10 +592,6 @@ pub struct AppConfig {
     #[arg(long, default_value_t = 0, help_heading = "Web Console & P2P")]
     pub web_max_pixel_edge: u32,
 
-    /// Always create an independent virtual extended display for Web viewers instead of reusing the iPad's screen (macOS Extend mode)
-    #[arg(long, default_value_t = false, help_heading = "Web Console & P2P")]
-    pub web_independent_screen: bool,
-
     /// Screen source for Web viewers: follow-ipad (default), independent (virtual screen), or main (host primary display)
     #[arg(long, value_enum, help_heading = "Web Console & P2P")]
     pub web_screen_mode: Option<WebScreenMode>,
@@ -645,18 +631,6 @@ pub struct AppConfig {
     /// Use synthetic mock display backend (for protocol testing without screen capture)
     #[arg(long, default_value_t = false, help_heading = "Diagnostics & Runtime")]
     pub mock: bool,
-
-    /// [Legacy Windows alias] Use `idis daemon install` instead
-    #[arg(long = "install-service", default_value_t = false, hide = true)]
-    pub install_service: bool,
-
-    /// [Legacy Windows alias] Use `idis daemon uninstall` instead
-    #[arg(long = "uninstall-service", default_value_t = false, hide = true)]
-    pub uninstall_service: bool,
-
-    /// [Legacy Windows alias] Use `idis daemon status` instead
-    #[arg(long = "service-status", default_value_t = false, hide = true)]
-    pub service_status: bool,
 
     /// Internal: run as Windows SCM Session 0 supervisor
     #[arg(long = "windows-service", default_value_t = false, hide = true)]
@@ -719,7 +693,7 @@ mod tests {
         assert!(cfg.on_lock_ipad.is_none());
         assert!(cfg.on_lock_web.is_none());
         assert_eq!(cfg.on_lock_delay_secs, 10);
-        assert!(!cfg.web_independent_screen);
+        assert!(cfg.web_screen_mode.is_none());
         assert_eq!(cfg.web_fps, 30);
         assert_eq!(cfg.web_bitrate_mbps, 16);
         assert_eq!(cfg.web_hidpi, 1);

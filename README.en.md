@@ -71,7 +71,7 @@ idis --web --max-web-viewers 2 --web-view-token "your-passcode" --qr
 
 - **macOS (12.3+)**: Grant **Screen Recording** permission (and **Accessibility** if enabling optional remote input injection) in *System Settings → Privacy & Security*. To preserve these TCC permissions across `idis update` / Web Admin upgrades without re-granting, run `idis daemon codesign-setup` once to enable the locally signed `idis.app` wrapper (`com.mrlyc.idis`).
 - **Linux / Windows**: Ensure `ffmpeg` is in `PATH` (or pass `--ffmpeg-path` / set it in the Web Admin Console).
-  - **Windows interactive vs. service mode**: Standalone `idis.exe` must run inside a **local interactive desktop** (launching from SSH / Session 0 triggers an automatic terminal & Web Admin warning). For SSH deployment, auto-start at boot, and **viewing/unlocking the Windows Lock Screen (Winlogon) & UAC prompts remotely** (with `Ctrl+Alt+Del` SAS support), install as a `LocalSystem` service from an elevated PowerShell: `idis.exe --install-service --web --web-bind 0.0.0.0:8787`.
+  - **Windows interactive vs. service mode**: Standalone `idis.exe` must run inside a **local interactive desktop** (launching from SSH / Session 0 triggers an automatic terminal & Web Admin warning). For SSH deployment, auto-start at boot, and **viewing/unlocking the Windows Lock Screen (Winlogon) & UAC prompts remotely** (with `Ctrl+Alt+Del` SAS support), install as a `LocalSystem` service from an elevated PowerShell: `idis.exe daemon install -- --web --web-bind 0.0.0.0:8787`.
 
 ---
 

@@ -119,7 +119,7 @@ export function buildCliCommand(d, opts = {}) {
   if (s.web_screen_mode === 'main') {
     pushFlag('--web-screen-mode', 'main');
   } else if (s.web_screen_mode === 'independent' || s.web_independent_screen) {
-    pushFlag('--web-independent-screen');
+    pushFlag('--web-screen-mode', 'independent');
   }
   if (s.web_require_approval) pushFlag('--web-require-approval');
   if (s.web_client_cursor || c.web_client_cursor) pushFlag('--web-client-cursor');

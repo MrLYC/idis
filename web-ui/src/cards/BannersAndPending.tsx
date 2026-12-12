@@ -104,7 +104,7 @@ export function BannersAndPending({ state, onRefresh, onOpenConfigCard }: Banner
                 {isWin ? (
                   <>
                     检测到 <code>idis</code> 当前处于非交互会话（Session 0 / 非 WinSta0），无法抓取用户桌面。建议在管理员 PowerShell 运行{' '}
-                    <code>idis --install-service --web --web-bind 0.0.0.0:8787</code>，或在本地已登录桌面终端直接启动。
+                    <code>idis daemon install -- --web --web-bind 0.0.0.0:8787</code>，或在本地已登录桌面终端直接启动。
                   </>
                 ) : (
                   <>

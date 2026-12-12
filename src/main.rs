@@ -78,37 +78,6 @@ fn main() -> Result<()> {
             anyhow::bail!("`--windows-service` 仅支持 Windows 平台");
         }
     }
-    if config.install_service {
-        eprintln!("提示：`--install-service` 已并入统一的 `idis daemon install` 子命令，后续建议直接使用 `idis daemon install`。");
-        let forwarded: Vec<String> = raw_cli_args
-            .into_iter()
-            .filter(|a| a != "--install-service")
-            .collect();
-        return idis::daemon::run_daemon_command(idis::daemon::DaemonArgs {
-            action: idis::daemon::DaemonAction::Install(idis::daemon::DaemonInstallArgs {
-                label: None,
-                keep_alive: true,
-                dry_run: false,
-                args: forwarded,
-            }),
-        });
-    }
-    if config.uninstall_service {
-        eprintln!("提示：`--uninstall-service` 已并入 `idis daemon uninstall`，后续建议直接使用 `idis daemon uninstall`。");
-        return idis::daemon::run_daemon_command(idis::daemon::DaemonArgs {
-            action: idis::daemon::DaemonAction::Uninstall(idis::daemon::DaemonTargetArgs {
-                label: None,
-            }),
-        });
-    }
-    if config.service_status {
-        eprintln!("提示：`--service-status` 已并入 `idis daemon status`，后续建议直接使用 `idis daemon status`。");
-        return idis::daemon::run_daemon_command(idis::daemon::DaemonArgs {
-            action: idis::daemon::DaemonAction::Status(idis::daemon::DaemonTargetArgs {
-                label: None,
-            }),
-        });
-    }
     #[cfg(target_os = "windows")]
     if config.windows_service_worker {
         platform::windows_service::enable_service_worker_mode();

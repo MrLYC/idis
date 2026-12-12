@@ -61,7 +61,6 @@ fn test_config() -> AppConfig {
         allow_fingerprints: Vec::new(),
         allow_ips: Vec::new(),
         config_file: Some("none".to_string()),
-        trusted_devices_file: Some("none".to_string()),
         max_extended_screens: 2,
         max_web_viewers: 0,
         idle_exit_secs: 300,
@@ -72,7 +71,6 @@ fn test_config() -> AppConfig {
         admin_cookie_ttl_hours: 720,
         auto_accept: true,
         no_confirm: false,
-        trust_usb: false,
         require_usb_confirm: false,
         low_power: false,
         no_low_power: false,
@@ -95,7 +93,6 @@ fn test_config() -> AppConfig {
         web_bitrate_mbps: 16,
         web_hidpi: 1,
         web_max_pixel_edge: 0,
-        web_independent_screen: false,
         web_screen_mode: None,
         web_require_approval: false,
         no_web_require_approval: false,
@@ -104,9 +101,6 @@ fn test_config() -> AppConfig {
         qr: false,
         debug: false,
         mock: true,
-        install_service: false,
-        uninstall_service: false,
-        service_status: false,
         windows_service: false,
         windows_service_worker: false,
         windows_service_stop_event: None,
@@ -438,7 +432,7 @@ fn wifi_trust_confirm_persist_fingerprint_rename_and_connection_limit() {
     }
 
     let trust_file = std::env::temp_dir().join(format!(
-        "idis_e2e_trust_{}.txt",
+        "idis_e2e_trust_{}.yaml",
         std::process::id()
     ));
     let _ = std::fs::remove_file(&trust_file);
@@ -447,7 +441,7 @@ fn wifi_trust_confirm_persist_fingerprint_rename_and_connection_limit() {
     let mut cfg = test_config();
     cfg.auto_accept = false;
     cfg.max_extended_screens = 1;
-    cfg.trusted_devices_file = Some(trust_file.to_string_lossy().to_string());
+    cfg.config_file = Some(trust_file.to_string_lossy().to_string());
 
     let backend = Arc::new(MockBackend::new());
     let reg1 = Arc::new(SessionRegistry::new(cfg.clone(), backend.clone()));
@@ -2120,7 +2114,6 @@ fn web_approval_main_screen_dynamic_cursor_and_unfocused_half_fps() {
     mock.live_abr_quality.store(true, Ordering::Release);
     let mut cfg = test_config();
     cfg.config_file = Some(tmp_cfg.display().to_string());
-    cfg.trusted_devices_file = Some("none".to_string());
     cfg.max_extended_screens = 1;
     cfg.max_web_viewers = 4;
     cfg.web_require_approval = true;
@@ -3117,7 +3110,7 @@ fn iter2_usbmux_watcher_lifecycle_split_frames_and_detach_race() {
     let mock = Arc::new(MockBackend::new());
     let mut cfg = test_config();
     cfg.no_usb = false;
-    cfg.trust_usb = true;
+    cfg.require_usb_confirm = false;
     cfg.allow_input = true;
     let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
     let global_stop = Arc::new(AtomicBool::new(false));
@@ -4387,7 +4380,7 @@ const profiles = [
       mode: 'extend', wifi: true, no_usb: false, no_bonjour: false, bind_addr: '0.0.0.0',
       telemetry_port: 5026, data_port: 5027, host_name: 'Mac', display_id: 0,
       client_cursor: true, half_fps_when_unfocused: true, web_screen_mode: 'main', web_require_approval: true,
-      ping_timeout_secs: 20, idle_exit_secs: 300, trust_usb: false, require_usb_confirm: false,
+      ping_timeout_secs: 20, idle_exit_secs: 300, require_usb_confirm: false,
       low_power: false, auto_accept: false, no_confirm: false, web_bind: '0.0.0.0:8787',
       web_width: 1280, web_height: 720, web_fps: 30, web_bitrate_mbps: 16, web_hidpi: 1,
       web_max_pixel_edge: 0, qr: false, debug: false, all_intra: false, allow_ips: ['192.168.1.5'], allow_fingerprints: ['fp:0123456789abcdef01234567'],
@@ -4400,7 +4393,7 @@ const profiles = [
       mode: 'mirror', wifi: false, no_usb: true, no_bonjour: true, bind_addr: '127.0.0.1',
       telemetry_port: 5126, data_port: 5127, host_name: 'Studio', display_id: 2,
       client_cursor: false, half_fps_when_unfocused: false, web_screen_mode: 'independent', web_require_approval: false,
-      ping_timeout_secs: 30, idle_exit_secs: 0, trust_usb: false, require_usb_confirm: true,
+      ping_timeout_secs: 30, idle_exit_secs: 0, require_usb_confirm: true,
       low_power: true, auto_accept: false, no_confirm: true, web_bind: '127.0.0.1:9999',
       web_width: 1280, web_height: 720, web_fps: 30, web_bitrate_mbps: 16, web_hidpi: 1,
       web_max_pixel_edge: 0, qr: true, debug: true, all_intra: true, allow_ips: [], allow_fingerprints: [],
@@ -4466,7 +4459,7 @@ console.log(JSON.stringify(profiles.map(p => buildCliCommand(p, { includeToken: 
     assert!(p2.no_confirm);
     assert!(p2.all_intra);
     assert!(p2.require_usb_confirm);
-    assert!(p2.web_independent_screen);
+    assert_eq!(p2.web_screen_mode, Some(idis::config::WebScreenMode::Independent));
 }
 
 #[test]
@@ -6214,7 +6207,6 @@ fn macos_permission_guidance_and_capture_error_lifecycle_e2e() {
     let mut cfg = test_config();
     cfg.wifi = false;
     cfg.web_screen_mode = Some(idis::config::WebScreenMode::Independent);
-    cfg.web_independent_screen = true;
     cfg.max_web_viewers = 2;
     cfg.web_require_approval = false;
     cfg.auto_accept = true;
@@ -6496,7 +6488,6 @@ fn edge_gesture_lock_host_and_close_web_sharing_e2e() {
     cfg.wifi = false;
     cfg.max_web_viewers = 2;
     cfg.web_screen_mode = Some(idis::config::WebScreenMode::Independent);
-    cfg.web_independent_screen = true;
     cfg.web_require_approval = false;
     cfg.auto_accept = true;
     cfg.allow_input = false; // Must still work while touch-locked!
@@ -10646,7 +10637,6 @@ fn web_client_cursor_ws_overlay_and_pip_fallback_e2e() {
     cfg.config_file = Some(cfg_path.display().to_string());
     cfg.max_web_viewers = 4;
     cfg.web_screen_mode = Some(WebScreenMode::Independent);
-    cfg.web_independent_screen = true;
     let mock = Arc::new(MockBackend::new());
     *mock.cursor_png.lock().unwrap() = Some(b"\x89PNG\r\n\x1a\nMOCKCURSOR1234".to_vec());
     let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
@@ -12006,7 +11996,6 @@ fn wifi_send_timeout_global_config_and_diagnostics_closed_loop_e2e() {
     let cfg_path = dir.join("idis.yaml");
     let mut cfg = test_config();
     cfg.config_file = Some(cfg_path.to_string_lossy().into_owned());
-    cfg.trusted_devices_file = Some(cfg_path.to_string_lossy().into_owned());
 
     let backend = Arc::new(MockBackend::new());
     let reg = Arc::new(SessionRegistry::new(cfg.clone(), backend));
@@ -12201,7 +12190,6 @@ fn power_policy_unplug_closes_and_charge_opens_ipad_and_web_independently_e2e() 
 
     let mut cfg = test_config();
     cfg.config_file = Some(cfg_path.to_string_lossy().into_owned());
-    cfg.trusted_devices_file = Some(cfg_path.to_string_lossy().into_owned());
     cfg.max_web_viewers = 4;
     cfg.port_idle_close_secs = 0;
 
@@ -12402,7 +12390,6 @@ fn cli_ctl_manages_ipad_web_and_qr_end_to_end() {
 
     let mut cfg = test_config();
     cfg.config_file = Some(cfg_path.to_string_lossy().into_owned());
-    cfg.trusted_devices_file = Some(cfg_path.to_string_lossy().into_owned());
     cfg.max_web_viewers = 0;
     cfg.port_idle_close_secs = 0;
 

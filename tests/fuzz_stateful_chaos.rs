@@ -96,7 +96,6 @@ fn run_trace(actions: &[StateAction], tag: &str) -> Option<String> {
     cfg.wifi = false;
     cfg.auto_accept = true;
     cfg.config_file = Some(yaml_path.to_string_lossy().to_string());
-    cfg.trusted_devices_file = Some("none".to_string());
     cfg.max_web_viewers = 2;
 
     let backend = Arc::new(MockBackend::new());
@@ -265,7 +264,6 @@ fn fuzz_multithread_lock_order_chaos_with_deadlock_watchdog() {
     // Run pure in-memory lock-order chaos so 4 concurrent threads hammer mutex interleavings
     // at maximum speed without stalling on filesystem rename contention.
     cfg.config_file = Some("none".to_string());
-    cfg.trusted_devices_file = Some("none".to_string());
     cfg.max_web_viewers = 2;
 
     let backend = Arc::new(MockBackend::new());

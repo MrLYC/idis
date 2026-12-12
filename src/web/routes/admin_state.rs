@@ -255,7 +255,6 @@ pub(super) fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Re
         "ping_timeout_secs": cfg.ping_timeout_secs,
         "idle_exit_secs": cfg.idle_exit_secs,
         "port_idle_close_secs": state.registry.port_idle_close_secs(),
-        "trust_usb": cfg.trust_usb,
         "require_usb_confirm": cfg.require_usb_confirm,
         "low_power": state.registry.is_low_power(),
         "auto_accept": cfg.auto_accept,

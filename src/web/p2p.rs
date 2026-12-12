@@ -182,19 +182,15 @@ impl SharedWebMuxer {
             g.muxer.set_fps(eff_fps);
         }
 
-        let chunk = g.muxer.mux_frame(frame.width, frame.height, &frame.annex_b)?;
+        let chunk = g
+            .muxer
+            .mux_frame_ws(frame.width, frame.height, &frame.annex_b)?;
         if let Some(init) = chunk.init_segment {
             g.last_init_ws_frame = Some(Arc::new(build_ws_frame_with_prefix(0x2, 0x01, &init)));
             g.init_gen = g.init_gen.saturating_add(1);
         }
         let init_ws_frame = g.last_init_ws_frame.clone()?;
-
-        let media_tag = if chunk.is_keyframe { 0x02 } else { 0x03 };
-        let media_ws_frame = Arc::new(build_ws_frame_with_prefix(
-            0x2,
-            media_tag,
-            &chunk.media_segment,
-        ));
+        let media_ws_frame = Arc::new(chunk.media_ws_frame);
 
         let pkt = Arc::new(MuxedWsPacket {
             seq: frame_seq,
@@ -257,7 +253,9 @@ impl SharedWebMuxer {
         g.recent_packets.clear();
         g.last_idr_packet = None;
 
-        let chunk = g.muxer.mux_frame(frame.width, frame.height, &frame.annex_b)?;
+        let chunk = g
+            .muxer
+            .mux_frame_ws(frame.width, frame.height, &frame.annex_b)?;
         if !chunk.is_keyframe {
             return None;
         }
@@ -266,7 +264,7 @@ impl SharedWebMuxer {
             g.init_gen = g.init_gen.saturating_add(1);
         }
         let init_ws_frame = g.last_init_ws_frame.clone()?;
-        let media_ws_frame = Arc::new(build_ws_frame_with_prefix(0x2, 0x02, &chunk.media_segment));
+        let media_ws_frame = Arc::new(chunk.media_ws_frame);
         let pkt = Arc::new(MuxedWsPacket {
             seq: 0,
             epoch: g.epoch,
@@ -300,13 +298,6 @@ impl SharedWebMuxer {
             .as_ref()
             .filter(|p| p.source == source && p.source_epoch == source_epoch)
             .cloned()
-    }
-
-    /// Return the most recent muxed IDR packet (safe instant fallback when a P2P parent drops
-    /// without injecting a broken P-frame into the browser MSE decoder).
-    #[allow(dead_code)]
-    pub fn latest_packet(&self) -> Option<Arc<MuxedWsPacket>> {
-        self.inner.lock().unwrap().last_idr_packet.clone()
     }
 
     /// Reset muxer timeline and hit/miss counters when all Web viewers have disconnected.
@@ -581,7 +572,7 @@ impl P2pRelayHub {
     }
 
     /// Handle client `p2p_hello` announcing WebRTC support and relay eligibility.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn on_hello(&self, viewer_id: u64, supported: bool, can_relay: bool) {
         self.on_hello_with_priority(viewer_id, supported, if can_relay { 2 } else { 0 });
     }
@@ -656,7 +647,7 @@ impl P2pRelayHub {
     }
 
     /// Handle client `p2p_caps` (e.g. tab hidden -> `can_relay = false` or tab visible -> `true`).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn on_caps_update(&self, viewer_id: u64, can_relay: bool) {
         self.on_caps_update_with_priority(viewer_id, if can_relay { 2 } else { 0 });
     }

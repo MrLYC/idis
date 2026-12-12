@@ -5,6 +5,9 @@
 /// for streaming H.264 consumers.
 pub struct AnnexBSplitter {
     buf: Vec<u8>,
+    /// Next offset to resume searching for the closing start code of the buffered in-flight NAL
+    /// (prevents O(N^2) rescans when a large IDR arrives across many 64 KiB pipe reads).
+    scan_cursor: usize,
     last_sps: Option<Vec<u8>>,
     last_pps: Option<Vec<u8>>,
     current_au: Vec<u8>,
@@ -16,6 +19,7 @@ impl AnnexBSplitter {
     pub fn new() -> Self {
         Self {
             buf: Vec::with_capacity(256 * 1024),
+            scan_cursor: 0,
             last_sps: None,
             last_pps: None,
             current_au: Vec::with_capacity(128 * 1024),
@@ -24,15 +28,18 @@ impl AnnexBSplitter {
         }
     }
 
-    /// Push newly read bytes and return any completed Access Units (frames).
-    pub fn push(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
+    /// Push newly read bytes and return any completed Access Units `(annex_b, is_self_contained_idr)`.
+    pub fn push_tagged(&mut self, data: &[u8]) -> Vec<(Vec<u8>, bool)> {
         self.buf.extend_from_slice(data);
         let mut frames = Vec::new();
-        let mut search_from = 0;
+        let mut search_from = 0usize;
+        let mut next_search_hint = self.scan_cursor;
 
         while let Some((sc_pos, sc_len)) = find_start_code(&self.buf, search_from) {
             let nal_start = sc_pos + sc_len;
-            let Some((next_sc_pos, _)) = find_start_code(&self.buf, nal_start) else {
+            let scan_start = nal_start.max(next_search_hint);
+            next_search_hint = 0;
+            let Some((next_sc_pos, _)) = find_start_code(&self.buf, scan_start) else {
                 // Keep from `sc_pos` onward for the next read, enforcing the 8 MiB safety cap even
                 // after an initial start code (prevents unbounded OOM/O(N^2) growth on wedged streams).
                 if sc_pos > 0 {
@@ -40,20 +47,24 @@ impl AnnexBSplitter {
                 }
                 if self.buf.len() > 8 * 1024 * 1024 {
                     self.buf.clear();
+                    self.scan_cursor = 0;
                     self.current_au.clear();
                     self.has_vcl = false;
                     self.au_is_idr = false;
+                } else {
+                    // Back up 3 bytes so a start code split across `read()` boundaries is never missed.
+                    self.scan_cursor = self.buf.len().saturating_sub(3);
                 }
                 return frames;
             };
 
-            let nal = self.buf[nal_start..next_sc_pos].to_vec();
-            if let Some(frame) = self.ingest_nal(&nal) {
+            if let Some(frame) = self.ingest_nal_range(nal_start, next_sc_pos) {
                 frames.push(frame);
             }
             search_from = next_sc_pos;
         }
 
+        self.scan_cursor = 0;
         if search_from > 0 {
             self.buf.drain(0..search_from);
         } else if self.buf.len() > 8 * 1024 * 1024 {
@@ -66,27 +77,34 @@ impl AnnexBSplitter {
         frames
     }
 
+    /// Push newly read bytes and return any completed Access Units (frames).
+    pub fn push(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
+        self.push_tagged(data).into_iter().map(|(au, _)| au).collect()
+    }
+
     /// Flush any remaining buffered NAL at EOF.
     pub fn finish(&mut self) -> Vec<Vec<u8>> {
         let mut frames = Vec::new();
         if let Some((sc_pos, sc_len)) = find_start_code(&self.buf, 0) {
-            let nal = self.buf[sc_pos + sc_len..].to_vec();
-            if let Some(frame) = self.ingest_nal(&nal) {
+            let end = self.buf.len();
+            if let Some((frame, _)) = self.ingest_nal_range(sc_pos + sc_len, end) {
                 frames.push(frame);
             }
         }
         self.buf.clear();
+        self.scan_cursor = 0;
         if self.has_vcl {
-            frames.push(self.take_au());
+            frames.push(self.take_au().0);
         }
         frames
     }
 
-    fn ingest_nal(&mut self, nal: &[u8]) -> Option<Vec<u8>> {
-        if nal.is_empty() {
+    fn ingest_nal_range(&mut self, start: usize, end: usize) -> Option<(Vec<u8>, bool)> {
+        if start >= end || end > self.buf.len() {
             return None;
         }
-        let nal_type = nal[0] & 0x1F;
+        let nal_len = end - start;
+        let nal_type = self.buf[start] & 0x1F;
         let mut completed = None;
 
         match nal_type {
@@ -95,13 +113,13 @@ impl AnnexBSplitter {
                 if self.has_vcl {
                     completed = Some(self.take_au());
                 }
-                self.last_sps = Some(nal.to_vec());
+                self.last_sps = Some(self.buf[start..end].to_vec());
             }
             8 => {
                 if self.has_vcl {
                     completed = Some(self.take_au());
                 }
-                self.last_pps = Some(nal.to_vec());
+                self.last_pps = Some(self.buf[start..end].to_vec());
             }
             9 => {
                 // Access Unit Delimiter
@@ -110,31 +128,31 @@ impl AnnexBSplitter {
                 }
             }
             5 => {
-                if nal.len() < 2 {
+                if nal_len < 2 {
                     return None;
                 }
                 // IDR slice: only start a new Access Unit when `first_mb_in_slice == 0`
                 // (Exp-Golomb 0 -> MSB of nal[1] is 1). Multi-slice IDR frames stay merged!
-                let starts_new_picture = (nal[1] & 0x80) != 0;
+                let starts_new_picture = (self.buf[start + 1] & 0x80) != 0;
                 if self.has_vcl && (starts_new_picture || !self.au_is_idr) {
                     completed = Some(self.take_au());
                 }
                 self.current_au.extend_from_slice(&[0, 0, 0, 1]);
-                self.current_au.extend_from_slice(nal);
+                self.current_au.extend_from_slice(&self.buf[start..end]);
                 self.has_vcl = true;
                 self.au_is_idr = true;
             }
             1 => {
-                if nal.len() < 2 {
+                if nal_len < 2 {
                     return None;
                 }
                 // Non-IDR VCL slice: merge continuation slices into the same Access Unit.
-                let starts_new_picture = (nal[1] & 0x80) != 0;
+                let starts_new_picture = (self.buf[start + 1] & 0x80) != 0;
                 if self.has_vcl && (starts_new_picture || self.au_is_idr) {
                     completed = Some(self.take_au());
                 }
                 self.current_au.extend_from_slice(&[0, 0, 0, 1]);
-                self.current_au.extend_from_slice(nal);
+                self.current_au.extend_from_slice(&self.buf[start..end]);
                 self.has_vcl = true;
             }
             _ => {
@@ -144,9 +162,12 @@ impl AnnexBSplitter {
         completed
     }
 
-    fn take_au(&mut self) -> Vec<u8> {
+    fn take_au(&mut self) -> (Vec<u8>, bool) {
         let mut out = Vec::with_capacity(self.current_au.len() + 64);
+        let mut is_self_contained = false;
         if self.au_is_idr {
+            let has_valid_sps = self.last_sps.as_ref().is_some_and(|s| s.len() >= 4);
+            let has_valid_pps = self.last_pps.as_ref().is_some_and(|p| !p.is_empty());
             if let Some(ref sps) = self.last_sps {
                 out.extend_from_slice(&[0, 0, 0, 1]);
                 out.extend_from_slice(sps);
@@ -155,12 +176,13 @@ impl AnnexBSplitter {
                 out.extend_from_slice(&[0, 0, 0, 1]);
                 out.extend_from_slice(pps);
             }
+            is_self_contained = has_valid_sps && has_valid_pps;
         }
         out.extend_from_slice(&self.current_au);
         self.current_au.clear();
         self.has_vcl = false;
         self.au_is_idr = false;
-        out
+        (out, is_self_contained)
     }
 }
 

@@ -582,8 +582,7 @@ impl FfmpegProcess {
                 match stdout.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        for au in splitter.push(&buf[..n]) {
-                            let is_kf = crate::protocol::annexb::is_self_contained_idr(&au);
+                        for (au, is_kf) in splitter.push_tagged(&buf[..n]) {
                             if !tx.send_latest(EncodedFrame {
                                 width: w,
                                 height: h,

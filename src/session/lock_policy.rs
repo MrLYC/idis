@@ -895,16 +895,7 @@ impl SessionRegistry {
 
     /// Record a direct WebSocket viewer write latency / overwrite drop sample for standalone Web ABR.
     pub fn record_web_viewer_write_sample(&self, write_ms: u64, dropped: u64) {
-        if let Ok(mut acc) = self.web_abr_accum.lock() {
-            if write_ms > 0 || dropped == 0 {
-                acc.sent_frames = acc.sent_frames.saturating_add(1);
-                acc.send_ms_sum = acc.send_ms_sum.saturating_add(write_ms);
-                acc.max_send_ms = acc.max_send_ms.max(write_ms);
-            }
-            if dropped > 0 {
-                acc.dropped_frames = acc.dropped_frames.saturating_add(dropped);
-            }
-        }
+        self.web_abr_accum.record_sample(write_ms, dropped);
     }
 
     pub(super) fn apply_low_power_to_captures(&self, enabled: bool) {

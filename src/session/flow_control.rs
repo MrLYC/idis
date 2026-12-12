@@ -384,11 +384,17 @@ pub(super) struct ActiveCapture {
     pub(super) telemetry: Arc<StreamTelemetry>,
     pub(super) stream_thread: Option<thread::JoinHandle<()>>,
     pub(super) cursor_thread: Option<thread::JoinHandle<()>>,
+    pub(super) cursor_wake: Option<Arc<(Mutex<()>, std::sync::Condvar)>>,
 }
 
 impl ActiveCapture {
     pub(super) fn shutdown(&mut self) {
         self.stop_flag.store(true, Ordering::SeqCst);
+        if let Some(ref wake) = self.cursor_wake {
+            if let Ok(_g) = wake.0.lock() {
+                wake.1.notify_all();
+            }
+        }
         if let Ok(mut h) = self.handle.lock() {
             h.stop();
         }
@@ -417,12 +423,41 @@ pub(super) struct LowPowerSnapshot {
     pub(super) polling: crate::user_config::PollingConfigSection,
 }
 
+/// Lock-free Web ABR sample accumulator updated on every WebSocket frame write.
 #[derive(Default)]
 pub(super) struct WebAbrAccum {
-    pub(super) sent_frames: u64,
-    pub(super) dropped_frames: u64,
-    pub(super) send_ms_sum: u64,
-    pub(super) max_send_ms: u64,
+    sent_frames: AtomicU64,
+    dropped_frames: AtomicU64,
+    send_ms_sum: AtomicU64,
+    max_send_ms: AtomicU64,
+}
+
+impl WebAbrAccum {
+    #[inline]
+    pub(super) fn record_sample(&self, write_ms: u64, dropped: u64) {
+        if write_ms > 0 || dropped == 0 {
+            self.sent_frames.fetch_add(1, Ordering::Relaxed);
+            self.send_ms_sum.fetch_add(write_ms, Ordering::Relaxed);
+            self.max_send_ms.fetch_max(write_ms, Ordering::Relaxed);
+        }
+        if dropped > 0 {
+            self.dropped_frames.fetch_add(dropped, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    pub(super) fn take_snapshot(&self) -> (u64, u64, u64, u64) {
+        let sent = self.sent_frames.swap(0, Ordering::Relaxed);
+        let drops = self.dropped_frames.swap(0, Ordering::Relaxed);
+        let sum_ms = self.send_ms_sum.swap(0, Ordering::Relaxed);
+        let max_ms = self.max_send_ms.swap(0, Ordering::Relaxed);
+        (sent, drops, sum_ms, max_ms)
+    }
+
+    #[inline]
+    pub(super) fn reset(&self) {
+        let _ = self.take_snapshot();
+    }
 }
 
 pub(super) struct WebSubscriberEntry {

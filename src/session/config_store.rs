@@ -271,16 +271,11 @@ impl SessionRegistry {
         save_yaml_file(path, &snapshot)
     }
 
-    /// Trust a device by handshake fingerprint and immediately persist `~/.config/idis.yaml`
-    /// (rolling back memory on I/O failure, serialized under `settings_save_lock` so concurrent
-    /// `persist_config_patch` calls never snapshot an uncommitted trust mutation).
-    pub fn trust_device_and_save(
+    /// Atomically mutate `trust_store` and persist `idis.yaml` with rollback on disk write failure.
+    fn mutate_trust_store_and_save<T>(
         &self,
-        fingerprint: &str,
-        uid: &str,
-        name: &str,
-        model: &str,
-    ) -> Result<TrustedDevice> {
+        mutate: impl FnOnce(&crate::trust::TrustStore) -> Result<(T, bool)>,
+    ) -> Result<T> {
         let _tx = self.config_tx_lock.lock().unwrap();
         let _save = self.settings_save_lock.lock().unwrap();
         if let Some(ref path) = self.config_path {
@@ -292,19 +287,35 @@ impl SessionRegistry {
             }
         }
         let prev_devices = self.trust_store.list();
-        let rec = self.trust_store.trust_device(fingerprint, uid, name, model)?;
-        if let Some(ref path) = self.config_path {
-            let mut snapshot = self.persisted_baseline.lock().unwrap().clone();
-            snapshot.trusted_devices = self.trust_store.list();
-            if let Err(e) = save_yaml_file(path, &snapshot) {
-                self.trust_store.replace_all_in_memory(prev_devices);
-                return Err(e);
+        let (result, changed) = mutate(&self.trust_store)?;
+        if changed {
+            if let Some(ref path) = self.config_path {
+                let mut snapshot = self.persisted_baseline.lock().unwrap().clone();
+                snapshot.trusted_devices = self.trust_store.list();
+                if let Err(e) = save_yaml_file(path, &snapshot) {
+                    self.trust_store.replace_all_in_memory(prev_devices);
+                    return Err(e);
+                }
+                *self.persisted_baseline.lock().unwrap() = snapshot;
+            } else {
+                self.persisted_baseline.lock().unwrap().trusted_devices = self.trust_store.list();
             }
-            *self.persisted_baseline.lock().unwrap() = snapshot;
-        } else {
-            self.persisted_baseline.lock().unwrap().trusted_devices = self.trust_store.list();
         }
-        Ok(rec)
+        Ok(result)
+    }
+
+    /// Trust a device (updating fingerprint/label) and persist `~/.config/idis.yaml`.
+    pub fn trust_device_and_save(
+        &self,
+        fingerprint: &str,
+        uid: &str,
+        name: &str,
+        model: &str,
+    ) -> Result<TrustedDevice> {
+        self.mutate_trust_store_and_save(|ts| {
+            let rec = ts.trust_device(fingerprint, uid, name, model)?;
+            Ok((rec, true))
+        })
     }
 
     /// Rename a trusted device's display label without changing its fingerprint, and persist `~/.config/idis.yaml`.
@@ -313,66 +324,19 @@ impl SessionRegistry {
         fingerprint: &str,
         raw_name: &str,
     ) -> Result<Option<TrustedDevice>> {
-        let _tx = self.config_tx_lock.lock().unwrap();
-        let _save = self.settings_save_lock.lock().unwrap();
-        if let Some(ref path) = self.config_path {
-            if self.config_read_only_corrupt.load(Ordering::Acquire) {
-                return Err(anyhow!(
-                    "配置文件 {} 存在语法错误，当前处于只读保护模式；请先在「配置文件」修复并保存有效 YAML 后再修改受信设备",
-                    path.display()
-                ));
-            }
-        }
-        let prev_devices = self.trust_store.list();
-        let Some(rec) = self.trust_store.rename_device(fingerprint, raw_name)? else {
-            return Ok(None);
-        };
-        if let Some(ref path) = self.config_path {
-            let mut snapshot = self.persisted_baseline.lock().unwrap().clone();
-            snapshot.trusted_devices = self.trust_store.list();
-            if let Err(e) = save_yaml_file(path, &snapshot) {
-                self.trust_store.replace_all_in_memory(prev_devices);
-                return Err(e);
-            }
-            *self.persisted_baseline.lock().unwrap() = snapshot;
-        } else {
-            let mut base = self.persisted_baseline.lock().unwrap();
-            base.trusted_devices = self.trust_store.list();
-        }
-        Ok(Some(rec))
+        self.mutate_trust_store_and_save(|ts| {
+            let rec = ts.rename_device(fingerprint, raw_name)?;
+            let changed = rec.is_some();
+            Ok((rec, changed))
+        })
     }
 
     /// Revoke a trusted device by fingerprint, disconnect active sessions for it, and persist `~/.config/idis.yaml`.
     pub fn revoke_trusted_device_and_save(&self, fingerprint: &str) -> Result<bool> {
-        let removed = {
-            let _tx = self.config_tx_lock.lock().unwrap();
-            let _save = self.settings_save_lock.lock().unwrap();
-            if let Some(ref path) = self.config_path {
-                if self.config_read_only_corrupt.load(Ordering::Acquire) {
-                    return Err(anyhow!(
-                        "配置文件 {} 存在语法错误，当前处于只读保护模式；请先在「配置文件」修复并保存有效 YAML 后再修改受信设备",
-                        path.display()
-                    ));
-                }
-            }
-            let prev_devices = self.trust_store.list();
-            let removed = self.trust_store.revoke_device(fingerprint)?;
-            if removed {
-                if let Some(ref path) = self.config_path {
-                    let mut snapshot = self.persisted_baseline.lock().unwrap().clone();
-                    snapshot.trusted_devices = self.trust_store.list();
-                    if let Err(e) = save_yaml_file(path, &snapshot) {
-                        self.trust_store.replace_all_in_memory(prev_devices);
-                        return Err(e);
-                    }
-                    *self.persisted_baseline.lock().unwrap() = snapshot;
-                } else {
-                    self.persisted_baseline.lock().unwrap().trusted_devices =
-                        self.trust_store.list();
-                }
-            }
-            removed
-        };
+        let removed = self.mutate_trust_store_and_save(|ts| {
+            let removed = ts.revoke_device(fingerprint)?;
+            Ok((removed, removed))
+        })?;
         if removed {
             // Release `config_tx_lock` before disconnecting/joining session capture threads.
             self.disconnect_sessions_matching(fingerprint);
@@ -1721,6 +1685,9 @@ impl SessionRegistry {
     fn set_client_cursor_inner(&self, enabled: bool, persist: bool) {
         let prev = self.client_cursor.swap(enabled, Ordering::AcqRel);
         if prev != enabled {
+            if let Ok(_g) = self.client_cursor_wake.0.lock() {
+                self.client_cursor_wake.1.notify_all();
+            }
             info!(
                 "Runtime setting updated: client_cursor={enabled} ({})",
                 if enabled { "client-telemetry" } else { "composited" }
@@ -2199,31 +2166,10 @@ impl SessionRegistry {
         let Some(norm_fp) = crate::trust::normalize_fingerprint(fingerprint) else {
             return Ok(false);
         };
-        let cleared = {
-            let _tx = self.config_tx_lock.lock().unwrap();
-            let _save = self.settings_save_lock.lock().unwrap();
-            if let Some(ref path) = self.config_path {
-                if self.config_read_only_corrupt.load(Ordering::Acquire) {
-                    return Err(anyhow!(
-                        "配置文件 {} 存在语法错误，当前处于只读保护模式；请先在「配置文件」修复并保存有效 YAML 后再修改受信设备",
-                        path.display()
-                    ));
-                }
-            }
-            let prev_devices = self.trust_store.list();
-            let cleared = self.trust_store.clear_device_prefs(&norm_fp)?;
-            if cleared {
-                if let Some(ref path) = self.config_path {
-                    let mut snapshot = self.persisted_baseline.lock().unwrap().clone();
-                    snapshot.trusted_devices = self.trust_store.list();
-                    if let Err(e) = save_yaml_file(path, &snapshot) {
-                        self.trust_store.replace_all_in_memory(prev_devices);
-                        return Err(e);
-                    }
-                }
-            }
-            cleared
-        };
+        let cleared = self.mutate_trust_store_and_save(|ts| {
+            let cleared = ts.clear_device_prefs(&norm_fp)?;
+            Ok((cleared, cleared))
+        })?;
         if cleared {
             self.ipad_video_settings_gen.fetch_add(1, Ordering::AcqRel);
             let vs = self.video_settings();

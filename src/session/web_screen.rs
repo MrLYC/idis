@@ -1,6 +1,6 @@
 use super::flow_control::{
     broadcast_to_web_subscribers_tagged, send_frame_to_web_subscribers_for_target,
-    stable_display_serial, ActiveCapture, StreamTelemetry, WebAbrAccum, WebStreamSubscription,
+    stable_display_serial, ActiveCapture, StreamTelemetry, WebStreamSubscription,
     WebSubscriberEntry,
 };
 use super::{SessionRegistry, SessionSnapshot, WebScreenSnapshot, WebViewerSnapshot};
@@ -1897,32 +1897,12 @@ impl SessionRegistry {
         }
     }
 
-    pub fn kick_web_viewer(&self, id: u64) -> Option<Option<String>> {
-        let mut kicked_fp = None;
+    fn kick_web_viewers_where(&self, mut should_kick: impl FnMut(&WebSubscriberEntry) -> bool) -> usize {
         let removed = {
             let mut subs = self.web_subscribers.lock().unwrap();
             let before = subs.len();
             subs.retain(|s| {
-                if s.id == id {
-                    kicked_fp = Some(s.fingerprint.clone());
-                    s.kick();
-                    false
-                } else {
-                    true
-                }
-            });
-            subs.len() < before
-        };
-        self.stop_standalone_web_capture_if_no_viewers();
-        if removed { kicked_fp } else { None }
-    }
-
-    pub fn kick_web_viewers_by_tag(&self, tag: &str) -> usize {
-        let removed = {
-            let mut subs = self.web_subscribers.lock().unwrap();
-            let before = subs.len();
-            subs.retain(|s| {
-                if s.session_tag.as_deref() == Some(tag) {
+                if should_kick(s) {
                     s.kick();
                     false
                 } else {
@@ -1931,32 +1911,63 @@ impl SessionRegistry {
             });
             before - subs.len()
         };
-        self.stop_standalone_web_capture_if_no_viewers();
+        if removed > 0 {
+            self.stop_standalone_web_capture_if_no_viewers();
+        }
         removed
+    }
+
+    fn kick_web_viewers_collecting_fingerprints(
+        &self,
+        mut should_kick: impl FnMut(&WebSubscriberEntry) -> bool,
+    ) -> Vec<String> {
+        let fps = {
+            let mut subs = self.web_subscribers.lock().unwrap();
+            let mut out = Vec::new();
+            let mut kept = Vec::with_capacity(subs.len());
+            for s in subs.drain(..) {
+                if should_kick(&s) {
+                    if let Some(fp) = s.fingerprint.clone() {
+                        out.push(fp);
+                    }
+                    s.kick();
+                } else {
+                    kept.push(s);
+                }
+            }
+            *subs = kept;
+            out
+        };
+        self.stop_standalone_web_capture_if_no_viewers();
+        fps
+    }
+
+    pub fn kick_web_viewer(&self, id: u64) -> Option<Option<String>> {
+        let mut kicked_fp = None;
+        let removed = self.kick_web_viewers_where(|s| {
+            if s.id == id {
+                kicked_fp = Some(s.fingerprint.clone());
+                true
+            } else {
+                false
+            }
+        });
+        if removed > 0 { kicked_fp } else { None }
+    }
+
+    pub fn kick_web_viewers_by_tag(&self, tag: &str) -> usize {
+        self.kick_web_viewers_where(|s| s.session_tag.as_deref() == Some(tag))
     }
 
     pub fn kick_web_viewers_by_fingerprint(&self, fingerprint: &str) -> usize {
         let Some(norm_fp) = crate::trust::normalize_fingerprint(fingerprint) else {
             return 0;
         };
-        let removed = {
-            let mut subs = self.web_subscribers.lock().unwrap();
-            let before = subs.len();
-            subs.retain(|s| {
-                if s.fingerprint
-                    .as_deref()
-                    .is_some_and(|fp| fp.eq_ignore_ascii_case(&norm_fp))
-                {
-                    s.kick();
-                    false
-                } else {
-                    true
-                }
-            });
-            before - subs.len()
-        };
-        self.stop_standalone_web_capture_if_no_viewers();
-        removed
+        self.kick_web_viewers_where(|s| {
+            s.fingerprint
+                .as_deref()
+                .is_some_and(|fp| fp.eq_ignore_ascii_case(&norm_fp))
+        })
     }
 
     pub fn kick_web_viewers_unless(&self, keep: impl Fn(bool, Option<&str>) -> bool) -> usize {
@@ -1975,118 +1986,27 @@ impl SessionRegistry {
         if kick_ids.is_empty() {
             return 0;
         }
-        let removed = {
-            let mut subs = self.web_subscribers.lock().unwrap();
-            let before = subs.len();
-            subs.retain(|s| {
-                if kick_ids.contains(&s.id) {
-                    s.kick();
-                    false
-                } else {
-                    true
-                }
-            });
-            before - subs.len()
-        };
-        self.stop_standalone_web_capture_if_no_viewers();
-        removed
+        self.kick_web_viewers_where(|s| kick_ids.contains(&s.id))
     }
 
     pub fn kick_external_web_viewers_with_fingerprints(&self) -> Vec<String> {
-        let fps = {
-            let mut subs = self.web_subscribers.lock().unwrap();
-            let mut out = Vec::new();
-            let mut kept = Vec::with_capacity(subs.len());
-            for s in subs.drain(..) {
-                if s.is_admin_pip {
-                    kept.push(s);
-                } else {
-                    if let Some(fp) = s.fingerprint {
-                        out.push(fp);
-                    }
-                    s.tx.close();
-                    if let Some(f) = s.unblock_io {
-                        f();
-                    }
-                }
-            }
-            *subs = kept;
-            out
-        };
-        self.stop_standalone_web_capture_if_no_viewers();
-        fps
+        self.kick_web_viewers_collecting_fingerprints(|s| !s.is_admin_pip)
     }
 
     pub fn kick_external_web_viewers(&self) -> usize {
-        let count = {
-            let mut subs = self.web_subscribers.lock().unwrap();
-            let mut n = 0usize;
-            let mut kept = Vec::with_capacity(subs.len());
-            for s in subs.drain(..) {
-                if s.is_admin_pip {
-                    kept.push(s);
-                } else {
-                    n += 1;
-                    s.kick();
-                }
-            }
-            *subs = kept;
-            n
-        };
-        self.stop_standalone_web_capture_if_no_viewers();
-        count
+        self.kick_web_viewers_where(|s| !s.is_admin_pip)
     }
 
     pub fn kick_regular_web_viewers(&self) -> usize {
-        let count = {
-            let mut subs = self.web_subscribers.lock().unwrap();
-            let mut n = 0usize;
-            let mut kept = Vec::with_capacity(subs.len());
-            for s in subs.drain(..) {
-                if s.is_preview_only || s.is_admin_pip {
-                    kept.push(s);
-                } else {
-                    n += 1;
-                    s.kick();
-                }
-            }
-            *subs = kept;
-            n
-        };
-        self.stop_standalone_web_capture_if_no_viewers();
-        count
+        self.kick_web_viewers_where(|s| !s.is_preview_only && !s.is_admin_pip)
     }
 
     pub fn kick_all_web_viewers_with_fingerprints(&self) -> Vec<String> {
-        let fps = {
-            let mut subs = self.web_subscribers.lock().unwrap();
-            let mut out = Vec::new();
-            for s in subs.drain(..) {
-                if let Some(fp) = s.fingerprint {
-                    out.push(fp);
-                }
-                s.tx.close();
-                if let Some(f) = s.unblock_io {
-                    f();
-                }
-            }
-            out
-        };
-        self.stop_standalone_web_capture_if_no_viewers();
-        fps
+        self.kick_web_viewers_collecting_fingerprints(|_| true)
     }
 
     pub fn kick_all_web_viewers(&self) -> usize {
-        let count = {
-            let mut subs = self.web_subscribers.lock().unwrap();
-            let n = subs.len();
-            for s in subs.drain(..) {
-                s.kick();
-            }
-            n
-        };
-        self.stop_standalone_web_capture_if_no_viewers();
-        count
+        self.kick_web_viewers_where(|_| true)
     }
 
     pub(super) fn stop_standalone_web_capture_if_no_viewers(&self) {
@@ -2543,6 +2463,7 @@ impl SessionRegistry {
             telemetry: Arc::new(StreamTelemetry::default()),
             stream_thread: Some(stream_thread),
             cursor_thread: None,
+            cursor_wake: None,
         };
         let orphan = {
             let mut custom = self.custom_web_captures.lock().unwrap();
@@ -2897,26 +2818,14 @@ impl SessionRegistry {
                         || web_lock_disconnecting_v.load(Ordering::Acquire)
                         || !has_visible_viewer
                     {
-                        if let Ok(mut acc) = web_abr_acc_v.lock() {
-                            *acc = WebAbrAccum::default();
-                        }
+                        web_abr_acc_v.reset();
                         abr_win_start = now;
                         continue;
                     }
                     let cur_gen = video_gen_v.load(Ordering::Acquire);
                     let cur_vs = video_v.lock().unwrap().clone();
                     let base_edge = Self::effective_web_max_pixel_edge(&cur_vs);
-                    let (sent, drops, sum_ms, max_ms) = {
-                        let mut acc = web_abr_acc_v.lock().unwrap();
-                        let out = (
-                            acc.sent_frames,
-                            acc.dropped_frames,
-                            acc.send_ms_sum,
-                            acc.max_send_ms,
-                        );
-                        *acc = WebAbrAccum::default();
-                        out
-                    };
+                    let (sent, drops, sum_ms, max_ms) = web_abr_acc_v.take_snapshot();
                     let avg_send_ms = if sent > 0 {
                         sum_ms as f64 / sent as f64
                     } else {
@@ -3041,6 +2950,7 @@ impl SessionRegistry {
             telemetry: Arc::new(StreamTelemetry::default()),
             stream_thread: Some(stream_thread),
             cursor_thread: None,
+            cursor_wake: None,
         };
         let (orphan, quota_exceeded) = {
             let mut standalone_guard = self.standalone_web_capture.lock().unwrap();

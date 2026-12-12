@@ -1469,6 +1469,7 @@ impl SessionRegistry {
             let paused_c = stream_paused.clone();
             let host_lock_paused_c = self.host_lock_paused_ipad.clone();
             let client_cursor_c = self.client_cursor.clone();
+            let cursor_wake_c = self.client_cursor_wake.clone();
             let supports_tel_cursor = hs.supports_telemetry_cursor;
             let udp_target = if !is_usb && hs.udp_port > 0 {
                 key.parse::<IpAddr>()
@@ -1525,7 +1526,14 @@ impl SessionRegistry {
                                 }
                             }
                         }
-                        thread::sleep(Duration::from_millis(100));
+                        let (ref lk, ref cv) = *cursor_wake_c;
+                        if let Ok(g) = lk.lock() {
+                            if !stop_c.load(Ordering::SeqCst)
+                                && !client_cursor_c.load(Ordering::Acquire)
+                            {
+                                let _ = cv.wait_timeout(g, Duration::from_secs(10));
+                            }
+                        }
                         continue;
                     }
                     if !was_enabled {
@@ -1726,6 +1734,7 @@ impl SessionRegistry {
             telemetry,
             stream_thread: Some(stream_thread),
             cursor_thread,
+            cursor_wake: Some(self.client_cursor_wake.clone()),
         });
         let displaced = {
             let mut map = self.sessions.lock().unwrap();

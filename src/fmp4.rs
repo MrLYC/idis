@@ -25,6 +25,16 @@ pub struct Fmp4Muxer {
     initialized: bool,
 }
 
+/// Output produced by [`Fmp4Muxer::mux_frame_ws`] with the media segment pre-framed inside an
+/// unmasked server->client RFC 6455 binary WebSocket frame (`0x02` IDR | `0x03` P-frame) in a
+/// single allocation (zero intermediate `moof+mdat` copy).
+pub struct MuxedWsChunk {
+    pub init_segment: Option<Vec<u8>>,
+    pub codec: String,
+    pub media_ws_frame: Vec<u8>,
+    pub is_keyframe: bool,
+}
+
 /// Output produced by [`Fmp4Muxer::mux_frame`].
 pub struct MuxedChunk {
     /// Emitted on the first frame or whenever SPS/PPS/resolution changes.
@@ -35,6 +45,13 @@ pub struct MuxedChunk {
     pub media_segment: Vec<u8>,
     /// True when this media segment is an IDR sync sample (`sample_flags = 0x02000000`).
     pub is_keyframe: bool,
+}
+
+struct MuxedFrameParts {
+    init_segment: Option<Vec<u8>>,
+    codec: String,
+    is_keyframe: bool,
+    payload: Vec<u8>,
 }
 
 impl Fmp4Muxer {
@@ -63,6 +80,18 @@ impl Fmp4Muxer {
         self.mux_frame_at(width, height, annex_b, Instant::now())
     }
 
+    /// Convert an H.264 Annex-B frame into an optional fMP4 init segment + single-allocation
+    /// RFC 6455 binary WebSocket frame wrapping `(0x02|0x03) || moof+mdat`.
+    pub fn mux_frame_ws(&mut self, width: u32, height: u32, annex_b: &[u8]) -> Option<MuxedWsChunk> {
+        let parts = self.mux_frame_inner(width, height, annex_b, Instant::now(), true)?;
+        Some(MuxedWsChunk {
+            init_segment: parts.init_segment,
+            codec: parts.codec,
+            media_ws_frame: parts.payload,
+            is_keyframe: parts.is_keyframe,
+        })
+    }
+
     /// Logical-clock variant of [`Self::mux_frame`] for deterministic testing and fuzzing.
     pub fn mux_frame_at(
         &mut self,
@@ -71,20 +100,32 @@ impl Fmp4Muxer {
         annex_b: &[u8],
         now: Instant,
     ) -> Option<MuxedChunk> {
-        let nals = split_annexb_nals(annex_b);
-        if nals.is_empty() {
-            return None;
-        }
+        let parts = self.mux_frame_inner(width, height, annex_b, now, false)?;
+        Some(MuxedChunk {
+            init_segment: parts.init_segment,
+            codec: parts.codec,
+            media_segment: parts.payload,
+            is_keyframe: parts.is_keyframe,
+        })
+    }
 
+    fn mux_frame_inner(
+        &mut self,
+        width: u32,
+        height: u32,
+        annex_b: &[u8],
+        now: Instant,
+        wrap_ws_frame: bool,
+    ) -> Option<MuxedFrameParts> {
         let mut new_sps: Option<&[u8]> = None;
         let mut new_pps: Option<&[u8]> = None;
-        let mut vcl_nals: Vec<&[u8]> = Vec::new();
+        let mut vcl_nals: Vec<&[u8]> = Vec::with_capacity(4);
         let mut has_idr = false;
         let mut has_non_idr = false;
 
-        for nal in nals {
+        for_each_annexb_nal(annex_b, |nal| {
             if nal.is_empty() {
-                continue;
+                return;
             }
             match nal[0] & 0x1F {
                 7 => new_sps = Some(nal),
@@ -101,7 +142,7 @@ impl Fmp4Muxer {
                 }
                 _ => {}
             }
-        }
+        });
 
         if vcl_nals.is_empty() {
             return None;
@@ -162,7 +203,9 @@ impl Fmp4Muxer {
         // and clamp as u64 before casting to u32 so static->motion idle pauses never bloat Frame N's
         // future duration (preventing 300ms latency locks or unnecessary MSE seeks).
         let min_ticks = (default_duration / 2).max(1) as u64;
-        let max_ticks = (default_duration.saturating_mul(2)).min(TIMESCALE / 10).max(default_duration) as u64;
+        let max_ticks = (default_duration.saturating_mul(2))
+            .min(TIMESCALE / 10)
+            .max(default_duration) as u64;
         let frame_duration = match self.last_frame_at {
             Some(prev) => {
                 let delta_ticks = ((now.saturating_duration_since(prev).as_micros() as u64)
@@ -173,56 +216,67 @@ impl Fmp4Muxer {
             None => default_duration,
         };
         self.last_frame_at = Some(now);
-        let media_segment = build_media_segment_from_nals(
+        let media = build_media_segment_from_nals(
             self.seq_number,
             self.decode_time,
             frame_duration,
             is_idr,
             &vcl_nals,
+            wrap_ws_frame,
         );
         self.seq_number = self.seq_number.wrapping_add(1).max(1);
         self.decode_time = self.decode_time.saturating_add(frame_duration as u64);
 
-        Some(MuxedChunk {
+        Some(MuxedFrameParts {
             init_segment,
             codec: self.codec_string.clone(),
-            media_segment,
             is_keyframe: is_idr,
+            payload: media,
         })
     }
 }
 
-/// Split an Annex-B byte stream into individual NAL units (without start codes).
-pub fn split_annexb_nals(data: &[u8]) -> Vec<&[u8]> {
-    let mut starts: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0;
-    while i + 3 <= data.len() {
+/// Zero-allocation Annex-B NAL scanner invoking `f` for each non-empty NAL slice (without start codes).
+#[inline]
+fn for_each_annexb_nal<'a>(data: &'a [u8], mut f: impl FnMut(&'a [u8])) {
+    let len = data.len();
+    let mut i = 0usize;
+    let mut nal_start: Option<usize> = None;
+    while i + 3 <= len {
         if data[i] == 0 && data[i + 1] == 0 {
-            if i + 4 <= data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
-                starts.push((i, i + 4));
+            if i + 4 <= len && data[i + 2] == 0 && data[i + 3] == 1 {
+                if let Some(start) = nal_start {
+                    if i > start {
+                        f(&data[start..i]);
+                    }
+                }
                 i += 4;
+                nal_start = Some(i);
                 continue;
             } else if data[i + 2] == 1 {
-                starts.push((i, i + 3));
+                if let Some(start) = nal_start {
+                    if i > start {
+                        f(&data[start..i]);
+                    }
+                }
                 i += 3;
+                nal_start = Some(i);
                 continue;
             }
         }
         i += 1;
     }
-
-    let mut out = Vec::with_capacity(starts.len());
-    for idx in 0..starts.len() {
-        let payload_start = starts[idx].1;
-        let payload_end = if idx + 1 < starts.len() {
-            starts[idx + 1].0
-        } else {
-            data.len()
-        };
-        if payload_end > payload_start {
-            out.push(&data[payload_start..payload_end]);
+    if let Some(start) = nal_start {
+        if len > start {
+            f(&data[start..len]);
         }
     }
+}
+
+/// Split an Annex-B byte stream into individual NAL units (without start codes).
+pub fn split_annexb_nals(data: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::with_capacity(4);
+    for_each_annexb_nal(data, |nal| out.push(nal));
     out
 }
 
@@ -423,107 +477,113 @@ fn build_init_segment(width: u32, height: u32, sps: &[u8], pps: &[u8]) -> Vec<u8
     out
 }
 
+/// Fixed-layout 108-byte `moof (100 B) + mdat header (8 B)` built directly on the stack
+/// (eliminates ~10 small `Vec` allocations per frame on the 60fps video hot path).
+///
+/// Layout:
+/// - `moof` header: 8 B (size = 100)
+///   - `mfhd`: 16 B (8 hdr + 4 ver/flags + 4 seq)
+///   - `traf` header: 8 B (size = 76)
+///     - `tfhd`: 16 B (8 hdr + 4 ver/flags=0x020000 + 4 track_id=1)
+///     - `tfdt`: 20 B (8 hdr + 4 ver=1/flags=0 + 8 decode_time)
+///     - `trun`: 32 B (8 hdr + 4 ver/flags=0x000701 + 4 count=1 + 4 data_offset=108 + 4 duration + 4 sample_len + 4 flags)
+/// - `mdat` header: 8 B (size = 8 + sample_len)
+const MOOF_AND_MDAT_HDR_LEN: usize = 108;
+
+#[inline]
+fn build_moof_and_mdat_header(
+    seq_number: u32,
+    decode_time: u64,
+    duration: u32,
+    is_sync: bool,
+    sample_len: u32,
+) -> [u8; MOOF_AND_MDAT_HDR_LEN] {
+    let mut h = [0u8; MOOF_AND_MDAT_HDR_LEN];
+    let sample_flags: u32 = if is_sync { 0x0200_0000 } else { 0x0101_0000 };
+
+    // moof (100 bytes)
+    h[0..4].copy_from_slice(&100u32.to_be_bytes());
+    h[4..8].copy_from_slice(b"moof");
+    // mfhd (16 bytes)
+    h[8..12].copy_from_slice(&16u32.to_be_bytes());
+    h[12..16].copy_from_slice(b"mfhd");
+    // version=0, flags=0 at h[16..20]
+    h[20..24].copy_from_slice(&seq_number.to_be_bytes());
+    // traf (76 bytes)
+    h[24..28].copy_from_slice(&76u32.to_be_bytes());
+    h[28..32].copy_from_slice(b"traf");
+    // tfhd (16 bytes, flags = 0x020000 default-base-is-moof)
+    h[32..36].copy_from_slice(&16u32.to_be_bytes());
+    h[36..40].copy_from_slice(b"tfhd");
+    h[40..44].copy_from_slice(&0x0002_0000u32.to_be_bytes());
+    h[44..48].copy_from_slice(&1u32.to_be_bytes());
+    // tfdt (20 bytes, version = 1, 64-bit baseMediaDecodeTime)
+    h[48..52].copy_from_slice(&20u32.to_be_bytes());
+    h[52..56].copy_from_slice(b"tfdt");
+    h[56] = 1;
+    h[60..68].copy_from_slice(&decode_time.to_be_bytes());
+    // trun (32 bytes, flags = 0x000701)
+    h[68..72].copy_from_slice(&32u32.to_be_bytes());
+    h[72..76].copy_from_slice(b"trun");
+    h[76..80].copy_from_slice(&0x0000_0701u32.to_be_bytes());
+    h[80..84].copy_from_slice(&1u32.to_be_bytes()); // sample_count = 1
+    h[84..88].copy_from_slice(&(MOOF_AND_MDAT_HDR_LEN as i32).to_be_bytes()); // data_offset = 108
+    h[88..92].copy_from_slice(&duration.to_be_bytes());
+    h[92..96].copy_from_slice(&sample_len.to_be_bytes());
+    h[96..100].copy_from_slice(&sample_flags.to_be_bytes());
+    // mdat header (8 bytes)
+    h[100..104].copy_from_slice(&8u32.saturating_add(sample_len).to_be_bytes());
+    h[104..108].copy_from_slice(b"mdat");
+    h
+}
+
 fn build_media_segment_from_nals(
     seq_number: u32,
     decode_time: u64,
     duration: u32,
     is_sync: bool,
     vcl_nals: &[&[u8]],
+    wrap_ws_frame: bool,
 ) -> Vec<u8> {
     let sample_len: usize = vcl_nals.iter().map(|n| 4 + n.len()).sum();
-    let mfhd = mp4_full_box(b"mfhd", 0, 0, &seq_number.to_be_bytes());
-    let tfhd = mp4_full_box(b"tfhd", 0, 0x02_0000, &1u32.to_be_bytes());
-    let tfdt = mp4_full_box(b"tfdt", 1, 0, &decode_time.to_be_bytes());
-
-    let sample_flags: u32 = if is_sync { 0x0200_0000 } else { 0x0101_0000 };
-    let trun_box_len = 8 + 4 + 20;
-    let traf_box_len = 8 + tfhd.len() + tfdt.len() + trun_box_len;
-    let moof_box_len = 8 + mfhd.len() + traf_box_len;
-    let data_offset = (moof_box_len + 8) as i32;
-
-    let mut trun_body = Vec::with_capacity(20);
-    trun_body.extend_from_slice(&1u32.to_be_bytes());
-    trun_body.extend_from_slice(&data_offset.to_be_bytes());
-    trun_body.extend_from_slice(&duration.to_be_bytes());
-    trun_body.extend_from_slice(&(sample_len as u32).to_be_bytes());
-    trun_body.extend_from_slice(&sample_flags.to_be_bytes());
-    let trun = mp4_full_box(b"trun", 0, 0x00_0701, &trun_body);
-
-    let mut traf_body = Vec::with_capacity(tfhd.len() + tfdt.len() + trun.len());
-    traf_body.extend_from_slice(&tfhd);
-    traf_body.extend_from_slice(&tfdt);
-    traf_body.extend_from_slice(&trun);
-    let traf = mp4_box(b"traf", &traf_body);
-
-    let mut moof_body = Vec::with_capacity(mfhd.len() + traf.len());
-    moof_body.extend_from_slice(&mfhd);
-    moof_body.extend_from_slice(&traf);
-    let moof = mp4_box(b"moof", &moof_body);
-
-    // Single allocation for `moof + mdat header + AVCC NALs` (eliminates 2 full-frame copies).
-    let mdat_len = (8 + sample_len) as u32;
-    let mut out = Vec::with_capacity(moof.len() + 8 + sample_len);
-    out.extend_from_slice(&moof);
-    out.extend_from_slice(&mdat_len.to_be_bytes());
-    out.extend_from_slice(b"mdat");
+    let hdr = build_moof_and_mdat_header(
+        seq_number,
+        decode_time,
+        duration,
+        is_sync,
+        sample_len as u32,
+    );
+    let seg_len = MOOF_AND_MDAT_HDR_LEN + sample_len;
+    let mut out = if wrap_ws_frame {
+        let ws_payload_len = 1 + seg_len;
+        let ws_hdr_len = if ws_payload_len < 126 {
+            2
+        } else if ws_payload_len <= u16::MAX as usize {
+            4
+        } else {
+            10
+        };
+        let mut buf = Vec::with_capacity(ws_hdr_len + ws_payload_len);
+        buf.push(0x82); // FIN | binary opcode (0x2)
+        if ws_payload_len < 126 {
+            buf.push(ws_payload_len as u8);
+        } else if ws_payload_len <= u16::MAX as usize {
+            buf.push(126);
+            buf.extend_from_slice(&(ws_payload_len as u16).to_be_bytes());
+        } else {
+            buf.push(127);
+            buf.extend_from_slice(&(ws_payload_len as u64).to_be_bytes());
+        }
+        buf.push(if is_sync { 0x02 } else { 0x03 });
+        buf
+    } else {
+        Vec::with_capacity(seg_len)
+    };
+    out.extend_from_slice(&hdr);
     for nal in vcl_nals {
         out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
         out.extend_from_slice(nal);
     }
-    out
-}
-
-#[allow(dead_code)]
-fn build_media_segment(
-    seq_number: u32,
-    decode_time: u64,
-    duration: u32,
-    is_sync: bool,
-    sample_data: &[u8],
-) -> Vec<u8> {
-    let mfhd = mp4_full_box(b"mfhd", 0, 0, &seq_number.to_be_bytes());
-
-    // tfhd: flags = 0x020000 (default-base-is-moof)
-    let tfhd = mp4_full_box(b"tfhd", 0, 0x02_0000, &1u32.to_be_bytes());
-
-    // tfdt: version 1 (64-bit baseMediaDecodeTime)
-    let tfdt = mp4_full_box(b"tfdt", 1, 0, &decode_time.to_be_bytes());
-
-    // trun: flags = 0x000701 (data-offset-present | sample-duration | sample-size | sample-flags)
-    // Sample flags: sync sample (IDR) = 0x02000000, non-sync = 0x01010000
-    let sample_flags: u32 = if is_sync { 0x0200_0000 } else { 0x0101_0000 };
-    // Compute moof size ahead of time to set exact data_offset = moof_size + 8 (mdat header).
-    // trun body = 4 (count) + 4 (data_offset) + 4 (duration) + 4 (size) + 4 (flags) = 20 bytes -> trun box = 32 bytes
-    let trun_box_len = 8 + 4 + 20;
-    let traf_box_len = 8 + tfhd.len() + tfdt.len() + trun_box_len;
-    let moof_box_len = 8 + mfhd.len() + traf_box_len;
-    let data_offset = (moof_box_len + 8) as i32;
-
-    let mut trun_body = Vec::with_capacity(20);
-    trun_body.extend_from_slice(&1u32.to_be_bytes()); // sample_count = 1
-    trun_body.extend_from_slice(&data_offset.to_be_bytes());
-    trun_body.extend_from_slice(&duration.to_be_bytes());
-    trun_body.extend_from_slice(&(sample_data.len() as u32).to_be_bytes());
-    trun_body.extend_from_slice(&sample_flags.to_be_bytes());
-    let trun = mp4_full_box(b"trun", 0, 0x00_0701, &trun_body);
-
-    let mut traf_body = Vec::with_capacity(tfhd.len() + tfdt.len() + trun.len());
-    traf_body.extend_from_slice(&tfhd);
-    traf_body.extend_from_slice(&tfdt);
-    traf_body.extend_from_slice(&trun);
-    let traf = mp4_box(b"traf", &traf_body);
-
-    let mut moof_body = Vec::with_capacity(mfhd.len() + traf.len());
-    moof_body.extend_from_slice(&mfhd);
-    moof_body.extend_from_slice(&traf);
-    let moof = mp4_box(b"moof", &moof_body);
-    debug_assert_eq!(moof.len(), moof_box_len);
-
-    let mdat = mp4_box(b"mdat", sample_data);
-
-    let mut out = Vec::with_capacity(moof.len() + mdat.len());
-    out.extend_from_slice(&moof);
-    out.extend_from_slice(&mdat);
     out
 }
 

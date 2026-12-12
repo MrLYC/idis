@@ -138,7 +138,57 @@ pub(super) fn save_persisted_settings(path: &std::path::Path, settings: &Persist
 }
 
 
+/// RAII guard that batches multiple `persist_config_patch` calls within one settings request
+/// into a single atomic `save_yaml_file` (`fsync`) on drop.
+pub struct ConfigSaveBatchGuard<'a> {
+    registry: &'a SessionRegistry,
+}
+
+impl Drop for ConfigSaveBatchGuard<'_> {
+    fn drop(&mut self) {
+        if self
+            .registry
+            .config_save_batch_depth
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+            && self
+                .registry
+                .config_save_batch_dirty
+                .swap(false, Ordering::AcqRel)
+        {
+            self.registry.flush_persisted_baseline();
+        }
+    }
+}
+
 impl SessionRegistry {
+    /// Batch subsequent `persist_config_patch` writes into a single atomic YAML flush when the
+    /// returned guard drops.
+    pub fn begin_config_save_batch(&self) -> ConfigSaveBatchGuard<'_> {
+        self.config_save_batch_depth.fetch_add(1, Ordering::AcqRel);
+        ConfigSaveBatchGuard { registry: self }
+    }
+
+    fn flush_persisted_baseline(&self) {
+        let Some(ref path) = self.config_path else {
+            return;
+        };
+        if self.config_read_only_corrupt.load(Ordering::Acquire) {
+            return;
+        }
+        let _guard = self.settings_save_lock.lock().unwrap();
+        let mut snapshot = self.persisted_baseline.lock().unwrap().clone();
+        snapshot.trusted_devices = self.trust_store.list();
+        if let Err(e) = save_yaml_file(path, &snapshot) {
+            let path_str = path.display().to_string();
+            let err_msg = format!("{e:#}");
+            crate::log_events::emit(crate::log_events::LogEvent::ConfigPersistFailed {
+                path: crate::log_events::Sensitive(&path_str),
+                err: crate::log_events::Scrubbed(&err_msg),
+            });
+        }
+    }
+
     pub fn export_user_config(&self) -> UserConfigFile {
         let v = self.video_settings();
         let (tls_cert, tls_key, tls_tailscale) = {
@@ -233,6 +283,12 @@ impl SessionRegistry {
             return;
         }
         let _guard = self.settings_save_lock.lock().unwrap();
+        if self.config_save_batch_depth.load(Ordering::Acquire) > 0 {
+            let mut base = self.persisted_baseline.lock().unwrap();
+            mutate(&mut base);
+            self.config_save_batch_dirty.store(true, Ordering::Release);
+            return;
+        }
         let mut candidate = self.persisted_baseline.lock().unwrap().clone();
         mutate(&mut candidate);
         let mut snapshot = candidate.clone();

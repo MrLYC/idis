@@ -1,6 +1,5 @@
 let currentTab = 'view';
 let authStatus: ViewerAuthStatus = { admin_logged_in: false, viewer_logged_in: false, viewer_enabled: false };
-let lastWebIndependent = false;
 let lastWebScreenMode = 'follow_ipad';
 let supportsWebIndependent = false;
 let viewerApprovalInFlight = false;
@@ -210,9 +209,6 @@ async function checkAuth() {
     }
     if (typeof authStatus.web_screen_mode === 'string') {
       lastWebScreenMode = authStatus.web_screen_mode;
-    }
-    if (typeof authStatus.web_independent_screen === 'boolean') {
-      lastWebIndependent = authStatus.web_independent_screen;
     }
     if (typeof authStatus.supports_independent_web_screen === 'boolean') {
       supportsWebIndependent = authStatus.supports_independent_web_screen;
@@ -576,10 +572,8 @@ function setStreamSourceBadge(source: string, independent?: boolean, customLabel
   if (!customLabel) {
     if (source === 'main') {
       lastWebScreenMode = 'main';
-      lastWebIndependent = false;
       updateViewerModeButton();
     } else if (typeof independent === 'boolean') {
-      lastWebIndependent = independent;
       lastWebScreenMode = independent ? 'independent' : 'follow_ipad';
       updateViewerModeButton();
     }

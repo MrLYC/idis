@@ -473,6 +473,7 @@ pub(super) fn send_svg_response(stream: &mut WebStream, body: &[u8]) -> Result<(
 
 pub(super) fn send_admin_html_response(
     stream: &mut WebStream,
+    extra_headers: &[String],
     body: &[u8],
     connect_src: &str,
     frame_src: &str,
@@ -480,7 +481,14 @@ pub(super) fn send_admin_html_response(
     let csp = format!(
         "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src {connect_src}; frame-src {frame_src}; object-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
     );
-    send_response_with_csp(stream, "200 OK", "text/html; charset=utf-8", &csp, &[], body)
+    send_response_with_csp(
+        stream,
+        "200 OK",
+        "text/html; charset=utf-8",
+        &csp,
+        extra_headers,
+        body,
+    )
 }
 
 pub(super) fn send_viewer_html_response(

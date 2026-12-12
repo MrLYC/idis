@@ -1,7 +1,6 @@
 // ==================== LAN WEBRTC DATACHANNEL P2P RELAY ====================
 const P2P_CHUNK_SIZE = 16000;
 const P2P_MAX_BUFFERED_BYTES = 384 * 1024;
-let myViewerId = null;
 let p2pHubEnabled = false;
 let p2pParentId = null;
 let p2pParentPc = null;
@@ -26,10 +25,6 @@ function getP2pRelayPriority() {
   // Prefer desktop foreground tabs (priority 2, fanout 3); allow foreground mobile/tablet
   // browsers as fallback roots (priority 1, fanout 2) when no desktop viewer is online.
   return isMobileBrowser() ? 1 : 2;
-}
-
-function canActAsP2pRelay() {
-  return getP2pRelayPriority() > 0;
 }
 
 function sendWsJson(obj) {
@@ -183,7 +178,6 @@ function teardownP2p() {
   for (const cid of Array.from(p2pChildren.keys())) {
     closeP2pChild(cid);
   }
-  myViewerId = null;
   p2pHubEnabled = false;
   p2pHostLocked = false;
   lastStreamMetaJson = null;

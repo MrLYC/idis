@@ -1822,12 +1822,14 @@ console.log('PASS [5/6]: macos/bridge.m static Objective-C selector & main RunLo
         `${name} .sku-chip must NEVER use undefined .active class: ${tag}`
       );
     }
-    // Rule 3: CSS MUST define distinct .sku-chip.selected and .sku-chip.selected-ok highlight rules
-    assert.ok(
-      /\.sku-chip\.selected\s*\{[^}]*background:[^}]*border-color:[^}]*color:/s.test(html)
-        && /\.sku-chip\.selected-ok\s*\{[^}]*background:[^}]*border-color:[^}]*color:/s.test(html),
-      `${name} CSS must define distinct background, border-color, and color for .sku-chip.selected and .sku-chip.selected-ok`
-    );
+    // Rule 3: CSS MUST define distinct .sku-chip.selected and .sku-chip.selected-ok highlight rules (on pages using .sku-chip)
+    if (name === 'admin.html' || html.includes('sku-chip')) {
+      assert.ok(
+        /\.sku-chip\.selected\s*\{[^}]*background:[^}]*border-color:[^}]*color:/s.test(html)
+          && /\.sku-chip\.selected-ok\s*\{[^}]*background:[^}]*border-color:[^}]*color:/s.test(html),
+        `${name} CSS must define distinct background, border-color, and color for .sku-chip.selected and .sku-chip.selected-ok`
+      );
+    }
     // Rule 3b: Dynamic .win-chip options (single-window picker) must obey the same zero-orphan + .selected highlight contract
     const orphanWinChips = [...markupOnly.matchAll(/<button[^>]*class="[^"]*\bwin-chip\b[^"]*"[^>]*>/gi)];
     assert.equal(orphanWinChips.length, 0, `${name} must NOT contain static orphan .win-chip buttons in HTML`);

@@ -3549,11 +3549,16 @@ mod tests {
         for rel in files {
             let content = std::fs::read_to_string(root.join(rel))
                 .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
-            for marker in ["reportViewerFault('", "recordClientFault('"] {
+            for (marker, quote) in [
+                ("reportViewerFault('", '\''),
+                ("reportViewerFault(\"", '"'),
+                ("recordClientFault('", '\''),
+                ("recordClientFault(\"", '"'),
+            ] {
                 let mut rest = content.as_str();
                 while let Some(idx) = rest.find(marker) {
                     let after = &rest[idx + marker.len()..];
-                    if let Some(end) = after.find('\'') {
+                    if let Some(end) = after.find(quote) {
                         emitted.insert(after[..end].to_string());
                         rest = &after[end + 1..];
                     } else {

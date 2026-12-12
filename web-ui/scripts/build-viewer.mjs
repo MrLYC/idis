@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import zlib from 'node:zlib';
 import ts from 'typescript';
+import { transformSync } from 'esbuild';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const viewerDir = path.join(root, 'viewer');
@@ -9,6 +11,7 @@ const srcDir = path.join(viewerDir, 'src');
 const templatePath = path.join(viewerDir, 'viewer.template.html');
 const cssPath = path.join(viewerDir, 'viewer.css');
 const targetPath = path.resolve(root, '..', 'src', 'web', 'viewer.html');
+const targetGzPath = `${targetPath}.gz`;
 
 const template = fs.readFileSync(templatePath, 'utf8');
 const css = fs.readFileSync(cssPath, 'utf8').trimEnd();
@@ -32,7 +35,7 @@ for (const file of moduleFiles) {
     compilerOptions: {
       target: ts.ScriptTarget.ES2020,
       module: ts.ModuleKind.None,
-      removeComments: false,
+      removeComments: true,
       newLine: ts.NewLineKind.LineFeed,
     },
   });
@@ -45,10 +48,18 @@ for (const file of moduleFiles) {
   jsChunks.push(transpiled.outputText.trimEnd());
 }
 
-const combinedJs = jsChunks.join('\n');
+// Minify whitespace & syntax while preserving top-level identifier names for inline HTML handlers.
+const minifiedJs = transformSync(jsChunks.join('\n'), {
+  loader: 'js',
+  target: 'es2020',
+  minifyWhitespace: true,
+  minifySyntax: true,
+  minifyIdentifiers: false,
+}).code.trimEnd();
+
 const html = template
   .replace('/*__VIEWER_CSS__*/', () => css)
-  .replace('/*__VIEWER_JS__*/', () => combinedJs);
+  .replace('/*__VIEWER_JS__*/', () => minifiedJs);
 
 // Zero-CDN & core invariant sanity gates before syncing into Rust embed path
 if (/<script[^>]+src=["']https?:/i.test(html) || /<link[^>]+href=["']https?:/i.test(html)) {
@@ -60,7 +71,9 @@ for (const reqId of ['screenVideo', 'mobileKbdDock', 'fsHudDragHandle', 'control
   }
 }
 
+const gz = zlib.gzipSync(Buffer.from(html, 'utf8'), { level: 9 });
 fs.writeFileSync(targetPath, html, 'utf8');
+fs.writeFileSync(targetGzPath, gz);
 console.log(
-  `Synced ${path.relative(process.cwd(), targetPath)} (${moduleFiles.length} modules, ${(Buffer.byteLength(html) / 1024).toFixed(1)} KiB)`
+  `Synced ${path.relative(process.cwd(), targetPath)} (${moduleFiles.length} modules, ${(Buffer.byteLength(html) / 1024).toFixed(1)} KiB, gzip ${(gz.length / 1024).toFixed(1)} KiB)`
 );

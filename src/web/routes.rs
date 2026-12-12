@@ -16,11 +16,65 @@ use anyhow::Result;
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tracing::{info, warn};
 
-const ADMIN_HTML: &str = include_str!("admin.html");
-const VIEWER_HTML: &str = include_str!("viewer.html");
+const ADMIN_HTML_GZ: &[u8] = include_bytes!("admin.html.gz");
+const VIEWER_HTML_GZ: &[u8] = include_bytes!("viewer.html.gz");
+
+fn gunzip_embedded(gz: &[u8]) -> Vec<u8> {
+    // Parse RFC 1952 gzip header (minimum 10 bytes + 8-byte trailer) and inflate payload via `miniz_oxide`.
+    if gz.len() < 18 || gz[0] != 0x1f || gz[1] != 0x8b || gz[2] != 8 {
+        return gz.to_vec();
+    }
+    let flg = gz[3];
+    let mut pos = 10usize;
+    if (flg & 0x04) != 0 && pos + 2 <= gz.len() {
+        let xlen = u16::from_le_bytes([gz[pos], gz[pos + 1]]) as usize;
+        pos = pos.saturating_add(2 + xlen);
+    }
+    if (flg & 0x08) != 0 {
+        while pos < gz.len() && gz[pos] != 0 {
+            pos += 1;
+        }
+        pos = pos.saturating_add(1);
+    }
+    if (flg & 0x10) != 0 {
+        while pos < gz.len() && gz[pos] != 0 {
+            pos += 1;
+        }
+        pos = pos.saturating_add(1);
+    }
+    if (flg & 0x02) != 0 {
+        pos = pos.saturating_add(2);
+    }
+    let end = gz.len().saturating_sub(8);
+    if pos >= end {
+        return Vec::new();
+    }
+    miniz_oxide::inflate::decompress_to_vec(&gz[pos..end]).unwrap_or_default()
+}
+
+fn admin_html_plain() -> &'static [u8] {
+    static CACHE: OnceLock<Vec<u8>> = OnceLock::new();
+    CACHE.get_or_init(|| gunzip_embedded(ADMIN_HTML_GZ))
+}
+
+fn viewer_html_plain() -> &'static [u8] {
+    static CACHE: OnceLock<Vec<u8>> = OnceLock::new();
+    CACHE.get_or_init(|| gunzip_embedded(VIEWER_HTML_GZ))
+}
+
+fn client_accepts_gzip(headers: &std::collections::HashMap<String, String>) -> bool {
+    headers
+        .get("accept-encoding")
+        .is_some_and(|v| {
+            v.split(',').any(|part| {
+                let enc = part.split(';').next().unwrap_or("").trim();
+                enc.eq_ignore_ascii_case("gzip")
+            })
+        })
+}
 
 #[derive(Deserialize)]
 struct LoginReq {
@@ -797,10 +851,18 @@ pub(super) fn handle_connection(
                 None
             };
             let connect_src = csp_connect_src_for_host(&req.headers);
+            let mut extra = extra;
+            extra.push("Vary: Accept-Encoding".to_string());
+            let body: &[u8] = if client_accepts_gzip(&req.headers) {
+                extra.push("Content-Encoding: gzip".to_string());
+                VIEWER_HTML_GZ
+            } else {
+                viewer_html_plain()
+            };
             send_viewer_html_response(
                 &mut stream,
                 &extra,
-                VIEWER_HTML.as_bytes(),
+                body,
                 popup_frame_ancestors.as_deref(),
                 &connect_src,
             )
@@ -821,7 +883,14 @@ pub(super) fn handle_connection(
         ("GET", "/") | ("GET", "/admin") => {
             let connect_src = csp_connect_src_for_host(&req.headers);
             let frame_src = csp_frame_src_for_host(&req.headers);
-            send_admin_html_response(&mut stream, ADMIN_HTML.as_bytes(), &connect_src, &frame_src)
+            let mut extra = vec!["Vary: Accept-Encoding".to_string()];
+            let body: &[u8] = if client_accepts_gzip(&req.headers) {
+                extra.push("Content-Encoding: gzip".to_string());
+                ADMIN_HTML_GZ
+            } else {
+                admin_html_plain()
+            };
+            send_admin_html_response(&mut stream, &extra, body, &connect_src, &frame_src)
         }
         ("GET", "/api/auth/status") => {
             let viewer_enabled = state.view_token.lock().unwrap().is_some() || is_preview;
@@ -2535,6 +2604,42 @@ fn handle_admin_settings(
             }),
         );
     }
+    // Pre-validate all fallible settings (`gestures`, `ffmpeg_path`, `screenshot_dir`) BEFORE
+    // mutating any runtime state so invalid payloads never leave partial settings applied.
+    if let Some(ref g) = payload.gestures {
+        let mut probe = g.clone();
+        if let Err(e) = probe.validate_and_normalize() {
+            return send_json(
+                stream,
+                "400 Bad Request",
+                &[],
+                &serde_json::json!({ "error": format!("{e:#}") }),
+            );
+        }
+    }
+    if let Some(ref raw_ffmpeg) = payload.ffmpeg_path {
+        if let Err(e) = crate::user_config::normalize_ffmpeg_path(raw_ffmpeg) {
+            return send_json(
+                stream,
+                "400 Bad Request",
+                &[],
+                &serde_json::json!({ "error": format!("{e:#}") }),
+            );
+        }
+    }
+    if let Some(ref raw_dir) = payload.screenshot_dir {
+        if let Err(e) = crate::user_config::normalize_screenshot_dir(raw_dir) {
+            return send_json(
+                stream,
+                "400 Bad Request",
+                &[],
+                &serde_json::json!({ "error": format!("{e:#}") }),
+            );
+        }
+    }
+
+    // Batch all YAML persistence writes inside this request into ONE single atomic fsync on drop.
+    let _save_batch = state.registry.begin_config_save_batch();
 
     if let Some(allow) = payload.allow_input {
         state.registry.set_input_allowed(allow);

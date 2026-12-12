@@ -233,7 +233,6 @@ function startStream() {
           return;
         }
         if (meta.type === 'p2p_welcome') {
-          myViewerId = meta.viewer_id;
           p2pHubEnabled = !!meta.enabled;
           return;
         }

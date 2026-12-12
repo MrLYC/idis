@@ -11,7 +11,6 @@ import { IpadScreenCard } from './cards/IpadScreenCard';
 import { LoginCard } from './cards/LoginCard';
 import { LogsCard } from './cards/LogsCard';
 import { MetricsDashboardCard } from './cards/MetricsDashboardCard';
-import { OpenDisplayCard } from './cards/OpenDisplayCard';
 import { PortsAndQrCard } from './cards/PortsAndQrCard';
 import { PresetsCard } from './cards/PresetsCard';
 import { TrustedDevicesCard } from './cards/TrustedDevicesCard';
@@ -48,7 +47,7 @@ function AdminAppInner() {
   const [authError, setAuthError] = useState<string>('');
   const [state, setState] = useState<AdminState | null>(null);
   const [activeTab, setActiveTab] = useState<WorkspaceTab>(parseInitialTab);
-  const [configCardOpen, setConfigCardOpen] = useState(false);
+  const [configCardOpen, setConfigCardOpen] = useState(true);
   const [diagRunTrigger, setDiagRunTrigger] = useState(0);
   const [syncGen, setSyncGen] = useState(0);
   const pollMsRef = useRef(2000);
@@ -459,7 +458,6 @@ function AdminAppInner() {
             <div role="tabpanel" id="panel-overview" hidden={activeTab !== 'overview'}>
               <PortsAndQrCard state={state} onRefresh={refreshAdmin} />
               <ActiveConnectionsCard state={state} onRefresh={refreshAdmin} />
-              <OpenDisplayCard state={state} onRefresh={refreshAdmin} />
             </div>
 
             {/* Tab 2: Screens & Sharing (Window Share + Virtual Displays + Auto Screenshot) */}
@@ -503,6 +501,7 @@ function AdminAppInner() {
               <TrustedDevicesCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
               <CliYamlLogsCards
                 state={state}
+                active={activeTab === 'system'}
                 configCardOpen={configCardOpen}
                 onConfigCardToggle={setConfigCardOpen}
                 onRefresh={async () => {

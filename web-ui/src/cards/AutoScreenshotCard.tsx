@@ -1,5 +1,6 @@
 import { useState } from 'preact/hooks';
 import { apiPost } from '../api';
+import { CollapsibleCard } from '../components/CollapsibleCard';
 import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
 import { useServerDraft } from '../hooks/useServerDraft';
@@ -168,10 +169,11 @@ export function AutoScreenshotCard({ state, syncGen = 0, onRefresh }: AutoScreen
   const locked = !!a.running;
 
   return (
-    <div class="card" id="autoScreenshotCard">
-      <h2>
-        <span>持续截屏</span>
-        <span class="row" style={{ gap: '6px' }}>
+    <CollapsibleCard
+      id="autoScreenshotCard"
+      title="持续截屏"
+      actions={
+        <>
           {a.running && a.waiting_for_change && (
             <span class="badge info">静止等待变化</span>
           )}
@@ -180,8 +182,9 @@ export function AutoScreenshotCard({ state, syncGen = 0, onRefresh }: AutoScreen
               ? `运行中 · 已保存 ${a.captured_count ?? a.saved_count ?? 0} 张`
               : (stopReasonText ? `已停止（${stopReasonText}）` : '未运行')}
           </span>
-        </span>
-      </h2>
+        </>
+      }
+    >
       {locked && (
         <div style={{ color: 'var(--warn)', fontSize: '12px', marginBottom: '10px' }}>
           任务运行中，参数已锁定；如需修改请先点击下方「停止持续截屏」。
@@ -400,6 +403,6 @@ export function AutoScreenshotCard({ state, syncGen = 0, onRefresh }: AutoScreen
         </div>
       </div>
       {msg.text && <div id="autoShotMsg" class={`msg ${msg.kind}`}>{msg.text}</div>}
-    </div>
+    </CollapsibleCard>
   );
 }

@@ -7,6 +7,7 @@ interface InlineRenameProps {
   inputAttr: string;
   slotClassName?: string;
   cellClassName?: string;
+  tooltip?: string;
   dataAttrs?: Record<string, string | number>;
   as?: 'strong' | 'span' | 'td';
   onSave: (newName: string) => Promise<boolean>;
@@ -23,6 +24,7 @@ export function InlineRename({
   inputAttr,
   slotClassName = '',
   cellClassName = '',
+  tooltip,
   dataAttrs = {},
   as = 'strong',
   onSave,
@@ -115,7 +117,7 @@ export function InlineRename({
   }
 
   const cls = `${slotClassName}${editable ? ' editable-name' : ''}`.trim();
-  const title = editable ? '双击或按 Enter 改名' : undefined;
+  const title = tooltip ?? (editable ? '双击或按 Enter 改名' : undefined);
   const kbdProps = editable
     ? {
         tabIndex: 0,

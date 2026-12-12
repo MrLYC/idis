@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { apiPost } from '../api';
+import { CollapsibleCard } from '../components/CollapsibleCard';
 import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
 import type { AdminState, LogEntry } from '../types';
@@ -115,17 +116,20 @@ export function LogsCard({ state, onRefresh }: LogsCardProps) {
   };
 
   return (
-    <div class="card" id="logsCard">
-      <h2>
-        <span class="row" style={{ gap: '8px' }}>
+    <CollapsibleCard
+      id="logsCard"
+      title={
+        <>
           <span>日志记录</span>
           <span id="logCountBadge" class="badge info">
             {filtered.length === normalized.length
               ? `${normalized.length}`
               : `${filtered.length} / ${normalized.length}`}
           </span>
-        </span>
-        <span class="row" style={{ gap: '6px' }}>
+        </>
+      }
+      actions={
+        <>
           <button
             type="button"
             id="btnToggleDebug"
@@ -146,6 +150,7 @@ export function LogsCard({ state, onRefresh }: LogsCardProps) {
               fontWeight: 400,
               cursor: 'pointer',
             }}
+            onClick={(e) => e.stopPropagation()}
           >
             <input
               type="checkbox"
@@ -172,8 +177,9 @@ export function LogsCard({ state, onRefresh }: LogsCardProps) {
           >
             复制日志
           </button>
-        </span>
-      </h2>
+        </>
+      }
+    >
 
       <div class="row" style={{ justifyContent: 'space-between', marginBottom: '10px', gap: '8px' }}>
         <SkuChips
@@ -216,6 +222,6 @@ export function LogsCard({ state, onRefresh }: LogsCardProps) {
           ))
         )}
       </div>
-    </div>
+    </CollapsibleCard>
   );
 }

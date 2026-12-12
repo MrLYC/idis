@@ -1,4 +1,5 @@
 import { apiPost } from '../api';
+import { CollapsibleCard } from '../components/CollapsibleCard';
 import { ConfirmButton } from '../components/ConfirmButton';
 import { PipToggleButton } from '../components/PipToggleButton';
 import { ScreenSelect } from '../components/ScreenSelect';
@@ -165,9 +166,9 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
   const maxWeb = s.max_web_viewers ?? 0;
 
   return (
-    <div class="card">
-      <h2>
-        <span class="row">
+    <CollapsibleCard
+      title={
+        <>
           <span>在线连接</span>
           <span id="extScreensBadge" class="badge info">
             iPad {activeExt}/{maxExt === 0 ? '不限' : maxExt}
@@ -178,8 +179,9 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
           <span id="p2pSummaryBadge" class={p2pCompact.cls} title={p2pCompact.detail}>
             {p2pCompact.text}
           </span>
-        </span>
-      </h2>
+        </>
+      }
+    >
 
       <div class="conn-section-hd" style={{ marginTop: '4px' }}>
         <span>iPad / 扩展屏设备</span>
@@ -456,6 +458,6 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
           </tbody>
         </table>
       </div>
-    </div>
+    </CollapsibleCard>
   );
 }

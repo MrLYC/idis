@@ -1,5 +1,6 @@
 import { useState } from 'preact/hooks';
 import { apiPost } from '../api';
+import { CollapsibleCard } from '../components/CollapsibleCard';
 import { ConfirmButton } from '../components/ConfirmButton';
 import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
@@ -222,16 +223,18 @@ export function EdgeGesturesCard({ state, syncGen = 0, onRefresh }: EdgeGestures
   const minSwipeSel = MIN_SWIPE_PRESETS.some((p) => p.value === draft.min_swipe_pct) ? draft.min_swipe_pct : -1;
 
   return (
-    <div class="card" id="gesturesCard">
-      <h2>
-        <span>iPad 边缘手势</span>
-        <span class="row">
+    <CollapsibleCard
+      id="gesturesCard"
+      title="iPad 边缘手势"
+      actions={
+        <>
           {dirty && <span class="badge warn" id="gestureDirtyBadge">待应用</span>}
           <span class={`badge ${serverGestures.enabled ? 'ok' : 'info'}`} id="gestureStatusBadge">
             {serverGestures.enabled ? '已开启' : '未开启'}
           </span>
-        </span>
-      </h2>
+        </>
+      }
+    >
       <div class="sku-form">
         <div class="sku-row">
           <div class="sku-label">开关</div>
@@ -516,6 +519,6 @@ export function EdgeGesturesCard({ state, syncGen = 0, onRefresh }: EdgeGestures
         </div>
       </div>
       {msg.text && <div id="gestureMsg" class={`msg ${msg.kind}`}>{msg.text}</div>}
-    </div>
+    </CollapsibleCard>
   );
 }

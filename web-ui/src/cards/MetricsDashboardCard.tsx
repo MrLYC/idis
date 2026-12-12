@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { CollapsibleCard } from '../components/CollapsibleCard';
 import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
 import type { AdminState } from '../types';
@@ -37,10 +38,10 @@ interface HistoryPoint {
 }
 
 const POLL_OPTIONS = [
-  { value: '2000', label: '2s 实时' },
-  { value: '5000', label: '5s 均衡' },
-  { value: '10000', label: '10s 省电' },
-  { value: '0', label: '暂停刷新' },
+  { value: '10000', label: '10 秒' },
+  { value: '30000', label: '30 秒' },
+  { value: '60000', label: '60 秒' },
+  { value: '0', label: '暂停' },
 ];
 
 const MAX_HISTORY_POINTS = 30;
@@ -143,7 +144,7 @@ function HistogramMiniBar({ stats, unit }: { stats: HistogramStats; unit: string
 
 export function MetricsDashboardCard({ state, active, onRefresh }: MetricsDashboardCardProps) {
   const showToast = useToast();
-  const [pollMs, setPollMs] = useState<string>('2000');
+  const [pollMs, setPollMs] = useState<string>('30000');
   const [snapshot, setSnapshot] = useState<ScrapeSnapshot | null>(null);
   const [rates, setRates] = useState<CounterRates | null>(null);
   const [history, setHistory] = useState<HistoryPoint[]>([]);
@@ -341,33 +342,6 @@ export function MetricsDashboardCard({ state, active, onRefresh }: MetricsDashbo
     const usbDiscDetached = getScalar(parsed, 'idis_usb_disconnects_total', { reason: 'detached' }) ?? 0;
     const usbErrorTotal = usbConnIoErr + usbDiscReadErr + usbDiscWriteErr + usbDiscPreauth;
 
-    const odEnabled = (getScalar(parsed, 'idis_opendisplay_enabled') ?? (state.opendisplay?.enabled ? 1 : 0)) >= 1;
-    const odDiscovered = getScalar(parsed, 'idis_opendisplay_discovered_devices') ?? 0;
-    const odWifiSessions = getScalar(parsed, 'idis_opendisplay_active_sessions', { transport: 'wifi' }) ?? 0;
-    const odUsbSessions = getScalar(parsed, 'idis_opendisplay_active_sessions', { transport: 'usb' }) ?? 0;
-    const odActiveTotal = odWifiSessions + odUsbSessions;
-    const odDialOk = getScalar(parsed, 'idis_opendisplay_dial_attempts_total', { outcome: 'ok' }) ?? 0;
-    const odDialRefused = getScalar(parsed, 'idis_opendisplay_dial_attempts_total', { outcome: 'refused' }) ?? 0;
-    const odDialTimeout = getScalar(parsed, 'idis_opendisplay_dial_attempts_total', { outcome: 'timeout' }) ?? 0;
-    const odDialIoErr = getScalar(parsed, 'idis_opendisplay_dial_attempts_total', { outcome: 'io_error' }) ?? 0;
-    const odDialFailures = odDialRefused + odDialTimeout + odDialIoErr;
-    const odFramesH264 = getScalar(parsed, 'idis_opendisplay_frames_sent_total', { codec: 'h264' }) ?? 0;
-    const odFramesHevc = getScalar(parsed, 'idis_opendisplay_frames_sent_total', { codec: 'hevc' }) ?? 0;
-    const odKeyframes = getScalar(parsed, 'idis_opendisplay_keyframes_sent_total') ?? 0;
-    const odHevcFallbacks = getScalar(parsed, 'idis_opendisplay_hevc_fallbacks_total') ?? 0;
-    const odUdpProbing = getScalar(parsed, 'idis_opendisplay_udp_cursor_packets_total', { state: 'probing' }) ?? 0;
-    const odUdpConfirmed = getScalar(parsed, 'idis_opendisplay_udp_cursor_packets_total', { state: 'confirmed' }) ?? 0;
-    const odUdpFallbacks = getScalar(parsed, 'idis_opendisplay_udp_cursor_fallbacks_total') ?? 0;
-    const odPencilEvents = getScalar(parsed, 'idis_opendisplay_pencil_events_total') ?? 0;
-    const odDiscSilence = getScalar(parsed, 'idis_opendisplay_disconnects_total', { reason: 'silence_timeout' }) ?? 0;
-    const odDiscProto = getScalar(parsed, 'idis_opendisplay_disconnects_total', { reason: 'protocol_error' }) ?? 0;
-    const odDiscIo = getScalar(parsed, 'idis_opendisplay_disconnects_total', { reason: 'io_error' }) ?? 0;
-    const odDiscClean =
-      (getScalar(parsed, 'idis_opendisplay_disconnects_total', { reason: 'closing' }) ?? 0) +
-      (getScalar(parsed, 'idis_opendisplay_disconnects_total', { reason: 'sleeping' }) ?? 0) +
-      (getScalar(parsed, 'idis_opendisplay_disconnects_total', { reason: 'user' }) ?? 0);
-    const odErrorTotal = odDialFailures + odDiscSilence + odDiscProto + odDiscIo;
-
     return {
       uptime,
       rssBytes,
@@ -422,31 +396,8 @@ export function MetricsDashboardCard({ state, active, onRefresh }: MetricsDashbo
       usbDiscPreauth,
       usbDiscDetached,
       usbErrorTotal,
-      odEnabled,
-      odDiscovered,
-      odWifiSessions,
-      odUsbSessions,
-      odActiveTotal,
-      odDialOk,
-      odDialRefused,
-      odDialTimeout,
-      odDialIoErr,
-      odDialFailures,
-      odFramesH264,
-      odFramesHevc,
-      odKeyframes,
-      odHevcFallbacks,
-      odUdpProbing,
-      odUdpConfirmed,
-      odUdpFallbacks,
-      odPencilEvents,
-      odDiscSilence,
-      odDiscProto,
-      odDiscIo,
-      odDiscClean,
-      odErrorTotal,
     };
-  }, [parsed, state.host.uptime_secs, state.host.usb, state.opendisplay?.enabled]);
+  }, [parsed, state.host.uptime_secs, state.host.usb]);
 
   const rssSeries = useMemo(
     () => history.map((p) => p.rssMb).filter((v): v is number => v !== null),
@@ -461,23 +412,26 @@ export function MetricsDashboardCard({ state, active, onRefresh }: MetricsDashbo
   const paused = pollMs === '0';
 
   return (
-    <div class="card" id="metricsDashboardCard">
-      <h2>
-        <span class="row" style={{ gap: '8px' }}>
-          <span>系统概览与实时仪表盘</span>
+    <CollapsibleCard
+      id="metricsDashboardCard"
+      title={
+        <>
+          <span>系统概览</span>
           <span
             id="metricsLiveBadge"
             class={`badge ${errMsg ? 'err' : paused ? 'warn' : snapshot ? 'ok' : 'info'}`}
           >
-            {errMsg ? '采集失败' : paused ? '已暂停' : snapshot ? `实时 · ${updatedLabel}` : '采样中'}
+            {errMsg ? '采集失败' : paused ? '已暂停' : snapshot ? `已更新 · ${updatedLabel}` : '采样中'}
           </span>
           {snapshot && (
             <span style={{ color: 'var(--muted)', fontSize: '12px', fontWeight: 400 }}>
               {snapshot.parsed.familyCount} 组指标 / {snapshot.parsed.sampleCount} 序列
             </span>
           )}
-        </span>
-        <span class="row" style={{ gap: '6px' }}>
+        </>
+      }
+      actions={
+        <>
           <SkuChips
             id="metricsPollChips"
             options={POLL_OPTIONS}
@@ -494,8 +448,9 @@ export function MetricsDashboardCard({ state, active, onRefresh }: MetricsDashbo
           >
             {loading ? '采样中…' : '立即刷新'}
           </button>
-        </span>
-      </h2>
+        </>
+      }
+    >
 
       {/* Integrated Host Identity, Version Upgrade & Daemon Service Controls */}
       <SystemLifecyclePanel state={state} onRefresh={onRefresh} />
@@ -542,24 +497,6 @@ export function MetricsDashboardCard({ state, active, onRefresh }: MetricsDashbo
                 : !kpis.usbUsbmuxdUp
                   ? 'usbmuxd 离线'
                   : `在线 (${fmtInt(kpis.usbAttached)} 设备)`}
-            </span>
-            <span
-              id="metricsOpenDisplayStatusBadge"
-              class={`badge ${
-                !kpis.odEnabled
-                  ? ''
-                  : kpis.odErrorTotal > 0
-                    ? 'warn'
-                    : kpis.odActiveTotal > 0
-                      ? 'ok'
-                      : 'info'
-              }`}
-            >
-              OpenDisplay：{!kpis.odEnabled
-                ? '未启用'
-                : kpis.odActiveTotal > 0
-                  ? `活跃 ${fmtInt(kpis.odActiveTotal)}`
-                  : `发现 ${fmtInt(kpis.odDiscovered)}`}
             </span>
             <span class="badge info">已运行 {fmtUptime(kpis.uptime)}</span>
           </div>
@@ -798,54 +735,6 @@ export function MetricsDashboardCard({ state, active, onRefresh }: MetricsDashbo
             </div>
           </div>
 
-          {/* OpenDisplay (pv 3) Transport, Codec & UDP Cursor Telemetry */}
-          <div class="sub-panel" id="metricsOpenDisplayPanel" style={{ marginTop: '12px' }}>
-            <div class="metrics-section-head">
-              <strong>OpenDisplay (pv 3) 协议、编解码与 UDP 光标监控</strong>
-              <span
-                class={`badge ${
-                  !kpis.odEnabled
-                    ? ''
-                    : kpis.odErrorTotal > 0
-                      ? 'warn'
-                      : kpis.odActiveTotal > 0
-                        ? 'ok'
-                        : 'info'
-                }`}
-              >
-                {!kpis.odEnabled
-                  ? '兼容模式未启用'
-                  : `活跃 ${fmtInt(kpis.odActiveTotal)}（Wi-Fi ${fmtInt(kpis.odWifiSessions)} / USB ${fmtInt(kpis.odUsbSessions)}）· 发现 ${fmtInt(kpis.odDiscovered)}`}
-              </span>
-            </div>
-            <div class="metrics-fault-list" style={{ marginTop: '8px' }}>
-              <div class="metrics-fault-row">
-                <span>主动拨号统计（成功 / 拒连 / 超时 / IO 错）</span>
-                <strong style={{ color: kpis.odDialFailures > 0 ? 'var(--warn)' : undefined }}>
-                  {fmtInt(kpis.odDialOk)} / {fmtInt(kpis.odDialRefused)} / {fmtInt(kpis.odDialTimeout)} / {fmtInt(kpis.odDialIoErr)}
-                </strong>
-              </div>
-              <div class="metrics-fault-row">
-                <span>推流编码统计（H.264 / HEVC / 关键帧 / HEVC 回退）</span>
-                <strong>
-                  {fmtInt(kpis.odFramesH264)} / {fmtInt(kpis.odFramesHevc)} / {fmtInt(kpis.odKeyframes)} / {fmtInt(kpis.odHevcFallbacks)}
-                </strong>
-              </div>
-              <div class="metrics-fault-row">
-                <span>UDP 9001 光标旁路（已确认包 / 探测包 / 回退 TCP）· Pencil 事件</span>
-                <strong style={{ color: kpis.odUdpFallbacks > 0 ? 'var(--warn)' : undefined }}>
-                  {fmtInt(kpis.odUdpConfirmed)} / {fmtInt(kpis.odUdpProbing)} / {fmtInt(kpis.odUdpFallbacks)} · {fmtInt(kpis.odPencilEvents)}
-                </strong>
-              </div>
-              <div class="metrics-fault-row">
-                <span>会话断开分布（正常 / 静默超时 / 协议错 / IO 错）</span>
-                <strong style={{ color: kpis.odDiscSilence + kpis.odDiscProto + kpis.odDiscIo > 0 ? 'var(--warn)' : undefined }}>
-                  {fmtInt(kpis.odDiscClean)} / {fmtInt(kpis.odDiscSilence)} / {fmtInt(kpis.odDiscProto)} / {fmtInt(kpis.odDiscIo)}
-                </strong>
-              </div>
-            </div>
-          </div>
-
           {/* Collapsible Raw Prometheus Text */}
           <details class="adv-section" id="rawMetricsDrawer" style={{ marginTop: '12px' }}>
             <summary>
@@ -866,6 +755,6 @@ export function MetricsDashboardCard({ state, active, onRefresh }: MetricsDashbo
           </details>
         </>
       )}
-    </div>
+    </CollapsibleCard>
   );
 }

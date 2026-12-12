@@ -2358,8 +2358,9 @@ fn run_codesign_setup(args: DaemonCodesignSetupArgs) -> Result<()> {
         );
     }
     if let Some(ref hint) = res.trust_hint {
-        println!("\n[需要一次性信任本地代码签名证书]");
-        println!("  当前环境未能自动弹出信任确认框（如 SSH 会话），请执行以下命令一次性信任：");
+        println!("\n[关键步骤：写入 macOS 系统信任域（必需）]");
+        println!("  macOS 录屏与辅助功能权限由系统级 tccd (root) 校验，仅写入用户钥匙串无法免重授权。");
+        println!("  请执行以下命令将本地证书写入 System.keychain（或重新运行 `idis daemon codesign-setup --sudo-trust`）：");
         println!("  {hint}");
     }
 
@@ -2372,11 +2373,13 @@ fn run_codesign_setup(args: DaemonCodesignSetupArgs) -> Result<()> {
     }
 
     println!("\n[最后一步（仅需操作这一次）]");
-    println!("  请打开「系统设置 → 隐私与安全性」：");
+    println!("  若此前已给旧版/未信任签名的 idis 授过权，建议先清理旧 TCC 记录避免残留旧哈希：");
+    println!("  tccutil reset ScreenCapture {} && tccutil reset Accessibility {}", crate::macos_codesign::MACOS_BUNDLE_ID, crate::macos_codesign::MACOS_BUNDLE_ID);
+    println!("  然后打开「系统设置 → 隐私与安全性」：");
     println!("  1) 在「屏幕录制」中勾选 `idis`（或点击 `+` 选择 {}）", res.bundle_dir.display());
     println!("  2) 在「辅助功能」中勾选 `idis`（如需网页/iPad 控屏）");
     println!("  此后无论是通过网页管理端一键升级，还是运行 `idis update --migrate --reload-daemon`，");
-    println!("  都会自动复用同一签名身份与 Bundle ID，不再要求重新授权。");
+    println!("  都会自动复用同一系统信任证书与 Bundle ID，不再要求重新授权。");
     Ok(())
 }
 
@@ -2415,7 +2418,13 @@ fn run_codesign_status() -> Result<()> {
         println!("  签名锚点  : {dr}");
     }
     if !st.tcc_stable {
-        println!("\n提示: 运行 `idis daemon codesign-setup` 即可一键开启升级免重授权。");
+        if st.configured {
+            println!(
+                "\n提示: 请运行 `idis daemon codesign-setup --sudo-trust` 将证书写入系统信任域并迁移服务。"
+            );
+        } else {
+            println!("\n提示: 运行 `idis daemon codesign-setup --sudo-trust` 即可一键开启升级免重授权。");
+        }
     }
     Ok(())
 }

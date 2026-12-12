@@ -1,5 +1,6 @@
 import { useState } from 'preact/hooks';
 import { apiPost } from '../api';
+import { CollapsibleCard } from '../components/CollapsibleCard';
 import { ConfirmButton } from '../components/ConfirmButton';
 import { InlineRename } from '../components/InlineRename';
 import { useToast } from '../components/Toast';
@@ -76,13 +77,14 @@ export function PresetsCard({ state, onRefresh }: PresetsCardProps) {
   };
 
   return (
-    <div class="card">
-      <h2>
-        <span>配置预设</span>
+    <CollapsibleCard
+      title="配置预设"
+      actions={
         <span id="activePresetBadge" class={`badge ${state.active_preset ? 'ok' : 'info'}`}>
           {state.active_preset || '未选择'}
         </span>
-      </h2>
+      }
+    >
       <div id="presetsGrid" class="grid" style={{ marginBottom: '12px' }}>
         {merged.map((p) => {
           const isActive = state.active_preset === p.name;
@@ -174,6 +176,6 @@ export function PresetsCard({ state, onRefresh }: PresetsCardProps) {
           另存当前配置为预设
         </button>
       </div>
-    </div>
+    </CollapsibleCard>
   );
 }

@@ -1,5 +1,6 @@
 import { useState } from 'preact/hooks';
 import { apiPost } from '../api';
+import { CollapsibleCard } from '../components/CollapsibleCard';
 import { ConfirmButton } from '../components/ConfirmButton';
 import { InlineRename } from '../components/InlineRename';
 import { PipToggleButton } from '../components/PipToggleButton';
@@ -155,9 +156,10 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
   };
 
   return (
-    <div class="card" id="virtualDisplayCard">
-      <h2>
-        <span class="row">
+    <CollapsibleCard
+      id="virtualDisplayCard"
+      title={
+        <>
           <span>独立虚拟屏</span>
           <span id="vdCountBadge" class={`badge ${activeCount > 0 ? 'ok' : 'info'}`}>
             {vds.length === 0
@@ -166,8 +168,9 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
                 ? `${vds.length} 块`
                 : `${activeCount}/${vds.length} 已激活`}
           </span>
-        </span>
-      </h2>
+        </>
+      }
+    >
 
       <div style={{ borderTop: '1px solid var(--border)', paddingTop: '10px' }}>
         <div class="row" style={{ marginBottom: '8px' }}>
@@ -348,6 +351,6 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
         )}
         {msg.text && <div id="vdActionMsg" class={`msg ${msg.kind}`}>{msg.text}</div>}
       </div>
-    </div>
+    </CollapsibleCard>
   );
 }

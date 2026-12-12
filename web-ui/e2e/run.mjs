@@ -97,7 +97,9 @@ async function main() {
       allTabText += '\n' + (await page.locator('body').innerText());
     }
     assert.ok(allTabText.includes('系统状态'), 'must include 系统状态 tab');
-    assert.ok(allTabText.includes('系统概览与实时仪表盘'), 'status tab must render 系统概览与实时仪表盘');
+    assert.ok(allTabText.includes('系统概览'), 'status tab must render 系统概览');
+    assert.ok(!allTabText.includes('系统概览与实时仪表盘'), 'status tab must use concise 系统概览 title');
+    assert.ok(!allTabText.includes('GitHub Releases RSS'), 'release notes must not emphasize GitHub Releases RSS');
     assert.ok(allTabText.includes('网页副屏'), 'must use 网页副屏 copy');
     assert.ok(allTabText.includes('全局配置'), 'must use 全局配置 copy');
     assert.ok(allTabText.includes('持续截屏'), 'must use 持续截屏 copy');
@@ -273,13 +275,16 @@ async function main() {
     console.log('PASS [E2E 4/11]: Single-window share highlight, privacy on close, 2-step push & preview sync');
 
     // =========================================================================
-    // [5] Global Config & System tab: Trusted devices rename + anti-clobber & shrink confirm
+    // [5] Global Config & System tab: All cards default open + Trusted devices table & rename
     // =========================================================================
     await switchTab(page, 'system');
     const trustedDetails = page.locator('details:has(#trustedBody)');
-    if (!(await trustedDetails.evaluate((el) => el.open))) {
-      await trustedDetails.locator('summary').click();
-    }
+    assert.equal(await trustedDetails.evaluate((el) => el.open), true, 'TrustedDevicesCard must be expanded by default');
+    assert.equal(await page.locator('#configCard').evaluate((el) => el.open), true, 'Config YAML card must be expanded by default');
+    const trustedHeaders = await page.locator('.trusted-table thead th').allInnerTexts();
+    assert.ok(!trustedHeaders.includes('设备指纹'), 'Trusted devices table must omit 设备指纹 column');
+    const firstNameTitle = await page.locator('#trustedBody tr[data-trusted-fp="fp:11223344556677889900aabb"] .trusted-name-cell').getAttribute('title');
+    assert.ok(firstNameTitle && firstNameTitle.includes('fp:11223344556677889900aabb'), 'Trusted device name cell must expose fingerprint on hover');
     await page.locator('#trustedBody tr[data-trusted-fp="fp:11223344556677889900aabb"] .trusted-name-cell').dblclick();
     const trInput = page.locator('#trustedBody [data-trusted-rename-input="1"]');
     await trInput.waitFor({ state: 'visible' });
@@ -520,13 +525,6 @@ async function main() {
       );
       const usbBadgeText = await page.locator('#metricsUsbStatusBadge').innerText();
       assert.ok(usbBadgeText.includes('USB：在线'), `USB status badge mismatch: ${usbBadgeText}`);
-      const odPanelText = await page.locator('#metricsOpenDisplayPanel').innerText();
-      assert.ok(
-        odPanelText.includes('活跃 1') && /120\s*\/\s*1,?280\s*\/\s*12\s*\/\s*0/.test(odPanelText) && odPanelText.includes('42'),
-        `metrics OpenDisplay panel must render active sessions, HEVC/H264 frames, UDP cursor & Pencil counts, got:\n${odPanelText}`
-      );
-      const odBadgeText = await page.locator('#metricsOpenDisplayStatusBadge').innerText();
-      assert.ok(odBadgeText.includes('OpenDisplay：活跃 1'), `OpenDisplay status badge mismatch: ${odBadgeText}`);
       // Wait briefly and refresh metrics to verify real-time delta FPS calculation
       await page.waitForTimeout(300);
       await page.locator('#btnRefreshMetrics').click();
@@ -1005,6 +1003,11 @@ async function main() {
     //     daemon restart, diagnostic JSON export inside DiagnosticsCard & debug toggle inside LogsCard
     await switchTab(page, 'status');
     await page.locator('#metricsDashboardCard #systemLifecycleBox').waitFor({ state: 'visible', timeout: 3000 });
+    assert.equal(
+      await page.locator('#metricsPollChips .sku-chip.selected').innerText(),
+      '30 秒',
+      'Metrics refresh interval must default to 30 秒',
+    );
     await page.locator('#diagnosticsCard #btnDownloadDebugBundle').waitFor({ state: 'visible', timeout: 3000 });
     await page.locator('#logsCard #btnToggleDebug').waitFor({ state: 'visible', timeout: 3000 });
     srv.requests.length = 0;

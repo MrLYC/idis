@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { api, apiPost } from '../api';
+import { CollapsibleCard } from '../components/CollapsibleCard';
 import { ConfirmButton } from '../components/ConfirmButton';
 import { useToast } from '../components/Toast';
 import type { AdminState } from '../types';
@@ -8,6 +9,7 @@ import { copyText } from '../utils/format';
 
 interface CliYamlLogsCardsProps {
   state: AdminState;
+  active?: boolean;
   configCardOpen: boolean;
   onConfigCardToggle: (open: boolean) => void;
   onRefresh: () => Promise<void>;
@@ -15,6 +17,7 @@ interface CliYamlLogsCardsProps {
 
 export function CliYamlLogsCards({
   state,
+  active = true,
   configCardOpen,
   onConfigCardToggle,
   onRefresh,
@@ -69,10 +72,10 @@ export function CliYamlLogsCards({
   };
 
   useEffect(() => {
-    if (configCardOpen && !yamlLoaded) {
+    if (active && configCardOpen && !yamlLoaded) {
       void loadConfigYaml(false);
     }
-  }, [configCardOpen, yamlLoaded]);
+  }, [active, configCardOpen, yamlLoaded]);
 
   const saveConfigYaml = async () => {
     const r = await apiPost<{ yaml?: string }>('/api/admin/config', { yaml: yamlText });
@@ -148,9 +151,9 @@ export function CliYamlLogsCards({
 
   return (
     <>
-      <details class="card">
-        <summary>
-          <span class="summary-title">当前动态配置启动命令</span>
+      <CollapsibleCard
+        title="当前动态配置启动命令"
+        actions={
           <span class="row" style={{ gap: '8px', fontSize: '12px', fontWeight: 400 }}>
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: '4px', color: 'var(--muted)' }} onClick={(e) => e.stopPropagation()}>
               <input type="checkbox" checked={includeToken} onChange={(e) => setIncludeToken((e.currentTarget as HTMLInputElement).checked)} />
@@ -176,33 +179,34 @@ export function CliYamlLogsCards({
               复制启动命令
             </button>
           </span>
-        </summary>
+        }
+      >
         <pre class="log-box" id="cliCmdBox" style={{ margin: 0 }}>{cliCmd}</pre>
         <div id="cliCmdHint" style={{ color: 'var(--muted)', fontSize: '12px', marginTop: '6px' }}>
           根据当前页面已生效的动态配置实时生成（已省略默认值，可勾选「展开默认值」查看完整参数）。
           {state.cli_config?.has_explicit_admin_token && ' 注：当前使用了自定义 --web-admin-token，出于安全未自动输出明文。'}
         </div>
-      </details>
+      </CollapsibleCard>
 
-      <details
-        class="card"
+      <CollapsibleCard
         id="configCard"
         open={configCardOpen}
-        onToggle={(e) => {
-          const isOpen = (e.currentTarget as HTMLDetailsElement).open;
+        onToggle={(isOpen) => {
           onConfigCardToggle(isOpen);
           if (isOpen && !yamlLoaded) void loadConfigYaml(false);
         }}
-      >
-        <summary>
-          <span class="summary-title">
-            配置文件{' '}
+        title={
+          <>
+            <span>配置文件</span>
             {yamlDirty && <span class="badge warn">未保存</span>}
-          </span>
+          </>
+        }
+        actions={
           <span style={{ color: 'var(--muted)', fontSize: '12px', fontWeight: 400 }}>
             {state.host.config_path || '~/.config/idis.yaml'}
           </span>
-        </summary>
+        }
+      >
         <div class="row" style={{ justifyContent: 'space-between', marginBottom: '8px' }}>
           <span class="row">
             <button type="button" class={`primary${yamlDirty ? ' pulse' : ''}`} onClick={() => void saveConfigYaml()}>
@@ -275,7 +279,7 @@ export function CliYamlLogsCards({
           }}
         />
         {yamlMsg.text && <div id="configYamlMsg" class={`msg ${yamlMsg.kind}`}>{yamlMsg.text}</div>}
-      </details>
+      </CollapsibleCard>
     </>
   );
 }

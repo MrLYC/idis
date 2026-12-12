@@ -1,5 +1,6 @@
 import { useState } from 'preact/hooks';
 import { apiPost } from '../api';
+import { CollapsibleCard } from '../components/CollapsibleCard';
 import { ConfirmButton } from '../components/ConfirmButton';
 import { PipToggleButton } from '../components/PipToggleButton';
 import { ScreenSelect } from '../components/ScreenSelect';
@@ -221,10 +222,10 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
   });
 
   return (
-    <div class="card">
-      <div class="row" style={{ justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
-        <h2 style={{ margin: 0 }}>网页副屏</h2>
-        <span class="row">
+    <CollapsibleCard
+      title="网页副屏"
+      actions={
+        <>
           {dirty && <span class="badge warn" id="webDirtyBadge">待应用</span>}
           <span class="badge info" id="webScreenModeBadge">{modeBadgeLabel}</span>
           <span style={{ color: 'var(--muted)', fontSize: '12px' }}>快速预览：</span>
@@ -258,8 +259,9 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
           >
             预览窗
           </button>
-        </span>
-      </div>
+        </>
+      }
+    >
       <div class="sku-form">
         <div class="sku-row">
           <div class="sku-label">屏幕来源</div>
@@ -540,6 +542,6 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
         </div>
       </div>
       {msg.text && <div id="webScreenModeMsg" class={`msg ${msg.kind}`}>{msg.text}</div>}
-    </div>
+    </CollapsibleCard>
   );
 }

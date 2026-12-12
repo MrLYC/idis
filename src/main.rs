@@ -224,10 +224,9 @@ fn main() -> Result<()> {
         );
     }
 
-    let enable_opendisplay = config.opendisplay || config.opendisplay_target.is_some();
-    if !enable_wifi && config.no_usb && !enable_web && !enable_opendisplay {
+    if !enable_wifi && config.no_usb && !enable_web {
         anyhow::bail!(
-            "No transport enabled: Wi-Fi, Web, and OpenDisplay are disabled by default and --no-usb was passed. Pass --wifi, --web, --opendisplay, or omit --no-usb for USB."
+            "No transport enabled: Wi-Fi and Web are disabled by default and --no-usb was passed. Pass --wifi, --web, or omit --no-usb for USB."
         );
     }
 
@@ -417,7 +416,7 @@ fn main() -> Result<()> {
         info!("Wi-Fi listener disabled by default (USB-only mode; pass --wifi or toggle in Web Admin to enable LAN Wi-Fi)");
     }
 
-    if web_handle.is_none() && !wifi_ctrl.is_running() && config.no_usb && !enable_opendisplay {
+    if web_handle.is_none() && !wifi_ctrl.is_running() && config.no_usb {
         anyhow::bail!("All requested transports failed to start; exiting.");
     }
 
@@ -504,29 +503,6 @@ fn main() -> Result<()> {
     } else {
         None
     };
-
-    let standalone_opendisplay = if web_handle.is_none() && enable_opendisplay {
-        Some(idis::transport::opendisplay::OpenDisplayManager::new(
-            registry.clone(),
-            config.usbmuxd_addr.clone(),
-            true,
-            !config.opendisplay_h264_only,
-            !config.no_opendisplay_udp_cursor,
-        ))
-    } else {
-        None
-    };
-    if let Some(ref target) = config.opendisplay_target {
-        let od_mgr = web_handle
-            .as_ref()
-            .map(|h| h.opendisplay())
-            .or_else(|| standalone_opendisplay.clone());
-        if let Some(mgr) = od_mgr {
-            if let Err(e) = mgr.connect_tcp(target) {
-                warn!("Initial OpenDisplay target dial ({target}) failed: {e:#}");
-            }
-        }
-    }
 
     info!(
         "idis running on {} (mode={:?}, wifi={}, usb={}, web={}, web_independent_screen={}, input={}, fps={}, bitrate={}Mbps, hidpi={}x, integer_scale={}, cursor={}, proxy={}, max_extended_screens={}, max_web_viewers={}, idle_exit_secs={}, trusted_store={}). Press Ctrl-C to quit.",
@@ -769,10 +745,6 @@ fn main() -> Result<()> {
     wifi_ctrl.stop();
     if let Some(mut h) = usb_handle.take() {
         h.stop();
-    }
-    if let Some(ref od) = standalone_opendisplay {
-        od.stop_discovery();
-        od.disconnect_all();
     }
     registry.close_all();
     debug_trace::record("lifecycle", "shutdown", serde_json::json!({}));

@@ -199,19 +199,6 @@ pub(super) struct ToggleVirtualDisplayReq {
 }
 
 #[derive(Deserialize)]
-struct OpenDisplayConnectReq {
-    target: Option<String>,
-    usb_device_id: Option<i64>,
-}
-
-#[derive(Deserialize)]
-struct OpenDisplayDisconnectReq {
-    id: Option<u64>,
-    #[serde(default)]
-    all: bool,
-}
-
-#[derive(Deserialize)]
 pub(super) struct RemoveVirtualDisplayReq {
     id: u64,
 }
@@ -295,9 +282,6 @@ pub(super) struct UpdateSettingsReq {
     tls_allow_http: Option<bool>,
     revoke_all_admin_sessions: Option<bool>,
     wifi_enabled: Option<bool>,
-    opendisplay_enabled: Option<bool>,
-    opendisplay_prefer_hevc: Option<bool>,
-    opendisplay_udp_cursor: Option<bool>,
     p2p_relay_enabled: Option<bool>,
     low_power: Option<bool>,
     main_loop_ms: Option<u64>,
@@ -414,9 +398,7 @@ fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
         | ("GET", "/api/admin/system/status")
         | ("POST", "/api/admin/system/check-update")
         | ("POST", "/api/admin/system/update")
-        | ("POST", "/api/admin/daemon/restart")
-        | ("POST", "/api/admin/opendisplay/connect")
-        | ("POST", "/api/admin/opendisplay/disconnect") => Some(ADMIN_AUTH),
+        | ("POST", "/api/admin/daemon/restart") => Some(ADMIN_AUTH),
         _ => None,
     }
 }
@@ -2170,72 +2152,6 @@ pub(super) fn handle_connection(
         }
         ("POST", "/api/admin/daemon/restart") => {
             handle_admin_daemon_restart(&mut stream, peer, &state, &req.body)
-        }
-        ("POST", "/api/admin/opendisplay/connect") => {
-            let Ok(payload) = serde_json::from_slice::<OpenDisplayConnectReq>(&req.body) else {
-                return send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "invalid json" }),
-                );
-            };
-            let res = if let Some(dev_id) = payload.usb_device_id {
-                state.opendisplay.connect_usb(dev_id)
-            } else if let Some(ref target) = payload.target {
-                state.opendisplay.connect_tcp(target)
-            } else {
-                Err(anyhow::anyhow!("请提供 target (IP:9000) 或 usb_device_id"))
-            };
-            match res {
-                Ok(id) => send_json(
-                    &mut stream,
-                    "200 OK",
-                    &[],
-                    &serde_json::json!({
-                        "ok": true,
-                        "id": id,
-                        "opendisplay": state.opendisplay.snapshot(),
-                    }),
-                ),
-                Err(e) => send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": format!("{e:#}") }),
-                ),
-            }
-        }
-        ("POST", "/api/admin/opendisplay/disconnect") => {
-            let Ok(payload) = serde_json::from_slice::<OpenDisplayDisconnectReq>(&req.body) else {
-                return send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "invalid json" }),
-                );
-            };
-            if payload.all {
-                state.opendisplay.disconnect_all();
-            } else if let Some(id) = payload.id {
-                let _ = state.opendisplay.disconnect(id);
-            } else {
-                return send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "请提供会话 id 或 all: true" }),
-                );
-            }
-            send_json(
-                &mut stream,
-                "200 OK",
-                &[],
-                &serde_json::json!({
-                    "ok": true,
-                    "opendisplay": state.opendisplay.snapshot(),
-                }),
-            )
         }
         _ => send_json(
             &mut stream,

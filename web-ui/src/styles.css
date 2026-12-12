@@ -39,10 +39,18 @@ main { max-width: 1180px; margin: 18px auto; padding: 0 16px 48px; }
 details.card > summary {
   list-style: none; cursor: pointer; display: flex; align-items: center;
   justify-content: space-between; flex-wrap: wrap; gap: 8px; font-size: 15px; font-weight: 700;
+  user-select: none;
 }
 details.card > summary::-webkit-details-marker { display: none; }
+details.card > summary .summary-title {
+  display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0;
+}
 details.card > summary .summary-title::before {
-  content: '▸'; display: inline-block; width: 16px; color: var(--muted); transition: transform .15s;
+  content: '▸'; display: inline-block; width: 14px; color: var(--muted); transition: transform .15s;
+  flex-shrink: 0;
+}
+details.card > summary .summary-actions {
+  display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; font-weight: 400;
 }
 details.card[open] > summary .summary-title::before { transform: rotate(90deg); }
 details.card[open] > summary { margin-bottom: 12px; }
@@ -101,8 +109,14 @@ button.pip-on { background: rgba(47,129,247,.16); border-color: var(--accent); c
 button.pip-ready { box-shadow: 0 0 0 2px rgba(47,129,247,.45); }
 button:disabled { opacity: 0.5; cursor: not-allowed; }
 table { width: 100%; border-collapse: collapse; font-size: 13px; }
-th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); font-variant-numeric: tabular-nums; vertical-align: middle; }
 th { color: var(--muted); font-weight: 500; white-space: nowrap; }
+.trusted-table { min-width: 640px; }
+.trusted-table td.col-nowrap { white-space: nowrap; }
+.trusted-table .trusted-name-cell { max-width: 220px; }
+.trusted-table .trusted-name-trigger { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+.trusted-table .trusted-actions { display: inline-flex; align-items: center; gap: 6px; flex-wrap: nowrap; white-space: nowrap; }
+.trusted-table .trusted-actions button { padding: 4px 8px; font-size: 12px; white-space: nowrap; }
 .badge {
   display: inline-block; padding: 2px 7px; border-radius: 12px; font-size: 11px; font-weight: 600;
 }

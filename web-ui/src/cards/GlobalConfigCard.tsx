@@ -1,5 +1,6 @@
 import { useState } from 'preact/hooks';
 import { apiPost } from '../api';
+import { CollapsibleCard } from '../components/CollapsibleCard';
 import { ConfirmButton } from '../components/ConfirmButton';
 import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
@@ -280,18 +281,22 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
   const effectiveShotBase = draft.shotDir.trim() || s.default_screenshot_dir || '~/Pictures/idis';
 
   return (
-    <div class="card" id="globalConfigCard">
-      <h2>
-        <span class="row">
+    <CollapsibleCard
+      id="globalConfigCard"
+      title={
+        <>
           <span>全局配置</span>
           {dirty && <span class="badge warn" id="globalDirtyBadge">待保存</span>}
-        </span>
-        {s.host_screen_locked && (
+        </>
+      }
+      actions={
+        s.host_screen_locked ? (
           <span id="hostLockBadge" class={`badge ${s.host_lock_enforced ? 'err' : 'warn'}`}>
             {s.host_lock_enforced ? '主机已锁屏 · 策略已生效' : '主机已锁屏（延迟计时中）'}
           </span>
-        )}
-      </h2>
+        ) : undefined
+      }
+    >
 
       <div class="grid">
         {/* Column 1: Paths, limits & session */}
@@ -759,6 +764,6 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
           </button>
         </span>
       </div>
-    </div>
+    </CollapsibleCard>
   );
 }

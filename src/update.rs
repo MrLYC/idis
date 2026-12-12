@@ -588,7 +588,7 @@ fn fetch_releases_from_atom() -> Result<Vec<ReleaseNoteEntry>> {
     let xml = http_get_text(GITHUB_RELEASES_ATOM_URL)?;
     let entries = parse_github_releases_atom(&xml);
     if entries.is_empty() {
-        anyhow::bail!("GitHub Releases RSS 订阅未解析到有效版本条目");
+        anyhow::bail!("版本检查未解析到有效版本条目");
     }
     Ok(entries)
 }
@@ -1168,7 +1168,7 @@ fn perform_self_update_structured_with_options<F: FnMut(&str)>(
                     .trim_start_matches(['v', 'V'])
                     .to_string(),
                 None => {
-                    on_stage("正在通过 GitHub Releases RSS 获取最新版本号...");
+                    on_stage("正在获取最新版本号...");
                     let chk = check_latest_release_info()?;
                     chk.latest_version
                 }
@@ -1398,7 +1398,7 @@ pub fn run_update_command(args: UpdateArgs) -> Result<()> {
         let exe_raw = std::env::current_exe().context("无法获取当前 idis 可执行文件路径")?;
         let exe_canon = exe_raw.canonicalize().unwrap_or_else(|_| exe_raw.clone());
         let current_ver = env!("CARGO_PKG_VERSION");
-        println!("正在通过 GitHub Releases RSS 查询最新版本（当前版本 v{current_ver}）...");
+        println!("正在查询最新版本（当前版本 v{current_ver}）...");
         let chk = check_release_info(args.version.as_deref())?;
         if !chk.update_available && !args.force && args.version.is_none() {
             println!(

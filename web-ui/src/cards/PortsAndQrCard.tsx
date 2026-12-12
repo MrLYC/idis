@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
 import { apiPost } from '../api';
+import { CollapsibleCard } from '../components/CollapsibleCard';
 import { ConfirmButton } from '../components/ConfirmButton';
 import { useToast } from '../components/Toast';
 import type { AdminState } from '../types';
@@ -260,13 +261,14 @@ export function PortsAndQrCard({ state, onRefresh }: PortsAndQrCardProps) {
   };
 
   return (
-    <div class="card">
-      <h2>
-        <span>设备连接与二维码</span>
+    <CollapsibleCard
+      title="设备连接与二维码"
+      actions={
         <span style={{ color: 'var(--muted)', fontSize: '12px' }} id="lanIpsSummary">
           {lanIps.length > 0 ? `局域网地址：${lanIps.join(' / ')}` : '仅本机与 USB 可用（未检测到局域网 IP）'}
         </span>
-      </h2>
+      }
+    >
 
       <div class="conn-grid">
         {/* Web Viewer Card */}
@@ -538,6 +540,6 @@ export function PortsAndQrCard({ state, onRefresh }: PortsAndQrCardProps) {
           </div>
         </div>
       </div>
-    </div>
+    </CollapsibleCard>
   );
 }

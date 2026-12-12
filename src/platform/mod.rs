@@ -367,16 +367,6 @@ pub struct CursorState {
     pub visible: bool,
 }
 
-/// Cursor sprite image + hotspot geometry (used by OpenDisplay `cursorImg`).
-#[derive(Debug, Clone)]
-pub struct CursorSprite {
-    pub png: Vec<u8>,
-    pub width: u32,
-    pub height: u32,
-    pub hot_x: u32,
-    pub hot_y: u32,
-}
-
 /// System metadata returned in `AccessConfirmed.serverInfo`.
 #[derive(Debug, Clone)]
 pub struct HostSystemInfo {
@@ -444,8 +434,6 @@ pub struct CaptureParams {
     /// capture or spawning external encoder subprocesses until `set_paused(false)` is called
     /// (prevents lock-screen probe failures and spawn-then-pause races on Windows).
     pub start_paused: bool,
-    /// Desired output video codec (`H264` by default; `Hevc` used for OpenDisplay 5K on macOS).
-    pub codec: crate::protocol::VideoCodec,
 }
 
 /// Active headless/standalone virtual display handle (zero video capture or encoding overhead).
@@ -563,17 +551,6 @@ pub trait CaptureHandle: Send {
         *last_hash = h;
         Some(png)
     }
-    /// Hash-deduplicated cursor sprite with PNG bytes and hotspot geometry for OpenDisplay `cursorImg`.
-    fn cursor_sprite_if_changed(&self, last_hash: &mut u64) -> Option<CursorSprite> {
-        let png = self.cursor_image_png_if_changed(last_hash)?;
-        Some(CursorSprite {
-            png,
-            width: 32,
-            height: 32,
-            hot_x: 4,
-            hot_y: 4,
-        })
-    }
     fn stop(&mut self);
 
     /// Human-readable active capture/encoder label for diagnostics (e.g. `"DXGI ddagrab / libx264"`).
@@ -639,7 +616,6 @@ pub struct PlatformCapabilities {
     pub secure_desktop_capture: bool,
     pub can_send_sas: bool,
     pub sidecar_touch: bool,
-    pub hardware_hevc: bool,
 }
 
 /// Platform abstraction implemented natively on macOS, Linux, and Windows, plus Mock for tests.
@@ -669,7 +645,6 @@ pub trait DisplayBackend: Send + Sync {
             secure_desktop_capture: false,
             can_send_sas: false,
             sidecar_touch: false,
-            hardware_hevc: false,
         }
     }
 

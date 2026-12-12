@@ -205,7 +205,6 @@ struct WebState {
     viewer_listener_op_lock: Mutex<()>,
     viewer_listener: Mutex<Option<ViewerListenerRuntime>>,
     wifi_controller: Arc<crate::transport::wifi::WifiServerController>,
-    opendisplay: Arc<crate::transport::opendisplay::OpenDisplayManager>,
     wifi_addrs: Mutex<Option<(SocketAddr, SocketAddr)>>,
     admin_token: Option<String>,
     admin_token_explicit: bool,
@@ -1416,11 +1415,6 @@ impl WebServerHandle {
         self.state.wifi_controller.clone()
     }
 
-    /// Shared OpenDisplay (pv 3) receiver discovery and outbound session manager.
-    pub fn opendisplay(&self) -> Arc<crate::transport::opendisplay::OpenDisplayManager> {
-        self.state.opendisplay.clone()
-    }
-
     /// Live `0.0.0.0:<random_port>` address of the dedicated Web Viewer listener, or `None` when closed.
     pub fn viewer_addr(&self) -> Option<SocketAddr> {
         self.state.viewer_addr()
@@ -1448,8 +1442,6 @@ impl WebServerHandle {
         // 2) Close Viewer & Wi-Fi listeners and abort any in-flight approvals / Web viewers.
         self.state.sync_viewer_listener();
         self.state.wifi_controller.stop();
-        self.state.opendisplay.stop_discovery();
-        self.state.opendisplay.disconnect_all();
         self.state.cancel_pending_approvals(None, None);
         self.state.registry.kick_all_web_viewers();
     }
@@ -1557,15 +1549,6 @@ pub fn start_web_server_with_options(
         auth_store::auth_key_path_for(registry.config_path()),
         unix_now_secs(),
     );
-    let od_enabled =
-        registry.config().opendisplay || registry.config().opendisplay_target.is_some();
-    let opendisplay = crate::transport::opendisplay::OpenDisplayManager::new(
-        registry.clone(),
-        registry.config().usbmuxd_addr.clone(),
-        od_enabled,
-        !registry.config().opendisplay_h264_only,
-        !registry.config().no_opendisplay_udp_cursor,
-    );
     let state = Arc::new(WebState {
         registry: registry.clone(),
         logs,
@@ -1576,7 +1559,6 @@ pub fn start_web_server_with_options(
         viewer_listener_op_lock: Mutex::new(()),
         viewer_listener: Mutex::new(None),
         wifi_controller,
-        opendisplay,
         wifi_addrs: Mutex::new(None),
         admin_token: admin_token.clone(),
         admin_token_explicit: admin_token.is_some() && !admin_token_generated,

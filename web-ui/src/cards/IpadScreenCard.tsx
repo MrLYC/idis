@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'preact/hooks';
 import { apiPost } from '../api';
+import { CollapsibleCard } from '../components/CollapsibleCard';
 import { ConfirmButton } from '../components/ConfirmButton';
 import { ScreenSelect } from '../components/ScreenSelect';
 import { SkuChips } from '../components/SkuChips';
@@ -227,14 +228,15 @@ export function IpadScreenCard({ state, syncGen = 0, onRefresh }: IpadScreenCard
   const summaryTxt = `${summaryRes} · ${v.fps}fps · ${v.bitrate_mbps}Mbps · ${v.hidpi}x${v.max_pixel_edge ? ` · 推流≤${v.max_pixel_edge}px` : ''}${s.auto_max_in_flight !== false ? ' · 在途自动' : ` · 在途${s.max_in_flight}`}${v.adaptive_quality && supportsLiveAbr ? ' · ABR' : ''}`;
 
   return (
-    <div class="card">
-      <h2>
-        <span>iPad 扩展屏</span>
-        <span class="row">
+    <CollapsibleCard
+      title="iPad 扩展屏"
+      actions={
+        <>
           {dirty && <span class="badge warn" id="ipadDirtyBadge">待应用</span>}
           <span class="badge info" id="videoSummaryBadge">{summaryTxt}</span>
-        </span>
-      </h2>
+        </>
+      }
+    >
       <div class="sku-form">
         <div class="sku-row">
           <div class="sku-label">显示模式</div>
@@ -552,6 +554,6 @@ export function IpadScreenCard({ state, syncGen = 0, onRefresh }: IpadScreenCard
         </div>
       </div>
       {msg.text && <div id="videoMsg" class={`msg ${msg.kind}`}>{msg.text}</div>}
-    </div>
+    </CollapsibleCard>
   );
 }

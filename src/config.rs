@@ -616,22 +616,6 @@ pub struct AppConfig {
     #[arg(long, default_value_t = false, help_heading = "Web Console & P2P")]
     pub qr: bool,
 
-    /// Enable OpenDisplay (pv 3) receiver discovery (_opensidecar._tcp) and outbound connections (default: false)
-    #[arg(long, default_value_t = false, help_heading = "OpenDisplay Compatibility")]
-    pub opendisplay: bool,
-
-    /// Automatically dial an OpenDisplay receiver at HOST[:PORT] (default port 9000) on startup
-    #[arg(long, help_heading = "OpenDisplay Compatibility")]
-    pub opendisplay_target: Option<String>,
-
-    /// Force H.264 instead of hardware HEVC when streaming to OpenDisplay receivers (default: auto HEVC/H.264)
-    #[arg(long = "opendisplay-h264-only", default_value_t = false, help_heading = "OpenDisplay Compatibility")]
-    pub opendisplay_h264_only: bool,
-
-    /// Disable OpenDisplay UDP cursor side channel (port 9001) and send cursor updates over TCP only
-    #[arg(long = "no-opendisplay-udp-cursor", default_value_t = false, help_heading = "OpenDisplay Compatibility")]
-    pub no_opendisplay_udp_cursor: bool,
-
     /// Global base directory for gesture and scheduled screenshots (default: ~/Pictures, creates idis-YYYY-MM-DD subfolders)
     #[arg(long, help_heading = "Diagnostics & Runtime")]
     pub screenshot_dir: Option<String>,

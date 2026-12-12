@@ -1,5 +1,6 @@
 import { useState } from 'preact/hooks';
 import { apiPost } from '../api';
+import { CollapsibleCard } from '../components/CollapsibleCard';
 import { ConfirmButton } from '../components/ConfirmButton';
 import { InlineRename } from '../components/InlineRename';
 import { SkuChips } from '../components/SkuChips';
@@ -234,18 +235,21 @@ export function TrustedDevicesCard({ state, syncGen = 0, onRefresh }: TrustedDev
   };
 
   return (
-    <details class="card">
-      <summary>
-        <span class="summary-title">
-          受信设备{' '}
+    <CollapsibleCard
+      title={
+        <>
+          <span>受信设备</span>
           <span id="trustedCountBadge" class={`badge ${onlineCount > 0 ? 'ok' : 'info'}`}>
             {onlineCount > 0 ? `${devices.length}（${onlineCount} 接入中）` : String(devices.length)}
           </span>
-        </span>
+        </>
+      }
+      actions={
         <span style={{ color: 'var(--muted)', fontSize: '12px', fontWeight: 400 }} id="trustFilePath">
           {state.host.trusted_store || state.host.trust_path || ''}
         </span>
-      </summary>
+      }
+    >
 
       {/* Redesigned Trust Policy Panel: .sku-chips + explicit Save + anti-clobber + shrink confirmation */}
       <div class="trust-policy-panel">
@@ -359,11 +363,10 @@ export function TrustedDevicesCard({ state, syncGen = 0, onRefresh }: TrustedDev
       {trustMsg.text && <div id="trustMsg" class={`msg ${trustMsg.kind}`}>{trustMsg.text}</div>}
 
       <div class="table-wrap">
-        <table>
+        <table class="trusted-table">
           <thead>
             <tr>
               <th>状态</th>
-              <th>设备指纹</th>
               <th>名称</th>
               <th>型号</th>
               <th>最后接入</th>
@@ -375,7 +378,7 @@ export function TrustedDevicesCard({ state, syncGen = 0, onRefresh }: TrustedDev
           <tbody id="trustedBody">
             {devices.length === 0 ? (
               <tr>
-                <td colSpan={8} style={{ color: 'var(--muted)' }}>暂无受信设备</td>
+                <td colSpan={7} style={{ color: 'var(--muted)' }}>暂无受信设备</td>
               </tr>
             ) : (
               devices.map((t) => {
@@ -384,7 +387,7 @@ export function TrustedDevicesCard({ state, syncGen = 0, onRefresh }: TrustedDev
                 const isAutoCtrl = isWeb && !!t.auto_web_control;
                 return (
                   <tr key={t.fingerprint} data-trusted-fp={t.fingerprint}>
-                    <td>
+                    <td class="col-nowrap">
                       {t.connected ? (
                         <span class="badge ok">
                           {(t.active_connections || 1) > 1 ? `接入中 ×${t.active_connections}` : '接入中'}
@@ -395,21 +398,21 @@ export function TrustedDevicesCard({ state, syncGen = 0, onRefresh }: TrustedDev
                         </span>
                       )}
                     </td>
-                    <td><code>{t.fingerprint}</code></td>
                     <InlineRename
                       value={t.name}
                       editable={true}
                       maxLength={64}
                       as="td"
                       cellClassName="trusted-name-cell"
+                      tooltip={`设备指纹：${t.fingerprint}（双击或按 Enter 改名）`}
                       inputAttr="data-trusted-rename-input"
                       slotClassName="trusted-name-trigger"
                       dataAttrs={{ 'data-fp': t.fingerprint, 'data-name': t.name }}
                       onSave={(next) => renameTrusted(t.fingerprint, next)}
                     />
-                    <td>{t.model}</td>
-                    <td>{renderLastConnected(t)}</td>
-                    <td>{renderExpiry(t)}</td>
+                    <td class="col-nowrap">{t.model}</td>
+                    <td class="col-nowrap">{renderLastConnected(t)}</td>
+                    <td class="col-nowrap">{renderExpiry(t)}</td>
                     <td>
                       {isAutoCtrl && (
                         <>
@@ -424,8 +427,8 @@ export function TrustedDevicesCard({ state, syncGen = 0, onRefresh }: TrustedDev
                         <span style={{ color: 'var(--muted)', fontSize: '12px' }}>跟随全局</span>
                       ) : null}
                     </td>
-                    <td>
-                      <div class="row">
+                    <td class="col-nowrap">
+                      <div class="trusted-actions">
                         {isWeb && (
                           <button
                             type="button"
@@ -433,15 +436,21 @@ export function TrustedDevicesCard({ state, syncGen = 0, onRefresh }: TrustedDev
                             title="开启后该授信网页设备连接即自动获得主控，并可在观看页面开关控制权"
                             onClick={() => void toggleAutoCtrl(t.fingerprint, !isAutoCtrl)}
                           >
-                            {isAutoCtrl ? '取消固定主控' : '设为固定主控'}
+                            {isAutoCtrl ? '取消主控' : '固定主控'}
                           </button>
                         )}
                         {prefTxt && (
-                          <button type="button" onClick={() => void clearPrefs(t.fingerprint)}>清除偏好</button>
+                          <button
+                            type="button"
+                            title="清除该设备的独立偏好，恢复跟随全局设置"
+                            onClick={() => void clearPrefs(t.fingerprint)}
+                          >
+                            清偏好
+                          </button>
                         )}
                         <ConfirmButton
-                          label="移除信任"
-                          confirmLabel="确认移除信任？"
+                          label="移除"
+                          confirmLabel="确认移除？"
                           onConfirm={() => revokeTrusted(t.fingerprint)}
                         />
                       </div>
@@ -453,6 +462,6 @@ export function TrustedDevicesCard({ state, syncGen = 0, onRefresh }: TrustedDev
           </tbody>
         </table>
       </div>
-    </details>
+    </CollapsibleCard>
   );
 }

@@ -21,35 +21,13 @@ impl SessionRegistry {
         self.notify_lifecycle_wakeup();
     }
 
-    pub fn inc_external_active_session(&self) {
-        self.external_active_sessions.fetch_add(1, Ordering::AcqRel);
-        self.record_external_activity();
-    }
-
-    pub fn dec_external_active_session(&self) {
-        let mut cur = self.external_active_sessions.load(Ordering::Acquire);
-        while cur > 0 {
-            match self.external_active_sessions.compare_exchange_weak(
-                cur,
-                cur - 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(next) => cur = next,
-            }
-        }
-        self.record_external_activity();
-    }
-
     /// True if any iPad session (including pre-auth/handshaking), Web viewer, standalone virtual
-    /// display, external protocol session (e.g. OpenDisplay), or continuous screenshot worker is currently active.
+    /// display, or continuous screenshot worker is currently active.
     pub fn has_any_sessions_or_viewers(&self) -> bool {
         !self.sessions.lock().unwrap().is_empty()
             || !self.web_subscribers.lock().unwrap().is_empty()
             || self.has_standalone_virtual_displays()
             || self.is_auto_screenshot_running()
-            || self.external_active_sessions.load(Ordering::Acquire) > 0
     }
 
     /// Block with zero periodic CPU wakeups while idle until either:
@@ -971,8 +949,7 @@ impl SessionRegistry {
         let has_viewers = !self.web_subscribers.lock().unwrap().is_empty();
         let has_vds = self.has_standalone_virtual_displays();
         let has_auto_shot = self.is_auto_screenshot_running();
-        let has_external = self.external_active_sessions.load(Ordering::Acquire) > 0;
-        if has_sessions || has_viewers || has_vds || has_auto_shot || has_external {
+        if has_sessions || has_viewers || has_vds || has_auto_shot {
             return None;
         }
         Some(self.last_global_activity.lock().unwrap().elapsed())

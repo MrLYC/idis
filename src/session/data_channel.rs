@@ -421,7 +421,6 @@ impl SessionRegistry {
             bitrate_mbps: vs.bitrate_mbps,
             all_intra: self.config.all_intra,
             start_paused: initial_start_paused,
-            codec: crate::protocol::VideoCodec::H264,
             encoder: self.config.encoder.clone(),
             ffmpeg_path: self.ffmpeg_path(),
             show_cursor: initial_show_cursor,

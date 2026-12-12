@@ -2,32 +2,6 @@
 pub const COMPRESSION_VP8: u8 = 10;
 pub const COMPRESSION_H264: u8 = 11;
 
-/// Video bitstream codec used by capture/encoding pipelines and OpenDisplay `streamConfig`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum VideoCodec {
-    #[default]
-    H264,
-    Hevc,
-}
-
-impl VideoCodec {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::H264 => "h264",
-            Self::Hevc => "hevc",
-        }
-    }
-
-    pub fn from_token(token: &str) -> Option<Self> {
-        match token.trim().to_ascii_lowercase().as_str() {
-            "h264" | "avc" => Some(Self::H264),
-            "hevc" | "h265" => Some(Self::Hevc),
-            _ => None,
-        }
-    }
-}
-
 /// Build a legacy display client video data packet header + Annex-B payload.
 ///
 /// Header layout (little-endian):

@@ -505,54 +505,6 @@ export interface CliConfigInfo {
   has_explicit_admin_token?: boolean;
 }
 
-export interface OpenDisplayDiscoveredPeer {
-  fullname: string;
-  name: string;
-  id?: string | null;
-  pv: number;
-  host: string;
-  port: number;
-  last_seen_unix: number;
-}
-
-export interface OpenDisplayUsbCandidate {
-  device_id: number;
-  label: string;
-}
-
-export interface OpenDisplaySessionInfo {
-  id: number;
-  target: string;
-  transport: 'wifi' | 'usb' | string;
-  device_name: string;
-  device_id?: string | null;
-  receiver_pv: number;
-  codec: 'h264' | 'hevc' | string;
-  width: number;
-  height: number;
-  logical_width: number;
-  logical_height: number;
-  fps: number;
-  udp_cursor_state: 'disabled' | 'probing' | 'confirmed' | 'fallback_tcp' | string;
-  udp_cursor_port?: number | null;
-  frames_sent: number;
-  keyframes_sent: number;
-  pencil_events: number;
-  rtt_ms?: number | null;
-  connected_secs: number;
-}
-
-export interface OpenDisplayStatus {
-  enabled: boolean;
-  prefer_hevc: boolean;
-  udp_cursor_enabled: boolean;
-  hardware_hevc_supported: boolean;
-  discovery_active: boolean;
-  discovered: OpenDisplayDiscoveredPeer[];
-  usb_devices: OpenDisplayUsbCandidate[];
-  sessions: OpenDisplaySessionInfo[];
-}
-
 export interface AdminState {
   host: HostInfo;
   connection: ConnectionInfo;
@@ -574,7 +526,6 @@ export interface AdminState {
   screens: ScreenOption[];
   windows: ShareableWindowInfo[];
   auto_screenshot: AutoScreenshotStatus;
-  opendisplay?: OpenDisplayStatus;
   gestures?: GesturesConfig;
   logs: (LogEntry | string)[];
 }

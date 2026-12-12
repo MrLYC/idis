@@ -26,18 +26,6 @@ pub const SYNTHETIC_H264_P_FRAME: &[u8] = &[
     0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22, 0x11, 0x00, 0xAA, 0xBB,
 ];
 
-/// Minimal valid HEVC Annex-B VPS (32) + SPS (33) + PPS (34) + IDR_W_RADL (19) for OpenDisplay HEVC testing.
-pub const SYNTHETIC_HEVC_ANNEX_B: &[u8] = &[
-    // VPS NAL (type 32 -> 0x40, 0x01)
-    0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF,
-    // SPS NAL (type 33 -> 0x42, 0x01)
-    0x00, 0x00, 0x00, 0x01, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00,
-    // PPS NAL (type 34 -> 0x44, 0x01)
-    0x00, 0x00, 0x00, 0x01, 0x44, 0x01, 0xC1, 0x72, 0xB4, 0x62,
-    // IDR_W_RADL NAL (type 19 -> 0x26, 0x01)
-    0x00, 0x00, 0x00, 0x01, 0x26, 0x01, 0xAF, 0x06, 0xB8, 0x63,
-];
-
 pub type ReconfigureRecord = (u32, u32, u32, u32, u32, u32);
 pub type DisplayBoundsMap = Arc<Mutex<HashMap<u32, (i32, i32, u32, u32)>>>;
 pub type AdditionalDisplayRecord = (u32, String, i32, i32, u32, u32);
@@ -96,9 +84,6 @@ pub struct MockBackend {
     pub screenshot_version: Arc<AtomicU64>,
     pub recorded_virtual_display_creations: VirtualDisplayCreationList,
     pub power_status_state: Arc<Mutex<HostPowerStatus>>,
-    pub supports_hardware_hevc: Arc<AtomicBool>,
-    pub fail_hevc_start_capture: Arc<AtomicBool>,
-    pub recorded_capture_codecs: Arc<Mutex<Vec<crate::protocol::VideoCodec>>>,
 }
 
 impl Default for MockBackend {
@@ -161,9 +146,6 @@ impl Default for MockBackend {
                 is_charging: true,
                 battery_percent: Some(85),
             })),
-            supports_hardware_hevc: Arc::new(AtomicBool::new(false)),
-            fail_hevc_start_capture: Arc::new(AtomicBool::new(false)),
-            recorded_capture_codecs: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
@@ -562,7 +544,6 @@ impl DisplayBackend for MockBackend {
             secure_desktop_capture: self.secure_desktop_capture.load(Ordering::Acquire),
             can_send_sas: self.can_send_sas.load(Ordering::Acquire),
             sidecar_touch: self.supports_sidecar_touch.load(Ordering::Acquire),
-            hardware_hevc: self.supports_hardware_hevc.load(Ordering::Acquire),
         }
     }
 
@@ -667,15 +648,6 @@ impl DisplayBackend for MockBackend {
         if self.fail_next_start_capture.swap(false, Ordering::AcqRel) {
             anyhow::bail!("mock injected start_capture failure");
         }
-        if params.codec == crate::protocol::VideoCodec::Hevc
-            && self.fail_hevc_start_capture.load(Ordering::Acquire)
-        {
-            anyhow::bail!("mock injected hardware HEVC encoder failure");
-        }
-        self.recorded_capture_codecs
-            .lock()
-            .unwrap()
-            .push(params.codec);
         self.recorded_capture_modes.lock().unwrap().push(params.mode);
         self.recorded_capture_display_ids
             .lock()
@@ -703,10 +675,6 @@ impl DisplayBackend for MockBackend {
         let manual_bg = self.manual_frame_mode.clone();
         let size_bg = size.clone();
         let interval = Duration::from_millis((1000 / params.fps.max(1)).max(10) as u64);
-        let frame_bytes: &'static [u8] = match params.codec {
-            crate::protocol::VideoCodec::Hevc => SYNTHETIC_HEVC_ANNEX_B,
-            crate::protocol::VideoCodec::H264 => SYNTHETIC_H264_ANNEX_B,
-        };
 
         let join = thread::spawn(move || {
             while !stop_bg.load(Ordering::SeqCst) {
@@ -719,7 +687,7 @@ impl DisplayBackend for MockBackend {
                     width: w,
                     height: h,
                     bytes_per_row: w * 4,
-                    annex_b: frame_bytes.to_vec(),
+                    annex_b: SYNTHETIC_H264_ANNEX_B.to_vec(),
                     is_keyframe: true,
                 };
                 if !tx.send_latest(frame) {

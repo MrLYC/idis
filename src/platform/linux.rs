@@ -481,20 +481,6 @@ impl CaptureHandle for LinuxCaptureHandle {
                     }
                 }
             }
-            InputEvent::Stylus { phase, x, y, .. } => {
-                let (ax, ay) = self.map_point(x, y);
-                x11.move_pointer(ax, ay);
-                match phase {
-                    crate::protocol::messages::StylusPhase::Down => x11.button(1, true),
-                    crate::protocol::messages::StylusPhase::Up => x11.button(1, false),
-                    crate::protocol::messages::StylusPhase::Move
-                    | crate::protocol::messages::StylusPhase::Hover => {}
-                }
-            }
-            InputEvent::StylusProximity { x, y, .. } => {
-                let (ax, ay) = self.map_point(x, y);
-                x11.move_pointer(ax, ay);
-            }
         }
         Ok(())
     }
@@ -625,7 +611,6 @@ impl DisplayBackend for LinuxBackend {
             secure_desktop_capture: false,
             can_send_sas: false,
             sidecar_touch: false,
-            hardware_hevc: false,
         }
     }
 

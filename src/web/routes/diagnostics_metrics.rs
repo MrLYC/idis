@@ -48,13 +48,9 @@ pub(super) fn handle_admin_metrics(stream: &mut WebStream, state: &WebState) -> 
     )
     .is_some();
 
-    let (od_wifi, od_usb) = state.opendisplay.active_session_counts();
     let snap = crate::metrics::MetricsRuntimeSnapshot {
         uptime_secs: state.started_at.elapsed().as_secs(),
         usb_enabled: !state.registry.config().no_usb,
-        opendisplay_enabled: state.opendisplay.is_enabled(),
-        opendisplay_sessions_wifi: od_wifi,
-        opendisplay_sessions_usb: od_usb,
         ipad_sessions_usb,
         ipad_sessions_wifi,
         web_viewers: web_viewers.iter().filter(|v| !v.is_admin_pip).count(),
@@ -109,8 +105,6 @@ pub(super) fn build_diagnostic_report(
     let wifi_enabled = state.effective_wifi_addrs().is_some();
     let usb_enabled = !state.registry.config().no_usb;
     let usb_metrics = crate::metrics::usb_metrics_snapshot();
-    let od_metrics = crate::metrics::opendisplay_metrics_snapshot();
-    let (od_wifi_sessions, od_usb_sessions) = state.opendisplay.active_session_counts();
     let active_usb_sessions = sessions
         .iter()
         .filter(|s| s.authorized && s.transport == "usb")
@@ -174,15 +168,6 @@ pub(super) fn build_diagnostic_report(
             + usb_metrics.disconnect_write_error_total
             + usb_metrics.disconnect_preauth_timeout_total,
         active_usb_sessions,
-        opendisplay_enabled: state.opendisplay.is_enabled(),
-        opendisplay_active_sessions: od_wifi_sessions + od_usb_sessions,
-        opendisplay_discovered_devices: od_metrics.discovered_devices as usize,
-        opendisplay_dial_failures: od_metrics.dial_refused_total
-            + od_metrics.dial_timeout_total
-            + od_metrics.dial_io_error_total,
-        opendisplay_silence_timeouts: od_metrics.disconnect_silence_timeout_total,
-        opendisplay_hevc_fallbacks: od_metrics.hevc_fallbacks_total,
-        opendisplay_udp_cursor_fallbacks: od_metrics.udp_cursor_fallbacks_total,
         pending_approvals_count,
         active_ipad_sessions: sessions.iter().filter(|s| s.authorized).count(),
         max_abr_tier: sessions

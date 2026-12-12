@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { api, apiPost } from '../api';
+import { CollapsibleCard } from '../components/CollapsibleCard';
 import { ConfirmButton } from '../components/ConfirmButton';
 import { PipToggleButton } from '../components/PipToggleButton';
 import { useToast } from '../components/Toast';
@@ -192,14 +193,17 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
   });
 
   return (
-    <div class="card" id="windowShareCard">
-      <h2>
-        <span class="row">
+    <CollapsibleCard
+      id="windowShareCard"
+      title={
+        <>
           <span>单窗口共享</span>
           <span class="badge info">仅 macOS · 仅观看</span>
           <span id="shareWindowCountBadge" class="badge info">{windows.length} 个窗口</span>
-        </span>
-        <span class="row">
+        </>
+      }
+      actions={
+        <>
           {windowViewerIds.length > 0 && (
             <button
               type="button"
@@ -212,8 +216,9 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
             </button>
           )}
           <button type="button" onClick={() => void refreshWindows()}>刷新窗口列表</button>
-        </span>
-      </h2>
+        </>
+      }
+    >
       <div class="win-chips" id="shareWindowChips">
         {sortedWindows.length === 0 ? (
           <span style={{ color: 'var(--muted)', fontSize: '12px' }}>
@@ -318,6 +323,6 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
         </span>
       </div>
       {msg.text && <div id="windowShareMsg" class={`msg ${msg.kind}`}>{msg.text}</div>}
-    </div>
+    </CollapsibleCard>
   );
 }

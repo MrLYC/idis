@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'preact/hooks';
 import { api, apiPost } from '../api';
+import { CollapsibleCard } from '../components/CollapsibleCard';
 import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
 import type {
@@ -293,13 +294,16 @@ export function DiagnosticsCard({ state, autoRunTrigger = 0, onSettingsApplied }
   };
 
   return (
-    <div class="card" id="diagnosticsCard">
-      <h2>
-        <span class="row">
+    <CollapsibleCard
+      id="diagnosticsCard"
+      title={
+        <>
           <span>故障自检与因果图谱</span>
           {overallBadge && <span id="diagOverallBadge" class={overallBadge.cls}>{overallBadge.text}</span>}
-        </span>
-        <span class="row" style={{ gap: '6px' }}>
+        </>
+      }
+      actions={
+        <>
           <button
             type="button"
             id="btnDownloadDebugBundle"
@@ -318,8 +322,9 @@ export function DiagnosticsCard({ state, autoRunTrigger = 0, onSettingsApplied }
           >
             {loading ? '分析中…' : (report ? '重新分析' : '立即分析')}
           </button>
-        </span>
-      </h2>
+        </>
+      }
+    >
 
       <div class="sku-form">
         <div class="sku-row">
@@ -725,6 +730,6 @@ export function DiagnosticsCard({ state, autoRunTrigger = 0, onSettingsApplied }
           </details>
         </div>
       )}
-    </div>
+    </CollapsibleCard>
   );
 }

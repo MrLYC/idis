@@ -151,6 +151,84 @@ subjectKeyIdentifier = hash
     )
 }
 
+/// Parse `openssl x509 -noout -fingerprint -sha1` output into a 40-char lowercase hex string.
+pub fn parse_openssl_sha1_fingerprint(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let Some((_, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        let hex: String = rhs
+            .chars()
+            .filter(|c| c.is_ascii_hexdigit())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if hex.len() == 40 {
+            return Some(hex);
+        }
+    }
+    None
+}
+
+/// Render an explicit, version-invariant macOS Designated Requirement pinned to `bundle_id`
+/// and the local self-signed certificate's SHA-1 fingerprint (never a volatile `cdhash`).
+pub fn render_explicit_local_requirement(bundle_id: &str, cert_sha1_hex: &str) -> String {
+    format!(
+        "designated => identifier \"{}\" and certificate root = H\"{}\"",
+        bundle_id.trim(),
+        cert_sha1_hex.trim().to_ascii_lowercase()
+    )
+}
+
+/// Check whether `security dump-trust-settings -d` (macOS System/Admin trust domain, which root
+/// `tccd` consults for Screen Recording & Accessibility) contains a non-denied code-signing trust
+/// entry for `cert_cn`.
+pub fn dump_trust_settings_has_codesign_root(dump: &str, cert_cn: &str) -> bool {
+    let target_cn = cert_cn.trim();
+    if target_cn.is_empty() {
+        return false;
+    }
+    let mut in_target = false;
+    let mut has_any_setting = false;
+    let mut saw_deny = false;
+    let mut saw_policy = false;
+    let mut saw_codesign_policy = false;
+    for raw_line in dump.lines() {
+        let line = raw_line.trim();
+        if line.starts_with("Cert ") && line.contains(':') {
+            if in_target {
+                if has_any_setting && !saw_deny && (!saw_policy || saw_codesign_policy) {
+                    return true;
+                }
+                in_target = false;
+            }
+            if let Some((_, name)) = line.split_once(':') {
+                if name.trim() == target_cn {
+                    in_target = true;
+                    has_any_setting = false;
+                    saw_deny = false;
+                    saw_policy = false;
+                    saw_codesign_policy = false;
+                }
+            }
+            continue;
+        }
+        if !in_target {
+            continue;
+        }
+        if line.starts_with("Trust Setting ") {
+            has_any_setting = true;
+        } else if line.contains("kSecTrustSettingsResultDeny") {
+            saw_deny = true;
+        } else if line.starts_with("Policy OID") {
+            saw_policy = true;
+            if line.to_ascii_lowercase().contains("code sign") {
+                saw_codesign_policy = true;
+            }
+        }
+    }
+    in_target && has_any_setting && !saw_deny && (!saw_policy || saw_codesign_policy)
+}
+
 /// Extract the `designated => ...` line from `codesign -d -r-` output.
 pub fn parse_designated_requirement(raw: &str) -> Option<String> {
     for line in raw.lines() {
@@ -267,6 +345,12 @@ pub fn sync_app_bundle_files(
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&stage_exe, std::fs::Permissions::from_mode(0o755))
             .with_context(|| format!("设置可执行权限失败: {}", stage_exe.display()))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/usr/bin/xattr")
+            .args(["-d", "com.apple.quarantine", &stage_exe.to_string_lossy()])
+            .output();
     }
     if let Err(e) = std::fs::rename(&stage_exe, &target_exe) {
         let _ = std::fs::remove_file(&stage_exe);
@@ -442,6 +526,35 @@ mod imp {
         )
         .map(|(ok, _, _)| ok)
         .unwrap_or(false)
+    }
+
+    fn read_cert_sha1_fingerprint(cert_path: &Path) -> Option<String> {
+        let cert_s = cert_path.to_string_lossy();
+        let (ok, stdout, stderr) = run_cmd_capture(
+            "openssl",
+            &["x509", "-noout", "-fingerprint", "-sha1", "-in", &cert_s],
+        )
+        .ok()?;
+        if !ok {
+            return None;
+        }
+        parse_openssl_sha1_fingerprint(&stdout).or_else(|| parse_openssl_sha1_fingerprint(&stderr))
+    }
+
+    /// System-wide TCC services (`kTCCServiceScreenCapture`, `kTCCServiceAccessibility`) are
+    /// evaluated by root `tccd`, which only trusts roots in the Admin/System trust domain (`-d` /
+    /// `/Library/Keychains/System.keychain`), NOT per-user login keychain trust overrides.
+    fn is_cert_trusted_in_system_domain(cert_path: &Path) -> bool {
+        if !cert_path.exists() {
+            return false;
+        }
+        let Ok((ok, stdout, _)) =
+            run_cmd_capture("/usr/bin/security", &["dump-trust-settings", "-d"])
+        else {
+            return false;
+        };
+        ok && dump_trust_settings_has_codesign_root(&stdout, DEFAULT_LOCAL_CERT_NAME)
+            && is_cert_trusted_for_codesign(cert_path)
     }
 
     /// Read the Designated Requirement of a signed bundle or Mach-O binary.
@@ -640,7 +753,7 @@ mod imp {
     }
 
     fn trust_local_cert(cert_path: &Path, use_sudo: bool) -> (bool, Option<String>) {
-        if is_cert_trusted_for_codesign(cert_path) {
+        if is_cert_trusted_in_system_domain(cert_path) {
             return (true, None);
         }
         let cert_s = cert_path.to_string_lossy();
@@ -664,20 +777,14 @@ mod imp {
                 ])
                 .status();
             if status.map(|s| s.success()).unwrap_or(false)
-                && is_cert_trusted_for_codesign(cert_path)
+                && is_cert_trusted_in_system_domain(cert_path)
             {
                 return (true, None);
             }
             return (false, Some(sudo_cmd));
         }
-        let (ok, _, _) = run_cmd_capture(
-            "/usr/bin/security",
-            &["add-trusted-cert", "-r", "trustAsRoot", "-p", "codeSign", &cert_s],
-        )
-        .unwrap_or((false, String::new(), String::new()));
-        if ok || is_cert_trusted_for_codesign(cert_path) {
-            return (true, None);
-        }
+        // Do NOT claim success via user-only trust settings: macOS root `tccd` (Screen Recording &
+        // Accessibility) ignores per-user trust overrides and requires `/Library/Keychains/System.keychain` (`-d`).
         (false, Some(sudo_cmd))
     }
 
@@ -686,9 +793,9 @@ mod imp {
     pub fn sign_app_bundle(bundle_dir: &Path) -> Result<(String, Option<String>)> {
         let bundle_s = bundle_dir.to_string_lossy();
         let custom = configured_custom_identity();
-        let (identity, keychain_arg, is_apple_dev_id) = if let Some(id) = custom {
+        let (identity, keychain_arg, is_apple_dev_id, explicit_req) = if let Some(id) = custom {
             let dev_id = id.to_ascii_lowercase().contains("developer id");
-            (id, None, dev_id)
+            (id, None, dev_id, None)
         } else {
             let kc = dedicated_keychain_path()?;
             let pass_path = dedicated_keychain_pass_path()?;
@@ -697,11 +804,16 @@ mod imp {
                 .trim()
                 .to_string();
             unlock_dedicated_keychain(&kc, &pass)?;
-            (DEFAULT_LOCAL_CERT_NAME.to_string(), Some(kc), false)
+            let req = local_cert_path()
+                .ok()
+                .and_then(|p| read_cert_sha1_fingerprint(&p))
+                .map(|sha1| render_explicit_local_requirement(MACOS_BUNDLE_ID, &sha1));
+            (DEFAULT_LOCAL_CERT_NAME.to_string(), Some(kc), false, req)
         };
 
         let mut args: Vec<String> = vec![
             "--force".into(),
+            "--deep".into(),
             "--sign".into(),
             identity.clone(),
             "--identifier".into(),
@@ -710,6 +822,10 @@ mod imp {
         if let Some(ref kc) = keychain_arg {
             args.push("--keychain".into());
             args.push(kc.to_string_lossy().to_string());
+        }
+        if let Some(ref req_expr) = explicit_req {
+            args.push("-r".into());
+            args.push(format!("={req_expr}"));
         }
         if is_apple_dev_id {
             args.push("--options".into());
@@ -739,6 +855,12 @@ mod imp {
                 cmd_err_detail(&ver_out, &ver_err)
             );
         }
+
+        // Refresh LaunchServices metadata for the updated bundle (best-effort).
+        let _ = run_cmd_capture(
+            "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+            &["-f", &bundle_s],
+        );
 
         let req = read_designated_requirement(bundle_dir);
         Ok((identity, req))
@@ -853,10 +975,17 @@ mod imp {
             .as_deref()
             .and_then(read_designated_requirement);
         let mode = classify_codesign_mode(req.as_deref());
-        let tcc_stable = running_bundle.is_some()
-            && req
-                .as_deref()
-                .is_some_and(|r| is_requirement_tcc_stable(r, MACOS_BUNDLE_ID));
+        let req_stable = req
+            .as_deref()
+            .is_some_and(|r| is_requirement_tcc_stable(r, MACOS_BUNDLE_ID));
+        let local_system_trusted = if mode == CodesignMode::LocalSelfSigned && configured_custom_identity().is_none() {
+            local_cert_path()
+                .ok()
+                .is_some_and(|p| is_cert_trusted_in_system_domain(&p))
+        } else {
+            true
+        };
+        let tcc_stable = running_bundle.is_some() && req_stable && local_system_trusted;
         let identity = configured_custom_identity().or_else(|| {
             if configured {
                 Some(DEFAULT_LOCAL_CERT_NAME.to_string())
@@ -867,8 +996,10 @@ mod imp {
         let summary = if tcc_stable {
             match mode {
                 CodesignMode::AppleDeveloperId => "升级免重授权 · Developer ID 持久签名".to_string(),
-                _ => "升级免重授权 · 本地持久签名 (idis.app)".to_string(),
+                _ => "升级免重授权 · 系统信任本地持久签名 (idis.app)".to_string(),
             }
+        } else if configured && running_bundle.is_some() && req_stable && !local_system_trusted {
+            "本地证书未写入系统信任域（升级后仍需重授权，请执行 idis daemon codesign-setup --sudo-trust）".to_string()
         } else if configured && running_bundle.is_none() {
             "已配置持久签名（需运行 idis daemon migrate 切换至 idis.app）".to_string()
         } else {
@@ -979,6 +1110,46 @@ mod tests {
         // Wrong bundle ID must NOT be considered stable
         let wrong_id = "identifier \"com.other.app\" and certificate root = H\"0123456789abcdef\"";
         assert!(!is_requirement_tcc_stable(wrong_id, MACOS_BUNDLE_ID));
+
+        let sha1 = parse_openssl_sha1_fingerprint(
+            "SHA1 Fingerprint=01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67\n",
+        )
+        .expect("parse sha1");
+        assert_eq!(sha1, "0123456789abcdef0123456789abcdef01234567");
+        let explicit_dr = render_explicit_local_requirement(MACOS_BUNDLE_ID, &sha1);
+        assert!(is_requirement_tcc_stable(&explicit_dr, MACOS_BUNDLE_ID));
+
+        let dump_ok = r#"SecTrustSettingsCopyCertificates: found 1 certs
+Cert 0: idis Local Code Signing
+   Number of trust settings : 1
+   Trust Setting 0:
+      Policy OID            : Apple Code Signing
+      Result Type           : kSecTrustSettingsResultTrustRoot
+"#;
+        assert!(dump_trust_settings_has_codesign_root(
+            dump_ok,
+            DEFAULT_LOCAL_CERT_NAME
+        ));
+        let dump_denied = r#"Cert 0: idis Local Code Signing
+   Number of trust settings : 1
+   Trust Setting 0:
+      Policy OID            : Apple Code Signing
+      Result Type           : kSecTrustSettingsResultDeny
+"#;
+        assert!(!dump_trust_settings_has_codesign_root(
+            dump_denied,
+            DEFAULT_LOCAL_CERT_NAME
+        ));
+        let dump_wrong_policy = r#"Cert 0: idis Local Code Signing
+   Number of trust settings : 1
+   Trust Setting 0:
+      Policy OID            : SSL
+      Result Type           : kSecTrustSettingsResultTrustRoot
+"#;
+        assert!(!dump_trust_settings_has_codesign_root(
+            dump_wrong_policy,
+            DEFAULT_LOCAL_CERT_NAME
+        ));
     }
 
     #[test]

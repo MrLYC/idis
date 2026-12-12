@@ -310,14 +310,15 @@ export function SystemLifecyclePanel({ state, onRefresh }: SystemLifecyclePanelP
             <span
               class={`badge ${sysStatus.macos_tcc_stable ? 'ok' : 'warn'}`}
               title={
-                sysStatus.macos_tcc_stable
-                  ? '已通过稳定应用包 (idis.app) + 持久签名运行，升级后自动保留录屏/辅助功能权限'
-                  : '在终端运行 `idis daemon codesign-setup` 即可开启升级免重授权限'
+                sysStatus.macos_codesign_summary ||
+                (sysStatus.macos_tcc_stable
+                  ? '已通过稳定应用包 (idis.app) + 系统信任持久签名运行，升级后自动保留录屏/辅助功能权限'
+                  : '在终端运行 `idis daemon codesign-setup --sudo-trust` 即可开启升级免重授权限')
               }
             >
               {sysStatus.macos_tcc_stable
                 ? '升级免重授权'
-                : '临时签名 · 升级需重授权'}
+                : '升级需重授权'}
             </span>
           )}
           {updateAvail && (
@@ -405,8 +406,8 @@ export function SystemLifecyclePanel({ state, onRefresh }: SystemLifecyclePanelP
           <div class="row" style={{ justifyContent: 'space-between', marginBottom: '6px', gap: '8px' }}>
             <strong style={{ fontSize: '12px' }}>
               {updateAvail
-                ? `待更新版本日志（来源：GitHub Releases RSS）`
-                : '最近版本更新日志（来源：GitHub Releases RSS）'}
+                ? '待更新版本日志'
+                : '最近版本更新日志'}
             </strong>
             {sysStatus?.release_url && (
               <a

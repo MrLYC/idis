@@ -27,7 +27,8 @@ fn main() {
                 .flag("-fobjc-arc")
                 .flag("-fmodules")
                 .flag("-Wall")
-                .flag("-Wno-deprecated-declarations");
+                .flag("-Wno-deprecated-declarations")
+                .flag("-Wno-nullability-completeness");
             if let Ok(raw_san) = std::env::var("IDIS_BRIDGE_SANITIZER") {
                 let mut valid = Vec::new();
                 for part in raw_san.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -68,6 +69,16 @@ fn main() {
                 }
             }
             build.compile("idis_macos_bridge");
+
+            // `rustc` passes `-nodefaultlibs` to Apple Clang (especially noticeable under fat LTO),
+            // which omits `libclang_rt.osx.a` that provides `___isPlatformVersionAtLeast` for
+            // `@available(macOS 14.0, *)` runtime checks in `macos/*.m`. Link it explicitly.
+            if let Some(darwin_dir) = macos_clang_darwin_runtime_dir() {
+                if darwin_dir.join("libclang_rt.osx.a").exists() {
+                    println!("cargo:rustc-link-search=native={}", darwin_dir.display());
+                    println!("cargo:rustc-link-lib=static=clang_rt.osx");
+                }
+            }
 
             for fw in [
                 "Foundation",

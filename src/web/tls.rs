@@ -7,11 +7,11 @@
 //!   Document Picture-in-Picture, native Clipboard API, and WebCodecs.
 
 use anyhow::{Context, Result};
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::ServerConnection;
 use serde::Serialize;
-use std::fs::File;
-use std::io::{self, BufReader, Cursor, Read, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -68,27 +68,20 @@ pub fn load_tls_from_files(
     dns_name: Option<String>,
 ) -> Result<TlsRuntime> {
     ensure_crypto_provider();
-    let cert_file = File::open(cert_path)
-        .with_context(|| format!("无法打开 TLS 证书文件: {}", cert_path.display()))?;
-    let mut cert_reader = BufReader::new(cert_file);
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
+        .with_context(|| format!("无法打开 TLS 证书文件: {}", cert_path.display()))?
         .collect::<std::result::Result<Vec<_>, _>>()
         .with_context(|| format!("解析 TLS 证书 PEM 失败: {}", cert_path.display()))?;
     if certs.is_empty() {
         anyhow::bail!("TLS 证书文件中未找到有效证书: {}", cert_path.display());
     }
 
-    let key_file = File::open(key_path)
-        .with_context(|| format!("无法打开 TLS 私钥文件: {}", key_path.display()))?;
-    let mut key_reader = BufReader::new(key_file);
-    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)
-        .with_context(|| format!("解析 TLS 私钥 PEM 失败: {}", key_path.display()))?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "TLS 私钥文件中未找到有效私钥 (PKCS#8 / RSA / EC): {}",
-                key_path.display()
-            )
-        })?;
+    let key: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_file(key_path).with_context(|| {
+        format!(
+            "解析 TLS 私钥 PEM 失败 (PKCS#8 / RSA / EC): {}",
+            key_path.display()
+        )
+    })?;
 
     let mut cfg = rustls::ServerConfig::builder()
         .with_no_client_auth()
@@ -114,14 +107,11 @@ pub fn load_tls_from_pem_bytes(
     dns_name: Option<String>,
 ) -> Result<TlsRuntime> {
     ensure_crypto_provider();
-    let mut cert_reader = BufReader::new(Cursor::new(cert_pem));
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
         .collect::<std::result::Result<Vec<_>, _>>()
         .context("failed to parse in-memory TLS cert PEM")?;
-    let mut key_reader = BufReader::new(Cursor::new(key_pem));
-    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)
-        .context("failed to parse in-memory TLS key PEM")?
-        .ok_or_else(|| anyhow::anyhow!("no private key found in PEM"))?;
+    let key: PrivateKeyDer<'static> = PrivateKeyDer::from_pem_slice(key_pem)
+        .context("failed to parse in-memory TLS key PEM")?;
     let mut cfg = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)

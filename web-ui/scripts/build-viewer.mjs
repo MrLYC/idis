@@ -54,7 +54,7 @@ const html = template
 if (/<script[^>]+src=["']https?:/i.test(html) || /<link[^>]+href=["']https?:/i.test(html)) {
   throw new Error('Refusing to sync viewer.html: external CDN reference detected');
 }
-for (const reqId of ['screenVideo', 'remoteCursorOverlay', 'mobileKbdDock', 'fsHudDragHandle', 'controlHotkeyPopover']) {
+for (const reqId of ['screenVideo', 'mobileKbdDock', 'fsHudDragHandle', 'controlHotkeyPopover']) {
   if (!html.includes(`id="${reqId}"`)) {
     throw new Error(`Refusing to sync viewer.html: missing required element #${reqId}`);
   }

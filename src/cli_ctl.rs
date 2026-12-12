@@ -5,7 +5,7 @@
 use anyhow::{anyhow, Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{json, Value};
-use std::io::{BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1063,13 +1063,13 @@ fn build_tls_client_config(
         ));
     }
 
+    use rustls::pki_types::pem::PemObject as _;
     let mut roots = rustls::RootCertStore::empty();
     let mut loaded_any = false;
     if let Some(path) = ca_cert {
-        let f = std::fs::File::open(path)
+        let iter = rustls::pki_types::CertificateDer::pem_file_iter(path)
             .with_context(|| format!("读取自定义 CA 证书失败: {}", path.display()))?;
-        let mut rd = BufReader::new(f);
-        for cert in rustls_pemfile::certs(&mut rd) {
+        for cert in iter {
             let der = cert.context("解析自定义 CA PEM 证书失败")?;
             if roots.add(der).is_ok() {
                 loaded_any = true;
@@ -1082,9 +1082,8 @@ fn build_tls_client_config(
             "/etc/pki/tls/certs/ca-bundle.crt",
             "/etc/ssl/ca-bundle.pem",
         ] {
-            if let Ok(f) = std::fs::File::open(candidate) {
-                let mut rd = BufReader::new(f);
-                for cert in rustls_pemfile::certs(&mut rd).flatten() {
+            if let Ok(iter) = rustls::pki_types::CertificateDer::pem_file_iter(candidate) {
+                for cert in iter.flatten() {
                     if roots.add(cert).is_ok() {
                         loaded_any = true;
                     }

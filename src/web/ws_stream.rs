@@ -766,12 +766,6 @@ pub(super) fn handle_ws_stream(
     let mut last_sent_control = false;
     let mut last_sent_can_toggle = false;
     let mut last_sent_cursor_enabled = false;
-    let mut last_cursor_state: Option<(bool, u16, u16, u16, u16)> = None;
-    let mut last_cursor_png_hash: u64 = 0;
-    let mut cursor_png_probed = false;
-    let mut last_cursor_poll = Instant::now() - Duration::from_secs(1);
-    let mut last_cursor_png_poll = Instant::now() - Duration::from_secs(1);
-    let mut last_cursor_motion = Instant::now() - Duration::from_secs(1);
     let mut last_sent_source: Option<(&'static str, bool)> = None;
     let mut last_sent_epoch: u64 = 0;
     let mut last_sent_init_gen: u64 = 0;
@@ -1016,9 +1010,6 @@ pub(super) fn handle_ws_stream(
             local_mux_epoch = local_mux_epoch.wrapping_add(1).max(1);
             local_init_sent = false;
             first_frame_sent = false;
-            last_cursor_state = None;
-            last_cursor_png_hash = 0;
-            cursor_png_probed = false;
             screen_started_at = Instant::now();
             offscreen_hint_sent = false;
             zero_frame_warn_sent = false;
@@ -1120,17 +1111,15 @@ pub(super) fn handle_ws_stream(
             last_sent_can_toggle = cur_can_toggle;
         }
 
-        // 2d) Client-side cursor overlay (`cursor_mode` JSON + 0x04 position + 0x05 PNG shape).
-        //     Active when `web_client_cursor` is enabled on a Web-owned capture (with no active PiP
-        //     viewer on that capture), OR when mirroring an iPad session whose `client_cursor` hides
-        //     the OS cursor. Works for both direct WS viewers and P2P relay child viewers.
+        // 2d) Client-side cursor mode (`cursor_mode` JSON edge notification).
+        //     Active when `web_client_cursor` hides the server OS cursor in video so the browser
+        //     keeps its own native cursor visible without bitmap overlay polling.
         let cur_tab_hidden_for_cursor = tab_hidden.load(Ordering::Acquire);
-        let cursor_src = if cur_lock_paused || cur_tab_hidden_for_cursor {
-            None
+        let cur_cursor_enabled = if cur_lock_paused || cur_tab_hidden_for_cursor {
+            false
         } else {
-            state.registry.resolve_web_viewer_cursor_source(viewer_id)
+            state.registry.is_web_viewer_client_cursor_enabled(viewer_id)
         };
-        let cur_cursor_enabled = cursor_src.as_ref().is_some_and(|(_, _, en)| *en);
         if cur_cursor_enabled != last_sent_cursor_enabled {
             let meta = serde_json::json!({
                 "type": "cursor_mode",
@@ -1160,108 +1149,6 @@ pub(super) fn handle_ws_stream(
                 break;
             }
             last_sent_cursor_enabled = cur_cursor_enabled;
-            last_cursor_state = None;
-            last_cursor_png_hash = 0;
-            cursor_png_probed = false;
-            last_cursor_poll = Instant::now() - Duration::from_secs(1);
-            last_cursor_png_poll = Instant::now() - Duration::from_secs(1);
-        }
-        if cur_cursor_enabled {
-            let poll_interval = if last_cursor_motion.elapsed() < Duration::from_millis(300) {
-                Duration::from_millis(16)
-            } else {
-                Duration::from_millis(33)
-            };
-            if last_cursor_poll.elapsed() >= poll_interval {
-                last_cursor_poll = Instant::now();
-                if let Some((ref cap_hdl, (vw, vh), true)) = cursor_src {
-                    if vw > 0 && vh > 0 {
-                        if let Ok(g) = cap_hdl.try_lock() {
-                            let cur_pos = g.query_cursor();
-                            let mut png_frame: Option<Vec<u8>> = None;
-                            if let Some(ref c) = cur_pos {
-                                if c.visible
-                                    && (!cursor_png_probed
-                                        || last_cursor_png_poll.elapsed()
-                                            >= Duration::from_millis(125))
-                                {
-                                    cursor_png_probed = true;
-                                    last_cursor_png_poll = Instant::now();
-                                    if let Some(png) =
-                                        g.cursor_image_png_if_changed(&mut last_cursor_png_hash)
-                                    {
-                                        let mut buf = Vec::with_capacity(4 + png.len());
-                                        buf.extend_from_slice(
-                                            &(vw.min(u16::MAX as u32) as u16).to_be_bytes(),
-                                        );
-                                        buf.extend_from_slice(
-                                            &(vh.min(u16::MAX as u32) as u16).to_be_bytes(),
-                                        );
-                                        buf.extend_from_slice(&png);
-                                        png_frame =
-                                            Some(p2p::build_ws_frame_with_prefix(0x2, 0x05, &buf));
-                                    }
-                                }
-                            }
-                            let fresh_pos = if png_frame.is_some() {
-                                g.query_cursor().or(cur_pos)
-                            } else {
-                                cur_pos
-                            };
-                            drop(g);
-                            let mut pos_frame: Option<Vec<u8>> = None;
-                            if let Some(c) = fresh_pos {
-                                let vw16 = vw.min(u16::MAX as u32) as u16;
-                                let vh16 = vh.min(u16::MAX as u32) as u16;
-                                let x16 = c.x.min(vw).min(u16::MAX as u32) as u16;
-                                let y16 = c.y.min(vh).min(u16::MAX as u32) as u16;
-                                let next_state = (c.visible, x16, y16, vw16, vh16);
-                                if png_frame.is_some() || last_cursor_state != Some(next_state) {
-                                    last_cursor_state = Some(next_state);
-                                    last_cursor_motion = Instant::now();
-                                    let mut payload = [0u8; 9];
-                                    payload[0] = u8::from(c.visible);
-                                    payload[1..3].copy_from_slice(&x16.to_be_bytes());
-                                    payload[3..5].copy_from_slice(&y16.to_be_bytes());
-                                    payload[5..7].copy_from_slice(&vw16.to_be_bytes());
-                                    payload[7..9].copy_from_slice(&vh16.to_be_bytes());
-                                    pos_frame = Some(p2p::build_ws_frame_with_prefix(
-                                        0x2, 0x04, &payload,
-                                    ));
-                                }
-                            }
-                            if png_frame.is_some() || pos_frame.is_some() {
-                                let mut w = shared_writer.lock().unwrap();
-                                if kicked_io.load(Ordering::Acquire) {
-                                    if state.registry.is_web_lock_disconnect_blocking() {
-                                        kicked_by_lock = true;
-                                    } else {
-                                        kicked_by_admin = true;
-                                    }
-                                    break;
-                                }
-                                let dl = Instant::now() + Duration::from_secs(5);
-                                let write_res = match (&png_frame, &pos_frame) {
-                                    (Some(pf), Some(posf)) => {
-                                        w.write_vectored_with_deadline(&[pf, posf], dl)
-                                    }
-                                    (Some(pf), None) => w.write_vectored_with_deadline(&[pf], dl),
-                                    (None, Some(posf)) => {
-                                        w.write_vectored_with_deadline(&[posf], dl)
-                                    }
-                                    (None, None) => Ok(()),
-                                };
-                                drop(w);
-                                if write_res.is_err() {
-                                    write_failed = true;
-                                    main_write_failed.store(true, Ordering::Release);
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
         }
 
         // 3) Seed a static cached IDR on initial connect or P2P->WS fallback for instant display,
@@ -1403,16 +1290,7 @@ pub(super) fn handle_ws_stream(
             state.registry.request_keyframe_for_viewer(viewer_id);
         }
 
-        let recv_timeout = if cur_cursor_enabled {
-            if last_cursor_motion.elapsed() < Duration::from_millis(300) {
-                Duration::from_millis(16)
-            } else {
-                Duration::from_millis(33)
-            }
-        } else {
-            Duration::from_millis(120)
-        };
-        match sub.rx.recv_timeout_shared_tagged(recv_timeout) {
+        match sub.rx.recv_timeout_shared_tagged(Duration::from_millis(120)) {
             Ok((frame_seq, frame_source_epoch, frame, ov)) => {
                 let live_target_screen = sub.target_screen();
                 let live_screen_epoch = sub.screen_epoch();

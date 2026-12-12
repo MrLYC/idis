@@ -9323,9 +9323,9 @@ E0rVc0xUC7oGxvDu5Jjwc0tH/fGSeJqg+rh1d4KzYa6JDWqAunsy6Pm6\n\
     }
 
     // Build rustls ClientConfig trusting TEST_CA_PEM
+    use rustls::pki_types::pem::PemObject as _;
     let mut root_store = rustls::RootCertStore::empty();
-    let mut rd = std::io::BufReader::new(std::io::Cursor::new(TEST_CA_PEM));
-    for cert in rustls_pemfile::certs(&mut rd) {
+    for cert in rustls::pki_types::CertificateDer::pem_slice_iter(TEST_CA_PEM) {
         root_store.add(cert.unwrap()).unwrap();
     }
     let client_cfg = Arc::new(
@@ -10726,12 +10726,11 @@ fn web_client_cursor_ws_overlay_and_pip_fallback_e2e() {
         "expected web.client_cursor persisted in YAML:\n{yaml_text}"
     );
 
-    // 4) Viewer MUST receive cursor_mode=true, binary 0x05 PNG cursor, and binary 0x04 cursor position
+    // 4) Viewer MUST receive cursor_mode=true JSON (and MUST NOT emit obsolete 0x04/0x05 cursor bitmap frames)
     let mut saw_mode_on = false;
-    let mut saw_pos = false;
-    let mut saw_png = false;
+    let mut saw_legacy_cursor_bin = false;
     let t1 = Instant::now();
-    while t1.elapsed() < Duration::from_secs(4) && !(saw_mode_on && saw_pos && saw_png) {
+    while t1.elapsed() < Duration::from_secs(4) && !saw_mode_on {
         if let Some((op, payload)) = ws_read(&mut ws) {
             if op == 0x1 {
                 if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) {
@@ -10739,27 +10738,16 @@ fn web_client_cursor_ws_overlay_and_pip_fallback_e2e() {
                         saw_mode_on = true;
                     }
                 }
-            } else if op == 0x2 && !payload.is_empty() {
-                if payload[0] == 0x04 && payload.len() >= 10 {
-                    let vis = payload[1];
-                    let vw = u16::from_be_bytes([payload[6], payload[7]]);
-                    let vh = u16::from_be_bytes([payload[8], payload[9]]);
-                    assert_eq!(vis, 1, "mock cursor should be visible");
-                    assert!(vw > 0 && vh > 0, "cursor frame must carry positive video dimensions");
-                    saw_pos = true;
-                } else if payload[0] == 0x05 && payload.len() > 13 {
-                    let vw = u16::from_be_bytes([payload[1], payload[2]]);
-                    let vh = u16::from_be_bytes([payload[3], payload[4]]);
-                    assert!(vw > 0 && vh > 0);
-                    assert_eq!(&payload[5..9], b"\x89PNG", "0x05 cursor image must carry PNG signature");
-                    saw_png = true;
-                }
+            } else if op == 0x2 && !payload.is_empty() && matches!(payload[0], 0x04 | 0x05) {
+                saw_legacy_cursor_bin = true;
             }
         }
     }
     assert!(saw_mode_on, "expected cursor_mode=true JSON frame");
-    assert!(saw_pos, "expected 0x04 binary cursor position frame");
-    assert!(saw_png, "expected 0x05 binary cursor PNG frame");
+    assert!(
+        !saw_legacy_cursor_bin,
+        "viewer WS stream must no longer poll/send unused 0x04/0x05 cursor bitmap frames"
+    );
 
     // 5) Entering native Video PiP MUST temporarily fall back to composited cursor (cursor_mode=false)
     ws_send_text(&mut ws, r#"{"type":"viewer_pip","active":true}"#);

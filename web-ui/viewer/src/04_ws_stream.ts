@@ -376,14 +376,7 @@ function startStream() {
     const bytes = new Uint8Array(ev.data);
     if (bytes.length < 2) return;
     const binKind = bytes[0];
-    if (binKind === 4) {
-      handleRemoteCursorPosPacket(bytes.subarray(1));
-      return;
-    }
-    if (binKind === 5) {
-      handleRemoteCursorPngPacket(bytes.subarray(1));
-      return;
-    }
+    if (binKind === 4 || binKind === 5) return;
     gotFrame = true;
     handleStreamBinary(binKind, bytes.subarray(1), false);
   };

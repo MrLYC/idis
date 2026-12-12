@@ -126,6 +126,8 @@ void id_macos_get_host_info(IDHostInfo *out) {
 @public
     _Atomic BOOL _stopped;
     _Atomic uint64_t _republishAfterNs;
+    os_unfair_lock _rlLock;
+    CFRunLoopRef _runLoop;
     io_connect_t _powerPort;
     IONotificationPortRef _powerNotifyPort;
     io_object_t _powerNotifier;
@@ -137,6 +139,7 @@ void id_macos_get_host_info(IDHostInfo *out) {
 @property (nonatomic, strong) NSNetService *dataService;
 @property (nonatomic, strong) NSThread *runThread;
 @property (nonatomic, strong) dispatch_queue_t powerQueue;
+- (void)wakeRunLoop;
 @end
 
 static uint64_t id_monotonic_ns(void) {
@@ -159,6 +162,7 @@ static void bonjour_power_callback(void *refCon, io_service_t service, natural_t
                 // Delay 2.0s after wake so Wi-Fi/DHCP associates before republishing fresh NSNetService instances.
                 uint64_t target = id_monotonic_ns() + (uint64_t)(2000ULL * NSEC_PER_MSEC);
                 atomic_store_explicit(&runner->_republishAfterNs, target, memory_order_release);
+                [runner wakeRunLoop];
             }
             break;
         default:
@@ -167,6 +171,24 @@ static void bonjour_power_callback(void *refCon, io_service_t service, natural_t
 }
 
 @implementation IDBonjourRunner
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _rlLock = OS_UNFAIR_LOCK_INIT;
+        _runLoop = NULL;
+    }
+    return self;
+}
+
+- (void)wakeRunLoop {
+    os_unfair_lock_lock(&_rlLock);
+    CFRunLoopRef rl = _runLoop;
+    if (rl) {
+        CFRunLoopStop(rl);
+    }
+    os_unfair_lock_unlock(&_rlLock);
+}
+
 - (void)startWithName:(NSString *)name telemetryPort:(uint16_t)tPort dataPort:(uint16_t)dPort {
     atomic_store_explicit(&_stopped, NO, memory_order_release);
     atomic_store_explicit(&_republishAfterNs, 0, memory_order_release);
@@ -223,6 +245,7 @@ static void bonjour_power_callback(void *refCon, io_service_t service, natural_t
     if (!atomic_load_explicit(&_stopped, memory_order_acquire)) {
         uint64_t retryAt = id_monotonic_ns() + (uint64_t)(3000ULL * NSEC_PER_MSEC);
         atomic_store_explicit(&_republishAfterNs, retryAt, memory_order_release);
+        [self wakeRunLoop];
     }
 }
 
@@ -233,22 +256,47 @@ static void bonjour_power_callback(void *refCon, io_service_t service, natural_t
 - (void)threadMain {
     @autoreleasepool {
         NSRunLoop *rl = [NSRunLoop currentRunLoop];
+        os_unfair_lock_lock(&_rlLock);
+        _runLoop = CFRunLoopGetCurrent();
+        os_unfair_lock_unlock(&_rlLock);
+
         [self publishFreshOnRunLoop:rl];
         while (!atomic_load_explicit(&_stopped, memory_order_acquire)) {
-            BOOL ran = [rl runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.25]];
-            if (!ran && !atomic_load_explicit(&_stopped, memory_order_acquire)) {
-                usleep(250000);
-            }
-            uint64_t due = atomic_load_explicit(&_republishAfterNs, memory_order_acquire);
-            if (due != 0 && id_monotonic_ns() >= due) {
-                if (atomic_compare_exchange_strong_explicit(
-                        &_republishAfterNs, &due, 0, memory_order_acq_rel, memory_order_acquire)
-                    && !atomic_load_explicit(&_stopped, memory_order_acquire)) {
-                    id_diag_log("bonjour_republish", @"name=%@", self.serviceName);
-                    [self publishFreshOnRunLoop:rl];
+            @autoreleasepool {
+                double waitSecs = 60.0;
+                uint64_t due = atomic_load_explicit(&_republishAfterNs, memory_order_acquire);
+                if (due != 0) {
+                    uint64_t nowNs = id_monotonic_ns();
+                    if (nowNs >= due) {
+                        waitSecs = 0.0;
+                    } else {
+                        double rem = (double)(due - nowNs) / (double)NSEC_PER_SEC;
+                        if (rem < waitSecs) waitSecs = rem;
+                        if (waitSecs < 0.05) waitSecs = 0.05;
+                    }
+                }
+                if (waitSecs > 0.0) {
+                    BOOL ran = [rl runMode:NSDefaultRunLoopMode
+                                beforeDate:[NSDate dateWithTimeIntervalSinceNow:waitSecs]];
+                    if (!ran && !atomic_load_explicit(&_stopped, memory_order_acquire)) {
+                        usleep(100000);
+                    }
+                }
+                due = atomic_load_explicit(&_republishAfterNs, memory_order_acquire);
+                if (due != 0 && id_monotonic_ns() >= due) {
+                    if (atomic_compare_exchange_strong_explicit(
+                            &_republishAfterNs, &due, 0, memory_order_acq_rel, memory_order_acquire)
+                        && !atomic_load_explicit(&_stopped, memory_order_acquire)) {
+                        id_diag_log("bonjour_republish", @"name=%@", self.serviceName);
+                        [self publishFreshOnRunLoop:rl];
+                    }
                 }
             }
         }
+        os_unfair_lock_lock(&_rlLock);
+        _runLoop = NULL;
+        os_unfair_lock_unlock(&_rlLock);
+
         if (self.telemetryService) {
             self.telemetryService.delegate = nil;
             [self.telemetryService stop];
@@ -263,6 +311,7 @@ static void bonjour_power_callback(void *refCon, io_service_t service, natural_t
 
 - (void)stop {
     atomic_store_explicit(&_stopped, YES, memory_order_release);
+    [self wakeRunLoop];
     if (_powerNotifier) {
         IODeregisterForSystemPower(&_powerNotifier);
         _powerNotifier = 0;
@@ -862,18 +911,21 @@ static CVPixelBufferRef id_pixel_buffer_from_cgimage(CGImageRef image, uint32_t 
     }
     void *base = CVPixelBufferGetBaseAddress(pb);
     size_t bpr = CVPixelBufferGetBytesPerRow(pb);
-    CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    if (!cs) cs = CGColorSpaceCreateDeviceRGB();
+    static CGColorSpaceRef sCachedColorSpace = NULL;
+    static dispatch_once_t sColorSpaceOnce;
+    dispatch_once(&sColorSpaceOnce, ^{
+        sCachedColorSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!sCachedColorSpace) sCachedColorSpace = CGColorSpaceCreateDeviceRGB();
+    });
     CGContextRef ctx = CGBitmapContextCreate(
         base,
         w,
         h,
         8,
         bpr,
-        cs,
+        sCachedColorSpace,
         (CGBitmapInfo)(kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst)
     );
-    if (cs) CGColorSpaceRelease(cs);
     if (!ctx) {
         CVPixelBufferUnlockBaseAddress(pb, 0);
         CVPixelBufferRelease(pb);
@@ -988,6 +1040,11 @@ static CVPixelBufferRef id_pixel_buffer_from_cgimage(CGImageRef image, uint32_t 
 @property (nonatomic, assign) uint32_t fallbackWidth;
 @property (nonatomic, assign) uint32_t fallbackHeight;
 - (void)handleVTEncodeFailure:(OSStatus)status isRefine:(BOOL)isRefine;
+- (SCStreamConfiguration *)buildSCStreamConfigWithWidth:(uint32_t)cfgW
+                                                 height:(uint32_t)cfgH
+                                                    fps:(uint32_t)fps
+                                                scFrame:(CGRect)scFrame
+                                                   tier:(uint32_t)tier API_AVAILABLE(macos(12.3));
 - (void)scheduleCaptureRestartAfterMs:(int64_t)delayMs targetW:(uint32_t)targetW targetH:(uint32_t)targetH attempt:(int)attempt;
 - (void)processFallbackPixelBuffer:(CVPixelBufferRef)pb sourceTag:(const char *)sourceTag;
 - (void)startFallbackPollLockedWithFilter:(id)filter config:(id)cfg width:(uint32_t)w height:(uint32_t)h fps:(uint32_t)fps;
@@ -1170,6 +1227,47 @@ static inline CMTime id_sc_min_frame_interval(uint32_t fps) {
 }
 
 @implementation IDCaptureController
+
+- (SCStreamConfiguration *)buildSCStreamConfigWithWidth:(uint32_t)cfgW
+                                                 height:(uint32_t)cfgH
+                                                    fps:(uint32_t)fps
+                                                scFrame:(CGRect)scFrame
+                                                   tier:(uint32_t)tier API_AVAILABLE(macos(12.3)) {
+    BOOL isSingleWindow = (self.windowID != 0);
+    SCStreamConfiguration *cfg = [SCStreamConfiguration new];
+    cfg.width = cfgW;
+    cfg.height = cfgH;
+    cfg.scalesToFit = YES;
+    if (isSingleWindow) {
+        if ([cfg respondsToSelector:NSSelectorFromString(@"setPreservesAspectRatio:")]) {
+            [cfg setValue:@(YES) forKey:@"preservesAspectRatio"];
+        }
+        if ([cfg respondsToSelector:NSSelectorFromString(@"setIgnoreShadowsSingleWindow:")]) {
+            [cfg setValue:@(YES) forKey:@"ignoreShadowsSingleWindow"];
+        }
+        if ([cfg respondsToSelector:NSSelectorFromString(@"setIncludeChildWindows:")]) {
+            [cfg setValue:@(NO) forKey:@"includeChildWindows"];
+        }
+    }
+    cfg.showsCursor = atomic_load_explicit(&self->_atomicShowCursor, memory_order_acquire);
+    if (tier == 0) {
+        // Tier 0: native NV12 + matched backing resolution (62.5% less bandwidth on Apple Silicon).
+        id_configure_sc_capture_resolution(cfg, isSingleWindow, cfgW, cfgH, scFrame);
+        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        cfg.colorSpaceName = kCGColorSpaceSRGB;
+        cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
+    } else {
+        // Tier 1/2: minimal 32BGRA config for Intel/AMD GPU ScreenCaptureKit compatibility;
+        // keep captureResolution matched on single windows so 1x hiDPI never clips to 1/4 quadrant.
+        if (isSingleWindow) {
+            id_configure_sc_capture_resolution(cfg, YES, cfgW, cfgH, scFrame);
+        }
+        cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+    }
+    cfg.minimumFrameInterval = id_sc_min_frame_interval(fps);
+    cfg.queueDepth = 4;
+    return cfg;
+}
 
 - (void)queryDisplayLogicalWidth:(uint32_t *)outLogW
                    logicalHeight:(uint32_t *)outLogH
@@ -2221,40 +2319,13 @@ static void id_configure_sc_capture_resolution(
                         fit_capture_to_sc_frame(&cfgW, &cfgH, scFrame, self.hiDPI, self.maxPixelEdge);
                     }
 
-                    SCStreamConfiguration *cfg = [SCStreamConfiguration new];
-                    cfg.width = cfgW;
-                    cfg.height = cfgH;
-                    cfg.scalesToFit = YES;
-                    if (isSingleWindow) {
-                        if ([cfg respondsToSelector:NSSelectorFromString(@"setPreservesAspectRatio:")]) {
-                            [cfg setValue:@(YES) forKey:@"preservesAspectRatio"];
-                        }
-                        if ([cfg respondsToSelector:NSSelectorFromString(@"setIgnoreShadowsSingleWindow:")]) {
-                            [cfg setValue:@(YES) forKey:@"ignoreShadowsSingleWindow"];
-                        }
-                        if ([cfg respondsToSelector:NSSelectorFromString(@"setIncludeChildWindows:")]) {
-                            [cfg setValue:@(NO) forKey:@"includeChildWindows"];
-                        }
-                    }
-                    BOOL wantCursor = atomic_load_explicit(&self->_atomicShowCursor, memory_order_acquire);
-                    cfg.showsCursor = wantCursor;
-                    if (tier == 0) {
-                        // Tier 0: native NV12 + matched backing resolution (62.5% less bandwidth on Apple Silicon).
-                        id_configure_sc_capture_resolution(cfg, isSingleWindow, cfgW, cfgH, scFrame);
-                        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-                        cfg.colorSpaceName = kCGColorSpaceSRGB;
-                        cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
-                    } else {
-                        // Tier 1/2: minimal 32BGRA config for Intel/AMD GPU ScreenCaptureKit compatibility;
-                        // keep captureResolution matched on single windows so 1x hiDPI never clips to 1/4 quadrant.
-                        if (isSingleWindow) {
-                            id_configure_sc_capture_resolution(cfg, YES, cfgW, cfgH, scFrame);
-                        }
-                        cfg.pixelFormat = kCVPixelFormatType_32BGRA;
-                    }
-                    cfg.minimumFrameInterval = id_sc_min_frame_interval(fps);
+                    SCStreamConfiguration *cfg = [self buildSCStreamConfigWithWidth:cfgW
+                                                                             height:cfgH
+                                                                                fps:fps
+                                                                            scFrame:scFrame
+                                                                               tier:tier];
+                    BOOL wantCursor = cfg.showsCursor;
                     atomic_store_explicit(&self->_scConfiguredFps, fps > 0 ? fps : 30, memory_order_release);
-                    cfg.queueDepth = 4;
 
                     if (tier >= 2 && !isSingleWindow) {
                         wantCgFallback = YES;
@@ -2651,21 +2722,11 @@ static void id_configure_sc_capture_resolution(
                             cachedScFrame = CGRectMake(0, 0, strongSelf.lastWindowLogW, strongSelf.lastWindowLogH);
                         }
                         uint32_t effFps = strongSelf.fps > 0 ? strongSelf.fps : 30;
-                        SCStreamConfiguration *cfg = [SCStreamConfiguration new];
-                        cfg.width = nextW;
-                        cfg.height = nextH;
-                        cfg.scalesToFit = YES;
-                        id_configure_sc_capture_resolution(cfg, YES, nextW, nextH, cachedScFrame);
-                        if (curTier == 0) {
-                            cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-                            cfg.colorSpaceName = kCGColorSpaceSRGB;
-                            cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
-                        } else {
-                            cfg.pixelFormat = kCVPixelFormatType_32BGRA;
-                        }
-                        cfg.minimumFrameInterval = id_sc_min_frame_interval(effFps);
-                        cfg.queueDepth = 4;
-                        cfg.showsCursor = atomic_load_explicit(&strongSelf->_atomicShowCursor, memory_order_acquire);
+                        SCStreamConfiguration *cfg = [strongSelf buildSCStreamConfigWithWidth:nextW
+                                                                                       height:nextH
+                                                                                          fps:effFps
+                                                                                      scFrame:cachedScFrame
+                                                                                         tier:curTier];
 
                         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
                         __block NSError *updErr = nil;
@@ -3010,17 +3071,23 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
     double scScaleFactor = 0.0;
     double scContentScale = 0.0;
     CGRect scContentRect = CGRectZero;
-    if (@available(macOS 12.3, *)) {
-        CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
-        if (attachments && CFArrayGetCount(attachments) > 0) {
-            NSDictionary *att = (__bridge NSDictionary *)CFArrayGetValueAtIndex(attachments, 0);
-            NSNumber *sf = att[SCStreamFrameInfoScaleFactor];
-            if (sf) scScaleFactor = sf.doubleValue;
-            NSNumber *cs = att[SCStreamFrameInfoContentScale];
-            if (cs) scContentScale = cs.doubleValue;
-            CFDictionaryRef crDict = (__bridge CFDictionaryRef)att[SCStreamFrameInfoContentRect];
-            if (crDict) {
-                CGRectMakeWithDictionaryRepresentation(crDict, &scContentRect);
+    BOOL needAttachments = (self.windowID != 0)
+        || !atomic_load_explicit(&_loggedFirstPb, memory_order_acquire)
+        || pbW != self.encWidth
+        || pbH != self.encHeight;
+    if (needAttachments) {
+        if (@available(macOS 12.3, *)) {
+            CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+            if (attachments && CFArrayGetCount(attachments) > 0) {
+                NSDictionary *att = (__bridge NSDictionary *)CFArrayGetValueAtIndex(attachments, 0);
+                NSNumber *sf = att[SCStreamFrameInfoScaleFactor];
+                if (sf) scScaleFactor = sf.doubleValue;
+                NSNumber *cs = att[SCStreamFrameInfoContentScale];
+                if (cs) scContentScale = cs.doubleValue;
+                CFDictionaryRef crDict = (__bridge CFDictionaryRef)att[SCStreamFrameInfoContentRect];
+                if (crDict) {
+                    CGRectMakeWithDictionaryRepresentation(crDict, &scContentRect);
+                }
             }
         }
     }
@@ -3631,21 +3698,11 @@ static void id_unlock_keepalive_timer_cb(CFRunLoopTimerRef timer, void *info) {
                     fit_capture_to_sc_frame(&cfgW, &cfgH, cachedScFrame, self.hiDPI, effMaxEdge);
                 }
 
-                SCStreamConfiguration *cfg = [SCStreamConfiguration new];
-                cfg.width = cfgW;
-                cfg.height = cfgH;
-                cfg.scalesToFit = YES;
-                if (curTier == 0) {
-                    id_configure_sc_capture_resolution(cfg, self.windowID != 0, cfgW, cfgH, cachedScFrame);
-                    cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-                    cfg.colorSpaceName = kCGColorSpaceSRGB;
-                    cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2;
-                } else {
-                    cfg.pixelFormat = kCVPixelFormatType_32BGRA;
-                }
-                cfg.minimumFrameInterval = id_sc_min_frame_interval(effFps);
-                cfg.queueDepth = 4;
-                cfg.showsCursor = atomic_load_explicit(&self->_atomicShowCursor, memory_order_acquire);
+                SCStreamConfiguration *cfg = [self buildSCStreamConfigWithWidth:cfgW
+                                                                         height:cfgH
+                                                                            fps:effFps
+                                                                        scFrame:cachedScFrame
+                                                                           tier:curTier];
 
                 dispatch_semaphore_t sem = dispatch_semaphore_create(0);
                 __block NSError *updErr = nil;
@@ -6743,4 +6800,33 @@ int32_t id_macos_power_status(
         if (out_percent) *out_percent = percent;
         return 1;
     }
+}
+
+#include <mach/mach.h>
+
+int id_macos_process_resources(uint64_t *out_rss_bytes, uint64_t *out_threads) {
+    int ok = 0;
+    if (out_rss_bytes) {
+        struct mach_task_basic_info info;
+        mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+        if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) == KERN_SUCCESS) {
+            *out_rss_bytes = (uint64_t)info.resident_size;
+            ok = 1;
+        }
+    }
+    if (out_threads) {
+        thread_act_array_t threads = NULL;
+        mach_msg_type_number_t thread_count = 0;
+        if (task_threads(mach_task_self(), &threads, &thread_count) == KERN_SUCCESS) {
+            *out_threads = (uint64_t)thread_count;
+            if (threads) {
+                for (mach_msg_type_number_t i = 0; i < thread_count; i++) {
+                    mach_port_deallocate(mach_task_self(), threads[i]);
+                }
+                vm_deallocate(mach_task_self(), (vm_address_t)threads, thread_count * sizeof(thread_act_t));
+            }
+            ok = 1;
+        }
+    }
+    return ok;
 }

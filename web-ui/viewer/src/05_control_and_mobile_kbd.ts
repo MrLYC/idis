@@ -80,7 +80,6 @@ function toggleControlLocalCursor() {
   } catch (_) {}
   syncLocalCursorToggleUi();
   sendViewerCursorModePref();
-  renderRemoteCursor();
   syncRemoteCursorLocalHide();
   showToast(
     showLocalCursorInControl
@@ -229,30 +228,13 @@ function updateControlUi() {
   syncRemoteCursorLocalHide();
 }
 
-const FALLBACK_CURSOR_SVG_URI =
-  'data:image/svg+xml;utf8,' +
-  encodeURIComponent(
-    '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">' +
-    '<path d="M2 2 L2 19 L6.8 14.5 L10.2 21.5 L12.8 20.2 L9.4 13.3 L15.8 13.3 Z" fill="#ffffff" stroke="#0b0f14" stroke-width="1.6" stroke-linejoin="round"/></svg>'
-  );
-
 let clientCursorEnabled = false;
-let remoteCursorVisible = false;
-let remoteCursorX = 0;
-let remoteCursorY = 0;
-let remoteCursorVw = 0;
-let remoteCursorVh = 0;
-let remoteCursorPngUrl: string | null = null;
-let remoteCursorPngRefW = 0;
-let remoteCursorPngRefH = 0;
-let remoteCursorPngNatW = 0;
-let remoteCursorPngNatH = 0;
 
 function syncRemoteCursorLocalHide() {
   const stage = document.getElementById('viewerStage');
   if (!stage) return;
   // When client-side cursor mode is active, the host video already hides the server cursor,
-  // so keep the client device's own native cursor visible without overlaying a broken bitmap.
+  // so keep the client device's own native cursor visible.
   const hideLocal = isRemoteControlActive()
     && !showLocalCursorInControl
     && !clientCursorEnabled
@@ -261,72 +243,14 @@ function syncRemoteCursorLocalHide() {
   stage.classList.toggle('client-cursor-hide-local', hideLocal);
 }
 
-function renderRemoteCursor() {
-  const overlay = document.getElementById('remoteCursorOverlay') as HTMLImageElement | null;
-  if (overlay) {
-    overlay.classList.add('hidden');
-  }
-  syncRemoteCursorLocalHide();
-}
-
-function revokeRemoteCursorPng() {
-  if (remoteCursorPngUrl) {
-    try { URL.revokeObjectURL(remoteCursorPngUrl); } catch (_) {}
-    remoteCursorPngUrl = null;
-  }
-  remoteCursorPngRefW = 0;
-  remoteCursorPngRefH = 0;
-  remoteCursorPngNatW = 0;
-  remoteCursorPngNatH = 0;
-}
-
 function setClientCursorMode(enabled: boolean) {
   clientCursorEnabled = !!enabled;
-  if (!clientCursorEnabled) {
-    remoteCursorVisible = false;
-    revokeRemoteCursorPng();
-    const overlay = document.getElementById('remoteCursorOverlay') as HTMLImageElement | null;
-    if (overlay) {
-      overlay.classList.add('hidden');
-      overlay.removeAttribute('src');
-    }
-  }
-  renderRemoteCursor();
+  syncRemoteCursorLocalHide();
 }
 
 function resetRemoteCursorState() {
   clientCursorEnabled = false;
-  remoteCursorVisible = false;
-  remoteCursorX = 0;
-  remoteCursorY = 0;
-  remoteCursorVw = 0;
-  remoteCursorVh = 0;
-  revokeRemoteCursorPng();
-  const overlay = document.getElementById('remoteCursorOverlay') as HTMLImageElement | null;
-  if (overlay) {
-    overlay.classList.add('hidden');
-    overlay.removeAttribute('src');
-  }
   syncRemoteCursorLocalHide();
-}
-
-function handleRemoteCursorPosPacket(payload: Uint8Array) {
-  if (!payload || payload.length < 9) return;
-  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-  remoteCursorVisible = payload[0] !== 0;
-  remoteCursorX = view.getUint16(1, false);
-  remoteCursorY = view.getUint16(3, false);
-  remoteCursorVw = view.getUint16(5, false);
-  remoteCursorVh = view.getUint16(7, false);
-  clientCursorEnabled = true;
-  renderRemoteCursor();
-}
-
-function handleRemoteCursorPngPacket(payload: Uint8Array) {
-  if (!payload || payload.length <= 4) return;
-  clientCursorEnabled = true;
-  revokeRemoteCursorPng();
-  renderRemoteCursor();
 }
 
 const MOBILE_KBD_POS_STORAGE_KEY = 'idis_mobile_kbd_pos_v1';

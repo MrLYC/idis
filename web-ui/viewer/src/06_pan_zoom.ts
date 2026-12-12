@@ -117,7 +117,7 @@ function applyViewTransform() {
       if (el) el.textContent = pct;
     }
   }
-  renderRemoteCursor();
+  syncRemoteCursorLocalHide();
 }
 
 function resetViewZoom() {
@@ -174,7 +174,6 @@ function initViewerPanZoom() {
     video.addEventListener('loadedmetadata', () => syncFillScaleIfActive());
     video.addEventListener('resize', () => syncFillScaleIfActive());
   }
-  window.addEventListener('resize', () => renderRemoteCursor());
 
   const isStageOverlayTarget = (target) => !!(target && target.closest && target.closest('#fsHud, #fsHudPull, #mobileKbdDock, #clipboardDock, #controlHotkeyPopover, #stageOverlay'));
 

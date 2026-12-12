@@ -1014,43 +1014,11 @@ pub struct DiagnosticReport {
 
 fn scrub_text(input: &str) -> String {
     let s1 = sanitize_log_message(input);
-    let s2 = redact_bundle_network_text(&s1);
-    redact_home_paths(&s2)
-}
-
-fn redact_home_paths(input: &str) -> String {
-    let mut out = input.to_string();
-    for prefix in ["/Users/", "/home/", "C:\\Users\\"] {
-        while let Some(pos) = out.find(prefix) {
-            let after = pos + prefix.len();
-            let rest = &out[after..];
-            let sep_len = rest
-                .find(|c: char| c == '/' || c == '\\' || c.is_whitespace() || c == '"' || c == '\'' || c == ')')
-                .unwrap_or(rest.len());
-            if sep_len == 0 || &rest[..sep_len] == "<redacted>" {
-                break;
-            }
-            let replacement = format!("{prefix}<redacted>");
-            out.replace_range(pos..after + sep_len, &replacement);
-        }
-    }
-    out
+    redact_bundle_network_text(&s1)
 }
 
 fn percent_encode_uri(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 32);
-    for b in input.bytes() {
-        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
-        if unreserved {
-            out.push(b as char);
-        } else {
-            out.push('%');
-            const HEX: &[u8; 16] = b"0123456789ABCDEF";
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-    }
-    out
+    crate::web::percent_encode_query_val(input)
 }
 
 fn push_evidence(

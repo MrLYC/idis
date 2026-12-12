@@ -117,13 +117,20 @@ fn is_sensitive_json_key(key: &str) -> bool {
         || k.ends_with("_password")
 }
 
-fn sanitize_json_with_parent(val: Value, parent_key: Option<&str>) -> Value {
+fn sanitize_json_with_parent(val: Value, parent_key: Option<&str>, redact_network: bool) -> Value {
     let in_preset_list = matches!(parent_key, Some("presets" | "builtin_presets"));
     match val {
-        Value::String(s) => Value::String(sanitize_log_message(&s)),
+        Value::String(s) => {
+            let s1 = sanitize_log_message(&s);
+            Value::String(if redact_network {
+                redact_bundle_network_text(&s1)
+            } else {
+                s1
+            })
+        }
         Value::Array(arr) => Value::Array(
             arr.into_iter()
-                .map(|item| sanitize_json_with_parent(item, parent_key))
+                .map(|item| sanitize_json_with_parent(item, parent_key, redact_network))
                 .collect(),
         ),
         Value::Object(map) => {
@@ -132,13 +139,15 @@ fn sanitize_json_with_parent(val: Value, parent_key: Option<&str>) -> Value {
                 let clean_k = sanitize_log_message(&k);
                 let preserve_preset_name =
                     in_preset_list && clean_k.eq_ignore_ascii_case("name");
-                let clean_v = if is_sensitive_json_key(&clean_k) && !preserve_preset_name {
+                let clean_v = if redact_network && is_bundle_network_key(&clean_k) {
+                    Value::String("<redacted>".to_string())
+                } else if is_sensitive_json_key(&clean_k) && !preserve_preset_name {
                     match v {
                         Value::Bool(_) | Value::Null => v,
                         _ => Value::String("<redacted>".to_string()),
                     }
                 } else {
-                    sanitize_json_with_parent(v, Some(clean_k.as_str()))
+                    sanitize_json_with_parent(v, Some(clean_k.as_str()), redact_network)
                 };
                 out.insert(clean_k, clean_v);
             }
@@ -151,7 +160,7 @@ fn sanitize_json_with_parent(val: Value, parent_key: Option<&str>) -> Value {
 /// Recursively sanitize all keys and strings in a JSON payload (redacting sensitive key values,
 /// tokens, cookies, paths, MACs, and stripping control/ANSI escape characters).
 pub fn sanitize_json_value(val: Value) -> Value {
-    sanitize_json_with_parent(val, None)
+    sanitize_json_with_parent(val, None, false)
 }
 
 /// Redact PII (MAC addresses, UIDs, device names, tokens, Unix & Windows home usernames)
@@ -253,6 +262,14 @@ pub fn sanitize_log_message(input: &str) -> String {
                 Some(("ticket=", 7usize))
             } else if lb[i..].starts_with(b"token=") {
                 Some(("token=", 6usize))
+            } else if lb[i..].starts_with(b"password=") {
+                Some(("password=", 9usize))
+            } else if lb[i..].starts_with(b"secret=") {
+                Some(("secret=", 7usize))
+            } else if lb[i..].starts_with(b"authorization=") {
+                Some(("authorization=", 14usize))
+            } else if lb[i..].starts_with(b"bearer ") {
+                Some(("bearer ", 7usize))
             } else {
                 None
             }
@@ -541,29 +558,10 @@ fn is_bundle_network_key(key: &str) -> bool {
     )
 }
 
-fn sanitize_bundle_value(val: Value) -> Value {
-    match val {
-        Value::String(s) => Value::String(redact_bundle_network_text(&s)),
-        Value::Array(arr) => Value::Array(arr.into_iter().map(sanitize_bundle_value).collect()),
-        Value::Object(map) => {
-            let mut out = serde_json::Map::with_capacity(map.len());
-            for (k, v) in map {
-                if is_bundle_network_key(&k) {
-                    out.insert(k, Value::String("<redacted>".to_string()));
-                } else {
-                    out.insert(k, sanitize_bundle_value(v));
-                }
-            }
-            Value::Object(out)
-        }
-        other => other,
-    }
-}
-
 /// Sanitize a JSON diagnostic bundle for safe external sharing (removes PII, tokens, cookies,
-/// home usernames, raw LAN/VPN IPv4 addresses, and Bonjour hostnames).
+/// home usernames, raw LAN/VPN IPv4 addresses, and Bonjour hostnames) in a single pass.
 pub fn sanitize_bundle_json(val: Value) -> Value {
-    sanitize_bundle_value(sanitize_json_value(val))
+    sanitize_json_with_parent(val, None, true)
 }
 
 #[cfg(test)]

@@ -164,6 +164,7 @@ extern "C" {
         out_is_charging: *mut i32,
         out_percent: *mut i32,
     ) -> i32;
+    fn id_macos_process_resources(out_rss_bytes: *mut u64, out_threads: *mut u64) -> i32;
     fn id_macos_resolve_iface_ip(
         iface_name: *const c_char,
         out_addr: *mut u8,
@@ -249,10 +250,47 @@ pub fn run_set_display_mode_helper(
     unsafe { id_macos_helper_set_display_mode(display_id, logical_w, logical_h, pixel_w, pixel_h) }
 }
 
+static AX_TRUST_CACHE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static AX_TRUST_EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn ax_monotonic_ms() -> u64 {
+    let origin = AX_TRUST_EPOCH.get_or_init(std::time::Instant::now);
+    origin.elapsed().as_millis().min(u64::MAX as u128 >> 2) as u64 + 1
+}
+
+fn invalidate_accessibility_cache() {
+    AX_TRUST_CACHE.store(0, std::sync::atomic::Ordering::Release);
+}
+
 /// Returns `true` if macOS Accessibility permission (`AXIsProcessTrusted`) is granted for this process.
-/// Without Accessibility permission, `CGEventPost` silently drops all injected mouse & keyboard events.
+/// Cached for 1.5s to avoid per-event TCC XPC overhead on 60-120Hz mouse injection hot paths.
 pub fn is_accessibility_trusted() -> bool {
-    unsafe { id_macos_is_accessibility_trusted() != 0 }
+    let now_ms = ax_monotonic_ms();
+    let packed = AX_TRUST_CACHE.load(std::sync::atomic::Ordering::Acquire);
+    let cached_ms = packed >> 1;
+    if cached_ms != 0 && now_ms.saturating_sub(cached_ms) < 1500 {
+        return (packed & 1) != 0;
+    }
+    let trusted = unsafe { id_macos_is_accessibility_trusted() != 0 };
+    AX_TRUST_CACHE.store(
+        (now_ms << 1) | u64::from(trusted),
+        std::sync::atomic::Ordering::Release,
+    );
+    trusted
+}
+
+/// Sample macOS process resident memory (RSS) and Mach thread count in-process without forking `ps`.
+pub fn sample_process_resources() -> (Option<u64>, Option<u64>) {
+    let mut rss: u64 = 0;
+    let mut threads: u64 = 0;
+    let ok = unsafe { id_macos_process_resources(&mut rss, &mut threads) };
+    if ok == 0 {
+        return (None, None);
+    }
+    (
+        (rss > 0).then_some(rss),
+        (threads > 0).then_some(threads),
+    )
 }
 
 /// Returns `true` while the macOS console session is locked (`CGSSessionScreenIsLocked`).
@@ -937,6 +975,7 @@ impl DisplayBackend for MacOsBackend {
                 }
             }
             "accessibility" => {
+                invalidate_accessibility_cache();
                 let granted = unsafe { id_macos_request_permission(1) } != 0;
                 if granted {
                     Ok("辅助功能权限已授权，远程键鼠与触控已可用。".to_string())
@@ -949,6 +988,7 @@ impl DisplayBackend for MacOsBackend {
     }
 
     fn recheck_permissions(&self) {
+        invalidate_accessibility_cache();
         let _ = unsafe { id_macos_probe_screen_capture_permission() };
     }
 

@@ -691,12 +691,10 @@ console.log('PASS [1/6]: Static DOM ID, Preact single-file integrity & zero-CDN 
     });
     const curStage = envCur.elements.get('viewerStage');
     const curVideo = envCur.elements.get('screenVideo');
-    const curOverlay = envCur.elements.get('remoteCursorOverlay');
     assert.ok(
-      viewerHtml.includes('id="remoteCursorOverlay" class="remote-cursor-overlay hidden"'),
-      'viewer.html must render #remoteCursorOverlay hidden by default'
+      !viewerHtml.includes('id="remoteCursorOverlay"'),
+      'viewer.html must not embed dead #remoteCursorOverlay img element'
     );
-    curOverlay.classList.add('hidden');
     curStage.clientWidth = 1000;
     curStage.clientHeight = 600;
     curVideo.clientWidth = 1000;
@@ -707,30 +705,18 @@ console.log('PASS [1/6]: Static DOM ID, Preact single-file integrity & zero-CDN 
     curVideo.videoHeight = 500; // letterboxed: rw=1000, rh=500, cover scale=1.2
     await envCur.ctx.checkAuth();
     const wsCur = envCur.wsInstances[envCur.wsInstances.length - 1];
-    assert.equal(curOverlay.classList.contains('hidden'), true, 'cursor overlay starts hidden');
 
-    // Simulate cursor_mode=true + 0x04 cursor position frame -> overlay stays hidden (no broken cursor bitmap)
+    // Simulate cursor_mode=true -> read-only keeps native local cursor visible
     wsCur.onmessage({ data: JSON.stringify({ type: 'cursor_mode', enabled: true }) });
-    const posBuf = new Uint8Array(10);
-    posBuf[0] = 0x04;
-    posBuf[1] = 1;
-    new DataView(posBuf.buffer).setUint16(2, 500, false);
-    new DataView(posBuf.buffer).setUint16(4, 250, false);
-    new DataView(posBuf.buffer).setUint16(6, 1000, false);
-    new DataView(posBuf.buffer).setUint16(8, 500, false);
-    wsCur.onmessage({ data: posBuf.buffer });
-    assert.equal(curOverlay.classList.contains('hidden'), true, 'client-cursor mode must NEVER show broken #remoteCursorOverlay');
     assert.equal(curStage.classList.contains('client-cursor-hide-local'), false, 'read-only mode must keep local browser cursor visible');
 
     // Grant remote control while cursor_mode=true -> server cursor is hidden in video,
     // so client's own native cursor MUST stay visible (never hidden with cursor:none)
     wsCur.onmessage({ data: JSON.stringify({ type: 'control_state', granted: true }) });
-    assert.equal(curOverlay.classList.contains('hidden'), true, '#remoteCursorOverlay stays hidden in remote control');
     assert.equal(curStage.classList.contains('client-cursor-hide-local'), false, 'client-cursor mode must keep client native cursor visible');
 
     // Disabling cursor_mode (server renders cursor in video) -> remote control hides local browser cursor by default
     wsCur.onmessage({ data: JSON.stringify({ type: 'cursor_mode', enabled: false }) });
-    assert.equal(curOverlay.classList.contains('hidden'), true, 'cursor_mode=false keeps overlay hidden');
     assert.equal(curStage.classList.contains('client-cursor-hide-local'), true, 'server-cursor mode in remote control hides local cursor by default');
 
     // User can explicitly toggle local browser cursor visible & back to hidden (persisted in localStorage)
@@ -1604,7 +1590,8 @@ console.log('PASS [4/6]: Trust policy draft/confirm, copy discipline & gesture b
   );
   assert.ok(
     startScCode.includes('sc_virtual_display_placeholder')
-      && startScCode.includes('kCVPixelFormatType_32BGRA')
+      && startScCode.includes('buildSCStreamConfigWithWidth:')
+      && bridgeSrc.includes('kCVPixelFormatType_32BGRA')
       && startScCode.includes('startCoreGraphicsFallbackLockedWithFilter:'),
     'startScreenCaptureKitLockedWithWidth: must filter Intel 1x1 placeholders and keep 3-tier capture fallback'
   );

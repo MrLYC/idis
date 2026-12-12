@@ -1185,14 +1185,14 @@ fn build_tls_client_config(tls: &TlsArgs) -> Result<Arc<rustls::ClientConfig>> {
         return Ok(Arc::new(cfg));
     }
 
+    use rustls::pki_types::pem::PemObject as _;
     let mut roots = rustls::RootCertStore::empty();
     let mut loaded = 0usize;
     let mut load_pem_file = |path: &std::path::Path| -> Result<usize> {
-        let f = std::fs::File::open(path)
+        let iter = rustls::pki_types::CertificateDer::pem_file_iter(path)
             .with_context(|| format!("failed to open CA PEM {}", path.display()))?;
-        let mut br = BufReader::new(f);
         let mut count = 0usize;
-        for cert in rustls_pemfile::certs(&mut br) {
+        for cert in iter {
             let der = cert.with_context(|| format!("invalid PEM cert in {}", path.display()))?;
             if roots.add(der).is_ok() {
                 count += 1;

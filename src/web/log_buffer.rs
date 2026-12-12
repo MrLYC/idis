@@ -109,12 +109,13 @@ impl<S: tracing::Subscriber> Layer<S> for LogBufferLayer {
     ) {
         let meta = event.metadata();
         if let Some((code, pre_sanitized)) = crate::log_events::current_emitted_event() {
-            let sanitized = crate::debug_trace::sanitize_log_message(&pre_sanitized);
+            // `log_events::emit` already renders `Sensitive` -> `<redacted>` and scrubs `Scrubbed`
+            // arguments via `sanitize_log_message`; avoid redundant second full-pass scrubbing.
             self.buffer.push_with_event_id(
                 meta.level().to_string(),
                 meta.target().to_string(),
                 Some(code.as_str().to_string()),
-                sanitized,
+                pre_sanitized,
             );
             return;
         }

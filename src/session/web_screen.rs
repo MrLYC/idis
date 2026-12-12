@@ -1408,34 +1408,29 @@ impl SessionRegistry {
         }
     }
 
-    /// Resolve the active cursor source `(handle, (pixel_w, pixel_h), overlay_enabled)` for `viewer_id`.
-    /// Works for both read-only and controller viewers; follows canonical lock order.
-    pub fn resolve_web_viewer_cursor_source(
-        &self,
-        viewer_id: u64,
-    ) -> Option<(super::flow_control::SharedCaptureHandle, (u32, u32), bool)> {
+    /// Return whether client-side cursor mode (server hides OS cursor in video so the browser uses
+    /// its own native cursor) is currently active for `viewer_id`. Follows canonical lock order.
+    pub fn is_web_viewer_client_cursor_enabled(&self, viewer_id: u64) -> bool {
         let standalone = self.standalone_web_capture.lock().unwrap();
         let custom = self.custom_web_captures.lock().unwrap();
         let sessions = self.sessions.lock().unwrap();
         let subs = self.web_subscribers.lock().unwrap();
-        let entry = subs.iter().find(|s| s.id == viewer_id)?;
+        let Some(entry) = subs.iter().find(|s| s.id == viewer_id) else {
+            return false;
+        };
         if entry.is_admin_pip
             || entry.is_video_pip.load(Ordering::Acquire)
             || is_window_target_screen(entry.target_screen.as_deref())
         {
-            return None;
+            return false;
         }
-        let pick_cap = |cap: &ActiveCapture, overlay_enabled: bool| {
-            let sz = cap.actual_size.lock().map(|g| *g).unwrap_or((1920, 1080));
-            (cap.handle.clone(), sz, overlay_enabled)
-        };
         let web_cc = self.is_web_client_cursor();
         let ipad_cc = self.is_client_cursor();
         if let Some(ref tid) = entry.target_screen {
             if let Some(ipad_key) = tid.strip_prefix("ipad:") {
                 let target_lower = ipad_key.to_ascii_lowercase();
                 for sess in sessions.values() {
-                    if let Some(ref cap) = sess.capture {
+                    if sess.capture.is_some() {
                         let matches_fp = sess
                             .fingerprint
                             .as_deref()
@@ -1445,42 +1440,36 @@ impl SessionRegistry {
                             .as_ref()
                             .is_some_and(|hs| hs.name.trim().eq_ignore_ascii_case(&target_lower));
                         if matches_fp || matches_name {
-                            return Some(pick_cap(cap, ipad_cc));
+                            return ipad_cc;
                         }
                     }
                 }
-                None
-            } else {
+                false
+            } else if custom.contains_key(tid) {
                 let has_pip = subs.iter().any(|s| {
                     s.target_screen.as_deref() == Some(tid.as_str())
                         && (s.is_admin_pip || s.is_video_pip.load(Ordering::Acquire))
                 });
-                custom
-                    .get(tid)
-                    .map(|cap| pick_cap(cap, web_cc && !has_pip))
+                web_cc && !has_pip
+            } else {
+                false
             }
-        } else if let Some(ref cap) = *standalone {
+        } else if standalone.is_some() {
             let has_pip = subs.iter().any(|s| {
                 s.target_screen.is_none()
                     && (s.is_admin_pip || s.is_video_pip.load(Ordering::Acquire))
             });
-            Some(pick_cap(cap, web_cc && !has_pip))
+            web_cc && !has_pip
         } else {
             let owner_id = self.web_follow_ipad_session_id.load(Ordering::Acquire);
-            if owner_id != 0 {
-                if let Some(cap) = sessions
+            if owner_id != 0
+                && sessions
                     .values()
-                    .find(|s| s.id == owner_id)
-                    .and_then(|s| s.capture.as_ref())
-                {
-                    return Some(pick_cap(cap, ipad_cc));
-                }
+                    .any(|s| s.id == owner_id && s.capture.is_some())
+            {
+                return ipad_cc;
             }
-            sessions
-                .values()
-                .filter_map(|s| s.capture.as_ref())
-                .next()
-                .map(|cap| pick_cap(cap, ipad_cc))
+            sessions.values().any(|s| s.capture.is_some()) && ipad_cc
         }
     }
 

@@ -317,7 +317,7 @@ pub fn inc_mux_cache_miss() {
 /// Increment process-lifetime monotonic browser fault counter using bounded static labels.
 pub fn inc_browser_fault(raw_event: &str) {
     let idx = match raw_event {
-        "mse_error" | "sb_error" | "video_error" => 0,
+        "mse_error" | "sb_error" | "sourcebuffer_error" | "video_error" => 0,
         "mse_stall" => 1,
         "quota_exceeded" => 2,
         "tab_crash" => 3,
@@ -460,22 +460,9 @@ pub fn sample_process_resources() -> ProcessResourceSnapshot {
     #[cfg(target_os = "macos")]
     {
         let mut snap = ProcessResourceSnapshot::default();
-        let pid = std::process::id().to_string();
-        if let Ok(out) = std::process::Command::new("ps")
-            .args(["-o", "rss=", "-p", &pid])
-            .output()
-        {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if let Some(kb) = text
-                    .split_whitespace()
-                    .next()
-                    .and_then(|v| v.parse::<u64>().ok())
-                {
-                    snap.rss_bytes = Some(kb.saturating_mul(1024));
-                }
-            }
-        }
+        let (rss, threads) = crate::platform::macos::sample_process_resources();
+        snap.rss_bytes = rss;
+        snap.threads = threads;
         if let Ok(rd) = std::fs::read_dir("/dev/fd") {
             snap.open_fds = Some(rd.count() as u64);
         }
@@ -807,19 +794,25 @@ pub fn render_prometheus(snap: &MetricsRuntimeSnapshot) -> String {
         "# HELP idis_auth_attempts_total Process-lifetime authentication attempts by host listen_ip, scope, entry, and outcome."
     );
     let _ = writeln!(out, "# TYPE idis_auth_attempts_total counter");
-    let _ = writeln!(
-        out,
-        "# HELP idis_auth_invalid_cookie_total Process-lifetime rejected (tampered/expired/revoked) session cookies by host listen_ip and scope."
-    );
-    let _ = writeln!(out, "# TYPE idis_auth_invalid_cookie_total counter");
-    if let Ok(store) = auth_metrics_store().lock() {
-        for ((listen_ip, scope, entry, outcome), count) in &store.attempts {
+    let auth_snapshot = auth_metrics_store()
+        .lock()
+        .ok()
+        .map(|s| (s.attempts.clone(), s.invalid_cookies.clone()));
+    if let Some((ref attempts, _)) = auth_snapshot {
+        for ((listen_ip, scope, entry, outcome), count) in attempts {
             let _ = writeln!(
                 out,
                 "idis_auth_attempts_total{{listen_ip=\"{listen_ip}\",scope=\"{scope}\",entry=\"{entry}\",outcome=\"{outcome}\"}} {count}"
             );
         }
-        for ((listen_ip, scope), count) in &store.invalid_cookies {
+    }
+    let _ = writeln!(
+        out,
+        "# HELP idis_auth_invalid_cookie_total Process-lifetime rejected (tampered/expired/revoked) session cookies by host listen_ip and scope."
+    );
+    let _ = writeln!(out, "# TYPE idis_auth_invalid_cookie_total counter");
+    if let Some((_, ref invalid_cookies)) = auth_snapshot {
+        for ((listen_ip, scope), count) in invalid_cookies {
             let _ = writeln!(
                 out,
                 "idis_auth_invalid_cookie_total{{listen_ip=\"{listen_ip}\",scope=\"{scope}\"}} {count}"

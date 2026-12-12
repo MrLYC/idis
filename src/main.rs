@@ -12,10 +12,12 @@ use idis::web::{self, LogBuffer, LogBufferLayer};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use std::str::FromStr;
 use tracing::{error, info, warn};
+use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::{EnvFilter, Layer};
+use tracing_subscriber::Layer;
 
 #[inline(never)]
 fn parse_cli_config() -> AppConfig {
@@ -136,34 +138,42 @@ fn main() -> Result<()> {
     let log_buffer = LogBuffer::new();
     // When `--debug` is set (or toggled live via `POST /api/admin/debug`), switch both terminal
     // (when `RUST_LOG` is unset) and Web console log levels to DEBUG dynamically via `reload::Layer`.
+    let parse_targets = |spec: &str, fallback: &str| -> Targets {
+        Targets::from_str(spec)
+            .or_else(|_| Targets::from_str(fallback))
+            .unwrap_or_default()
+    };
     let has_rust_log_env = std::env::var_os("RUST_LOG").is_some();
-    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        if config.debug {
-            EnvFilter::new("idis=debug,info")
-        } else {
-            EnvFilter::new("warn")
-        }
-    });
+    let env_filter = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|spec| Targets::from_str(&spec).ok())
+        .unwrap_or_else(|| {
+            if config.debug {
+                parse_targets("info,idis=debug", "info")
+            } else {
+                parse_targets("warn", "warn")
+            }
+        });
     let web_log_filter = if config.debug {
-        EnvFilter::new("idis=debug,info")
+        parse_targets("info,idis=debug", "info")
     } else {
-        EnvFilter::new("info")
+        parse_targets("info", "info")
     };
     let (fmt_filter_layer, fmt_reload) = tracing_subscriber::reload::Layer::new(env_filter);
     let (web_filter_layer, web_reload) = tracing_subscriber::reload::Layer::new(web_log_filter);
     debug_trace::register_log_level_toggler(Arc::new(move |enabled: bool| {
         if !has_rust_log_env {
             let next_fmt = if enabled {
-                EnvFilter::new("idis=debug,info")
+                Targets::from_str("info,idis=debug").unwrap_or_default()
             } else {
-                EnvFilter::new("warn")
+                Targets::from_str("warn").unwrap_or_default()
             };
             let _ = fmt_reload.reload(next_fmt);
         }
         let next_web = if enabled {
-            EnvFilter::new("idis=debug,info")
+            Targets::from_str("info,idis=debug").unwrap_or_default()
         } else {
-            EnvFilter::new("info")
+            Targets::from_str("info").unwrap_or_default()
         };
         let _ = web_reload.reload(next_web);
     }));

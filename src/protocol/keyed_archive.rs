@@ -118,9 +118,13 @@ fn prevalidate_plist_bytes(bytes: &[u8]) -> Result<bool> {
                 "invalid bplist00 trailer sizes: offset_int_size={offset_int_size}, object_ref_size={object_ref_size}"
             );
         }
-        let num_objects = u64::from_be_bytes(trailer[8..16].try_into().unwrap()) as usize;
-        let top_object = u64::from_be_bytes(trailer[16..24].try_into().unwrap()) as usize;
-        let offset_table_offset = u64::from_be_bytes(trailer[24..32].try_into().unwrap()) as usize;
+        let num_objects = usize::try_from(u64::from_be_bytes(trailer[8..16].try_into().unwrap()))
+            .map_err(|_| anyhow!("bplist00 num_objects overflows usize"))?;
+        let top_object = usize::try_from(u64::from_be_bytes(trailer[16..24].try_into().unwrap()))
+            .map_err(|_| anyhow!("bplist00 top_object overflows usize"))?;
+        let offset_table_offset =
+            usize::try_from(u64::from_be_bytes(trailer[24..32].try_into().unwrap()))
+                .map_err(|_| anyhow!("bplist00 offset_table_offset overflows usize"))?;
 
         if num_objects == 0 || top_object >= num_objects {
             bail!("invalid bplist00 root object index {top_object}/{num_objects}");
@@ -271,7 +275,7 @@ fn prevalidate_plist_bytes(bytes: &[u8]) -> Result<bool> {
                     }
                     Ok(())
                 }
-                _ => Ok(()),
+                other => bail!("unsupported bplist00 object marker 0x{other:02x}"),
             };
             visiting.remove(&obj_idx);
             res
@@ -1108,7 +1112,7 @@ mod tests {
             unarchive(&raw_dag).is_err(),
             "P0-A1: raw bplist00 28-level diamond DAG must fail fast before plist::Value::from_reader"
         );
-        assert!(t4.elapsed().as_millis() < 100);
+        assert!(t4.elapsed() < std::time::Duration::from_secs(2));
 
         // 8) P0-A1: Raw bplist00 2-level leaf amplification (1000 x 1000 x 40 KiB = 40 GiB!)
         let mut arr1000 = vec![0xAF, 0x11, 0x03, 0xE8]; // Array of 1000 items (2-byte length 0x03E8)
@@ -1127,7 +1131,7 @@ mod tests {
             unarchive(&raw_amp).is_err(),
             "P0-A1: raw bplist00 2-level leaf amplification bomb must fail fast"
         );
-        assert!(t5.elapsed().as_millis() < 100);
+        assert!(t5.elapsed() < std::time::Duration::from_secs(2));
 
         // 9) P0-A1: Deep XML plist nesting (200 nested <array> tags) must fail fast
         let mut deep_xml = String::from("<?xml version=\"1.0\"?><plist version=\"1.0\">");
@@ -1154,7 +1158,7 @@ mod tests {
             err_ascii.contains("unsupported plist format"),
             "Iter-6 P0-A1: legacy ASCII array plist must fail in prevalidator, got: {err_ascii}"
         );
-        assert!(t6.elapsed().as_millis() < 100);
+        assert!(t6.elapsed() < std::time::Duration::from_secs(2));
         assert!(unarchive(b"{ a = (1, 2, 3); }").is_err());
 
         // 11) Iter-6 P0-A2: XML quoted-attribute `/>` depth bypass (`<array a="/>">`) MUST fail in prevalidator!

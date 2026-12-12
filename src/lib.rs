@@ -17,4 +17,5 @@ pub mod transport;
 pub mod trust;
 pub mod update;
 pub mod user_config;
+pub mod util;
 pub mod web;

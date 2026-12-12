@@ -439,20 +439,29 @@ pub fn lookup_sha256_in_sums(sums_text: &str, target_filename: &str) -> Option<S
     None
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut s, "{b:02x}");
+fn validate_github_release_url(url: &str) -> Result<()> {
+    let lower = url.to_ascii_lowercase();
+    let allowed = lower.starts_with("https://api.github.com/")
+        || lower.starts_with("https://github.com/")
+        || lower.starts_with("https://objects.githubusercontent.com/")
+        || lower.starts_with("https://release-assets.githubusercontent.com/");
+    if !allowed {
+        anyhow::bail!("拒绝访问非 GitHub HTTPS 发行地址: {url}");
     }
-    s
+    Ok(())
 }
 
 fn http_get_text(url: &str) -> Result<String> {
+    validate_github_release_url(url)?;
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
     let out = Command::new(curl)
         .args([
             "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--tlsv1.2",
             "--connect-timeout",
             "15",
             "--max-time",
@@ -475,10 +484,16 @@ fn http_get_text(url: &str) -> Result<String> {
 }
 
 fn http_download_file(url: &str, dest: &Path) -> Result<()> {
+    validate_github_release_url(url)?;
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
     let out = Command::new(curl)
         .args([
             "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--tlsv1.2",
             "--connect-timeout",
             "15",
             "--max-time",
@@ -501,23 +516,38 @@ fn http_download_file(url: &str, dest: &Path) -> Result<()> {
 }
 
 /// Atomically replace `target_exe` with `new_bin` (works safely while `target_exe` is running
-/// on both Unix and Windows).
+/// on both Unix and Windows). Uses exclusive `create_new` staging to prevent symlink TOCTOU.
 pub fn replace_binary_in_place(target_exe: &Path, new_bin: &Path) -> Result<()> {
-    if !new_bin.is_file() {
-        anyhow::bail!("待替换的新二进制不存在: {}", new_bin.display());
+    let meta = std::fs::symlink_metadata(new_bin)
+        .with_context(|| format!("待替换的新二进制不存在: {}", new_bin.display()))?;
+    if !meta.file_type().is_file() {
+        anyhow::bail!("待替换的新二进制不是普通文件: {}", new_bin.display());
     }
     let parent = target_exe
         .parent()
         .ok_or_else(|| anyhow!("无法确定当前可执行文件所在目录: {}", target_exe.display()))?;
 
     let pid = std::process::id();
-    let staged = parent.join(format!(".idis-update-{pid}.tmp"));
-    std::fs::copy(new_bin, &staged).with_context(|| {
-        format!(
-            "无法写入临时文件 {}（若安装在系统目录，可能需要 sudo / 管理员权限）",
-            staged.display()
-        )
-    })?;
+    let rand = crate::util::generate_random_hex(8);
+    let staged = parent.join(format!(".idis-update-{pid}-{rand}.tmp"));
+    let mut dst = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&staged)
+        .with_context(|| {
+            format!(
+                "无法创建临时文件 {}（若安装在系统目录，可能需要 sudo / 管理员权限）",
+                staged.display()
+            )
+        })?;
+    let mut src = std::fs::File::open(new_bin)
+        .with_context(|| format!("无法打开新二进制文件 {}", new_bin.display()))?;
+    if let Err(e) = std::io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all()) {
+        drop(dst);
+        let _ = std::fs::remove_file(&staged);
+        return Err(e).with_context(|| format!("写入临时文件 {} 失败", staged.display()));
+    }
+    drop(dst);
 
     #[cfg(unix)]
     {
@@ -754,10 +784,32 @@ pub fn extract_version_from_cli_output(stdout: &str) -> Option<String> {
     None
 }
 
-/// Query GitHub Releases for the latest version without modifying the binary.
+/// Query GitHub Releases for the latest (or specified) version without modifying the binary.
 pub fn check_latest_release_info() -> Result<UpdateCheckResult> {
+    check_release_info(None)
+}
+
+fn normalize_release_tag(raw: &str) -> Result<String> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    if trimmed.is_empty()
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        anyhow::bail!("无效的版本号: {raw:?}");
+    }
+    Ok(format!("v{trimmed}"))
+}
+
+fn check_release_info(target_version: Option<&str>) -> Result<UpdateCheckResult> {
     let current_ver = env!("CARGO_PKG_VERSION").to_string();
-    let api_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
+    let api_url = match target_version {
+        Some(v) => {
+            let tag = normalize_release_tag(v)?;
+            format!("https://api.github.com/repos/{GITHUB_REPO}/releases/tags/{tag}")
+        }
+        None => format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest"),
+    };
     let meta_str = http_get_text(&api_url)?;
     let meta: serde_json::Value =
         serde_json::from_str(&meta_str).context("解析 GitHub Release 元数据失败")?;
@@ -789,67 +841,34 @@ pub fn check_latest_release_info() -> Result<UpdateCheckResult> {
 /// without writing raw child stdout/stderr to the daemon console.
 pub fn perform_self_update_structured<F: FnMut(&str)>(
     force: bool,
+    on_stage: F,
+) -> Result<UpdateApplyResult> {
+    perform_self_update_structured_with_options(None, force, false, on_stage)
+}
+
+fn perform_self_update_structured_with_options<F: FnMut(&str)>(
+    target_version: Option<&str>,
+    force: bool,
+    no_mise: bool,
     mut on_stage: F,
 ) -> Result<UpdateApplyResult> {
     let current_ver = env!("CARGO_PKG_VERSION").to_string();
     let exe_raw = std::env::current_exe().context("无法获取当前 idis 可执行文件路径")?;
     let exe_canon = exe_raw.canonicalize().unwrap_or_else(|_| exe_raw.clone());
 
-    if let Some(mise_info) = detect_mise_management_cached() {
-        on_stage(&format!(
-            "检测到由 mise 管理（{}），正在清理 idis 缓存并执行 mise upgrade --bump...",
-            mise_info.tool_spec
-        ));
-        let _ = purge_mise_idis_cache(&mise_info.mise_bin);
-        let mut up_cmd = Command::new(&mise_info.mise_bin);
-        apply_mise_fresh_env(&mut up_cmd);
-        let mut out = up_cmd
-            .args(["upgrade", "--bump", &mise_info.tool_spec])
-            .output()
-            .with_context(|| format!("执行 `{}` 失败", mise_info.mise_bin.display()))?;
-        if !out.status.success() {
-            let err_s = String::from_utf8_lossy(&out.stderr);
-            if err_s.contains("unexpected argument '--bump'") || err_s.contains("unknown flag") {
-                let mut fb_cmd = Command::new(&mise_info.mise_bin);
-                apply_mise_fresh_env(&mut fb_cmd);
-                out = fb_cmd
-                    .args(["upgrade", &mise_info.tool_spec])
-                    .output()
-                    .with_context(|| format!("执行 `{}` 失败", mise_info.mise_bin.display()))?;
-            }
-        }
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            let detail = if !stderr.trim().is_empty() {
-                stderr.trim().to_string()
-            } else {
-                stdout.trim().to_string()
-            };
-            anyhow::bail!(
-                "mise 升级失败（退出码 {:?}）{}",
-                out.status.code(),
-                if detail.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {detail}")
-                }
-            );
-        }
-        let mut next_exe = resolve_mise_idis_exe(&mise_info.mise_bin, &exe_canon);
-        let mut probed_ver =
-            probe_binary_version(&next_exe).unwrap_or_else(|| current_ver.clone());
-        if let Some(latest_ver) = query_latest_github_version() {
-            if version_is_newer(&latest_ver, &probed_ver) || (force && probed_ver == current_ver) {
+    if !no_mise {
+        if let Some(mise_info) = detect_mise_management_cached() {
+            let target_ver_clean = target_version.map(|v| v.trim_start_matches(['v', 'V']).to_string());
+            if let Some(ref tv) = target_ver_clean {
                 on_stage(&format!(
-                    "mise upgrade 未拉取到最新版 v{latest_ver}，正在执行 mise use -g {}@{latest_ver}...",
-                    mise_info.tool_spec
+                    "检测到由 mise 管理（{}），正在执行 mise use -g {}@{tv}...",
+                    mise_info.tool_spec, mise_info.tool_spec
                 ));
                 let _ = purge_mise_idis_cache(&mise_info.mise_bin);
                 let mut use_cmd = Command::new(&mise_info.mise_bin);
                 apply_mise_fresh_env(&mut use_cmd);
                 let use_out = use_cmd
-                    .args(["use", "-g", &format!("{}@{latest_ver}", mise_info.tool_spec)])
+                    .args(["use", "-g", &format!("{}@{tv}", mise_info.tool_spec)])
                     .output()
                     .with_context(|| format!("执行 `{}` 失败", mise_info.mise_bin.display()))?;
                 if !use_out.status.success() {
@@ -861,7 +880,7 @@ pub fn perform_self_update_structured<F: FnMut(&str)>(
                         stdout.trim().to_string()
                     };
                     anyhow::bail!(
-                        "mise use -g {}@{latest_ver} 失败（退出码 {:?}）{}",
+                        "mise use -g {}@{tv} 失败（退出码 {:?}）{}",
                         mise_info.tool_spec,
                         use_out.status.code(),
                         if detail.is_empty() {
@@ -871,29 +890,129 @@ pub fn perform_self_update_structured<F: FnMut(&str)>(
                         }
                     );
                 }
-                next_exe = resolve_mise_idis_exe(&mise_info.mise_bin, &exe_canon);
-                probed_ver = probe_binary_version(&next_exe).unwrap_or(latest_ver);
+                let next_exe = resolve_mise_idis_exe(&mise_info.mise_bin, &exe_canon);
+                let probed_ver = probe_binary_version(&next_exe).unwrap_or_else(|| tv.clone());
+                let changed = force || probed_ver != current_ver || next_exe != exe_canon;
+                let msg = if changed {
+                    format!("已通过 mise 更新：v{current_ver} -> v{probed_ver}")
+                } else {
+                    format!("mise 已是目标版本：v{probed_ver}")
+                };
+                return Ok(UpdateApplyResult {
+                    updated: changed,
+                    from_version: current_ver,
+                    to_version: probed_ver,
+                    method: "mise",
+                    next_exe,
+                    message: msg,
+                });
             }
+            on_stage(&format!(
+                "检测到由 mise 管理（{}），正在清理 idis 缓存并执行 mise upgrade --bump...",
+                mise_info.tool_spec
+            ));
+            let _ = purge_mise_idis_cache(&mise_info.mise_bin);
+            let mut up_cmd = Command::new(&mise_info.mise_bin);
+            apply_mise_fresh_env(&mut up_cmd);
+            let mut out = up_cmd
+                .args(["upgrade", "--bump", &mise_info.tool_spec])
+                .output()
+                .with_context(|| format!("执行 `{}` 失败", mise_info.mise_bin.display()))?;
+            if !out.status.success() {
+                let err_s = String::from_utf8_lossy(&out.stderr);
+                if err_s.contains("unexpected argument '--bump'") || err_s.contains("unknown flag") {
+                    let mut fb_cmd = Command::new(&mise_info.mise_bin);
+                    apply_mise_fresh_env(&mut fb_cmd);
+                    out = fb_cmd
+                        .args(["upgrade", &mise_info.tool_spec])
+                        .output()
+                        .with_context(|| format!("执行 `{}` 失败", mise_info.mise_bin.display()))?;
+                }
+            }
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let detail = if !stderr.trim().is_empty() {
+                    stderr.trim().to_string()
+                } else {
+                    stdout.trim().to_string()
+                };
+                anyhow::bail!(
+                    "mise 升级失败（退出码 {:?}）{}",
+                    out.status.code(),
+                    if detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {detail}")
+                    }
+                );
+            }
+            let mut next_exe = resolve_mise_idis_exe(&mise_info.mise_bin, &exe_canon);
+            let mut probed_ver =
+                probe_binary_version(&next_exe).unwrap_or_else(|| current_ver.clone());
+            if let Some(latest_ver) = query_latest_github_version() {
+                if version_is_newer(&latest_ver, &probed_ver) || (force && probed_ver == current_ver)
+                {
+                    on_stage(&format!(
+                        "mise upgrade 未拉取到最新版 v{latest_ver}，正在执行 mise use -g {}@{latest_ver}...",
+                        mise_info.tool_spec
+                    ));
+                    let _ = purge_mise_idis_cache(&mise_info.mise_bin);
+                    let mut use_cmd = Command::new(&mise_info.mise_bin);
+                    apply_mise_fresh_env(&mut use_cmd);
+                    let use_out = use_cmd
+                        .args(["use", "-g", &format!("{}@{latest_ver}", mise_info.tool_spec)])
+                        .output()
+                        .with_context(|| format!("执行 `{}` 失败", mise_info.mise_bin.display()))?;
+                    if !use_out.status.success() {
+                        let stderr = String::from_utf8_lossy(&use_out.stderr);
+                        let stdout = String::from_utf8_lossy(&use_out.stdout);
+                        let detail = if !stderr.trim().is_empty() {
+                            stderr.trim().to_string()
+                        } else {
+                            stdout.trim().to_string()
+                        };
+                        anyhow::bail!(
+                            "mise use -g {}@{latest_ver} 失败（退出码 {:?}）{}",
+                            mise_info.tool_spec,
+                            use_out.status.code(),
+                            if detail.is_empty() {
+                                String::new()
+                            } else {
+                                format!(": {detail}")
+                            }
+                        );
+                    }
+                    next_exe = resolve_mise_idis_exe(&mise_info.mise_bin, &exe_canon);
+                    probed_ver = probe_binary_version(&next_exe).unwrap_or(latest_ver);
+                }
+            }
+            let changed = force || probed_ver != current_ver || next_exe != exe_canon;
+            let msg = if changed {
+                format!("已通过 mise 更新：v{current_ver} -> v{probed_ver}")
+            } else {
+                format!("mise 已是最新版本：v{probed_ver}")
+            };
+            return Ok(UpdateApplyResult {
+                updated: changed,
+                from_version: current_ver,
+                to_version: probed_ver,
+                method: "mise",
+                next_exe,
+                message: msg,
+            });
         }
-        let changed = force || probed_ver != current_ver || next_exe != exe_canon;
-        let msg = if changed {
-            format!("已通过 mise 更新：v{current_ver} -> v{probed_ver}")
-        } else {
-            format!("mise 已是最新版本：v{probed_ver}")
-        };
-        return Ok(UpdateApplyResult {
-            updated: changed,
-            from_version: current_ver,
-            to_version: probed_ver,
-            method: "mise",
-            next_exe,
-            message: msg,
-        });
     }
 
-    on_stage("正在查询 GitHub 最新发行版...");
+    on_stage("正在查询 GitHub 发行版...");
     let asset = platform_asset_for(std::env::consts::OS, std::env::consts::ARCH)?;
-    let api_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
+    let api_url = match target_version {
+        Some(v) => {
+            let tag = normalize_release_tag(v)?;
+            format!("https://api.github.com/repos/{GITHUB_REPO}/releases/tags/{tag}")
+        }
+        None => format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest"),
+    };
     let meta_str = http_get_text(&api_url)?;
     let meta: serde_json::Value =
         serde_json::from_str(&meta_str).context("解析 GitHub Release 元数据失败")?;
@@ -938,15 +1057,8 @@ pub fn perform_self_update_structured<F: FnMut(&str)>(
         .and_then(|a| a.get("browser_download_url").and_then(|u| u.as_str()))
         .ok_or_else(|| anyhow!("Release {tag_name} 缺少 SHA256SUMS.txt 校验文件，拒绝跳过校验"))?;
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "idis-web-update-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    ));
-    std::fs::create_dir_all(&tmp_dir).context("创建更新临时目录失败")?;
+    let tmp_dir = crate::util::create_private_temp_dir("idis-update")
+        .context("创建安全更新临时目录失败")?;
     let result = (|| -> Result<()> {
         let archive_path = tmp_dir.join(asset.archive_name);
         on_stage(&format!("正在下载 {} ({tag_name})...", asset.archive_name));
@@ -961,14 +1073,14 @@ pub fn perform_self_update_structured<F: FnMut(&str)>(
             )
         })?;
         let archive_bytes = std::fs::read(&archive_path).context("读取下载的压缩包失败")?;
-        let actual_sha = hex_encode(&crate::trust::sha256(&archive_bytes));
+        let actual_sha = crate::util::hex_lower(&crate::util::sha256(&archive_bytes));
         if actual_sha != expected_sha {
             anyhow::bail!("SHA-256 校验失败，已中止替换");
         }
 
         on_stage("正在解压并原子替换程序文件...");
         let extract_dir = tmp_dir.join("extract");
-        std::fs::create_dir_all(&extract_dir)?;
+        std::fs::create_dir(&extract_dir)?;
         if asset.is_zip {
             let tar_ok = Command::new("tar")
                 .args([
@@ -981,14 +1093,14 @@ pub fn perform_self_update_structured<F: FnMut(&str)>(
                 .map(|o| o.status.success())
                 .unwrap_or(false);
             if !tar_ok {
+                let archive_ps = archive_path.display().to_string().replace('\'', "''");
+                let extract_ps = extract_dir.display().to_string().replace('\'', "''");
                 let ps = Command::new("powershell")
                     .args([
                         "-NoProfile",
                         "-Command",
                         &format!(
-                            "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
-                            archive_path.display(),
-                            extract_dir.display()
+                            "Expand-Archive -LiteralPath '{archive_ps}' -DestinationPath '{extract_ps}' -Force"
                         ),
                     ])
                     .output()
@@ -1029,172 +1141,47 @@ pub fn perform_self_update_structured<F: FnMut(&str)>(
 }
 
 pub fn run_update_command(args: UpdateArgs) -> Result<()> {
-    let exe_raw = std::env::current_exe().context("无法获取当前 idis 可执行文件路径")?;
-    let exe_canon = exe_raw.canonicalize().unwrap_or_else(|_| exe_raw.clone());
-
-    if !args.no_mise {
-        if let Some(mise_info) = detect_mise_management(&exe_canon)
-            .or_else(|| detect_mise_management(&exe_raw))
-        {
-            run_mise_update(&mise_info, &args, &exe_canon)?;
-            if !args.check && (args.migrate || args.reload_daemon) {
-                // After `mise upgrade`, resolve the newly installed version's binary path via `mise which idis`
-                // so `daemon migrate` updates the service to the NEW binary path and NEW flag schema!
-                let next_exe = resolve_mise_idis_exe(&mise_info.mise_bin, &exe_canon);
-                run_post_update_daemon_action(&next_exe, args.migrate, args.reload_daemon)?;
+    if args.check {
+        let exe_raw = std::env::current_exe().context("无法获取当前 idis 可执行文件路径")?;
+        let exe_canon = exe_raw.canonicalize().unwrap_or_else(|_| exe_raw.clone());
+        if !args.no_mise {
+            if let Some(mise_info) = detect_mise_management(&exe_canon)
+                .or_else(|| detect_mise_management(&exe_raw))
+            {
+                return run_mise_update(&mise_info, &args, &exe_canon);
             }
+        }
+        let current_ver = env!("CARGO_PKG_VERSION");
+        println!("正在查询 GitHub Release（当前版本 v{current_ver}）...");
+        let chk = check_release_info(args.version.as_deref())?;
+        if !chk.update_available && !args.force && args.version.is_none() {
+            println!(
+                "当前已是最新版本：v{current_ver}（远端最新：v{}）",
+                chk.latest_version
+            );
             return Ok(());
         }
-    }
-
-    let current_ver = env!("CARGO_PKG_VERSION");
-    let asset = platform_asset_for(std::env::consts::OS, std::env::consts::ARCH)?;
-    let api_url = match args.version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(tag) => {
-            let norm_tag = if tag.starts_with('v') || tag.starts_with('V') {
-                tag.to_string()
-            } else {
-                format!("v{tag}")
-            };
-            format!("https://api.github.com/repos/{GITHUB_REPO}/releases/tags/{norm_tag}")
-        }
-        None => format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest"),
-    };
-
-    println!("正在查询 GitHub Release（当前版本 v{current_ver}）...");
-    let meta_str = http_get_text(&api_url)?;
-    let meta: serde_json::Value =
-        serde_json::from_str(&meta_str).context("解析 GitHub Release 元数据失败")?;
-    let tag_name = meta
-        .get("tag_name")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("GitHub Release 响应缺少 tag_name"))?;
-    let target_ver = tag_name.trim_start_matches(['v', 'V']);
-
-    let already_latest = match (parse_semver(current_ver), parse_semver(target_ver)) {
-        (Some(cur), Some(tgt)) => cur >= tgt,
-        _ => current_ver == target_ver,
-    };
-
-    if already_latest && !args.force && args.version.is_none() {
-        println!("当前已是最新版本：v{current_ver}（远端最新：{tag_name}）");
-        return Ok(());
-    }
-
-    let assets = meta
-        .get("assets")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| anyhow!("GitHub Release {tag_name} 未包含任何发行文件"))?;
-
-    let archive_url = assets
-        .iter()
-        .find(|a| a.get("name").and_then(|n| n.as_str()) == Some(asset.archive_name))
-        .and_then(|a| a.get("browser_download_url").and_then(|u| u.as_str()))
-        .ok_or_else(|| {
-            anyhow!(
-                "Release {tag_name} 中未找到匹配当前平台的发行包 {}",
-                asset.archive_name
-            )
-        })?;
-    let sums_url = assets
-        .iter()
-        .find(|a| a.get("name").and_then(|n| n.as_str()) == Some("SHA256SUMS.txt"))
-        .and_then(|a| a.get("browser_download_url").and_then(|u| u.as_str()))
-        .ok_or_else(|| anyhow!("Release {tag_name} 缺少 SHA256SUMS.txt 校验文件，拒绝跳过校验"))?;
-
-    if args.check {
         println!(
-            "发现可用版本：{tag_name}（当前：v{current_ver}）\n  目标二进制：{}\n  安装包：{}",
+            "发现可用版本：v{}（当前：v{current_ver}）\n  目标二进制：{}\n  发布页：{}",
+            chk.latest_version,
             exe_canon.display(),
-            archive_url
+            chk.release_url.as_deref().unwrap_or("-")
         );
         return Ok(());
     }
 
-    let tmp_dir = std::env::temp_dir().join(format!("idis-self-update-{}", std::process::id()));
-    if tmp_dir.exists() {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
+    let res = perform_self_update_structured_with_options(
+        args.version.as_deref(),
+        args.force,
+        args.no_mise,
+        |stage| println!("{stage}"),
+    )?;
+    println!("{}", res.message);
+    if res.updated {
+        println!("  目标二进制：{}", res.next_exe.display());
     }
-    std::fs::create_dir_all(&tmp_dir).context("创建更新临时目录失败")?;
-    let result = (|| -> Result<()> {
-        let archive_path = tmp_dir.join(asset.archive_name);
-        println!("正在下载 {} ({tag_name})...", asset.archive_name);
-        http_download_file(archive_url, &archive_path)?;
-
-        let sums_text = http_get_text(sums_url)?;
-        let expected_sha = lookup_sha256_in_sums(&sums_text, asset.archive_name).ok_or_else(|| {
-            anyhow!(
-                "SHA256SUMS.txt 中未找到 {} 的校验记录",
-                asset.archive_name
-            )
-        })?;
-        let archive_bytes = std::fs::read(&archive_path).context("读取下载的压缩包失败")?;
-        let actual_sha = hex_encode(&crate::trust::sha256(&archive_bytes));
-        if actual_sha != expected_sha {
-            anyhow::bail!(
-                "SHA-256 校验失败！期望 {expected_sha}，实际 {actual_sha}，已中止替换"
-            );
-        }
-        println!("SHA-256 校验通过 ({})", &actual_sha[..16]);
-
-        let extract_dir = tmp_dir.join("extract");
-        std::fs::create_dir_all(&extract_dir)?;
-        if asset.is_zip {
-            let tar_ok = Command::new("tar")
-                .args([
-                    "-xf",
-                    &archive_path.display().to_string(),
-                    "-C",
-                    &extract_dir.display().to_string(),
-                ])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if !tar_ok {
-                let ps_status = Command::new("powershell")
-                    .args([
-                        "-NoProfile",
-                        "-Command",
-                        &format!(
-                            "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
-                            archive_path.display(),
-                            extract_dir.display()
-                        ),
-                    ])
-                    .status()
-                    .context("解压 zip 失败")?;
-                if !ps_status.success() {
-                    anyhow::bail!("解压 {} 失败", asset.archive_name);
-                }
-            }
-        } else {
-            let tar_status = Command::new("tar")
-                .args([
-                    "-xzf",
-                    &archive_path.display().to_string(),
-                    "-C",
-                    &extract_dir.display().to_string(),
-                ])
-                .status()
-                .context("调用 tar 解压安装包失败")?;
-            if !tar_status.success() {
-                anyhow::bail!("解压 {} 失败", asset.archive_name);
-            }
-        }
-
-        let extracted_bin = extract_dir.join(asset.artifact_dir).join(asset.bin_name);
-        replace_binary_in_place(&exe_canon, &extracted_bin)?;
-        println!(
-            "更新完成：v{current_ver} -> {tag_name}\n  已原地替换：{}",
-            exe_canon.display()
-        );
-        Ok(())
-    })();
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    result?;
-
     if args.migrate || args.reload_daemon {
-        run_post_update_daemon_action(&exe_canon, args.migrate, args.reload_daemon)?;
+        run_post_update_daemon_action(&res.next_exe, args.migrate, args.reload_daemon)?;
     }
     Ok(())
 }

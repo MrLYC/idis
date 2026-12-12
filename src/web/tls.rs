@@ -308,6 +308,7 @@ pub(super) enum AcceptOutcome {
 
 pub(super) struct TlsConn {
     tcp: TcpStream,
+    write_tcp: Arc<Mutex<TcpStream>>,
     conn: Arc<Mutex<ServerConnection>>,
 }
 
@@ -322,30 +323,35 @@ pub(super) enum WebReadHalf {
     Plain(TcpStream),
     Tls {
         tcp: TcpStream,
+        write_tcp: Arc<Mutex<TcpStream>>,
         conn: Arc<Mutex<ServerConnection>>,
         raw_buf: Vec<u8>,
     },
 }
 
-/// Write half for a WebSocket stream (never holds the `ServerConnection` mutex across blocking TCP writes).
+/// Write half for a WebSocket stream (never holds the `ServerConnection` mutex across blocking TCP writes;
+/// serializes TLS record extraction + socket writes via `write_tcp` so AEAD sequence numbers stay ordered).
 pub(super) enum WebWriteHalf {
     Plain(TcpStream),
     Tls {
-        tcp: TcpStream,
+        write_tcp: Arc<Mutex<TcpStream>>,
         conn: Arc<Mutex<ServerConnection>>,
     },
 }
 
 /// Encrypt and flush arbitrarily large plaintext slices over `rustls` while NEVER holding
-/// `conn`'s mutex across blocking TCP writes and draining `write_tls` whenever rustls's
-/// internal send buffer (default 64 KiB) fills up (preventing `ErrorKind::WriteZero` on
-/// >64 KiB responses such as `admin.html` or large H.264 IDR keyframes).
-fn write_tls_slices_unlocked(
-    tcp: &mut TcpStream,
+/// `conn`'s mutex across blocking TCP writes, serializing outbound TLS record writes via
+/// `write_tcp` (strict lock order: `write_tcp` -> `conn`) so concurrent reader KeyUpdate/CloseNotify
+/// flushes and writer data frames can never interleave or reorder TLS AEAD records on the wire.
+fn write_tls_slices_serialized(
+    write_tcp: &Mutex<TcpStream>,
     conn: &Mutex<ServerConnection>,
     slices: &[&[u8]],
     deadline: Instant,
 ) -> io::Result<()> {
+    let mut tcp = write_tcp
+        .lock()
+        .map_err(|_| io::Error::other("tls write socket mutex poisoned"))?;
     let mut out = Vec::with_capacity(16 * 1024);
     for &slice in slices {
         let mut rem = slice;
@@ -363,7 +369,7 @@ fn write_tls_slices_unlocked(
             };
             if !out.is_empty() {
                 crate::protocol::framing::write_tcp_vectored_with_deadline(
-                    tcp,
+                    &mut tcp,
                     &[&out],
                     deadline,
                 )?;
@@ -380,10 +386,14 @@ fn write_tls_slices_unlocked(
             rem = &rem[written..];
         }
     }
-    flush_tls_outbound(tcp, conn, deadline)
+    flush_tls_outbound_holding(&mut tcp, conn, deadline)
 }
 
-fn flush_tls_outbound(tcp: &mut TcpStream, conn: &Mutex<ServerConnection>, deadline: Instant) -> io::Result<()> {
+fn flush_tls_outbound_holding(
+    tcp: &mut TcpStream,
+    conn: &Mutex<ServerConnection>,
+    deadline: Instant,
+) -> io::Result<()> {
     let mut out = Vec::new();
     {
         let mut guard = conn
@@ -397,6 +407,17 @@ fn flush_tls_outbound(tcp: &mut TcpStream, conn: &Mutex<ServerConnection>, deadl
         crate::protocol::framing::write_tcp_vectored_with_deadline(tcp, &[&out], deadline)?;
     }
     Ok(())
+}
+
+fn flush_tls_outbound_serialized(
+    write_tcp: &Mutex<TcpStream>,
+    conn: &Mutex<ServerConnection>,
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut tcp = write_tcp
+        .lock()
+        .map_err(|_| io::Error::other("tls write socket mutex poisoned"))?;
+    flush_tls_outbound_holding(&mut tcp, conn, deadline)
 }
 
 impl WebStream {
@@ -466,7 +487,10 @@ impl WebStream {
                 }
                 let mut cur = Cursor::new(&raw[..read_n]);
                 while (cur.position() as usize) < read_n {
-                    conn.read_tls(&mut cur)?;
+                    let consumed = conn.read_tls(&mut cur)?;
+                    if consumed == 0 {
+                        anyhow::bail!("TLS handshake buffer stalled (read_tls returned 0)");
+                    }
                     conn.process_new_packets()
                         .context("TLS handshake packet error")?;
                 }
@@ -486,8 +510,10 @@ impl WebStream {
                 )?;
             }
         }
+        let write_tcp = Arc::new(Mutex::new(tcp.try_clone()?));
         Ok(AcceptOutcome::Ready(WebStream::Tls(TlsConn {
             tcp,
+            write_tcp,
             conn: Arc::new(Mutex::new(conn)),
         })))
     }
@@ -537,7 +563,7 @@ impl WebStream {
             WebStream::Plain(tcp) => {
                 crate::protocol::framing::write_tcp_vectored_with_deadline(tcp, slices, deadline)
             }
-            WebStream::Tls(t) => write_tls_slices_unlocked(&mut t.tcp, &t.conn, slices, deadline),
+            WebStream::Tls(t) => write_tls_slices_serialized(&t.write_tcp, &t.conn, slices, deadline),
         }
     }
 
@@ -551,14 +577,14 @@ impl WebStream {
             }
             WebStream::Tls(t) => {
                 let r_tcp = t.tcp.try_clone()?;
-                let w_tcp = t.tcp.try_clone()?;
                 let r = WebReadHalf::Tls {
                     tcp: r_tcp,
+                    write_tcp: t.write_tcp.clone(),
                     conn: t.conn.clone(),
                     raw_buf: vec![0u8; 8192],
                 };
                 let w = WebWriteHalf::Tls {
-                    tcp: w_tcp,
+                    write_tcp: t.write_tcp,
                     conn: t.conn,
                 };
                 Ok((r, w, t.tcp))
@@ -571,7 +597,7 @@ impl Read for WebStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             WebStream::Plain(tcp) => tcp.read(buf),
-            WebStream::Tls(t) => read_tls_unlocked(&mut t.tcp, &t.conn, buf, None),
+            WebStream::Tls(t) => read_tls_unlocked(&mut t.tcp, &t.write_tcp, &t.conn, buf, None),
         }
     }
 }
@@ -588,9 +614,11 @@ impl Write for WebStream {
     fn flush(&mut self) -> io::Result<()> {
         match self {
             WebStream::Plain(tcp) => tcp.flush(),
-            WebStream::Tls(t) => {
-                flush_tls_outbound(&mut t.tcp, &t.conn, Instant::now() + Duration::from_secs(5))
-            }
+            WebStream::Tls(t) => flush_tls_outbound_serialized(
+                &t.write_tcp,
+                &t.conn,
+                Instant::now() + Duration::from_secs(5),
+            ),
         }
     }
 }
@@ -608,9 +636,12 @@ impl Read for WebReadHalf {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             WebReadHalf::Plain(tcp) => tcp.read(buf),
-            WebReadHalf::Tls { tcp, conn, raw_buf } => {
-                read_tls_unlocked(tcp, conn, buf, Some(raw_buf.as_mut_slice()))
-            }
+            WebReadHalf::Tls {
+                tcp,
+                write_tcp,
+                conn,
+                raw_buf,
+            } => read_tls_unlocked(tcp, write_tcp, conn, buf, Some(raw_buf.as_mut_slice())),
         }
     }
 }
@@ -625,8 +656,8 @@ impl WebWriteHalf {
             WebWriteHalf::Plain(tcp) => {
                 crate::protocol::framing::write_tcp_vectored_with_deadline(tcp, slices, deadline)
             }
-            WebWriteHalf::Tls { tcp, conn } => {
-                write_tls_slices_unlocked(tcp, conn, slices, deadline)
+            WebWriteHalf::Tls { write_tcp, conn } => {
+                write_tls_slices_serialized(write_tcp, conn, slices, deadline)
             }
         }
     }
@@ -635,6 +666,7 @@ impl WebWriteHalf {
 /// Read decrypted plaintext from `conn` while NEVER holding `conn`'s mutex across blocking `tcp.read()`.
 fn read_tls_unlocked(
     tcp: &mut TcpStream,
+    write_tcp: &Mutex<TcpStream>,
     conn: &Mutex<ServerConnection>,
     buf: &mut [u8],
     scratch: Option<&mut [u8]>,
@@ -668,27 +700,31 @@ fn read_tls_unlocked(
         if n == 0 {
             return Ok(0);
         }
-        // 3) Feed ciphertext into rustls and flush any TLS-level alerts/key updates if needed.
-        let mut control_out = Vec::new();
-        {
+        // 3) Feed ciphertext into rustls; if TLS alerts/KeyUpdate records are queued, flush via
+        //    `write_tcp` (strict lock order: drop `conn` first, then lock `write_tcp` -> `conn`).
+        let needs_flush = {
             let mut guard = conn
                 .lock()
                 .map_err(|_| io::Error::other("tls mutex poisoned"))?;
             let mut cur = Cursor::new(&raw[..n]);
             while (cur.position() as usize) < n {
-                guard.read_tls(&mut cur)?;
+                let consumed = guard.read_tls(&mut cur)?;
+                if consumed == 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "tls: inbound buffer stalled (read_tls returned 0)",
+                    ));
+                }
                 guard
                     .process_new_packets()
                     .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("tls: {e}")))?;
             }
-            while guard.wants_write() {
-                guard.write_tls(&mut control_out)?;
-            }
-        }
-        if !control_out.is_empty() {
-            let _ = crate::protocol::framing::write_tcp_vectored_with_deadline(
-                tcp,
-                &[&control_out],
+            guard.wants_write()
+        };
+        if needs_flush {
+            let _ = flush_tls_outbound_serialized(
+                write_tcp,
+                conn,
                 Instant::now() + Duration::from_secs(2),
             );
         }

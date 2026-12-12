@@ -427,9 +427,26 @@ pub(super) fn handle_connection(
                     format!("{dns}:{local_port}")
                 })
             } else {
-                safe_host
-                    .map(str::to_string)
-                    .or_else(|| Some(format!("127.0.0.1:{local_port}")))
+                // Guard against Host-header open redirect when no explicit `tls_dns` is known:
+                // only reflect `Host` when its hostname is a local IP/localhost; otherwise use the
+                // socket's own local IP address so an attacker cannot steer clients to external domains.
+                let host_is_safe_local = safe_host.is_some_and(|h| {
+                    let hn = host_header_hostname(h).trim_end_matches('.');
+                    hn.eq_ignore_ascii_case("localhost") || hn.parse::<std::net::IpAddr>().is_ok()
+                });
+                if host_is_safe_local {
+                    safe_host.map(str::to_string)
+                } else {
+                    let local_ip = stream
+                        .raw_tcp()
+                        .local_addr()
+                        .map(|a| a.ip())
+                        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+                    Some(match local_ip {
+                        std::net::IpAddr::V6(v6) => format!("[{v6}]:{local_port}"),
+                        std::net::IpAddr::V4(v4) => format!("{v4}:{local_port}"),
+                    })
+                }
             };
             if let Some(host_val) = redirect_host {
                 let status = if host_matches_dns {
@@ -503,7 +520,7 @@ pub(super) fn handle_connection(
     let loopback_auto_admin = scope == ListenerScope::Admin
         && (!state.admin_token_explicit || !state.web_addr.ip().is_loopback())
         && is_loopback_peer(peer.ip())
-        && is_safe_loopback_host(&req.headers, state.web_addr.port());
+        && is_safe_loopback_host(&req.headers, state.web_addr.port(), stream.is_tls());
     let admin_cookie_valid = scope == ListenerScope::Admin
         && !loopback_auto_admin
         && state.verify_admin_cookie(admin_cookie);
@@ -542,7 +559,8 @@ pub(super) fn handle_connection(
     }
 
     if req.method == "POST"
-        && (!origin_matches_host(&req.headers) || !is_json_content_type(&req.headers))
+        && (!origin_matches_host(&req.headers, stream.is_tls())
+            || !is_json_content_type(&req.headers))
     {
         return send_json(
             &mut stream,
@@ -1006,17 +1024,20 @@ pub(super) fn handle_connection(
             }
         }
         ("POST", "/api/admin/logout") => {
-            if let Some(tok) = admin_cookie {
-                state.registry.kick_web_viewers_by_tag(tok);
-                // End every popup / Document PiP preview minted by this admin session as well.
-                for preview_sid in state.revoke_preview_sessions_for_admin(tok) {
-                    state.registry.kick_web_viewers_by_tag(&preview_sid);
+            if admin_cookie_valid {
+                if let Some(tok) = admin_cookie {
+                    state.registry.kick_web_viewers_by_tag(tok);
+                    // End every popup / Document PiP preview minted by this admin session as well.
+                    for preview_sid in state.revoke_preview_sessions_for_admin(tok) {
+                        state.registry.kick_web_viewers_by_tag(&preview_sid);
+                    }
                 }
+                state.revoke_admin_cookie(admin_cookie);
+                state.sync_viewer_listener();
             }
-            state.revoke_admin_cookie(admin_cookie);
-            state.sync_viewer_listener();
-            let clear = "Set-Cookie: idis_admin=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
-                .to_string();
+            let clear = format!(
+                "Set-Cookie: idis_admin=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{secure_attr}"
+            );
             send_json(
                 &mut stream,
                 "200 OK",
@@ -1241,25 +1262,36 @@ pub(super) fn handle_connection(
             }
         }
         ("POST", "/api/view/logout") => {
-            // Revoke the viewer session cookie FIRST so any concurrent waking `request-approval`
-            // handler sees `still_authed == false` and skips ghost trust / AllowOnce (Iter-6 P1-C3).
-            state.revoke_viewer_cookie(viewer_cookie);
-            state.revoke_preview_cookie(preview_cookie);
-            if let Some(tok) = viewer_cookie {
-                state.registry.kick_web_viewers_by_tag(tok);
+            // Only mutate viewer state when the caller actually owns a valid viewer/preview session
+            // or open approval for this fingerprint; always clear browser cookies cleanly.
+            if is_viewer_cookie || is_preview {
+                // Revoke the viewer session cookie FIRST so any concurrent waking `request-approval`
+                // handler sees `still_authed == false` and skips ghost trust / AllowOnce (Iter-6 P1-C3).
+                if is_viewer_cookie {
+                    state.revoke_viewer_cookie(viewer_cookie);
+                    if let Some(tok) = viewer_cookie {
+                        state.registry.kick_web_viewers_by_tag(tok);
+                    }
+                }
+                if is_preview {
+                    state.revoke_preview_cookie(preview_cookie);
+                    if let Some(tok) = preview_cookie {
+                        state.registry.kick_web_viewers_by_tag(tok);
+                    }
+                }
+                state.cancel_pending_web_approvals(Some(&viewer_fp));
+                state.revoke_web_viewer_once(&viewer_fp);
+                state.registry.kick_web_viewers_by_fingerprint(&viewer_fp);
+                state.sync_viewer_listener();
+            } else {
+                state.cancel_pending_web_approvals(Some(&viewer_fp));
             }
-            if let Some(tok) = preview_cookie {
-                state.registry.kick_web_viewers_by_tag(tok);
-            }
-            state.cancel_pending_web_approvals(Some(&viewer_fp));
-            state.revoke_web_viewer_once(&viewer_fp);
-            state.registry.kick_web_viewers_by_fingerprint(&viewer_fp);
-            state.sync_viewer_listener();
-            let clear = "Set-Cookie: idis_view=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
-                .to_string();
-            let clear_preview =
-                "Set-Cookie: idis_preview=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
-                    .to_string();
+            let clear = format!(
+                "Set-Cookie: idis_view=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{secure_attr}"
+            );
+            let clear_preview = format!(
+                "Set-Cookie: idis_preview=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{secure_attr}"
+            );
             send_json(
                 &mut stream,
                 "200 OK",
@@ -1268,7 +1300,7 @@ pub(super) fn handle_connection(
             )
         }
         ("GET", "/ws/stream") => {
-            if !origin_matches_host(&req.headers) {
+            if !origin_matches_host(&req.headers, stream.is_tls()) {
                 return send_response(&mut stream, "403 Forbidden", "text/plain", &[], b"forbidden");
             }
             let mut ws_authed = is_viewer || is_admin;
@@ -1937,7 +1969,7 @@ pub(super) fn handle_connection(
             handle_admin_screens_browse(&mut stream, peer, &state, &req.body, admin_tag)
         }
         ("GET", "/api/admin/screens/ws") => {
-            if !origin_matches_host(&req.headers) {
+            if !origin_matches_host(&req.headers, stream.is_tls()) {
                 return send_response(&mut stream, "403 Forbidden", "text/plain", &[], b"forbidden");
             }
             state.registry.refresh_host_lock_state_now(true);

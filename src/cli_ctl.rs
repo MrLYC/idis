@@ -1247,6 +1247,27 @@ impl AdminClient {
                 if let Some(loc) = resp.header("location") {
                     if loc.starts_with("http://") || loc.starts_with("https://") {
                         let next_url = ParsedUrl::parse(loc)?;
+                        // Never downgrade HTTPS -> HTTP (prevents plaintext credential/cookie leak).
+                        if self.target.https && !next_url.https {
+                            anyhow::bail!("拒绝不安全的 HTTPS -> HTTP 重定向: {loc}");
+                        }
+                        let same_host = next_url.host.eq_ignore_ascii_case(&self.target.host)
+                            && next_url.port == self.target.port;
+                        // Allow HTTP -> HTTPS upgrade to same host (or local Tailscale DNS on same port)
+                        // without replaying credentials to unrelated external hosts.
+                        let is_upgrade_same_port =
+                            !self.target.https && next_url.https && next_url.port == self.target.port;
+                        if !same_host && !is_upgrade_same_port {
+                            anyhow::bail!(
+                                "拒绝跨主机重定向 ({} -> {})，防止凭据泄漏",
+                                self.base_url(),
+                                loc
+                            );
+                        }
+                        if !same_host {
+                            // Upgrading from raw IP to Tailscale DNS: clear any old host cookie before following.
+                            self.cookie = None;
+                        }
                         self.target = ParsedUrl {
                             https: next_url.https,
                             host: next_url.host,
@@ -1322,6 +1343,7 @@ impl AdminClient {
             req_buf.extend_from_slice(b);
         }
 
+        const MAX_CLI_HTTP_RESP_BYTES: usize = 8 * 1024 * 1024;
         let raw_resp = if self.target.https {
             let tls_cfg = build_tls_client_config(self.insecure, self.ca_cert.as_ref())?;
             let server_name = rustls::pki_types::ServerName::try_from(self.target.host.clone())
@@ -1332,10 +1354,16 @@ impl AdminClient {
             stream.write_all(&req_buf).context("发送 HTTPS 请求失败")?;
             stream.flush().ok();
             let mut out = Vec::new();
-            match stream.read_to_end(&mut out) {
+            match std::io::Read::by_ref(&mut stream)
+                .take((MAX_CLI_HTTP_RESP_BYTES + 1) as u64)
+                .read_to_end(&mut out)
+            {
                 Ok(_) => {}
                 Err(e) if !out.is_empty() && e.kind() == std::io::ErrorKind::UnexpectedEof => {}
                 Err(e) => return Err(e).context("读取 HTTPS 响应失败"),
+            }
+            if out.len() > MAX_CLI_HTTP_RESP_BYTES {
+                anyhow::bail!("控制端 HTTPS 响应超过 8 MiB 安全上限");
             }
             out
         } else {
@@ -1343,7 +1371,13 @@ impl AdminClient {
             stream.write_all(&req_buf).context("发送 HTTP 请求失败")?;
             stream.flush().ok();
             let mut out = Vec::new();
-            stream.read_to_end(&mut out).context("读取 HTTP 响应失败")?;
+            std::io::Read::by_ref(&mut stream)
+                .take((MAX_CLI_HTTP_RESP_BYTES + 1) as u64)
+                .read_to_end(&mut out)
+                .context("读取 HTTP 响应失败")?;
+            if out.len() > MAX_CLI_HTTP_RESP_BYTES {
+                anyhow::bail!("控制端 HTTP 响应超过 8 MiB 安全上限");
+            }
             out
         };
 
@@ -1410,11 +1444,14 @@ fn decode_chunked_body(input: &[u8]) -> Result<Vec<u8>> {
         if len == 0 {
             break;
         }
-        if pos + len > input.len() {
+        let Some(end) = pos.checked_add(len) else {
+            anyhow::bail!("chunked 长度溢出");
+        };
+        if end > input.len() {
             anyhow::bail!("chunked 响应体被截断");
         }
-        out.extend_from_slice(&input[pos..pos + len]);
-        pos += len;
+        out.extend_from_slice(&input[pos..end]);
+        pos = end;
         if input.get(pos..pos + 2) == Some(b"\r\n") {
             pos += 2;
         }

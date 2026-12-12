@@ -369,18 +369,22 @@ pub fn render_macos_plist_with_bind(
 }
 
 fn systemd_quote_arg(arg: &str) -> String {
-    if arg.is_empty()
-        || arg
+    // Strip ASCII control characters (`\r`, `\n`, `\0`) to prevent unit-directive injection,
+    // and escape `$` -> `$$` + `%` -> `%%` so systemd never expands env vars or specifiers.
+    let cleaned: String = arg.chars().filter(|c| !c.is_control()).collect();
+    if cleaned.is_empty()
+        || cleaned
             .chars()
             .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '$' | '%'))
     {
-        let escaped = arg
+        let escaped = cleaned
             .replace('\\', "\\\\")
             .replace('"', "\\\"")
+            .replace('$', "$$")
             .replace('%', "%%");
         format!("\"{escaped}\"")
     } else {
-        arg.to_string()
+        cleaned
     }
 }
 
@@ -1113,11 +1117,11 @@ fn macos_plist_path(label: &str) -> Result<PathBuf> {
 fn macos_log_dir() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME") {
         let p = PathBuf::from(home).join("Library").join("Logs");
-        if std::fs::create_dir_all(&p).is_ok() {
-            return p;
-        }
+        let _ = std::fs::create_dir_all(&p);
+        return p;
     }
-    PathBuf::from("/tmp")
+    // Avoid predictable `/tmp` log paths when `HOME` is unset.
+    std::env::temp_dir().join(format!("idis-logs-{}", std::process::id()))
 }
 
 #[cfg(target_os = "macos")]
@@ -1280,7 +1284,7 @@ fn run_install(args: DaemonInstallArgs) -> Result<()> {
         let domain = format!("gui/{uid}");
         // Unload previous registration cleanly and wait for launchd teardown before replacing plist.
         macos_bootout_and_wait(&domain, &domain_target, &plist_path);
-        std::fs::write(&plist_path, &xml)
+        crate::util::write_file_atomic_private(&plist_path, xml.as_bytes())
             .with_context(|| format!("写入 plist 失败: {}", plist_path.display()))?;
         macos_bootstrap_with_retry(&domain, &domain_target, &plist_path, "launchctl bootstrap 失败")?;
         if keep_alive {
@@ -1344,10 +1348,10 @@ fn run_install(args: DaemonInstallArgs) -> Result<()> {
         }
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("创建 systemd 用户目录失败: {}", dir.display()))?;
-        std::fs::write(&svc_path, svc_content)
+        crate::util::write_file_atomic_private(&svc_path, svc_content.as_bytes())
             .with_context(|| format!("写入 {} 失败", svc_path.display()))?;
         if let Some(sock) = sock_content {
-            std::fs::write(&sock_path, sock)
+            crate::util::write_file_atomic_private(&sock_path, sock.as_bytes())
                 .with_context(|| format!("写入 {} 失败", sock_path.display()))?;
         } else if sock_path.exists() {
             let _ = Command::new("systemctl")

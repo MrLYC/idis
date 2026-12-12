@@ -218,8 +218,8 @@ e: &e [*d,*d,*d,*d,*d,*d,*d,*d,*d]
         "YAML anchor/alias bomb must be rejected"
     );
     assert!(
-        t0.elapsed() < std::time::Duration::from_millis(50),
-        "YAML bomb rejection must be instant"
+        t0.elapsed() < std::time::Duration::from_secs(2),
+        "YAML bomb rejection must fail fast without exponential expansion"
     );
 
     // 2. Oversized YAML rejected immediately

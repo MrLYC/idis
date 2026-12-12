@@ -6,7 +6,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, TcpStream};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 pub(super) struct HttpRequest {
     pub(super) method: String,
@@ -208,7 +208,10 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+            if let (Some(hi), Some(lo)) = (
+                crate::util::hex_nibble(bytes[i + 1]),
+                crate::util::hex_nibble(bytes[i + 2]),
+            ) {
                 out.push((hi << 4) | lo);
                 i += 3;
                 continue;
@@ -234,15 +237,6 @@ pub fn percent_encode_query_val(s: &str) -> String {
         }
     }
     out
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 pub(super) fn parse_query_param(query: Option<&str>, key: &str) -> Option<String> {
@@ -282,7 +276,11 @@ pub(super) fn is_loopback_peer(ip: IpAddr) -> bool {
 
 /// Strictly validate `Host` & proxy headers for loopback passwordless mode to defeat DNS Rebinding
 /// and accidental reverse-proxy exposure.
-pub(super) fn is_safe_loopback_host(headers: &HashMap<String, String>, listen_port: u16) -> bool {
+pub(super) fn is_safe_loopback_host(
+    headers: &HashMap<String, String>,
+    listen_port: u16,
+    is_tls: bool,
+) -> bool {
     if headers.contains_key("x-forwarded-for")
         || headers.contains_key("x-forwarded-host")
         || headers.contains_key("forwarded")
@@ -319,9 +317,10 @@ pub(super) fn is_safe_loopback_host(headers: &HashMap<String, String>, listen_po
             .parse::<IpAddr>()
             .map(|ip| ip.is_loopback())
             .unwrap_or(false);
+    let default_port = if is_tls { 443 } else { 80 };
     let valid_port = match port_opt {
         Some(p) => p == listen_port,
-        None => listen_port == 80,
+        None => listen_port == default_port,
     };
     valid_host && valid_port
 }
@@ -348,9 +347,9 @@ fn normalize_host_port(raw: &str, default_port: u16) -> Option<(String, u16)> {
     Some((h.to_ascii_lowercase(), p))
 }
 
-/// Basic CSRF / CSWSH guard: if an `Origin` header is present, its host[:port] must match `Host`
-/// (normalizing default ports `:80` for `http` and `:443` for `https`).
-pub(super) fn origin_matches_host(headers: &HashMap<String, String>) -> bool {
+/// Basic CSRF / CSWSH guard: if an `Origin` header is present, its scheme & host[:port] must
+/// match the connection's TLS mode and `Host` header (normalizing `:80` for HTTP and `:443` for HTTPS).
+pub(super) fn origin_matches_host(headers: &HashMap<String, String>, is_tls: bool) -> bool {
     if let Some(sfs) = headers.get("sec-fetch-site") {
         let v = sfs.trim().to_ascii_lowercase();
         if v != "same-origin" && v != "none" {
@@ -365,22 +364,24 @@ pub(super) fn origin_matches_host(headers: &HashMap<String, String>) -> bool {
     };
     let origin_trim = origin.trim();
     let lower = origin_trim.to_ascii_lowercase();
-    let (default_port, rest) = if lower.starts_with("https://") {
-        (443u16, &origin_trim[8..])
+    let (origin_is_https, default_port, rest) = if lower.starts_with("https://") {
+        (true, 443u16, &origin_trim[8..])
     } else if lower.starts_with("http://") {
-        (80u16, &origin_trim[7..])
+        (false, 80u16, &origin_trim[7..])
     } else {
         return false;
     };
+    if origin_is_https != is_tls {
+        return false;
+    }
     let origin_host = rest.split('/').next().unwrap_or("");
     if origin_host.contains('@') || origin_host.contains('?') || origin_host.contains('#') {
         return false;
     }
-    // `idis` serves plain HTTP, so `Host` defaults to port 80 when no explicit port is given
-    // (rejects `Origin: https://localhost` against plain-HTTP `Host: localhost`).
+    let host_default_port = if is_tls { 443 } else { 80 };
     match (
         normalize_host_port(origin_host, default_port),
-        normalize_host_port(host, 80),
+        normalize_host_port(host, host_default_port),
     ) {
         (Some(o), Some(h)) => o == h,
         _ => false,
@@ -658,69 +659,7 @@ fn read_ws_control_frame_after_first_byte<R: Read>(
     reader: &mut R,
     first_byte: u8,
 ) -> std::io::Result<Option<(u8, Vec<u8>)>> {
-    let mut second = [0u8; 1];
-    read_exact_with_deadline(reader, &mut second, None, &mut |_| Ok(())).map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            format!("incomplete websocket frame header: {e}"),
-        )
-    })?;
-    let fin = (first_byte & 0x80) != 0;
-    let rsv = first_byte & 0x70;
-    let opcode = first_byte & 0x0F;
-    let masked = (second[0] & 0x80) != 0;
-    if rsv != 0 || !masked || (opcode >= 0x8 && !fin) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid RFC 6455 client websocket frame flags",
-        ));
-    }
-    let mut len = (second[0] & 0x7F) as u64;
-    if len == 126 {
-        let mut ext = [0u8; 2];
-        read_exact_with_deadline(reader, &mut ext, None, &mut |_| Ok(())).map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("ws ext16: {e}"))
-        })?;
-        len = u16::from_be_bytes(ext) as u64;
-    } else if len == 127 {
-        let mut ext = [0u8; 8];
-        read_exact_with_deadline(reader, &mut ext, None, &mut |_| Ok(())).map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("ws ext64: {e}"))
-        })?;
-        len = u64::from_be_bytes(ext);
-    }
-    let max_len = if opcode >= 0x8 {
-        MAX_WS_CONTROL_PAYLOAD
-    } else {
-        96 * 1024
-    };
-    if len > max_len {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "websocket client frame too large",
-        ));
-    }
-    let mut mask_key = [0u8; 4];
-    if masked {
-        read_exact_with_deadline(reader, &mut mask_key, None, &mut |_| Ok(())).map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("ws mask: {e}"))
-        })?;
-    }
-    let mut payload = vec![0u8; len as usize];
-    if len > 0 {
-        read_exact_with_deadline(reader, &mut payload, None, &mut |_| Ok(())).map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                format!("ws payload: {e}"),
-            )
-        })?;
-    }
-    if masked {
-        for (i, b) in payload.iter_mut().enumerate() {
-            *b ^= mask_key[i % 4];
-        }
-    }
-    Ok(Some((opcode, payload)))
+    read_ws_control_frame_body(reader, first_byte, None, &mut |_| Ok(()))
 }
 
 /// Write a single unmasked server->client RFC 6455 WebSocket frame to a `TcpStream` under a strict
@@ -800,9 +739,9 @@ fn read_ws_control_frame_inner<R: Read>(
     frame_timeout: Option<std::time::Duration>,
     mut before_read: impl FnMut(Instant) -> std::io::Result<()>,
 ) -> std::io::Result<Option<(u8, Vec<u8>)>> {
-    let mut hdr = [0u8; 2];
+    let mut first = [0u8; 1];
     loop {
-        match reader.read(&mut hdr[0..1]) {
+        match reader.read(&mut first) {
             Ok(0) => return Ok(None),
             Ok(_) => break,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -810,32 +749,42 @@ fn read_ws_control_frame_inner<R: Read>(
         }
     }
     let deadline = frame_timeout.map(|d| Instant::now() + d);
-    if let Err(e) = read_exact_with_deadline(reader, &mut hdr[1..2], deadline, &mut before_read) {
+    read_ws_control_frame_body(reader, first[0], deadline, &mut before_read)
+}
+
+fn read_ws_control_frame_body<R: Read>(
+    reader: &mut R,
+    first_byte: u8,
+    deadline: Option<Instant>,
+    before_read: &mut impl FnMut(Instant) -> std::io::Result<()>,
+) -> std::io::Result<Option<(u8, Vec<u8>)>> {
+    let mut second = [0u8; 1];
+    if let Err(e) = read_exact_with_deadline(reader, &mut second, deadline, before_read) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,
             format!("incomplete websocket frame header: {e}"),
         ));
     }
-    let fin = (hdr[0] & 0x80) != 0;
-    let rsv = hdr[0] & 0x70;
-    let opcode = hdr[0] & 0x0F;
-    let masked = (hdr[1] & 0x80) != 0;
+    let fin = (first_byte & 0x80) != 0;
+    let rsv = first_byte & 0x70;
+    let opcode = first_byte & 0x0F;
+    let masked = (second[0] & 0x80) != 0;
     if rsv != 0 || !masked || (opcode >= 0x8 && !fin) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "invalid RFC 6455 client websocket frame flags",
         ));
     }
-    let mut len = (hdr[1] & 0x7F) as u64;
+    let mut len = (second[0] & 0x7F) as u64;
     if len == 126 {
         let mut ext = [0u8; 2];
-        read_exact_with_deadline(reader, &mut ext, deadline, &mut before_read).map_err(|e| {
+        read_exact_with_deadline(reader, &mut ext, deadline, before_read).map_err(|e| {
             std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("ws ext16: {e}"))
         })?;
         len = u16::from_be_bytes(ext) as u64;
     } else if len == 127 {
         let mut ext = [0u8; 8];
-        read_exact_with_deadline(reader, &mut ext, deadline, &mut before_read).map_err(|e| {
+        read_exact_with_deadline(reader, &mut ext, deadline, before_read).map_err(|e| {
             std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("ws ext64: {e}"))
         })?;
         len = u64::from_be_bytes(ext);
@@ -854,13 +803,13 @@ fn read_ws_control_frame_inner<R: Read>(
     }
     let mut mask_key = [0u8; 4];
     if masked {
-        read_exact_with_deadline(reader, &mut mask_key, deadline, &mut before_read).map_err(
+        read_exact_with_deadline(reader, &mut mask_key, deadline, before_read).map_err(
             |e| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("ws mask: {e}")),
         )?;
     }
     let mut payload = vec![0u8; len as usize];
     if len > 0 {
-        read_exact_with_deadline(reader, &mut payload, deadline, &mut before_read).map_err(|e| {
+        read_exact_with_deadline(reader, &mut payload, deadline, before_read).map_err(|e| {
             std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
                 format!("ws payload: {e}"),
@@ -952,35 +901,10 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
 
 /// Cryptographically secure random lowercase hex string of `num_bytes * 2` characters.
 pub fn generate_random_hex(num_bytes: usize) -> String {
-    let mut buf = vec![0u8; num_bytes];
-    if getrandom::getrandom(&mut buf).is_err() {
-        // Extremely unlikely fallback using monotonic time + process ID
-        let seed = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-            ^ (std::process::id() as u128);
-        for (i, b) in buf.iter_mut().enumerate() {
-            *b = ((seed >> ((i % 16) * 8)) & 0xFF) as u8;
-        }
-    }
-    let mut s = String::with_capacity(num_bytes * 2);
-    for b in buf {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
+    crate::util::generate_random_hex(num_bytes)
 }
 
 /// Constant-time string equality check for auth tokens.
 pub(super) fn ct_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    let mut diff = ab.len() ^ bb.len();
-    let max_len = ab.len().max(bb.len());
-    for i in 0..max_len {
-        let x = ab.get(i).copied().unwrap_or(0);
-        let y = bb.get(i).copied().unwrap_or(0);
-        diff |= (x ^ y) as usize;
-    }
-    diff == 0
+    crate::util::ct_eq(a, b)
 }

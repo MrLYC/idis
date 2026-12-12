@@ -47,7 +47,7 @@ pub mod fuzz_hooks {
     }
 
     pub fn origin_matches_host(headers: &HashMap<String, String>) -> bool {
-        http::origin_matches_host(headers)
+        http::origin_matches_host(headers, false)
     }
 
     pub fn parse_ws_client_frame(raw: &[u8]) -> std::io::Result<Option<(u8, Vec<u8>)>> {
@@ -59,7 +59,7 @@ pub mod fuzz_hooks {
         let token = String::from_utf8_lossy(raw);
         let mut store = super::auth_store::PersistentAuthStore::load_or_create(None, 1_700_000_000);
         let ok = store.verify_admin_cookie(&token, 1_700_000_050, 720 * 3600, Some("fuzz-secret"), true);
-        store.revoke_cookie(&token, 1_700_000_050);
+        store.revoke_cookie(&token, 1_700_000_050, Some("fuzz-secret"), true);
         ok
     }
 
@@ -514,10 +514,12 @@ impl WebState {
 
     fn revoke_admin_cookie(&self, token: Option<&str>) {
         if let Some(tok) = token {
-            self.auth_store
-                .lock()
-                .unwrap()
-                .revoke_cookie(tok, unix_now_secs());
+            self.auth_store.lock().unwrap().revoke_cookie(
+                tok,
+                unix_now_secs(),
+                self.admin_token.as_deref(),
+                self.admin_token_explicit,
+            );
         }
     }
 

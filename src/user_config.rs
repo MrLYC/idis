@@ -9,9 +9,7 @@ use crate::trust::{normalize_fingerprint, TrustedDevice};
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 fn default_true() -> bool {
     true
@@ -1124,7 +1122,8 @@ fn is_default_ffmpeg_path(s: &str) -> bool {
 }
 
 /// Sanitize and validate a configured FFmpeg executable path.
-/// Returns `""` for default (`""` or `"ffmpeg"`), or the trimmed custom path.
+/// Returns `""` for default (`""` or `"ffmpeg"`), or a safe bare command / local absolute path.
+/// Rejects UNC network shares (`\\...`), path traversal (`..`), leading `-`, and arbitrary non-ffmpeg executables.
 pub fn normalize_ffmpeg_path(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.len() > 1024 {
@@ -1133,11 +1132,33 @@ pub fn normalize_ffmpeg_path(raw: &str) -> Result<String> {
     if trimmed.chars().any(|c| c.is_control()) {
         return Err(anyhow!("FFmpeg 路径不能包含控制字符或换行符"));
     }
-    if trimmed.is_empty() || trimmed == "ffmpeg" {
-        Ok(String::new())
-    } else {
-        Ok(trimmed.to_string())
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("ffmpeg") || trimmed.eq_ignore_ascii_case("ffmpeg.exe") {
+        return Ok(String::new());
     }
+    if trimmed.starts_with('-') {
+        return Err(anyhow!("FFmpeg 路径不能以 `-` 开头"));
+    }
+    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+        return Err(anyhow!("安全限制：FFmpeg 路径不允许使用网络共享 (UNC) 路径"));
+    }
+    let path = std::path::Path::new(trimmed);
+    for comp in path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(anyhow!("FFmpeg 路径不能包含上级目录跳转 (`..`)"));
+        }
+    }
+    if !path.is_absolute() && (trimmed.contains('/') || trimmed.contains('\\')) {
+        return Err(anyhow!("自定义 FFmpeg 路径必须为绝对路径或直接留空使用系统 PATH 中的 ffmpeg"));
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !file_name.starts_with("ffmpeg") {
+        return Err(anyhow!("安全限制：自定义 FFmpeg 路径文件名必须以 `ffmpeg` 开头"));
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Automatic port toggling when host power source switches between AC power (charging/plugged)
@@ -1648,57 +1669,10 @@ pub fn sweep_stale_tmp_files(target_path: &Path) {
     }
 }
 
-static YAML_SAVE_SEQ: AtomicU64 = AtomicU64::new(1);
-
 pub fn save_yaml_file(path: &Path, cfg: &UserConfigFile) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create config directory {}", parent.display()))?;
-        }
-    }
     let content = cfg.to_yaml_string()?;
-    let base_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("idis.yaml");
-    let pid = std::process::id();
-    let (tmp_path, mut f) = loop {
-        let seq = YAML_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = path.with_file_name(format!("{base_name}.{pid}.{seq}.tmp"));
-        let mut opts = fs::OpenOptions::new();
-        opts.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        match opts.open(&candidate) {
-            Ok(file) => break (candidate, file),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("failed to open temp config {}", candidate.display()));
-            }
-        }
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
-    }
-    if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
-        drop(f);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e)
-            .with_context(|| format!("failed to write/sync temp config {}", tmp_path.display()));
-    }
-    drop(f);
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e).with_context(|| format!("failed to replace config {}", path.display()));
-    }
-    Ok(())
+    crate::util::write_file_atomic_private(path, content.as_bytes())
+        .with_context(|| format!("failed to replace config {}", path.display()))
 }
 
 #[cfg(test)]

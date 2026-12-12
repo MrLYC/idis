@@ -98,7 +98,7 @@ jobs:
           cp target/${{ matrix.target }}/release/${{ matrix.bin }} dist/${{ matrix.artifact }}/
           cp LICENSE THIRD_PARTY_LICENSES.txt README.md README.en.md dist/${{ matrix.artifact }}/
           cp -r docs/hosting dist/${{ matrix.artifact }}/docs/
-          tar -C dist -czf "${{ matrix.artifact }}.tar.gz" "${{ matrix.artifact }}"
+          GZIP=-9 tar -C dist -czf "${{ matrix.artifact }}.tar.gz" "${{ matrix.artifact }}"
 
       - name: Package artifact (zip)
         if: ${{ matrix.archive == 'zip' }}

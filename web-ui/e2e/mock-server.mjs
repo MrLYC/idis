@@ -621,6 +621,18 @@ export async function startMockAdminServer() {
           latest_version: '0.5.6',
           update_available: true,
           release_url: 'https://github.com/MrLYC/idis/releases/tag/v0.5.6',
+          release_notes: '• 优化 mise 精确版本更新\n• 新增控制端版本更新日志展示',
+          published_at: '2026-12-12T10:00:00Z',
+          recent_releases: [
+            {
+              version: '0.5.6',
+              tag: 'v0.5.6',
+              title: 'v0.5.6',
+              published_at: '2026-12-12T10:00:00Z',
+              url: 'https://github.com/MrLYC/idis/releases/tag/v0.5.6',
+              notes: '• 优化 mise 精确版本更新\n• 新增控制端版本更新日志展示',
+            },
+          ],
           mise_managed: false,
           mise_tool: null,
           daemon_installed: true,

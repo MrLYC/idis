@@ -559,6 +559,15 @@ export interface DiagnosticEvidence {
   count: number;
 }
 
+export interface ReleaseNoteEntry {
+  version: string;
+  tag: string;
+  title: string;
+  published_at: string;
+  url: string;
+  notes: string;
+}
+
 export interface SystemOpStatus {
   op_state: 'idle' | 'checking' | 'updating' | 'restarting' | 'done' | 'error';
   message: string;
@@ -567,6 +576,9 @@ export interface SystemOpStatus {
   latest_version?: string | null;
   update_available: boolean;
   release_url?: string | null;
+  release_notes?: string | null;
+  published_at?: string | null;
+  recent_releases?: ReleaseNoteEntry[];
   mise_managed: boolean;
   mise_tool?: string | null;
   daemon_installed: boolean;

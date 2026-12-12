@@ -1003,6 +1003,11 @@ async function main() {
       srv.requests.some((r) => r.path === '/api/admin/system/check-update'),
       'clicking #btnCheckUpdate must POST /api/admin/system/check-update'
     );
+    await page.locator('#releaseNotesPanel').waitFor({ state: 'visible', timeout: 3000 });
+    assert.ok(
+      ((await page.locator('#releaseNotesPanel').textContent()) || '').includes('优化 mise 精确版本更新'),
+      'release notes panel must display RSS release notes after check-update'
+    );
 
     // Two-step confirm for upgrade
     await page.locator('#btnRunUpdate').click();
@@ -1013,8 +1018,8 @@ async function main() {
       return m && m.textContent && m.textContent.includes('升级任务已受理');
     }, undefined, { timeout: 4000 });
     assert.ok(
-      srv.requests.some((r) => r.path === '/api/admin/system/update' && r.body.migrate === true && r.body.restart === true),
-      'confirming #btnRunUpdate must POST /api/admin/system/update with migrate=true & restart=true'
+      srv.requests.some((r) => r.path === '/api/admin/system/update' && r.body.migrate === true && r.body.restart === true && r.body.version === '0.5.6'),
+      'confirming #btnRunUpdate must POST /api/admin/system/update with migrate=true, restart=true & exact RSS version'
     );
 
     // Two-step confirm for daemon restart

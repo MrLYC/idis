@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { api, apiPost } from '../api';
 import { ConfirmButton } from '../components/ConfirmButton';
 import { useToast } from '../components/Toast';
-import type { AdminState, SystemOpStatus } from '../types';
+import type { AdminState, ReleaseNoteEntry, SystemOpStatus } from '../types';
 
 interface SystemLifecyclePanelProps {
   state: AdminState;
@@ -29,6 +29,7 @@ export function SystemLifecyclePanel({ state, onRefresh }: SystemLifecyclePanelP
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [submittingOp, setSubmittingOp] = useState(false);
   const [waitingReconnect, setWaitingReconnect] = useState(false);
+  const [notesExpanded, setNotesExpanded] = useState(false);
   const [localBanner, setLocalBanner] = useState<{ text: string; kind: '' | 'ok' | 'warn' | 'err' }>({
     text: '',
     kind: '',
@@ -162,6 +163,7 @@ export function SystemLifecyclePanel({ state, onRefresh }: SystemLifecyclePanelP
       }
       const st = r.data?.status;
       if (st?.update_available && st.latest_version) {
+        setNotesExpanded(true);
         const msg = `发现新版本 v${st.latest_version}（当前 v${st.current_version}）`;
         setLocalBanner({ text: msg, kind: 'warn' });
         showToast(msg, 'info');
@@ -178,12 +180,20 @@ export function SystemLifecyclePanel({ state, onRefresh }: SystemLifecyclePanelP
   const runSelfUpdate = async () => {
     if (submittingOp) return;
     setSubmittingOp(true);
-    setLocalBanner({ text: '正在启动升级任务...', kind: 'warn' });
+    const targetVersion =
+      sysStatus?.update_available && sysStatus?.latest_version
+        ? sysStatus.latest_version
+        : undefined;
+    setLocalBanner({
+      text: targetVersion ? `正在启动升级任务（目标 v${targetVersion}）...` : '正在启动升级任务...',
+      kind: 'warn',
+    });
     try {
       const r = await apiPost<{ status?: SystemOpStatus; mock?: boolean }>('/api/admin/system/update', {
         migrate: true,
         restart: true,
         force: false,
+        ...(targetVersion ? { version: targetVersion } : {}),
       });
       if (r.data?.status) {
         setSysStatus(r.data.status);
@@ -252,6 +262,22 @@ export function SystemLifecyclePanel({ state, onRefresh }: SystemLifecyclePanelP
     sysStatus?.op_state === 'restarting';
   const daemonInstalled = !!sysStatus?.daemon_installed;
   const updateAvail = !!sysStatus?.update_available && !!sysStatus?.latest_version;
+  const releaseEntries: ReleaseNoteEntry[] =
+    sysStatus?.recent_releases && sysStatus.recent_releases.length > 0
+      ? sysStatus.recent_releases
+      : sysStatus?.release_notes && sysStatus.latest_version
+        ? [
+            {
+              version: sysStatus.latest_version,
+              tag: `v${sysStatus.latest_version}`,
+              title: `v${sysStatus.latest_version}`,
+              published_at: sysStatus.published_at || '',
+              url: sysStatus.release_url || '',
+              notes: sysStatus.release_notes,
+            },
+          ]
+        : [];
+  const hasReleaseNotes = releaseEntries.length > 0;
   const bannerText = localBanner.text || (sysStatus?.op_state === 'updating' || sysStatus?.op_state === 'restarting' ? sysStatus.message : '');
   const bannerKind = localBanner.kind || (sysStatus?.op_state === 'error' ? 'err' : sysStatus?.op_state === 'done' ? 'ok' : '');
 
@@ -297,6 +323,16 @@ export function SystemLifecyclePanel({ state, onRefresh }: SystemLifecyclePanelP
           >
             {checkingUpdate ? '检查中...' : '检查更新'}
           </button>
+          {hasReleaseNotes && (
+            <button
+              type="button"
+              id="btnToggleReleaseNotes"
+              style={{ padding: '4px 10px', fontSize: '12px' }}
+              onClick={() => setNotesExpanded((v) => !v)}
+            >
+              {notesExpanded ? '收起更新日志' : updateAvail ? '查看新版本日志' : '更新日志'}
+            </button>
+          )}
           <ConfirmButton
             id="btnRunUpdate"
             label={
@@ -336,6 +372,68 @@ export function SystemLifecyclePanel({ state, onRefresh }: SystemLifecyclePanelP
       {bannerText && (
         <div id="systemOpMsg" class={`msg ${bannerKind}`} style={{ marginTop: '6px' }}>
           {bannerText}
+        </div>
+      )}
+      {hasReleaseNotes && notesExpanded && (
+        <div
+          id="releaseNotesPanel"
+          style={{
+            marginTop: '8px',
+            padding: '10px 12px',
+            borderRadius: '8px',
+            background: 'var(--bg-soft, rgba(148,163,184,0.08))',
+            border: '1px solid var(--border)',
+            maxHeight: '240px',
+            overflowY: 'auto',
+            fontSize: '12px',
+          }}
+        >
+          <div class="row" style={{ justifyContent: 'space-between', marginBottom: '6px', gap: '8px' }}>
+            <strong style={{ fontSize: '12px' }}>
+              {updateAvail
+                ? `待更新版本日志（来源：GitHub Releases RSS）`
+                : '最近版本更新日志（来源：GitHub Releases RSS）'}
+            </strong>
+            {sysStatus?.release_url && (
+              <a
+                href={sysStatus.release_url}
+                target="_blank"
+                rel="noopener noreferrer"
+                style={{ fontSize: '11px', color: 'var(--accent)' }}
+              >
+                在 GitHub 查看完整发布页 ↗
+              </a>
+            )}
+          </div>
+          {releaseEntries.map((entry) => (
+            <div
+              key={entry.tag || entry.version}
+              style={{
+                paddingTop: '6px',
+                marginTop: '6px',
+                borderTop: '1px solid var(--border)',
+              }}
+            >
+              <div class="row" style={{ justifyContent: 'space-between', gap: '8px', marginBottom: '4px' }}>
+                <strong>{entry.title || `v${entry.version}`}</strong>
+                {entry.published_at && (
+                  <span style={{ color: 'var(--muted)', fontSize: '11px' }}>
+                    {entry.published_at.slice(0, 10)}
+                  </span>
+                )}
+              </div>
+              <div
+                style={{
+                  whiteSpace: 'pre-wrap',
+                  wordBreak: 'break-word',
+                  color: 'var(--muted)',
+                  lineHeight: 1.5,
+                }}
+              >
+                {entry.notes || '（该版本未填写详细变更说明）'}
+              </div>
+            </div>
+          ))}
         </div>
       )}
     </div>

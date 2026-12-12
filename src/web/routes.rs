@@ -4327,6 +4327,9 @@ fn handle_admin_system_check_update(
             g.latest_version = Some(res.latest_version.clone());
             g.update_available = res.update_available;
             g.release_url = res.release_url.clone();
+            g.release_notes = res.release_notes.clone();
+            g.published_at = res.published_at.clone();
+            g.recent_releases = res.recent_releases.clone();
             g.mise_managed = res.mise_managed;
             g.mise_tool = res.mise_tool.clone();
             g.daemon_installed = crate::daemon::is_daemon_installed(None);
@@ -4384,12 +4387,15 @@ fn handle_admin_system_update(
         restart: bool,
         #[serde(default)]
         force: bool,
+        #[serde(default)]
+        version: Option<String>,
     }
     let req: SystemUpdateReq = if body.is_empty() {
         SystemUpdateReq {
             migrate: true,
             restart: true,
             force: false,
+            version: None,
         }
     } else {
         match serde_json::from_slice(body) {
@@ -4405,7 +4411,22 @@ fn handle_admin_system_update(
         }
     };
 
-    let snap = {
+    let explicit_version = match req.version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => match crate::update::normalize_release_tag(v) {
+            Ok(norm) => Some(norm.trim_start_matches(['v', 'V']).to_string()),
+            Err(e) => {
+                return send_json(
+                    stream,
+                    "400 Bad Request",
+                    &[],
+                    &serde_json::json!({ "error": format!("{e:#}") }),
+                );
+            }
+        },
+        None => None,
+    };
+
+    let (snap, target_version_to_install) = {
         let mut g = state.system_op.lock().unwrap();
         if matches!(g.op_state.as_str(), "updating" | "restarting") {
             return send_json(
@@ -4416,11 +4437,20 @@ fn handle_admin_system_update(
             );
         }
         let now = unix_now_secs();
+        let resolved_target = explicit_version
+            .clone()
+            .or_else(|| g.update_available.then(|| g.latest_version.clone()).flatten());
         if state.registry.config().mock {
             g.op_state = "done".to_string();
             g.message = format!(
-                "模拟模式：升级任务已受理（当前 v{}，migrate={}, restart={}）",
-                g.current_version, req.migrate, req.restart
+                "模拟模式：升级任务已受理（当前 v{}，目标 {}，migrate={}, restart={}）",
+                g.current_version,
+                resolved_target
+                    .as_deref()
+                    .map(|v| format!("v{v}"))
+                    .unwrap_or_else(|| "latest".to_string()),
+                req.migrate,
+                req.restart
             );
             g.last_error = None;
             g.updated_at = now;
@@ -4434,16 +4464,19 @@ fn handle_admin_system_update(
             );
         }
         g.op_state = "updating".to_string();
-        g.message = "正在启动升级任务...".to_string();
+        g.message = match resolved_target.as_deref() {
+            Some(v) => format!("正在启动升级任务（目标 v{v}）..."),
+            None => "正在启动升级任务...".to_string(),
+        };
         g.last_error = None;
         g.daemon_installed = crate::daemon::is_daemon_installed(None);
         g.updated_at = now;
-        g.clone()
+        (g.clone(), resolved_target)
     };
 
     info!(
-        "[web {peer}] Admin triggered self-update (migrate={}, restart={}, force={})",
-        req.migrate, req.restart, req.force
+        "[web {peer}] Admin triggered self-update (target={:?}, migrate={}, restart={}, force={})",
+        target_version_to_install, req.migrate, req.restart, req.force
     );
 
     let st_bg = state.clone();
@@ -4451,13 +4484,17 @@ fn handle_admin_system_update(
         .name("idis-web-update".to_string())
         .spawn(move || {
             let st_stage = st_bg.clone();
-            let res = crate::update::perform_self_update_structured(req.force, move |stage| {
-                if let Ok(mut g) = st_stage.system_op.lock() {
-                    g.op_state = "updating".to_string();
-                    g.message = stage.to_string();
-                    g.updated_at = unix_now_secs();
-                }
-            });
+            let res = crate::update::perform_self_update_structured_with_version(
+                target_version_to_install.as_deref(),
+                req.force,
+                move |stage| {
+                    if let Ok(mut g) = st_stage.system_op.lock() {
+                        g.op_state = "updating".to_string();
+                        g.message = stage.to_string();
+                        g.updated_at = unix_now_secs();
+                    }
+                },
+            );
             match res {
                 Ok(apply) => {
                     let daemon_installed = crate::daemon::is_daemon_installed(None);

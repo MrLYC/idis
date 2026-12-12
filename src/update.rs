@@ -13,6 +13,17 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 const GITHUB_REPO: &str = "MrLYC/idis";
+const GITHUB_RELEASES_ATOM_URL: &str = "https://github.com/MrLYC/idis/releases.atom";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReleaseNoteEntry {
+    pub version: String,
+    pub tag: String,
+    pub title: String,
+    pub published_at: String,
+    pub url: String,
+    pub notes: String,
+}
 
 #[derive(Debug, Clone, Args)]
 pub struct UpdateArgs {
@@ -105,6 +116,8 @@ fn find_mise_cli() -> Option<PathBuf> {
             ".local/bin/mise",
             ".local/share/mise/bin/mise",
             ".cargo/bin/mise",
+            ".cmdr/bin/mise",
+            ".asdf/shims/mise",
         ] {
             let cand = hp.join(rel);
             if cand.is_file() {
@@ -168,54 +181,47 @@ fn is_idis_mise_cache_name(name: &str) -> bool {
     compact == "idis" || compact.contains("mrlycidis") || compact == "cargoidis"
 }
 
-fn resolve_mise_cache_dir(mise_bin: &Path) -> Option<PathBuf> {
+fn collect_mise_cache_dirs(mise_bin: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |pb: PathBuf| {
+        if pb.is_dir() {
+            let key = pb.canonicalize().unwrap_or_else(|_| pb.clone());
+            if !dirs.iter().any(|d| d.canonicalize().unwrap_or_else(|_| d.clone()) == key) {
+                dirs.push(pb);
+            }
+        }
+    };
     if let Ok(out) = Command::new(mise_bin).args(["cache", "path"]).output() {
         if out.status.success() {
             let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !p.is_empty() {
-                let pb = PathBuf::from(p);
-                if pb.is_dir() {
-                    return Some(pb);
-                }
+                push_unique(PathBuf::from(p));
             }
         }
     }
     if let Some(env_dir) = std::env::var_os("MISE_CACHE_DIR") {
-        let pb = PathBuf::from(env_dir);
-        if pb.is_dir() {
-            return Some(pb);
-        }
+        push_unique(PathBuf::from(env_dir));
     }
     #[cfg(target_os = "macos")]
     if let Some(home) = std::env::var_os("HOME") {
-        let pb = PathBuf::from(home).join("Library/Caches/mise");
-        if pb.is_dir() {
-            return Some(pb);
-        }
+        let hp = PathBuf::from(&home);
+        push_unique(hp.join("Library/Caches/mise"));
+        push_unique(hp.join(".cache/mise"));
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
-            let pb = PathBuf::from(xdg).join("mise");
-            if pb.is_dir() {
-                return Some(pb);
-            }
+            push_unique(PathBuf::from(xdg).join("mise"));
         }
         if let Some(home) = std::env::var_os("HOME") {
-            let pb = PathBuf::from(home).join(".cache/mise");
-            if pb.is_dir() {
-                return Some(pb);
-            }
+            push_unique(PathBuf::from(home).join(".cache/mise"));
         }
     }
     #[cfg(windows)]
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let pb = PathBuf::from(local).join("mise").join("cache");
-        if pb.is_dir() {
-            return Some(pb);
-        }
+        push_unique(PathBuf::from(local).join("mise").join("cache"));
     }
-    None
+    dirs
 }
 
 /// Remove only `idis`-specific cache entries inside `cache_dir` (including `mise`'s
@@ -269,18 +275,37 @@ pub fn purge_mise_idis_cache_in_dir(cache_dir: &Path) -> usize {
 }
 
 fn purge_mise_idis_cache(mise_bin: &Path) -> usize {
-    resolve_mise_cache_dir(mise_bin)
+    collect_mise_cache_dirs(mise_bin)
+        .into_iter()
         .map(|dir| purge_mise_idis_cache_in_dir(&dir))
-        .unwrap_or(0)
+        .sum()
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
 }
 
 fn apply_mise_fresh_env(cmd: &mut Command) {
     cmd.env("MISE_FETCH_REMOTE_VERSIONS_CACHE", "0s")
         .env("MISE_USE_VERSIONS_HOST", "0");
+    if let Some(home) = home_dir() {
+        cmd.current_dir(home);
+    }
 }
 
-fn resolve_mise_idis_exe(mise_bin: &Path, fallback: &Path) -> PathBuf {
-    Command::new(mise_bin)
+fn resolve_mise_idis_exe(
+    mise_bin: &Path,
+    expected_version: Option<&str>,
+    fallback: &Path,
+) -> PathBuf {
+    let mut cmd = Command::new(mise_bin);
+    if let Some(home) = home_dir() {
+        cmd.current_dir(home);
+    }
+    if let Some(found) = cmd
         .args(["which", "idis"])
         .output()
         .ok()
@@ -288,7 +313,31 @@ fn resolve_mise_idis_exe(mise_bin: &Path, fallback: &Path) -> PathBuf {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| fallback.to_path_buf())
+        .filter(|p| p.is_file())
+    {
+        if expected_version.is_none()
+            || probe_binary_version(&found).as_deref() == expected_version
+        {
+            return found;
+        }
+    }
+    if let Some(ver) = expected_version {
+        let bin_name = if cfg!(windows) { "idis.exe" } else { "idis" };
+        // Probe sibling `<tool_dir>/<ver>/idis` relative to current install path (works even if
+        // `mise which` is affected by a local mise.toml or unset shims).
+        if let Some(tool_dir) = fallback.parent().and_then(|p| p.parent()) {
+            for rel in [
+                PathBuf::from(ver).join(bin_name),
+                PathBuf::from(ver).join("bin").join(bin_name),
+            ] {
+                let cand = tool_dir.join(rel);
+                if cand.is_file() {
+                    return cand;
+                }
+            }
+        }
+    }
+    fallback.to_path_buf()
 }
 
 fn probe_binary_version(exe: &Path) -> Option<String> {
@@ -300,17 +349,248 @@ fn probe_binary_version(exe: &Path) -> Option<String> {
         .and_then(|o| extract_version_from_cli_output(&String::from_utf8_lossy(&o.stdout)))
 }
 
-fn query_latest_github_version() -> Option<String> {
-    let api_url = format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest");
-    let meta_str = http_get_text(&api_url).ok()?;
-    let meta: serde_json::Value = serde_json::from_str(&meta_str).ok()?;
-    let tag_name = meta.get("tag_name")?.as_str()?;
-    let ver = tag_name.trim().trim_start_matches(['v', 'V']);
-    if ver.is_empty() {
-        None
-    } else {
-        Some(ver.to_string())
+fn decode_xml_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some(rel_end) = input[i..].find(';') {
+                let entity = &input[i + 1..i + rel_end];
+                let decoded = match entity {
+                    "amp" => Some("&".to_string()),
+                    "lt" => Some("<".to_string()),
+                    "gt" => Some(">".to_string()),
+                    "quot" => Some("\"".to_string()),
+                    "apos" => Some("'".to_string()),
+                    "nbsp" => Some(" ".to_string()),
+                    s if s.starts_with("#x") || s.starts_with("#X") => {
+                        u32::from_str_radix(&s[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                            .map(|c| c.to_string())
+                    }
+                    s if s.starts_with('#') => s[1..]
+                        .parse::<u32>()
+                        .ok()
+                        .and_then(char::from_u32)
+                        .map(|c| c.to_string()),
+                    _ => None,
+                };
+                if let Some(rep) = decoded {
+                    out.push_str(&rep);
+                    i += rel_end + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
+    out
+}
+
+/// Convert a GitHub Release Atom `<content type="html">` fragment into safe plain text
+/// suitable for terminal output and Preact text nodes (zero raw HTML / zero XSS surface).
+pub fn html_fragment_to_plain_text(html: &str) -> String {
+    const MAX_NOTES_CHARS: usize = 4000;
+    let mut out = String::with_capacity(html.len().min(MAX_NOTES_CHARS));
+    let mut i = 0usize;
+    let bytes = html.as_bytes();
+    let mut skip_until_close: Option<&'static str> = None;
+
+    while i < bytes.len() {
+        if let Some(close_tag) = skip_until_close {
+            let tail_low = html[i..].to_ascii_lowercase();
+            if let Some(pos) = tail_low.find(close_tag) {
+                i += pos + close_tag.len();
+                skip_until_close = None;
+                continue;
+            }
+            break;
+        }
+        if bytes[i] == b'<' {
+            if let Some(rel_end) = html[i..].find('>') {
+                let raw_tag = html[i + 1..i + rel_end].trim();
+                let tag_low = raw_tag.to_ascii_lowercase();
+                let name = tag_low
+                    .trim_start_matches('/')
+                    .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("");
+                let is_closing = tag_low.starts_with('/');
+                if !is_closing && name == "script" {
+                    skip_until_close = Some("</script>");
+                } else if !is_closing && name == "style" {
+                    skip_until_close = Some("</style>");
+                } else if !is_closing && name == "li" {
+                    if !out.ends_with('\n') && !out.is_empty() {
+                        out.push('\n');
+                    }
+                    out.push_str("• ");
+                } else if matches!(
+                    name,
+                    "br" | "p" | "div" | "li" | "ul" | "ol" | "h1" | "h2" | "h3" | "h4" | "h5"
+                        | "h6" | "pre" | "tr" | "blockquote" | "hr"
+                ) && (is_closing || name == "br" || name == "hr")
+                    && !out.ends_with('\n')
+                {
+                    out.push('\n');
+                }
+                i += rel_end + 1;
+                continue;
+            }
+        }
+        let ch = html[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    let decoded = decode_xml_entities(&out);
+    let mut lines: Vec<String> = Vec::new();
+    let mut prev_blank = false;
+    for raw_line in decoded.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if !lines.is_empty() && !prev_blank {
+                lines.push(String::new());
+                prev_blank = true;
+            }
+        } else {
+            lines.push(trimmed.to_string());
+            prev_blank = false;
+        }
+    }
+    while lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    let joined = lines.join("\n");
+    if joined.chars().count() > MAX_NOTES_CHARS {
+        let mut truncated: String = joined.chars().take(MAX_NOTES_CHARS).collect();
+        truncated.push('…');
+        truncated
+    } else {
+        joined
+    }
+}
+
+fn extract_xml_tag_inner<'a>(block: &'a str, tag: &str) -> Option<&'a str> {
+    let open_prefix = format!("<{tag}");
+    let close_tag = format!("</{tag}>");
+    let mut search_from = 0usize;
+    while let Some(rel) = block[search_from..].find(&open_prefix) {
+        let start = search_from + rel;
+        let after_name = start + open_prefix.len();
+        let next_byte = block.as_bytes().get(after_name).copied();
+        if !matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+            search_from = after_name;
+            continue;
+        }
+        let gt_rel = block[after_name..].find('>')?;
+        let open_end = after_name + gt_rel;
+        if block[after_name..open_end].trim_end().ends_with('/') {
+            return Some("");
+        }
+        let content_start = open_end + 1;
+        let close_rel = block[content_start..].find(&close_tag)?;
+        return Some(&block[content_start..content_start + close_rel]);
+    }
+    None
+}
+
+fn extract_atom_entry_link(block: &str) -> Option<String> {
+    let mut search_from = 0usize;
+    while let Some(rel) = block[search_from..].find("<link") {
+        let start = search_from + rel;
+        let gt_rel = block[start..].find('>')?;
+        let tag_str = &block[start..start + gt_rel + 1];
+        if let Some(href_pos) = tag_str.find("href=\"") {
+            let val_start = href_pos + "href=\"".len();
+            if let Some(val_end) = tag_str[val_start..].find('"') {
+                let raw_url = decode_xml_entities(&tag_str[val_start..val_start + val_end]);
+                if validate_github_release_url(&raw_url).is_ok() {
+                    return Some(raw_url);
+                }
+            }
+        }
+        search_from = start + gt_rel + 1;
+    }
+    None
+}
+
+/// Parse GitHub Releases Atom/RSS feed (`https://github.com/MrLYC/idis/releases.atom`)
+/// into semver-sorted release entries with sanitized plain-text release notes.
+pub fn parse_github_releases_atom(xml: &str) -> Vec<ReleaseNoteEntry> {
+    let mut entries: Vec<ReleaseNoteEntry> = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel_start) = xml[cursor..].find("<entry>") {
+        let entry_start = cursor + rel_start + "<entry>".len();
+        let Some(rel_end) = xml[entry_start..].find("</entry>") else {
+            break;
+        };
+        let block = &xml[entry_start..entry_start + rel_end];
+        cursor = entry_start + rel_end + "</entry>".len();
+
+        let link = extract_atom_entry_link(block);
+        let id_text = extract_xml_tag_inner(block, "id")
+            .map(decode_xml_entities)
+            .unwrap_or_default();
+        let title_raw = extract_xml_tag_inner(block, "title")
+            .map(decode_xml_entities)
+            .unwrap_or_default();
+        let updated = extract_xml_tag_inner(block, "updated")
+            .map(|s| decode_xml_entities(s).trim().to_string())
+            .unwrap_or_default();
+
+        let tag_from_link = link.as_deref().and_then(|u| {
+            u.rsplit_once("/releases/tag/")
+                .map(|(_, t)| t.split(['?', '#']).next().unwrap_or("").trim().to_string())
+                .filter(|t| !t.is_empty())
+        });
+        let tag_from_id = id_text
+            .rsplit('/')
+            .next()
+            .map(|s| s.trim().to_string())
+            .filter(|s| parse_semver(s).is_some());
+        let tag = tag_from_link
+            .or(tag_from_id)
+            .unwrap_or_else(|| title_raw.trim().to_string());
+        let version = tag.trim().trim_start_matches(['v', 'V']).to_string();
+        if parse_semver(&version).is_none() {
+            continue;
+        }
+        let title = if title_raw.trim().is_empty() {
+            tag.clone()
+        } else {
+            title_raw.trim().to_string()
+        };
+        let url = link.unwrap_or_else(|| format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag}"));
+        let content_raw = extract_xml_tag_inner(block, "content").unwrap_or("");
+        let decoded_html = decode_xml_entities(content_raw);
+        let notes = html_fragment_to_plain_text(&decoded_html);
+
+        entries.push(ReleaseNoteEntry {
+            version,
+            tag,
+            title,
+            published_at: updated,
+            url,
+            notes,
+        });
+    }
+
+    entries.sort_by_key(|a| std::cmp::Reverse(parse_semver(&a.version)));
+    entries
+}
+
+fn fetch_releases_from_atom() -> Result<Vec<ReleaseNoteEntry>> {
+    let xml = http_get_text(GITHUB_RELEASES_ATOM_URL)?;
+    let entries = parse_github_releases_atom(&xml);
+    if entries.is_empty() {
+        anyhow::bail!("GitHub Releases RSS 订阅未解析到有效版本条目");
+    }
+    Ok(entries)
 }
 
 pub fn version_is_newer(candidate: &str, current: &str) -> bool {
@@ -454,6 +734,11 @@ fn validate_github_release_url(url: &str) -> Result<()> {
 fn http_get_text(url: &str) -> Result<String> {
     validate_github_release_url(url)?;
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let accept_header = if url.ends_with(".atom") {
+        "Accept: application/atom+xml, application/xml;q=0.9, */*;q=0.8"
+    } else {
+        "Accept: application/vnd.github+json"
+    };
     let out = Command::new(curl)
         .args([
             "-fsSL",
@@ -467,7 +752,7 @@ fn http_get_text(url: &str) -> Result<String> {
             "--max-time",
             "60",
             "-H",
-            "Accept: application/vnd.github+json",
+            accept_header,
             "-H",
             &format!("User-Agent: idis/{}", env!("CARGO_PKG_VERSION")),
             url,
@@ -601,89 +886,6 @@ pub fn replace_binary_in_place(target_exe: &Path, new_bin: &Path) -> Result<()> 
     }
 }
 
-fn run_mise_update(info: &MiseManagedInfo, args: &UpdateArgs, current_exe: &Path) -> Result<()> {
-    println!(
-        "检测到 idis 由 mise 管理（{}），将通过 mise 执行更新（工具: {}）",
-        info.reason, info.tool_spec
-    );
-    // Clear mise's per-tool & GitHub HTTP response caches for idis so freshly published
-    // GitHub releases are never masked by stale `cache/github/*.msgpack.z` entries.
-    let _ = purge_mise_idis_cache(&info.mise_bin);
-
-    let mut cmd = Command::new(&info.mise_bin);
-    apply_mise_fresh_env(&mut cmd);
-    if args.check {
-        cmd.args(["outdated", "--bump", &info.tool_spec]);
-    } else if let Some(ref ver) = args.version {
-        let clean_ver = ver.trim().trim_start_matches(['v', 'V']);
-        cmd.args(["use", "-g", &format!("{}@{clean_ver}", info.tool_spec)]);
-    } else {
-        cmd.args(["upgrade", "--bump", &info.tool_spec]);
-    }
-    let status = cmd
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .with_context(|| format!("执行 `{}` 失败", info.mise_bin.display()))?;
-    if !status.success() && args.version.is_none() {
-        // Fallback for older mise versions that may not accept `--bump`.
-        let fallback_sub = if args.check { "outdated" } else { "upgrade" };
-        let mut fb_cmd = Command::new(&info.mise_bin);
-        apply_mise_fresh_env(&mut fb_cmd);
-        let fb = fb_cmd
-            .args([fallback_sub, &info.tool_spec])
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()
-            .with_context(|| format!("执行 `{}` 失败", info.mise_bin.display()))?;
-        if !fb.success() {
-            anyhow::bail!("mise 更新失败（退出码 {:?}）", fb.code());
-        }
-    } else if !status.success() {
-        anyhow::bail!("mise 更新失败（退出码 {:?}）", status.code());
-    }
-
-    // Verify whether `mise upgrade --bump` actually advanced the active binary to the latest
-    // GitHub release. If mise reported "All tools are up to date" due to a `v`-prefixed version
-    // pin, missing config entry, `minimum_release_age`, or backend cache quirk, explicitly pin
-    // the latest GitHub release via `mise use -g <tool>@<latest_ver>`.
-    if !args.check && args.version.is_none() {
-        let current_ver = env!("CARGO_PKG_VERSION");
-        let next_exe = resolve_mise_idis_exe(&info.mise_bin, current_exe);
-        let active_ver = probe_binary_version(&next_exe).unwrap_or_else(|| current_ver.to_string());
-        if let Some(latest_ver) = query_latest_github_version() {
-            if version_is_newer(&latest_ver, &active_ver)
-                || (args.force && active_ver == current_ver)
-            {
-                println!(
-                    "mise upgrade 后当前激活版本仍为 v{active_ver}（GitHub 最新版 v{latest_ver}），正在通过 `mise use -g {}@{latest_ver}` 强制更新...",
-                    info.tool_spec
-                );
-                let _ = purge_mise_idis_cache(&info.mise_bin);
-                let mut use_cmd = Command::new(&info.mise_bin);
-                apply_mise_fresh_env(&mut use_cmd);
-                let use_status = use_cmd
-                    .args(["use", "-g", &format!("{}@{latest_ver}", info.tool_spec)])
-                    .stdin(Stdio::inherit())
-                    .stdout(Stdio::inherit())
-                    .stderr(Stdio::inherit())
-                    .status()
-                    .with_context(|| format!("执行 `{}` 失败", info.mise_bin.display()))?;
-                if !use_status.success() {
-                    anyhow::bail!(
-                        "mise use -g {}@{latest_ver} 失败（退出码 {:?}）",
-                        info.tool_spec,
-                        use_status.code()
-                    );
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 fn run_post_update_daemon_action(
     new_exe: &Path,
     migrate: bool,
@@ -725,13 +927,16 @@ pub struct UpdateEnvInfo {
     pub daemon_label: &'static str,
 }
 
-/// Structured result from checking GitHub Releases for a newer `idis` version.
+/// Structured result from checking GitHub Releases (RSS/Atom primary, REST API fallback).
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateCheckResult {
     pub current_version: String,
     pub latest_version: String,
     pub update_available: bool,
     pub release_url: Option<String>,
+    pub release_notes: Option<String>,
+    pub published_at: Option<String>,
+    pub recent_releases: Vec<ReleaseNoteEntry>,
     pub mise_managed: bool,
     pub mise_tool: Option<String>,
 }
@@ -789,7 +994,7 @@ pub fn check_latest_release_info() -> Result<UpdateCheckResult> {
     check_release_info(None)
 }
 
-fn normalize_release_tag(raw: &str) -> Result<String> {
+pub fn normalize_release_tag(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_start_matches(['v', 'V']);
     if trimmed.is_empty()
         || !trimmed
@@ -801,7 +1006,7 @@ fn normalize_release_tag(raw: &str) -> Result<String> {
     Ok(format!("v{trimmed}"))
 }
 
-fn check_release_info(target_version: Option<&str>) -> Result<UpdateCheckResult> {
+fn check_release_info_from_api(target_version: Option<&str>) -> Result<UpdateCheckResult> {
     let current_ver = env!("CARGO_PKG_VERSION").to_string();
     let api_url = match target_version {
         Some(v) => {
@@ -822,9 +1027,31 @@ fn check_release_info(target_version: Option<&str>) -> Result<UpdateCheckResult>
         .get("html_url")
         .and_then(|v| v.as_str())
         .map(str::to_string);
-    let update_available = match (parse_semver(&current_ver), parse_semver(&latest_ver)) {
-        (Some(cur), Some(tgt)) => tgt > cur,
-        _ => current_ver != latest_ver,
+    let published_at = meta
+        .get("published_at")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let release_notes = meta
+        .get("body")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let title = meta
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| tag_name.to_string());
+    let update_available = version_is_newer(&latest_ver, &current_ver);
+    let entry = ReleaseNoteEntry {
+        version: latest_ver.clone(),
+        tag: tag_name.to_string(),
+        title,
+        published_at: published_at.clone().unwrap_or_default(),
+        url: release_url
+            .clone()
+            .unwrap_or_else(|| format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag_name}")),
+        notes: release_notes.clone().unwrap_or_default(),
     };
     let mise = detect_mise_management_cached();
     Ok(UpdateCheckResult {
@@ -832,9 +1059,63 @@ fn check_release_info(target_version: Option<&str>) -> Result<UpdateCheckResult>
         latest_version: latest_ver,
         update_available,
         release_url,
+        release_notes,
+        published_at,
+        recent_releases: vec![entry],
         mise_managed: mise.is_some(),
         mise_tool: mise.map(|m| m.tool_spec),
     })
+}
+
+fn check_release_info(target_version: Option<&str>) -> Result<UpdateCheckResult> {
+    let current_ver = env!("CARGO_PKG_VERSION").to_string();
+    let mise = detect_mise_management_cached();
+
+    if let Ok(entries) = fetch_releases_from_atom() {
+        let selected = match target_version {
+            Some(v) => {
+                let norm = normalize_release_tag(v)?;
+                let clean = norm.trim_start_matches(['v', 'V']);
+                entries
+                    .iter()
+                    .find(|e| e.version == clean || e.tag.eq_ignore_ascii_case(&norm))
+                    .cloned()
+            }
+            None => entries.first().cloned(),
+        };
+        if let Some(latest) = selected {
+            let update_available = version_is_newer(&latest.version, &current_ver);
+            let recent_releases: Vec<ReleaseNoteEntry> = if target_version.is_some() {
+                vec![latest.clone()]
+            } else {
+                let newer: Vec<ReleaseNoteEntry> = entries
+                    .iter()
+                    .filter(|e| version_is_newer(&e.version, &current_ver))
+                    .take(5)
+                    .cloned()
+                    .collect();
+                if newer.is_empty() {
+                    entries.into_iter().take(3).collect()
+                } else {
+                    newer
+                }
+            };
+            return Ok(UpdateCheckResult {
+                current_version: current_ver,
+                latest_version: latest.version,
+                update_available,
+                release_url: Some(latest.url),
+                release_notes: (!latest.notes.is_empty()).then_some(latest.notes),
+                published_at: (!latest.published_at.is_empty()).then_some(latest.published_at),
+                recent_releases,
+                mise_managed: mise.is_some(),
+                mise_tool: mise.map(|m| m.tool_spec),
+            });
+        }
+    }
+
+    // Fallback to GitHub REST API if the Atom feed is temporarily unreachable or lacks an old tag.
+    check_release_info_from_api(target_version)
 }
 
 /// Perform self-update from the Web Admin background worker, reporting progress stages via `on_stage`
@@ -844,6 +1125,16 @@ pub fn perform_self_update_structured<F: FnMut(&str)>(
     on_stage: F,
 ) -> Result<UpdateApplyResult> {
     perform_self_update_structured_with_options(None, force, false, on_stage)
+}
+
+/// Perform self-update targeting an explicit version (e.g. discovered from GitHub Releases RSS)
+/// so `mise` installs that exact version directly without hitting its 24h stale releases cache.
+pub fn perform_self_update_structured_with_version<F: FnMut(&str)>(
+    target_version: Option<&str>,
+    force: bool,
+    on_stage: F,
+) -> Result<UpdateApplyResult> {
+    perform_self_update_structured_with_options(target_version, force, false, on_stage)
 }
 
 fn perform_self_update_structured_with_options<F: FnMut(&str)>(
@@ -858,88 +1149,54 @@ fn perform_self_update_structured_with_options<F: FnMut(&str)>(
 
     if !no_mise {
         if let Some(mise_info) = detect_mise_management_cached() {
-            let target_ver_clean = target_version.map(|v| v.trim_start_matches(['v', 'V']).to_string());
-            if let Some(ref tv) = target_ver_clean {
-                on_stage(&format!(
-                    "检测到由 mise 管理（{}），正在执行 mise use -g {}@{tv}...",
-                    mise_info.tool_spec, mise_info.tool_spec
-                ));
-                let _ = purge_mise_idis_cache(&mise_info.mise_bin);
-                let mut use_cmd = Command::new(&mise_info.mise_bin);
-                apply_mise_fresh_env(&mut use_cmd);
-                let use_out = use_cmd
-                    .args(["use", "-g", &format!("{}@{tv}", mise_info.tool_spec)])
-                    .output()
-                    .with_context(|| format!("执行 `{}` 失败", mise_info.mise_bin.display()))?;
-                if !use_out.status.success() {
-                    let stderr = String::from_utf8_lossy(&use_out.stderr);
-                    let stdout = String::from_utf8_lossy(&use_out.stdout);
-                    let detail = if !stderr.trim().is_empty() {
-                        stderr.trim().to_string()
-                    } else {
-                        stdout.trim().to_string()
-                    };
-                    anyhow::bail!(
-                        "mise use -g {}@{tv} 失败（退出码 {:?}）{}",
-                        mise_info.tool_spec,
-                        use_out.status.code(),
-                        if detail.is_empty() {
-                            String::new()
-                        } else {
-                            format!(": {detail}")
-                        }
-                    );
+            // Resolve the exact target version via GitHub Releases RSS first so we can pass
+            // `<tool>@<exact_ver>` directly to `mise use -g`, completely bypassing mise's
+            // 24-hour cached `/releases` list (`cache/github/*.msgpack.z`).
+            let resolved_ver = match target_version {
+                Some(v) => normalize_release_tag(v)?
+                    .trim_start_matches(['v', 'V'])
+                    .to_string(),
+                None => {
+                    on_stage("正在通过 GitHub Releases RSS 获取最新版本号...");
+                    let chk = check_latest_release_info()?;
+                    chk.latest_version
                 }
-                let next_exe = resolve_mise_idis_exe(&mise_info.mise_bin, &exe_canon);
-                let probed_ver = probe_binary_version(&next_exe).unwrap_or_else(|| tv.clone());
-                let changed = force || probed_ver != current_ver || next_exe != exe_canon;
-                let msg = if changed {
-                    format!("已通过 mise 更新：v{current_ver} -> v{probed_ver}")
-                } else {
-                    format!("mise 已是目标版本：v{probed_ver}")
-                };
+            };
+
+            if target_version.is_none() && !force && !version_is_newer(&resolved_ver, &current_ver) {
                 return Ok(UpdateApplyResult {
-                    updated: changed,
-                    from_version: current_ver,
-                    to_version: probed_ver,
+                    updated: false,
+                    from_version: current_ver.clone(),
+                    to_version: resolved_ver,
                     method: "mise",
-                    next_exe,
-                    message: msg,
+                    next_exe: exe_canon,
+                    message: format!("当前已是最新版本：v{current_ver}"),
                 });
             }
+
             on_stage(&format!(
-                "检测到由 mise 管理（{}），正在清理 idis 缓存并执行 mise upgrade --bump...",
-                mise_info.tool_spec
+                "检测到由 mise 管理（{}），正在清理缓存并执行 mise use -g {}@{resolved_ver}...",
+                mise_info.tool_spec, mise_info.tool_spec
             ));
             let _ = purge_mise_idis_cache(&mise_info.mise_bin);
-            let mut up_cmd = Command::new(&mise_info.mise_bin);
-            apply_mise_fresh_env(&mut up_cmd);
-            let mut out = up_cmd
-                .args(["upgrade", "--bump", &mise_info.tool_spec])
+            let mut use_cmd = Command::new(&mise_info.mise_bin);
+            apply_mise_fresh_env(&mut use_cmd);
+            let use_out = use_cmd
+                .args(["use", "-g", &format!("{}@{resolved_ver}", mise_info.tool_spec)])
                 .output()
                 .with_context(|| format!("执行 `{}` 失败", mise_info.mise_bin.display()))?;
-            if !out.status.success() {
-                let err_s = String::from_utf8_lossy(&out.stderr);
-                if err_s.contains("unexpected argument '--bump'") || err_s.contains("unknown flag") {
-                    let mut fb_cmd = Command::new(&mise_info.mise_bin);
-                    apply_mise_fresh_env(&mut fb_cmd);
-                    out = fb_cmd
-                        .args(["upgrade", &mise_info.tool_spec])
-                        .output()
-                        .with_context(|| format!("执行 `{}` 失败", mise_info.mise_bin.display()))?;
-                }
-            }
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                let stdout = String::from_utf8_lossy(&out.stdout);
+            if !use_out.status.success() {
+                let stderr = String::from_utf8_lossy(&use_out.stderr);
+                let stdout = String::from_utf8_lossy(&use_out.stdout);
                 let detail = if !stderr.trim().is_empty() {
                     stderr.trim().to_string()
                 } else {
                     stdout.trim().to_string()
                 };
                 anyhow::bail!(
-                    "mise 升级失败（退出码 {:?}）{}",
-                    out.status.code(),
+                    "mise use -g {}@{resolved_ver} 失败（退出码 {:?}）{}",
+                    mise_info.tool_spec,
+                    use_out.status.code(),
                     if detail.is_empty() {
                         String::new()
                     } else {
@@ -947,51 +1204,19 @@ fn perform_self_update_structured_with_options<F: FnMut(&str)>(
                     }
                 );
             }
-            let mut next_exe = resolve_mise_idis_exe(&mise_info.mise_bin, &exe_canon);
-            let mut probed_ver =
-                probe_binary_version(&next_exe).unwrap_or_else(|| current_ver.clone());
-            if let Some(latest_ver) = query_latest_github_version() {
-                if version_is_newer(&latest_ver, &probed_ver) || (force && probed_ver == current_ver)
-                {
-                    on_stage(&format!(
-                        "mise upgrade 未拉取到最新版 v{latest_ver}，正在执行 mise use -g {}@{latest_ver}...",
-                        mise_info.tool_spec
-                    ));
-                    let _ = purge_mise_idis_cache(&mise_info.mise_bin);
-                    let mut use_cmd = Command::new(&mise_info.mise_bin);
-                    apply_mise_fresh_env(&mut use_cmd);
-                    let use_out = use_cmd
-                        .args(["use", "-g", &format!("{}@{latest_ver}", mise_info.tool_spec)])
-                        .output()
-                        .with_context(|| format!("执行 `{}` 失败", mise_info.mise_bin.display()))?;
-                    if !use_out.status.success() {
-                        let stderr = String::from_utf8_lossy(&use_out.stderr);
-                        let stdout = String::from_utf8_lossy(&use_out.stdout);
-                        let detail = if !stderr.trim().is_empty() {
-                            stderr.trim().to_string()
-                        } else {
-                            stdout.trim().to_string()
-                        };
-                        anyhow::bail!(
-                            "mise use -g {}@{latest_ver} 失败（退出码 {:?}）{}",
-                            mise_info.tool_spec,
-                            use_out.status.code(),
-                            if detail.is_empty() {
-                                String::new()
-                            } else {
-                                format!(": {detail}")
-                            }
-                        );
-                    }
-                    next_exe = resolve_mise_idis_exe(&mise_info.mise_bin, &exe_canon);
-                    probed_ver = probe_binary_version(&next_exe).unwrap_or(latest_ver);
-                }
+            let next_exe = resolve_mise_idis_exe(&mise_info.mise_bin, Some(&resolved_ver), &exe_canon);
+            let probed_ver = probe_binary_version(&next_exe).unwrap_or_else(|| resolved_ver.clone());
+            if probed_ver != resolved_ver {
+                anyhow::bail!(
+                    "mise 执行完成但当前激活二进制仍为 v{probed_ver}（目标 v{resolved_ver}，路径：{}），请检查当前目录是否存在锁定版本的 mise.toml",
+                    next_exe.display()
+                );
             }
             let changed = force || probed_ver != current_ver || next_exe != exe_canon;
             let msg = if changed {
                 format!("已通过 mise 更新：v{current_ver} -> v{probed_ver}")
             } else {
-                format!("mise 已是最新版本：v{probed_ver}")
+                format!("mise 已是目标版本：v{probed_ver}")
             };
             return Ok(UpdateApplyResult {
                 updated: changed,
@@ -1144,15 +1369,8 @@ pub fn run_update_command(args: UpdateArgs) -> Result<()> {
     if args.check {
         let exe_raw = std::env::current_exe().context("无法获取当前 idis 可执行文件路径")?;
         let exe_canon = exe_raw.canonicalize().unwrap_or_else(|_| exe_raw.clone());
-        if !args.no_mise {
-            if let Some(mise_info) = detect_mise_management(&exe_canon)
-                .or_else(|| detect_mise_management(&exe_raw))
-            {
-                return run_mise_update(&mise_info, &args, &exe_canon);
-            }
-        }
         let current_ver = env!("CARGO_PKG_VERSION");
-        println!("正在查询 GitHub Release（当前版本 v{current_ver}）...");
+        println!("正在通过 GitHub Releases RSS 查询最新版本（当前版本 v{current_ver}）...");
         let chk = check_release_info(args.version.as_deref())?;
         if !chk.update_available && !args.force && args.version.is_none() {
             println!(
@@ -1162,11 +1380,19 @@ pub fn run_update_command(args: UpdateArgs) -> Result<()> {
             return Ok(());
         }
         println!(
-            "发现可用版本：v{}（当前：v{current_ver}）\n  目标二进制：{}\n  发布页：{}",
+            "发现可用版本：v{}（当前：v{current_ver}）\n  管理方式：{}\n  目标二进制：{}\n  发布页：{}",
             chk.latest_version,
+            if chk.mise_managed && !args.no_mise {
+                format!("mise ({})", chk.mise_tool.as_deref().unwrap_or("idis"))
+            } else {
+                "单文件原地替换".to_string()
+            },
             exe_canon.display(),
             chk.release_url.as_deref().unwrap_or("-")
         );
+        if let Some(ref notes) = chk.release_notes {
+            println!("\n更新日志 (v{}):\n{notes}", chk.latest_version);
+        }
         return Ok(());
     }
 
@@ -1356,5 +1582,55 @@ fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *idis-windows-x
         assert_eq!(normalize_release_tag("v0.6.4-rc.1").unwrap(), "v0.6.4-rc.1");
         assert!(normalize_release_tag("../evil").is_err());
         assert!(normalize_release_tag("").is_err());
+    }
+
+    #[test]
+    fn parse_github_releases_atom_extracts_versions_notes_and_strips_html() {
+        let atom = r#"<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Release notes from idis</title>
+  <entry>
+    <id>tag:github.com,2008:Repository/1467764302/v0.6.3</id>
+    <updated>2026-12-11T08:47:49Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/MrLYC/idis/releases/tag/v0.6.3"/>
+    <title>v0.6.3</title>
+    <content type="html">&lt;p&gt;Old release&lt;/p&gt;</content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1467764302/v0.6.5</id>
+    <updated>2026-12-12T10:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/MrLYC/idis/releases/tag/v0.6.5"/>
+    <title>v0.6.5 &amp; Slim Binary</title>
+    <content type="html">&lt;h2&gt;What&#39;s Changed&lt;/h2&gt;&lt;ul&gt;&lt;li&gt;Binary size -43%&lt;/li&gt;&lt;li&gt;GitHub RSS &amp;amp; mise exact version&lt;/li&gt;&lt;/ul&gt;&lt;script&gt;alert(1)&lt;/script&gt;&lt;p&gt;&lt;strong&gt;Full Changelog&lt;/strong&gt;: &lt;a href=&quot;https://github.com/MrLYC/idis/compare/v0.6.4...v0.6.5&quot;&gt;v0.6.4...v0.6.5&lt;/a&gt;&lt;/p&gt;</content>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1467764302/nightly-bad</id>
+    <updated>2026-12-12T11:00:00Z</updated>
+    <link rel="alternate" type="text/html" href="https://github.com/MrLYC/idis/releases/tag/nightly-bad"/>
+    <title>nightly</title>
+    <content type="html">&lt;p&gt;Should be ignored&lt;/p&gt;</content>
+  </entry>
+</feed>"#;
+
+        let entries = parse_github_releases_atom(atom);
+        assert_eq!(entries.len(), 2, "non-semver tags must be skipped");
+        // Sorted by semver descending even when feed order differs
+        assert_eq!(entries[0].version, "0.6.5");
+        assert_eq!(entries[0].tag, "v0.6.5");
+        assert_eq!(entries[0].title, "v0.6.5 & Slim Binary");
+        assert_eq!(entries[0].published_at, "2026-12-12T10:00:00Z");
+        assert_eq!(
+            entries[0].url,
+            "https://github.com/MrLYC/idis/releases/tag/v0.6.5"
+        );
+        assert!(entries[0].notes.contains("What's Changed"));
+        assert!(entries[0].notes.contains("• Binary size -43%"));
+        assert!(entries[0].notes.contains("GitHub RSS & mise exact version"));
+        assert!(entries[0].notes.contains("Full Changelog: v0.6.4...v0.6.5"));
+        assert!(!entries[0].notes.contains("alert(1)"));
+        assert!(!entries[0].notes.contains('<'));
+
+        assert_eq!(entries[1].version, "0.6.3");
+        assert_eq!(entries[1].notes, "Old release");
     }
 }

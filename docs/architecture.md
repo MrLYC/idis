@@ -66,11 +66,17 @@ src/
 
 ## 3. TLA+ 形式化模型检验
 
-仓库在 [docs/tla/](tla/) 下维护 3 份可执行 TLA+ 规约，用 TLC 穷尽检验关键并发与状态机不变量：
+仓库在 [docs/tla/](tla/) 下维护 9 份可执行 TLA+ 规约，用 TLC 穷尽检验关键并发与状态机不变量：
 
 - [SessionLockAndIdle.tla](tla/SessionLockAndIdle.tla)：锁屏策略（Pause / Disconnect / Keep）、宽限期、休眠唤醒恢复与零唤醒空闲退出的安全性与活性。
 - [VideoDpbAndPause.tla](tla/VideoDpbAndPause.tla)：多源切换、重连、丢帧与共享 Muxer 缓存下的 H.264 DPB 关键帧门控与暂停/恢复一致性。
 - [ConfigAndPresets.tla](tla/ConfigAndPresets.tla)：低电量模式可逆快照、损坏 YAML 只读保护与预设切换隔离。
+- [ViewerControlAndUiState.tla](tla/ViewerControlAndUiState.tla)：网页观看远程控屏/缩放互斥、单窗口只读保护、左右贴边 HUD 与移动端软键盘防遮挡、剪贴板五层主控门控及画中画退出可达性。
+- [DiagnosticsCausalGraph.tla](tla/DiagnosticsCausalGraph.tla)：一键自检故障因果 DAG 无环性、根因与连带症状传播一致性（与 Rust 单测保持拓扑 1:1 对齐）。
+- [SidecarTouchCursor.tla](tla/SidecarTouchCursor.tla)：iPad 触控隐藏光标与动鼠回原位（Sidecar 风格）状态机安全性与指针可见性恢复活性。
+- [P2pRelayTree.tla](tla/P2pRelayTree.tla)：WebRTC 多节点 P2P 中继树动态重平衡、扇出/深度上限、无环性、信令饱和回滚、故障降级回退直连 WS 及冷却退避不变量。
+- [PersistentAuthStore.tla](tla/PersistentAuthStore.tla)：跨重启 HMAC-SHA256 持久化管理 Cookie 的自动/显式密钥派生、改密失效、TTL 缩短即时失效、防伪造吊销注入与最长生命周期截断保留不变量。
+- [PowerPolicyAndPortIdle.tla](tla/PowerPolicyAndPortIdle.tla)：AC/电池拔插边沿触发端口自动化、低电量门控、手工开关隔离以及挂起休眠跳变下的挂钟空闲端口自动关闭活性。
 
 本地运行模型检查（需 OpenJDK 17+）：
 

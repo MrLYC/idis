@@ -55,6 +55,9 @@ if [[ ${#SPECS[@]} -eq 0 ]]; then
     "ViewerControlAndUiState"
     "DiagnosticsCausalGraph"
     "SidecarTouchCursor"
+    "P2pRelayTree"
+    "PersistentAuthStore"
+    "PowerPolicyAndPortIdle"
   )
 fi
 

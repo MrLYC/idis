@@ -58,6 +58,7 @@ if [[ ${#SPECS[@]} -eq 0 ]]; then
     "P2pRelayTree"
     "PersistentAuthStore"
     "PowerPolicyAndPortIdle"
+    "OpenDisplaySession"
   )
 fi
 

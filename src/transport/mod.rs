@@ -1,3 +1,4 @@
+pub mod opendisplay;
 pub mod socket_activation;
 pub mod usbmux;
 pub mod wifi;

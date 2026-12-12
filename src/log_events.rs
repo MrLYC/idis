@@ -101,6 +101,7 @@ pub enum LogLevel {
 /// - `32xx`: Web viewer / WS / TLS (`web_stream`)
 /// - `33xx`: WebRTC P2P relay (`p2p_relay`)
 /// - `34xx`: Remote input & gestures (`input_gestures`)
+/// - `35xx`: OpenDisplay receiver transport (`opendisplay_transport`)
 /// - `40xx`: High-PII security/session audit events (non-fault)
 #[repr(u16)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -190,6 +191,14 @@ pub enum LogCode {
     RemoteInputDroppedNoPermission = 3401,
     RemoteInputDecodeFailed = 3402,
     MacInjectMouseZeroBounds = 3411,
+
+    // 35xx — OpenDisplay Transport (pv 3)
+    OpenDisplayDialFailed = 3501,
+    OpenDisplayProtocolError = 3502,
+    OpenDisplaySilenceTimeout = 3503,
+    OpenDisplayHevcFallbackH264 = 3504,
+    OpenDisplayUdpCursorFallbackTcp = 3505,
+    OpenDisplayDiscoveryUnavailable = 3506,
 
     // 40xx — High-PII Audit Events (non-fault)
     HandshakeReceived = 4001,
@@ -1051,6 +1060,86 @@ pub const CATALOG: &[LogCodeMeta] = &[
             "macos/bridge.m"
         ),
     },
+    // ==================== 35xx: OpenDisplay Transport ====================
+    LogCodeMeta {
+        code: LogCode::OpenDisplayDialFailed,
+        id: "IDIS-3501",
+        rust_variant: Some("OpenDisplayDialFailed"),
+        macos_trace_key: None,
+        diagnostic: diag!(
+            "opendisplay_transport",
+            Severity::Warn,
+            "OpenDisplay 主动拨号连接接收端失败",
+            "确认接收端已打开 OpenDisplay App、监听 TCP 9000 端口，且与主机在同一局域网或已连接数据线。",
+            "src/transport/opendisplay.rs"
+        ),
+    },
+    LogCodeMeta {
+        code: LogCode::OpenDisplayProtocolError,
+        id: "IDIS-3502",
+        rust_variant: Some("OpenDisplayProtocolError"),
+        macos_trace_key: None,
+        diagnostic: diag!(
+            "opendisplay_transport",
+            Severity::Warn,
+            "OpenDisplay 协议帧解析或握手校验失败",
+            "核对接收端 OpenDisplay 版本（支持 pv 1..=3），并确认 TCP 9000 端口未被其他程序占用。",
+            "src/protocol/opendisplay.rs"
+        ),
+    },
+    LogCodeMeta {
+        code: LogCode::OpenDisplaySilenceTimeout,
+        id: "IDIS-3503",
+        rust_variant: Some("OpenDisplaySilenceTimeout"),
+        macos_trace_key: None,
+        diagnostic: diag!(
+            "opendisplay_transport",
+            Severity::Warn,
+            "OpenDisplay 接收端心跳静默超时并断开",
+            "检查局域网 Wi-Fi 信号稳定性或接收端是否息屏进入后台，必要时改用 USB 线直连。",
+            "src/transport/opendisplay.rs"
+        ),
+    },
+    LogCodeMeta {
+        code: LogCode::OpenDisplayHevcFallbackH264,
+        id: "IDIS-3504",
+        rust_variant: Some("OpenDisplayHevcFallbackH264"),
+        macos_trace_key: None,
+        diagnostic: diag!(
+            "opendisplay_transport",
+            Severity::Info,
+            "OpenDisplay HEVC 硬件编码不可用，已自动回退为 H.264",
+            "当前主机不支持硬件 HEVC 编码或编码器创建失败，已无缝切换为 H.264 以保障画面连续性。",
+            "src/transport/opendisplay.rs",
+            also: LogCode::DisplayCaptureStartFailed
+        ),
+    },
+    LogCodeMeta {
+        code: LogCode::OpenDisplayUdpCursorFallbackTcp,
+        id: "IDIS-3505",
+        rust_variant: Some("OpenDisplayUdpCursorFallbackTcp"),
+        macos_trace_key: None,
+        diagnostic: diag!(
+            "opendisplay_transport",
+            Severity::Info,
+            "OpenDisplay UDP 光标旁路（9001）未确认，已自动回退 TCP 光标",
+            "接收端防火墙可能拦截了 UDP 9001 端口；已自动回退至 TCP 通道，不影响功能但光标平滑度可能略降。",
+            "src/transport/opendisplay.rs"
+        ),
+    },
+    LogCodeMeta {
+        code: LogCode::OpenDisplayDiscoveryUnavailable,
+        id: "IDIS-3506",
+        rust_variant: Some("OpenDisplayDiscoveryUnavailable"),
+        macos_trace_key: None,
+        diagnostic: diag!(
+            "opendisplay_transport",
+            Severity::Warn,
+            "OpenDisplay 局域网 mDNS (_opensidecar._tcp) 发现服务启动失败",
+            "可直接在管理端手动输入接收端 IP:9000 进行连接，或检查系统 Bonjour/mDNS 权限。",
+            "src/transport/opendisplay.rs"
+        ),
+    },
     // ==================== 40xx: High-PII Audit Events ====================
     LogCodeMeta {
         code: LogCode::HandshakeReceived,
@@ -1308,6 +1397,32 @@ pub enum LogEvent<'a> {
         err: Scrubbed<&'a dyn fmt::Display>,
     },
 
+    // 35xx — OpenDisplay Transport
+    OpenDisplayDialFailed {
+        target: Sensitive<&'a str>,
+        transport: Public<&'a str>,
+        err: Scrubbed<&'a dyn fmt::Display>,
+    },
+    OpenDisplayProtocolError {
+        reason: Public<&'a str>,
+        err: Scrubbed<&'a dyn fmt::Display>,
+    },
+    OpenDisplaySilenceTimeout {
+        target: Sensitive<&'a str>,
+        timeout_secs: Public<u64>,
+    },
+    OpenDisplayHevcFallbackH264 {
+        target: Sensitive<&'a str>,
+        reason: Scrubbed<&'a dyn fmt::Display>,
+    },
+    OpenDisplayUdpCursorFallbackTcp {
+        target: Sensitive<&'a str>,
+        reason: Public<&'a str>,
+    },
+    OpenDisplayDiscoveryUnavailable {
+        err: Scrubbed<&'a dyn fmt::Display>,
+    },
+
     // 40xx — High-PII Audit
     HandshakeReceived {
         session: Sensitive<&'a str>,
@@ -1376,6 +1491,12 @@ impl LogEvent<'_> {
             Self::P2pSignalingSaturated { .. } => LogCode::P2pSignalingSaturated,
             Self::RemoteInputDroppedNoPermission { .. } => LogCode::RemoteInputDroppedNoPermission,
             Self::RemoteInputDecodeFailed { .. } => LogCode::RemoteInputDecodeFailed,
+            Self::OpenDisplayDialFailed { .. } => LogCode::OpenDisplayDialFailed,
+            Self::OpenDisplayProtocolError { .. } => LogCode::OpenDisplayProtocolError,
+            Self::OpenDisplaySilenceTimeout { .. } => LogCode::OpenDisplaySilenceTimeout,
+            Self::OpenDisplayHevcFallbackH264 { .. } => LogCode::OpenDisplayHevcFallbackH264,
+            Self::OpenDisplayUdpCursorFallbackTcp { .. } => LogCode::OpenDisplayUdpCursorFallbackTcp,
+            Self::OpenDisplayDiscoveryUnavailable { .. } => LogCode::OpenDisplayDiscoveryUnavailable,
             Self::HandshakeReceived { .. } => LogCode::HandshakeReceived,
         }
     }
@@ -1391,6 +1512,8 @@ impl LogEvent<'_> {
             | Self::WinDdagrabProbeTimeout { .. }
             | Self::WinDdagrabFallbackGdigrab { .. }
             | Self::P2pFallbackWsDirect { .. }
+            | Self::OpenDisplayHevcFallbackH264 { .. }
+            | Self::OpenDisplayUdpCursorFallbackTcp { .. }
             | Self::HandshakeReceived { .. } => LogLevel::Info,
             Self::UdpCursorFallbackTelemetry {
                 is_client_request: Public(true),
@@ -1671,6 +1794,43 @@ impl LogEvent<'_> {
                 session.render_arg(mode),
                 len.render_arg(mode),
                 head_hex.render_arg(mode),
+                err.render_arg(mode)
+            ),
+            Self::OpenDisplayDialFailed {
+                target,
+                transport,
+                err,
+            } => format!(
+                "[opendisplay {}] Failed to dial {} receiver: {}",
+                target.render_arg(mode),
+                transport.render_arg(mode),
+                err.render_arg(mode)
+            ),
+            Self::OpenDisplayProtocolError { reason, err } => format!(
+                "[opendisplay] Protocol error ({}): {}",
+                reason.render_arg(mode),
+                err.render_arg(mode)
+            ),
+            Self::OpenDisplaySilenceTimeout {
+                target,
+                timeout_secs,
+            } => format!(
+                "[opendisplay {}] Receiver silent for {}s; closing session",
+                target.render_arg(mode),
+                timeout_secs.render_arg(mode)
+            ),
+            Self::OpenDisplayHevcFallbackH264 { target, reason } => format!(
+                "[opendisplay {}] Hardware HEVC encoder unavailable ({}); falling back to H.264 for this session",
+                target.render_arg(mode),
+                reason.render_arg(mode)
+            ),
+            Self::OpenDisplayUdpCursorFallbackTcp { target, reason } => format!(
+                "[opendisplay {}] UDP cursor side channel fell back to TCP (reason={})",
+                target.render_arg(mode),
+                reason.render_arg(mode)
+            ),
+            Self::OpenDisplayDiscoveryUnavailable { err } => format!(
+                "[opendisplay] mDNS _opensidecar._tcp discovery unavailable: {}",
                 err.render_arg(mode)
             ),
             Self::HandshakeReceived {

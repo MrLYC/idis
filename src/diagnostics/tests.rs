@@ -233,7 +233,7 @@ fn browser_player_causal_attribution_distinguishes_root_cause_and_downstream() {
         &[],
         &client_events,
     );
-    assert_eq!(r1.nodes.len(), 13);
+    assert_eq!(r1.nodes.len(), 14);
     assert_eq!(r1.analyzed_client_event_count, 1);
     assert!(
         r1.root_cause_ids.contains(&"browser_player".to_string()),
@@ -1362,4 +1362,99 @@ fn usb_live_probes_and_log_codes_detect_usbmuxd_offline_app_closed_flapping_and_
     let usb_node_logs = r_logs.nodes.iter().find(|n| n.id == "usb_transport").unwrap();
     assert!(usb_node_logs.evidence.iter().any(|e| e.event_id.as_deref() == Some("IDIS-3005")));
     assert!(usb_node_logs.evidence.iter().any(|e| e.event_id.as_deref() == Some("IDIS-3006")));
+}
+
+#[test]
+fn opendisplay_self_check_probes_and_log_events_attribution() {
+    let now = 1_700_000_000;
+    let healthy_rt = RuntimeDiagnosticInput {
+        version: "0.7.0".into(),
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        screen_recording_required: true,
+        screen_recording_granted: true,
+        accessibility_required: true,
+        accessibility_granted: true,
+        opendisplay_enabled: true,
+        opendisplay_active_sessions: 1,
+        opendisplay_discovered_devices: 1,
+        ..Default::default()
+    };
+
+    // 1) Dial failures with 0 active sessions -> opendisplay_transport root cause
+    let rt_dial = RuntimeDiagnosticInput {
+        opendisplay_active_sessions: 0,
+        opendisplay_dial_failures: 3,
+        ..healthy_rt.clone()
+    };
+    let r_dial = analyze_at(now, DiagnosticSymptom::CannotConnect, &rt_dial, &[], &[]);
+    assert_eq!(r_dial.overall_status, Severity::Warn);
+    assert!(r_dial
+        .root_cause_ids
+        .contains(&"opendisplay_transport".to_string()));
+
+    // 2) Silence timeout -> opendisplay_transport Warn
+    let rt_silence = RuntimeDiagnosticInput {
+        opendisplay_silence_timeouts: 2,
+        ..healthy_rt.clone()
+    };
+    let r_silence = analyze_at(now, DiagnosticSymptom::Auto, &rt_silence, &[], &[]);
+    assert_eq!(r_silence.overall_status, Severity::Warn);
+    assert!(r_silence
+        .root_cause_ids
+        .contains(&"opendisplay_transport".to_string()));
+
+    // 3) HEVC fallback + UDP cursor fallback -> Info evidence on opendisplay_transport
+    let rt_fb = RuntimeDiagnosticInput {
+        opendisplay_hevc_fallbacks: 1,
+        opendisplay_udp_cursor_fallbacks: 1,
+        ..healthy_rt.clone()
+    };
+    let r_fb = analyze_at(now, DiagnosticSymptom::Auto, &rt_fb, &[], &[]);
+    let od_node = r_fb
+        .nodes
+        .iter()
+        .find(|n| n.id == "opendisplay_transport")
+        .unwrap();
+    assert!(od_node.evidence.iter().any(|e| e.summary.contains("HEVC")));
+    assert!(od_node
+        .evidence
+        .iter()
+        .any(|e| e.summary.contains("UDP 光标旁路")));
+
+    // 4) Structured log event binding IDIS-3501..3506
+    let od_logs = vec![
+        LogEntry {
+            ts: now - 4,
+            level: "WARN".into(),
+            target: "idis::events".into(),
+            event_id: Some("IDIS-3501".into()),
+            message: "[IDIS-3501] [opendisplay <redacted>] Failed to dial wifi receiver: Connection refused".into(),
+        },
+        LogEntry {
+            ts: now - 3,
+            level: "INFO".into(),
+            target: "idis::events".into(),
+            event_id: Some("IDIS-3505".into()),
+            message: "[IDIS-3505] [opendisplay <redacted>] UDP cursor side channel fell back to TCP (reason=ack_timeout)".into(),
+        },
+    ];
+    let r_logs = analyze_at(now, DiagnosticSymptom::Auto, &healthy_rt, &od_logs, &[]);
+    assert_eq!(r_logs.overall_status, Severity::Warn);
+    assert!(r_logs
+        .root_cause_ids
+        .contains(&"opendisplay_transport".to_string()));
+    let od_node_logs = r_logs
+        .nodes
+        .iter()
+        .find(|n| n.id == "opendisplay_transport")
+        .unwrap();
+    assert!(od_node_logs
+        .evidence
+        .iter()
+        .any(|e| e.event_id.as_deref() == Some("IDIS-3501")));
+    assert!(od_node_logs
+        .evidence
+        .iter()
+        .any(|e| e.event_id.as_deref() == Some("IDIS-3505")));
 }

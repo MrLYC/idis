@@ -197,6 +197,124 @@ fn register_msm_services(
     Ok(fullnames)
 }
 
+/// Discovered OpenDisplay receiver event emitted by the `_opensidecar._tcp.local.` browser.
+#[derive(Debug, Clone)]
+pub enum OpenDisplayMdnsEvent {
+    Resolved {
+        fullname: String,
+        name: String,
+        id: Option<String>,
+        pv: u32,
+        host: String,
+        port: u16,
+    },
+    Removed {
+        fullname: String,
+    },
+}
+
+/// Browse `_opensidecar._tcp.local.` OpenDisplay receivers using the existing `mdns-sd` crate
+/// (Linux & Windows). Runs until `stop` becomes true or the returned handle is dropped.
+pub struct OpenDisplayMdnsBrowser {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    daemon: Option<ServiceDaemon>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl OpenDisplayMdnsBrowser {
+    pub fn start<F>(mut on_event: F) -> Result<Self>
+    where
+        F: FnMut(OpenDisplayMdnsEvent) + Send + 'static,
+    {
+        let daemon = ServiceDaemon::new().context("failed to create mDNS browse daemon")?;
+        let rx = daemon
+            .browse(crate::protocol::opendisplay::OPENDISPLAY_SERVICE_TYPE)
+            .context("failed to browse _opensidecar._tcp.local.")?;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_t = stop.clone();
+        let thread = std::thread::spawn(move || {
+            while !stop_t.load(std::sync::atomic::Ordering::SeqCst) {
+                match rx.recv_timeout(Duration::from_millis(400)) {
+                    Ok(mdns_sd::ServiceEvent::ServiceResolved(info)) => {
+                        let fullname = info.get_fullname().to_string();
+                        let short_name = fullname
+                            .split("._opensidecar._tcp")
+                            .next()
+                            .unwrap_or(&fullname)
+                            .to_string();
+                        let id = info
+                            .get_property_val_str("id")
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        let pv = info
+                            .get_property_val_str("pv")
+                            .and_then(|s| s.trim().parse::<u32>().ok())
+                            .filter(|&v| v >= 1)
+                            .unwrap_or(1);
+                        let port = info.get_port();
+                        let host = info
+                            .get_addresses_v4()
+                            .into_iter()
+                            .next()
+                            .map(|ip| ip.to_string())
+                            .or_else(|| {
+                                info.get_addresses()
+                                    .iter()
+                                    .next()
+                                    .map(|ip| ip.to_string())
+                            })
+                            .unwrap_or_else(|| info.get_hostname().trim_end_matches('.').to_string());
+                        if !host.is_empty() && port > 0 {
+                            on_event(OpenDisplayMdnsEvent::Resolved {
+                                fullname,
+                                name: short_name,
+                                id,
+                                pv,
+                                host,
+                                port,
+                            });
+                        }
+                    }
+                    Ok(mdns_sd::ServiceEvent::ServiceRemoved(_, fullname)) => {
+                        on_event(OpenDisplayMdnsEvent::Removed { fullname });
+                    }
+                    Ok(_) => {}
+                    Err(flume_err) => {
+                        let msg = format!("{flume_err}");
+                        if msg.contains("disconnected") {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            stop,
+            daemon: Some(daemon),
+            thread: Some(thread),
+        })
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(daemon) = self.daemon.take() {
+            let _ = daemon.stop_browse(crate::protocol::opendisplay::OPENDISPLAY_SERVICE_TYPE);
+            if let Ok(rx) = daemon.shutdown() {
+                let _ = rx.recv_timeout(Duration::from_millis(200));
+            }
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for OpenDisplayMdnsBrowser {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

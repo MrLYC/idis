@@ -397,6 +397,7 @@ pub(super) fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Re
             "screens": state.registry.list_target_screens(),
             "windows": shareable_windows,
             "auto_screenshot": state.registry.auto_screenshot_status(),
+            "opendisplay": state.opendisplay.snapshot(),
             "logs": state.logs.snapshot(),
         }),
     )
@@ -804,6 +805,16 @@ pub(super) fn handle_admin_settings(
         state.set_view_token(Some(trimmed));
         info!("[web {peer}] Admin updated web extended-screen viewer passcode");
     }
+    if payload.opendisplay_enabled.is_some()
+        || payload.opendisplay_prefer_hevc.is_some()
+        || payload.opendisplay_udp_cursor.is_some()
+    {
+        state.opendisplay.set_settings(
+            payload.opendisplay_enabled,
+            payload.opendisplay_prefer_hevc,
+            payload.opendisplay_udp_cursor,
+        );
+    }
     if let Some(action) = payload.tuning_action.as_deref() {
         let cat = payload.tuning_category.as_deref().unwrap_or("other");
         crate::metrics::inc_diagnostics_tuning_action(cat, action);
@@ -864,6 +875,7 @@ pub(super) fn handle_admin_settings(
             "max_in_flight": state.registry.max_in_flight(),
             "web_screen": state.registry.web_screen_info(),
             "video": state.registry.video_settings(),
+            "opendisplay": state.opendisplay.snapshot(),
         }),
     )
 }

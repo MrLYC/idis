@@ -22,6 +22,24 @@ use tracing::{debug, info, warn};
 const USBMUX_VERSION_PLIST: u32 = 1;
 const USBMUX_MESSAGE_PLIST: u32 = 8;
 
+/// OpenDisplay receiver TCP port reachable over Apple `usbmuxd` (spec section 2.2).
+pub const OPENDISPLAY_USB_PORT: u16 = crate::protocol::opendisplay::OPENDISPLAY_DEFAULT_PORT;
+
+static ATTACHED_USB_DEVICE_IDS: std::sync::OnceLock<Mutex<std::collections::BTreeSet<i64>>> =
+    std::sync::OnceLock::new();
+
+fn attached_usb_set() -> &'static Mutex<std::collections::BTreeSet<i64>> {
+    ATTACHED_USB_DEVICE_IDS.get_or_init(|| Mutex::new(std::collections::BTreeSet::new()))
+}
+
+/// Snapshot of currently attached Apple USB `DeviceID`s observed by the active `usbmuxd` watcher.
+pub fn list_attached_usb_devices() -> Vec<i64> {
+    attached_usb_set()
+        .lock()
+        .map(|g| g.iter().copied().collect())
+        .unwrap_or_default()
+}
+
 /// Cross-platform transport stream to Apple `usbmuxd`:
 /// - macOS / Linux: Unix domain socket (`/var/run/usbmuxd`)
 /// - Windows (or TCP bridge): TCP socket (`127.0.0.1:27015`)
@@ -314,12 +332,13 @@ impl FrameWriter for PeerTalkWriter {
     }
 }
 
-enum UsbmuxConnectErr {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsbmuxConnectErr {
     Refused,
     Io,
 }
 
-fn connect_usbmux_device_port(
+pub fn connect_usbmux_device_port(
     addr: &str,
     device_id: i64,
     port: u16,
@@ -751,6 +770,9 @@ fn run_listen_loop(
         fn drop(&mut self) {
             crate::metrics::set_usb_usbmuxd_up(false);
             crate::metrics::set_usb_attached_devices(0);
+            if let Ok(mut g) = attached_usb_set().lock() {
+                g.clear();
+            }
             let entries: Vec<(i64, u64)> = self
                 .active
                 .lock()
@@ -811,6 +833,9 @@ fn run_listen_loop(
                         let g = NEXT_USB_ATTACH_GEN.fetch_add(1, Ordering::Relaxed);
                         guard.insert(device_id, g);
                         crate::metrics::set_usb_attached_devices(guard.len());
+                        if let Ok(mut ids) = attached_usb_set().lock() {
+                            ids.insert(device_id);
+                        }
                         g
                     };
                     crate::metrics::inc_usb_device_event("attached");
@@ -897,6 +922,9 @@ fn run_listen_loop(
                             let mut guard = active_devices.lock().unwrap();
                             let old = guard.remove(&device_id);
                             crate::metrics::set_usb_attached_devices(guard.len());
+                            if let Ok(mut ids) = attached_usb_set().lock() {
+                                ids.remove(&device_id);
+                            }
                             old
                         };
                         if let Some(old_gen) = removed_gen {

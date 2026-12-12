@@ -233,6 +233,7 @@ static CVPixelBufferRef id_pixel_buffer_from_cgimage(CGImageRef image, uint32_t 
 @property (nonatomic, assign) uint32_t bitrateMbps;
 @property (nonatomic, assign) BOOL showCursor;
 @property (nonatomic, assign) BOOL allIntra;
+@property (nonatomic, assign) BOOL useHEVC;
 @property (nonatomic, assign) IDFrameCallback callback;
 @property (nonatomic, assign) void *callbackCtx;
 // Serial queue for ScreenCaptureKit sample buffers, VT encoding, and flush/refine timers.
@@ -327,8 +328,9 @@ static void vt_output_callback(
             rawPtr = (char *)contiguousCopy.mutableBytes;
         }
 
-        // Single-pass scan: count VCL bytes (allowing NAL type 5 IDR and NAL type 1 P-slice in IPPP mode)
+        // Single-pass scan: count VCL bytes (H.264 NAL 5/1 or HEVC IDR 19..21 / VCL 0..9)
         // and verify whether this frame is an IDR keyframe before allocating a single output buffer.
+        BOOL isHevc = ctrl.useHEVC;
         BOOL hasIDR = NO;
         BOOL hasP = NO;
         size_t vclOutLen = 0;
@@ -342,13 +344,24 @@ static void vt_output_callback(
                 id_diag_log("vt_drop", @"reason=bad_nal_len refine=%d offset=%zu nalLen=%u totalLen=%zu", isRefineFrame ? 1 : 0, offset, nalLen, totalLen);
                 return;
             }
-            uint8_t nalType = ((uint8_t)rawPtr[offset]) & 0x1F;
-            if (nalType == 5) {
-                hasIDR = YES;
-                vclOutLen += 4 + nalLen;
-            } else if (nalType == 1 && !ctrl.allIntra) {
-                hasP = YES;
-                vclOutLen += 4 + nalLen;
+            if (isHevc) {
+                uint8_t nalType = (((uint8_t)rawPtr[offset]) >> 1) & 0x3F;
+                if (nalType >= 19 && nalType <= 21) {
+                    hasIDR = YES;
+                    vclOutLen += 4 + nalLen;
+                } else if (nalType <= 9 && !ctrl.allIntra) {
+                    hasP = YES;
+                    vclOutLen += 4 + nalLen;
+                }
+            } else {
+                uint8_t nalType = ((uint8_t)rawPtr[offset]) & 0x1F;
+                if (nalType == 5) {
+                    hasIDR = YES;
+                    vclOutLen += 4 + nalLen;
+                } else if (nalType == 1 && !ctrl.allIntra) {
+                    hasP = YES;
+                    vclOutLen += 4 + nalLen;
+                }
             }
             offset += nalLen;
         }
@@ -360,34 +373,60 @@ static void vt_output_callback(
 
         CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
         size_t psOutLen = 0;
+        BOOL hasVPS = !isHevc;
         BOOL hasSPS = NO;
         BOOL hasPPS = NO;
         size_t psCount = 0;
         if (hasIDR && fmt) {
-            CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 0, NULL, NULL, &psCount, NULL);
-            for (size_t i = 0; i < psCount; i++) {
-                const uint8_t *psPtr = NULL;
-                size_t psLen = 0;
-                if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &psPtr, &psLen, NULL, NULL) == noErr && psPtr && psLen > 0) {
-                    uint8_t psType = psPtr[0] & 0x1F;
-                    if (psType == 7) hasSPS = YES;
-                    if (psType == 8) hasPPS = YES;
-                    psOutLen += 4 + psLen;
+            if (isHevc) {
+                if (@available(macOS 10.13, *)) {
+                    CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, 0, NULL, NULL, &psCount, NULL);
+                    for (size_t i = 0; i < psCount; i++) {
+                        const uint8_t *psPtr = NULL;
+                        size_t psLen = 0;
+                        if (CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, i, &psPtr, &psLen, NULL, NULL) == noErr && psPtr && psLen > 0) {
+                            uint8_t psType = (psPtr[0] >> 1) & 0x3F;
+                            if (psType == 32) hasVPS = YES;
+                            if (psType == 33) hasSPS = YES;
+                            if (psType == 34) hasPPS = YES;
+                            psOutLen += 4 + psLen;
+                        }
+                    }
+                }
+            } else {
+                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 0, NULL, NULL, &psCount, NULL);
+                for (size_t i = 0; i < psCount; i++) {
+                    const uint8_t *psPtr = NULL;
+                    size_t psLen = 0;
+                    if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &psPtr, &psLen, NULL, NULL) == noErr && psPtr && psLen > 0) {
+                        uint8_t psType = psPtr[0] & 0x1F;
+                        if (psType == 7) hasSPS = YES;
+                        if (psType == 8) hasPPS = YES;
+                        psOutLen += 4 + psLen;
+                    }
                 }
             }
         }
-        if (hasIDR && (!hasSPS || !hasPPS)) {
-            id_diag_log("vt_drop", @"reason=missing_ps refine=%d sps=%d pps=%d", isRefineFrame ? 1 : 0, hasSPS ? 1 : 0, hasPPS ? 1 : 0);
+        if (hasIDR && (!hasVPS || !hasSPS || !hasPPS)) {
+            id_diag_log("vt_drop", @"reason=missing_ps hevc=%d refine=%d vps=%d sps=%d pps=%d", isHevc ? 1 : 0, isRefineFrame ? 1 : 0, hasVPS ? 1 : 0, hasSPS ? 1 : 0, hasPPS ? 1 : 0);
             return;
         }
 
-        // Single allocation & single write pass for SPS + PPS (on IDR) + VCL slices.
+        // Single allocation & single write pass for parameter sets (on IDR) + VCL slices.
         NSMutableData *annexB = [NSMutableData dataWithCapacity:psOutLen + vclOutLen];
         if (hasIDR && fmt) {
             for (size_t i = 0; i < psCount; i++) {
                 const uint8_t *psPtr = NULL;
                 size_t psLen = 0;
-                if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &psPtr, &psLen, NULL, NULL) == noErr && psPtr && psLen > 0) {
+                OSStatus psSt = -1;
+                if (isHevc) {
+                    if (@available(macOS 10.13, *)) {
+                        psSt = CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, i, &psPtr, &psLen, NULL, NULL);
+                    }
+                } else {
+                    psSt = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &psPtr, &psLen, NULL, NULL);
+                }
+                if (psSt == noErr && psPtr && psLen > 0) {
                     [annexB appendBytes:kAnnexBStartCode length:4];
                     [annexB appendBytes:psPtr length:psLen];
                 }
@@ -399,8 +438,15 @@ static void vt_output_callback(
             memcpy(&nalLen, rawPtr + offset, 4);
             nalLen = CFSwapInt32BigToHost(nalLen);
             offset += 4;
-            uint8_t nalType = ((uint8_t)rawPtr[offset]) & 0x1F;
-            if (nalType == 5 || (nalType == 1 && !ctrl.allIntra)) {
+            BOOL keep = NO;
+            if (isHevc) {
+                uint8_t nalType = (((uint8_t)rawPtr[offset]) >> 1) & 0x3F;
+                keep = (nalType >= 19 && nalType <= 21) || (nalType <= 9 && !ctrl.allIntra);
+            } else {
+                uint8_t nalType = ((uint8_t)rawPtr[offset]) & 0x1F;
+                keep = (nalType == 5) || (nalType == 1 && !ctrl.allIntra);
+            }
+            if (keep) {
                 [annexB appendBytes:kAnnexBStartCode length:4];
                 [annexB appendBytes:(rawPtr + offset) length:nalLen];
             }
@@ -754,15 +800,21 @@ static void id_configure_sc_capture_resolution(
     // Do NOT enable EnableLowLatencyRateControl here: on Apple Silicon VideoToolbox it can
     // conflict with AllowTemporalCompression=false and emit non-IDR P-frames, causing permanent
     // corruption whenever a frame is overwritten.
-    NSDictionary *encoderSpec = @{
-        (__bridge NSString *)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @YES,
-    };
+    NSDictionary *encoderSpec = self.useHEVC
+        ? @{
+            (__bridge NSString *)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @YES,
+            (__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES,
+        }
+        : @{
+            (__bridge NSString *)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @YES,
+        };
+    CMVideoCodecType codecType = self.useHEVC ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
     VTCompressionSessionRef session = NULL;
     OSStatus st = VTCompressionSessionCreate(
         kCFAllocatorDefault,
         (int32_t)w,
         (int32_t)h,
-        kCMVideoCodecType_H264,
+        codecType,
         (__bridge CFDictionaryRef)encoderSpec,
         NULL,
         NULL,
@@ -774,15 +826,19 @@ static void id_configure_sc_capture_resolution(
         return NULL;
     }
 
-    // Main Profile + CABAC gives ~15-25% higher sharpness/efficiency than Baseline CAVLC at the
-    // same intra-only bitrate while remaining universally supported by iOS 12 A7 VTDecompressionSession
-    // and all desktop/mobile MSE browsers.
-    OSStatus profSt = VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
-    if (profSt == noErr) {
-        VTSessionSetProperty(session, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CABAC);
+    if (self.useHEVC) {
+        VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel);
     } else {
-        VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Baseline_AutoLevel);
-        VTSessionSetProperty(session, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CAVLC);
+        // Main Profile + CABAC gives ~15-25% higher sharpness/efficiency than Baseline CAVLC at the
+        // same intra-only bitrate while remaining universally supported by iOS 12 A7 VTDecompressionSession
+        // and all desktop/mobile MSE browsers.
+        OSStatus profSt = VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
+        if (profSt == noErr) {
+            VTSessionSetProperty(session, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CABAC);
+        } else {
+            VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Baseline_AutoLevel);
+            VTSessionSetProperty(session, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CAVLC);
+        }
     }
     BOOL temporal = !self.allIntra && !isRefine;
     VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowTemporalCompression, temporal ? kCFBooleanTrue : kCFBooleanFalse);
@@ -3256,6 +3312,38 @@ static void capture_power_callback(void *refCon, io_service_t service, natural_t
     }
 }
 
+int32_t id_macos_supports_hardware_hevc(void) {
+    static dispatch_once_t once;
+    static int32_t gSupported = 0;
+    dispatch_once(&once, ^{
+        @autoreleasepool {
+            NSDictionary *spec = @{
+                (__bridge NSString *)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @YES,
+                (__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES,
+            };
+            VTCompressionSessionRef probe = NULL;
+            OSStatus st = VTCompressionSessionCreate(
+                kCFAllocatorDefault,
+                1920,
+                1080,
+                kCMVideoCodecType_HEVC,
+                (__bridge CFDictionaryRef)spec,
+                NULL,
+                NULL,
+                NULL,
+                NULL,
+                &probe
+            );
+            if (st == noErr && probe) {
+                gSupported = 1;
+                VTCompressionSessionInvalidate(probe);
+                CFRelease(probe);
+            }
+        }
+    });
+    return gSupported;
+}
+
 static void *id_macos_capture_start_internal(
     int32_t use_virtual_display,
     uint32_t display_id,
@@ -3268,6 +3356,7 @@ static void *id_macos_capture_start_internal(
     uint32_t bitrate_mbps,
     int32_t show_cursor,
     int32_t all_intra,
+    int32_t use_hevc,
     uint32_t display_serial,
     const char *display_name,
     IDFrameCallback cb,
@@ -3328,6 +3417,7 @@ static void *id_macos_capture_start_internal(
         ctrl.showCursor = show_cursor != 0;
         atomic_store_explicit(&ctrl->_atomicShowCursor, show_cursor != 0, memory_order_release);
         ctrl.allIntra = all_intra != 0;
+        ctrl.useHEVC = use_hevc != 0;
         ctrl.callback = cb;
         ctrl.callbackCtx = ctx;
 
@@ -3444,6 +3534,43 @@ static void *id_macos_capture_start_internal(
     }
 }
 
+void *id_macos_capture_start_ex(
+    int32_t use_virtual_display,
+    uint32_t display_id,
+    uint32_t width,
+    uint32_t height,
+    uint32_t hidpi,
+    uint32_t max_pixel_edge,
+    uint32_t fps,
+    uint32_t bitrate_mbps,
+    int32_t show_cursor,
+    int32_t all_intra,
+    int32_t use_hevc,
+    uint32_t display_serial,
+    const char *display_name,
+    IDFrameCallback cb,
+    void *ctx
+) {
+    return id_macos_capture_start_internal(
+        use_virtual_display,
+        display_id,
+        0,
+        width,
+        height,
+        hidpi,
+        max_pixel_edge,
+        fps,
+        bitrate_mbps,
+        show_cursor,
+        all_intra,
+        use_hevc,
+        display_serial,
+        display_name,
+        cb,
+        ctx
+    );
+}
+
 void *id_macos_capture_start(
     int32_t use_virtual_display,
     uint32_t display_id,
@@ -3472,6 +3599,7 @@ void *id_macos_capture_start(
         bitrate_mbps,
         show_cursor,
         all_intra,
+        0,
         display_serial,
         display_name,
         cb,
@@ -3506,6 +3634,7 @@ void *id_macos_capture_start_window(
         bitrate_mbps,
         show_cursor,
         all_intra,
+        0,
         0,
         window_name,
         cb,

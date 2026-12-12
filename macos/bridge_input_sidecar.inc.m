@@ -918,6 +918,143 @@ void id_macos_inject_mouse(
     }
 }
 
+void id_macos_inject_stylus(
+    void *handle,
+    uint32_t video_w,
+    uint32_t video_h,
+    int32_t phase,
+    double x,
+    double y,
+    double pressure,
+    double azimuth,
+    double altitude,
+    double rotation,
+    int32_t sidecar_touch
+) {
+    if (!handle || !isfinite(x) || !isfinite(y)) {
+        return;
+    }
+    IDCaptureController *ctrl = (__bridge IDCaptureController *)handle;
+    uint32_t display_id = atomic_load_explicit(&ctrl->_atomicDisplayID, memory_order_acquire);
+    CGDirectDisplayID targetDisplay = (display_id != 0) ? display_id : CGMainDisplayID();
+    BOOL usedFallback = NO;
+    CGRect bounds = id_resolve_display_bounds(ctrl, targetDisplay, &usedFallback);
+    if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) {
+        return;
+    }
+    double maxX = (video_w > 0) ? (double)video_w : bounds.size.width;
+    double maxY = (video_h > 0) ? (double)video_h : bounds.size.height;
+    double cx = x < 0.0 ? 0.0 : (x > maxX ? maxX : x);
+    double cy = y < 0.0 ? 0.0 : (y > maxY ? maxY : y);
+    double localX = cx * ((video_w > 0) ? (bounds.size.width / (double)video_w) : 1.0);
+    double localY = cy * ((video_h > 0) ? (bounds.size.height / (double)video_h) : 1.0);
+    if (localX >= bounds.size.width) localX = bounds.size.width - 1.0;
+    if (localY >= bounds.size.height) localY = bounds.size.height - 1.0;
+    CGPoint localPt = CGPointMake(localX, localY);
+    CGPoint pt = CGPointMake(bounds.origin.x + localX, bounds.origin.y + localY);
+
+    ctrl->_lastInputLocalX = localX;
+    ctrl->_lastInputLocalY = localY;
+    ctrl->_hasLastInputPoint = YES;
+
+    // phase: 0=down, 1=move (drag), 2=up, 3=hover
+    BOOL isDown = (phase == 0);
+    BOOL isMove = (phase == 1);
+    BOOL isUp = (phase == 2);
+    BOOL isHover = (phase == 3);
+    BOOL useSidecar = (sidecar_touch != 0) && !isHover;
+    BOOL fallbackRestore = NO;
+    CGPoint fallbackOrigin = CGPointZero;
+    uint64_t touchGen = 0;
+    if (useSidecar) {
+        touchGen = id_sidecar_begin_touch_if_needed(isDown || isMove, &fallbackRestore, &fallbackOrigin);
+    } else if (!isHover) {
+        id_sidecar_clear_for_non_sidecar_input();
+    }
+
+    atomic_store_explicit(&gSidecarInTouchInjection, YES, memory_order_release);
+    if (isDown || isHover) {
+        id_warp_cursor_to_display(targetDisplay, localPt, pt, usedFallback);
+    }
+    CGEventType evType = kCGEventMouseMoved;
+    if (isDown) evType = kCGEventLeftMouseDown;
+    else if (isMove) evType = kCGEventLeftMouseDragged;
+    else if (isUp) evType = kCGEventLeftMouseUp;
+
+    CGEventRef ev = CGEventCreateMouseEvent(NULL, evType, pt, kCGMouseButtonLeft);
+    if (ev) {
+        id_tag_injected_event(ev);
+        CGEventSetIntegerValueField(ev, kCGMouseEventSubtype, kCGEventMouseSubtypeTabletPoint);
+        double clampedP = isfinite(pressure) ? fmax(0.0, fmin(1.0, pressure)) : 0.0;
+        double clampedAlt = isfinite(altitude) ? fmax(0.0, fmin(M_PI_2, altitude)) : M_PI_2;
+        double az = isfinite(azimuth) ? azimuth : 0.0;
+        double rotDeg = isfinite(rotation) ? (rotation * (180.0 / M_PI)) : 0.0;
+        double tiltMag = cos(clampedAlt);
+        double tiltX = fmax(-1.0, fmin(1.0, cos(az) * tiltMag));
+        double tiltY = fmax(-1.0, fmin(1.0, sin(az) * tiltMag));
+        CGEventSetIntegerValueField(ev, kCGTabletEventDeviceID, 1);
+        CGEventSetDoubleValueField(ev, kCGTabletEventPointPressure, isHover ? 0.0 : clampedP);
+        CGEventSetDoubleValueField(ev, kCGTabletEventTiltX, tiltX);
+        CGEventSetDoubleValueField(ev, kCGTabletEventTiltY, tiltY);
+        CGEventSetDoubleValueField(ev, kCGTabletEventRotation, rotDeg);
+        if (isDown || isUp) {
+            CGEventSetIntegerValueField(ev, kCGMouseEventClickState, 1);
+        }
+        CGEventPost(kCGSessionEventTap, ev);
+        CFRelease(ev);
+    }
+    if (useSidecar && !fallbackRestore) {
+        id_sidecar_arm_warp_suppress(45);
+    }
+    atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
+    if (useSidecar) {
+        id_sidecar_reassert_hidden_after_post(useSidecar, fallbackRestore);
+        if (!fallbackRestore && isUp) {
+            id_sidecar_schedule_park_at_origin(touchGen, 45);
+        }
+        if (fallbackRestore && isUp) {
+            id_sidecar_finish_fallback_restore(YES, fallbackOrigin);
+        }
+    }
+}
+
+void id_macos_inject_stylus_proximity(
+    void *handle,
+    uint32_t video_w,
+    uint32_t video_h,
+    int32_t entering,
+    double x,
+    double y
+) {
+    if (!handle || !isfinite(x) || !isfinite(y)) {
+        return;
+    }
+    IDCaptureController *ctrl = (__bridge IDCaptureController *)handle;
+    uint32_t display_id = atomic_load_explicit(&ctrl->_atomicDisplayID, memory_order_acquire);
+    CGDirectDisplayID targetDisplay = (display_id != 0) ? display_id : CGMainDisplayID();
+    BOOL usedFallback = NO;
+    CGRect bounds = id_resolve_display_bounds(ctrl, targetDisplay, &usedFallback);
+    if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) {
+        return;
+    }
+    double maxX = (video_w > 0) ? (double)video_w : bounds.size.width;
+    double maxY = (video_h > 0) ? (double)video_h : bounds.size.height;
+    double localX = fmax(0.0, fmin(maxX, x)) * ((video_w > 0) ? (bounds.size.width / (double)video_w) : 1.0);
+    double localY = fmax(0.0, fmin(maxY, y)) * ((video_h > 0) ? (bounds.size.height / (double)video_h) : 1.0);
+    CGPoint pt = CGPointMake(bounds.origin.x + localX, bounds.origin.y + localY);
+    CGEventRef ev = CGEventCreate(NULL);
+    if (ev) {
+        CGEventSetType(ev, kCGEventTabletProximity);
+        CGEventSetLocation(ev, pt);
+        id_tag_injected_event(ev);
+        CGEventSetIntegerValueField(ev, kCGTabletProximityEventDeviceID, 1);
+        CGEventSetIntegerValueField(ev, kCGTabletProximityEventEnterProximity, entering != 0 ? 1 : 0);
+        CGEventSetIntegerValueField(ev, kCGTabletProximityEventPointingDeviceType, 1);
+        CGEventPost(kCGSessionEventTap, ev);
+        CFRelease(ev);
+    }
+}
+
 void id_macos_inject_scroll(void *handle, double dx, double dy, int32_t sidecar_touch) {
     if (!handle || !isfinite(dx) || !isfinite(dy)) {
         return;

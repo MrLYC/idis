@@ -437,6 +437,15 @@ pub const KEY_MOD_ALT: u8 = 1 << 2;
 pub const KEY_MOD_META: u8 = 1 << 3;
 
 /// Decoded input events arriving from a connected legacy display client on the Data channel.
+/// Stylus/Apple Pencil contact phase (used by OpenDisplay `pv 3` `pencil` events).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StylusPhase {
+    Down,
+    Move,
+    Up,
+    Hover,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum InputEvent {
     MouseDown {
@@ -462,6 +471,18 @@ pub enum InputEvent {
         modifiers: u8,
     },
     Scroll { dx: f64, dy: f64 },
+    /// Stylus / Apple Pencil event with pressure (0..1) and orientation in radians.
+    Stylus {
+        phase: StylusPhase,
+        x: f64,
+        y: f64,
+        pressure: f32,
+        azimuth: f32,
+        altitude: f32,
+        rotation: f32,
+    },
+    /// Stylus hover proximity enter/leave event.
+    StylusProximity { entering: bool, x: f64, y: f64 },
 }
 
 pub fn decode_input_event(bytes: &[u8]) -> Result<Option<InputEvent>> {

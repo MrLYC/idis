@@ -74,7 +74,8 @@ extern "C" {
     ) -> *mut c_void;
     fn id_macos_bonjour_stop(handle: *mut c_void);
 
-    fn id_macos_capture_start(
+    fn id_macos_supports_hardware_hevc() -> i32;
+    fn id_macos_capture_start_ex(
         use_virtual_display: i32,
         display_id: u32,
         width: u32,
@@ -85,6 +86,7 @@ extern "C" {
         bitrate_mbps: u32,
         show_cursor: i32,
         all_intra: i32,
+        use_hevc: i32,
         display_serial: u32,
         display_name: *const c_char,
         cb: FrameCallback,
@@ -146,6 +148,27 @@ extern "C" {
         sidecar_touch: i32,
     );
     fn id_macos_inject_scroll(handle: *mut c_void, dx: f64, dy: f64, sidecar_touch: i32);
+    fn id_macos_inject_stylus(
+        handle: *mut c_void,
+        video_w: u32,
+        video_h: u32,
+        phase: i32,
+        x: f64,
+        y: f64,
+        pressure: f64,
+        azimuth: f64,
+        altitude: f64,
+        rotation: f64,
+        sidecar_touch: i32,
+    );
+    fn id_macos_inject_stylus_proximity(
+        handle: *mut c_void,
+        video_w: u32,
+        video_h: u32,
+        entering: i32,
+        x: f64,
+        y: f64,
+    );
     fn id_macos_inject_key_code(key_code: u16);
     fn id_macos_inject_key_code_mods(key_code: u16, mods: u8);
     fn id_macos_inject_unicode(ch: u16);
@@ -678,6 +701,49 @@ impl CaptureHandle for MacCaptureHandle {
             InputEvent::Scroll { dx, dy } => {
                 unsafe { id_macos_inject_scroll(self.ptr, dx, dy, sidecar_flag) };
             }
+            InputEvent::Stylus {
+                phase,
+                x,
+                y,
+                pressure,
+                azimuth,
+                altitude,
+                rotation,
+            } => {
+                let p_code = match phase {
+                    crate::protocol::messages::StylusPhase::Down => 0,
+                    crate::protocol::messages::StylusPhase::Move => 1,
+                    crate::protocol::messages::StylusPhase::Up => 2,
+                    crate::protocol::messages::StylusPhase::Hover => 3,
+                };
+                unsafe {
+                    id_macos_inject_stylus(
+                        self.ptr,
+                        vw,
+                        vh,
+                        p_code,
+                        x,
+                        y,
+                        pressure as f64,
+                        azimuth as f64,
+                        altitude as f64,
+                        rotation as f64,
+                        sidecar_flag,
+                    )
+                };
+            }
+            InputEvent::StylusProximity { entering, x, y } => {
+                unsafe {
+                    id_macos_inject_stylus_proximity(
+                        self.ptr,
+                        vw,
+                        vh,
+                        if entering { 1 } else { 0 },
+                        x,
+                        y,
+                    )
+                };
+            }
         }
         Ok(())
     }
@@ -949,6 +1015,7 @@ impl DisplayBackend for MacOsBackend {
             secure_desktop_capture: false,
             can_send_sas: false,
             sidecar_touch: true,
+            hardware_hevc: unsafe { id_macos_supports_hardware_hevc() != 0 },
         }
     }
 
@@ -1135,8 +1202,13 @@ impl DisplayBackend for MacOsBackend {
                 )
             }
         } else {
+            let use_hevc = if params.codec == crate::protocol::VideoCodec::Hevc {
+                1
+            } else {
+                0
+            };
             unsafe {
-                id_macos_capture_start(
+                id_macos_capture_start_ex(
                     use_virtual,
                     params.display_id,
                     params.width,
@@ -1147,6 +1219,7 @@ impl DisplayBackend for MacOsBackend {
                     params.bitrate_mbps,
                     if params.show_cursor { 1 } else { 0 },
                     if params.all_intra { 1 } else { 0 },
+                    use_hevc,
                     params.display_serial,
                     c_name.as_ptr(),
                     frame_trampoline,

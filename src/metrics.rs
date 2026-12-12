@@ -166,7 +166,7 @@ static BROWSER_FAULTS_TOTAL: [AtomicU64; 8] = [ZERO_U64; 8];
 const DIAG_OVERALL_STATUSES: [&str; 4] = ["ok", "info", "warn", "error"];
 static DIAG_RUNS_TOTAL: [AtomicU64; 4] = [ZERO_U64; 4];
 
-const DIAG_NODE_IDS: [&str; 13] = [
+const DIAG_NODE_IDS: [&str; 14] = [
     "permissions",
     "config_lifecycle",
     "auth_lock",
@@ -180,8 +180,9 @@ const DIAG_NODE_IDS: [&str; 13] = [
     "p2p_relay",
     "browser_player",
     "input_gestures",
+    "opendisplay_transport",
 ];
-static DIAG_ROOT_CAUSES_TOTAL: [AtomicU64; 13] = [ZERO_U64; 13];
+static DIAG_ROOT_CAUSES_TOTAL: [AtomicU64; 14] = [ZERO_U64; 14];
 
 const DIAG_TUNING_CATEGORIES: [&str; 6] = [
     "resolution_mismatch",
@@ -284,6 +285,140 @@ pub fn usb_metrics_snapshot() -> UsbMetricsSnapshot {
         disconnect_write_error_total: USB_DISCONNECTS_TOTAL[2].load(Ordering::Relaxed),
         disconnect_preauth_timeout_total: USB_DISCONNECTS_TOTAL[3].load(Ordering::Relaxed),
         disconnect_detached_total: USB_DISCONNECTS_TOTAL[4].load(Ordering::Relaxed),
+    }
+}
+
+// ==================== Lock-Free OpenDisplay (pv 3) Metrics ====================
+static OD_DISCOVERED_DEVICES: AtomicU64 = AtomicU64::new(0);
+const OD_DIAL_OUTCOMES: [&str; 4] = ["ok", "refused", "timeout", "io_error"];
+static OD_DIAL_ATTEMPTS_TOTAL: [AtomicU64; 4] = [ZERO_U64; 4];
+
+const OD_DISCONNECT_REASONS: [&str; 6] = [
+    "closing",
+    "sleeping",
+    "silence_timeout",
+    "protocol_error",
+    "io_error",
+    "user",
+];
+static OD_DISCONNECTS_TOTAL: [AtomicU64; 6] = [ZERO_U64; 6];
+
+const OD_CODECS: [&str; 2] = ["h264", "hevc"];
+static OD_FRAMES_SENT_TOTAL: [AtomicU64; 2] = [ZERO_U64; 2];
+static OD_KEYFRAMES_SENT_TOTAL: AtomicU64 = AtomicU64::new(0);
+static OD_HEVC_FALLBACKS_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+const OD_UDP_CURSOR_STATES: [&str; 2] = ["probing", "confirmed"];
+static OD_UDP_CURSOR_PACKETS_TOTAL: [AtomicU64; 2] = [ZERO_U64; 2];
+static OD_UDP_CURSOR_FALLBACKS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static OD_PENCIL_EVENTS_TOTAL: AtomicU64 = AtomicU64::new(0);
+static HIST_OD_PING_RTT_MS: AtomicHistogram<9> = AtomicHistogram::new(
+    [2.0, 5.0, 10.0, 20.0, 40.0, 80.0, 150.0, 300.0, 1000.0],
+    1000.0,
+);
+
+/// Lock-free snapshot of OpenDisplay transport, codec, and UDP cursor counters.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OpenDisplayMetricsSnapshot {
+    pub discovered_devices: u64,
+    pub dial_ok_total: u64,
+    pub dial_refused_total: u64,
+    pub dial_timeout_total: u64,
+    pub dial_io_error_total: u64,
+    pub disconnect_closing_total: u64,
+    pub disconnect_sleeping_total: u64,
+    pub disconnect_silence_timeout_total: u64,
+    pub disconnect_protocol_error_total: u64,
+    pub disconnect_io_error_total: u64,
+    pub disconnect_user_total: u64,
+    pub frames_sent_h264_total: u64,
+    pub frames_sent_hevc_total: u64,
+    pub keyframes_sent_total: u64,
+    pub hevc_fallbacks_total: u64,
+    pub udp_cursor_packets_probing_total: u64,
+    pub udp_cursor_packets_confirmed_total: u64,
+    pub udp_cursor_fallbacks_total: u64,
+    pub pencil_events_total: u64,
+}
+
+#[inline]
+pub fn set_opendisplay_discovered_devices(count: usize) {
+    OD_DISCOVERED_DEVICES.store(count as u64, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn inc_opendisplay_dial_attempt(outcome: &str) {
+    if let Some(idx) = OD_DIAL_OUTCOMES.iter().position(|&o| o == outcome) {
+        OD_DIAL_ATTEMPTS_TOTAL[idx].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub fn inc_opendisplay_disconnect(reason: &str) {
+    if let Some(idx) = OD_DISCONNECT_REASONS.iter().position(|&r| r == reason) {
+        OD_DISCONNECTS_TOTAL[idx].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub fn inc_opendisplay_frame_sent(codec: crate::protocol::VideoCodec, is_keyframe: bool) {
+    let idx = match codec {
+        crate::protocol::VideoCodec::H264 => 0,
+        crate::protocol::VideoCodec::Hevc => 1,
+    };
+    OD_FRAMES_SENT_TOTAL[idx].fetch_add(1, Ordering::Relaxed);
+    if is_keyframe {
+        OD_KEYFRAMES_SENT_TOTAL.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub fn inc_opendisplay_hevc_fallback() {
+    OD_HEVC_FALLBACKS_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn inc_opendisplay_udp_cursor_packet(confirmed: bool) {
+    let idx = if confirmed { 1 } else { 0 };
+    OD_UDP_CURSOR_PACKETS_TOTAL[idx].fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn inc_opendisplay_udp_cursor_fallback() {
+    OD_UDP_CURSOR_FALLBACKS_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn inc_opendisplay_pencil_event() {
+    OD_PENCIL_EVENTS_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn observe_opendisplay_ping_rtt_ms(rtt_ms: f64) {
+    HIST_OD_PING_RTT_MS.observe(rtt_ms);
+}
+
+pub fn opendisplay_metrics_snapshot() -> OpenDisplayMetricsSnapshot {
+    OpenDisplayMetricsSnapshot {
+        discovered_devices: OD_DISCOVERED_DEVICES.load(Ordering::Relaxed),
+        dial_ok_total: OD_DIAL_ATTEMPTS_TOTAL[0].load(Ordering::Relaxed),
+        dial_refused_total: OD_DIAL_ATTEMPTS_TOTAL[1].load(Ordering::Relaxed),
+        dial_timeout_total: OD_DIAL_ATTEMPTS_TOTAL[2].load(Ordering::Relaxed),
+        dial_io_error_total: OD_DIAL_ATTEMPTS_TOTAL[3].load(Ordering::Relaxed),
+        disconnect_closing_total: OD_DISCONNECTS_TOTAL[0].load(Ordering::Relaxed),
+        disconnect_sleeping_total: OD_DISCONNECTS_TOTAL[1].load(Ordering::Relaxed),
+        disconnect_silence_timeout_total: OD_DISCONNECTS_TOTAL[2].load(Ordering::Relaxed),
+        disconnect_protocol_error_total: OD_DISCONNECTS_TOTAL[3].load(Ordering::Relaxed),
+        disconnect_io_error_total: OD_DISCONNECTS_TOTAL[4].load(Ordering::Relaxed),
+        disconnect_user_total: OD_DISCONNECTS_TOTAL[5].load(Ordering::Relaxed),
+        frames_sent_h264_total: OD_FRAMES_SENT_TOTAL[0].load(Ordering::Relaxed),
+        frames_sent_hevc_total: OD_FRAMES_SENT_TOTAL[1].load(Ordering::Relaxed),
+        keyframes_sent_total: OD_KEYFRAMES_SENT_TOTAL.load(Ordering::Relaxed),
+        hevc_fallbacks_total: OD_HEVC_FALLBACKS_TOTAL.load(Ordering::Relaxed),
+        udp_cursor_packets_probing_total: OD_UDP_CURSOR_PACKETS_TOTAL[0].load(Ordering::Relaxed),
+        udp_cursor_packets_confirmed_total: OD_UDP_CURSOR_PACKETS_TOTAL[1].load(Ordering::Relaxed),
+        udp_cursor_fallbacks_total: OD_UDP_CURSOR_FALLBACKS_TOTAL.load(Ordering::Relaxed),
+        pencil_events_total: OD_PENCIL_EVENTS_TOTAL.load(Ordering::Relaxed),
     }
 }
 
@@ -572,6 +707,9 @@ pub fn sample_process_resources() -> ProcessResourceSnapshot {
 pub struct MetricsRuntimeSnapshot {
     pub uptime_secs: u64,
     pub usb_enabled: bool,
+    pub opendisplay_enabled: bool,
+    pub opendisplay_sessions_wifi: usize,
+    pub opendisplay_sessions_usb: usize,
     pub ipad_sessions_usb: usize,
     pub ipad_sessions_wifi: usize,
     pub web_viewers: usize,
@@ -1009,6 +1147,159 @@ pub fn render_prometheus(snap: &MetricsRuntimeSnapshot) -> String {
             USB_DISCONNECTS_TOTAL[idx].load(Ordering::Relaxed)
         );
     }
+
+    // 4d. OpenDisplay (pv 3) transport, codec & UDP cursor metrics (zero PII, bounded labels)
+    let od = opendisplay_metrics_snapshot();
+    let _ = writeln!(
+        out,
+        "# HELP idis_opendisplay_enabled Whether OpenDisplay receiver compatibility mode is enabled (1=enabled, 0=disabled)."
+    );
+    let _ = writeln!(out, "# TYPE idis_opendisplay_enabled gauge");
+    let _ = writeln!(
+        out,
+        "idis_opendisplay_enabled {}",
+        u8::from(snap.opendisplay_enabled)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_opendisplay_discovered_devices Currently discovered OpenDisplay LAN receivers via _opensidecar._tcp."
+    );
+    let _ = writeln!(out, "# TYPE idis_opendisplay_discovered_devices gauge");
+    let _ = writeln!(
+        out,
+        "idis_opendisplay_discovered_devices {}",
+        if snap.opendisplay_enabled {
+            od.discovered_devices
+        } else {
+            0
+        }
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_opendisplay_active_sessions Active OpenDisplay receiver sessions by transport."
+    );
+    let _ = writeln!(out, "# TYPE idis_opendisplay_active_sessions gauge");
+    let _ = writeln!(
+        out,
+        "idis_opendisplay_active_sessions{{transport=\"wifi\"}} {}",
+        snap.opendisplay_sessions_wifi
+    );
+    let _ = writeln!(
+        out,
+        "idis_opendisplay_active_sessions{{transport=\"usb\"}} {}",
+        snap.opendisplay_sessions_usb
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_opendisplay_dial_attempts_total Process-lifetime OpenDisplay dial attempts by outcome."
+    );
+    let _ = writeln!(out, "# TYPE idis_opendisplay_dial_attempts_total counter");
+    for (idx, outcome) in OD_DIAL_OUTCOMES.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "idis_opendisplay_dial_attempts_total{{outcome=\"{outcome}\"}} {}",
+            OD_DIAL_ATTEMPTS_TOTAL[idx].load(Ordering::Relaxed)
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_opendisplay_disconnects_total Process-lifetime OpenDisplay session disconnects by reason."
+    );
+    let _ = writeln!(out, "# TYPE idis_opendisplay_disconnects_total counter");
+    for (idx, reason) in OD_DISCONNECT_REASONS.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "idis_opendisplay_disconnects_total{{reason=\"{reason}\"}} {}",
+            OD_DISCONNECTS_TOTAL[idx].load(Ordering::Relaxed)
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_opendisplay_frames_sent_total Process-lifetime OpenDisplay video frames sent by codec."
+    );
+    let _ = writeln!(out, "# TYPE idis_opendisplay_frames_sent_total counter");
+    for (idx, codec) in OD_CODECS.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "idis_opendisplay_frames_sent_total{{codec=\"{codec}\"}} {}",
+            OD_FRAMES_SENT_TOTAL[idx].load(Ordering::Relaxed)
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_opendisplay_keyframes_sent_total Process-lifetime OpenDisplay IDR keyframes sent."
+    );
+    let _ = writeln!(out, "# TYPE idis_opendisplay_keyframes_sent_total counter");
+    let _ = writeln!(
+        out,
+        "idis_opendisplay_keyframes_sent_total {}",
+        od.keyframes_sent_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_opendisplay_hevc_fallbacks_total Process-lifetime HEVC-to-H.264 runtime encoder fallbacks."
+    );
+    let _ = writeln!(out, "# TYPE idis_opendisplay_hevc_fallbacks_total counter");
+    let _ = writeln!(
+        out,
+        "idis_opendisplay_hevc_fallbacks_total {}",
+        od.hevc_fallbacks_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_opendisplay_udp_cursor_packets_total Process-lifetime OpenDisplay UDP cursor datagrams sent by channel state."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE idis_opendisplay_udp_cursor_packets_total counter"
+    );
+    for (idx, st) in OD_UDP_CURSOR_STATES.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "idis_opendisplay_udp_cursor_packets_total{{state=\"{st}\"}} {}",
+            OD_UDP_CURSOR_PACKETS_TOTAL[idx].load(Ordering::Relaxed)
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_opendisplay_udp_cursor_fallbacks_total Process-lifetime OpenDisplay UDP cursor fallbacks to TCP."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE idis_opendisplay_udp_cursor_fallbacks_total counter"
+    );
+    let _ = writeln!(
+        out,
+        "idis_opendisplay_udp_cursor_fallbacks_total {}",
+        od.udp_cursor_fallbacks_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_opendisplay_pencil_events_total Process-lifetime OpenDisplay Apple Pencil / stylus input events received."
+    );
+    let _ = writeln!(out, "# TYPE idis_opendisplay_pencil_events_total counter");
+    let _ = writeln!(
+        out,
+        "idis_opendisplay_pencil_events_total {}",
+        od.pencil_events_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_opendisplay_ping_rtt_ms Distribution of OpenDisplay ping round-trip latency in milliseconds."
+    );
+    let _ = writeln!(out, "# TYPE idis_opendisplay_ping_rtt_ms histogram");
+    HIST_OD_PING_RTT_MS.write_series(&mut out, "idis_opendisplay_ping_rtt_ms", None);
 
     // 5. Lock-free Histograms (tail latency, frame interval jank, frame size & RunLoop responsiveness)
     let _ = writeln!(

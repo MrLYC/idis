@@ -44,23 +44,25 @@ Nodes == {
     "web_stream",
     "p2p_relay",
     "input_gestures",
-    "browser_player"
+    "browser_player",
+    "opendisplay_transport"
 }
 
 TopoRank == [
-    config_lifecycle |-> 0,
-    permissions      |-> 1,
-    auth_lock        |-> 2,
-    virtual_display  |-> 3,
-    window_share     |-> 4,
-    capture_macos    |-> 5,
-    capture_ffmpeg   |-> 6,
-    usb_transport    |-> 7,
-    wifi_transport   |-> 8,
-    web_stream       |-> 9,
-    input_gestures   |-> 10,
-    p2p_relay        |-> 11,
-    browser_player   |-> 12
+    config_lifecycle      |-> 0,
+    permissions           |-> 1,
+    auth_lock             |-> 2,
+    virtual_display       |-> 3,
+    window_share          |-> 4,
+    capture_macos         |-> 5,
+    capture_ffmpeg        |-> 6,
+    usb_transport         |-> 7,
+    wifi_transport        |-> 8,
+    web_stream            |-> 9,
+    input_gestures        |-> 10,
+    p2p_relay             |-> 11,
+    browser_player        |-> 12,
+    opendisplay_transport |-> 13
 ]
 
 Edges == {
@@ -90,7 +92,15 @@ Edges == {
     <<"input_gestures", "p2p_relay">>,
     <<"web_stream", "browser_player">>,
     <<"p2p_relay", "browser_player">>,
-    <<"capture_macos", "browser_player">>
+    <<"capture_macos", "browser_player">>,
+    <<"config_lifecycle", "opendisplay_transport">>,
+    <<"auth_lock", "opendisplay_transport">>,
+    <<"virtual_display", "opendisplay_transport">>,
+    <<"capture_macos", "opendisplay_transport">>,
+    <<"capture_ffmpeg", "opendisplay_transport">>,
+    <<"usb_transport", "opendisplay_transport">>,
+    <<"opendisplay_transport", "virtual_display">>,
+    <<"opendisplay_transport", "input_gestures">>
 }
 
 \* Severity levels encoded as 0=Ok, 1=Info, 2=Warn, 3=Error

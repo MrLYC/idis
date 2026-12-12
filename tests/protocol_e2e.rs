@@ -99,6 +99,10 @@ fn test_config() -> AppConfig {
         web_client_cursor: false,
         no_web_client_cursor: false,
         qr: false,
+        opendisplay: false,
+        opendisplay_target: None,
+        opendisplay_h264_only: false,
+        no_opendisplay_udp_cursor: false,
         debug: false,
         mock: true,
         windows_service: false,
@@ -8770,7 +8774,7 @@ fn diagnostics_knowledge_graph_analyze_and_bundle_e2e() {
     assert_eq!(code, 200, "diagnostics analyze failed: {body}");
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(json["overall_status"], "error");
-    assert_eq!(json["nodes"].as_array().unwrap().len(), 13);
+    assert_eq!(json["nodes"].as_array().unwrap().len(), 14);
     assert_eq!(json["analyzed_client_event_count"], 1);
     let browser_node = json["nodes"]
         .as_array()
@@ -8939,7 +8943,7 @@ fn diagnostics_all_13_nodes_fault_injection_matrix_e2e() {
         );
         assert_eq!(code, 200, "[{label}] analyze failed: {body}");
         let json: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(json["nodes"].as_array().unwrap().len(), 13, "[{label}] must always return 13 nodes");
+        assert_eq!(json["nodes"].as_array().unwrap().len(), 14, "[{label}] must always return 14 nodes");
 
         stop.store(true, Ordering::SeqCst);
         reg.close_all();
@@ -9159,6 +9163,24 @@ fn diagnostics_all_13_nodes_fault_injection_matrix_e2e() {
     assert!(has_node(&r, "root_cause_ids", "browser_player"), "browser_player must be root_cause: {r}");
     assert_eq!(r["analyzed_client_event_count"], 2);
     assert!(r["feedback_markdown"].as_str().unwrap().contains("前端事件 2 条"));
+
+    // 14. opendisplay_transport
+    let r = run_case(
+        "opendisplay_transport",
+        "cannot_connect",
+        &|_, logs, _, _, _| {
+            logs.push(
+                "WARN".into(),
+                "idis::events".into(),
+                "[IDIS-3501] [opendisplay <redacted>] Failed to dial wifi receiver: Connection refused".into(),
+            );
+        },
+        serde_json::json!([]),
+    );
+    assert!(
+        has_node(&r, "root_cause_ids", "opendisplay_transport"),
+        "opendisplay_transport must be root_cause: {r}"
+    );
 }
 
 #[test]
@@ -12790,4 +12812,289 @@ fn usb_metrics_and_diagnostics_closed_loop_e2e() {
     reg.close_all();
     web.stop();
     let _ = mux_srv.join();
+}
+
+#[test]
+fn opendisplay_p1_p2_hevc_udp_cursor_pencil_and_diagnostics_closed_loop_e2e() {
+    use idis::protocol::messages::{InputEvent, StylusPhase};
+    use idis::protocol::opendisplay::{
+        is_control_frame_pv3, read_receiver_frame, write_control_frame,
+    };
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::UdpSocket;
+    use std::time::Instant;
+
+    let backend = Arc::new(MockBackend::new());
+    backend.supports_hardware_hevc.store(true, Ordering::Release);
+    *backend.cursor_png.lock().unwrap() = Some(vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+    ]);
+    let mut cfg = test_config();
+    cfg.allow_input = true;
+    cfg.opendisplay = true;
+    let reg = Arc::new(SessionRegistry::new(cfg, backend.clone()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        None,
+        None,
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .expect("start web server");
+    let admin_addr = web.addr;
+
+    let http_req = |req_str: String| -> String {
+        let mut s = TcpStream::connect(admin_addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        s.write_all(req_str.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp);
+        resp
+    };
+
+    // ==================== Scenario A: HEVC 5K + UDP Cursor Ack + Pencil + Ping/Pong + kf ====================
+    let rx_tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let rx_port = rx_tcp.local_addr().unwrap().port();
+    let rx_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let udp_port = rx_udp.local_addr().unwrap().port();
+    rx_udp
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+
+    let rx_thread = thread::spawn(move || {
+        let (mut s, _) = rx_tcp.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let hello = serde_json::json!({
+            "type": "hello",
+            "pixelsWide": 5120,
+            "pixelsHigh": 2880,
+            "scale": 2,
+            "pv": 3,
+            "id": "od-test-ipad-pro",
+            "device": "iPad",
+            "cursorPort": udp_port,
+            "displayMaxFrameRate": 60,
+            "panel": {
+                "pixelsWide": 5120,
+                "pixelsHigh": 2880,
+                "scale": 2,
+                "pointsWide": 2560,
+                "pointsHigh": 1440
+            },
+            "videoCaps": [
+                { "codec": "h264", "maxWidth": 4096, "maxHeight": 2304, "maxFrameRate": 60 },
+                { "codec": "hevc", "maxWidth": 5120, "maxHeight": 2880, "maxFrameRate": 60 }
+            ]
+        });
+        write_control_frame(&mut s, hello.to_string().as_bytes()).unwrap();
+
+        let mut saw_welcome = false;
+        let mut saw_stream_config_hevc = false;
+        let mut saw_hevc_video = false;
+        let mut saw_pong = false;
+        let mut saw_udp_cursor = false;
+        let mut sent_inputs = false;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut udp_buf = [0u8; 1024];
+        while Instant::now() < deadline
+            && !(saw_welcome
+                && saw_stream_config_hevc
+                && saw_hevc_video
+                && saw_pong
+                && saw_udp_cursor)
+        {
+            if !saw_udp_cursor {
+                if let Ok((n, _)) = rx_udp.recv_from(&mut udp_buf) {
+                    let v: serde_json::Value = serde_json::from_slice(&udp_buf[..n]).unwrap();
+                    assert_eq!(v["type"], "cursor");
+                    assert!(v["s"].as_u64().unwrap_or(0) >= 1);
+                    saw_udp_cursor = true;
+                    write_control_frame(&mut s, br#"{"type":"cursorAck"}"#).unwrap();
+                }
+            }
+            if let Ok(Some(frame)) = read_receiver_frame(&mut s, Duration::from_secs(2)) {
+                if is_control_frame_pv3(&frame) {
+                    let v: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+                    match v["type"].as_str().unwrap_or("") {
+                        "welcome" => {
+                            assert_eq!(v["pv"], 3);
+                            assert_eq!(v["min"], 1);
+                            saw_welcome = true;
+                        }
+                        "streamConfig" => {
+                            assert!(!saw_hevc_video, "streamConfig MUST arrive before video");
+                            assert_eq!(v["codec"], "hevc");
+                            assert_eq!(v["width"], 5120);
+                            assert_eq!(v["height"], 2880);
+                            saw_stream_config_hevc = true;
+                        }
+                        "pong" => {
+                            assert_eq!(v["t"].as_f64().unwrap(), 123456.0);
+                            assert!(v["mt"].as_u64().unwrap() > 0);
+                            saw_pong = true;
+                        }
+                        _ => {}
+                    }
+                } else {
+                    assert!(
+                        saw_welcome && saw_stream_config_hevc,
+                        "video frame arrived before welcome + streamConfig"
+                    );
+                    assert!(frame.starts_with(b"{\"cap\":"));
+                    assert!(frame.windows(5).any(|w| w == [0, 0, 0, 1, 0x40]));
+                    saw_hevc_video = true;
+                    if !sent_inputs {
+                        sent_inputs = true;
+                        write_control_frame(&mut s, br#"{"type":"ping","t":123456}"#).unwrap();
+                        write_control_frame(
+                            &mut s,
+                            br#"{"type":"touch","phase":"began","x":0.5,"y":0.25}"#,
+                        )
+                        .unwrap();
+                        write_control_frame(
+                            &mut s,
+                            br#"{"type":"scroll","dx":0.0,"dy":24.0}"#,
+                        )
+                        .unwrap();
+                        write_control_frame(
+                            &mut s,
+                            br#"{"type":"pencil","phase":"down","x":0.4,"y":0.6,"pressure":0.75,"azimuth":0.5,"altitude":1.1,"rotation":0.0}"#,
+                        )
+                        .unwrap();
+                        write_control_frame(
+                            &mut s,
+                            br#"{"type":"proximity","entering":true,"x":0.4,"y":0.6}"#,
+                        )
+                        .unwrap();
+                        write_control_frame(&mut s, br#"{"type":"kf"}"#).unwrap();
+                        write_control_frame(&mut s, br#"{"type":"stats","rtt":12.5}"#).unwrap();
+                    }
+                }
+            }
+        }
+        assert!(saw_welcome, "missing welcome");
+        assert!(saw_stream_config_hevc, "missing streamConfig(hevc)");
+        assert!(saw_hevc_video, "missing HEVC video frame");
+        assert!(saw_pong, "missing pong reply");
+        assert!(saw_udp_cursor, "missing UDP cursor datagram");
+
+        thread::sleep(Duration::from_millis(120));
+        write_control_frame(&mut s, br#"{"type":"closing"}"#).unwrap();
+    });
+
+    let connect_body = format!(r#"{{"target":"127.0.0.1:{rx_port}"}}"#);
+    let connect_resp = http_req(format!(
+        "POST /api/admin/opendisplay/connect HTTP/1.1\r\nHost: {admin_addr}\r\nOrigin: http://{admin_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{connect_body}",
+        connect_body.len()
+    ));
+    assert!(
+        connect_resp.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK from /api/admin/opendisplay/connect, got:\n{connect_resp}"
+    );
+
+    rx_thread.join().expect("OpenDisplay receiver thread failed");
+
+    let inputs = backend.recorded_inputs.lock().unwrap().clone();
+    assert!(
+        inputs
+            .iter()
+            .any(|e| matches!(e, InputEvent::Stylus { phase: StylusPhase::Down, pressure, .. } if (*pressure - 0.75).abs() < 0.01)),
+        "expected Stylus Down event with pressure 0.75, got: {inputs:?}"
+    );
+    assert!(
+        inputs
+            .iter()
+            .any(|e| matches!(e, InputEvent::StylusProximity { entering: true, .. })),
+        "expected StylusProximity event, got: {inputs:?}"
+    );
+    assert!(
+        inputs.iter().any(|e| matches!(e, InputEvent::Scroll { dy, .. } if (*dy - 24.0).abs() < 0.01)),
+        "expected Scroll event, got: {inputs:?}"
+    );
+    assert!(backend.keyframe_requests.load(Ordering::Acquire) >= 2);
+
+    // ==================== Scenario B: HEVC Encoder Failure -> H.264 Fallback + Self-Check & /metrics ====================
+    backend.fail_hevc_start_capture.store(true, Ordering::Release);
+    let rx2_tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let rx2_port = rx2_tcp.local_addr().unwrap().port();
+    let rx2_thread = thread::spawn(move || {
+        let (mut s, _) = rx2_tcp.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let hello = serde_json::json!({
+            "type": "hello",
+            "pixelsWide": 2048,
+            "pixelsHigh": 1536,
+            "scale": 2,
+            "pv": 3,
+            "videoCaps": [
+                { "codec": "hevc", "maxWidth": 5120, "maxHeight": 2880, "maxFrameRate": 60 },
+                { "codec": "h264", "maxWidth": 4096, "maxHeight": 2304, "maxFrameRate": 60 }
+            ]
+        });
+        write_control_frame(&mut s, hello.to_string().as_bytes()).unwrap();
+        let mut saw_h264_fallback = false;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline && !saw_h264_fallback {
+            if let Ok(Some(frame)) = read_receiver_frame(&mut s, Duration::from_secs(2)) {
+                if is_control_frame_pv3(&frame) {
+                    let v: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+                    if v["type"] == "streamConfig" {
+                        assert_eq!(
+                            v["codec"], "h264",
+                            "expected automatic fallback to h264 when hardware HEVC fails"
+                        );
+                        saw_h264_fallback = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_h264_fallback, "missing H.264 fallback streamConfig");
+        write_control_frame(&mut s, br#"{"type":"closing"}"#).unwrap();
+    });
+
+    let connect2_body = format!(r#"{{"target":"127.0.0.1:{rx2_port}"}}"#);
+    let connect2_resp = http_req(format!(
+        "POST /api/admin/opendisplay/connect HTTP/1.1\r\nHost: {admin_addr}\r\nOrigin: http://{admin_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{connect2_body}",
+        connect2_body.len()
+    ));
+    assert!(connect2_resp.starts_with("HTTP/1.1 200 OK"));
+    rx2_thread.join().expect("OpenDisplay fallback receiver thread failed");
+
+    let metrics_resp = http_req(format!(
+        "GET /metrics HTTP/1.1\r\nHost: {admin_addr}\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(metrics_resp.contains("idis_opendisplay_enabled 1\n"), "metrics:\n{metrics_resp}");
+    assert!(metrics_resp.contains("idis_opendisplay_frames_sent_total{codec=\"hevc\"} "));
+    assert!(metrics_resp.contains("idis_opendisplay_hevc_fallbacks_total "));
+    assert!(metrics_resp.contains("idis_opendisplay_pencil_events_total "));
+    assert!(metrics_resp.contains("idis_opendisplay_udp_cursor_packets_total{state=\"probing\"} "));
+
+    let diag_body = r#"{"symptom":"auto"}"#;
+    let diag_resp = http_req(format!(
+        "POST /api/admin/diagnostics/analyze HTTP/1.1\r\nHost: {admin_addr}\r\nOrigin: http://{admin_addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{diag_body}",
+        diag_body.len()
+    ));
+    let diag_json: serde_json::Value =
+        serde_json::from_str(diag_resp.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    let od_node = diag_json["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == "opendisplay_transport")
+        .expect("opendisplay_transport node missing in diagnostics report");
+    let od_ev = od_node["evidence"].as_array().unwrap();
+    assert!(
+        od_ev
+            .iter()
+            .any(|e| e["summary"].as_str().unwrap_or("").contains("HEVC")),
+        "expected HEVC fallback evidence on opendisplay_transport, got: {od_node}"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
 }

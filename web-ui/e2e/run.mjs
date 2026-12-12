@@ -520,6 +520,13 @@ async function main() {
       );
       const usbBadgeText = await page.locator('#metricsUsbStatusBadge').innerText();
       assert.ok(usbBadgeText.includes('USB：在线'), `USB status badge mismatch: ${usbBadgeText}`);
+      const odPanelText = await page.locator('#metricsOpenDisplayPanel').innerText();
+      assert.ok(
+        odPanelText.includes('活跃 1') && /120\s*\/\s*1,?280\s*\/\s*12\s*\/\s*0/.test(odPanelText) && odPanelText.includes('42'),
+        `metrics OpenDisplay panel must render active sessions, HEVC/H264 frames, UDP cursor & Pencil counts, got:\n${odPanelText}`
+      );
+      const odBadgeText = await page.locator('#metricsOpenDisplayStatusBadge').innerText();
+      assert.ok(odBadgeText.includes('OpenDisplay：活跃 1'), `OpenDisplay status badge mismatch: ${odBadgeText}`);
       // Wait briefly and refresh metrics to verify real-time delta FPS calculation
       await page.waitForTimeout(300);
       await page.locator('#btnRefreshMetrics').click();

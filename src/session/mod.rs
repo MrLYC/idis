@@ -474,6 +474,7 @@ pub struct SessionRegistry {
     web_lock_disconnecting: Arc<AtomicBool>,
     web_mode_lock: Mutex<()>,
     last_global_activity: Arc<Mutex<Instant>>,
+    external_active_sessions: AtomicUsize,
     /// Wall-clock timestamps (`SystemTime`) for Wi-Fi / Web port idle auto-close so host sleep
     /// (which freezes macOS monotonic `Instant`) still counts toward port idle expiration.
     last_wifi_activity: Arc<Mutex<std::time::SystemTime>>,
@@ -1226,6 +1227,7 @@ impl SessionRegistry {
             web_lock_disconnecting: Arc::new(AtomicBool::new(false)),
             web_mode_lock: Mutex::new(()),
             last_global_activity: Arc::new(Mutex::new(Instant::now())),
+            external_active_sessions: AtomicUsize::new(0),
             last_wifi_activity: Arc::new(Mutex::new(std::time::SystemTime::now())),
             last_web_activity: Arc::new(Mutex::new(std::time::SystemTime::now())),
             activity_signal: Arc::new((Mutex::new(0), Condvar::new())),

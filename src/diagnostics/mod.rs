@@ -423,6 +423,92 @@ pub fn analyze_at_with_client_events(
             },
         );
     }
+    if rt.opendisplay_enabled
+        && rt.opendisplay_active_sessions == 0
+        && rt.opendisplay_dial_failures > 0
+    {
+        let sev = if symptom == DiagnosticSymptom::CannotConnect
+            || rt.opendisplay_dial_failures >= 3
+        {
+            Severity::Warn
+        } else {
+            Severity::Info
+        };
+        push_evidence(
+            &mut evidence_map,
+            "opendisplay_transport",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: sev,
+                event_id: None,
+                summary: format!(
+                    "OpenDisplay 主动拨号累计失败 {} 次（当前 0 活跃会话）",
+                    rt.opendisplay_dial_failures
+                ),
+                detail: "未能建立到接收端 TCP 9000 的连接（目标拒连、超时或网络不可达）。".into(),
+                remediation: "请确认接收端已打开 OpenDisplay App 并处于前台、放行 TCP 9000 端口，或核对手动输入的 IP:Port。".into(),
+                source_hint: "src/transport/opendisplay.rs".into(),
+                count: rt.opendisplay_dial_failures as usize,
+            },
+        );
+    }
+    if rt.opendisplay_enabled && rt.opendisplay_silence_timeouts > 0 {
+        push_evidence(
+            &mut evidence_map,
+            "opendisplay_transport",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Warn,
+                event_id: None,
+                summary: format!(
+                    "OpenDisplay 接收端累计发生 {} 次心跳静默超时断连",
+                    rt.opendisplay_silence_timeouts
+                ),
+                detail: "超过 5 秒未收到接收端任何字节或 ping，已按协议规范主动断开。".into(),
+                remediation: "检查 Wi-Fi 信号波动、接收端是否息屏切后台，或优先使用 USB 有线连接（usbmuxd:9000）。".into(),
+                source_hint: "src/transport/opendisplay.rs".into(),
+                count: rt.opendisplay_silence_timeouts as usize,
+            },
+        );
+    }
+    if rt.opendisplay_enabled && rt.opendisplay_hevc_fallbacks > 0 {
+        push_evidence(
+            &mut evidence_map,
+            "opendisplay_transport",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Info,
+                event_id: None,
+                summary: format!(
+                    "OpenDisplay 硬件 HEVC 编码曾触发 {} 次自动回退 H.264",
+                    rt.opendisplay_hevc_fallbacks
+                ),
+                detail: "当前主机不支持硬件 HEVC 编码或目标分辨率超出硬件编码器限制，已自动降级为 H.264。".into(),
+                remediation: "如无需 5K HEVC，可在 OpenDisplay 设置中固定使用 H.264 以避免启动回退开销。".into(),
+                source_hint: "src/transport/opendisplay.rs".into(),
+                count: rt.opendisplay_hevc_fallbacks as usize,
+            },
+        );
+    }
+    if rt.opendisplay_enabled && rt.opendisplay_udp_cursor_fallbacks > 0 {
+        push_evidence(
+            &mut evidence_map,
+            "opendisplay_transport",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Info,
+                event_id: None,
+                summary: format!(
+                    "OpenDisplay UDP 光标旁路（9001）累计回退 TCP {} 次",
+                    rt.opendisplay_udp_cursor_fallbacks
+                ),
+                detail: "向接收端 cursorPort 发送探测包后未收到 cursorAck，已自动切回 TCP 传输光标位置。".into(),
+                remediation: "如需高帧率无队头阻塞光标，请确认接收端防火墙放行 UDP 9001 端口。".into(),
+                source_hint: "src/transport/opendisplay.rs".into(),
+                count: rt.opendisplay_udp_cursor_fallbacks as usize,
+            },
+        );
+    }
     if !rt.low_power && rt.view_token_enabled && rt.max_web_viewers > 0 && !rt.viewer_listener_active {
         push_evidence(
             &mut evidence_map,

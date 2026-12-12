@@ -78,6 +78,7 @@ impl DiagnosticSymptom {
                 "auth_lock",
                 "web_stream",
                 "browser_player",
+                "opendisplay_transport",
             ],
             Self::LagStutter => &[
                 "wifi_transport",
@@ -87,6 +88,7 @@ impl DiagnosticSymptom {
                 "web_stream",
                 "browser_player",
                 "config_lifecycle",
+                "opendisplay_transport",
             ],
             Self::CannotConnect => &[
                 "auth_lock",
@@ -95,6 +97,7 @@ impl DiagnosticSymptom {
                 "web_stream",
                 "browser_player",
                 "config_lifecycle",
+                "opendisplay_transport",
             ],
             Self::InputFailed => &[
                 "permissions",
@@ -102,6 +105,7 @@ impl DiagnosticSymptom {
                 "virtual_display",
                 "auth_lock",
                 "browser_player",
+                "opendisplay_transport",
             ],
             Self::WindowOrVd => &[
                 "window_share",
@@ -265,6 +269,19 @@ pub const GRAPH_NODES: &[NodeSpec] = &[
         ],
         default_hint: "如浏览器解码或画中画异常，尝试刷新页面、更换 Chrome/Safari 或点击「重连画面」。",
     },
+    NodeSpec {
+        id: "opendisplay_transport",
+        label: "OpenDisplay 接收端通道 (pv 3)",
+        short_label: "OpenDisplay",
+        layer: 2,
+        topo_rank: 13,
+        source_files: &[
+            "src/protocol/opendisplay.rs",
+            "src/transport/opendisplay.rs",
+            "src/transport/usbmux.rs",
+        ],
+        default_hint: "核对接收端是否开启 OpenDisplay（TCP 9000 / 可选 UDP 9001），局域网 mDNS 或 USB 连接是否畅通。",
+    },
 ];
 
 pub const GRAPH_EDGES: &[EdgeSpec] = &[
@@ -295,6 +312,14 @@ pub const GRAPH_EDGES: &[EdgeSpec] = &[
     EdgeSpec { from: "web_stream", to: "browser_player", reason: "网页视频流中断或异常关闭会导致浏览器播放器报错" },
     EdgeSpec { from: "p2p_relay", to: "browser_player", reason: "P2P 接力卡顿或握手异常会触发播放器切换重连" },
     EdgeSpec { from: "capture_macos", to: "browser_player", reason: "上游编码参数异常或缺失关键帧会引发浏览器 MSE 解码报错" },
+    EdgeSpec { from: "config_lifecycle", to: "opendisplay_transport", reason: "OpenDisplay 编解码或开关配置变更会影响拨号与推流策略" },
+    EdgeSpec { from: "auth_lock", to: "opendisplay_transport", reason: "主机锁屏断开策略会暂停或终止 OpenDisplay 会话" },
+    EdgeSpec { from: "virtual_display", to: "opendisplay_transport", reason: "虚拟屏创建或重建异常会影响 OpenDisplay 画面输出" },
+    EdgeSpec { from: "capture_macos", to: "opendisplay_transport", reason: "macOS 采集或 HEVC/H.264 编码异常会导致 OpenDisplay 降级或断流" },
+    EdgeSpec { from: "capture_ffmpeg", to: "opendisplay_transport", reason: "FFmpeg 采集异常退出会中断 OpenDisplay 推流" },
+    EdgeSpec { from: "usb_transport", to: "opendisplay_transport", reason: "usbmuxd 异常会阻断 OpenDisplay USB 9000 隧道连接" },
+    EdgeSpec { from: "opendisplay_transport", to: "virtual_display", reason: "OpenDisplay 旋转重协商或断连会触发虚拟屏重建与释放" },
+    EdgeSpec { from: "opendisplay_transport", to: "input_gestures", reason: "OpenDisplay 触控或 Apple Pencil 事件经此通道注入主机" },
 ];
 
 /// Per-session live streaming & display geometry telemetry fed into the tuning advisor.
@@ -353,6 +378,13 @@ pub struct RuntimeDiagnosticInput {
     pub usb_connect_io_errors: u64,
     pub usb_disconnect_errors: u64,
     pub active_usb_sessions: usize,
+    pub opendisplay_enabled: bool,
+    pub opendisplay_active_sessions: usize,
+    pub opendisplay_discovered_devices: usize,
+    pub opendisplay_dial_failures: u64,
+    pub opendisplay_silence_timeouts: u64,
+    pub opendisplay_hevc_fallbacks: u64,
+    pub opendisplay_udp_cursor_fallbacks: u64,
     pub pending_approvals_count: usize,
     pub active_ipad_sessions: usize,
     pub max_abr_tier: u32,

@@ -1280,6 +1280,32 @@ impl CaptureHandle for WindowsCaptureHandle {
                     }
                 }
             }
+            InputEvent::Stylus { phase, x, y, .. } => {
+                let flags = match phase {
+                    crate::protocol::messages::StylusPhase::Down => abs | MOUSEEVENTF_LEFTDOWN,
+                    crate::protocol::messages::StylusPhase::Up => abs | MOUSEEVENTF_LEFTUP,
+                    crate::protocol::messages::StylusPhase::Move
+                    | crate::protocol::messages::StylusPhase::Hover => abs,
+                };
+                let _ = tx.send(WinInputCmd::MouseAt {
+                    src_rect,
+                    vp,
+                    x,
+                    y,
+                    flags,
+                    also_right_up: false,
+                });
+            }
+            InputEvent::StylusProximity { x, y, .. } => {
+                let _ = tx.send(WinInputCmd::MouseAt {
+                    src_rect,
+                    vp,
+                    x,
+                    y,
+                    flags: abs,
+                    also_right_up: false,
+                });
+            }
         }
         Ok(())
     }
@@ -1479,6 +1505,7 @@ impl DisplayBackend for WindowsBackend {
             secure_desktop_capture: svc,
             can_send_sas: svc,
             sidecar_touch: false,
+            hardware_hevc: false,
         }
     }
 

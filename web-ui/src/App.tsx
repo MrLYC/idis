@@ -6,6 +6,7 @@ import { BannersAndPending } from './cards/BannersAndPending';
 import { CliYamlLogsCards } from './cards/CliYamlLogsCards';
 import { DiagnosticsCard } from './cards/DiagnosticsCard';
 import { EdgeGesturesCard } from './cards/EdgeGesturesCard';
+import { HotkeysCard } from './cards/HotkeysCard';
 import { GlobalConfigCard } from './cards/GlobalConfigCard';
 import { IpadScreenCard } from './cards/IpadScreenCard';
 import { LoginCard } from './cards/LoginCard';
@@ -259,6 +260,13 @@ function AdminAppInner() {
     });
   };
 
+  const openHotkeysManager = () => {
+    selectTab('display');
+    requestAnimationFrame(() => {
+      document.getElementById('hotkeysCard')?.scrollIntoView({ behavior: 'smooth' });
+    });
+  };
+
   const quickLogout = async () => {
     await apiPost('/api/admin/logout', {});
     handleLoggedOut();
@@ -461,7 +469,7 @@ function AdminAppInner() {
             {/* Tab 1: Connections & Overview */}
             <div role="tabpanel" id="panel-overview" hidden={activeTab !== 'overview'}>
               <PortsAndQrCard state={state} onRefresh={refreshAdmin} />
-              <ActiveConnectionsCard state={state} onRefresh={refreshAdmin} />
+              <ActiveConnectionsCard state={state} onRefresh={refreshAdmin} onOpenHotkeys={openHotkeysManager} />
             </div>
 
             {/* Tab 2: Screens & Sharing (Window Share + Virtual Displays + Auto Screenshot) */}
@@ -483,6 +491,7 @@ function AdminAppInner() {
               <IpadScreenCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
               <WebScreenCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
               <EdgeGesturesCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
+              <HotkeysCard state={state} syncGen={syncGen} onRefresh={refreshAdmin} />
             </div>
 
             {/* Tab 4: System Status (Host Overview & Lifecycle + Live Metrics + Self-Check + Live Logs) */}

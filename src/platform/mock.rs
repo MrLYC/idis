@@ -28,6 +28,9 @@ pub const SYNTHETIC_H264_P_FRAME: &[u8] = &[
 
 pub type ReconfigureRecord = (u32, u32, u32, u32, u32, u32);
 pub type DisplayBoundsMap = Arc<Mutex<HashMap<u32, (i32, i32, u32, u32)>>>;
+pub type HostAnnotationCallbackSlot = Arc<Mutex<Option<Arc<dyn Fn(u32, i32, f32, f32) + Send + Sync>>>>;
+pub type GlobalHotkeyCallbackSlot = Arc<Mutex<Option<Arc<dyn Fn(usize, u32) + Send + Sync>>>>;
+pub type GlobalHotkeysLog = Arc<Mutex<Vec<Vec<(usize, u32, u8)>>>>;
 pub type AdditionalDisplayRecord = (u32, String, i32, i32, u32, u32);
 pub type AdditionalDisplayList = Arc<Mutex<Vec<AdditionalDisplayRecord>>>;
 pub type VirtualDisplayCreationRecord = (String, u32, u32, u32);
@@ -84,6 +87,11 @@ pub struct MockBackend {
     pub screenshot_version: Arc<AtomicU64>,
     pub recorded_virtual_display_creations: VirtualDisplayCreationList,
     pub power_status_state: Arc<Mutex<HostPowerStatus>>,
+    pub supports_native_annotation_overlay: Arc<AtomicBool>,
+    pub recorded_annotation_updates: Arc<Mutex<Vec<(u32, String)>>>,
+    pub host_annotation_cb: HostAnnotationCallbackSlot,
+    pub recorded_global_hotkeys: GlobalHotkeysLog,
+    pub global_hotkey_cb: GlobalHotkeyCallbackSlot,
 }
 
 impl Default for MockBackend {
@@ -146,11 +154,31 @@ impl Default for MockBackend {
                 is_charging: true,
                 battery_percent: Some(85),
             })),
+            supports_native_annotation_overlay: Arc::new(AtomicBool::new(true)),
+            recorded_annotation_updates: Arc::new(Mutex::new(Vec::new())),
+            host_annotation_cb: Arc::new(Mutex::new(None)),
+            recorded_global_hotkeys: Arc::new(Mutex::new(Vec::new())),
+            global_hotkey_cb: Arc::new(Mutex::new(None)),
         }
     }
 }
 
 impl MockBackend {
+    /// Simulate a native macOS Host local mouse/Esc annotation event in tests.
+    pub fn emit_host_annotation_event(&self, display_id: u32, kind: i32, x: f32, y: f32) {
+        let cb = self.host_annotation_cb.lock().unwrap().clone();
+        if let Some(f) = cb {
+            f(display_id, kind, x, y);
+        }
+    }
+
+    /// Simulate a macOS Carbon global hotkey press in tests by registered slot index.
+    pub fn emit_global_hotkey(&self, slot_index: usize, cursor_display_id: u32) {
+        let cb = self.global_hotkey_cb.lock().unwrap().clone();
+        if let Some(f) = cb {
+            f(slot_index, cursor_display_id);
+        }
+    }
     /// Return all currently live mock virtual display IDs (`id >= 100`) for ghost-display oracle checks.
     pub fn live_virtual_display_ids(&self) -> std::collections::BTreeSet<u32> {
         self.mock_display_bounds
@@ -751,5 +779,52 @@ impl DisplayBackend for MockBackend {
 
     fn power_status(&self) -> HostPowerStatus {
         *self.power_status_state.lock().unwrap()
+    }
+
+    fn supports_native_annotation_overlay(&self) -> bool {
+        self.supports_native_annotation_overlay
+            .load(Ordering::Acquire)
+    }
+
+    fn update_screen_annotations(&self, display_id: u32, payload_json: &str) {
+        self.recorded_annotation_updates
+            .lock()
+            .unwrap()
+            .push((display_id, payload_json.to_string()));
+    }
+
+    fn clear_all_screen_annotations(&self) {
+        self.recorded_annotation_updates
+            .lock()
+            .unwrap()
+            .push((0, r#"{"clear_all":true}"#.to_string()));
+    }
+
+    fn install_host_annotation_callback(
+        &self,
+        cb: std::sync::Arc<dyn Fn(u32, i32, f32, f32) + Send + Sync>,
+    ) -> bool {
+        *self.host_annotation_cb.lock().unwrap() = Some(cb);
+        true
+    }
+
+    fn supports_global_hotkeys(&self) -> bool {
+        self.supports_native_annotation_overlay
+            .load(Ordering::Acquire)
+    }
+
+    fn install_global_hotkey_callback(
+        &self,
+        cb: std::sync::Arc<dyn Fn(usize, u32) + Send + Sync>,
+    ) -> bool {
+        *self.global_hotkey_cb.lock().unwrap() = Some(cb);
+        true
+    }
+
+    fn set_global_hotkeys(&self, bindings: &[(usize, u32, u8)]) {
+        self.recorded_global_hotkeys
+            .lock()
+            .unwrap()
+            .push(bindings.to_vec());
     }
 }

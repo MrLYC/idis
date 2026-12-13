@@ -166,6 +166,16 @@ extern "C" {
         out_percent: *mut i32,
     ) -> i32;
     fn id_macos_power_source_watch_start(cb: extern "C" fn()) -> i32;
+    fn id_macos_annotation_set_host_cb(cb: extern "C" fn(u32, i32, f32, f32)) -> i32;
+    fn id_macos_annotation_update(display_id: u32, json_utf8: *const c_char);
+    fn id_macos_annotation_clear_all();
+    fn id_macos_global_hotkey_set_cb(cb: extern "C" fn(i32, u32)) -> i32;
+    fn id_macos_global_hotkey_set_bindings(
+        slots: *const i32,
+        vks: *const i32,
+        mods: *const u8,
+        count: i32,
+    );
     fn id_macos_process_resources(out_rss_bytes: *mut u64, out_threads: *mut u64) -> i32;
     fn id_macos_resolve_iface_ip(
         iface_name: *const c_char,
@@ -1138,6 +1148,100 @@ impl DisplayBackend for MacOsBackend {
             *g = Some(cb);
         }
         unsafe { id_macos_power_source_watch_start(power_source_trampoline) != 0 }
+    }
+
+    fn supports_native_annotation_overlay(&self) -> bool {
+        true
+    }
+
+    fn update_screen_annotations(&self, display_id: u32, payload_json: &str) {
+        if display_id == 0 {
+            return;
+        }
+        if let Ok(c_json) = CString::new(payload_json) {
+            unsafe { id_macos_annotation_update(display_id, c_json.as_ptr()) };
+        }
+    }
+
+    fn clear_all_screen_annotations(&self) {
+        unsafe { id_macos_annotation_clear_all() };
+    }
+
+    fn install_host_annotation_callback(
+        &self,
+        cb: std::sync::Arc<dyn Fn(u32, i32, f32, f32) + Send + Sync>,
+    ) -> bool {
+        use std::sync::{Arc, Mutex, OnceLock};
+        type HostAnnotFn = Arc<dyn Fn(u32, i32, f32, f32) + Send + Sync>;
+        static ANNOT_CB: OnceLock<Mutex<Option<HostAnnotFn>>> = OnceLock::new();
+        extern "C" fn host_annot_trampoline(display_id: u32, kind: i32, x: f32, y: f32) {
+            if let Some(lock) = ANNOT_CB.get() {
+                let handler = lock.lock().ok().and_then(|g| g.clone());
+                if let Some(f) = handler {
+                    f(display_id, kind, x, y);
+                }
+            }
+        }
+        let slot = ANNOT_CB.get_or_init(|| Mutex::new(None));
+        if let Ok(mut g) = slot.lock() {
+            *g = Some(cb);
+        }
+        unsafe { id_macos_annotation_set_host_cb(host_annot_trampoline) != 0 }
+    }
+
+    fn supports_global_hotkeys(&self) -> bool {
+        true
+    }
+
+    fn install_global_hotkey_callback(
+        &self,
+        cb: std::sync::Arc<dyn Fn(usize, u32) + Send + Sync>,
+    ) -> bool {
+        use std::sync::{Arc, Mutex, OnceLock};
+        type GlobalHkFn = Arc<dyn Fn(usize, u32) + Send + Sync>;
+        static GLOBAL_HK_CB: OnceLock<Mutex<Option<GlobalHkFn>>> = OnceLock::new();
+        extern "C" fn global_hk_trampoline(slot_id: i32, cursor_display_id: u32) {
+            if slot_id < 0 {
+                return;
+            }
+            if let Some(lock) = GLOBAL_HK_CB.get() {
+                let handler = lock.lock().ok().and_then(|g| g.clone());
+                if let Some(f) = handler {
+                    f(slot_id as usize, cursor_display_id);
+                }
+            }
+        }
+        let slot = GLOBAL_HK_CB.get_or_init(|| Mutex::new(None));
+        if let Ok(mut g) = slot.lock() {
+            *g = Some(cb);
+        }
+        unsafe { id_macos_global_hotkey_set_cb(global_hk_trampoline) != 0 }
+    }
+
+    fn set_global_hotkeys(&self, bindings: &[(usize, u32, u8)]) {
+        let mut slots: Vec<i32> = Vec::with_capacity(bindings.len());
+        let mut vks: Vec<i32> = Vec::with_capacity(bindings.len());
+        let mut mods: Vec<u8> = Vec::with_capacity(bindings.len());
+        for &(slot, vk, m) in bindings.iter().take(crate::user_config::MAX_GLOBAL_HOTKEYS) {
+            slots.push(slot as i32);
+            vks.push(vk as i32);
+            mods.push(m);
+        }
+        let n = slots.len() as i32;
+        if n == 0 {
+            unsafe {
+                id_macos_global_hotkey_set_bindings(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                );
+            }
+        } else {
+            unsafe {
+                id_macos_global_hotkey_set_bindings(slots.as_ptr(), vks.as_ptr(), mods.as_ptr(), n);
+            }
+        }
     }
 
     fn start_capture(

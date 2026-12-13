@@ -1273,6 +1273,17 @@ impl SessionRegistry {
             } else {
                 false
             };
+            let mut used_colors: Vec<&str> = subs
+                .iter()
+                .filter(|s| !s.is_admin_pip)
+                .map(|s| s.annotation_color.as_str())
+                .collect();
+            for s in map.values().filter(|s| s.authorized) {
+                used_colors.push(s.annotation_color.as_str());
+            }
+            let annotation_color =
+                crate::session::annotation::pick_unique_viewer_color(&used_colors, sub_id)
+                    .to_string();
             let fp_for_auto_ctrl = fingerprint.clone();
             subs.push(WebSubscriberEntry {
                 id: sub_id,
@@ -1280,6 +1291,7 @@ impl SessionRegistry {
                 session_tag,
                 fingerprint,
                 label,
+                annotation_color,
                 is_admin,
                 is_preview_only,
                 is_admin_pip: effective_admin_pip,

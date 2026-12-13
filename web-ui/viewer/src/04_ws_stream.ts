@@ -301,6 +301,10 @@ function startStream() {
           setClientCursorMode(!!meta.enabled);
           return;
         }
+        if (meta.type === 'annotation_state') {
+          handleAnnotationState(meta);
+          return;
+        }
         if (meta.type === 'screens_list') {
           handleViewerScreensList(meta);
           return;

@@ -11,6 +11,7 @@
 #import <IOKit/ps/IOPowerSources.h>
 #import <IOKit/ps/IOPSKeys.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <Carbon/Carbon.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
 #include <errno.h>

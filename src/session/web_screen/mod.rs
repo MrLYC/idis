@@ -2,12 +2,19 @@ mod capture;
 mod control;
 
 use crate::config::WebScreenMode;
-use crate::session::window_routing::resolve_screen_target_from_parts;
+pub(in crate::session) use crate::session::window_routing::resolve_screen_target_from_parts;
 use crate::session::{SessionRegistry, SessionSnapshot, WebScreenSnapshot, WebViewerSnapshot};
 use anyhow::{anyhow, Result};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tracing::info;
+
+struct HotkeyIpadTarget {
+    key: String,
+    session_id: u64,
+    handle: Option<crate::session::flow_control::SharedCaptureHandle>,
+    size: (u32, u32),
+}
 
 /// Canonical typed representation of a target screen identifier (`main`, `independent`,
 /// `vd:<id>`, `display:<id>`, `window:<wid>`, `ipad:<key>`).
@@ -692,6 +699,8 @@ impl SessionRegistry {
                                 .and_then(|c| c.abr_status.lock().ok().map(|g| *g)),
                             target_screen: s.target_screen.clone(),
                             screen_label: String::new(),
+                            annotation_color: s.annotation_color.clone(),
+                            annotation_draw_mode: s.annotation_draw_mode.load(Ordering::Acquire),
                         },
                         display_id,
                         handle_bounds,
@@ -987,6 +996,7 @@ impl SessionRegistry {
                         s.peer.clone(),
                         s.fingerprint.clone(),
                         s.label.clone(),
+                        s.annotation_color.clone(),
                         s.connected_at.elapsed().as_secs(),
                         s.connected_at_unix,
                         s.target_screen.clone(),
@@ -1003,6 +1013,7 @@ impl SessionRegistry {
                     peer,
                     fingerprint,
                     label,
+                    annotation_color,
                     connected_secs,
                     connected_at_unix,
                     target_screen,
@@ -1016,6 +1027,7 @@ impl SessionRegistry {
                         peer,
                         fingerprint,
                         label,
+                        annotation_color,
                         connected_secs,
                         connected_at_unix,
                         target_screen,
@@ -1029,4 +1041,1392 @@ impl SessionRegistry {
             .collect()
     }
 
+    // ==================== Bidirectional Multi-Viewer Screen Annotations ====================
+
+    pub fn is_annotations_allowed(&self) -> bool {
+        self.allow_annotations.load(Ordering::Acquire)
+    }
+
+    fn wake_web_annotation_subscribers(&self) {
+        let wakers: Vec<_> = self
+            .web_subscribers
+            .lock()
+            .ok()
+            .map(|subs| {
+                subs.iter()
+                    .filter(|s| !s.is_preview_only)
+                    .map(|s| s.tx.waker())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for w in wakers {
+            w.wake();
+        }
+    }
+
+    pub fn set_allow_annotations(&self, enabled: bool) {
+        let prev = self.allow_annotations.swap(enabled, Ordering::AcqRel);
+        if prev != enabled {
+            info!("Runtime setting updated: allow_annotations={enabled}");
+            self.persist_config_patch(|c| c.allow_annotations = enabled);
+            let mut restore_screens: Vec<String> = Vec::new();
+            let ver = {
+                let mut store = self.annotations.lock().unwrap();
+                if !enabled {
+                    store.host_draw = None;
+                } else {
+                    let (summaries, _) =
+                        store.screen_summaries(crate::session::annotation::now_unix_ms());
+                    restore_screens = summaries.into_iter().map(|s| s.screen_id).collect();
+                }
+                store.touch()
+            };
+            if !enabled {
+                if let Ok(map) = self.sessions.lock() {
+                    for s in map.values() {
+                        s.annotation_draw_mode.store(false, Ordering::Release);
+                    }
+                }
+                self.backend.clear_all_screen_annotations();
+            } else {
+                for sid in &restore_screens {
+                    self.push_native_overlay_for_screen(sid, None);
+                }
+            }
+            self.annotation_version.store(ver, Ordering::Release);
+            self.wake_web_annotation_subscribers();
+            self.notify_lifecycle_wakeup();
+        }
+    }
+
+    pub fn global_hotkeys(&self) -> Vec<crate::user_config::GlobalHotkeyEntry> {
+        self.global_hotkeys.lock().unwrap().clone()
+    }
+
+    pub fn supports_global_hotkeys(&self) -> bool {
+        self.backend.supports_global_hotkeys()
+    }
+
+    pub fn last_hotkey_snapshot(&self) -> Option<crate::session::annotation::LastHotkeySnapshot> {
+        self.last_hotkey.lock().unwrap().clone()
+    }
+
+    pub fn set_global_hotkeys(
+        &self,
+        mut entries: Vec<crate::user_config::GlobalHotkeyEntry>,
+    ) -> Result<Vec<crate::user_config::GlobalHotkeyEntry>> {
+        crate::user_config::validate_global_hotkeys(&mut entries)?;
+        let changed = {
+            let mut g = self.global_hotkeys.lock().unwrap();
+            if *g == entries {
+                false
+            } else {
+                *g = entries.clone();
+                true
+            }
+        };
+        if changed {
+            info!(
+                "Global hotkeys updated: {} entries ({} enabled)",
+                entries.len(),
+                entries.iter().filter(|e| e.enabled).count()
+            );
+            let persist_entries = entries.clone();
+            self.persist_config_patch(|c| c.global_hotkeys = persist_entries.clone());
+            if self.backend.supports_global_hotkeys() {
+                let bindings = crate::user_config::resolve_global_hotkey_bindings(&entries);
+                self.backend.set_global_hotkeys(&bindings);
+            }
+            self.notify_lifecycle_wakeup();
+        }
+        Ok(entries)
+    }
+
+    pub fn has_global_hotkeys_configured(&self) -> bool {
+        self.backend.supports_global_hotkeys()
+            && self
+                .global_hotkeys
+                .lock()
+                .map(|g| g.iter().any(|e| e.resolved_binding().is_some()))
+                .unwrap_or(false)
+    }
+
+    /// Attach a lightweight non-blocking background dispatcher so native OS global hotkeys
+    /// (macOS Carbon `RegisterEventHotKey`) return to the main RunLoop in <2us and execute
+    /// any annotation or edge-gesture action safely off the main thread.
+    pub fn attach_global_hotkey_dispatcher(this: &std::sync::Arc<Self>) {
+        if !this.backend.supports_global_hotkeys() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, u32)>(16);
+        let weak = std::sync::Arc::downgrade(this);
+        let _ = std::thread::Builder::new()
+            .name("global-hotkey-exec".to_string())
+            .spawn(move || {
+                while let Ok((slot_idx, cursor_did)) = rx.recv() {
+                    let Some(reg) = weak.upgrade() else {
+                        break;
+                    };
+                    let _ = reg.execute_global_hotkey_slot(slot_idx, cursor_did);
+                }
+            });
+        this.backend
+            .install_global_hotkey_callback(std::sync::Arc::new(move |slot_idx, cursor_did| {
+                let _ = tx.try_send((slot_idx, cursor_did));
+            }));
+    }
+
+    pub fn execute_global_hotkey_slot(
+        &self,
+        slot_idx: usize,
+        cursor_display_id: u32,
+    ) -> Option<crate::session::annotation::LastHotkeySnapshot> {
+        let entry = self.global_hotkeys.lock().ok()?.get(slot_idx)?.clone();
+        if !entry.enabled {
+            return None;
+        }
+        Some(self.execute_global_hotkey_entry(&entry, cursor_display_id))
+    }
+
+    pub fn trigger_global_hotkey_by_id(
+        &self,
+        id: &str,
+        cursor_display_id: u32,
+    ) -> Result<crate::session::annotation::LastHotkeySnapshot> {
+        let entry = self
+            .global_hotkeys
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|e| e.id == id)
+            .cloned()
+            .ok_or_else(|| anyhow!("未找到快捷键配置: {id}"))?;
+        Ok(self.execute_global_hotkey_entry(&entry, cursor_display_id))
+    }
+
+    fn pick_target_ipad_for_hotkey(
+        &self,
+        cursor_display_id: u32,
+    ) -> Option<HotkeyIpadTarget> {
+        let map = self.sessions.lock().ok()?;
+        let mut best: Option<(u8, HotkeyIpadTarget)> = None;
+        for (k, s) in map.iter() {
+            if !s.authorized {
+                continue;
+            }
+            let (hdl, did, sz) = if let Some(ref c) = s.capture {
+                let d = c.handle.lock().ok().and_then(|h| h.display_id()).unwrap_or(0);
+                let size = *c.actual_size.lock().unwrap();
+                (Some(c.handle.clone()), d, size)
+            } else {
+                (None, 0, (1024, 768))
+            };
+            let priority = if cursor_display_id != 0 && did == cursor_display_id {
+                3
+            } else if hdl.is_some() {
+                2
+            } else {
+                1
+            };
+            if best.as_ref().is_none_or(|b| priority > b.0) {
+                best = Some((
+                    priority,
+                    HotkeyIpadTarget {
+                        key: k.clone(),
+                        session_id: s.id,
+                        handle: hdl,
+                        size: sz,
+                    },
+                ));
+            }
+        }
+        best.map(|(_, t)| t)
+    }
+
+    pub fn execute_global_hotkey_entry(
+        &self,
+        entry: &crate::user_config::GlobalHotkeyEntry,
+        cursor_display_id: u32,
+    ) -> crate::session::annotation::LastHotkeySnapshot {
+        use crate::user_config::{parse_hotkey_spec, GlobalHotkeyAction};
+
+        let mut detail: Option<String> = None;
+        let mut blocked_reason: Option<String> = None;
+        let caps = self.backend.capabilities();
+        let has_accessibility =
+            !caps.accessibility_permission_required || caps.accessibility_granted;
+
+        info!(
+            "Global hotkey triggered: [{}] ({}) -> {}",
+            entry.id,
+            entry.keys,
+            entry.action.describe()
+        );
+        crate::debug_trace::record(
+            "hotkey",
+            "triggered",
+            serde_json::json!({
+                "id": entry.id,
+                "keys": entry.keys,
+                "action": entry.action.describe(),
+            }),
+        );
+
+        match &entry.action {
+            GlobalHotkeyAction::ToggleHostDraw => {
+                if self.is_host_annotation_drawing() {
+                    let _ = self.admin_set_host_draw("main", false, None, None, None);
+                    detail = Some("已暂停本机屏幕涂鸦".to_string());
+                } else if !self.is_annotations_allowed() {
+                    blocked_reason = Some("全局涂鸦当前已暂停".to_string());
+                } else {
+                    let (sid, _did) = resolve_screen_id_for_display_id_from_parts(
+                        cursor_display_id,
+                        &self.backend,
+                        &self.sessions,
+                        &self.standalone_virtual_displays,
+                        &self.standalone_web_capture,
+                        &self.custom_web_captures,
+                    );
+                    match self.admin_set_host_draw(
+                        &sid,
+                        true,
+                        Some(crate::session::annotation::HOST_ANNOTATION_COLOR),
+                        Some(4.5),
+                        Some(false),
+                    ) {
+                        Ok(_) => detail = Some(format!("已开启本机涂鸦 ({sid})")),
+                        Err(e) => blocked_reason = Some(format!("{e:#}")),
+                    }
+                }
+            }
+            GlobalHotkeyAction::ToggleAnnotationsEnabled => {
+                let next = !self.is_annotations_allowed();
+                self.set_allow_annotations(next);
+                detail = Some(if next {
+                    "已启用全局涂鸦功能".to_string()
+                } else {
+                    "已暂停全局涂鸦功能".to_string()
+                });
+            }
+            GlobalHotkeyAction::ClearAllAnnotations => {
+                self.admin_clear_annotations(None);
+                detail = Some("已清理全部屏幕涂鸦".to_string());
+            }
+            GlobalHotkeyAction::TogglePause => {
+                if let Some(target) = self.pick_target_ipad_for_hotkey(cursor_display_id) {
+                    let key = target.key;
+                    let sid = target.session_id;
+                    let toggled = {
+                        let map = self.sessions.lock().unwrap();
+                        if let Some(sess) = map.get(&key).filter(|s| s.id == sid) {
+                            let next = !sess.stream_paused.load(Ordering::Acquire);
+                            sess.stream_paused.store(next, Ordering::Release);
+                            if !next {
+                                sess.flow.reset_in_flight();
+                            }
+                            Some(next)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(paused) = toggled {
+                        self.sync_capture_pause_states();
+                        detail = Some(if paused {
+                            format!("已暂停 iPad 投屏 ({key})")
+                        } else {
+                            format!("已恢复 iPad 投屏 ({key})")
+                        });
+                    }
+                } else {
+                    blocked_reason = Some("当前无在线 iPad 会话".to_string());
+                }
+            }
+            GlobalHotkeyAction::Disconnect => {
+                if let Some(target) = self.pick_target_ipad_for_hotkey(cursor_display_id) {
+                    let key = target.key;
+                    let sid = target.session_id;
+                    self.close_session_if_id(&key, sid);
+                    detail = Some(format!("已断开 iPad 投屏 ({key})"));
+                } else {
+                    blocked_reason = Some("当前无在线 iPad 会话".to_string());
+                }
+            }
+            GlobalHotkeyAction::ToggleInput => {
+                let next = !self.is_input_allowed();
+                self.set_input_allowed(next);
+                detail = Some(if next {
+                    "已开启远程控屏".to_string()
+                } else {
+                    "已切换为仅观看模式".to_string()
+                });
+            }
+            GlobalHotkeyAction::ToggleLowPower => {
+                let next = !self.is_low_power();
+                self.set_low_power(next);
+                detail = Some(if next {
+                    "已开启极简省电模式".to_string()
+                } else {
+                    "已关闭省电模式".to_string()
+                });
+            }
+            GlobalHotkeyAction::CyclePreset => {
+                let (active, custom_presets) = self.list_presets();
+                let mut merged: Vec<String> = crate::user_config::ConfigPreset::builtin_presets()
+                    .into_iter()
+                    .map(|p| p.name)
+                    .collect();
+                for p in custom_presets {
+                    if !merged.iter().any(|n| n == &p.name) {
+                        merged.push(p.name);
+                    }
+                }
+                if let Some(next_name) = if merged.is_empty() {
+                    None
+                } else {
+                    let next_idx = active
+                        .as_deref()
+                        .and_then(|cur| merged.iter().position(|n| n == cur))
+                        .map(|i| (i + 1) % merged.len())
+                        .unwrap_or(0);
+                    Some(merged[next_idx].clone())
+                } {
+                    match self.apply_preset(&next_name) {
+                        Ok(_) => detail = Some(format!("已切换预设：{next_name}")),
+                        Err(e) => blocked_reason = Some(format!("切换预设失败: {e}")),
+                    }
+                }
+            }
+            GlobalHotkeyAction::ApplyPreset { preset } => match self.apply_preset(preset) {
+                Ok(_) => detail = Some(format!("已应用预设：{preset}")),
+                Err(e) => blocked_reason = Some(format!("应用预设失败: {e}")),
+            },
+            GlobalHotkeyAction::RequestKeyframe => {
+                let mut count = 0usize;
+                if let Some(hdl) = self
+                    .pick_target_ipad_for_hotkey(cursor_display_id)
+                    .and_then(|t| t.handle)
+                {
+                    if let Ok(g) = hdl.lock() {
+                        g.request_keyframe();
+                        count += 1;
+                    }
+                }
+                self.request_keyframe_for_target(None);
+                detail = Some(if count > 0 {
+                    "已刷新 iPad 与网页关键帧".to_string()
+                } else {
+                    "已刷新活跃画面关键帧".to_string()
+                });
+            }
+            GlobalHotkeyAction::Screenshot => {
+                let (sid, _) = resolve_screen_id_for_display_id_from_parts(
+                    cursor_display_id,
+                    &self.backend,
+                    &self.sessions,
+                    &self.standalone_virtual_displays,
+                    &self.standalone_web_capture,
+                    &self.custom_web_captures,
+                );
+                let target_hdl = resolve_screen_target_from_parts(
+                    &sid,
+                    &self.backend,
+                    &self.sessions,
+                    &self.standalone_virtual_displays,
+                    &self.standalone_web_capture,
+                    &self.custom_web_captures,
+                )
+                .and_then(|r| r.handle)
+                .or_else(|| {
+                    self.pick_target_ipad_for_hotkey(cursor_display_id)
+                        .and_then(|t| t.handle)
+                });
+                if let Some(hdl) = target_hdl {
+                    let dir_raw = self.screenshot_dir();
+                    let base_dir = crate::user_config::resolve_screenshot_base_dir(&dir_raw);
+                    let parts = crate::session::gestures::local_date_time_now();
+                    let dated_dir = crate::session::gestures::dated_screenshot_dir(&base_dir, parts);
+                    let stem = format!(
+                        "idis-{}",
+                        crate::session::gestures::format_screenshot_timestamp(parts)
+                    );
+                    let dest_path = crate::session::gestures::next_unique_png_path(&dated_dir, &stem);
+                    match crate::session::gestures::ensure_dated_screenshot_dir(&dated_dir) {
+                        Ok(()) => match hdl.lock() {
+                            Ok(g) => match g.save_screenshot_png(&dest_path) {
+                                Ok(()) => {
+                                    detail = Some(dest_path.to_string_lossy().into_owned());
+                                }
+                                Err(e) => blocked_reason = Some(format!("截屏保存失败: {e}")),
+                            },
+                            Err(_) => blocked_reason = Some("采集句柄不可用".to_string()),
+                        },
+                        Err(e) => blocked_reason = Some(format!("创建截屏目录失败: {e}")),
+                    }
+                } else {
+                    blocked_reason = Some("当前无活跃画面采集（请先连接 iPad 或开启网页预览）".to_string());
+                }
+            }
+            GlobalHotkeyAction::ToggleAutoScreenshot { use_ipad_screen } => {
+                let ipad_opt = self
+                    .pick_target_ipad_for_hotkey(cursor_display_id)
+                    .map(|t| self.ipad_effective_annotation_screen(&t.key));
+                let prefer_ipad = *use_ipad_screen && ipad_opt.is_some();
+                let screen_hint = ipad_opt.unwrap_or_else(|| "main".to_string());
+                match self.toggle_auto_screenshot(&screen_hint, prefer_ipad) {
+                    Ok((running, label)) => {
+                        detail = Some(if running {
+                            format!("已开启持续截屏 ({label})")
+                        } else {
+                            "已停止持续截屏".to_string()
+                        });
+                    }
+                    Err(e) => blocked_reason = Some(format!("{e:#}")),
+                }
+            }
+            GlobalHotkeyAction::LockHost => {
+                if let Err(e) = self.backend.lock_host_screen() {
+                    blocked_reason = Some(format!("锁屏失败: {e:#}"));
+                } else {
+                    self.stop_auto_screenshot_if_stop_on_lock();
+                    self.admin_clear_annotations(None);
+                    detail = Some("已锁定电脑屏幕".to_string());
+                }
+            }
+            GlobalHotkeyAction::CloseWebSharing => {
+                let prev_viewers = self.active_web_viewers();
+                let was_open = self.trigger_close_web_sharing();
+                self.kick_external_web_viewers();
+                detail = Some(if prev_viewers > 0 {
+                    format!("已暂停网页分享并断开 {prev_viewers} 个观众")
+                } else if was_open {
+                    "已暂停网页分享入口".to_string()
+                } else {
+                    "网页分享当前未开启".to_string()
+                });
+            }
+            GlobalHotkeyAction::ToggleAnnotation => {
+                if let Some(target) = self.pick_target_ipad_for_hotkey(cursor_display_id) {
+                    let key = target.key;
+                    match self.toggle_ipad_annotation_draw(&key) {
+                        Ok(active) => {
+                            detail = Some(if active {
+                                format!("已开启 iPad 涂鸦模式 ({key})")
+                            } else {
+                                format!("已退出 iPad 涂鸦模式 ({key})")
+                            });
+                        }
+                        Err(e) => blocked_reason = Some(format!("{e:#}")),
+                    }
+                } else if self.is_host_annotation_drawing() {
+                    let _ = self.admin_set_host_draw("main", false, None, None, None);
+                    detail = Some("已暂停本机屏幕涂鸦".to_string());
+                } else {
+                    let (sid, _) = resolve_screen_id_for_display_id_from_parts(
+                        cursor_display_id,
+                        &self.backend,
+                        &self.sessions,
+                        &self.standalone_virtual_displays,
+                        &self.standalone_web_capture,
+                        &self.custom_web_captures,
+                    );
+                    match self.admin_set_host_draw(
+                        &sid,
+                        true,
+                        Some(crate::session::annotation::HOST_ANNOTATION_COLOR),
+                        Some(4.5),
+                        Some(false),
+                    ) {
+                        Ok(_) => detail = Some(format!("当前无在线 iPad，已开启本机涂鸦 ({sid})")),
+                        Err(e) => blocked_reason = Some(format!("{e:#}")),
+                    }
+                }
+            }
+            GlobalHotkeyAction::ClearAnnotations => {
+                let (sid, _) = resolve_screen_id_for_display_id_from_parts(
+                    cursor_display_id,
+                    &self.backend,
+                    &self.sessions,
+                    &self.standalone_virtual_displays,
+                    &self.standalone_web_capture,
+                    &self.custom_web_captures,
+                );
+                self.admin_clear_annotations(Some(&sid));
+                detail = Some(format!("已清空屏幕 {sid} 的涂鸦"));
+            }
+            GlobalHotkeyAction::Hotkey {
+                keys,
+                move_cursor_to_ipad,
+            } => {
+                if !self.is_input_allowed() {
+                    blocked_reason = Some("已关闭远程控屏".to_string());
+                } else if !has_accessibility {
+                    blocked_reason = Some("缺少系统辅助功能权限".to_string());
+                } else if let Some(hdl) = self
+                    .pick_target_ipad_for_hotkey(cursor_display_id)
+                    .and_then(|t| t.handle)
+                {
+                    match parse_hotkey_spec(keys) {
+                        Ok(parsed) => {
+                            let move_cursor = move_cursor_to_ipad
+                                .unwrap_or_else(|| self.gestures_config().move_cursor_on_hotkey);
+                            if let Ok(g) = hdl.lock() {
+                                let need_restore = if move_cursor {
+                                    g.move_cursor_to_display_with_sidecar_touch(
+                                        self.is_sidecar_touch(),
+                                    )
+                                    .unwrap_or(false)
+                                } else {
+                                    false
+                                };
+                                match g.inject_input(&parsed.to_input_event()) {
+                                    Ok(()) => detail = Some(format!("已发送快捷键 {keys}")),
+                                    Err(e) => blocked_reason = Some(format!("发送快捷键失败: {e:#}")),
+                                }
+                                if need_restore {
+                                    self.backend.restore_sidecar_cursor();
+                                }
+                            }
+                        }
+                        Err(e) => blocked_reason = Some(format!("{e:#}")),
+                    }
+                } else {
+                    blocked_reason = Some("当前无活跃 iPad 画面可接收按键转发".to_string());
+                }
+            }
+            GlobalHotkeyAction::RightClick => {
+                if !self.is_input_allowed() {
+                    blocked_reason = Some("已关闭远程控屏".to_string());
+                } else if !has_accessibility {
+                    blocked_reason = Some("缺少系统辅助功能权限".to_string());
+                } else if let Some(target) = self.pick_target_ipad_for_hotkey(cursor_display_id) {
+                    if let Some(hdl) = target.handle {
+                        let (cx, cy) = ((target.size.0 as f64) * 0.5, (target.size.1 as f64) * 0.5);
+                        if let Ok(g) = hdl.lock() {
+                            match g.inject_input_with_sidecar_touch(
+                                &crate::protocol::messages::InputEvent::MouseDown {
+                                    x: cx,
+                                    y: cy,
+                                    right_click: true,
+                                    tap_count: 1,
+                                },
+                                self.is_sidecar_touch(),
+                            ) {
+                                Ok(()) => detail = Some("已触发模拟鼠标右键".to_string()),
+                                Err(e) => blocked_reason = Some(format!("模拟右键失败: {e:#}")),
+                            }
+                        }
+                    } else {
+                        blocked_reason = Some("当前无活跃 iPad 画面".to_string());
+                    }
+                } else {
+                    blocked_reason = Some("当前无活跃 iPad 画面".to_string());
+                }
+            }
+            GlobalHotkeyAction::Scroll { delta } => {
+                if !self.is_input_allowed() {
+                    blocked_reason = Some("已关闭远程控屏".to_string());
+                } else if !has_accessibility {
+                    blocked_reason = Some("缺少系统辅助功能权限".to_string());
+                } else if let Some(hdl) = self
+                    .pick_target_ipad_for_hotkey(cursor_display_id)
+                    .and_then(|t| t.handle)
+                {
+                    if let Ok(g) = hdl.lock() {
+                        match g.inject_input_with_sidecar_touch(
+                            &crate::protocol::messages::InputEvent::Scroll {
+                                dx: 0.0,
+                                dy: *delta as f64,
+                            },
+                            self.is_sidecar_touch(),
+                        ) {
+                            Ok(()) => detail = Some(format!("已触发滚动 ({delta})")),
+                            Err(e) => blocked_reason = Some(format!("滚动失败: {e:#}")),
+                        }
+                    }
+                } else {
+                    blocked_reason = Some("当前无活跃 iPad 画面".to_string());
+                }
+            }
+        }
+
+        let snap = crate::session::annotation::LastHotkeySnapshot {
+            id: entry.id.clone(),
+            keys: entry.keys.clone(),
+            action: entry.action.describe(),
+            detail,
+            ok: blocked_reason.is_none(),
+            blocked_reason,
+            triggered_at_unix_ms: crate::session::annotation::now_unix_ms(),
+        };
+        if let Ok(mut g) = self.last_hotkey.lock() {
+            *g = Some(snap.clone());
+        }
+        self.notify_lifecycle_wakeup();
+        snap
+    }
+
+    pub fn is_host_annotation_drawing(&self) -> bool {
+        self.annotations
+            .lock()
+            .map(|s| s.host_draw.is_some())
+            .unwrap_or(false)
+    }
+
+    pub fn annotation_version(&self) -> u64 {
+        self.annotation_version.load(Ordering::Acquire)
+    }
+
+    pub fn supports_native_annotation_overlay(&self) -> bool {
+        self.backend.supports_native_annotation_overlay()
+    }
+
+    pub fn viewer_annotation_color(&self, viewer_id: u64) -> String {
+        self.web_subscribers
+            .lock()
+            .ok()
+            .and_then(|subs| {
+                subs.iter()
+                    .find(|s| s.id == viewer_id)
+                    .map(|s| s.annotation_color.clone())
+            })
+            .unwrap_or_else(|| {
+                crate::session::annotation::pick_unique_viewer_color(&[], viewer_id).to_string()
+            })
+    }
+
+    pub fn viewer_display_label(&self, viewer_id: u64) -> String {
+        self.web_subscribers
+            .lock()
+            .ok()
+            .and_then(|subs| {
+                subs.iter()
+                    .find(|s| s.id == viewer_id)
+                    .and_then(|s| s.label.clone())
+            })
+            .unwrap_or_else(|| format!("观众 #{viewer_id}"))
+    }
+
+    fn canonical_ipad_screen_id(key: &str, fingerprint: Option<&str>) -> String {
+        if let Some(fp) = fingerprint {
+            format!("ipad:{}", fp.to_ascii_lowercase())
+        } else {
+            format!("ipad:{}", key.to_ascii_lowercase())
+        }
+    }
+
+    pub fn ipad_effective_annotation_screen(&self, key: &str) -> String {
+        if let Ok(map) = self.sessions.lock() {
+            if let Some(s) = map.get(key) {
+                if let Some(ref ts) = s.target_screen {
+                    if !ts.eq_ignore_ascii_case("extend") {
+                        return ts.clone();
+                    }
+                }
+                return Self::canonical_ipad_screen_id(key, s.fingerprint.as_deref());
+            }
+        }
+        format!("ipad:{}", key.to_ascii_lowercase())
+    }
+
+    /// Resolve a viewer's effective canonical screen ID for annotation grouping so explicit
+    /// `main` / `vd:<id>` viewers, `ipad:<fp>` viewers, and default-screen viewers viewing the same screen share one canvas.
+    pub fn viewer_effective_annotation_screen(&self, viewer_id: u64) -> String {
+        let target = self.web_subscribers.lock().ok().and_then(|subs| {
+            subs.iter()
+                .find(|s| s.id == viewer_id)
+                .and_then(|s| s.target_screen.clone())
+        });
+        if let Some(tid) = target {
+            if let Some(rest) = tid.strip_prefix("ipad:") {
+                let needle = rest.to_ascii_lowercase();
+                if let Ok(map) = self.sessions.lock() {
+                    if let Some((k, s)) = map.iter().find(|(k, s)| {
+                        s.authorized && s.ipad_aliases(k).iter().any(|a| a == &needle)
+                    }) {
+                        return Self::canonical_ipad_screen_id(k, s.fingerprint.as_deref());
+                    }
+                }
+            }
+            return tid;
+        }
+        match self.web_screen_mode() {
+            WebScreenMode::Main => self.web_mirror_screen(),
+            WebScreenMode::Independent => "independent".to_string(),
+            WebScreenMode::FollowIpad => {
+                let follow_sid = self.web_follow_ipad_session_id.load(Ordering::Acquire);
+                if follow_sid != 0 {
+                    if let Ok(map) = self.sessions.lock() {
+                        if let Some((k, s)) = map.iter().find(|(_, s)| s.id == follow_sid && s.authorized) {
+                            return Self::canonical_ipad_screen_id(k, s.fingerprint.as_deref());
+                        }
+                    }
+                }
+                self.web_mirror_screen()
+            }
+        }
+    }
+
+    pub fn set_ipad_annotation_draw(&self, key: &str, enabled: bool) -> Result<bool> {
+        if enabled && !self.is_annotations_allowed() {
+            anyhow::bail!("全局涂鸦标注当前已暂停");
+        }
+        let (sid, did) = {
+            let map = self.sessions.lock().unwrap();
+            let Some(s) = map.get(key) else {
+                anyhow::bail!("未找到活跃的 iPad 会话: {key}");
+            };
+            if !s.authorized {
+                anyhow::bail!("该 iPad 尚未完成授权");
+            }
+            s.annotation_draw_mode.store(enabled, Ordering::Release);
+            let sid = if let Some(ref ts) = s.target_screen {
+                if !ts.eq_ignore_ascii_case("extend") {
+                    ts.clone()
+                } else {
+                    Self::canonical_ipad_screen_id(key, s.fingerprint.as_deref())
+                }
+            } else {
+                Self::canonical_ipad_screen_id(key, s.fingerprint.as_deref())
+            };
+            let did = s
+                .capture
+                .as_ref()
+                .and_then(|c| c.handle.lock().ok().and_then(|h| h.display_id()))
+                .filter(|&d| d != 0);
+            (sid, did)
+        };
+        if !enabled {
+            let _ = self.ipad_annotation_finish(key);
+        }
+        let ver = {
+            let mut store = self.annotations.lock().unwrap();
+            store.touch()
+        };
+        self.annotation_version.store(ver, Ordering::Release);
+        self.push_native_overlay_for_screen(&sid, did);
+        self.wake_web_annotation_subscribers();
+        self.notify_lifecycle_wakeup();
+        info!("[{key}] iPad direct annotation draw mode -> {enabled} (screen={})", sid);
+        Ok(enabled)
+    }
+
+    pub fn toggle_ipad_annotation_draw(&self, key: &str) -> Result<bool> {
+        let cur = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|m| m.get(key).map(|s| s.annotation_draw_mode.load(Ordering::Acquire)))
+            .unwrap_or(false);
+        self.set_ipad_annotation_draw(key, !cur)
+    }
+
+    pub fn is_ipad_annotation_drawing(&self, key: &str) -> bool {
+        self.is_annotations_allowed()
+            && !self.is_host_screen_locked()
+            && self
+                .sessions
+                .lock()
+                .ok()
+                .and_then(|m| m.get(key).map(|s| s.annotation_draw_mode.load(Ordering::Acquire)))
+                .unwrap_or(false)
+    }
+
+    pub fn ipad_annotation_start(&self, key: &str, nx: f32, ny: f32) -> bool {
+        if !self.is_annotations_allowed() || self.is_host_screen_locked() {
+            return false;
+        }
+        let info = {
+            let map = self.sessions.lock().unwrap();
+            map.get(key).map(|s| {
+                let author_id = crate::session::annotation::IPAD_ANNOTATION_AUTHOR_BASE
+                    .saturating_add(s.id);
+                let label = s
+                    .handshake
+                    .as_ref()
+                    .map(|h| h.name.clone())
+                    .unwrap_or_else(|| format!("iPad #{key}"));
+                let color = s.annotation_color.clone();
+                let sid = if let Some(ref ts) = s.target_screen {
+                    if !ts.eq_ignore_ascii_case("extend") {
+                        ts.clone()
+                    } else {
+                        Self::canonical_ipad_screen_id(key, s.fingerprint.as_deref())
+                    }
+                } else {
+                    Self::canonical_ipad_screen_id(key, s.fingerprint.as_deref())
+                };
+                let did = s
+                    .capture
+                    .as_ref()
+                    .and_then(|c| c.handle.lock().ok().and_then(|h| h.display_id()))
+                    .filter(|&d| d != 0);
+                (author_id, label, color, sid, did)
+            })
+        };
+        let Some((author_id, label, color, sid, did)) = info else {
+            return false;
+        };
+        let now_ms = crate::session::annotation::now_unix_ms();
+        let ver = {
+            let mut store = self.annotations.lock().unwrap();
+            if store
+                .start_stroke(&sid, author_id, &label, &color, 4.5, false, nx, ny, now_ms)
+                .is_none()
+            {
+                return false;
+            }
+            store.version()
+        };
+        self.annotation_version.store(ver, Ordering::Release);
+        self.push_native_overlay_for_screen(&sid, did);
+        self.wake_web_annotation_subscribers();
+        self.notify_lifecycle_wakeup();
+        true
+    }
+
+    pub fn ipad_annotation_append(&self, key: &str, nx: f32, ny: f32) -> bool {
+        if !self.is_annotations_allowed() || self.is_host_screen_locked() {
+            return false;
+        }
+        let info = {
+            let map = self.sessions.lock().unwrap();
+            map.get(key).map(|s| {
+                let author_id = crate::session::annotation::IPAD_ANNOTATION_AUTHOR_BASE
+                    .saturating_add(s.id);
+                let sid = if let Some(ref ts) = s.target_screen {
+                    if !ts.eq_ignore_ascii_case("extend") {
+                        ts.clone()
+                    } else {
+                        Self::canonical_ipad_screen_id(key, s.fingerprint.as_deref())
+                    }
+                } else {
+                    Self::canonical_ipad_screen_id(key, s.fingerprint.as_deref())
+                };
+                let did = s
+                    .capture
+                    .as_ref()
+                    .and_then(|c| c.handle.lock().ok().and_then(|h| h.display_id()))
+                    .filter(|&d| d != 0);
+                (author_id, sid, did)
+            })
+        };
+        let Some((author_id, sid, did)) = info else {
+            return false;
+        };
+        let now_ms = crate::session::annotation::now_unix_ms();
+        let changed = {
+            let mut store = self.annotations.lock().unwrap();
+            let ok = store.append_points(&sid, author_id, &[[nx, ny]], now_ms);
+            if ok {
+                self.annotation_version
+                    .store(store.version(), Ordering::Release);
+            }
+            ok
+        };
+        if changed {
+            self.push_native_overlay_for_screen(&sid, did);
+            self.wake_web_annotation_subscribers();
+            self.notify_lifecycle_wakeup();
+        }
+        changed
+    }
+
+    pub fn ipad_annotation_finish(&self, key: &str) -> bool {
+        let info = {
+            let map = self.sessions.lock().unwrap();
+            map.get(key).map(|s| {
+                let author_id = crate::session::annotation::IPAD_ANNOTATION_AUTHOR_BASE
+                    .saturating_add(s.id);
+                let sid = if let Some(ref ts) = s.target_screen {
+                    if !ts.eq_ignore_ascii_case("extend") {
+                        ts.clone()
+                    } else {
+                        Self::canonical_ipad_screen_id(key, s.fingerprint.as_deref())
+                    }
+                } else {
+                    Self::canonical_ipad_screen_id(key, s.fingerprint.as_deref())
+                };
+                let did = s
+                    .capture
+                    .as_ref()
+                    .and_then(|c| c.handle.lock().ok().and_then(|h| h.display_id()))
+                    .filter(|&d| d != 0);
+                (author_id, sid, did)
+            })
+        };
+        let Some((author_id, sid, did)) = info else {
+            return false;
+        };
+        let now_ms = crate::session::annotation::now_unix_ms();
+        let changed = {
+            let mut store = self.annotations.lock().unwrap();
+            let ok = store.finish_stroke(&sid, author_id, now_ms);
+            if ok {
+                self.annotation_version
+                    .store(store.version(), Ordering::Release);
+            }
+            ok
+        };
+        if changed {
+            self.push_native_overlay_for_screen(&sid, did);
+            self.wake_web_annotation_subscribers();
+            self.notify_lifecycle_wakeup();
+        }
+        changed
+    }
+
+    fn active_ipad_draw_for_screen(&self, screen_id: &str) -> Option<String> {
+        if !self.is_annotations_allowed() {
+            return None;
+        }
+        let map = self.sessions.lock().ok()?;
+        for (k, s) in map.iter() {
+            if !s.authorized || !s.annotation_draw_mode.load(Ordering::Acquire) {
+                continue;
+            }
+            let sid = if let Some(ref ts) = s.target_screen {
+                if !ts.eq_ignore_ascii_case("extend") {
+                    ts.clone()
+                } else {
+                    Self::canonical_ipad_screen_id(k, s.fingerprint.as_deref())
+                }
+            } else {
+                Self::canonical_ipad_screen_id(k, s.fingerprint.as_deref())
+            };
+            if sid == screen_id {
+                return Some(s.annotation_color.clone());
+            }
+        }
+        None
+    }
+
+    fn resolve_annotation_display_id(&self, screen_id: &str) -> Option<u32> {
+        if is_window_target_screen(Some(screen_id)) {
+            return None;
+        }
+        resolve_screen_target_from_parts(
+            screen_id,
+            &self.backend,
+            &self.sessions,
+            &self.standalone_virtual_displays,
+            &self.standalone_web_capture,
+            &self.custom_web_captures,
+        )
+        .map(|r| r.display_id)
+        .filter(|&did| did != 0)
+    }
+
+    fn push_native_overlay_for_screen(&self, screen_id: &str, display_id_override: Option<u32>) {
+        if !self.backend.supports_native_annotation_overlay() {
+            return;
+        }
+        let now_ms = crate::session::annotation::now_unix_ms();
+        let ipad_draw_color = self.active_ipad_draw_for_screen(screen_id);
+        let (display_id, payload) = {
+            let store = self.annotations.lock().unwrap();
+            let draw_now = store
+                .host_draw
+                .as_ref()
+                .filter(|h| h.screen_id == screen_id);
+            let did = display_id_override
+                .or_else(|| draw_now.map(|h| h.display_id))
+                .or_else(|| self.resolve_annotation_display_id(screen_id));
+            let Some(did) = did.filter(|&d| d != 0) else {
+                return;
+            };
+            let strokes = store.strokes_for_screen(screen_id, now_ms);
+            let json = serde_json::json!({
+                "draw_mode": draw_now.is_some(),
+                "draw_color": draw_now
+                    .map(|h| h.color.as_str())
+                    .unwrap_or(crate::session::annotation::HOST_ANNOTATION_COLOR),
+                "draw_laser": draw_now.is_some_and(|h| h.laser),
+                "ipad_draw_mode": ipad_draw_color.is_some(),
+                "ipad_draw_color": ipad_draw_color.as_deref().unwrap_or(crate::session::annotation::ANNOTATION_PALETTE[1]),
+                "strokes": strokes,
+            })
+            .to_string();
+            (did, json)
+        };
+        self.backend.update_screen_annotations(display_id, &payload);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn viewer_annotation_start(
+        &self,
+        viewer_id: u64,
+        color: Option<&str>,
+        width: f32,
+        laser: bool,
+        x: f32,
+        y: f32,
+    ) -> Result<()> {
+        if !self.is_annotations_allowed() {
+            anyhow::bail!("主机已关闭观众涂鸦标注功能");
+        }
+        if self.is_host_screen_locked() {
+            anyhow::bail!("主机已锁屏，暂不可涂鸦");
+        }
+        let screen_id = self.viewer_effective_annotation_screen(viewer_id);
+        let fallback_color = self.viewer_annotation_color(viewer_id);
+        let eff_color = crate::session::annotation::sanitize_hex_color(color, &fallback_color);
+        let author_label = self.viewer_display_label(viewer_id);
+        let now_ms = crate::session::annotation::now_unix_ms();
+        let ver = {
+            let mut store = self.annotations.lock().unwrap();
+            if store
+                .start_stroke(
+                    &screen_id,
+                    viewer_id,
+                    &author_label,
+                    &eff_color,
+                    width,
+                    laser,
+                    x,
+                    y,
+                    now_ms,
+                )
+                .is_none()
+            {
+                return Ok(());
+            }
+            store.version()
+        };
+        self.annotation_version.store(ver, Ordering::Release);
+        self.push_native_overlay_for_screen(&screen_id, None);
+        self.wake_web_annotation_subscribers();
+        self.notify_lifecycle_wakeup();
+        Ok(())
+    }
+
+    pub fn viewer_annotation_append(&self, viewer_id: u64, pts: &[[f32; 2]]) -> bool {
+        if !self.is_annotations_allowed() || self.is_host_screen_locked() || pts.is_empty() {
+            return false;
+        }
+        let screen_id = self.viewer_effective_annotation_screen(viewer_id);
+        let now_ms = crate::session::annotation::now_unix_ms();
+        let changed = {
+            let mut store = self.annotations.lock().unwrap();
+            let ok = store.append_points(&screen_id, viewer_id, pts, now_ms);
+            if ok {
+                self.annotation_version
+                    .store(store.version(), Ordering::Release);
+            }
+            ok
+        };
+        if changed {
+            self.push_native_overlay_for_screen(&screen_id, None);
+            self.wake_web_annotation_subscribers();
+            self.notify_lifecycle_wakeup();
+        }
+        changed
+    }
+
+    pub fn viewer_annotation_finish(&self, viewer_id: u64) -> bool {
+        let screen_id = self.viewer_effective_annotation_screen(viewer_id);
+        let now_ms = crate::session::annotation::now_unix_ms();
+        let changed = {
+            let mut store = self.annotations.lock().unwrap();
+            let ok = store.finish_stroke(&screen_id, viewer_id, now_ms);
+            if ok {
+                self.annotation_version
+                    .store(store.version(), Ordering::Release);
+            }
+            ok
+        };
+        if changed {
+            self.push_native_overlay_for_screen(&screen_id, None);
+            self.wake_web_annotation_subscribers();
+            self.notify_lifecycle_wakeup();
+        }
+        changed
+    }
+
+    pub fn viewer_annotation_undo(&self, viewer_id: u64) -> bool {
+        if !self.is_annotations_allowed() {
+            return false;
+        }
+        let screen_id = self.viewer_effective_annotation_screen(viewer_id);
+        let now_ms = crate::session::annotation::now_unix_ms();
+        let changed = {
+            let mut store = self.annotations.lock().unwrap();
+            let ok = store.undo_last(&screen_id, Some(viewer_id), now_ms);
+            if ok {
+                self.annotation_version
+                    .store(store.version(), Ordering::Release);
+            }
+            ok
+        };
+        if changed {
+            self.push_native_overlay_for_screen(&screen_id, None);
+            self.wake_web_annotation_subscribers();
+            self.notify_lifecycle_wakeup();
+        }
+        changed
+    }
+
+    pub fn viewer_annotation_clear(&self, viewer_id: u64, clear_all_authors: bool) -> bool {
+        if !self.is_annotations_allowed() {
+            return false;
+        }
+        let screen_id = self.viewer_effective_annotation_screen(viewer_id);
+        let author = if clear_all_authors {
+            None
+        } else {
+            Some(viewer_id)
+        };
+        let affected = {
+            let mut store = self.annotations.lock().unwrap();
+            let aff = store.clear(Some(&screen_id), author);
+            if !aff.is_empty() {
+                self.annotation_version
+                    .store(store.version(), Ordering::Release);
+            }
+            aff
+        };
+        for sid in &affected {
+            self.push_native_overlay_for_screen(sid, None);
+        }
+        if !affected.is_empty() {
+            self.wake_web_annotation_subscribers();
+            self.notify_lifecycle_wakeup();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn admin_set_host_draw(
+        &self,
+        screen_id: &str,
+        enabled: bool,
+        color: Option<&str>,
+        width: Option<f32>,
+        laser: Option<bool>,
+    ) -> Result<crate::session::annotation::AnnotationAdminSnapshot> {
+        let sid = normalize_target_screen_id(Some(screen_id)).unwrap_or_else(|| "main".to_string());
+        if enabled {
+            if !self.backend.supports_native_annotation_overlay() {
+                anyhow::bail!("当前平台暂不支持宿主机屏幕直接涂鸦（网页观众仍可使用共享画板涂鸦）");
+            }
+            if is_window_target_screen(Some(&sid)) {
+                anyhow::bail!("本机直接涂鸦仅支持完整显示器或虚拟屏");
+            }
+            let display_id = self
+                .resolve_annotation_display_id(&sid)
+                .ok_or_else(|| anyhow!("目标屏幕当前未在线或未激活: {sid}"))?;
+            let eff_color = crate::session::annotation::sanitize_hex_color(
+                color,
+                crate::session::annotation::HOST_ANNOTATION_COLOR,
+            );
+            let eff_width = crate::session::annotation::clamp_stroke_width(width.unwrap_or(4.5));
+            let eff_laser = laser.unwrap_or(false);
+            let prev_hd = {
+                let mut store = self.annotations.lock().unwrap();
+                let prev = store.host_draw.take();
+                store.host_draw = Some(crate::session::annotation::HostDrawState {
+                    screen_id: sid.clone(),
+                    display_id,
+                    color: eff_color,
+                    width: eff_width,
+                    laser: eff_laser,
+                    active_stroke_id: None,
+                });
+                let ver = store.touch();
+                self.annotation_version.store(ver, Ordering::Release);
+                prev
+            };
+            if let Some(prev) = prev_hd {
+                if prev.display_id != display_id {
+                    self.push_native_overlay_for_screen(&prev.screen_id, Some(prev.display_id));
+                }
+            }
+            self.push_native_overlay_for_screen(&sid, Some(display_id));
+            self.wake_web_annotation_subscribers();
+            self.notify_lifecycle_wakeup();
+        } else {
+            let prev_hd = {
+                let mut store = self.annotations.lock().unwrap();
+                let prev = store.host_draw.take();
+                if prev.is_some() {
+                    let ver = store.touch();
+                    self.annotation_version.store(ver, Ordering::Release);
+                }
+                prev
+            };
+            if let Some(prev) = prev_hd {
+                self.push_native_overlay_for_screen(&prev.screen_id, Some(prev.display_id));
+                self.wake_web_annotation_subscribers();
+                self.notify_lifecycle_wakeup();
+            }
+        }
+        Ok(self.annotation_admin_snapshot())
+    }
+
+    pub fn admin_undo_annotation(&self, screen_id: &str) -> bool {
+        let sid = normalize_target_screen_id(Some(screen_id)).unwrap_or_else(|| "main".to_string());
+        let now_ms = crate::session::annotation::now_unix_ms();
+        let changed = {
+            let mut store = self.annotations.lock().unwrap();
+            let ok = store.undo_last(&sid, None, now_ms);
+            if ok {
+                self.annotation_version
+                    .store(store.version(), Ordering::Release);
+            }
+            ok
+        };
+        if changed {
+            self.push_native_overlay_for_screen(&sid, None);
+            self.wake_web_annotation_subscribers();
+            self.notify_lifecycle_wakeup();
+        }
+        changed
+    }
+
+    pub fn admin_clear_annotations(&self, screen_id: Option<&str>) {
+        let norm = screen_id.and_then(|s| normalize_target_screen_id(Some(s)));
+        let (affected, prev_hd) = {
+            let mut store = self.annotations.lock().unwrap();
+            let prev_hd = if norm.is_none() {
+                store.host_draw.take()
+            } else {
+                None
+            };
+            let aff = store.clear(norm.as_deref(), None);
+            if !aff.is_empty() || prev_hd.is_some() {
+                let ver = store.touch();
+                self.annotation_version.store(ver, Ordering::Release);
+            }
+            (aff, prev_hd)
+        };
+        if norm.is_none() {
+            if let Ok(map) = self.sessions.lock() {
+                for s in map.values() {
+                    s.annotation_draw_mode.store(false, Ordering::Release);
+                }
+            }
+            self.backend.clear_all_screen_annotations();
+        } else {
+            for sid in &affected {
+                self.push_native_overlay_for_screen(sid, None);
+            }
+            if let Some(ref hd) = prev_hd {
+                self.push_native_overlay_for_screen(&hd.screen_id, Some(hd.display_id));
+            }
+        }
+        if !affected.is_empty() || prev_hd.is_some() {
+            self.wake_web_annotation_subscribers();
+            self.notify_lifecycle_wakeup();
+        }
+    }
+
+    pub fn annotation_state_for_viewer(&self, viewer_id: u64) -> serde_json::Value {
+        let screen_id = self.viewer_effective_annotation_screen(viewer_id);
+        let my_color = self.viewer_annotation_color(viewer_id);
+        let now_ms = crate::session::annotation::now_unix_ms();
+        let native_overlay = self.backend.supports_native_annotation_overlay()
+            && self.resolve_annotation_display_id(&screen_id).is_some();
+        let (strokes, host_drawing) = {
+            let mut store = self.annotations.lock().unwrap();
+            store.prune_expired_lasers(now_ms);
+            let hd = store
+                .host_draw
+                .as_ref()
+                .is_some_and(|h| h.screen_id == screen_id);
+            let st = store.strokes_for_screen(&screen_id, now_ms);
+            (st, hd)
+        };
+        let ipad_drawing = self.active_ipad_draw_for_screen(&screen_id).is_some();
+        serde_json::json!({
+            "type": "annotation_state",
+            "enabled": self.is_annotations_allowed(),
+            "native_overlay": native_overlay,
+            "my_color": my_color,
+            "my_color_name": crate::session::annotation::annotation_color_name(&my_color),
+            "my_author_id": viewer_id,
+            "screen_id": screen_id,
+            "host_drawing": host_drawing,
+            "ipad_drawing": ipad_drawing,
+            "palette": crate::session::annotation::ANNOTATION_PALETTE,
+            "palette_names": crate::session::annotation::ANNOTATION_PALETTE_NAMES,
+            "strokes": strokes,
+        })
+    }
+
+    pub fn annotation_admin_snapshot(&self) -> crate::session::annotation::AnnotationAdminSnapshot {
+        let now_ms = crate::session::annotation::now_unix_ms();
+        let mut store = self.annotations.lock().unwrap();
+        store.prune_expired_lasers(now_ms);
+        let (screens, total_strokes) = store.screen_summaries(now_ms);
+        crate::session::annotation::AnnotationAdminSnapshot {
+            enabled: self.is_annotations_allowed(),
+            native_overlay_supported: self.backend.supports_native_annotation_overlay(),
+            host_hotkeys_supported: self.backend.supports_global_hotkeys(),
+            host_draw: store.host_draw.clone(),
+            screens,
+            total_strokes,
+            palette: crate::session::annotation::ANNOTATION_PALETTE,
+            palette_names: crate::session::annotation::ANNOTATION_PALETTE_NAMES,
+        }
+    }
+}
+
+/// Map a macOS `CGDirectDisplayID` (e.g. the display under the Host mouse cursor) back to
+/// its canonical annotation `screen_id` (`main`, `ipad:<fp>`, `vd:<id>`, `independent`, `display:<id>`).
+pub(in crate::session) fn resolve_screen_id_for_display_id_from_parts(
+    display_id: u32,
+    backend: &std::sync::Arc<dyn crate::platform::DisplayBackend>,
+    sessions: &std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, crate::session::ClientSession>>>,
+    standalone_virtual_displays: &std::sync::Arc<std::sync::Mutex<Vec<crate::session::StandaloneVirtualDisplayEntry>>>,
+    standalone_web_capture: &std::sync::Arc<std::sync::Mutex<Option<crate::session::ActiveCapture>>>,
+    custom_web_captures: &std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, crate::session::ActiveCapture>>>,
+) -> (String, u32) {
+    let main_id = backend.main_display_id();
+    let eff_did = if display_id == 0 { main_id } else { display_id };
+    if let Ok(map) = sessions.lock() {
+        for (k, s) in map.iter() {
+            if s.authorized {
+                if let Some(ref c) = s.capture {
+                    let c_did = c.handle.lock().ok().and_then(|h| h.display_id()).unwrap_or(0);
+                    if c_did == eff_did && c.owns_virtual_display {
+                        let sid = if let Some(ref fp) = s.fingerprint {
+                            format!("ipad:{}", fp.to_ascii_lowercase())
+                        } else {
+                            format!("ipad:{}", k.to_ascii_lowercase())
+                        };
+                        return (sid, eff_did);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(vds) = standalone_virtual_displays.lock() {
+        for vd in vds.iter() {
+            if vd.active && vd.display_id == eff_did {
+                return (format!("vd:{}", vd.id), eff_did);
+            }
+        }
+    }
+    if let Ok(sc) = standalone_web_capture.lock() {
+        if let Some(ref c) = *sc {
+            let c_did = c.handle.lock().ok().and_then(|h| h.display_id()).unwrap_or(0);
+            if c_did == eff_did && c.owns_virtual_display {
+                return ("independent".to_string(), eff_did);
+            }
+        }
+    }
+    if let Ok(custom) = custom_web_captures.lock() {
+        for (sid, c) in custom.iter() {
+            let c_did = c.handle.lock().ok().and_then(|h| h.display_id()).unwrap_or(0);
+            if c_did == eff_did {
+                return (sid.clone(), eff_did);
+            }
+        }
+    }
+    if eff_did == main_id {
+        ("main".to_string(), eff_did)
+    } else {
+        (format!("display:{eff_did}"), eff_did)
+    }
 }

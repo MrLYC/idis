@@ -467,6 +467,7 @@ pub(super) struct WebSubscriberEntry {
     pub(super) session_tag: Option<String>,
     pub(super) fingerprint: Option<String>,
     pub(super) label: Option<String>,
+    pub(super) annotation_color: String,
     pub(super) is_admin: bool,
     pub(super) is_preview_only: bool,
     /// Admin console's own one-click Video PiP stream (`/api/admin/screens/ws`): hidden from the

@@ -1,3 +1,4 @@
+import { useState } from 'preact/hooks';
 import { apiPost } from '../api';
 import { CollapsibleCard } from '../components/CollapsibleCard';
 import { ConfirmButton } from '../components/ConfirmButton';
@@ -11,9 +12,35 @@ import { buildGroupedScreenOptions, resolveScreenDims } from '../utils/screenOpt
 interface ActiveConnectionsCardProps {
   state: AdminState;
   onRefresh: () => Promise<void>;
+  onOpenHotkeys?: () => void;
 }
 
-export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCardProps) {
+const DEFAULT_ANNOT_PALETTE = [
+  '#C85C5C',
+  '#5286B8',
+  '#5CA684',
+  '#C79E54',
+  '#9170B8',
+  '#C26E8E',
+  '#54A8AB',
+  '#C77B54',
+  '#94AC59',
+  '#6E7BB8',
+];
+const DEFAULT_ANNOT_PALETTE_NAMES = [
+  '茜红',
+  '霁蓝',
+  '竹青',
+  '缃黄',
+  '丁香',
+  '海棠',
+  '天青',
+  '赭石',
+  '苔绿',
+  '花青',
+];
+
+export function ActiveConnectionsCard({ state, onRefresh, onOpenHotkeys }: ActiveConnectionsCardProps) {
   const showToast = useToast();
   const s = state.settings;
   const sessions = state.sessions || [];
@@ -21,6 +48,31 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
   const p2p = state.web_p2p || {};
   const screens = state.screens || [];
   const windows = state.windows || [];
+  const annotations = state.annotations;
+  const annotPalette = annotations?.palette?.length ? annotations.palette : DEFAULT_ANNOT_PALETTE;
+  const annotPaletteNames = annotations?.palette_names?.length
+    ? annotations.palette_names
+    : DEFAULT_ANNOT_PALETTE_NAMES;
+  const annotColorLabel = (hex: string | null | undefined) => {
+    if (!hex) return '';
+    const idx = annotPalette.findIndex((c) => c.toUpperCase() === hex.toUpperCase());
+    const name = idx >= 0 ? annotPaletteNames[idx] : '';
+    return name ? `${name} (${hex})` : hex;
+  };
+  const [annotScreen, setAnnotScreen] = useState('main');
+  const [annotColor, setAnnotColor] = useState('#C85C5C');
+  const [annotLaser, setAnnotLaser] = useState(false);
+  const [annotBusy, setAnnotBusy] = useState(false);
+  const activeAnnotHotkeys = (s.global_hotkeys || []).filter(
+    (h) =>
+      h.enabled &&
+      h.keys &&
+      (h.action.kind === 'toggle_host_draw' ||
+        h.action.kind === 'toggle_annotations_enabled' ||
+        h.action.kind === 'clear_all_annotations' ||
+        h.action.kind === 'toggle_annotation' ||
+        h.action.kind === 'clear_annotations'),
+  );
   const lowPower = !!(s.low_power && (s.low_power_policy?.pause_web_sharing ?? true));
   const supportsIndep = !!state.host.supports_independent_web_screen;
   const supportsVd = state.host.supports_virtual_display !== false && state.host.capabilities?.virtual_display !== false;
@@ -165,6 +217,69 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
   const activeWeb = s.active_web_viewers ?? viewers.filter((v) => !v.is_preview_only).length;
   const maxWeb = s.max_web_viewers ?? 0;
 
+  const toggleAllowAnnotations = async () => {
+    const next = !(s.allow_annotations ?? true);
+    const r = await apiPost('/api/admin/settings', { allow_annotations: next });
+    if (!r.ok) { showToast(r.data?.error || '切换观众涂鸦权限失败', 'err'); return; }
+    showToast(next ? '已允许在线观众在屏幕上涂鸦标记' : '已关闭观众涂鸦标记', 'ok');
+    await onRefresh();
+  };
+
+  const toggleHostDraw = async (forceEnabled?: boolean) => {
+    if (annotBusy) return;
+    const isDrawingHere = annotations?.host_draw?.screen_id === annotScreen;
+    const nextEnabled = forceEnabled !== undefined ? forceEnabled : !isDrawingHere;
+    setAnnotBusy(true);
+    try {
+      const r = await apiPost('/api/admin/annotations/host-draw', {
+        screen_id: annotScreen,
+        enabled: nextEnabled,
+        color: annotColor,
+        laser: annotLaser,
+      });
+      if (!r.ok) {
+        showToast(r.data?.error || '切换本机涂鸦失败', 'err');
+        return;
+      }
+      showToast(
+        nextEnabled ? '已开启本机屏幕涂鸦（按 Esc 可随时退出）' : '已退出本机屏幕涂鸦',
+        'ok',
+      );
+      await onRefresh();
+    } finally {
+      setAnnotBusy(false);
+    }
+  };
+
+  const undoScreenAnnotation = async () => {
+    const r = await apiPost('/api/admin/annotations/undo', { screen_id: annotScreen });
+    if (!r.ok) { showToast(r.data?.error || '撤销失败', 'err'); return; }
+    await onRefresh();
+  };
+
+  const clearScreenAnnotations = async (allScreens: boolean) => {
+    const r = await apiPost('/api/admin/annotations/clear', allScreens ? {} : { screen_id: annotScreen });
+    if (!r.ok) { showToast(r.data?.error || '清屏失败', 'err'); return; }
+    showToast(allScreens ? '已清空全部屏幕涂鸦' : '已清空该屏幕涂鸦', 'ok');
+    await onRefresh();
+  };
+
+  const toggleIpadDraw = async (sess: SessionInfo) => {
+    const next = !sess.annotation_draw_mode;
+    const r = await apiPost('/api/admin/annotations/ipad-draw', { key: sess.key, enabled: next });
+    if (!r.ok) { showToast(r.data?.error || '切换 iPad 涂鸦模式失败', 'err'); return; }
+    showToast(
+      next
+        ? `已开启 ${sess.name || 'iPad'} 直画涂鸦（不移动电脑光标）`
+        : `已退出 ${sess.name || 'iPad'} 涂鸦模式`,
+      'ok',
+    );
+    await onRefresh();
+  };
+
+  const annotTargetScreens = screens.filter((sc) => sc.kind !== 'window');
+  const activeHostDraw = annotations?.host_draw || null;
+
   return (
     <CollapsibleCard
       title={
@@ -235,7 +350,27 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
                 return (
                   <tr key={sess.key}>
                     <td>
-                      <strong>{sess.name || 'iPad'}</strong>
+                      <div>
+                        {sess.annotation_color && (
+                          <span
+                            title={`iPad 专属涂鸦色：${annotColorLabel(sess.annotation_color)}`}
+                            style={{
+                              display: 'inline-block',
+                              width: '10px',
+                              height: '10px',
+                              borderRadius: '50%',
+                              background: sess.annotation_color,
+                              border: '1px solid rgba(15,23,42,.35)',
+                              marginRight: '6px',
+                              verticalAlign: 'middle',
+                            }}
+                          />
+                        )}
+                        <strong>{sess.name || 'iPad'}</strong>
+                        {sess.annotation_draw_mode && (
+                          <span class="badge warn" style={{ marginLeft: '6px', fontSize: '10px' }}>涂鸦中</span>
+                        )}
+                      </div>
                       {sess.model && <div style={{ color: 'var(--muted)', fontSize: '11px' }}>{sess.model}</div>}
                     </td>
                     <td>
@@ -295,6 +430,15 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
                           onClick={() => void openScreenPreviewPopup(ipadPreview.screenId, ipadPreview.width, ipadPreview.height, ipadPreview.label, (t, k) => showToast(t, k))}
                         >
                           预览窗
+                        </button>
+                        <button
+                          type="button"
+                          class={sess.annotation_draw_mode ? 'warn' : undefined}
+                          disabled={!sess.authorized || !(s.allow_annotations ?? true)}
+                          title={sess.annotation_draw_mode ? '点击退出 iPad 直画涂鸦模式' : '开启后在 iPad 上直接涂鸦（不移动电脑光标）'}
+                          onClick={() => void toggleIpadDraw(sess)}
+                        >
+                          {sess.annotation_draw_mode ? '退出涂鸦' : 'iPad涂鸦'}
                         </button>
                         <button type="button" class="danger" onClick={() => void disconnectSession(sess.key)}>
                           断开
@@ -363,6 +507,21 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
                   <tr key={v.id}>
                     <td>
                       <div>
+                        {v.annotation_color && !v.is_preview_only && (
+                          <span
+                            title={`专属涂鸦色：${annotColorLabel(v.annotation_color)}`}
+                            style={{
+                              display: 'inline-block',
+                              width: '10px',
+                              height: '10px',
+                              borderRadius: '50%',
+                              background: v.annotation_color,
+                              border: '1px solid rgba(15,23,42,.35)',
+                              marginRight: '6px',
+                              verticalAlign: 'middle',
+                            }}
+                          />
+                        )}
                         <strong>{v.label || `浏览器 #${v.id}`}</strong>{' '}
                         <span style={{ color: 'var(--muted)', fontSize: '11px' }}>#{v.id}</span>
                       </div>
@@ -457,6 +616,152 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
             )}
           </tbody>
         </table>
+      </div>
+
+      {/* Bidirectional Multi-Viewer Screen Annotations Control Bar */}
+      <div
+        id="annotationControlSection"
+        style={{
+          marginTop: '14px',
+          paddingTop: '12px',
+          borderTop: '1px dashed var(--border)',
+        }}
+      >
+        <div class="row" style={{ justifyContent: 'space-between', gap: '8px', marginBottom: '8px' }}>
+          <div class="row" style={{ gap: '8px' }}>
+            <span class="subcard-title" style={{ margin: 0 }}>屏幕双向涂鸦标记</span>
+            <span class={`badge ${(s.allow_annotations ?? true) ? 'ok' : 'info'}`}>
+              {(s.allow_annotations ?? true) ? '允许观众涂鸦' : '已禁止观众涂鸦'}
+            </span>
+            {(annotations?.total_strokes ?? 0) > 0 && (
+              <span class="badge info">当前笔迹 {annotations?.total_strokes} 条</span>
+            )}
+            {activeHostDraw && (
+              <span class="badge warn">本机涂鸦中 ({activeHostDraw.screen_id}) · Esc 退出</span>
+            )}
+          </div>
+          <button
+            type="button"
+            id="btnToggleAllowAnnotations"
+            style={{ padding: '4px 10px', fontSize: '12px' }}
+            onClick={() => void toggleAllowAnnotations()}
+          >
+            {(s.allow_annotations ?? true) ? '禁止观众涂鸦' : '允许观众涂鸦'}
+          </button>
+        </div>
+        <div class="row" style={{ gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+          <select
+            id="annotHostScreenSelect"
+            aria-label="选择涂鸦目标屏幕"
+            style={{ padding: '4px 8px', fontSize: '12px', maxWidth: '220px' }}
+            value={annotScreen}
+            onChange={(e) => setAnnotScreen((e.currentTarget as HTMLSelectElement).value)}
+          >
+            {annotTargetScreens.length === 0 ? (
+              <option value="main">电脑主屏幕</option>
+            ) : (
+              annotTargetScreens.map((sc) => (
+                <option key={sc.id} value={sc.id}>
+                  {sc.name}
+                </option>
+              ))
+            )}
+          </select>
+          <span class="row" style={{ gap: '4px', flexWrap: 'wrap' }}>
+            {annotPalette.map((hex: string, idx: number) => {
+              const cnName = annotPaletteNames[idx] || '';
+              const colorDesc = cnName ? `${cnName} (${hex})` : hex;
+              return (
+                <button
+                  key={hex}
+                  type="button"
+                  aria-label={`本机画笔颜色 ${colorDesc}`}
+                  title={`本机画笔颜色：${colorDesc}`}
+                  onClick={() => setAnnotColor(hex)}
+                  style={{
+                    width: '18px',
+                    height: '18px',
+                    minWidth: '18px',
+                    padding: 0,
+                    borderRadius: '50%',
+                    background: hex,
+                    border: annotColor === hex ? '2px solid var(--text)' : '1px solid var(--border)',
+                    transform: annotColor === hex ? 'scale(1.15)' : undefined,
+                  }}
+                />
+              );
+            })}
+          </span>
+          <label class="row" style={{ gap: '4px', fontSize: '12px', cursor: 'pointer' }}>
+            <input
+              id="annotHostLaserChk"
+              type="checkbox"
+              checked={annotLaser}
+              onChange={(e) => setAnnotLaser((e.currentTarget as HTMLInputElement).checked)}
+            />
+            <span>激光笔</span>
+          </label>
+          {annotations?.native_overlay_supported && (
+            <button
+              type="button"
+              id="btnToggleHostDraw"
+              class={activeHostDraw?.screen_id === annotScreen ? 'warn' : 'primary'}
+              style={{ padding: '4px 10px', fontSize: '12px' }}
+              disabled={annotBusy}
+              onClick={() => void toggleHostDraw()}
+            >
+              {activeHostDraw?.screen_id === annotScreen ? '退出本机涂鸦 (Esc)' : '在本机屏幕涂鸦'}
+            </button>
+          )}
+          <button
+            type="button"
+            id="btnAnnotAdminUndo"
+            style={{ padding: '4px 10px', fontSize: '12px' }}
+            onClick={() => void undoScreenAnnotation()}
+          >
+            撤销一笔
+          </button>
+          <button
+            type="button"
+            id="btnAnnotAdminClear"
+            style={{ padding: '4px 10px', fontSize: '12px' }}
+            onClick={() => void clearScreenAnnotations(false)}
+          >
+            清当前屏
+          </button>
+          <button
+            type="button"
+            id="btnAnnotAdminClearAll"
+            style={{ padding: '4px 10px', fontSize: '12px' }}
+            onClick={() => void clearScreenAnnotations(true)}
+          >
+            清全部
+          </button>
+          {onOpenHotkeys && (
+            <button
+              type="button"
+              id="btnGotoHotkeysManager"
+              style={{ padding: '4px 10px', fontSize: '12px' }}
+              onClick={onOpenHotkeys}
+            >
+              快捷键管理 →
+            </button>
+          )}
+        </div>
+        {activeAnnotHotkeys.length > 0 && (
+          <div style={{ color: 'var(--muted)', fontSize: '11px', marginTop: '6px' }}>
+            当前涂鸦快捷键：
+            {activeAnnotHotkeys.map((h, i) => (
+              <span key={h.id}>
+                {i > 0 ? ' · ' : ''}
+                <code>{h.keys}</code>
+              </span>
+            ))}
+          </div>
+        )}
+        <div style={{ color: 'var(--muted)', fontSize: '11px', marginTop: '4px' }}>
+          每位网页观众与 iPad 连接后自动分配专属中国传统色（茜红、霁蓝、竹青等），多人可同时涂鸦；iPad 原生扩展屏可通过边缘手势或上方「iPad涂鸦」直画且不移动电脑光标，所有快捷键均可在「画质与手势 → 快捷键管理」统一配置。
+        </div>
       </div>
     </CollapsibleCard>
   );

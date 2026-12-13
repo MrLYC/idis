@@ -251,6 +251,67 @@ impl ParsedHotkey {
             }
         }
     }
+
+    /// Resolve this parsed shortcut to its macOS HIToolbox virtual keycode (`kVK_*`)
+    /// for Carbon `RegisterEventHotKey`.
+    pub fn macos_virtual_keycode(&self) -> Option<u32> {
+        if let Some(kc) = self.key_code {
+            return Some(kc as u32);
+        }
+        let b = u8::try_from(self.ch?).ok()?.to_ascii_lowercase();
+        let vk: u32 = match b {
+            b'a' => 0x00,
+            b's' => 0x01,
+            b'd' => 0x02,
+            b'f' => 0x03,
+            b'h' => 0x04,
+            b'g' => 0x05,
+            b'z' => 0x06,
+            b'x' => 0x07,
+            b'c' => 0x08,
+            b'v' => 0x09,
+            b'b' => 0x0B,
+            b'q' => 0x0C,
+            b'w' => 0x0D,
+            b'e' => 0x0E,
+            b'r' => 0x0F,
+            b'y' => 0x10,
+            b't' => 0x11,
+            b'1' => 0x12,
+            b'2' => 0x13,
+            b'3' => 0x14,
+            b'4' => 0x15,
+            b'6' => 0x16,
+            b'5' => 0x17,
+            b'=' => 0x18,
+            b'9' => 0x19,
+            b'7' => 0x1A,
+            b'-' => 0x1B,
+            b'8' => 0x1C,
+            b'0' => 0x1D,
+            b']' => 0x1E,
+            b'o' => 0x1F,
+            b'u' => 0x20,
+            b'[' => 0x21,
+            b'i' => 0x22,
+            b'p' => 0x23,
+            b'l' => 0x25,
+            b'j' => 0x26,
+            b'\'' => 0x27,
+            b'k' => 0x28,
+            b';' => 0x29,
+            b'\\' => 0x2A,
+            b',' => 0x2B,
+            b'/' => 0x2C,
+            b'n' => 0x2D,
+            b'm' => 0x2E,
+            b'.' => 0x2F,
+            b' ' => 0x31,
+            b'`' => 0x32,
+            _ => return None,
+        };
+        Some(vk)
+    }
 }
 
 /// Parse and canonicalize a hotkey string such as `"ctrl+left"`, `"cmd+shift+4"`, `"cmd+tab"`, or `"space"`.
@@ -400,6 +461,10 @@ pub enum GestureAction {
     LockHost,
     /// Disable Web extended-screen sharing (clears viewer passcode, kicks viewers, closes viewer port).
     CloseWebSharing,
+    /// Toggle direct cursor-free annotation drawing mode on this iPad's extended display.
+    ToggleAnnotation,
+    /// Clear all annotation strokes on this iPad's extended display.
+    ClearAnnotations,
     /// Inject a custom keyboard shortcut (e.g. `ctrl+left`, `cmd+tab`, `ctrl+up`).
     /// Optional `move_cursor_to_ipad` overrides global `EdgeGesturesConfig::move_cursor_on_hotkey`
     /// for this slot when set (`Some(true)` moves host cursor onto iPad before injecting the key).
@@ -470,6 +535,8 @@ impl GestureAction {
             }
             Self::LockHost => "锁定电脑屏幕".to_string(),
             Self::CloseWebSharing => "关闭网页分享".to_string(),
+            Self::ToggleAnnotation => "切换本屏涂鸦".to_string(),
+            Self::ClearAnnotations => "清空本屏涂鸦".to_string(),
             Self::Hotkey {
                 keys,
                 move_cursor_to_ipad,
@@ -1276,6 +1343,422 @@ impl LowPowerConfig {
     }
 }
 
+fn default_annot_hk_toggle_draw() -> String {
+    "ctrl+alt+a".to_string()
+}
+
+fn default_annot_hk_toggle_enabled() -> String {
+    "ctrl+alt+p".to_string()
+}
+
+fn default_annot_hk_clear() -> String {
+    "ctrl+alt+x".to_string()
+}
+
+/// Configurable host-side global shortcuts for screen annotations (empty string disables a slot).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnnotationHotkeysConfig {
+    /// Start or pause local Host mouse/trackpad drawing on the display currently under the cursor.
+    #[serde(default = "default_annot_hk_toggle_draw")]
+    pub toggle_draw: String,
+    /// Globally enable or pause screen annotations (`allow_annotations`).
+    #[serde(default = "default_annot_hk_toggle_enabled")]
+    pub toggle_enabled: String,
+    /// Clear all annotation strokes across all screens.
+    #[serde(default = "default_annot_hk_clear")]
+    pub clear: String,
+}
+
+impl Default for AnnotationHotkeysConfig {
+    fn default() -> Self {
+        Self {
+            toggle_draw: default_annot_hk_toggle_draw(),
+            toggle_enabled: default_annot_hk_toggle_enabled(),
+            clear: default_annot_hk_clear(),
+        }
+    }
+}
+
+impl AnnotationHotkeysConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn has_any_enabled(&self) -> bool {
+        !self.toggle_draw.trim().is_empty()
+            || !self.toggle_enabled.trim().is_empty()
+            || !self.clear.trim().is_empty()
+    }
+
+    fn validate_slot(label: &str, raw: &str) -> Result<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(String::new());
+        }
+        let parsed = parse_hotkey_spec(trimmed)
+            .with_context(|| format!("{label}快捷键无效"))?;
+        if parsed.modifiers == 0 {
+            return Err(anyhow!(
+                "{label}全局快捷键必须包含修饰键（如 ctrl+alt+a、cmd+shift+d）"
+            ));
+        }
+        if parsed.macos_virtual_keycode().is_none() {
+            return Err(anyhow!("{label}快捷键暂不支持此主键: {trimmed:?}"));
+        }
+        Ok(parsed.canonical)
+    }
+
+    pub fn validate_and_normalize(&mut self) -> Result<()> {
+        self.toggle_draw = Self::validate_slot("启用/暂停本机涂鸦", &self.toggle_draw)?;
+        self.toggle_enabled = Self::validate_slot("全局启用/暂停涂鸦", &self.toggle_enabled)?;
+        self.clear = Self::validate_slot("清理涂鸦标记", &self.clear)?;
+        let slots = [
+            ("启用/暂停本机涂鸦", &self.toggle_draw),
+            ("全局启用/暂停涂鸦", &self.toggle_enabled),
+            ("清理涂鸦标记", &self.clear),
+        ];
+        for i in 0..slots.len() {
+            if slots[i].1.is_empty() {
+                continue;
+            }
+            for j in (i + 1)..slots.len() {
+                if slots[i].1 == slots[j].1 {
+                    return Err(anyhow!(
+                        "涂鸦快捷键冲突：「{}」与「{}」不能使用相同的快捷键 ({})",
+                        slots[i].0,
+                        slots[j].0,
+                        slots[i].1
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve each non-empty slot to `(macos_virtual_keycode, modifiers_mask)`.
+    pub fn resolved_bindings(&self) -> [Option<(u32, u8)>; 3] {
+        let resolve = |s: &str| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let parsed = parse_hotkey_spec(trimmed).ok()?;
+            if parsed.modifiers == 0 {
+                return None;
+            }
+            Some((parsed.macos_virtual_keycode()?, parsed.modifiers))
+        };
+        [
+            resolve(&self.toggle_draw),
+            resolve(&self.toggle_enabled),
+            resolve(&self.clear),
+        ]
+    }
+}
+
+pub const MAX_GLOBAL_HOTKEYS: usize = 32;
+
+/// Unified action triggered by a host-side global keyboard shortcut.
+/// Covers all screen-annotation host controls PLUS every iPad edge-gesture action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GlobalHotkeyAction {
+    /// Start or pause local Host mouse/trackpad drawing on the display currently under the cursor.
+    ToggleHostDraw,
+    /// Globally enable or pause screen annotations (`allow_annotations`).
+    ToggleAnnotationsEnabled,
+    /// Clear all annotation strokes across all screens.
+    ClearAllAnnotations,
+    /// Soft-toggle streaming pause/resume on the active iPad session.
+    TogglePause,
+    /// Disconnect the active iPad session and release its virtual display.
+    Disconnect,
+    /// Toggle remote touch/keyboard input (`allow_input`).
+    ToggleInput,
+    /// Toggle global low-power mode.
+    ToggleLowPower,
+    /// Cycle through available presets (built-in and custom).
+    CyclePreset,
+    /// Apply a specific named preset.
+    ApplyPreset { preset: String },
+    /// Request an immediate IDR keyframe refresh across active sessions/viewers.
+    RequestKeyframe,
+    /// Capture a PNG screenshot into `<screenshot_dir>/idis-YYYY-MM-DD/`.
+    Screenshot,
+    /// Start or stop continuous screenshot capture.
+    ToggleAutoScreenshot {
+        #[serde(default = "default_true")]
+        use_ipad_screen: bool,
+    },
+    /// Immediately lock the host computer screen.
+    LockHost,
+    /// Pause/close Web extended-screen sharing.
+    CloseWebSharing,
+    /// Toggle cursor-free iPad direct annotation mode (falls back to Host draw if no iPad is online).
+    ToggleAnnotation,
+    /// Clear all annotations on the screen currently under the cursor (or active iPad screen).
+    ClearAnnotations,
+    /// Inject a custom keyboard shortcut (e.g. `ctrl+left`, `cmd+tab`, `space`).
+    Hotkey {
+        keys: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        move_cursor_to_ipad: Option<bool>,
+    },
+    /// Inject a mouse right-click on the active iPad display.
+    RightClick,
+    /// Inject a vertical mouse wheel scroll on the active iPad display.
+    Scroll { delta: i32 },
+}
+
+impl GlobalHotkeyAction {
+    pub fn requires_host_input(&self) -> bool {
+        matches!(
+            self,
+            Self::Hotkey { .. } | Self::RightClick | Self::Scroll { .. }
+        )
+    }
+
+    pub fn validate_and_normalize(&mut self) -> Result<()> {
+        match self {
+            Self::ApplyPreset { preset } => {
+                *preset = ConfigPreset::sanitize_name(preset)?;
+            }
+            Self::Hotkey { keys, .. } => {
+                let parsed = parse_hotkey_spec(keys)?;
+                *keys = parsed.canonical;
+            }
+            Self::Scroll { delta } => {
+                *delta = (*delta).clamp(-1000, 1000);
+                if *delta == 0 {
+                    *delta = -120;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            Self::ToggleHostDraw => "启用/暂停本机屏幕涂鸦".to_string(),
+            Self::ToggleAnnotationsEnabled => "全局启用/暂停涂鸦功能".to_string(),
+            Self::ClearAllAnnotations => "清理全部屏幕涂鸦".to_string(),
+            Self::TogglePause => "暂停/恢复 iPad 投屏".to_string(),
+            Self::Disconnect => "断开 iPad 投屏".to_string(),
+            Self::ToggleInput => "开关远程控屏".to_string(),
+            Self::ToggleLowPower => "开关省电模式".to_string(),
+            Self::CyclePreset => "循环切换预设".to_string(),
+            Self::ApplyPreset { preset } => format!("应用预设: {preset}"),
+            Self::RequestKeyframe => "刷新关键帧".to_string(),
+            Self::Screenshot => "截屏并保存".to_string(),
+            Self::ToggleAutoScreenshot { use_ipad_screen } => {
+                if *use_ipad_screen {
+                    "开关持续截屏 (iPad 屏幕)".to_string()
+                } else {
+                    "开关持续截屏 (按持续截屏配置)".to_string()
+                }
+            }
+            Self::LockHost => "锁定电脑屏幕".to_string(),
+            Self::CloseWebSharing => "暂停网页观看".to_string(),
+            Self::ToggleAnnotation => "切换 iPad 涂鸦模式".to_string(),
+            Self::ClearAnnotations => "清空当前屏涂鸦".to_string(),
+            Self::Hotkey {
+                keys,
+                move_cursor_to_ipad,
+            } => {
+                if *move_cursor_to_ipad == Some(true) {
+                    format!("转发快捷键: {keys} (移鼠标到 iPad)")
+                } else {
+                    format!("转发快捷键: {keys}")
+                }
+            }
+            Self::RightClick => "模拟鼠标右键".to_string(),
+            Self::Scroll { delta } => {
+                if *delta > 0 {
+                    format!("向上滚动 ({delta})")
+                } else {
+                    format!("向下滚动 ({delta})")
+                }
+            }
+        }
+    }
+
+    /// Convert edge-gesture-compatible variants to `GestureAction` (returns `None` for Host-only annotation actions).
+    pub fn to_gesture_action(&self) -> Option<GestureAction> {
+        Some(match self {
+            Self::ToggleHostDraw
+            | Self::ToggleAnnotationsEnabled
+            | Self::ClearAllAnnotations => return None,
+            Self::TogglePause => GestureAction::TogglePause,
+            Self::Disconnect => GestureAction::Disconnect,
+            Self::ToggleInput => GestureAction::ToggleInput,
+            Self::ToggleLowPower => GestureAction::ToggleLowPower,
+            Self::CyclePreset => GestureAction::CyclePreset,
+            Self::ApplyPreset { preset } => GestureAction::ApplyPreset {
+                preset: preset.clone(),
+            },
+            Self::RequestKeyframe => GestureAction::RequestKeyframe,
+            Self::Screenshot => GestureAction::Screenshot,
+            Self::ToggleAutoScreenshot { use_ipad_screen } => GestureAction::ToggleAutoScreenshot {
+                use_ipad_screen: *use_ipad_screen,
+            },
+            Self::LockHost => GestureAction::LockHost,
+            Self::CloseWebSharing => GestureAction::CloseWebSharing,
+            Self::ToggleAnnotation => GestureAction::ToggleAnnotation,
+            Self::ClearAnnotations => GestureAction::ClearAnnotations,
+            Self::Hotkey {
+                keys,
+                move_cursor_to_ipad,
+            } => GestureAction::Hotkey {
+                keys: keys.clone(),
+                move_cursor_to_ipad: *move_cursor_to_ipad,
+            },
+            Self::RightClick => GestureAction::RightClick,
+            Self::Scroll { delta } => GestureAction::Scroll { delta: *delta },
+        })
+    }
+}
+
+/// One configurable entry in the unified Host Global Hotkey Manager (`global_hotkeys`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalHotkeyEntry {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub keys: String,
+    pub action: GlobalHotkeyAction,
+}
+
+impl GlobalHotkeyEntry {
+    pub fn resolved_binding(&self) -> Option<(u32, u8)> {
+        if !self.enabled {
+            return None;
+        }
+        let trimmed = self.keys.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let parsed = parse_hotkey_spec(trimmed).ok()?;
+        if parsed.modifiers == 0 {
+            return None;
+        }
+        Some((parsed.macos_virtual_keycode()?, parsed.modifiers))
+    }
+}
+
+pub fn default_global_hotkeys() -> Vec<GlobalHotkeyEntry> {
+    vec![
+        GlobalHotkeyEntry {
+            id: "annot-draw".to_string(),
+            enabled: true,
+            keys: default_annot_hk_toggle_draw(),
+            action: GlobalHotkeyAction::ToggleHostDraw,
+        },
+        GlobalHotkeyEntry {
+            id: "annot-toggle".to_string(),
+            enabled: true,
+            keys: default_annot_hk_toggle_enabled(),
+            action: GlobalHotkeyAction::ToggleAnnotationsEnabled,
+        },
+        GlobalHotkeyEntry {
+            id: "annot-clear".to_string(),
+            enabled: true,
+            keys: default_annot_hk_clear(),
+            action: GlobalHotkeyAction::ClearAllAnnotations,
+        },
+    ]
+}
+
+pub fn is_default_global_hotkeys(entries: &[GlobalHotkeyEntry]) -> bool {
+    entries == default_global_hotkeys().as_slice()
+}
+
+pub fn validate_global_hotkeys(entries: &mut [GlobalHotkeyEntry]) -> Result<()> {
+    if entries.len() > MAX_GLOBAL_HOTKEYS {
+        return Err(anyhow!("全局快捷键数量不能超过 {MAX_GLOBAL_HOTKEYS} 条"));
+    }
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut seen_keys: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut next_id = 1usize;
+    for (idx, entry) in entries.iter_mut().enumerate() {
+        let mut clean_id: String = entry
+            .id
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(40)
+            .collect();
+        if clean_id.is_empty() || !seen_ids.insert(clean_id.clone()) {
+            loop {
+                let candidate = format!("hk-{next_id}");
+                next_id += 1;
+                if seen_ids.insert(candidate.clone()) {
+                    clean_id = candidate;
+                    break;
+                }
+            }
+        }
+        entry.id = clean_id;
+        entry
+            .action
+            .validate_and_normalize()
+            .with_context(|| format!("第 {} 条快捷键动作配置无效", idx + 1))?;
+        let trimmed_keys = entry.keys.trim();
+        if trimmed_keys.is_empty() {
+            if entry.enabled {
+                return Err(anyhow!(
+                    "第 {} 条快捷键「{}」已启用但未填写按键组合",
+                    idx + 1,
+                    entry.action.describe()
+                ));
+            }
+            entry.keys.clear();
+            continue;
+        }
+        let parsed = parse_hotkey_spec(trimmed_keys)
+            .with_context(|| format!("第 {} 条快捷键「{}」无效", idx + 1, entry.action.describe()))?;
+        if parsed.modifiers == 0 {
+            return Err(anyhow!(
+                "第 {} 条快捷键「{}」必须包含修饰键（如 ctrl+alt+a、cmd+shift+d）",
+                idx + 1,
+                entry.action.describe()
+            ));
+        }
+        if parsed.macos_virtual_keycode().is_none() {
+            return Err(anyhow!(
+                "第 {} 条快捷键「{}」暂不支持此主键: {:?}",
+                idx + 1,
+                entry.action.describe(),
+                trimmed_keys
+            ));
+        }
+        entry.keys = parsed.canonical;
+        if entry.enabled {
+            if let Some(prev_desc) = seen_keys.insert(entry.keys.clone(), entry.action.describe()) {
+                return Err(anyhow!(
+                    "全局快捷键冲突：「{}」与「{}」不能使用相同的快捷键 ({})",
+                    prev_desc,
+                    entry.action.describe(),
+                    entry.keys
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolve all enabled global hotkeys into `(entry_index, macos_vk, modifiers_mask)`.
+pub fn resolve_global_hotkey_bindings(entries: &[GlobalHotkeyEntry]) -> Vec<(usize, u32, u8)> {
+    entries
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, e)| e.resolved_binding().map(|(vk, m)| (idx, vk, m)))
+        .collect()
+}
+
 /// Unified YAML configuration model saved at `~/.config/idis.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserConfigFile {
@@ -1285,6 +1768,13 @@ pub struct UserConfigFile {
     pub low_power_policy: LowPowerConfig,
     #[serde(default)]
     pub allow_input: bool,
+    #[serde(default = "default_true")]
+    pub allow_annotations: bool,
+    #[serde(default = "default_global_hotkeys", skip_serializing_if = "is_default_global_hotkeys")]
+    pub global_hotkeys: Vec<GlobalHotkeyEntry>,
+    /// Legacy alias migrated into `global_hotkeys` during load (never re-serialized).
+    #[serde(default, skip_serializing)]
+    pub annotation_hotkeys: Option<AnnotationHotkeysConfig>,
     #[serde(default)]
     pub client_cursor: bool,
     #[serde(default = "default_true")]
@@ -1378,6 +1868,9 @@ impl Default for UserConfigFile {
             low_power: false,
             low_power_policy: LowPowerConfig::default(),
             allow_input: false,
+            allow_annotations: true,
+            global_hotkeys: default_global_hotkeys(),
+            annotation_hotkeys: None,
             client_cursor: false,
             sidecar_touch: true,
             max_extended_screens: default_max_extended_screens(),
@@ -1557,6 +2050,32 @@ impl UserConfigFile {
         self.web.mirror_screen = normalize_mirror_screen_id(&self.web.mirror_screen);
         self.polling.normalize();
         self.low_power_policy.normalize();
+        if let Some(mut legacy) = self.annotation_hotkeys.take() {
+            legacy.validate_and_normalize()?;
+            if is_default_global_hotkeys(&self.global_hotkeys) {
+                self.global_hotkeys = vec![
+                    GlobalHotkeyEntry {
+                        id: "annot-draw".to_string(),
+                        enabled: !legacy.toggle_draw.is_empty(),
+                        keys: legacy.toggle_draw,
+                        action: GlobalHotkeyAction::ToggleHostDraw,
+                    },
+                    GlobalHotkeyEntry {
+                        id: "annot-toggle".to_string(),
+                        enabled: !legacy.toggle_enabled.is_empty(),
+                        keys: legacy.toggle_enabled,
+                        action: GlobalHotkeyAction::ToggleAnnotationsEnabled,
+                    },
+                    GlobalHotkeyEntry {
+                        id: "annot-clear".to_string(),
+                        enabled: !legacy.clear.is_empty(),
+                        keys: legacy.clear,
+                        action: GlobalHotkeyAction::ClearAllAnnotations,
+                    },
+                ];
+            }
+        }
+        validate_global_hotkeys(&mut self.global_hotkeys)?;
         self.active_preset = self
             .active_preset
             .as_deref()
@@ -2091,5 +2610,99 @@ gestures:
         assert!(normalize_ffmpeg_path("./ffmpeg").is_err());
         assert!(normalize_ffmpeg_path("/bin/sh").is_err());
         assert!(normalize_ffmpeg_path("python3").is_err());
+    }
+
+    #[test]
+    fn global_hotkeys_and_ipad_annotation_gestures_validate_and_roundtrip() {
+        let mut defaults = default_global_hotkeys();
+        validate_global_hotkeys(&mut defaults).unwrap();
+        let bindings = resolve_global_hotkey_bindings(&defaults);
+        assert_eq!(bindings.len(), 3);
+        assert_eq!(bindings[0], (0, 0x00, KEY_MOD_CTRL | KEY_MOD_ALT)); // a
+        assert_eq!(bindings[1], (1, 0x23, KEY_MOD_CTRL | KEY_MOD_ALT)); // p
+        assert_eq!(bindings[2], (2, 0x07, KEY_MOD_CTRL | KEY_MOD_ALT)); // x
+
+        // Custom list combining annotation actions + edge-gesture actions
+        let mut custom = vec![
+            GlobalHotkeyEntry {
+                id: "annot-draw".to_string(),
+                enabled: true,
+                keys: "CMD + SHIFT + D".to_string(),
+                action: GlobalHotkeyAction::ToggleHostDraw,
+            },
+            GlobalHotkeyEntry {
+                id: "hk-input".to_string(),
+                enabled: true,
+                keys: "ctrl+opt+i".to_string(),
+                action: GlobalHotkeyAction::ToggleInput,
+            },
+            GlobalHotkeyEntry {
+                id: "hk-disabled".to_string(),
+                enabled: false,
+                keys: "".to_string(),
+                action: GlobalHotkeyAction::LockHost,
+            },
+            GlobalHotkeyEntry {
+                id: "hk-scroll".to_string(),
+                enabled: true,
+                keys: "ctrl+alt+down".to_string(),
+                action: GlobalHotkeyAction::Scroll { delta: 0 }, // normalized to -120
+            },
+        ];
+        validate_global_hotkeys(&mut custom).unwrap();
+        assert_eq!(custom[0].keys, "shift+cmd+d");
+        assert_eq!(custom[1].keys, "ctrl+alt+i");
+        assert_eq!(custom[3].action, GlobalHotkeyAction::Scroll { delta: -120 });
+        assert_eq!(resolve_global_hotkey_bindings(&custom).len(), 3);
+
+        // Plain key without modifier must be rejected
+        let mut bad_plain = vec![GlobalHotkeyEntry {
+            id: "bad1".to_string(),
+            enabled: true,
+            keys: "a".to_string(),
+            action: GlobalHotkeyAction::ToggleInput,
+        }];
+        assert!(validate_global_hotkeys(&mut bad_plain).is_err());
+
+        // Duplicate binding across two enabled slots must be rejected
+        let mut bad_dup = vec![
+            GlobalHotkeyEntry {
+                id: "d1".to_string(),
+                enabled: true,
+                keys: "ctrl+alt+a".to_string(),
+                action: GlobalHotkeyAction::ToggleHostDraw,
+            },
+            GlobalHotkeyEntry {
+                id: "d2".to_string(),
+                enabled: true,
+                keys: "ctrl+alt+a".to_string(),
+                action: GlobalHotkeyAction::ToggleLowPower,
+            },
+        ];
+        assert!(validate_global_hotkeys(&mut bad_dup).is_err());
+
+        // Legacy `annotation_hotkeys` YAML migrates smoothly into `global_hotkeys`
+        let legacy_yaml = "annotation_hotkeys:\n  toggle_draw: cmd+shift+a\n  toggle_enabled: ''\n  clear: ctrl+alt+k\n";
+        let migrated = UserConfigFile::from_yaml_str(legacy_yaml).unwrap();
+        assert_eq!(migrated.global_hotkeys.len(), 3);
+        assert_eq!(migrated.global_hotkeys[0].keys, "shift+cmd+a");
+        assert!(!migrated.global_hotkeys[1].enabled);
+        assert_eq!(migrated.global_hotkeys[2].keys, "ctrl+alt+k");
+
+        // YAML roundtrip + iPad annotation edge gestures
+        let mut cfg = UserConfigFile {
+            global_hotkeys: custom.clone(),
+            ..UserConfigFile::default()
+        };
+        cfg.gestures.left_top_swipe_right = GestureAction::ToggleAnnotation;
+        cfg.gestures.right_bottom_swipe_left = GestureAction::ClearAnnotations;
+        assert!(!GestureAction::ToggleAnnotation.requires_host_input());
+        assert!(!GestureAction::ClearAnnotations.requires_host_input());
+        let yaml = cfg.to_yaml_string().unwrap();
+        assert!(yaml.contains("global_hotkeys:"));
+        let parsed = UserConfigFile::from_yaml_str(&yaml).unwrap();
+        assert_eq!(parsed.global_hotkeys, custom);
+        assert_eq!(parsed.gestures.left_top_swipe_right, GestureAction::ToggleAnnotation);
+        assert_eq!(parsed.gestures.right_bottom_swipe_left, GestureAction::ClearAnnotations);
     }
 }

@@ -199,6 +199,9 @@ impl SessionRegistry {
             low_power: self.is_low_power(),
             low_power_policy: self.low_power_policy(),
             allow_input: self.is_input_allowed(),
+            allow_annotations: self.is_annotations_allowed(),
+            global_hotkeys: self.global_hotkeys(),
+            annotation_hotkeys: None,
             client_cursor: self.is_client_cursor(),
             sidecar_touch: self.is_sidecar_touch(),
             max_extended_screens: self.max_extended_screens(),
@@ -493,6 +496,16 @@ impl SessionRegistry {
         };
 
         let prev_allow = self.allow_input.swap(eff_cfg.allow_input, Ordering::AcqRel);
+        self.allow_annotations
+            .store(eff_cfg.allow_annotations, Ordering::Release);
+        {
+            let mut hk = self.global_hotkeys.lock().unwrap();
+            *hk = eff_cfg.global_hotkeys.clone();
+        }
+        if self.backend.supports_global_hotkeys() {
+            let bindings = crate::user_config::resolve_global_hotkey_bindings(&eff_cfg.global_hotkeys);
+            self.backend.set_global_hotkeys(&bindings);
+        }
         if prev_allow && !eff_cfg.allow_input {
             self.release_all_stuck_mouse_buttons();
             self.revoke_web_controller("allow_input_disabled");

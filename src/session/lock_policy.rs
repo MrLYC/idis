@@ -284,6 +284,8 @@ impl SessionRegistry {
             return false;
         }
         self.stop_auto_screenshot_if_stop_on_lock();
+        // Exit any Host local drawing overlay & clear active annotations on host lock for privacy.
+        self.admin_clear_annotations(None);
         true
     }
 

@@ -792,6 +792,42 @@ pub trait DisplayBackend: Send + Sync {
         false
     }
 
+    /// Whether the platform renders native per-display transparent click-through annotation overlays.
+    fn supports_native_annotation_overlay(&self) -> bool {
+        false
+    }
+
+    /// Push updated annotation overlay JSON (`{draw_mode, draw_color, draw_laser, strokes}`) to `display_id`.
+    fn update_screen_annotations(&self, _display_id: u32, _payload_json: &str) {}
+
+    /// Clear & hide all native screen annotation overlays.
+    fn clear_all_screen_annotations(&self) {}
+
+    /// Register callback for Host local mouse/trackpad drawing events on the native overlay:
+    /// `(display_id, kind: 0=down 1=drag 2=up 3=esc_exit, norm_x, norm_y)`.
+    fn install_host_annotation_callback(
+        &self,
+        _cb: std::sync::Arc<dyn Fn(u32, i32, f32, f32) + Send + Sync>,
+    ) -> bool {
+        false
+    }
+
+    /// Whether the platform supports host-side global hotkeys.
+    fn supports_global_hotkeys(&self) -> bool {
+        false
+    }
+
+    /// Register callback for host global hotkeys: `(slot_index, cursor_display_id)`.
+    fn install_global_hotkey_callback(
+        &self,
+        _cb: std::sync::Arc<dyn Fn(usize, u32) + Send + Sync>,
+    ) -> bool {
+        false
+    }
+
+    /// Register active host global hotkey bindings: `(slot_index, macos_vk, modifiers_mask)`.
+    fn set_global_hotkeys(&self, _bindings: &[(usize, u32, u8)]) {}
+
     fn start_capture(
         &self,
         params: &CaptureParams,

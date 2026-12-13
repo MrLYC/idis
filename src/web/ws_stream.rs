@@ -648,6 +648,66 @@ pub(super) fn handle_ws_stream(
                                                 }
                                             }
                                         }
+                                        Some("annotate_start") => {
+                                            let color = val.get("color").and_then(|v| v.as_str());
+                                            let width = val
+                                                .get("width")
+                                                .and_then(|v| v.as_f64())
+                                                .unwrap_or(4.0) as f32;
+                                            let laser = val
+                                                .get("laser")
+                                                .and_then(|v| v.as_bool())
+                                                .unwrap_or(false);
+                                            let x = val.get("x").and_then(|v| v.as_f64());
+                                            let y = val.get("y").and_then(|v| v.as_f64());
+                                            if let (Some(nx), Some(ny)) = (x, y) {
+                                                let _ = reader_registry.viewer_annotation_start(
+                                                    viewer_id,
+                                                    color,
+                                                    width,
+                                                    laser,
+                                                    nx as f32,
+                                                    ny as f32,
+                                                );
+                                            }
+                                        }
+                                        Some("annotate_move") => {
+                                            if let Some(arr) = val.get("points").and_then(|v| v.as_array()) {
+                                                let mut pts = Vec::with_capacity(arr.len().min(64));
+                                                for item in arr.iter().take(64) {
+                                                    if let Some(pair) = item.as_array() {
+                                                        if pair.len() >= 2 {
+                                                            if let (Some(px), Some(py)) = (
+                                                                pair[0].as_f64(),
+                                                                pair[1].as_f64(),
+                                                            ) {
+                                                                pts.push([px as f32, py as f32]);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if !pts.is_empty() {
+                                                    let _ = reader_registry
+                                                        .viewer_annotation_append(viewer_id, &pts);
+                                                }
+                                            }
+                                        }
+                                        Some("annotate_end") => {
+                                            let _ = reader_registry
+                                                .viewer_annotation_finish(viewer_id);
+                                        }
+                                        Some("annotate_undo") => {
+                                            let _ = reader_registry
+                                                .viewer_annotation_undo(viewer_id);
+                                        }
+                                        Some("annotate_clear") => {
+                                            let clear_all = val
+                                                .get("scope")
+                                                .and_then(|v| v.as_str())
+                                                .is_some_and(|s| s.eq_ignore_ascii_case("all"));
+                                            let _ = reader_registry
+                                                .viewer_annotation_clear(viewer_id, clear_all);
+                                        }
                                         Some("clipboard_write") => {
                                             let text = val
                                                 .get("text")
@@ -764,6 +824,9 @@ pub(super) fn handle_ws_stream(
     let mut last_sent_control = false;
     let mut last_sent_can_toggle = false;
     let mut last_sent_cursor_enabled = false;
+    let initial_annot_ver = state.registry.annotation_version();
+    let mut last_sent_annot_ver: u64 = 0;
+    let mut last_sent_annot_screen = String::new();
     let mut last_sent_source: Option<(&'static str, bool)> = None;
     let mut last_sent_epoch: u64 = 0;
     let mut last_sent_init_gen: u64 = 0;
@@ -1147,6 +1210,52 @@ pub(super) fn handle_ws_stream(
                 break;
             }
             last_sent_cursor_enabled = cur_cursor_enabled;
+        }
+
+        // 2e) Bidirectional multi-viewer screen annotations (`annotation_state` edge push).
+        //     Defer the initial state until the first video frame has been emitted — or until an
+        //     annotation mutates or 250ms elapses on an idle screen — so the initial WS
+        //     `init` + `0x01 ftyp` + `0x02 moof` framing order remains strictly preserved.
+        if !is_preview_only {
+            let cur_annot_ver = state.registry.annotation_version();
+            let cur_annot_screen = state.registry.viewer_effective_annotation_screen(viewer_id);
+            let annot_ready = first_frame_sent
+                || last_sent_media_at.is_some()
+                || cur_annot_ver != initial_annot_ver
+                || screen_started_at.elapsed() >= Duration::from_millis(250);
+            if annot_ready
+                && (cur_annot_ver != last_sent_annot_ver
+                    || cur_annot_screen != last_sent_annot_screen)
+            {
+                let meta = state
+                    .registry
+                    .annotation_state_for_viewer(viewer_id)
+                    .to_string();
+                let mut w = shared_writer.lock().unwrap();
+                if kicked_io.load(Ordering::Acquire) {
+                    if state.registry.is_web_lock_disconnect_blocking() {
+                        kicked_by_lock = true;
+                    } else {
+                        kicked_by_admin = true;
+                    }
+                    break;
+                }
+                if main_write_failed.load(Ordering::Acquire)
+                    || write_ws_frame_web_deadline(
+                        &mut w,
+                        0x1,
+                        meta.as_bytes(),
+                        Instant::now() + Duration::from_secs(5),
+                    )
+                    .is_err()
+                {
+                    write_failed = true;
+                    main_write_failed.store(true, Ordering::Release);
+                    break;
+                }
+                last_sent_annot_ver = cur_annot_ver;
+                last_sent_annot_screen = cur_annot_screen;
+            }
         }
 
         // 3) Seed a static cached IDR on initial connect or P2P->WS fallback for instant display,

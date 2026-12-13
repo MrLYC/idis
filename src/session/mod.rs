@@ -1,3 +1,4 @@
+pub mod annotation;
 mod auto_screenshot;
 mod config_store;
 mod data_channel;
@@ -133,6 +134,8 @@ pub struct SessionSnapshot {
     pub abr: Option<AbrStatusSnapshot>,
     pub target_screen: Option<String>,
     pub screen_label: String,
+    pub annotation_color: String,
+    pub annotation_draw_mode: bool,
 }
 
 /// Serializable snapshot of an active browser WebSocket viewer.
@@ -142,6 +145,7 @@ pub struct WebViewerSnapshot {
     pub peer: String,
     pub fingerprint: Option<String>,
     pub label: Option<String>,
+    pub annotation_color: String,
     pub connected_secs: u64,
     pub connected_at_unix: u64,
     pub target_screen: Option<String>,
@@ -197,6 +201,11 @@ struct ClientSession {
     /// Suppresses trailing micro-drags and `MouseUp` after a right-click tap across all OSes.
     suppress_right_click_tail: bool,
     edge_gesture: EdgeGestureTracker,
+    /// Collision-free traditional Chinese signature color assigned to this iPad session.
+    annotation_color: String,
+    /// When `true`, touches on this iPad App draw directly onto its screen annotation overlay
+    /// without injecting host mouse events or stealing the host cursor.
+    annotation_draw_mode: Arc<AtomicBool>,
     /// Optional per-session target screen override (`None` = follow global `ipad_screen_mode`;
     /// `"extend"` = independent virtual screen; `"main"` / `"vd:<id>"` / `"display:<id>"` /
     /// `"independent"` = mirror that specific display).
@@ -389,6 +398,11 @@ pub struct SessionRegistry {
     power_wifi_toggle_handler: Mutex<Option<PowerPortToggleHandler>>,
     power_web_toggle_handler: Mutex<Option<PowerPortToggleHandler>>,
     allow_input: AtomicBool,
+    allow_annotations: Arc<AtomicBool>,
+    annotations: Arc<Mutex<annotation::AnnotationStore>>,
+    annotation_version: Arc<AtomicU64>,
+    global_hotkeys: Mutex<Vec<crate::user_config::GlobalHotkeyEntry>>,
+    last_hotkey: Mutex<Option<annotation::LastHotkeySnapshot>>,
     client_cursor: Arc<AtomicBool>,
     sidecar_touch: Arc<AtomicBool>,
     web_client_cursor: Arc<AtomicBool>,
@@ -1142,6 +1156,25 @@ impl SessionRegistry {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
+        let allow_annotations = Arc::new(AtomicBool::new(
+            loaded_yaml
+                .as_ref()
+                .map(|y| y.allow_annotations)
+                .unwrap_or(true),
+        ));
+        let init_global_hotkeys = loaded_yaml
+            .as_ref()
+            .map(|y| y.global_hotkeys.clone())
+            .unwrap_or_else(crate::user_config::default_global_hotkeys);
+        let annotations = Arc::new(Mutex::new(annotation::AnnotationStore::default()));
+        let annotation_version = Arc::new(AtomicU64::new(1));
+        let sessions: Arc<Mutex<HashMap<String, ClientSession>>> = Arc::new(Mutex::new(HashMap::new()));
+        let standalone_virtual_displays: Arc<Mutex<Vec<StandaloneVirtualDisplayEntry>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let standalone_web_capture: Arc<Mutex<Option<ActiveCapture>>> = Arc::new(Mutex::new(None));
+        let custom_web_captures: Arc<Mutex<HashMap<String, ActiveCapture>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let web_subscribers: Arc<Mutex<Vec<WebSubscriberEntry>>> = Arc::new(Mutex::new(Vec::new()));
         let activity_signal = Arc::new((Mutex::new(0u64), Condvar::new()));
         let sig_for_power = activity_signal.clone();
         let power_events_active = backend.install_power_source_callback(Arc::new(move || {
@@ -1151,6 +1184,107 @@ impl SessionRegistry {
             }
             cv.notify_all();
         }));
+        {
+            let annot_cb = annotations.clone();
+            let annot_ver_cb = annotation_version.clone();
+            let backend_cb = backend.clone();
+            let sig_cb = activity_signal.clone();
+            let web_subs_cb = web_subscribers.clone();
+            backend.install_host_annotation_callback(Arc::new(move |display_id, kind, x, y| {
+                let now_ms = annotation::now_unix_ms();
+                let payload_opt: Option<(u32, String)> = {
+                    let Ok(mut store) = annot_cb.lock() else {
+                        return;
+                    };
+                    let Some(hd) = store.host_draw.clone() else {
+                        return;
+                    };
+                    if hd.display_id != display_id {
+                        return;
+                    }
+                    let mut changed = false;
+                    match kind {
+                        0 => {
+                            if let Some(sid) = store.start_stroke(
+                                &hd.screen_id,
+                                0,
+                                "本机",
+                                &hd.color,
+                                hd.width,
+                                hd.laser,
+                                x,
+                                y,
+                                now_ms,
+                            ) {
+                                if let Some(ref mut cur_hd) = store.host_draw {
+                                    cur_hd.active_stroke_id = Some(sid);
+                                }
+                                changed = true;
+                            }
+                        }
+                        1 => {
+                            changed = store.append_points(&hd.screen_id, 0, &[[x, y]], now_ms);
+                        }
+                        2 => {
+                            changed = store.finish_stroke(&hd.screen_id, 0, now_ms);
+                            if let Some(ref mut cur_hd) = store.host_draw {
+                                cur_hd.active_stroke_id = None;
+                            }
+                        }
+                        3 => {
+                            let _ = store.finish_stroke(&hd.screen_id, 0, now_ms);
+                            store.host_draw = None;
+                            store.touch();
+                            changed = true;
+                        }
+                        _ => {}
+                    }
+                    if changed {
+                        annot_ver_cb.store(store.version(), Ordering::Release);
+                        let draw_now = store
+                            .host_draw
+                            .as_ref()
+                            .filter(|h| h.screen_id == hd.screen_id);
+                        let strokes = store.strokes_for_screen(&hd.screen_id, now_ms);
+                        let json = serde_json::json!({
+                            "draw_mode": draw_now.is_some(),
+                            "draw_color": draw_now.map(|h| h.color.as_str()).unwrap_or(annotation::HOST_ANNOTATION_COLOR),
+                            "draw_laser": draw_now.is_some_and(|h| h.laser),
+                            "strokes": strokes,
+                        })
+                        .to_string();
+                        Some((display_id, json))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((did, json)) = payload_opt {
+                    backend_cb.update_screen_annotations(did, &json);
+                    let wakers: Vec<_> = web_subs_cb
+                        .lock()
+                        .ok()
+                        .map(|subs| {
+                            subs.iter()
+                                .filter(|s| !s.is_preview_only)
+                                .map(|s| s.tx.waker())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for w in wakers {
+                        w.wake();
+                    }
+                    let (ref lk, ref cv) = *sig_cb;
+                    if let Ok(mut g) = lk.lock() {
+                        *g = g.wrapping_add(1);
+                    }
+                    cv.notify_all();
+                }
+            }));
+        }
+        if backend.supports_global_hotkeys() {
+            let bindings = crate::user_config::resolve_global_hotkey_bindings(&init_global_hotkeys);
+            backend.set_global_hotkeys(&bindings);
+        }
         let reg = Self {
             config,
             backend,
@@ -1170,6 +1304,11 @@ impl SessionRegistry {
             power_wifi_toggle_handler: Mutex::new(None),
             power_web_toggle_handler: Mutex::new(None),
             allow_input,
+            allow_annotations,
+            annotations,
+            annotation_version,
+            global_hotkeys: Mutex::new(init_global_hotkeys),
+            last_hotkey: Mutex::new(None),
             client_cursor,
             sidecar_touch,
             web_client_cursor,
@@ -1201,17 +1340,17 @@ impl SessionRegistry {
             virtual_display_shutdown_epoch: AtomicU64::new(1),
             virtual_display_op_lock: Mutex::new(()),
             screen_label_epoch: AtomicU64::new(1),
-            standalone_virtual_displays: Arc::new(Mutex::new(Vec::new())),
+            standalone_virtual_displays,
             ipad_video_settings_gen: Arc::new(AtomicU64::new(1)),
             web_video_settings_gen: Arc::new(AtomicU64::new(1)),
             next_session_id: AtomicU64::new(1),
             next_capture_id: AtomicU64::new(1),
-            sessions: Arc::new(Mutex::new(HashMap::new())),
-            web_subscribers: Arc::new(Mutex::new(Vec::new())),
+            sessions,
+            web_subscribers,
             last_ipad_web_frame: Arc::new(Mutex::new(None)),
             last_standalone_web_frame: Arc::new(Mutex::new(None)),
-            standalone_web_capture: Arc::new(Mutex::new(None)),
-            custom_web_captures: Arc::new(Mutex::new(HashMap::new())),
+            standalone_web_capture,
+            custom_web_captures,
             custom_web_last_frames: Arc::new(Mutex::new(HashMap::new())),
             standalone_web_resume_after: Mutex::new(None),
             web_abr_accum: Arc::new(WebAbrAccum::default()),
@@ -1942,6 +2081,9 @@ pub(super) fn unix_now_secs() -> u64 {
 impl Drop for SessionRegistry {
     fn drop(&mut self) {
         let _ = self.stop_auto_screenshot("shutdown");
+        self.admin_clear_annotations(None);
+        self.backend.set_global_hotkeys(&[]);
+        self.backend.clear_all_screen_annotations();
         self.shutdown_all_virtual_displays();
     }
 }

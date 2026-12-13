@@ -17,6 +17,7 @@ fn main() {
                 "macos/bridge_windows_clipboard.inc.m",
                 "macos/bridge_input_sidecar.inc.m",
                 "macos/bridge_topology_power.inc.m",
+                "macos/bridge_annotation.inc.m",
             ] {
                 println!("cargo:rerun-if-changed={f}");
             }
@@ -91,6 +92,7 @@ fn main() {
                 "IOSurface",
                 "IOKit",
                 "ApplicationServices",
+                "Carbon",
             ] {
                 println!("cargo:rustc-link-lib=framework={fw}");
             }

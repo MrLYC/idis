@@ -29,6 +29,8 @@ export type GestureActionKind =
   | 'toggle_auto_screenshot'
   | 'lock_host'
   | 'close_web_sharing'
+  | 'toggle_annotation'
+  | 'clear_annotations'
   | 'hotkey'
   | 'right_click'
   | 'scroll';
@@ -225,6 +227,10 @@ export interface InputStats {
 
 export interface AdminSettings {
   allow_input: boolean;
+  allow_annotations?: boolean;
+  global_hotkeys?: GlobalHotkeyEntry[];
+  global_hotkeys_supported?: boolean;
+  last_hotkey?: LastHotkeyInfo | null;
   client_cursor: boolean;
   sidecar_touch?: boolean;
   web_client_cursor?: boolean;
@@ -359,6 +365,8 @@ export interface SessionInfo {
   actual_bitrate_kbps?: number;
   target_screen?: string | null;
   screen_label?: string | null;
+  annotation_color?: string | null;
+  annotation_draw_mode?: boolean;
   abr?: {
     enabled?: boolean;
     tier?: number;
@@ -378,6 +386,7 @@ export interface WebViewerInfo {
   peer: string;
   fingerprint?: string | null;
   label?: string | null;
+  annotation_color?: string | null;
   connected_secs: number;
   target_screen?: string | null;
   screen_label?: string | null;
@@ -442,6 +451,10 @@ export interface ConfigPreset {
   polling: PollingConfig;
   low_power: boolean;
   allow_input: boolean;
+  allow_annotations?: boolean;
+  global_hotkeys?: GlobalHotkeyEntry[];
+  global_hotkeys_supported?: boolean;
+  last_hotkey?: LastHotkeyInfo | null;
 }
 
 export interface AutoScreenshotStatus {
@@ -524,12 +537,85 @@ export interface CliConfigInfo {
   has_explicit_admin_token?: boolean;
 }
 
+export interface AnnotationHostDrawState {
+  screen_id: string;
+  display_id: number;
+  color: string;
+  width: number;
+  laser: boolean;
+}
+
+export interface AnnotationScreenSummary {
+  screen_id: string;
+  stroke_count: number;
+  laser_count: number;
+}
+
+export type GlobalHotkeyActionKind =
+  | 'toggle_host_draw'
+  | 'toggle_annotations_enabled'
+  | 'clear_all_annotations'
+  | 'toggle_pause'
+  | 'disconnect'
+  | 'toggle_input'
+  | 'toggle_low_power'
+  | 'cycle_preset'
+  | 'apply_preset'
+  | 'request_keyframe'
+  | 'screenshot'
+  | 'toggle_auto_screenshot'
+  | 'lock_host'
+  | 'close_web_sharing'
+  | 'toggle_annotation'
+  | 'clear_annotations'
+  | 'hotkey'
+  | 'right_click'
+  | 'scroll';
+
+export interface GlobalHotkeyAction {
+  kind: GlobalHotkeyActionKind;
+  preset?: string;
+  use_ipad_screen?: boolean;
+  keys?: string;
+  move_cursor_to_ipad?: boolean;
+  delta?: number;
+}
+
+export interface GlobalHotkeyEntry {
+  id: string;
+  enabled: boolean;
+  keys: string;
+  action: GlobalHotkeyAction;
+}
+
+export interface LastHotkeyInfo {
+  id: string;
+  keys: string;
+  action: string;
+  detail?: string | null;
+  blocked_reason?: string | null;
+  triggered_at_unix_ms: number;
+  ok: boolean;
+}
+
+export interface AnnotationAdminSnapshot {
+  enabled: boolean;
+  native_overlay_supported: boolean;
+  host_hotkeys_supported?: boolean;
+  host_draw?: AnnotationHostDrawState | null;
+  screens: AnnotationScreenSummary[];
+  total_strokes: number;
+  palette: string[];
+  palette_names?: string[];
+}
+
 export interface AdminState {
   host: HostInfo;
   connection: ConnectionInfo;
   video: VideoSettings;
   settings: AdminSettings;
   power_status?: HostPowerStatusSnapshot;
+  annotations?: AnnotationAdminSnapshot;
   polling: PollingConfig;
   web_screen: WebScreenSnapshot;
   web_p2p: WebP2pSummary;

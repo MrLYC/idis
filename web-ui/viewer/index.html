@@ -81,6 +81,7 @@
             <button id="btnZoomReset" aria-label="重置缩放" onclick="resetViewZoom()">100%</button>
             <button aria-label="放大" onclick="stepViewZoom(0.25)">+</button>
           </span>
+          <button type="button" id="btnAnnotate" aria-pressed="false" onclick="toggleAnnotateMode()" title="在当前屏幕上涂鸦标记（多观众自动分配专属颜色）"><span class="annot-dot" id="annotMyColorDot"></span> 涂鸦</button>
           <button onclick="reconnectStream()">重连画面</button>
           <button id="btnToggleFit" aria-pressed="false" onclick="toggleFit()" title="当前 100% 适应画面，点击放大至铺满画面（可拖动查看）">适应画面</button>
           <button id="btnVideoPip" aria-pressed="false" onclick="toggleVideoPip()" title="弹出无边框置顶视频画中画小窗（纯观看）">画中画</button>
@@ -90,6 +91,15 @@
       </div>
       <div class="viewer-stage" id="viewerStage" onmousemove="wakeFsHud(event)" ontouchstart="wakeFsHud(event)">
         <video id="screenVideo" autoplay muted playsinline></video>
+        <canvas class="annot-canvas" id="annotCanvas"></canvas>
+        <div class="annot-bar hidden" id="annotBar" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()" onpointerdown="event.stopPropagation()" onpointermove="event.stopPropagation()" onpointerup="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()" ontouchmove="event.stopPropagation()" ontouchend="event.stopPropagation()">
+          <span class="annot-swatches" id="annotSwatches"></span>
+          <button type="button" id="btnAnnotLaser" aria-pressed="false" onclick="toggleAnnotateLaser()" title="切换普通画笔 / 激光笔（松手自动淡出）">✏ 画笔</button>
+          <button type="button" id="btnAnnotUndo" onclick="undoMyAnnotation()" title="撤销我的上一笔">↩</button>
+          <button type="button" id="btnAnnotClearMine" onclick="clearAnnotations('mine')" title="清空我的涂鸦">清我的</button>
+          <button type="button" id="btnAnnotClearAll" onclick="clearAnnotations('all')" title="清空当前屏幕全部涂鸦">清全部</button>
+          <button type="button" id="btnAnnotClose" onclick="closeAnnotateMode()" title="退出涂鸦模式">✕</button>
+        </div>
         <div class="tap-ripple" id="tapRipple"></div>
         <div class="stage-overlay hidden" id="stageOverlay" onclick="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()">
           <div class="ov-title" id="stageOverlayTitle">连接中...</div>
@@ -114,6 +124,7 @@
             <button id="fsBtnZoomReset" aria-label="重置缩放" onclick="resetViewZoom()">100%</button>
             <button aria-label="放大" onclick="stepViewZoom(0.25)">+</button>
           </span>
+          <button type="button" class="fs-icon-btn" id="fsBtnAnnotate" aria-label="屏幕涂鸦标记" aria-pressed="false" onclick="toggleAnnotateMode()" title="在当前屏幕上涂鸦标记（多观众自动分配专属颜色）"><span class="annot-dot" id="fsAnnotMyColorDot"></span>✏</button>
           <button type="button" class="fs-icon-btn" id="fsBtnToggleFit" aria-label="适应画面" aria-pressed="false" onclick="toggleFit()" title="当前 100% 适应画面，点击放大至铺满画面（可拖动查看）">⤢</button>
           <button type="button" class="fs-icon-btn" id="fsBtnVideoPip" aria-label="视频画中画" aria-pressed="false" onclick="toggleVideoPip()" title="弹出无边框置顶画中画小窗">⧉</button>
           <button type="button" class="fs-icon-btn" id="fsBtnReconnect" aria-label="重连画面" onclick="reconnectStream()" title="重连画面">↻</button>

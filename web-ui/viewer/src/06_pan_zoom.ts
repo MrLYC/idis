@@ -118,6 +118,7 @@ function applyViewTransform() {
     }
   }
   syncRemoteCursorLocalHide();
+  if (typeof syncAnnotCanvasLayout === 'function') syncAnnotCanvasLayout();
 }
 
 function resetViewZoom() {

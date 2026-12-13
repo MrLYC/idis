@@ -115,6 +115,17 @@ impl SessionRegistry {
             return None;
         }
         let in_wake = self.in_wake_grace();
+        let web_colors: Vec<String> = self
+            .web_subscribers
+            .lock()
+            .ok()
+            .map(|subs| {
+                subs.iter()
+                    .filter(|s| !s.is_admin_pip)
+                    .map(|s| s.annotation_color.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         let (id, replaced) = {
             let mut map = self.sessions.lock().unwrap();
             if let Some(existing) = map.get(&key) {
@@ -155,6 +166,17 @@ impl SessionRegistry {
             self.notify_lifecycle_wakeup();
             let replaced = map.remove(&key);
             let id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+            let mut used_colors: Vec<&str> = web_colors.iter().map(String::as_str).collect();
+            for existing in map.values() {
+                used_colors.push(existing.annotation_color.as_str());
+            }
+            let annotation_color = replaced
+                .as_ref()
+                .map(|r| r.annotation_color.clone())
+                .unwrap_or_else(|| {
+                    crate::session::annotation::pick_unique_viewer_color(&used_colors, id)
+                        .to_string()
+                });
             let now = Instant::now();
             map.insert(
                 key.clone(),
@@ -182,6 +204,8 @@ impl SessionRegistry {
                     mouse_left_down: None,
                     suppress_right_click_tail: false,
                     edge_gesture: super::gestures::EdgeGestureTracker::default(),
+                    annotation_color,
+                    annotation_draw_mode: Arc::new(AtomicBool::new(false)),
                     target_screen: None,
                     capture: None,
                 },
@@ -205,12 +229,34 @@ impl SessionRegistry {
         // Always allow pre-auth USB registration (1 slot per physical USB DeviceID) so `on_handshake`
         // can match the device fingerprint and seamlessly supersede the same iPad's stale Wi-Fi or
         // old-USB session even when `max_extended_screens = 1`. Distinct devices are declined in `on_handshake`.
+        let web_colors: Vec<String> = self
+            .web_subscribers
+            .lock()
+            .ok()
+            .map(|subs| {
+                subs.iter()
+                    .filter(|s| !s.is_admin_pip)
+                    .map(|s| s.annotation_color.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         let (id, replaced) = {
             let mut map = self.sessions.lock().unwrap();
             // Note: do NOT call `record_external_activity()` until Handshake arrives so an idle
             // plugged-in USB iPad does not perpetually defeat `--idle-exit-secs`.
             let replaced = map.remove(&key);
             let id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+            let mut used_colors: Vec<&str> = web_colors.iter().map(String::as_str).collect();
+            for existing in map.values() {
+                used_colors.push(existing.annotation_color.as_str());
+            }
+            let annotation_color = replaced
+                .as_ref()
+                .map(|r| r.annotation_color.clone())
+                .unwrap_or_else(|| {
+                    crate::session::annotation::pick_unique_viewer_color(&used_colors, id)
+                        .to_string()
+                });
             let now = Instant::now();
             map.insert(
                 key.clone(),
@@ -238,6 +284,8 @@ impl SessionRegistry {
                     mouse_left_down: None,
                     suppress_right_click_tail: false,
                     edge_gesture: super::gestures::EdgeGestureTracker::default(),
+                    annotation_color,
+                    annotation_draw_mode: Arc::new(AtomicBool::new(false)),
                     target_screen: None,
                     capture: None,
                 },

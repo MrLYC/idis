@@ -229,6 +229,9 @@ pub(super) fn default_true_opt() -> bool {
 #[derive(Deserialize)]
 pub(super) struct UpdateSettingsReq {
     allow_input: Option<bool>,
+    allow_annotations: Option<bool>,
+    #[serde(default)]
+    global_hotkeys: Option<Vec<crate::user_config::GlobalHotkeyEntry>>,
     client_cursor: Option<bool>,
     sidecar_touch: Option<bool>,
     web_client_cursor: Option<bool>,
@@ -393,6 +396,11 @@ fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
         | ("POST", "/api/admin/auto-screenshot/stop")
         | ("GET", "/api/admin/windows")
         | ("POST", "/api/admin/windows/activate")
+        | ("POST", "/api/admin/annotations/host-draw")
+        | ("POST", "/api/admin/annotations/ipad-draw")
+        | ("POST", "/api/admin/annotations/undo")
+        | ("POST", "/api/admin/annotations/clear")
+        | ("POST", "/api/admin/hotkeys/trigger")
         | ("POST", "/api/admin/screens/browse")
         | ("GET", "/api/admin/screens/ws")
         | ("POST", "/api/admin/permissions/request")
@@ -2031,6 +2039,162 @@ pub(super) fn handle_connection(
                     "windows": state.registry.list_shareable_windows(),
                 }),
             )
+        }
+        ("POST", "/api/admin/annotations/host-draw") => {
+            #[derive(serde::Deserialize)]
+            struct Req {
+                #[serde(default)]
+                screen_id: Option<String>,
+                enabled: bool,
+                #[serde(default)]
+                color: Option<String>,
+                #[serde(default)]
+                width: Option<f32>,
+                #[serde(default)]
+                laser: Option<bool>,
+            }
+            match serde_json::from_slice::<Req>(&req.body) {
+                Ok(p) => {
+                    let sid = p.screen_id.as_deref().unwrap_or("main");
+                    match state.registry.admin_set_host_draw(
+                        sid,
+                        p.enabled,
+                        p.color.as_deref(),
+                        p.width,
+                        p.laser,
+                    ) {
+                        Ok(snap) => send_json(
+                            &mut stream,
+                            "200 OK",
+                            &[],
+                            &serde_json::json!({ "ok": true, "annotations": snap }),
+                        ),
+                        Err(e) => send_json(
+                            &mut stream,
+                            "400 Bad Request",
+                            &[],
+                            &serde_json::json!({ "error": format!("{e:#}") }),
+                        ),
+                    }
+                }
+                Err(_) => send_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &[],
+                    &serde_json::json!({ "error": "invalid json" }),
+                ),
+            }
+        }
+        ("POST", "/api/admin/annotations/ipad-draw") => {
+            #[derive(serde::Deserialize)]
+            struct Req {
+                key: String,
+                enabled: bool,
+            }
+            match serde_json::from_slice::<Req>(&req.body) {
+                Ok(p) => match state.registry.set_ipad_annotation_draw(&p.key, p.enabled) {
+                    Ok(active) => send_json(
+                        &mut stream,
+                        "200 OK",
+                        &[],
+                        &serde_json::json!({
+                            "ok": true,
+                            "enabled": active,
+                            "annotations": state.registry.annotation_admin_snapshot(),
+                        }),
+                    ),
+                    Err(e) => send_json(
+                        &mut stream,
+                        "400 Bad Request",
+                        &[],
+                        &serde_json::json!({ "error": format!("{e:#}") }),
+                    ),
+                },
+                Err(_) => send_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &[],
+                    &serde_json::json!({ "error": "invalid json" }),
+                ),
+            }
+        }
+        ("POST", "/api/admin/annotations/undo") => {
+            #[derive(serde::Deserialize, Default)]
+            struct Req {
+                #[serde(default)]
+                screen_id: Option<String>,
+            }
+            let p: Req = if req.body.is_empty() {
+                Req::default()
+            } else {
+                serde_json::from_slice(&req.body).unwrap_or_default()
+            };
+            let sid = p.screen_id.as_deref().unwrap_or("main");
+            let undone = state.registry.admin_undo_annotation(sid);
+            send_json(
+                &mut stream,
+                "200 OK",
+                &[],
+                &serde_json::json!({
+                    "ok": true,
+                    "undone": undone,
+                    "annotations": state.registry.annotation_admin_snapshot(),
+                }),
+            )
+        }
+        ("POST", "/api/admin/annotations/clear") => {
+            #[derive(serde::Deserialize, Default)]
+            struct Req {
+                #[serde(default)]
+                screen_id: Option<String>,
+            }
+            let p: Req = if req.body.is_empty() {
+                Req::default()
+            } else {
+                serde_json::from_slice(&req.body).unwrap_or_default()
+            };
+            state.registry.admin_clear_annotations(p.screen_id.as_deref());
+            send_json(
+                &mut stream,
+                "200 OK",
+                &[],
+                &serde_json::json!({
+                    "ok": true,
+                    "annotations": state.registry.annotation_admin_snapshot(),
+                }),
+            )
+        }
+        ("POST", "/api/admin/hotkeys/trigger") => {
+            #[derive(serde::Deserialize)]
+            struct Req {
+                id: String,
+            }
+            match serde_json::from_slice::<Req>(&req.body) {
+                Ok(p) => match state.registry.trigger_global_hotkey_by_id(&p.id, 0) {
+                    Ok(snap) => send_json(
+                        &mut stream,
+                        "200 OK",
+                        &[],
+                        &serde_json::json!({
+                            "ok": snap.ok,
+                            "last_hotkey": snap,
+                            "annotations": state.registry.annotation_admin_snapshot(),
+                        }),
+                    ),
+                    Err(e) => send_json(
+                        &mut stream,
+                        "400 Bad Request",
+                        &[],
+                        &serde_json::json!({ "error": format!("{e:#}") }),
+                    ),
+                },
+                Err(_) => send_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &[],
+                    &serde_json::json!({ "error": "invalid json" }),
+                ),
+            }
         }
         ("POST", "/api/admin/windows/activate") => {
             #[derive(serde::Deserialize)]

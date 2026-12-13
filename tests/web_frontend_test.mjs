@@ -1476,6 +1476,7 @@ console.log('PASS [4/6]: Trust policy draft/confirm, copy discipline & gesture b
     'init', 'dealloc', 'class', 'description', 'respondsToSelector:',
     'new', 'alloc', 'copy', 'mutableCopy', 'retain', 'release', 'autorelease',
     'displayID', 'settings', 'applySettings:',
+    'convertPoint:fromView:', 'setNeedsDisplay:', 'addCursorRect:cursor:',
   ]) {
     definedSelectors.add(std);
   }

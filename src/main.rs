@@ -167,6 +167,7 @@ fn main() -> Result<()> {
     // touch CoreGraphics / ScreenCaptureKit / NSCursor so Activity Monitor never flags "Not Responding".
     platform::pump_main_runloop();
     let registry = Arc::new(SessionRegistry::new(config.clone(), backend.clone()));
+    SessionRegistry::attach_global_hotkey_dispatcher(&registry);
 
     let stop = Arc::new(AtomicBool::new(false));
     {
@@ -557,7 +558,7 @@ fn main() -> Result<()> {
     }
     let mut was_idle = true;
     while !stop.load(Ordering::SeqCst) {
-        if !registry.has_any_sessions_or_viewers() {
+        if !registry.has_any_sessions_or_viewers() && !registry.is_host_annotation_drawing() {
             was_idle = true;
             platform::pump_main_runloop();
             // Fire any due disconnect auto-lock even while idle with 0 connections!
@@ -612,7 +613,11 @@ fn main() -> Result<()> {
                 None
             };
             let macos_runloop_wait = if cfg!(target_os = "macos") {
-                Some(Duration::from_secs(1))
+                if registry.has_global_hotkeys_configured() {
+                    Some(Duration::from_millis(120))
+                } else {
+                    Some(Duration::from_secs(1))
+                }
             } else {
                 None
             };
@@ -667,7 +672,13 @@ fn main() -> Result<()> {
         platform::pump_main_runloop();
         let loop_sleep = Duration::from_millis(registry.polling_config().main_loop_ms);
         let tick_wait = if cfg!(target_os = "macos") {
-            loop_sleep.min(Duration::from_secs(1))
+            if registry.is_host_annotation_drawing() {
+                Duration::from_millis(8)
+            } else if registry.has_global_hotkeys_configured() {
+                loop_sleep.min(Duration::from_millis(120))
+            } else {
+                loop_sleep.min(Duration::from_secs(1))
+            }
         } else {
             loop_sleep
         };

@@ -1951,7 +1951,8 @@ impl SessionRegistry {
         }
         let gestures_cfg = self.gestures_config();
         let input_allowed = self.is_input_allowed();
-        if !input_allowed && !gestures_cfg.has_any_active_action() {
+        let ipad_annot_draw = self.is_ipad_annotation_drawing(key);
+        if !input_allowed && !ipad_annot_draw && !gestures_cfg.has_any_active_action() {
             let n = self
                 .input_counters
                 .dropped_view_only
@@ -1971,7 +1972,11 @@ impl SessionRegistry {
         let caps = self.backend.capabilities();
         let has_accessibility =
             !caps.accessibility_permission_required || caps.accessibility_granted;
-        if input_allowed && !has_accessibility && !gestures_cfg.has_any_session_control_action() {
+        if input_allowed
+            && !has_accessibility
+            && !ipad_annot_draw
+            && !gestures_cfg.has_any_session_control_action()
+        {
             let n = self
                 .input_counters
                 .dropped_no_permission
@@ -2099,6 +2104,34 @@ impl SessionRegistry {
             };
 
             for ev in events_to_inject {
+                if self.is_ipad_annotation_drawing(key) {
+                    let (sw, sh) = (
+                        (stream_size.0.max(1)) as f64,
+                        (stream_size.1.max(1)) as f64,
+                    );
+                    match &ev {
+                        crate::protocol::messages::InputEvent::MouseDown {
+                            x,
+                            y,
+                            right_click,
+                            ..
+                        } => {
+                            if !*right_click {
+                                self.ipad_annotation_start(key, (*x / sw) as f32, (*y / sh) as f32);
+                            }
+                            continue;
+                        }
+                        crate::protocol::messages::InputEvent::MouseDragged { x, y } => {
+                            self.ipad_annotation_append(key, (*x / sw) as f32, (*y / sh) as f32);
+                            continue;
+                        }
+                        crate::protocol::messages::InputEvent::MouseUp { .. } => {
+                            self.ipad_annotation_finish(key);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
                 if !self.is_input_allowed() {
                     self.input_counters
                         .dropped_view_only
@@ -2415,6 +2448,25 @@ impl SessionRegistry {
                 } else {
                     "网页分享当前未开启".to_string()
                 });
+            }
+            GestureAction::ToggleAnnotation => {
+                match self.toggle_ipad_annotation_draw(key) {
+                    Ok(active) => {
+                        detail = Some(if active {
+                            "已开启 iPad 涂鸦模式".to_string()
+                        } else {
+                            "已退出 iPad 涂鸦模式".to_string()
+                        });
+                    }
+                    Err(e) => {
+                        blocked_reason = Some(format!("{e:#}"));
+                    }
+                }
+            }
+            GestureAction::ClearAnnotations => {
+                let sid = self.ipad_effective_annotation_screen(key);
+                self.admin_clear_annotations(Some(&sid));
+                detail = Some(format!("已清空屏幕 {sid} 的涂鸦"));
             }
             GestureAction::Hotkey {
                 keys,

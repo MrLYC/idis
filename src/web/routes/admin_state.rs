@@ -76,6 +76,7 @@ pub(super) fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Re
                 "peer": v.peer,
                 "fingerprint": v.fingerprint,
                 "label": v.label,
+                "annotation_color": v.annotation_color,
                 "connected_secs": v.connected_secs,
                 "target_screen": v.target_screen,
                 "screen_label": v.screen_label,
@@ -236,6 +237,22 @@ pub(super) fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Re
             "low_power_policy".to_string(),
             serde_json::json!(state.registry.low_power_policy()),
         );
+        obj.insert(
+            "allow_annotations".to_string(),
+            serde_json::json!(state.registry.is_annotations_allowed()),
+        );
+        obj.insert(
+            "global_hotkeys".to_string(),
+            serde_json::json!(state.registry.global_hotkeys()),
+        );
+        obj.insert(
+            "global_hotkeys_supported".to_string(),
+            serde_json::json!(state.registry.supports_global_hotkeys()),
+        );
+        obj.insert(
+            "last_hotkey".to_string(),
+            serde_json::json!(state.registry.last_hotkey_snapshot()),
+        );
     }
     let mut cli_config_json = serde_json::json!({
         "mode": format!("{:?}", state.registry.effective_ipad_capture_mode()).to_lowercase(),
@@ -386,6 +403,7 @@ pub(super) fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Re
             "video": video,
             "settings": settings_json,
             "power_status": state.registry.power_policy_snapshot(),
+            "annotations": state.registry.annotation_admin_snapshot(),
             "polling": state.registry.polling_config(),
             "web_screen": state.registry.web_screen_info(),
             "web_p2p": web_p2p,
@@ -527,6 +545,19 @@ pub(super) fn handle_admin_settings(
 
     if let Some(allow) = payload.allow_input {
         state.registry.set_input_allowed(allow);
+    }
+    if let Some(allow_annot) = payload.allow_annotations {
+        state.registry.set_allow_annotations(allow_annot);
+    }
+    if let Some(hotkeys) = payload.global_hotkeys {
+        if let Err(e) = state.registry.set_global_hotkeys(hotkeys) {
+            return send_json(
+                stream,
+                "400 Bad Request",
+                &[],
+                &serde_json::json!({ "error": format!("{e:#}") }),
+            );
+        }
     }
     if let Some(gestures) = payload.gestures {
         if let Err(e) = state.registry.set_gestures_config(gestures) {
@@ -825,56 +856,62 @@ pub(super) fn handle_admin_settings(
             "Set-Cookie: idis_admin={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={ttl_secs}{secure_attr}"
         ));
     }
-    send_json(
-        stream,
-        "200 OK",
-        &extra_headers,
-        &serde_json::json!({
-            "ok": true,
-            "generated_view_token": generated_token,
-            "view_token": active_view_token,
-            "view_token_enabled": active_view_token.is_some(),
-            "web_viewer_bind": viewer_addr.map(|a| a.to_string()),
-            "web_viewer_port": viewer_addr.map(|a| a.port()),
-            "web_viewer_listening": viewer_addr.is_some(),
-            "wifi_enabled": state.effective_wifi_addrs().is_some(),
-            "port_idle_close_secs": state.registry.port_idle_close_secs(),
-            "wifi_send_timeout_secs": state.registry.wifi_send_timeout_secs(),
-            "power_policy": state.registry.power_policy(),
-            "low_power_policy": state.registry.low_power_policy(),
-            "trust_ttl_hours": state.registry.trust_ttl_hours(),
-            "trust_cleanup_mins": state.registry.trust_cleanup_mins(),
-            "admin_cookie_ttl_hours": state.registry.admin_cookie_ttl_hours(),
-            "tls_allow_http": state.registry.is_tls_allow_http(),
-            "max_extended_screens": state.registry.max_extended_screens(),
-            "max_web_viewers": state.registry.max_web_viewers(),
-            "client_cursor": state.registry.is_client_cursor(),
-            "sidecar_touch": state.registry.is_sidecar_touch(),
-            "web_client_cursor": state.registry.is_web_client_cursor(),
-            "ipad_screen_mode": state.registry.ipad_screen_mode(),
-            "ipad_mirror_screen": state.registry.ipad_mirror_screen(),
-            "web_independent_screen": state.registry.is_web_independent_screen(),
-            "web_screen_mode": state.registry.web_screen_mode(),
-            "web_mirror_screen": state.registry.web_mirror_screen(),
-            "web_require_approval": state.registry.is_web_require_approval(),
-            "lock_action": state.registry.lock_action_ipad(),
-            "lock_action_ipad": state.registry.lock_action_ipad(),
-            "lock_action_web": state.registry.lock_action_web(),
-            "lock_delay_secs": state.registry.lock_delay_secs(),
-            "auto_lock_on_disconnect_secs": state.registry.auto_lock_on_disconnect_secs(),
-            "auto_lock_remaining_secs": state
-                .registry
-                .pending_auto_lock_remaining()
-                .map(|d| d.as_secs().max(1)),
-            "p2p_relay_enabled": state.p2p.is_enabled(),
-            "low_power": state.registry.is_low_power(),
-            "polling": state.registry.polling_config(),
-            "auto_max_in_flight": state.registry.is_auto_max_in_flight(),
-            "max_in_flight": state.registry.max_in_flight(),
-            "web_screen": state.registry.web_screen_info(),
-            "video": state.registry.video_settings(),
-        }),
-    )
+    let mut resp = serde_json::json!({
+        "ok": true,
+        "generated_view_token": generated_token,
+        "view_token": active_view_token,
+        "view_token_enabled": active_view_token.is_some(),
+        "web_viewer_bind": viewer_addr.map(|a| a.to_string()),
+        "web_viewer_port": viewer_addr.map(|a| a.port()),
+        "web_viewer_listening": viewer_addr.is_some(),
+        "wifi_enabled": state.effective_wifi_addrs().is_some(),
+        "port_idle_close_secs": state.registry.port_idle_close_secs(),
+        "wifi_send_timeout_secs": state.registry.wifi_send_timeout_secs(),
+        "power_policy": state.registry.power_policy(),
+        "low_power_policy": state.registry.low_power_policy(),
+        "trust_ttl_hours": state.registry.trust_ttl_hours(),
+        "trust_cleanup_mins": state.registry.trust_cleanup_mins(),
+        "admin_cookie_ttl_hours": state.registry.admin_cookie_ttl_hours(),
+        "tls_allow_http": state.registry.is_tls_allow_http(),
+        "max_extended_screens": state.registry.max_extended_screens(),
+        "max_web_viewers": state.registry.max_web_viewers(),
+        "client_cursor": state.registry.is_client_cursor(),
+        "sidecar_touch": state.registry.is_sidecar_touch(),
+        "web_client_cursor": state.registry.is_web_client_cursor(),
+        "ipad_screen_mode": state.registry.ipad_screen_mode(),
+        "ipad_mirror_screen": state.registry.ipad_mirror_screen(),
+        "web_independent_screen": state.registry.is_web_independent_screen(),
+        "web_screen_mode": state.registry.web_screen_mode(),
+        "web_mirror_screen": state.registry.web_mirror_screen(),
+        "web_require_approval": state.registry.is_web_require_approval(),
+        "lock_action": state.registry.lock_action_ipad(),
+        "lock_action_ipad": state.registry.lock_action_ipad(),
+        "lock_action_web": state.registry.lock_action_web(),
+        "lock_delay_secs": state.registry.lock_delay_secs(),
+        "auto_lock_on_disconnect_secs": state.registry.auto_lock_on_disconnect_secs(),
+        "auto_lock_remaining_secs": state
+            .registry
+            .pending_auto_lock_remaining()
+            .map(|d| d.as_secs().max(1)),
+        "p2p_relay_enabled": state.p2p.is_enabled(),
+        "low_power": state.registry.is_low_power(),
+        "polling": state.registry.polling_config(),
+        "auto_max_in_flight": state.registry.is_auto_max_in_flight(),
+        "max_in_flight": state.registry.max_in_flight(),
+        "web_screen": state.registry.web_screen_info(),
+        "video": state.registry.video_settings(),
+    });
+    if let Some(obj) = resp.as_object_mut() {
+        obj.insert(
+            "allow_annotations".to_string(),
+            serde_json::json!(state.registry.is_annotations_allowed()),
+        );
+        obj.insert(
+            "global_hotkeys".to_string(),
+            serde_json::json!(state.registry.global_hotkeys()),
+        );
+    }
+    send_json(stream, "200 OK", &extra_headers, &resp)
 }
 
 const MAX_ADMIN_SSE_CLIENTS: usize = 8;

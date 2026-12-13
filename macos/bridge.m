@@ -7,3 +7,4 @@
 #include "bridge_windows_clipboard.inc.m"
 #include "bridge_input_sidecar.inc.m"
 #include "bridge_topology_power.inc.m"
+#include "bridge_annotation.inc.m"

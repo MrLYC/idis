@@ -12953,3 +12953,461 @@ fn usb_metrics_and_diagnostics_closed_loop_e2e() {
     web.stop();
     let _ = mux_srv.join();
 }
+
+#[test]
+fn multi_viewer_bidirectional_screen_annotations_and_unique_colors_e2e() {
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read as _, Write as _};
+    use std::net::{SocketAddr, TcpStream};
+
+    fn http_json(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, Vec<String>, String) {
+        let mut s = TcpStream::connect(addr).expect("http connect");
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let b = body.unwrap_or("");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nConnection: close\r\n"
+        );
+        if let Some(c) = cookie {
+            req.push_str(&format!("Cookie: {c}\r\n"));
+        }
+        if !b.is_empty() {
+            req.push_str(&format!(
+                "Content-Type: application/json\r\nContent-Length: {}\r\n",
+                b.len()
+            ));
+        }
+        req.push_str("\r\n");
+        req.push_str(b);
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, body_part) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let cookies: Vec<String> = head
+            .lines()
+            .filter_map(|l| l.strip_prefix("Set-Cookie: ").or_else(|| l.strip_prefix("set-cookie: ")))
+            .map(|v| v.to_string())
+            .collect();
+        (code, cookies, body_part.to_string())
+    }
+
+    fn ws_connect(addr: SocketAddr, cookie: &str, path: &str) -> TcpStream {
+        let mut s = TcpStream::connect(addr).expect("ws connect");
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nCookie: {cookie}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut buf = Vec::new();
+        let mut b = [0u8; 1];
+        while !buf.ends_with(b"\r\n\r\n") {
+            s.read_exact(&mut b).expect("ws upgrade head");
+            buf.push(b[0]);
+        }
+        let head = String::from_utf8_lossy(&buf);
+        assert!(head.contains("101 Switching Protocols"), "ws upgrade failed: {head}");
+        s
+    }
+
+    fn ws_send_text(s: &mut TcpStream, txt: &str) {
+        let payload = txt.as_bytes();
+        let mut frame = Vec::with_capacity(payload.len() + 14);
+        frame.push(0x81);
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        if payload.len() < 126 {
+            frame.push(0x80 | (payload.len() as u8));
+        } else {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        s.write_all(&frame).expect("ws write");
+    }
+
+    fn ws_read_frame(s: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+        let mut hdr = [0u8; 2];
+        s.read_exact(&mut hdr).ok()?;
+        let opcode = hdr[0] & 0x0f;
+        let len7 = (hdr[1] & 0x7f) as usize;
+        let len = if len7 == 126 {
+            let mut ext = [0u8; 2];
+            s.read_exact(&mut ext).ok()?;
+            u16::from_be_bytes(ext) as usize
+        } else if len7 == 127 {
+            let mut ext = [0u8; 8];
+            s.read_exact(&mut ext).ok()?;
+            u64::from_be_bytes(ext) as usize
+        } else {
+            len7
+        };
+        let mut data = vec![0u8; len];
+        s.read_exact(&mut data).ok()?;
+        Some((opcode, data))
+    }
+
+    fn wait_annot_state(
+        ws: &mut TcpStream,
+        pred: impl Fn(&serde_json::Value) -> bool,
+    ) -> serde_json::Value {
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        while std::time::Instant::now() < deadline {
+            if let Some((op, data)) = ws_read_frame(ws) {
+                if op == 1 {
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&data) {
+                        if v.get("type").and_then(|t| t.as_str()) == Some("annotation_state") && pred(&v) {
+                            return v;
+                        }
+                    }
+                }
+            }
+        }
+        panic!("timed out waiting for matching annotation_state WS message");
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "idis_annot_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let cfg_path = dir.join("idis.yaml");
+
+    let mut cfg = test_config();
+    cfg.web = true;
+    cfg.web_bind = "127.0.0.1:0".to_string();
+    cfg.max_web_viewers = 4;
+    cfg.web_screen_mode = Some(idis::config::WebScreenMode::Main);
+    cfg.config_file = Some(cfg_path.to_string_lossy().into_owned());
+
+    let mock = Arc::new(MockBackend::default());
+    let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+    SessionRegistry::attach_global_hotkey_dispatcher(&reg);
+    let logs = LogBuffer::new();
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("annotadm99".to_string()),
+        Some("annotview99".to_string()),
+        reg.clone(),
+        logs,
+        stop.clone(),
+    )
+    .expect("start web");
+    let admin_addr = web.addr;
+    let viewer_addr = web.viewer_addr().expect("viewer port");
+
+    let (ca, ha, _) = http_json(admin_addr, "POST", "/api/admin/login", None, Some(r#"{"token":"annotadm99"}"#));
+    assert_eq!(ca, 200);
+    let admin_cookie = ha
+        .iter()
+        .find_map(|h| h.split(';').next().filter(|p| p.starts_with("idis_admin=")))
+        .unwrap()
+        .to_string();
+
+    // Two distinct viewers login and connect to /ws/stream?screen=main
+    let (cv1, hv1, _) = http_json(viewer_addr, "POST", "/api/view/login", None, Some(r#"{"token":"annotview99"}"#));
+    assert_eq!(cv1, 200);
+    let vc1 = hv1
+        .iter()
+        .find_map(|h| h.split(';').next().filter(|p| p.starts_with("idis_view=")))
+        .unwrap()
+        .to_string();
+    let (cv2, hv2, _) = http_json(viewer_addr, "POST", "/api/view/login", None, Some(r#"{"token":"annotview99"}"#));
+    assert_eq!(cv2, 200);
+    let vc2 = hv2
+        .iter()
+        .find_map(|h| h.split(';').next().filter(|p| p.starts_with("idis_view=")))
+        .unwrap()
+        .to_string();
+
+    let mut ws1 = ws_connect(viewer_addr, &vc1, "/ws/stream?screen=main");
+    let st1 = wait_annot_state(&mut ws1, |_| true);
+    let color1 = st1["my_color"].as_str().unwrap().to_string();
+
+    let mut ws2 = ws_connect(viewer_addr, &vc2, "/ws/stream?screen=main");
+    let st2 = wait_annot_state(&mut ws2, |_| true);
+    let color2 = st2["my_color"].as_str().unwrap().to_string();
+
+    // 1) Each viewer gets a distinct default Chinese traditional color (and distinct from Host 茜红 #C85C5C)
+    assert_ne!(color1, color2, "two simultaneous viewers must receive distinct default colors");
+    assert_ne!(color1, "#C85C5C");
+    assert_ne!(color2, "#C85C5C");
+    let pnames: Vec<&str> = st1["palette_names"]
+        .as_array()
+        .expect("palette_names in annotation_state")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(pnames.first().copied(), Some("茜红"));
+    assert_eq!(pnames.get(1).copied(), Some("霁蓝"));
+
+    // Admin state exposes both viewers' assigned colors
+    let (cs, _, sb) = http_json(admin_addr, "GET", "/api/admin/state", Some(&admin_cookie), None);
+    assert_eq!(cs, 200);
+    let st_json: serde_json::Value = serde_json::from_str(&sb).unwrap();
+    let v_colors: Vec<String> = st_json["web_viewers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["annotation_color"].as_str().map(|s| s.to_string()))
+        .collect();
+    assert!(v_colors.contains(&color1) && v_colors.contains(&color2), "admin viewers must expose colors: {v_colors:?}");
+
+    // 2) Viewer 1 & Viewer 2 draw simultaneously -> Host native overlay + both peers see both colored strokes!
+    ws_send_text(&mut ws1, &format!(r#"{{"type":"annotate_start","color":"{color1}","width":4,"laser":false,"x":0.1,"y":0.2}}"#));
+    ws_send_text(&mut ws1, r#"{"type":"annotate_move","points":[[0.2,0.3],[0.3,0.4]]}"#);
+    ws_send_text(&mut ws1, r#"{"type":"annotate_end"}"#);
+
+    ws_send_text(&mut ws2, &format!(r#"{{"type":"annotate_start","color":"{color2}","width":5,"laser":false,"x":0.6,"y":0.7}}"#));
+    ws_send_text(&mut ws2, r#"{"type":"annotate_end"}"#);
+
+    let synced_v1 = wait_annot_state(&mut ws1, |v| {
+        v["strokes"].as_array().is_some_and(|arr| arr.len() == 2)
+    });
+    let stroke_colors: Vec<&str> = synced_v1["strokes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["color"].as_str())
+        .collect();
+    assert!(stroke_colors.contains(&color1.as_str()) && stroke_colors.contains(&color2.as_str()));
+
+    // Verify Host native overlay received display_id=1 update with both viewer strokes
+    let overlay_has_both = mock
+        .recorded_annotation_updates
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(did, json)| *did == 1 && json.contains(&color1) && json.contains(&color2));
+    assert!(overlay_has_both, "native overlay on display 1 must receive both viewers' strokes");
+
+    // 3) Reverse direction: Host enables local drawing mode on main & draws with mouse -> Viewers receive Host's stroke!
+    let (ch, _, hb) = http_json(
+        admin_addr,
+        "POST",
+        "/api/admin/annotations/host-draw",
+        Some(&admin_cookie),
+        Some(r##"{"screen_id":"main","enabled":true,"color":"#C85C5C","laser":false}"##),
+    );
+    assert_eq!(ch, 200, "host-draw failed: {hb}");
+    mock.emit_host_annotation_event(1, 0, 0.5, 0.5);
+    mock.emit_host_annotation_event(1, 1, 0.55, 0.55);
+    mock.emit_host_annotation_event(1, 2, 0.55, 0.55);
+
+    let after_host = wait_annot_state(&mut ws2, |v| {
+        v["strokes"]
+            .as_array()
+            .is_some_and(|arr| arr.len() == 3 && arr.iter().any(|s| s["author_id"] == 0 && s["color"] == "#C85C5C"))
+    });
+    assert_eq!(after_host["host_drawing"], true);
+
+    // Esc exits Host drawing mode cleanly
+    mock.emit_host_annotation_event(1, 3, 0.0, 0.0);
+    let after_esc = wait_annot_state(&mut ws2, |v| v["host_drawing"] == false);
+    assert_eq!(after_esc["host_drawing"], false);
+
+    // 4) Viewer 1 undo removes ONLY Viewer 1's stroke (Viewer 2 & Host strokes stay)
+    ws_send_text(&mut ws1, r#"{"type":"annotate_undo"}"#);
+    let after_undo = wait_annot_state(&mut ws1, |v| {
+        v["strokes"]
+            .as_array()
+            .is_some_and(|arr| arr.len() == 2 && arr.iter().any(|s| s["author_id"] == 0))
+    });
+    assert!(
+        !after_undo["strokes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["color"].as_str() == Some(color1.as_str())),
+        "viewer 1 undo must remove only viewer 1's stroke"
+    );
+
+    // 5) Unified Host Global Hotkey Manager: annotation controls + edge-gesture actions!
+    let (chk_status, _, chk_body) = http_json(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(
+            r#"{"global_hotkeys":[
+                {"id":"annot-draw","enabled":true,"keys":"cmd+shift+a","action":{"kind":"toggle_host_draw"}},
+                {"id":"annot-toggle","enabled":true,"keys":"ctrl+alt+p","action":{"kind":"toggle_annotations_enabled"}},
+                {"id":"annot-clear","enabled":true,"keys":"ctrl+alt+k","action":{"kind":"clear_all_annotations"}},
+                {"id":"hk-input","enabled":true,"keys":"ctrl+alt+i","action":{"kind":"toggle_input"}},
+                {"id":"hk-lock","enabled":true,"keys":"ctrl+alt+l","action":{"kind":"lock_host"}}
+            ]}"#,
+        ),
+    );
+    assert_eq!(chk_status, 200, "save global_hotkeys failed: {chk_body}");
+    assert!(
+        mock.recorded_global_hotkeys
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|b| {
+                b.len() == 5
+                    && b[0] == (0, 0x00, idis::protocol::messages::KEY_MOD_SHIFT | idis::protocol::messages::KEY_MOD_META)
+                    && b[2] == (2, 0x28, idis::protocol::messages::KEY_MOD_CTRL | idis::protocol::messages::KEY_MOD_ALT)
+                    && b[3] == (3, 0x22, idis::protocol::messages::KEY_MOD_CTRL | idis::protocol::messages::KEY_MOD_ALT)
+            }),
+        "custom global hotkeys must be pushed to platform backend"
+    );
+
+    // Slot 0 (toggle_host_draw on main display=1): enables Host draw, then pauses Host draw keeping strokes
+    mock.emit_global_hotkey(0, 1);
+    let hk_draw_on = wait_annot_state(&mut ws2, |v| v["host_drawing"] == true);
+    assert_eq!(hk_draw_on["host_drawing"], true);
+    mock.emit_global_hotkey(0, 1);
+    let hk_draw_off = wait_annot_state(&mut ws2, |v| v["host_drawing"] == false);
+    assert_eq!(hk_draw_off["host_drawing"], false);
+    assert_eq!(hk_draw_off["strokes"].as_array().unwrap().len(), 2, "pausing host draw keeps existing strokes");
+
+    // Slot 1 (toggle_annotations_enabled): globally pauses then resumes annotations
+    mock.emit_global_hotkey(1, 1);
+    let hk_paused = wait_annot_state(&mut ws2, |v| v["enabled"] == false);
+    assert_eq!(hk_paused["enabled"], false);
+    mock.emit_global_hotkey(1, 1);
+    let hk_resumed = wait_annot_state(&mut ws2, |v| v["enabled"] == true);
+    assert_eq!(hk_resumed["enabled"], true);
+
+    // Slot 2 (clear_all_annotations): clears all strokes across all screens
+    mock.emit_global_hotkey(2, 1);
+    let after_hk_clear = wait_annot_state(&mut ws1, |v| {
+        v["strokes"].as_array().is_some_and(|arr| arr.is_empty())
+    });
+    assert!(after_hk_clear["strokes"].as_array().unwrap().is_empty());
+
+    // Slot 3 (edge-gesture action `toggle_input` via global hotkey) + API test trigger (`POST /api/admin/hotkeys/trigger`)
+    let was_input = reg.is_input_allowed();
+    mock.emit_global_hotkey(3, 1);
+    let mut toggled_ok = false;
+    for _ in 0..40 {
+        if reg.is_input_allowed() == !was_input {
+            toggled_ok = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(toggled_ok, "global hotkey slot 3 must execute edge-gesture ToggleInput action");
+
+    let locks_before = mock.lock_host_screen_calls.load(Ordering::Acquire);
+    let (ct, _, tb) = http_json(
+        admin_addr,
+        "POST",
+        "/api/admin/hotkeys/trigger",
+        Some(&admin_cookie),
+        Some(r#"{"id":"hk-lock"}"#),
+    );
+    assert_eq!(ct, 200, "hotkeys/trigger failed: {tb}");
+    assert_eq!(
+        mock.lock_host_screen_calls.load(Ordering::Acquire),
+        locks_before + 1,
+        "API hotkeys/trigger must execute LockHost action"
+    );
+    // Unlock mock host screen after testing LockHost so subsequent iPad annotation test runs unlocked
+    mock.screen_locked.store(false, Ordering::Release);
+    reg.on_host_screen_lock_changed(false);
+
+    // 6) Native iPad App cursor-free direct draw + collision-free color + edge gesture toggle/clear
+    let wifi_cfg = test_config();
+    let mut wifi = start_wifi_server(wifi_cfg, mock.clone(), reg.clone(), stop.clone())
+        .expect("start wifi for ipad annotation test");
+    let mut tel = TcpStream::connect(wifi.telemetry_addr).expect("connect ipad telemetry");
+    tel.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write_canal_block(
+        &mut tel,
+        &make_handshake_packet_custom("uid-annot-ipad", "AnnotPad", 1024, 768, "5"),
+    )
+    .expect("send handshake");
+    let _ = read_canal_block(&mut tel).unwrap().unwrap();
+    let _ = read_canal_block(&mut tel).unwrap().unwrap();
+    let mut data_ch = TcpStream::connect(wifi.data_addr).expect("connect ipad data");
+    data_ch.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    // Wait until iPad session is authorized & streaming
+    let mut ipad_key = String::new();
+    let mut ipad_color = String::new();
+    for _ in 0..40 {
+        let snaps = reg.list_sessions();
+        if let Some(s) = snaps.iter().find(|s| s.authorized && s.streaming) {
+            ipad_key = s.key.clone();
+            ipad_color = s.annotation_color.clone();
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!ipad_key.is_empty(), "iPad must connect and authorize");
+    assert_ne!(ipad_color, color1, "iPad color must not collide with viewer 1");
+    assert_ne!(ipad_color, color2, "iPad color must not collide with viewer 2");
+    assert_ne!(ipad_color, "#C85C5C", "iPad color must not collide with Host 茜红");
+
+    // Enable iPad direct-draw via Admin API & verify touch draws WITHOUT injecting any host mouse events!
+    let inputs_before = mock.recorded_inputs.lock().unwrap().len();
+    let (ci, _, ib) = http_json(
+        admin_addr,
+        "POST",
+        "/api/admin/annotations/ipad-draw",
+        Some(&admin_cookie),
+        Some(&serde_json::json!({ "key": ipad_key, "enabled": true }).to_string()),
+    );
+    assert_eq!(ci, 200, "ipad-draw enable failed: {ib}");
+    // Send iPad MouseDown -> MouseDragged -> MouseUp via real iDisplay touch protocol packets on data channel
+    write_canal_block(&mut data_ch, &make_touch_event_bytes(0, 200.0, 200.0)).expect("send ipad touch down");
+    write_canal_block(&mut data_ch, &make_touch_event_bytes(1, 400.0, 300.0)).expect("send ipad touch drag");
+    write_canal_block(&mut data_ch, &make_touch_event_bytes(3, 400.0, 300.0)).expect("send ipad touch up");
+
+    let mut ipad_drew = false;
+    for _ in 0..40 {
+        let snap = reg.annotation_admin_snapshot();
+        if snap.total_strokes >= 1 {
+            ipad_drew = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(ipad_drew, "iPad direct-draw touches must create annotation stroke");
+    assert_eq!(
+        mock.recorded_inputs.lock().unwrap().len(),
+        inputs_before,
+        "iPad direct-draw must NEVER inject host mouse events or steal host cursor"
+    );
+
+    // Admin clear wipes all strokes & exits iPad draw mode
+    let (cc, _, _) = http_json(
+        admin_addr,
+        "POST",
+        "/api/admin/annotations/clear",
+        Some(&admin_cookie),
+        Some(r#"{}"#),
+    );
+    assert_eq!(cc, 200);
+    assert_eq!(reg.annotation_admin_snapshot().total_strokes, 0);
+
+    drop(data_ch);
+    drop(tel);
+    drop(ws1);
+    drop(ws2);
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    wifi.stop();
+    web.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}

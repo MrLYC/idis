@@ -273,6 +273,9 @@ impl SessionRegistry {
         mut cfg: AutoScreenshotConfig,
     ) -> Result<AutoScreenshotStatus> {
         cfg.validate_and_normalize();
+        if self.is_low_power_auto_screenshot_paused() {
+            return Err(anyhow!("当前处于省电模式（已配置暂停持续截屏），退出省电或在全局配置中放行后可开启"));
+        }
         if cfg.stop_on_lock && (self.is_host_screen_locked() || self.backend.is_host_screen_locked())
         {
             return Err(anyhow!("主机当前处于锁屏状态，请解锁后再开启持续截屏"));

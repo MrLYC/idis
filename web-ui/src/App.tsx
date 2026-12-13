@@ -202,10 +202,14 @@ function AdminAppInner() {
   const debugOn = !!(state?.host.debug_logging_enabled ?? state?.host.debug_enabled ?? auth?.debug_logging_enabled);
   const serviceMode = !!(state?.host.capabilities?.secure_desktop_capture ?? state?.host.capabilities?.windows_service_mode);
   const viewerPort = state?.connection?.web_viewer_port || state?.connection?.viewer_port;
+  const lowPowerWebPaused = !!(
+    state?.settings?.low_power &&
+    (state?.settings?.low_power_policy?.pause_web_sharing ?? true)
+  );
   const viewerActive = !!(
     state?.settings?.view_token_enabled &&
     (state?.settings?.max_web_viewers ?? 0) > 0 &&
-    !state?.settings?.low_power &&
+    !lowPowerWebPaused &&
     viewerPort
   );
   const viewerHref = viewerActive
@@ -213,8 +217,8 @@ function AdminAppInner() {
     : undefined;
 
   const openLocalPreview = async () => {
-    if (state?.settings.low_power) {
-      showToast('当前处于省电模式，退出省电后可预览画面', 'warn');
+    if (lowPowerWebPaused) {
+      showToast('当前处于省电模式（已配置暂停网页分享），退出省电或在全局配置中放行后可预览', 'warn');
       return;
     }
     const ws = state?.web_screen;
@@ -315,8 +319,8 @@ function AdminAppInner() {
                 type="button"
                 class="tab"
                 id="tabLocalPreview"
-                disabled={!!state.settings.low_power}
-                title={state.settings.low_power ? '省电模式下已暂停本地预览' : '在本机小窗预览默认网页副屏画面（不对外开放端口）'}
+                disabled={lowPowerWebPaused}
+                title={lowPowerWebPaused ? '省电模式下已暂停本地预览（可在全局配置中调整）' : '在本机小窗预览默认网页副屏画面（不对外开放端口）'}
                 onClick={() => void openLocalPreview()}
               >
                 本机预览 ↗

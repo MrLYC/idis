@@ -366,7 +366,7 @@ impl SessionRegistry {
         let trust_store_v = self.trust_store.clone();
         let fingerprint_v = fingerprint.clone();
         let low_power_v = self.low_power.clone();
-        if !self.is_low_power() {
+        if !self.is_low_power_video_overridden() {
             if let Some(dev) = fingerprint
                 .as_deref()
                 .and_then(|fp| self.trust_store.get_device(fp))
@@ -463,8 +463,9 @@ impl SessionRegistry {
                 return Err(e);
             }
         };
-        if self.is_low_power() {
-            let _ = cap_handle.set_low_power(true);
+        let lp_flags = self.capture_low_power_flags();
+        if lp_flags != 0 {
+            let _ = cap_handle.set_low_power_flags(lp_flags);
         }
 
         let initial_backend_label = cap_handle.backend_label();
@@ -1488,6 +1489,8 @@ impl SessionRegistry {
             }
             let key_c = key.to_string();
             let polling_c = self.polling.clone();
+            let low_power_c = self.low_power.clone();
+            let low_power_policy_c = self.low_power_policy.clone();
             let size_c = actual_size.clone();
             let flow_c = flow.clone();
             let is_usb_c = is_usb;
@@ -1711,7 +1714,17 @@ impl SessionRegistry {
                     } else {
                         base_ms.max(50)
                     };
-                    let sleep_ms = if last_motion.elapsed() > Duration::from_millis(500) {
+                    let idle_elapsed = last_motion.elapsed();
+                    let lp_backoff = low_power_c.load(Ordering::Acquire)
+                        && low_power_policy_c
+                            .lock()
+                            .map(|p| p.idle_cursor_backoff)
+                            .unwrap_or(true);
+                    let sleep_ms = if lp_backoff && idle_elapsed > Duration::from_secs(2) {
+                        // Under low-power mode, back off stationary cursor polling to 5Hz (200ms)
+                        // and snap right back to active cadence on the first pixel of movement.
+                        active_ms.max(200)
+                    } else if idle_elapsed > Duration::from_millis(500) {
                         active_ms.max(50)
                     } else {
                         active_ms

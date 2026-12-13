@@ -165,6 +165,7 @@ extern "C" {
         out_is_charging: *mut i32,
         out_percent: *mut i32,
     ) -> i32;
+    fn id_macos_power_source_watch_start(cb: extern "C" fn()) -> i32;
     fn id_macos_process_resources(out_rss_bytes: *mut u64, out_threads: *mut u64) -> i32;
     fn id_macos_resolve_iface_ip(
         iface_name: *const c_char,
@@ -576,12 +577,16 @@ impl CaptureHandle for MacCaptureHandle {
     }
 
     fn set_low_power(&mut self, enabled: bool) -> Result<()> {
+        self.set_low_power_flags(if enabled { 7 } else { 0 })
+    }
+
+    fn set_low_power_flags(&mut self, flags: u32) -> Result<()> {
         if self.ptr.is_null() {
             return Ok(());
         }
-        let rc = unsafe { id_macos_capture_set_low_power(self.ptr, if enabled { 1 } else { 0 }) };
+        let rc = unsafe { id_macos_capture_set_low_power(self.ptr, flags as i32) };
         if rc != 0 {
-            return Err(anyhow!("failed to set macOS capture low_power={enabled}"));
+            return Err(anyhow!("failed to set macOS capture low_power_flags={flags}"));
         }
         Ok(())
     }
@@ -1115,6 +1120,24 @@ impl DisplayBackend for MacOsBackend {
         } else {
             anyhow::bail!("写入主机剪贴板失败")
         }
+    }
+
+    fn install_power_source_callback(&self, cb: std::sync::Arc<dyn Fn() + Send + Sync>) -> bool {
+        use std::sync::{Arc, Mutex, OnceLock};
+        static POWER_CB: OnceLock<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = OnceLock::new();
+        extern "C" fn power_source_trampoline() {
+            if let Some(lock) = POWER_CB.get() {
+                let handler = lock.lock().ok().and_then(|g| g.clone());
+                if let Some(f) = handler {
+                    f();
+                }
+            }
+        }
+        let slot = POWER_CB.get_or_init(|| Mutex::new(None));
+        if let Ok(mut g) = slot.lock() {
+            *g = Some(cb);
+        }
+        unsafe { id_macos_power_source_watch_start(power_source_trampoline) != 0 }
     }
 
     fn start_capture(

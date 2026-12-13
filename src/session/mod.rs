@@ -395,7 +395,10 @@ pub struct SessionRegistry {
     web_require_approval: AtomicBool,
     input_counters: InputCounters,
     low_power: Arc<AtomicBool>,
+    low_power_policy: Arc<Mutex<crate::user_config::LowPowerConfig>>,
     low_power_snapshot: Mutex<Option<LowPowerSnapshot>>,
+    power_policy_activated_low_power: AtomicBool,
+    power_events_active: AtomicBool,
     p2p_relay_enabled: AtomicBool,
     max_extended_screens: AtomicUsize,
     max_web_viewers: AtomicUsize,
@@ -698,7 +701,12 @@ impl SessionRegistry {
                 .unwrap_or(false)
         };
         let tls_allow_http = AtomicBool::new(eff_tls_allow_http);
-        let eff_p2p = if eff_low_power {
+        let mut eff_low_power_policy = loaded_yaml
+            .as_ref()
+            .map(|y| y.low_power_policy.clone())
+            .unwrap_or_default();
+        eff_low_power_policy.normalize();
+        let eff_p2p = if eff_low_power && eff_low_power_policy.disable_p2p {
             false
         } else {
             loaded_yaml
@@ -717,7 +725,7 @@ impl SessionRegistry {
                 .map(|s| s.max_extended_screens)
                 .unwrap_or(config.max_extended_screens)
         };
-        let eff_max_web_viewers = if eff_low_power {
+        let eff_max_web_viewers = if eff_low_power && eff_low_power_policy.pause_web_sharing {
             0
         } else if has_cli_flag("--max-web-viewers") || config.max_web_viewers != 0 {
             config.max_web_viewers
@@ -795,18 +803,17 @@ impl SessionRegistry {
             None => {
                 let explicit_fps = has_cli_flag("--fps") || config.fps != 30;
                 let explicit_br = has_cli_flag("--bitrate-mbps") || config.bitrate_mbps != 16;
-                let (eco_fps, eco_br) = QualityPreset::Eco.defaults();
                 let eff_fps = if explicit_fps {
                     config.fps
-                } else if eff_low_power {
-                    eco_fps
+                } else if eff_low_power && eff_low_power_policy.override_video {
+                    eff_low_power_policy.fps
                 } else {
                     saved.as_ref().map(|s| s.fps).unwrap_or(config.fps)
                 };
                 let eff_br = if explicit_br {
                     config.bitrate_mbps
-                } else if eff_low_power {
-                    eco_br
+                } else if eff_low_power && eff_low_power_policy.override_video {
+                    eff_low_power_policy.bitrate_mbps
                 } else {
                     saved
                         .as_ref()
@@ -835,8 +842,8 @@ impl SessionRegistry {
         } else {
             (0, 0)
         };
-        let raw_hidpi = if eff_low_power {
-            1
+        let raw_hidpi = if eff_low_power && eff_low_power_policy.override_video {
+            eff_low_power_policy.hidpi
         } else if has_cli_flag("--hidpi") || config.hidpi != 1 {
             config.hidpi
         } else {
@@ -1043,10 +1050,17 @@ impl SessionRegistry {
             bitrate_mbps: init_bitrate,
             hidpi: if raw_hidpi >= 2 { 2 } else { 1 },
             integer_scale: eff_int_scale,
-            max_pixel_edge: if raw_edge >= 640 {
-                raw_edge.clamp(640, WEB_MAX_PIXEL_EDGE) & !1
-            } else {
-                0
+            max_pixel_edge: {
+                let norm = if raw_edge >= 640 {
+                    raw_edge.clamp(640, WEB_MAX_PIXEL_EDGE) & !1
+                } else {
+                    0
+                };
+                if eff_low_power && eff_low_power_policy.override_video {
+                    eff_low_power_policy.clamp_pixel_edge(norm)
+                } else {
+                    norm
+                }
             },
             adaptive_quality: eff_adaptive,
             abr_sensitivity: eff_abr_sensitivity,
@@ -1068,8 +1082,8 @@ impl SessionRegistry {
             .as_ref()
             .map(|y| y.polling.clone())
             .unwrap_or_default();
-        if eff_low_power {
-            init_polling = PollingConfigSection::low_power_defaults();
+        if eff_low_power && eff_low_power_policy.apply_low_power_polling {
+            init_polling = eff_low_power_policy.polling.clone();
         }
         init_polling.normalize();
         let init_baseline = loaded_yaml.clone().unwrap_or_default();
@@ -1128,6 +1142,15 @@ impl SessionRegistry {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
+        let activity_signal = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let sig_for_power = activity_signal.clone();
+        let power_events_active = backend.install_power_source_callback(Arc::new(move || {
+            let (ref lk, ref cv) = *sig_for_power;
+            if let Ok(mut g) = lk.lock() {
+                *g = g.wrapping_add(1);
+            }
+            cv.notify_all();
+        }));
         let reg = Self {
             config,
             backend,
@@ -1153,7 +1176,10 @@ impl SessionRegistry {
             web_require_approval,
             input_counters: InputCounters::default(),
             low_power,
+            low_power_policy: Arc::new(Mutex::new(eff_low_power_policy)),
             low_power_snapshot: Mutex::new(None),
+            power_policy_activated_low_power: AtomicBool::new(false),
+            power_events_active: AtomicBool::new(power_events_active),
             p2p_relay_enabled,
             max_extended_screens,
             max_web_viewers,
@@ -1228,7 +1254,7 @@ impl SessionRegistry {
             last_global_activity: Arc::new(Mutex::new(Instant::now())),
             last_wifi_activity: Arc::new(Mutex::new(std::time::SystemTime::now())),
             last_web_activity: Arc::new(Mutex::new(std::time::SystemTime::now())),
-            activity_signal: Arc::new((Mutex::new(0), Condvar::new())),
+            activity_signal,
             wake_grace_until: Mutex::new(None),
             confirm_lock: Mutex::new(()),
             tty_prompt_tx: Arc::new(Mutex::new(None)),
@@ -1429,11 +1455,11 @@ impl SessionRegistry {
     }
 
     pub fn set_p2p_relay_enabled(&self, enabled: bool) {
-        let low_power = self.is_low_power();
-        let eff = if low_power { false } else { enabled };
+        let lp_p2p_disabled = self.is_low_power_p2p_disabled();
+        let eff = if lp_p2p_disabled { false } else { enabled };
         let prev = self.p2p_relay_enabled.swap(eff, Ordering::AcqRel);
-        if low_power {
-            // Keep runtime P2P disabled while low_power is active, but update persisted baseline
+        if lp_p2p_disabled {
+            // Keep runtime P2P disabled while low_power disables P2P, but update persisted baseline
             // and low_power_snapshot so explicit user edits/resets survive exiting low_power (Iter-7 P2-C2).
             if let Ok(mut snap) = self.low_power_snapshot.lock() {
                 if let Some(ref mut s) = *snap {
@@ -1548,11 +1574,15 @@ impl SessionRegistry {
         }
     }
 
-    /// Poll host AC/battery power source and apply edge-triggered port toggling on transitions:
-    /// - `AcPower -> Battery` (unplugged): close enabled iPad Wi-Fi / Web sharing ports.
-    /// - `Battery -> AcPower` (charging / plugged in): open enabled iPad Wi-Fi / Web sharing ports.
+    pub fn is_power_events_active(&self) -> bool {
+        self.power_events_active.load(Ordering::Acquire)
+    }
+
+    /// Poll host AC/battery power source and apply edge-triggered actions on transitions:
+    /// - `AcPower -> Battery` (unplugged): close enabled iPad Wi-Fi / Web sharing ports and/or enable runtime low-power mode.
+    /// - `Battery -> AcPower` (charging / plugged in): open enabled iPad Wi-Fi / Web sharing ports and/or exit auto-enabled low-power mode.
     ///
-    /// Never overrides manual user port toggles while the power source stays unchanged.
+    /// Never overrides manual user port or low-power toggles while the power source stays unchanged.
     pub fn tick_power_policy(&self) -> Option<String> {
         use crate::platform::PowerSourceKind;
 
@@ -1577,7 +1607,7 @@ impl SessionRegistry {
         };
         let (prev, next) = transition?;
         let policy = self.power_policy();
-        if !policy.enabled || (!policy.toggle_ipad_wifi && !policy.toggle_web_sharing) {
+        if !policy.enabled || !policy.has_any_action() {
             return None;
         }
 
@@ -1610,23 +1640,53 @@ impl SessionRegistry {
                 } else {
                     false
                 };
-                if !ipad_closed && !web_closed {
+                let lp_enabled = if policy.auto_low_power && !self.is_low_power() {
+                    self.power_policy_activated_low_power
+                        .store(true, Ordering::Release);
+                    self.set_low_power_runtime(true);
+                    true
+                } else {
+                    false
+                };
+                if !ipad_closed && !web_closed && !lp_enabled {
                     return None;
                 }
-                crate::log_events::emit(crate::log_events::LogEvent::PowerPolicyUnpluggedPortsClosed {
-                    ipad_wifi: crate::log_events::Public(ipad_closed),
-                    web_sharing: crate::log_events::Public(web_closed),
-                });
-                let mut parts = Vec::new();
+                if ipad_closed || web_closed {
+                    crate::log_events::emit(
+                        crate::log_events::LogEvent::PowerPolicyUnpluggedPortsClosed {
+                            ipad_wifi: crate::log_events::Public(ipad_closed),
+                            web_sharing: crate::log_events::Public(web_closed),
+                        },
+                    );
+                }
+                let mut actions = Vec::new();
+                let mut ports = Vec::new();
                 if ipad_closed {
-                    parts.push("iPad Wi-Fi");
+                    ports.push("iPad Wi-Fi");
                 }
                 if web_closed {
-                    parts.push("网页分享");
+                    ports.push("网页分享");
                 }
-                format!("拔掉电源：已自动关闭 {} 端口", parts.join("、"))
+                if !ports.is_empty() {
+                    actions.push(format!("关闭 {} 端口", ports.join("、")));
+                }
+                if lp_enabled {
+                    actions.push("开启省电模式".to_string());
+                }
+                format!("拔掉电源：已自动{}", actions.join("并"))
             }
             (PowerSourceKind::Battery, PowerSourceKind::AcPower) => {
+                let lp_restored = if policy.auto_low_power
+                    && self
+                        .power_policy_activated_low_power
+                        .swap(false, Ordering::AcqRel)
+                    && self.is_low_power()
+                {
+                    self.set_low_power_runtime(false);
+                    true
+                } else {
+                    false
+                };
                 let ipad_opened = if policy.toggle_ipad_wifi {
                     invoke_wifi(true)
                 } else {
@@ -1637,21 +1697,32 @@ impl SessionRegistry {
                 } else {
                     false
                 };
-                if !ipad_opened && !web_opened {
+                if !ipad_opened && !web_opened && !lp_restored {
                     return None;
                 }
-                crate::log_events::emit(crate::log_events::LogEvent::PowerPolicyChargingPortsOpened {
-                    ipad_wifi: crate::log_events::Public(ipad_opened),
-                    web_sharing: crate::log_events::Public(web_opened),
-                });
-                let mut parts = Vec::new();
+                if ipad_opened || web_opened {
+                    crate::log_events::emit(
+                        crate::log_events::LogEvent::PowerPolicyChargingPortsOpened {
+                            ipad_wifi: crate::log_events::Public(ipad_opened),
+                            web_sharing: crate::log_events::Public(web_opened),
+                        },
+                    );
+                }
+                let mut actions = Vec::new();
+                let mut ports = Vec::new();
                 if ipad_opened {
-                    parts.push("iPad Wi-Fi");
+                    ports.push("iPad Wi-Fi");
                 }
                 if web_opened {
-                    parts.push("网页分享");
+                    ports.push("网页分享");
                 }
-                format!("开始充电：已自动打开 {} 端口", parts.join("、"))
+                if !ports.is_empty() {
+                    actions.push(format!("打开 {} 端口", ports.join("、")));
+                }
+                if lp_restored {
+                    actions.push("恢复标准模式".to_string());
+                }
+                format!("开始充电：已自动{}", actions.join("并"))
             }
             _ => return None,
         };

@@ -232,6 +232,10 @@ pub(super) fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Re
             "power_policy".to_string(),
             serde_json::json!(state.registry.power_policy()),
         );
+        obj.insert(
+            "low_power_policy".to_string(),
+            serde_json::json!(state.registry.low_power_policy()),
+        );
     }
     let mut cli_config_json = serde_json::json!({
         "mode": format!("{:?}", state.registry.effective_ipad_capture_mode()).to_lowercase(),
@@ -605,6 +609,10 @@ pub(super) fn handle_admin_settings(
     if let Some(auto_lock) = payload.auto_lock_on_disconnect_secs {
         state.registry.set_auto_lock_on_disconnect_secs(auto_lock);
     }
+    if let Some(lpp) = payload.low_power_policy {
+        state.registry.set_low_power_policy(lpp);
+        state.p2p.set_enabled(state.registry.is_p2p_relay_enabled());
+    }
     if let Some(lp) = payload.low_power {
         state.registry.set_low_power(lp);
         state.p2p.set_enabled(state.registry.is_p2p_relay_enabled());
@@ -833,6 +841,7 @@ pub(super) fn handle_admin_settings(
             "port_idle_close_secs": state.registry.port_idle_close_secs(),
             "wifi_send_timeout_secs": state.registry.wifi_send_timeout_secs(),
             "power_policy": state.registry.power_policy(),
+            "low_power_policy": state.registry.low_power_policy(),
             "trust_ttl_hours": state.registry.trust_ttl_hours(),
             "trust_cleanup_mins": state.registry.trust_cleanup_mins(),
             "admin_cookie_ttl_hours": state.registry.admin_cookie_ttl_hours(),

@@ -420,6 +420,7 @@ pub(super) struct LowPowerSnapshot {
     pub(super) fps: u32,
     pub(super) bitrate_mbps: u32,
     pub(super) hidpi: u32,
+    pub(super) max_pixel_edge: u32,
     pub(super) polling: crate::user_config::PollingConfigSection,
 }
 

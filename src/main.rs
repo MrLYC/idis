@@ -579,9 +579,13 @@ fn main() -> Result<()> {
             };
             let power_policy_wait = if web_handle.is_none() {
                 let pwr_cfg = registry.power_policy();
-                if pwr_cfg.enabled && pwr_cfg.toggle_ipad_wifi {
+                if pwr_cfg.enabled && (pwr_cfg.toggle_ipad_wifi || pwr_cfg.auto_low_power) {
                     registry.tick_power_policy();
-                    Some(Duration::from_secs(2))
+                    Some(if registry.is_power_events_active() {
+                        Duration::from_secs(60)
+                    } else {
+                        Duration::from_secs(2)
+                    })
                 } else {
                     None
                 }
@@ -713,7 +717,7 @@ fn main() -> Result<()> {
                     wifi_ctrl.tick_idle_close(port_limit);
                 }
                 let pwr_cfg = registry.power_policy();
-                if pwr_cfg.enabled && pwr_cfg.toggle_ipad_wifi {
+                if pwr_cfg.enabled && (pwr_cfg.toggle_ipad_wifi || pwr_cfg.auto_low_power) {
                     registry.tick_power_policy();
                 }
             }

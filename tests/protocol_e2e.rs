@@ -12402,6 +12402,137 @@ fn power_policy_unplug_closes_and_charge_opens_ipad_and_web_independently_e2e() 
         .as_str()
         .is_some_and(|s| s.contains("开始充电")));
 
+    // 3) Enable `auto_low_power` + verify unplugging enters runtime low_power (clamping max_pixel_edge <= 1920
+    //    and pausing active continuous screenshot without persisting `low_power: true` to YAML), and charging restores!
+    let _ = reg.update_video_settings(idis::session::VideoSettingsPatch {
+        max_pixel_edge: Some(2560),
+        ..Default::default()
+    });
+    assert_eq!(reg.video_settings().max_pixel_edge, 2560);
+    let shot_dir = dir.join("shots");
+    let _ = std::fs::create_dir_all(&shot_dir);
+    let _ = reg.set_screenshot_dir(&shot_dir.to_string_lossy());
+    reg.start_auto_screenshot(idis::user_config::AutoScreenshotConfig {
+        screen_id: "main".into(),
+        mode: idis::user_config::AutoScreenshotMode::Interval,
+        interval_secs: 60,
+        min_change_percent: 1,
+        duration_secs: 0,
+        max_count: 0,
+        stop_on_lock: false,
+        ..Default::default()
+    })
+    .expect("start continuous screenshot before unplug");
+    assert!(reg.auto_screenshot_status().running);
+
+    let (cs3, _, sb3) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(r#"{"power_policy":{"enabled":true,"toggle_ipad_wifi":false,"toggle_web_sharing":false,"auto_low_power":true}}"#),
+    );
+    assert_eq!(cs3, 200, "save auto_low_power failed: {sb3}");
+
+    mock.set_power_status(HostPowerStatus {
+        supported: true,
+        has_battery: true,
+        source: PowerSourceKind::Battery,
+        is_charging: false,
+        battery_percent: Some(80),
+    });
+    let act5 = reg.tick_power_policy();
+    assert!(
+        act5.as_deref().is_some_and(|s| s.contains("省电模式")),
+        "expected auto_low_power summary on unplug, got {act5:?}"
+    );
+    assert!(reg.is_low_power(), "unplug must auto-enable runtime low_power");
+    assert_eq!(reg.video_settings().max_pixel_edge, 1920, "low_power must clamp max_pixel_edge <= 1920");
+    assert!(!reg.auto_screenshot_status().running, "low_power must pause active continuous screenshot");
+    assert!(
+        reg.start_auto_screenshot(idis::user_config::AutoScreenshotConfig::default()).is_err(),
+        "starting continuous screenshot must be rejected while low_power is active"
+    );
+    let yaml_after_unplug = std::fs::read_to_string(&cfg_path).unwrap();
+    let parsed_after_unplug = idis::user_config::UserConfigFile::from_yaml_str(&yaml_after_unplug).unwrap();
+    assert!(
+        !parsed_after_unplug.low_power,
+        "battery auto_low_power must be runtime-only and not clobber YAML low_power: false"
+    );
+
+    mock.set_power_status(HostPowerStatus {
+        supported: true,
+        has_battery: true,
+        source: PowerSourceKind::AcPower,
+        is_charging: true,
+        battery_percent: Some(81),
+    });
+    let act6 = reg.tick_power_policy();
+    assert!(
+        act6.as_deref().is_some_and(|s| s.contains("标准模式")),
+        "expected standard mode restore summary on charging, got {act6:?}"
+    );
+    assert!(!reg.is_low_power(), "charging must exit auto-enabled low_power");
+    assert_eq!(reg.video_settings().max_pixel_edge, 2560, "exiting low_power must restore max_pixel_edge");
+
+    // 4) Custom `low_power_policy` via POST /api/admin/settings: allow Web sharing & custom 24fps/8M/2x/1600px/400ms
+    let (cs4, _, sb4) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(
+            r#"{"low_power_policy":{"pause_web_sharing":false,"disable_p2p":false,"pause_auto_screenshot":false,"trusted_devices_only":false,"allow_display_sleep":false,"hardware_power_efficiency":true,"idle_cursor_backoff":false,"apply_low_power_polling":true,"override_video":true,"fps":24,"bitrate_mbps":8,"hidpi":2,"max_pixel_edge":1600,"polling":{"main_loop_ms":400,"cursor_poll_ms":30,"usb_retry_ms":2000,"admin_poll_ms":4000}}}"#,
+        ),
+    );
+    assert_eq!(cs4, 200, "save custom low_power_policy failed: {sb4}");
+    let (clon, _, _) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(r#"{"low_power":true}"#),
+    );
+    assert_eq!(clon, 200);
+    assert!(reg.is_low_power());
+    assert!(
+        web.viewer_addr().is_some(),
+        "custom low_power_policy with pause_web_sharing=false must keep viewer port open"
+    );
+    assert!(reg.is_p2p_relay_enabled(), "disable_p2p=false must keep P2P enabled");
+    let lp_vs = reg.video_settings();
+    assert_eq!((lp_vs.fps, lp_vs.bitrate_mbps, lp_vs.hidpi, lp_vs.max_pixel_edge), (24, 8, 2, 1600));
+    assert_eq!(reg.polling_config().main_loop_ms, 400);
+    assert_eq!(reg.capture_low_power_flags(), 1 | 4, "allow_display_sleep=false must clear bit 1 and keep bits 0|2");
+
+    // Live-updating low_power_policy while already in low_power immediately enforces pause_web_sharing=true & fps=12
+    let (cs5, _, sb5) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(
+            r#"{"low_power_policy":{"pause_web_sharing":true,"disable_p2p":true,"pause_auto_screenshot":true,"trusted_devices_only":true,"allow_display_sleep":true,"hardware_power_efficiency":true,"idle_cursor_backoff":true,"apply_low_power_polling":true,"override_video":true,"fps":12,"bitrate_mbps":3,"hidpi":1,"max_pixel_edge":1280,"polling":{"main_loop_ms":600,"cursor_poll_ms":60,"usb_retry_ms":3500,"admin_poll_ms":6000}}}"#,
+        ),
+    );
+    assert_eq!(cs5, 200, "live update low_power_policy failed: {sb5}");
+    assert!(web.viewer_addr().is_none(), "live pause_web_sharing=true must immediately close viewer port");
+    assert_eq!(reg.video_settings().fps, 12);
+    assert_eq!(reg.video_settings().max_pixel_edge, 1280);
+    assert_eq!(reg.polling_config().main_loop_ms, 600);
+    assert_eq!(reg.capture_low_power_flags(), 1 | 2 | 4);
+
+    // Exiting low_power restores pre-low-power max_pixel_edge=2560
+    let (cloff, _, _) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(r#"{"low_power":false}"#),
+    );
+    assert_eq!(cloff, 200);
+    assert_eq!(reg.video_settings().max_pixel_edge, 2560);
+
     stop.store(true, Ordering::SeqCst);
     reg.close_all();
     web.stop();

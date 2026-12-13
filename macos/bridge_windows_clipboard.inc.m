@@ -610,7 +610,8 @@ int32_t id_macos_capture_set_paused(void *handle, int32_t paused) {
                 id_diag_log("capture_paused", @"displayID=%u", atomic_load_explicit(&ctrl->_atomicDisplayID, memory_order_acquire));
             } else {
                 atomic_store_explicit(&ctrl->_forceNextKeyframe, YES, memory_order_release);
-                if (ctrl.sleepAssertionID == 0) {
+                if (ctrl.sleepAssertionID == 0
+                    && (atomic_load_explicit(&ctrl->_lowPowerFlags, memory_order_acquire) & 2u) == 0) {
                     IOPMAssertionID assertionID = 0;
                     if (IOPMAssertionCreateWithName(
                             kIOPMAssertionTypePreventUserIdleDisplaySleep,
@@ -659,15 +660,30 @@ int32_t id_macos_capture_set_paused(void *handle, int32_t paused) {
     }
 }
 
-int32_t id_macos_capture_set_low_power(void *handle, int32_t enabled) {
+// flags bitmask:
+//   bit 0 (1): low-power active (release refineVtSession)
+//   bit 1 (2): allow_display_sleep (release PreventUserIdleDisplaySleep)
+//   bit 2 (4): hardware_power_efficiency (enable VideoToolbox MaximizePowerEfficiency)
+int32_t id_macos_capture_set_low_power(void *handle, int32_t flags) {
     @autoreleasepool {
         if (!handle) return -1;
         IDCaptureController *ctrl = (__bridge IDCaptureController *)handle;
-        BOOL wantLp = (enabled != 0);
+        uint32_t effFlags = flags > 0 ? (uint32_t)flags : 0u;
+        BOOL wantLp = (effFlags & 1u) != 0;
+        BOOL allowSleep = (effFlags & 2u) != 0;
+        BOOL hwPowerEff = (effFlags & 4u) != 0;
+        atomic_store_explicit(&ctrl->_lowPowerFlags, effFlags, memory_order_release);
         atomic_store_explicit(&ctrl->_lowPower, wantLp, memory_order_release);
         if (ctrl.queue) {
             dispatch_async(ctrl.queue, ^{
                 if (atomic_load_explicit(&ctrl->_stopped, memory_order_acquire)) return;
+                if (ctrl.vtSession) {
+                    VTSessionSetProperty(
+                        ctrl.vtSession,
+                        CFSTR("MaximizePowerEfficiency"),
+                        hwPowerEff ? kCFBooleanTrue : kCFBooleanFalse
+                    );
+                }
                 if (wantLp) {
                     if (ctrl.refineVtSession) {
                         VTCompressionSessionInvalidate(ctrl.refineVtSession);
@@ -677,6 +693,27 @@ int32_t id_macos_capture_set_low_power(void *handle, int32_t enabled) {
                     ctrl.needsRefine = NO;
                 } else if (ctrl.allIntra && !ctrl.refineVtSession && ctrl.encWidth >= 320 && ctrl.encHeight >= 240) {
                     ctrl.refineVtSession = [ctrl buildVTSessionWidth:ctrl.encWidth height:ctrl.encHeight highQualityRefine:YES];
+                }
+            });
+        }
+        if (ctrl.lifecycleQueue) {
+            dispatch_async(ctrl.lifecycleQueue, ^{
+                if (atomic_load_explicit(&ctrl->_stopped, memory_order_acquire)) return;
+                if (allowSleep) {
+                    // Allow macOS display to sleep normally while allow_display_sleep is enabled.
+                    if (ctrl.sleepAssertionID != 0) {
+                        IOPMAssertionRelease(ctrl.sleepAssertionID);
+                        ctrl.sleepAssertionID = 0;
+                    }
+                } else if (!atomic_load_explicit(&ctrl->_paused, memory_order_acquire) && ctrl.sleepAssertionID == 0) {
+                    IOPMAssertionID assertionID = 0;
+                    if (IOPMAssertionCreateWithName(
+                            kIOPMAssertionTypePreventUserIdleDisplaySleep,
+                            kIOPMAssertionLevelOn,
+                            CFSTR("idis active extended display session"),
+                            &assertionID) == kIOReturnSuccess) {
+                        ctrl.sleepAssertionID = assertionID;
+                    }
                 }
             });
         }

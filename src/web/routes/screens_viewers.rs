@@ -479,7 +479,7 @@ pub(super) fn handle_admin_screens_browse(
             &serde_json::json!({ "error": "invalid json" }),
         );
     };
-    if state.registry.is_low_power() {
+    if state.registry.is_low_power_web_paused() {
         return send_json(
             stream,
             "400 Bad Request",

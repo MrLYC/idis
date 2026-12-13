@@ -46,7 +46,7 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
   const hasControllingTarget = allViewers.some((v) => !v.is_preview_only && v.can_control);
   const hasBoth = remoteIds.length > 0 && previewIds.length > 0;
   const maxWebViewers = state.settings.max_web_viewers ?? 0;
-  const lowPower = !!state.settings.low_power;
+  const lowPower = !!(state.settings.low_power && (state.settings.low_power_policy?.pause_web_sharing ?? true));
   const selWin = windows.find((w) => w.id === selectedId) || null;
   const pushTargetIds = remoteIds.length > 0
     ? (hasBoth && includePreview ? [...remoteIds, ...previewIds] : remoteIds)

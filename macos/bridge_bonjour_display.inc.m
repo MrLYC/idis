@@ -18,6 +18,7 @@
 #include <limits.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
+#include <notify.h>
 #include <os/lock.h>
 #include <poll.h>
 #include <pthread.h>

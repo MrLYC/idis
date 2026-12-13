@@ -1166,7 +1166,7 @@ pub fn normalize_ffmpeg_path(raw: &str) -> Result<String> {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PowerPolicyConfig {
-    /// Master switch enabling automatic AC <-> Battery port toggling.
+    /// Master switch enabling automatic AC <-> Battery power actions.
     pub enabled: bool,
     /// When unplugged (Battery), close the iPad Wi-Fi sharing port;
     /// when plugged in / charging (AC), reopen the iPad Wi-Fi sharing port.
@@ -1174,11 +1174,105 @@ pub struct PowerPolicyConfig {
     /// When unplugged (Battery), close the Web sharing viewer port;
     /// when plugged in / charging (AC), reopen the Web sharing viewer port.
     pub toggle_web_sharing: bool,
+    /// When unplugged (Battery), automatically enable low-power mode (runtime-only);
+    /// when plugged in / charging (AC), restore normal mode if auto-enabled by power policy.
+    #[serde(default)]
+    pub auto_low_power: bool,
 }
 
 impl PowerPolicyConfig {
     pub fn is_default(&self) -> bool {
-        !self.enabled && !self.toggle_ipad_wifi && !self.toggle_web_sharing
+        !self.enabled && !self.toggle_ipad_wifi && !self.toggle_web_sharing && !self.auto_low_power
+    }
+
+    pub fn has_any_action(&self) -> bool {
+        self.toggle_ipad_wifi || self.toggle_web_sharing || self.auto_low_power
+    }
+}
+
+/// Customizable Low-Power Mode policy stored in `~/.config/idis.yaml` (`low_power_policy`).
+/// Allows users to pick exactly which features pause/enable and which streaming/polling
+/// override values apply whenever Low-Power Mode is active.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LowPowerConfig {
+    /// Pause external Web sharing & local preview windows during low-power mode.
+    pub pause_web_sharing: bool,
+    /// Disable WebRTC P2P relay during low-power mode.
+    pub disable_p2p: bool,
+    /// Pause active continuous screenshot & block starting new ones during low-power mode.
+    pub pause_auto_screenshot: bool,
+    /// Restrict new connections to already-trusted devices (cancel/reject pending approvals).
+    pub trusted_devices_only: bool,
+    /// Allow host display sleep by releasing macOS PreventUserIdleDisplaySleep assertion.
+    pub allow_display_sleep: bool,
+    /// Hint macOS VideoToolbox to prefer power-efficient hardware encoding.
+    pub hardware_power_efficiency: bool,
+    /// Back off stationary cursor polling to 5Hz (200ms) after 2s of stillness.
+    pub idle_cursor_backoff: bool,
+    /// Override active polling intervals with `polling` below while low-power is active.
+    pub apply_low_power_polling: bool,
+    /// Override iPad streaming specs (`fps`, `bitrate_mbps`, `hidpi`, `max_pixel_edge`) during low-power mode.
+    pub override_video: bool,
+    /// Target iPad FPS when `override_video` is enabled (5..=60, default 15).
+    pub fps: u32,
+    /// Target iPad bitrate Mbps when `override_video` is enabled (2..=30, default 4).
+    pub bitrate_mbps: u32,
+    /// Target iPad HiDPI scale when `override_video` is enabled (1 or 2, default 1).
+    pub hidpi: u32,
+    /// Max pixel long-edge ceiling when `override_video` is enabled (0 = keep original, or 640..=3840, default 1920).
+    pub max_pixel_edge: u32,
+    /// Low-power polling intervals used when `apply_low_power_polling` is enabled.
+    pub polling: PollingConfigSection,
+}
+
+impl Default for LowPowerConfig {
+    fn default() -> Self {
+        Self {
+            pause_web_sharing: true,
+            disable_p2p: true,
+            pause_auto_screenshot: true,
+            trusted_devices_only: true,
+            allow_display_sleep: true,
+            hardware_power_efficiency: true,
+            idle_cursor_backoff: true,
+            apply_low_power_polling: true,
+            override_video: true,
+            fps: 15,
+            bitrate_mbps: 4,
+            hidpi: 1,
+            max_pixel_edge: 1920,
+            polling: PollingConfigSection::low_power_defaults(),
+        }
+    }
+}
+
+impl LowPowerConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn normalize(&mut self) {
+        self.fps = self.fps.clamp(5, 60);
+        self.bitrate_mbps = self.bitrate_mbps.clamp(2, 30);
+        self.hidpi = if self.hidpi >= 2 { 2 } else { 1 };
+        self.max_pixel_edge = if self.max_pixel_edge >= 640 {
+            self.max_pixel_edge.clamp(640, 3840) & !1
+        } else {
+            0
+        };
+        self.polling.normalize();
+    }
+
+    /// Compute the effective clamped `max_pixel_edge` given the user's pre-low-power baseline edge.
+    pub fn clamp_pixel_edge(&self, baseline_edge: u32) -> u32 {
+        if self.max_pixel_edge == 0 {
+            baseline_edge
+        } else if baseline_edge == 0 || baseline_edge > self.max_pixel_edge {
+            self.max_pixel_edge
+        } else {
+            baseline_edge
+        }
     }
 }
 
@@ -1187,6 +1281,8 @@ impl PowerPolicyConfig {
 pub struct UserConfigFile {
     #[serde(default)]
     pub low_power: bool,
+    #[serde(default, skip_serializing_if = "LowPowerConfig::is_default")]
+    pub low_power_policy: LowPowerConfig,
     #[serde(default)]
     pub allow_input: bool,
     #[serde(default)]
@@ -1280,6 +1376,7 @@ impl Default for UserConfigFile {
     fn default() -> Self {
         Self {
             low_power: false,
+            low_power_policy: LowPowerConfig::default(),
             allow_input: false,
             client_cursor: false,
             sidecar_touch: true,
@@ -1459,6 +1556,7 @@ impl UserConfigFile {
         };
         self.web.mirror_screen = normalize_mirror_screen_id(&self.web.mirror_screen);
         self.polling.normalize();
+        self.low_power_policy.normalize();
         self.active_preset = self
             .active_preset
             .as_deref()
@@ -1934,14 +2032,48 @@ gestures:
                 enabled: true,
                 toggle_ipad_wifi: true,
                 toggle_web_sharing: false,
+                auto_low_power: true,
             },
             ..UserConfigFile::default()
         };
         let yaml = cfg.to_yaml_string().unwrap();
         assert!(yaml.contains("power_policy:"));
         assert!(yaml.contains("toggle_ipad_wifi: true"));
+        assert!(yaml.contains("auto_low_power: true"));
         let parsed = UserConfigFile::from_yaml_str(&yaml).unwrap();
         assert_eq!(parsed.power_policy, cfg.power_policy);
+
+        // LowPowerConfig default omitted from YAML; custom overrides round-trip & normalize cleanly
+        assert!(!def_yaml.contains("low_power_policy"));
+        let mut custom_lp = LowPowerConfig {
+            pause_web_sharing: false,
+            disable_p2p: false,
+            pause_auto_screenshot: false,
+            allow_display_sleep: false,
+            fps: 24,
+            bitrate_mbps: 9,
+            hidpi: 2,
+            max_pixel_edge: 1601, // odd -> normalized to 1600
+            ..LowPowerConfig::default()
+        };
+        custom_lp.polling.main_loop_ms = 400;
+        let cfg_lp = UserConfigFile {
+            low_power_policy: custom_lp,
+            ..UserConfigFile::default()
+        };
+        let lp_yaml = cfg_lp.to_yaml_string().unwrap();
+        assert!(lp_yaml.contains("low_power_policy:"));
+        assert!(lp_yaml.contains("pause_web_sharing: false"));
+        let parsed_lp = UserConfigFile::from_yaml_str(&lp_yaml).unwrap();
+        assert!(!parsed_lp.low_power_policy.pause_web_sharing);
+        assert!(!parsed_lp.low_power_policy.allow_display_sleep);
+        assert_eq!(parsed_lp.low_power_policy.fps, 24);
+        assert_eq!(parsed_lp.low_power_policy.bitrate_mbps, 9);
+        assert_eq!(parsed_lp.low_power_policy.hidpi, 2);
+        assert_eq!(parsed_lp.low_power_policy.max_pixel_edge, 1600);
+        assert_eq!(parsed_lp.low_power_policy.polling.main_loop_ms, 400);
+        assert_eq!(parsed_lp.low_power_policy.clamp_pixel_edge(2560), 1600);
+        assert_eq!(parsed_lp.low_power_policy.clamp_pixel_edge(1280), 1280);
     }
 
     #[test]

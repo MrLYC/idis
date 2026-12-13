@@ -83,7 +83,7 @@ impl SessionRegistry {
         if self.is_web_lock_disconnect_blocking()
             || self.web_lock_disconnecting.load(Ordering::Acquire)
             || self.is_host_lock_paused_web()
-            || self.is_low_power()
+            || self.is_low_power_web_paused()
         {
             return Ok(());
         }
@@ -265,7 +265,7 @@ impl SessionRegistry {
                 return Err(e);
             }
         };
-        if self.is_low_power() {
+        if self.is_low_power_web_paused() {
             let _ = cap_handle.set_low_power(true);
         }
 
@@ -487,7 +487,7 @@ impl SessionRegistry {
                     s.target_screen.as_deref() == Some(screen_id)
                         && (s.is_preview_only || max_web > 0)
                 })
-                && !self.is_low_power()
+                && !self.is_low_power_web_paused()
                 && !self.is_web_lock_disconnect_blocking()
                 && !self.web_lock_disconnecting.load(Ordering::Acquire)
                 && !self.is_host_lock_paused_web();
@@ -525,7 +525,7 @@ impl SessionRegistry {
         if self.is_web_lock_disconnect_blocking()
             || self.web_lock_disconnecting.load(Ordering::Acquire)
             || self.is_host_lock_paused_web()
-            || self.is_low_power()
+            || self.is_low_power_web_paused()
         {
             return Ok(());
         }
@@ -647,7 +647,7 @@ impl SessionRegistry {
                 return Err(e);
             }
         };
-        if self.is_low_power() {
+        if self.is_low_power_web_paused() {
             let _ = cap_handle.set_low_power(true);
         }
 
@@ -980,7 +980,7 @@ impl SessionRegistry {
                     .iter()
                     .any(|s| s.target_screen.is_none() && (s.is_preview_only || max_web > 0))
                 && within_quota
-                && !self.is_low_power()
+                && !self.is_low_power_web_paused()
                 && !self.is_web_lock_disconnect_blocking()
                 && !self.web_lock_disconnecting.load(Ordering::Acquire)
                 && !self.is_host_lock_paused_web()
@@ -1067,7 +1067,7 @@ impl SessionRegistry {
             !cfg!(target_os = "windows") || self.backend.capabilities().secure_desktop_capture;
         if self.is_host_lock_paused_web()
             || self.is_web_lock_disconnect_blocking()
-            || self.is_low_power()
+            || self.is_low_power_web_paused()
             || (self.is_host_screen_locked()
                 && (self.lock_action_web() != crate::config::LockAction::Keep
                     || !can_capture_while_locked))
@@ -1174,7 +1174,7 @@ impl SessionRegistry {
             if self.is_web_lock_disconnect_admit_blocked() {
                 return Err(anyhow!("host screen is locked (on_lock_web=disconnect)"));
             }
-            if self.is_low_power() {
+            if self.is_low_power_web_paused() {
                 return Err(anyhow!(
                     "网页观看已关闭（当前处于低电量模式，请退出低电量模式后再试）"
                 ));
@@ -1329,7 +1329,7 @@ impl SessionRegistry {
         // connects and no other controller holds the lease (or it replaced its own stale session).
         if !is_preview_only
             && self.is_web_viewer_auto_control_pinned(sub_id)
-            && !self.is_low_power()
+            && !self.is_low_power_web_paused()
             && !self.is_host_lock_paused_web()
             && !self.is_web_lock_disconnect_blocking()
         {

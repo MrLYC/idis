@@ -223,6 +223,60 @@ int32_t id_macos_power_status(
     }
 }
 
+typedef void (*id_power_change_cb_t)(void);
+static os_unfair_lock gPowerWatchLock = OS_UNFAIR_LOCK_INIT;
+static int gPowerNotifyToken = NOTIFY_TOKEN_INVALID;
+static dispatch_queue_t gPowerNotifyQueue = nil;
+static id_power_change_cb_t gPowerChangeCb = NULL;
+
+// Register event-driven Darwin notification for AC <-> Battery power-source transitions
+// (`com.apple.system.powersources.source`) so macOS reacts instantly with zero polling wakeups.
+// Returns 1 on success, 0 on failure.
+int32_t id_macos_power_source_watch_start(id_power_change_cb_t cb) {
+    os_unfair_lock_lock(&gPowerWatchLock);
+    gPowerChangeCb = cb;
+    if (gPowerNotifyToken != NOTIFY_TOKEN_INVALID) {
+        os_unfair_lock_unlock(&gPowerWatchLock);
+        return 1;
+    }
+    if (!gPowerNotifyQueue) {
+        gPowerNotifyQueue = dispatch_queue_create("com.mrlyc.idis.power-watch", DISPATCH_QUEUE_SERIAL);
+    }
+    int token = NOTIFY_TOKEN_INVALID;
+    uint32_t st = notify_register_dispatch(
+        "com.apple.system.powersources.source",
+        &token,
+        gPowerNotifyQueue,
+        ^(int firedToken) {
+            (void)firedToken;
+            os_unfair_lock_lock(&gPowerWatchLock);
+            id_power_change_cb_t fn = gPowerChangeCb;
+            os_unfair_lock_unlock(&gPowerWatchLock);
+            if (fn) {
+                fn();
+            }
+        }
+    );
+    if (st == NOTIFY_STATUS_OK && token != NOTIFY_TOKEN_INVALID) {
+        gPowerNotifyToken = token;
+        os_unfair_lock_unlock(&gPowerWatchLock);
+        return 1;
+    }
+    os_unfair_lock_unlock(&gPowerWatchLock);
+    return 0;
+}
+
+void id_macos_power_source_watch_stop(void) {
+    os_unfair_lock_lock(&gPowerWatchLock);
+    gPowerChangeCb = NULL;
+    int token = gPowerNotifyToken;
+    gPowerNotifyToken = NOTIFY_TOKEN_INVALID;
+    os_unfair_lock_unlock(&gPowerWatchLock);
+    if (token != NOTIFY_TOKEN_INVALID) {
+        notify_cancel(token);
+    }
+}
+
 #include <mach/mach.h>
 
 int id_macos_process_resources(uint64_t *out_rss_bytes, uint64_t *out_threads) {

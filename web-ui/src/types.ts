@@ -176,6 +176,24 @@ export interface PowerPolicyConfig {
   enabled: boolean;
   toggle_ipad_wifi: boolean;
   toggle_web_sharing: boolean;
+  auto_low_power?: boolean;
+}
+
+export interface LowPowerConfig {
+  pause_web_sharing: boolean;
+  disable_p2p: boolean;
+  pause_auto_screenshot: boolean;
+  trusted_devices_only: boolean;
+  allow_display_sleep: boolean;
+  hardware_power_efficiency: boolean;
+  idle_cursor_backoff: boolean;
+  apply_low_power_polling: boolean;
+  override_video: boolean;
+  fps: number;
+  bitrate_mbps: number;
+  hidpi: number;
+  max_pixel_edge: number;
+  polling: PollingConfig;
 }
 
 export interface HostPowerStatusSnapshot {
@@ -249,6 +267,7 @@ export interface AdminSettings {
   p2p_relay_enabled?: boolean;
   low_power: boolean;
   power_policy?: PowerPolicyConfig;
+  low_power_policy?: LowPowerConfig;
   polling?: PollingConfig;
   ffmpeg_path?: string;
 }

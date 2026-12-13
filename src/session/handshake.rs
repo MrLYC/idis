@@ -615,11 +615,11 @@ impl SessionRegistry {
             );
             return true;
         }
-        if self.config.no_confirm || self.is_low_power() {
+        if self.config.no_confirm || self.is_low_power_trusted_only() {
             crate::debug_trace::record(
                 "auth",
                 "decision",
-                serde_json::json!({ "allowed": false, "reason": if self.is_low_power() { "low_power_trusted_only" } else { "no_confirm" }, "is_usb": is_usb }),
+                serde_json::json!({ "allowed": false, "reason": if self.is_low_power_trusted_only() { "low_power_trusted_only" } else { "no_confirm" }, "is_usb": is_usb }),
             );
             return false;
         }
@@ -1264,7 +1264,7 @@ impl SessionRegistry {
         let prefs = fingerprint
             .and_then(|fp| self.trust_store.get_device(fp))
             .map(|d| d.prefs);
-        Self::overlay_device_prefs(base, prefs.as_ref(), self.is_low_power())
+        Self::overlay_device_prefs(base, prefs.as_ref(), self.is_low_power_video_overridden())
     }
 
     pub fn close_session(&self, key: &str) {

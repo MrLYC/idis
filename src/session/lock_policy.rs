@@ -898,7 +898,8 @@ impl SessionRegistry {
         self.web_abr_accum.record_sample(write_ms, dropped);
     }
 
-    pub(super) fn apply_low_power_to_captures(&self, enabled: bool) {
+    pub(super) fn apply_low_power_to_captures(&self) {
+        let flags = self.capture_low_power_flags();
         let mut handles: Vec<SharedCaptureHandle> = Vec::new();
         {
             if let Ok(standalone) = self.standalone_web_capture.lock() {
@@ -921,8 +922,8 @@ impl SessionRegistry {
         }
         for hdl in handles {
             if let Ok(mut g) = hdl.lock() {
-                if let Err(e) = g.set_low_power(enabled) {
-                    debug!("Capture set_low_power({enabled}) failed: {e:#}");
+                if let Err(e) = g.set_low_power_flags(flags) {
+                    debug!("Capture set_low_power_flags({flags}) failed: {e:#}");
                 }
             }
         }

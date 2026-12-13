@@ -473,6 +473,12 @@ pub trait CaptureHandle: Send {
         Ok(())
     }
 
+    /// Fine-grained low-power capture flags (bit 0 = low-power active, bit 1 = allow display sleep,
+    /// bit 2 = hardware power efficiency). Defaults to delegating to `set_low_power(flags != 0)`.
+    fn set_low_power_flags(&mut self, flags: u32) -> Result<()> {
+        self.set_low_power(flags != 0)
+    }
+
     /// Live-toggle whether the OS cursor is composited into captured video frames.
     fn set_show_cursor(&mut self, _show_cursor: bool) -> Result<()> {
         Ok(())
@@ -776,6 +782,14 @@ pub trait DisplayBackend: Send + Sync {
     /// Query current host AC / battery power status (overridable in `MockBackend` for tests).
     fn power_status(&self) -> HostPowerStatus {
         query_host_power_status()
+    }
+
+    /// Install an event-driven OS callback invoked immediately when host AC <-> Battery power
+    /// source changes (macOS Darwin `com.apple.system.powersources.source`).
+    /// Returns `true` if event-driven notifications are active (callers may use a long safety
+    /// fallback interval instead of 2s polling).
+    fn install_power_source_callback(&self, _cb: std::sync::Arc<dyn Fn() + Send + Sync>) -> bool {
+        false
     }
 
     fn start_capture(

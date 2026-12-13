@@ -1785,9 +1785,13 @@ pub fn start_web_server_with_options(
                 st_watch.sync_viewer_listener();
                 // Evaluate AC / Battery power-source automation (edge-triggered on plug/unplug).
                 let pwr_cfg = st_watch.registry.power_policy();
-                if pwr_cfg.enabled && (pwr_cfg.toggle_ipad_wifi || pwr_cfg.toggle_web_sharing) {
+                if pwr_cfg.enabled && pwr_cfg.has_any_action() {
                     st_watch.registry.tick_power_policy();
-                    let pwr_wait = Duration::from_secs(2);
+                    let pwr_wait = if st_watch.registry.is_power_events_active() {
+                        Duration::from_secs(60)
+                    } else {
+                        Duration::from_secs(2)
+                    };
                     next_wait = Some(next_wait.map_or(pwr_wait, |cur| cur.min(pwr_wait)));
                 }
                 if limit > 0 {

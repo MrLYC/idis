@@ -16,7 +16,7 @@ interface VirtualDisplaysCardProps {
 export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardProps) {
   const showToast = useToast();
   const supportsVd = state.host.supports_virtual_display !== false && state.host.capabilities?.virtual_display !== false;
-  const lowPower = !!state.settings.low_power;
+  const lowPower = !!(state.settings.low_power && (state.settings.low_power_policy?.pause_web_sharing ?? true));
   const vds = state.virtual_displays || [];
   const sessions = state.sessions || [];
   const remoteViewers = (state.web_viewers || []).filter((vw) => !vw.is_preview_only);

@@ -21,7 +21,7 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
   const p2p = state.web_p2p || {};
   const screens = state.screens || [];
   const windows = state.windows || [];
-  const lowPower = !!s.low_power;
+  const lowPower = !!(s.low_power && (s.low_power_policy?.pause_web_sharing ?? true));
   const supportsIndep = !!state.host.supports_independent_web_screen;
   const supportsVd = state.host.supports_virtual_display !== false && state.host.capabilities?.virtual_display !== false;
 

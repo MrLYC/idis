@@ -200,8 +200,8 @@ export function IpadScreenCard({ state, syncGen = 0, onRefresh }: IpadScreenCard
     }
     markSaved(draft);
     const lowPowerClamped =
-      !!s.low_power &&
-      (payload.fps !== undefined || payload.bitrate_mbps !== undefined || payload.hidpi !== undefined);
+      !!(s.low_power && (s.low_power_policy?.override_video ?? true)) &&
+      (payload.fps !== undefined || payload.bitrate_mbps !== undefined || payload.hidpi !== undefined || payload.max_pixel_edge !== undefined);
     const okMsg = lowPowerClamped
       ? '设置已保存（当前处于省电模式，画质规格将在退出省电后生效）'
       : 'iPad 扩展屏设置已生效';

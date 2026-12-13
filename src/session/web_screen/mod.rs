@@ -182,7 +182,7 @@ impl SessionRegistry {
 
     /// Strict 5-layer security gate for controller-only explicit clipboard sync.
     fn assert_web_viewer_clipboard_allowed(&self, viewer_id: u64) -> Result<()> {
-        if self.is_low_power() {
+        if self.is_low_power_web_paused() {
             anyhow::bail!("当前处于省电模式，已禁用剪贴板同步");
         }
         if self.is_host_lock_paused_web() || self.is_web_lock_disconnect_blocking() {
@@ -269,7 +269,7 @@ impl SessionRegistry {
 
     pub fn web_screen_info(&self) -> WebScreenSnapshot {
         let vs = self.video_settings();
-        let low_power = self.is_low_power();
+        let low_power = self.is_low_power_video_overridden();
         let trusted_prefs: std::collections::HashMap<String, crate::trust::DevicePreferences> = self
             .trust_store
             .list()
@@ -579,7 +579,7 @@ impl SessionRegistry {
 
     pub fn list_sessions(&self) -> Vec<SessionSnapshot> {
         let base_vs = self.video_settings();
-        let low_power = self.is_low_power();
+        let low_power = self.is_low_power_video_overridden();
         let trusted_prefs: std::collections::HashMap<String, crate::trust::DevicePreferences> = self
             .trust_store
             .list()

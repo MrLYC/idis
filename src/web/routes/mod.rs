@@ -276,6 +276,7 @@ pub(super) struct UpdateSettingsReq {
     port_idle_close_secs: Option<u64>,
     wifi_send_timeout_secs: Option<u64>,
     power_policy: Option<crate::user_config::PowerPolicyConfig>,
+    low_power_policy: Option<crate::user_config::LowPowerConfig>,
     trust_ttl_hours: Option<u64>,
     trust_cleanup_mins: Option<u64>,
     admin_cookie_ttl_hours: Option<u64>,
@@ -1232,7 +1233,7 @@ pub(super) fn handle_connection(
                     }),
                 );
             }
-            if state.registry.is_low_power() || state.registry.config().no_confirm {
+            if state.registry.is_low_power_trusted_only() || state.registry.config().no_confirm {
                 return send_json(
                     &mut stream,
                     "403 Forbidden",
@@ -1475,7 +1476,7 @@ pub(super) fn handle_connection(
                     &serde_json::json!({ "error": "主机已锁屏（当前网页端锁屏策略为自动断开），请先解锁主机" }),
                 );
             }
-            if state.registry.is_low_power() {
+            if state.registry.is_low_power_web_paused() {
                 return send_json(
                     &mut stream,
                     "403 Forbidden",
@@ -2086,7 +2087,7 @@ pub(super) fn handle_connection(
                     &serde_json::json!({ "error": "主机已锁屏（当前网页端锁屏策略为自动断开），请先解锁主机" }),
                 );
             }
-            if state.registry.is_low_power() {
+            if state.registry.is_low_power_web_paused() {
                 return send_json(
                     &mut stream,
                     "403 Forbidden",

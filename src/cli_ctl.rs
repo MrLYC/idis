@@ -674,13 +674,18 @@ fn print_full_status(admin_url: &str, state: &Value) {
             let pp = &state["settings"]["power_policy"];
             let pp_desc = if pp["enabled"].as_bool().unwrap_or(false) {
                 format!(
-                    "已开启 (iPad={}, 网页={})",
+                    "已开启 (iPad={}, 网页={}, 省电={})",
                     if pp["toggle_ipad_wifi"].as_bool().unwrap_or(false) {
                         "联动"
                     } else {
                         "关"
                     },
                     if pp["toggle_web_sharing"].as_bool().unwrap_or(false) {
+                        "联动"
+                    } else {
+                        "关"
+                    },
+                    if pp["auto_low_power"].as_bool().unwrap_or(false) {
                         "联动"
                     } else {
                         "关"

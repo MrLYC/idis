@@ -73,7 +73,8 @@ export function PortsAndQrCard({ state, onRefresh }: PortsAndQrCardProps) {
   const [selectedWifiIdx, setSelectedWifiIdx] = useState(0);
 
   const hasPublicWebToken = !!(s.view_token_enabled && s.view_token);
-  const webViewDisabled = s.low_power || s.max_web_viewers === 0;
+  const lpWebPaused = !!(s.low_power && (s.low_power_policy?.pause_web_sharing ?? true));
+  const webViewDisabled = lpWebPaused || s.max_web_viewers === 0;
   const viewerListening = !!(c.web_viewer_listening ?? c.viewer_listener_active);
   const showPublicWebQr = hasPublicWebToken && !webViewDisabled && viewerListening;
 
@@ -83,7 +84,7 @@ export function PortsAndQrCard({ state, onRefresh }: PortsAndQrCardProps) {
       setTokenMsg({ text: '观看口令长度至少 4 位', kind: 'err' });
       return;
     }
-    const autoOpen = !s.low_power && s.max_web_viewers === 0;
+    const autoOpen = !lpWebPaused && s.max_web_viewers === 0;
     const payload: Record<string, unknown> = { view_token: tok };
     if (autoOpen) payload.auto_open_web_viewers = true;
     const r = await apiPost<{ max_web_viewers?: number }>('/api/admin/settings', payload);
@@ -102,8 +103,8 @@ export function PortsAndQrCard({ state, onRefresh }: PortsAndQrCardProps) {
   };
 
   const rotateViewToken = async () => {
-    if (s.low_power) {
-      showToast('当前处于省电模式，退出省电后即可开启浏览器观看', 'warn');
+    if (lpWebPaused) {
+      showToast('当前处于省电模式（已暂停网页分享），退出省电或在全局配置中调整后即可开启', 'warn');
       return;
     }
     const autoOpen = s.max_web_viewers === 0;
@@ -124,8 +125,8 @@ export function PortsAndQrCard({ state, onRefresh }: PortsAndQrCardProps) {
   };
 
   const enableWebViewingQuick = async () => {
-    if (s.low_power) {
-      showToast('当前处于省电模式，退出省电后即可开启浏览器观看', 'warn');
+    if (lpWebPaused) {
+      showToast('当前处于省电模式（已暂停网页分享），退出省电或在全局配置中调整后即可开启', 'warn');
       return;
     }
     const payload: Record<string, unknown> = { auto_open_web_viewers: true };
@@ -246,7 +247,7 @@ export function PortsAndQrCard({ state, onRefresh }: PortsAndQrCardProps) {
 
   const webStatusBadge = showPublicWebQr
     ? { cls: 'badge ok', text: '对外开放中' }
-    : s.low_power
+    : lpWebPaused
       ? { cls: 'badge warn', text: '省电已暂停' }
       : hasPublicWebToken
         ? { cls: 'badge warn', text: '已暂停 · 口令保留' }
@@ -288,7 +289,7 @@ export function PortsAndQrCard({ state, onRefresh }: PortsAndQrCardProps) {
                 )}
               </div>
               <div class="row" style={{ gap: '6px' }}>
-                {s.low_power ? (
+                {lpWebPaused ? (
                   <button
                     type="button"
                     class="ok"
@@ -361,8 +362,8 @@ export function PortsAndQrCard({ state, onRefresh }: PortsAndQrCardProps) {
                 </>
               ) : (
                 <div style={{ color: 'var(--muted)', fontSize: '12px' }}>
-                  {s.low_power
-                    ? '省电模式已暂停外部浏览器观看；退出省电后即可恢复。'
+                  {lpWebPaused
+                    ? '省电模式已暂停外部浏览器观看；退出省电或在全局配置放行后即可恢复。'
                     : hasPublicWebToken
                       ? '当前已暂停对外开放，原口令已保留；点「恢复观看」即可重新生成扫码链接。'
                       : '点击「开启观看」或在下方自定义口令，即可用手机或电脑浏览器扫码看屏。'}
@@ -427,7 +428,7 @@ export function PortsAndQrCard({ state, onRefresh }: PortsAndQrCardProps) {
                   {includeTokenInQr ? '隐藏二维码口令' : '恢复免密二维码'}
                 </button>
               </>
-            ) : s.low_power ? (
+            ) : lpWebPaused ? (
               <div class="qr-box empty">
                 <span>省电模式已暂停<br />外部观看已关闭</span>
               </div>

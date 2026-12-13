@@ -162,6 +162,8 @@ static CVPixelBufferRef id_pixel_buffer_from_cgimage(CGImageRef image, uint32_t 
     _Atomic BOOL _sleeping;
     _Atomic BOOL _paused;
     _Atomic BOOL _lowPower;
+    // Bitmask: bit 0 = low-power active, bit 1 = allow display sleep, bit 2 = VT hardware power efficiency
+    _Atomic uint32_t _lowPowerFlags;
     _Atomic BOOL _forceNextKeyframe;
     _Atomic BOOL _hasPendingEncode;
     _Atomic BOOL _loggedFirstPb;
@@ -791,6 +793,10 @@ static void id_configure_sc_capture_resolution(
     // Keep RealTime=true for the motion encoder, and RealTime=false for the idle settle-refine encoder
     // (only used in legacy all-intra mode).
     VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, isRefine ? kCFBooleanFalse : kCFBooleanTrue);
+    if (!isRefine && (atomic_load_explicit(&_lowPowerFlags, memory_order_acquire) & 4u) != 0) {
+        // Hint VideoToolbox / Apple Silicon Media Engine to prefer power-efficient encoding.
+        VTSessionSetProperty(session, CFSTR("MaximizePowerEfficiency"), kCFBooleanTrue);
+    }
 
     // Stamp explicit BT.709 / sRGB VUI color metadata so iPad and browsers reproduce desktop colors accurately.
     VTSessionSetProperty(session, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
@@ -3432,13 +3438,15 @@ static void *id_macos_capture_start_internal(
             id_register_active_virtual_controller(ctrl);
         }
 
-        IOPMAssertionID assertionID = 0;
-        if (IOPMAssertionCreateWithName(
-                kIOPMAssertionTypePreventUserIdleDisplaySleep,
-                kIOPMAssertionLevelOn,
-                CFSTR("idis active extended display session"),
-                &assertionID) == kIOReturnSuccess) {
-            ctrl.sleepAssertionID = assertionID;
+        if ((atomic_load_explicit(&ctrl->_lowPowerFlags, memory_order_acquire) & 2u) == 0) {
+            IOPMAssertionID assertionID = 0;
+            if (IOPMAssertionCreateWithName(
+                    kIOPMAssertionTypePreventUserIdleDisplaySleep,
+                    kIOPMAssertionLevelOn,
+                    CFSTR("idis active extended display session"),
+                    &assertionID) == kIOReturnSuccess) {
+                ctrl.sleepAssertionID = assertionID;
+            }
         }
         return (__bridge_retained void *)ctrl;
     }

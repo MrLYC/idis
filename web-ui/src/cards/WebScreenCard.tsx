@@ -153,8 +153,11 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
       return;
     }
     markSaved(draft);
+    const lpWebPaused = !!(s.low_power && (s.low_power_policy?.pause_web_sharing ?? true));
+    const lpP2pOff = !!(s.low_power && (s.low_power_policy?.disable_p2p ?? true));
     const lowPowerClamped =
-      !!s.low_power && (payload.max_web_viewers !== undefined || payload.p2p_relay_enabled !== undefined);
+      (lpWebPaused && payload.max_web_viewers !== undefined) ||
+      (lpP2pOff && payload.p2p_relay_enabled !== undefined);
     const okMsg = lowPowerClamped
       ? '设置已保存（当前处于省电模式，对外观看与 P2P 将在退出省电后生效）'
       : '网页副屏设置已保存并生效';
@@ -243,7 +246,7 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
             screenId={quickPreviewTarget || null}
             title={previewTargetInfo.label}
             compact
-            disabled={!!s.low_power}
+            disabled={!!(s.low_power && (s.low_power_policy?.pause_web_sharing ?? true))}
             onStatus={(text, kind) => {
               setMsg({ text, kind: kind === 'info' ? '' : kind });
               if (kind === 'warn' || kind === 'err' || kind === 'info') showToast(text, kind);
@@ -252,9 +255,13 @@ export function WebScreenCard({ state, syncGen = 0, onRefresh }: WebScreenCardPr
           <button
             type="button"
             id="btnPreviewDefaultWebScreen"
-            disabled={!!s.low_power}
+            disabled={!!(s.low_power && (s.low_power_policy?.pause_web_sharing ?? true))}
             style={{ padding: '4px 10px', fontSize: '12px' }}
-            title={s.low_power ? '省电模式下已暂停本地预览' : `在本机打开可缩放/全屏的预览窗口：${previewTargetInfo.label}`}
+            title={
+              s.low_power && (s.low_power_policy?.pause_web_sharing ?? true)
+                ? '省电模式下已暂停本地预览'
+                : `在本机打开可缩放/全屏的预览窗口：${previewTargetInfo.label}`
+            }
             onClick={() => void browseSelectedPreview()}
           >
             预览窗

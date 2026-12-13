@@ -5,7 +5,7 @@ import { ConfirmButton } from '../components/ConfirmButton';
 import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
 import { useServerDraft } from '../hooks/useServerDraft';
-import type { AdminState, LockAction, PowerPolicyConfig } from '../types';
+import type { AdminState, LockAction, LowPowerConfig, PowerPolicyConfig } from '../types';
 import { fmtIdleCountdown } from '../utils/format';
 
 interface GlobalConfigCardProps {
@@ -44,10 +44,28 @@ const POLLING_PRESETS = [
   { key: 'eco', label: '省电低频', main: 500, cursor: 50, usb: 3000, admin: 5000 },
 ] as const;
 
+const DEFAULT_LOW_POWER_POLICY: LowPowerConfig = {
+  pause_web_sharing: true,
+  disable_p2p: true,
+  pause_auto_screenshot: true,
+  trusted_devices_only: true,
+  allow_display_sleep: true,
+  hardware_power_efficiency: true,
+  idle_cursor_backoff: true,
+  apply_low_power_polling: true,
+  override_video: true,
+  fps: 15,
+  bitrate_mbps: 4,
+  hidpi: 1,
+  max_pixel_edge: 1920,
+  polling: { main_loop_ms: 500, cursor_poll_ms: 50, usb_retry_ms: 3000, admin_poll_ms: 5000 },
+};
+
 export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfigCardProps) {
   const showToast = useToast();
   const [saving, setSaving] = useState(false);
   const [powerBusy, setPowerBusy] = useState(false);
+  const [lpBusy, setLpBusy] = useState(false);
   const s = state.settings;
   const c = state.connection || {};
   const caps = state.host.capabilities || {};
@@ -122,6 +140,7 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
     enabled: !!s.power_policy?.enabled,
     toggle_ipad_wifi: !!s.power_policy?.toggle_ipad_wifi,
     toggle_web_sharing: !!s.power_policy?.toggle_web_sharing,
+    auto_low_power: !!s.power_policy?.auto_low_power,
   };
   const powerStatus = state.power_status;
 
@@ -138,6 +157,148 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
       await onRefresh();
     } finally {
       setPowerBusy(false);
+    }
+  };
+
+  const lpFromServer: LowPowerConfig = {
+    pause_web_sharing: s.low_power_policy?.pause_web_sharing ?? DEFAULT_LOW_POWER_POLICY.pause_web_sharing,
+    disable_p2p: s.low_power_policy?.disable_p2p ?? DEFAULT_LOW_POWER_POLICY.disable_p2p,
+    pause_auto_screenshot: s.low_power_policy?.pause_auto_screenshot ?? DEFAULT_LOW_POWER_POLICY.pause_auto_screenshot,
+    trusted_devices_only: s.low_power_policy?.trusted_devices_only ?? DEFAULT_LOW_POWER_POLICY.trusted_devices_only,
+    allow_display_sleep: s.low_power_policy?.allow_display_sleep ?? DEFAULT_LOW_POWER_POLICY.allow_display_sleep,
+    hardware_power_efficiency:
+      s.low_power_policy?.hardware_power_efficiency ?? DEFAULT_LOW_POWER_POLICY.hardware_power_efficiency,
+    idle_cursor_backoff: s.low_power_policy?.idle_cursor_backoff ?? DEFAULT_LOW_POWER_POLICY.idle_cursor_backoff,
+    apply_low_power_polling:
+      s.low_power_policy?.apply_low_power_polling ?? DEFAULT_LOW_POWER_POLICY.apply_low_power_polling,
+    override_video: s.low_power_policy?.override_video ?? DEFAULT_LOW_POWER_POLICY.override_video,
+    fps: s.low_power_policy?.fps ?? DEFAULT_LOW_POWER_POLICY.fps,
+    bitrate_mbps: s.low_power_policy?.bitrate_mbps ?? DEFAULT_LOW_POWER_POLICY.bitrate_mbps,
+    hidpi: s.low_power_policy?.hidpi ?? DEFAULT_LOW_POWER_POLICY.hidpi,
+    max_pixel_edge: s.low_power_policy?.max_pixel_edge ?? DEFAULT_LOW_POWER_POLICY.max_pixel_edge,
+    polling: {
+      main_loop_ms: s.low_power_policy?.polling?.main_loop_ms ?? DEFAULT_LOW_POWER_POLICY.polling.main_loop_ms,
+      cursor_poll_ms: s.low_power_policy?.polling?.cursor_poll_ms ?? DEFAULT_LOW_POWER_POLICY.polling.cursor_poll_ms,
+      usb_retry_ms: s.low_power_policy?.polling?.usb_retry_ms ?? DEFAULT_LOW_POWER_POLICY.polling.usb_retry_ms,
+      admin_poll_ms: s.low_power_policy?.polling?.admin_poll_ms ?? DEFAULT_LOW_POWER_POLICY.polling.admin_poll_ms,
+    },
+  };
+  const serverLpDraft = {
+    pauseWebSharing: lpFromServer.pause_web_sharing,
+    disableP2p: lpFromServer.disable_p2p,
+    pauseAutoScreenshot: lpFromServer.pause_auto_screenshot,
+    trustedDevicesOnly: lpFromServer.trusted_devices_only,
+    allowDisplaySleep: lpFromServer.allow_display_sleep,
+    hardwarePowerEfficiency: lpFromServer.hardware_power_efficiency,
+    idleCursorBackoff: lpFromServer.idle_cursor_backoff,
+    applyLowPowerPolling: lpFromServer.apply_low_power_polling,
+    overrideVideo: lpFromServer.override_video,
+    fps: String(lpFromServer.fps),
+    bitrateMbps: String(lpFromServer.bitrate_mbps),
+    hidpi: String(lpFromServer.hidpi),
+    maxPixelEdge: String(lpFromServer.max_pixel_edge),
+    pollMain: String(lpFromServer.polling.main_loop_ms),
+    pollCursor: String(lpFromServer.polling.cursor_poll_ms),
+    pollUsb: String(lpFromServer.polling.usb_retry_ms),
+    pollAdmin: String(lpFromServer.polling.admin_poll_ms),
+  };
+  const {
+    draft: lpDraft,
+    dirty: lpDirty,
+    patchDraft: patchLpDraft,
+    markSaved: markLpSaved,
+  } = useServerDraft(serverLpDraft, syncGen);
+
+  const saveLowPowerPolicy = async (target?: LowPowerConfig, toastText?: string) => {
+    if (lpBusy) return;
+    let next: LowPowerConfig;
+    if (target) {
+      next = target;
+    } else {
+      const fps = Number(lpDraft.fps);
+      const br = Number(lpDraft.bitrateMbps);
+      const hidpi = Number(lpDraft.hidpi);
+      const edge = Number(lpDraft.maxPixelEdge);
+      const pm = Number(lpDraft.pollMain);
+      const pc = Number(lpDraft.pollCursor);
+      const pu = Number(lpDraft.pollUsb);
+      const pa = Number(lpDraft.pollAdmin);
+      if (!Number.isFinite(fps) || fps < 5 || fps > 60) {
+        showToast('省电帧率需在 5 ~ 60 之间', 'err');
+        return;
+      }
+      if (!Number.isFinite(br) || br < 2 || br > 30) {
+        showToast('省电码率需在 2 ~ 30 Mbps 之间', 'err');
+        return;
+      }
+      if (!Number.isFinite(edge) || (edge !== 0 && (edge < 640 || edge > 3840))) {
+        showToast('省电长边像素上限需为 0（不限）或 640 ~ 3840', 'err');
+        return;
+      }
+      if (
+        !Number.isFinite(pm) || pm < 100 || pm > 5000 ||
+        !Number.isFinite(pc) || pc < 8 || pc > 200 ||
+        !Number.isFinite(pu) || pu < 250 || pu > 30000 ||
+        !Number.isFinite(pa) || pa < 500 || pa > 30000
+      ) {
+        showToast('省电轮询间隔超出允许范围', 'err');
+        return;
+      }
+      next = {
+        pause_web_sharing: lpDraft.pauseWebSharing,
+        disable_p2p: lpDraft.disableP2p,
+        pause_auto_screenshot: lpDraft.pauseAutoScreenshot,
+        trusted_devices_only: lpDraft.trustedDevicesOnly,
+        allow_display_sleep: lpDraft.allowDisplaySleep,
+        hardware_power_efficiency: lpDraft.hardwarePowerEfficiency,
+        idle_cursor_backoff: lpDraft.idleCursorBackoff,
+        apply_low_power_polling: lpDraft.applyLowPowerPolling,
+        override_video: lpDraft.overrideVideo,
+        fps: Math.round(fps),
+        bitrate_mbps: Math.round(br),
+        hidpi: hidpi >= 2 ? 2 : 1,
+        max_pixel_edge: edge === 0 ? 0 : Math.round(edge) & ~1,
+        polling: {
+          main_loop_ms: Math.round(pm),
+          cursor_poll_ms: Math.round(pc),
+          usb_retry_ms: Math.round(pu),
+          admin_poll_ms: Math.round(pa),
+        },
+      };
+    }
+    setLpBusy(true);
+    try {
+      const r = await apiPost('/api/admin/settings', { low_power_policy: next });
+      if (!r.ok) {
+        showToast(r.data?.error || '保存省电策略失败', 'err');
+        return;
+      }
+      markLpSaved({
+        pauseWebSharing: next.pause_web_sharing,
+        disableP2p: next.disable_p2p,
+        pauseAutoScreenshot: next.pause_auto_screenshot,
+        trustedDevicesOnly: next.trusted_devices_only,
+        allowDisplaySleep: next.allow_display_sleep,
+        hardwarePowerEfficiency: next.hardware_power_efficiency,
+        idleCursorBackoff: next.idle_cursor_backoff,
+        applyLowPowerPolling: next.apply_low_power_polling,
+        overrideVideo: next.override_video,
+        fps: String(next.fps),
+        bitrateMbps: String(next.bitrate_mbps),
+        hidpi: String(next.hidpi),
+        maxPixelEdge: String(next.max_pixel_edge),
+        pollMain: String(next.polling.main_loop_ms),
+        pollCursor: String(next.polling.cursor_poll_ms),
+        pollUsb: String(next.polling.usb_retry_ms),
+        pollAdmin: String(next.polling.admin_poll_ms),
+      });
+      showToast(
+        toastText || (s.low_power ? '省电策略已保存并实时生效' : '省电策略已保存（开启省电模式时生效）'),
+        'ok',
+      );
+      await onRefresh();
+    } finally {
+      setLpBusy(false);
     }
   };
 
@@ -251,7 +412,8 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
       const extra = payload.port_idle_close_secs !== undefined
         ? `（空闲关闭：${portIdle === 0 ? '已关闭' : fmtIdleCountdown(portIdle)}）`
         : '';
-      const lowPowerNote = s.low_power && payload.main_loop_ms !== undefined
+      const lowPowerNote =
+        s.low_power && (s.low_power_policy?.apply_low_power_polling ?? true) && payload.main_loop_ms !== undefined
         ? '（当前为省电模式，轮询配置将在退出省电后生效）'
         : '';
       showToast(`全局配置已保存${extra}${lowPowerNote}`, 'ok');
@@ -530,7 +692,7 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
             style={{ marginTop: '10px', paddingTop: '10px', borderTop: '1px dashed var(--border)' }}
           >
             <div class="row" style={{ justifyContent: 'space-between', marginBottom: '6px', gap: '6px' }}>
-              <span class="label">电源状态联动（拔掉电源关端口 · 充电开端口）</span>
+              <span class="label">电源状态联动（拔电省电/关端口 · 充电恢复）</span>
               {powerStatus && (
                 <span
                   id="powerSourceBadge"
@@ -566,12 +728,16 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
                   onChange={(e) => {
                     const checked = (e.currentTarget as HTMLInputElement).checked;
                     const autoBoth =
-                      checked && !powerPolicy.toggle_ipad_wifi && !powerPolicy.toggle_web_sharing;
+                      checked &&
+                      !powerPolicy.toggle_ipad_wifi &&
+                      !powerPolicy.toggle_web_sharing &&
+                      !powerPolicy.auto_low_power;
                     void savePowerPolicy(
                       {
                         enabled: checked,
                         toggle_ipad_wifi: autoBoth ? true : powerPolicy.toggle_ipad_wifi,
                         toggle_web_sharing: autoBoth ? true : powerPolicy.toggle_web_sharing,
+                        auto_low_power: !!powerPolicy.auto_low_power,
                       },
                       checked ? '已开启电源状态联动' : '已关闭电源状态联动',
                     );
@@ -627,10 +793,259 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
                 />
                 <span>网页分享端口</span>
               </label>
+              <label
+                class="row"
+                style={{
+                  gap: '5px',
+                  fontSize: '12px',
+                  cursor: 'pointer',
+                  opacity: powerPolicy.enabled ? 1 : 0.65,
+                }}
+              >
+                <input
+                  id="powerPolicyLowPowerChk"
+                  type="checkbox"
+                  disabled={powerBusy}
+                  checked={!!powerPolicy.auto_low_power}
+                  onChange={(e) => {
+                    const checked = (e.currentTarget as HTMLInputElement).checked;
+                    void savePowerPolicy(
+                      { ...powerPolicy, auto_low_power: checked },
+                      checked ? '已开启拔电自动进入省电模式' : '已取消拔电自动省电联动',
+                    );
+                  }}
+                />
+                <span>自动省电模式</span>
+              </label>
             </div>
             <div style={{ color: 'var(--muted)', fontSize: '11px', marginTop: '4px' }}>
-              拔掉电源时自动关闭勾选的端口，重新插电开始充电时自动打开；仅在电源切换瞬间触发，不干扰平时手动开关。
+              拔掉电源时自动关闭勾选的端口或进入省电模式，插电充电时自动恢复；仅在电源切换瞬间触发，不干扰平时手动开关。
               {powerStatus?.last_action ? ` 最近联动：${powerStatus.last_action}。` : ''}
+            </div>
+          </div>
+
+          <div
+            id="lowPowerPolicySection"
+            style={{ marginTop: '10px', paddingTop: '10px', borderTop: '1px dashed var(--border)' }}
+          >
+            <div class="row" style={{ justifyContent: 'space-between', marginBottom: '6px', gap: '6px' }}>
+              <span class="label">省电模式自定义策略（进入省电时暂停/启用的特性与覆盖值）</span>
+              <span class={`badge ${s.low_power ? 'ok' : 'info'}`}>
+                {s.low_power ? '当前省电中 · 修改即时生效' : '待机 · 开启省电时生效'}
+              </span>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '6px 12px', marginBottom: '8px' }}>
+              <label class="row" style={{ gap: '5px', fontSize: '12px', cursor: 'pointer' }}>
+                <input
+                  id="lpPauseWebChk"
+                  type="checkbox"
+                  disabled={lpBusy}
+                  checked={lpDraft.pauseWebSharing}
+                  onChange={(e) => patchLpDraft({ pauseWebSharing: (e.currentTarget as HTMLInputElement).checked })}
+                />
+                <span>暂停外部网页观看与预览窗</span>
+              </label>
+              <label class="row" style={{ gap: '5px', fontSize: '12px', cursor: 'pointer' }}>
+                <input
+                  id="lpDisableP2pChk"
+                  type="checkbox"
+                  disabled={lpBusy}
+                  checked={lpDraft.disableP2p}
+                  onChange={(e) => patchLpDraft({ disableP2p: (e.currentTarget as HTMLInputElement).checked })}
+                />
+                <span>关闭局域网 WebRTC P2P 接力</span>
+              </label>
+              <label class="row" style={{ gap: '5px', fontSize: '12px', cursor: 'pointer' }}>
+                <input
+                  id="lpPauseAutoShotChk"
+                  type="checkbox"
+                  disabled={lpBusy}
+                  checked={lpDraft.pauseAutoScreenshot}
+                  onChange={(e) => patchLpDraft({ pauseAutoScreenshot: (e.currentTarget as HTMLInputElement).checked })}
+                />
+                <span>暂停持续截屏（含后台抓图）</span>
+              </label>
+              <label class="row" style={{ gap: '5px', fontSize: '12px', cursor: 'pointer' }}>
+                <input
+                  id="lpTrustedOnlyChk"
+                  type="checkbox"
+                  disabled={lpBusy}
+                  checked={lpDraft.trustedDevicesOnly}
+                  onChange={(e) => patchLpDraft({ trustedDevicesOnly: (e.currentTarget as HTMLInputElement).checked })}
+                />
+                <span>仅允许已授信设备免审批直连</span>
+              </label>
+              <label class="row" style={{ gap: '5px', fontSize: '12px', cursor: 'pointer' }}>
+                <input
+                  id="lpAllowSleepChk"
+                  type="checkbox"
+                  disabled={lpBusy}
+                  checked={lpDraft.allowDisplaySleep}
+                  onChange={(e) => patchLpDraft({ allowDisplaySleep: (e.currentTarget as HTMLInputElement).checked })}
+                />
+                <span>允许主机自动息屏（释放防息屏锁）</span>
+              </label>
+              <label class="row" style={{ gap: '5px', fontSize: '12px', cursor: 'pointer' }}>
+                <input
+                  id="lpHwEffChk"
+                  type="checkbox"
+                  disabled={lpBusy}
+                  checked={lpDraft.hardwarePowerEfficiency}
+                  onChange={(e) => patchLpDraft({ hardwarePowerEfficiency: (e.currentTarget as HTMLInputElement).checked })}
+                />
+                <span>硬件编码省电优先（VideoToolbox）</span>
+              </label>
+              <label class="row" style={{ gap: '5px', fontSize: '12px', cursor: 'pointer' }}>
+                <input
+                  id="lpCursorBackoffChk"
+                  type="checkbox"
+                  disabled={lpBusy}
+                  checked={lpDraft.idleCursorBackoff}
+                  onChange={(e) => patchLpDraft({ idleCursorBackoff: (e.currentTarget as HTMLInputElement).checked })}
+                />
+                <span>鼠标静止 2s 后光标轮询退避至 5Hz</span>
+              </label>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', padding: '8px 10px', borderRadius: '8px', background: 'rgba(148,163,184,.08)' }}>
+              <div class="row" style={{ gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                <label class="row" style={{ gap: '5px', fontSize: '12px', cursor: 'pointer', minWidth: '150px' }}>
+                  <input
+                    id="lpOverrideVideoChk"
+                    type="checkbox"
+                    disabled={lpBusy}
+                    checked={lpDraft.overrideVideo}
+                    onChange={(e) => patchLpDraft({ overrideVideo: (e.currentTarget as HTMLInputElement).checked })}
+                  />
+                  <strong>覆盖 iPad 画质上限</strong>
+                </label>
+                <span style={{ fontSize: '12px', color: 'var(--muted)' }}>帧率</span>
+                <input
+                  id="lpFpsInput"
+                  type="number"
+                  min={5}
+                  max={60}
+                  disabled={lpBusy || !lpDraft.overrideVideo}
+                  style={{ width: '58px', padding: '3px 6px', fontSize: '12px' }}
+                  value={lpDraft.fps}
+                  onInput={(e) => patchLpDraft({ fps: (e.currentTarget as HTMLInputElement).value })}
+                />
+                <span style={{ fontSize: '12px', color: 'var(--muted)' }}>fps · 码率</span>
+                <input
+                  id="lpBitrateInput"
+                  type="number"
+                  min={2}
+                  max={30}
+                  disabled={lpBusy || !lpDraft.overrideVideo}
+                  style={{ width: '56px', padding: '3px 6px', fontSize: '12px' }}
+                  value={lpDraft.bitrateMbps}
+                  onInput={(e) => patchLpDraft({ bitrateMbps: (e.currentTarget as HTMLInputElement).value })}
+                />
+                <span style={{ fontSize: '12px', color: 'var(--muted)' }}>Mbps · 缩放</span>
+                <select
+                  id="lpHidpiSelect"
+                  disabled={lpBusy || !lpDraft.overrideVideo}
+                  style={{ padding: '3px 6px', fontSize: '12px' }}
+                  value={lpDraft.hidpi}
+                  onChange={(e) => patchLpDraft({ hidpi: (e.currentTarget as HTMLSelectElement).value })}
+                >
+                  <option value="1">1x</option>
+                  <option value="2">2x</option>
+                </select>
+                <span style={{ fontSize: '12px', color: 'var(--muted)' }}>· 长边上限</span>
+                <input
+                  id="lpMaxEdgeInput"
+                  type="number"
+                  min={0}
+                  max={3840}
+                  step={2}
+                  disabled={lpBusy || !lpDraft.overrideVideo}
+                  style={{ width: '72px', padding: '3px 6px', fontSize: '12px' }}
+                  title="0 表示沿用原配置，否则封顶在 640 ~ 3840 像素"
+                  value={lpDraft.maxPixelEdge}
+                  onInput={(e) => patchLpDraft({ maxPixelEdge: (e.currentTarget as HTMLInputElement).value })}
+                />
+                <span style={{ fontSize: '11px', color: 'var(--muted)' }}>px (0=不限)</span>
+              </div>
+
+              <div class="row" style={{ gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+                <label class="row" style={{ gap: '5px', fontSize: '12px', cursor: 'pointer', minWidth: '150px' }}>
+                  <input
+                    id="lpApplyPollingChk"
+                    type="checkbox"
+                    disabled={lpBusy}
+                    checked={lpDraft.applyLowPowerPolling}
+                    onChange={(e) => patchLpDraft({ applyLowPowerPolling: (e.currentTarget as HTMLInputElement).checked })}
+                  />
+                  <strong>覆盖省电轮询 (ms)</strong>
+                </label>
+                <span style={{ fontSize: '12px', color: 'var(--muted)' }}>主循环</span>
+                <input
+                  id="lpPollMainInput"
+                  type="number"
+                  min={100}
+                  max={5000}
+                  disabled={lpBusy || !lpDraft.applyLowPowerPolling}
+                  style={{ width: '64px', padding: '3px 6px', fontSize: '12px' }}
+                  value={lpDraft.pollMain}
+                  onInput={(e) => patchLpDraft({ pollMain: (e.currentTarget as HTMLInputElement).value })}
+                />
+                <span style={{ fontSize: '12px', color: 'var(--muted)' }}>光标</span>
+                <input
+                  id="lpPollCursorInput"
+                  type="number"
+                  min={8}
+                  max={200}
+                  disabled={lpBusy || !lpDraft.applyLowPowerPolling}
+                  style={{ width: '58px', padding: '3px 6px', fontSize: '12px' }}
+                  value={lpDraft.pollCursor}
+                  onInput={(e) => patchLpDraft({ pollCursor: (e.currentTarget as HTMLInputElement).value })}
+                />
+                <span style={{ fontSize: '12px', color: 'var(--muted)' }}>USB</span>
+                <input
+                  id="lpPollUsbInput"
+                  type="number"
+                  min={250}
+                  max={30000}
+                  disabled={lpBusy || !lpDraft.applyLowPowerPolling}
+                  style={{ width: '68px', padding: '3px 6px', fontSize: '12px' }}
+                  value={lpDraft.pollUsb}
+                  onInput={(e) => patchLpDraft({ pollUsb: (e.currentTarget as HTMLInputElement).value })}
+                />
+                <span style={{ fontSize: '12px', color: 'var(--muted)' }}>管理端</span>
+                <input
+                  id="lpPollAdminInput"
+                  type="number"
+                  min={500}
+                  max={30000}
+                  disabled={lpBusy || !lpDraft.applyLowPowerPolling}
+                  style={{ width: '68px', padding: '3px 6px', fontSize: '12px' }}
+                  value={lpDraft.pollAdmin}
+                  onInput={(e) => patchLpDraft({ pollAdmin: (e.currentTarget as HTMLInputElement).value })}
+                />
+              </div>
+
+              <div class="row" style={{ gap: '8px', marginTop: '2px' }}>
+                <button
+                  type="button"
+                  id="btnSaveLowPowerPolicy"
+                  class="primary"
+                  style={{ padding: '4px 12px', fontSize: '12px' }}
+                  disabled={lpBusy || !lpDirty}
+                  onClick={() => void saveLowPowerPolicy()}
+                >
+                  {lpBusy ? '保存中…' : '保存省电策略'}
+                </button>
+                <button
+                  type="button"
+                  id="btnResetLowPowerPolicy"
+                  style={{ padding: '4px 10px', fontSize: '12px' }}
+                  disabled={lpBusy}
+                  onClick={() => void saveLowPowerPolicy(DEFAULT_LOW_POWER_POLICY, '已恢复默认省电策略')}
+                >
+                  恢复默认
+                </button>
+              </div>
             </div>
           </div>
         </div>

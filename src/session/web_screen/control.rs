@@ -82,7 +82,7 @@ impl SessionRegistry {
             return Ok(false);
         }
 
-        if self.is_low_power() {
+        if self.is_low_power_web_paused() {
             return Err(anyhow!("当前处于低电量省电模式，无法授予网页主控权"));
         }
         if self.is_host_lock_paused_web() || self.is_web_lock_disconnect_blocking() {
@@ -176,7 +176,7 @@ impl SessionRegistry {
         };
         if enabled {
             if let Some((first_id, _)) = matching.first() {
-                if !self.is_low_power()
+                if !self.is_low_power_web_paused()
                     && !self.is_host_lock_paused_web()
                     && !self.is_web_lock_disconnect_blocking()
                 {
@@ -227,7 +227,7 @@ impl SessionRegistry {
         if !self.is_web_viewer_auto_control_pinned(viewer_id) {
             return Ok(false);
         }
-        if self.is_low_power()
+        if self.is_low_power_web_paused()
             || self.is_host_lock_paused_web()
             || self.is_web_lock_disconnect_blocking()
         {
@@ -584,7 +584,7 @@ impl SessionRegistry {
             });
         if watching_single_window
             || !self.is_web_viewer_controller(viewer_id)
-            || self.is_low_power()
+            || self.is_low_power_web_paused()
             || self.is_host_lock_paused_web()
             || self.is_web_lock_disconnect_blocking()
         {
@@ -725,7 +725,7 @@ impl SessionRegistry {
             });
         if watching_single_window
             || !self.is_web_viewer_controller(viewer_id)
-            || self.is_low_power()
+            || self.is_low_power_web_paused()
             || self.is_host_lock_paused_web()
             || self.is_web_lock_disconnect_blocking()
         {

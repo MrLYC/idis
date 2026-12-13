@@ -197,6 +197,7 @@ impl SessionRegistry {
         };
         UserConfigFile {
             low_power: self.is_low_power(),
+            low_power_policy: self.low_power_policy(),
             allow_input: self.is_input_allowed(),
             client_cursor: self.is_client_cursor(),
             sidecar_touch: self.is_sidecar_touch(),
@@ -447,14 +448,24 @@ impl SessionRegistry {
         // invariants enforced for active execution.
         let baseline_cfg = cfg.clone();
         let mut eff_cfg = cfg;
+        eff_cfg.low_power_policy.normalize();
         if eff_cfg.low_power {
-            eff_cfg.p2p_relay_enabled = false;
-            eff_cfg.max_web_viewers = 0;
-            let (eco_fps, eco_br) = QualityPreset::Eco.defaults();
-            eff_cfg.ipad.fps = eco_fps;
-            eff_cfg.ipad.bitrate_mbps = eco_br;
-            eff_cfg.ipad.hidpi = 1;
-            eff_cfg.polling = PollingConfigSection::low_power_defaults();
+            let lpp = eff_cfg.low_power_policy.clone();
+            if lpp.disable_p2p {
+                eff_cfg.p2p_relay_enabled = false;
+            }
+            if lpp.pause_web_sharing {
+                eff_cfg.max_web_viewers = 0;
+            }
+            if lpp.override_video {
+                eff_cfg.ipad.fps = lpp.fps;
+                eff_cfg.ipad.bitrate_mbps = lpp.bitrate_mbps;
+                eff_cfg.ipad.hidpi = lpp.hidpi;
+                eff_cfg.ipad.max_pixel_edge = lpp.clamp_pixel_edge(eff_cfg.ipad.max_pixel_edge);
+            }
+            if lpp.apply_low_power_polling {
+                eff_cfg.polling = lpp.polling;
+            }
         }
         // Write to disk AND atomically update `persisted_baseline` + `trust_store` + corrupt flag
         // inside ONE `settings_save_lock` critical section BEFORE slow capture reconfigures so
@@ -492,12 +503,19 @@ impl SessionRegistry {
         self.web_require_approval
             .store(eff_cfg.web_require_approval, Ordering::Release);
         self.low_power.store(eff_cfg.low_power, Ordering::Release);
+        *self.low_power_policy.lock().unwrap() = eff_cfg.low_power_policy.clone();
         // Always clear any prior toggle snapshot when applying a full config or preset (ConfigAndPresets.tla).
         if let Ok(mut snap) = self.low_power_snapshot.lock() {
             *snap = None;
         }
-        if eff_cfg.low_power {
+        if eff_cfg.low_power && eff_cfg.low_power_policy.trusted_devices_only {
             self.notify_cancel_pending(None, None);
+        }
+        if eff_cfg.low_power && eff_cfg.low_power_policy.pause_web_sharing {
+            self.revoke_web_controller("low_power_enabled");
+        }
+        if eff_cfg.low_power && eff_cfg.low_power_policy.pause_auto_screenshot {
+            let _ = self.stop_auto_screenshot("low_power_enabled");
         }
         self.p2p_relay_enabled
             .store(eff_cfg.p2p_relay_enabled, Ordering::Release);
@@ -597,7 +615,7 @@ impl SessionRegistry {
             false,
             false,
         );
-        self.apply_low_power_to_captures(eff_cfg.low_power);
+        self.apply_low_power_to_captures();
 
         let final_cfg = self.export_user_config();
         drop(_tx);
@@ -683,27 +701,28 @@ impl SessionRegistry {
         *self.active_preset.lock().unwrap() = None;
         self.auto_max_in_flight.store(true, Ordering::Release);
         self.reset_live_sessions_auto_in_flight();
-        let low_power = self.is_low_power();
-        if low_power {
+        let lp_video = self.is_low_power_video_overridden();
+        if lp_video {
+            let lpp = self.low_power_policy();
             if let Ok(mut snap) = self.low_power_snapshot.lock() {
                 if let Some(ref mut s) = *snap {
                     s.fps = 30;
                     s.bitrate_mbps = 16;
                     s.hidpi = 1;
+                    s.max_pixel_edge = 0;
                 }
             }
-            let (eco_fps, eco_br) = QualityPreset::Eco.defaults();
-            // Keep Eco runtime caps active while low_power is enabled; persisted_baseline &
+            // Keep low-power video caps active while override_video is enabled; persisted_baseline &
             // low_power_snapshot already carry the reset Balanced defaults for when low_power ends.
             self.update_video_settings_inner(
                 VideoSettingsPatch {
                     width: Some(0),
                     height: Some(0),
-                    fps: Some(eco_fps),
-                    bitrate_mbps: Some(eco_br),
-                    hidpi: Some(1),
+                    fps: Some(lpp.fps),
+                    bitrate_mbps: Some(lpp.bitrate_mbps),
+                    hidpi: Some(lpp.hidpi),
                     integer_scale: Some(false),
-                    max_pixel_edge: Some(0),
+                    max_pixel_edge: Some(lpp.clamp_pixel_edge(0)),
                     adaptive_quality: Some(true),
                     abr_sensitivity: Some(crate::config::AbrSensitivity::Balanced),
                     half_fps_when_unfocused: Some(false),
@@ -826,12 +845,18 @@ impl SessionRegistry {
             || patch.web_bitrate_mbps.is_some()
             || patch.web_hidpi.is_some()
             || patch.web_max_pixel_edge.is_some();
-        let low_power_enforce = persist && self.is_low_power();
-        let (updated, persist_ipad_fps, persist_ipad_br, persist_ipad_hidpi) = {
+        let low_power_enforce = persist && self.is_low_power_video_overridden();
+        let lpp_video = if low_power_enforce {
+            Some(self.low_power_policy())
+        } else {
+            None
+        };
+        let (updated, persist_ipad_fps, persist_ipad_br, persist_ipad_hidpi, persist_ipad_edge) = {
             let mut v = self.video.lock().unwrap();
             let mut want_fps = v.fps;
             let mut want_br = v.bitrate_mbps;
             let mut want_hidpi = v.hidpi;
+            let mut want_edge = v.max_pixel_edge;
             if let Some(q) = patch.quality {
                 let (f, b) = q.defaults();
                 want_fps = f;
@@ -863,25 +888,31 @@ impl SessionRegistry {
                     v.hidpi = clamped;
                 }
             }
-            if low_power_enforce {
-                // Keep Eco runtime caps enforced while low_power is active; user's requested
-                // fps/bitrate/hidpi are saved into `persisted_baseline` + `low_power_snapshot`
-                // so exiting low_power cleanly applies them without CFG-4 divergence (Iter-7 P2-C2).
-                let (eco_fps, eco_br) = QualityPreset::Eco.defaults();
-                v.fps = eco_fps;
-                v.bitrate_mbps = eco_br;
-                v.hidpi = 1;
-                v.quality = QualityPreset::Eco;
+            if let Some(ref lpp) = lpp_video {
+                // Keep configured low-power video caps enforced while low_power + override_video
+                // is active; user's requested values are saved into persisted_baseline + snapshot.
+                v.fps = lpp.fps;
+                v.bitrate_mbps = lpp.bitrate_mbps;
+                v.hidpi = lpp.hidpi;
+                v.quality = QualityPreset::from_fps_bitrate(lpp.fps, lpp.bitrate_mbps);
             }
             if let Some(int_scale) = patch.integer_scale {
                 v.integer_scale = int_scale;
             }
             if let Some(edge) = patch.max_pixel_edge {
-                v.max_pixel_edge = if edge == 0 {
+                let norm = if edge == 0 {
                     0
                 } else {
                     edge.clamp(640, WEB_MAX_PIXEL_EDGE) & !1
                 };
+                want_edge = norm;
+                if let Some(ref lpp) = lpp_video {
+                    v.max_pixel_edge = lpp.clamp_pixel_edge(norm);
+                } else {
+                    v.max_pixel_edge = norm;
+                }
+            } else if let Some(ref lpp) = lpp_video {
+                v.max_pixel_edge = lpp.clamp_pixel_edge(v.max_pixel_edge);
             }
             if let Some(adaptive) = patch.adaptive_quality {
                 v.adaptive_quality = adaptive;
@@ -956,7 +987,7 @@ impl SessionRegistry {
             {
                 v.web_quality = QualityPreset::from_fps_bitrate(v.web_fps, v.web_bitrate_mbps);
             }
-            (v.clone(), want_fps, want_br, want_hidpi)
+            (v.clone(), want_fps, want_br, want_hidpi, want_edge)
         };
         if low_power_enforce {
             if let Ok(mut snap) = self.low_power_snapshot.lock() {
@@ -969,6 +1000,9 @@ impl SessionRegistry {
                     }
                     if patch.hidpi.is_some() {
                         s.hidpi = persist_ipad_hidpi;
+                    }
+                    if patch.max_pixel_edge.is_some() {
+                        s.max_pixel_edge = persist_ipad_edge;
                     }
                 }
             }
@@ -1055,7 +1089,7 @@ impl SessionRegistry {
                     None
                 },
                 hidpi: patch.hidpi.map(|_| persist_ipad_hidpi),
-                max_pixel_edge: patch.max_pixel_edge.map(|_| updated.max_pixel_edge),
+                max_pixel_edge: patch.max_pixel_edge.map(|_| persist_ipad_edge),
                 adaptive_quality: patch.adaptive_quality.map(|_| updated.adaptive_quality),
             };
             if !prefs.is_empty() {
@@ -1072,7 +1106,7 @@ impl SessionRegistry {
             if let Ok(mut lf) = self.last_ipad_web_frame.lock() {
                 *lf = None;
             }
-            let low_power = self.is_low_power();
+            let lp_video = self.is_low_power_video_overridden();
             type SharedCapture = Arc<Mutex<Box<dyn CaptureHandle>>>;
             struct IpadReconfigureTarget {
                 key: String,
@@ -1095,7 +1129,7 @@ impl SessionRegistry {
                             .and_then(|fp| self.trust_store.get_device(fp))
                             .map(|d| d.prefs);
                         let eff_vs =
-                            Self::overlay_device_prefs(updated.clone(), dev_prefs.as_ref(), low_power);
+                            Self::overlay_device_prefs(updated.clone(), dev_prefs.as_ref(), lp_video);
                         let eff_hidpi = if supports_hidpi { eff_vs.hidpi } else { 1 };
                         let (w, h, eff_edge) = if let Some(ref hs) = s.handshake {
                             let (rw, rh) =
@@ -1264,7 +1298,7 @@ impl SessionRegistry {
                     c.ipad.integer_scale = updated.integer_scale;
                 }
                 if patch.max_pixel_edge.is_some() {
-                    c.ipad.max_pixel_edge = updated.max_pixel_edge;
+                    c.ipad.max_pixel_edge = persist_ipad_edge;
                 }
                 if patch.adaptive_quality.is_some() {
                     c.ipad.adaptive_quality = updated.adaptive_quality;
@@ -1328,8 +1362,8 @@ impl SessionRegistry {
     }
 
     pub fn update_polling_config(&self, patch: PollingPatch) -> PollingConfigSection {
-        let low_power = self.is_low_power();
-        if low_power {
+        let lp_polling = self.is_low_power_polling_overridden();
+        if lp_polling {
             // Keep runtime polling clamped to low_power_defaults(), while persisting user edits
             // to `persisted_baseline` and updating `low_power_snapshot` so exiting low_power
             // applies them cleanly without CFG-4 divergence (Iter-7 P2-C2).
@@ -1416,8 +1450,8 @@ impl SessionRegistry {
 
     pub fn reset_polling_config(&self) -> PollingConfigSection {
         let std_default = PollingConfigSection::default();
-        let target = if self.is_low_power() {
-            PollingConfigSection::low_power_defaults()
+        let target = if self.is_low_power_polling_overridden() {
+            self.low_power_policy().polling
         } else {
             std_default.clone()
         };
@@ -1646,9 +1680,166 @@ impl SessionRegistry {
         self.low_power.load(Ordering::Acquire)
     }
 
+    pub fn low_power_policy(&self) -> crate::user_config::LowPowerConfig {
+        self.low_power_policy.lock().unwrap().clone()
+    }
+
+    pub fn is_low_power_web_paused(&self) -> bool {
+        self.is_low_power() && self.low_power_policy().pause_web_sharing
+    }
+
+    pub fn is_low_power_p2p_disabled(&self) -> bool {
+        self.is_low_power() && self.low_power_policy().disable_p2p
+    }
+
+    pub fn is_low_power_auto_screenshot_paused(&self) -> bool {
+        self.is_low_power() && self.low_power_policy().pause_auto_screenshot
+    }
+
+    pub fn is_low_power_video_overridden(&self) -> bool {
+        self.is_low_power() && self.low_power_policy().override_video
+    }
+
+    pub fn is_low_power_polling_overridden(&self) -> bool {
+        self.is_low_power() && self.low_power_policy().apply_low_power_polling
+    }
+
+    pub fn is_low_power_trusted_only(&self) -> bool {
+        self.is_low_power() && self.low_power_policy().trusted_devices_only
+    }
+
+    pub fn capture_low_power_flags(&self) -> u32 {
+        if !self.is_low_power() {
+            return 0;
+        }
+        let p = self.low_power_policy();
+        let mut flags = 1u32;
+        if p.allow_display_sleep {
+            flags |= 2;
+        }
+        if p.hardware_power_efficiency {
+            flags |= 4;
+        }
+        flags
+    }
+
+    fn effective_low_power_restore_snapshot(&self) -> LowPowerSnapshot {
+        if let Some(snap) = self.low_power_snapshot.lock().unwrap().clone() {
+            return snap;
+        }
+        let base = self.persisted_baseline.lock().unwrap();
+        LowPowerSnapshot {
+            p2p_relay_enabled: base.p2p_relay_enabled,
+            max_web_viewers: base.max_web_viewers,
+            fps: base.ipad.fps,
+            bitrate_mbps: base.ipad.bitrate_mbps,
+            hidpi: base.ipad.hidpi,
+            max_pixel_edge: base.ipad.max_pixel_edge,
+            polling: base.polling.clone(),
+        }
+    }
+
+    /// Update the user-customizable Low-Power Mode policy (`low_power_policy`), persist to YAML,
+    /// and immediately re-apply active toggles/caps if Low-Power Mode is currently ON.
+    pub fn set_low_power_policy(&self, mut next: crate::user_config::LowPowerConfig) {
+        let _tx = self.config_tx_lock.lock().unwrap();
+        next.normalize();
+        let prev = {
+            let mut g = self.low_power_policy.lock().unwrap();
+            let old = g.clone();
+            *g = next.clone();
+            old
+        };
+        if prev != next {
+            info!(
+                "Runtime setting updated: low_power_policy web_pause={} p2p_off={} shot_pause={} trusted_only={} disp_sleep={} hw_eff={} cursor_backoff={} poll={} video={}({}fps/{}M/{}x/edge={})",
+                next.pause_web_sharing,
+                next.disable_p2p,
+                next.pause_auto_screenshot,
+                next.trusted_devices_only,
+                next.allow_display_sleep,
+                next.hardware_power_efficiency,
+                next.idle_cursor_backoff,
+                next.apply_low_power_polling,
+                next.override_video,
+                next.fps,
+                next.bitrate_mbps,
+                next.hidpi,
+                next.max_pixel_edge,
+            );
+            let next_persist = next.clone();
+            self.persist_config_patch(|c| c.low_power_policy = next_persist);
+        }
+        if self.is_low_power() {
+            let base = self.effective_low_power_restore_snapshot();
+            if next.trusted_devices_only {
+                self.notify_cancel_pending(None, None);
+            }
+            if next.pause_web_sharing {
+                self.revoke_web_controller("low_power_enabled");
+                self.set_max_web_viewers_inner(0, false);
+            } else if prev.pause_web_sharing {
+                self.set_max_web_viewers_inner(base.max_web_viewers, false);
+            }
+            if next.disable_p2p {
+                self.p2p_relay_enabled.store(false, Ordering::Release);
+            } else if prev.disable_p2p {
+                self.p2p_relay_enabled
+                    .store(base.p2p_relay_enabled, Ordering::Release);
+            }
+            if next.pause_auto_screenshot {
+                let _ = self.stop_auto_screenshot("low_power_enabled");
+            }
+            if next.apply_low_power_polling {
+                *self.polling.lock().unwrap() = next.polling.clone();
+            } else if prev.apply_low_power_polling {
+                *self.polling.lock().unwrap() = base.polling.clone();
+            }
+            if next.override_video {
+                let _ = self.update_video_settings_inner(
+                    VideoSettingsPatch {
+                        fps: Some(next.fps),
+                        bitrate_mbps: Some(next.bitrate_mbps),
+                        hidpi: Some(next.hidpi),
+                        max_pixel_edge: Some(next.clamp_pixel_edge(base.max_pixel_edge)),
+                        ..Default::default()
+                    },
+                    false,
+                    false,
+                );
+            } else if prev.override_video {
+                let _ = self.update_video_settings_inner(
+                    VideoSettingsPatch {
+                        fps: Some(base.fps),
+                        bitrate_mbps: Some(base.bitrate_mbps),
+                        hidpi: Some(base.hidpi),
+                        max_pixel_edge: Some(base.max_pixel_edge),
+                        ..Default::default()
+                    },
+                    false,
+                    false,
+                );
+            }
+            self.apply_low_power_to_captures();
+            self.notify_lifecycle_wakeup();
+        }
+    }
+
     pub fn set_low_power(&self, enabled: bool) {
+        // Explicit user toggle clears any power-policy ownership so charging later won't override it.
+        self.power_policy_activated_low_power
+            .store(false, Ordering::Release);
+        self.set_low_power_inner(enabled, true);
+    }
+
+    pub(super) fn set_low_power_runtime(&self, enabled: bool) {
+        self.set_low_power_inner(enabled, false);
+    }
+
+    fn set_low_power_inner(&self, enabled: bool, persist: bool) {
         let _tx = self.config_tx_lock.lock().unwrap();
         let prev = self.low_power.load(Ordering::Acquire);
+        let lpp = self.low_power_policy();
         if enabled && !prev {
             // Populate `low_power_snapshot` BEFORE publishing `low_power = true` so no concurrent
             // reader observes `low_power == true` with `low_power_snapshot == None`.
@@ -1662,6 +1853,7 @@ impl SessionRegistry {
                     fps: vs.fps,
                     bitrate_mbps: vs.bitrate_mbps,
                     hidpi: vs.hidpi,
+                    max_pixel_edge: vs.max_pixel_edge,
                     polling: pol,
                 });
             }
@@ -1671,24 +1863,43 @@ impl SessionRegistry {
             info!("Runtime setting updated: low_power={enabled}");
         }
         if enabled {
-            self.revoke_web_controller("low_power_enabled");
-            // Low-power basic mode: trusted devices only (cancel any pending approvals),
-            // disable Web viewing & P2P, drop stream to 4M/15fps eco 1x, and switch active polling
-            // intervals to low-power defaults without clobbering saved YAML baseline preferences.
-            self.notify_cancel_pending(None, None);
-            self.p2p_relay_enabled.store(false, Ordering::Release);
-            self.set_max_web_viewers_inner(0, false);
-            *self.polling.lock().unwrap() = PollingConfigSection::low_power_defaults();
-            let _ = self.update_video_settings_inner(
-                VideoSettingsPatch {
-                    quality: Some(QualityPreset::Eco),
-                    hidpi: Some(1),
-                    ..Default::default()
-                },
-                false,
-                false,
-            );
-            self.apply_low_power_to_captures(true);
+            if lpp.pause_web_sharing {
+                self.revoke_web_controller("low_power_enabled");
+                self.set_max_web_viewers_inner(0, false);
+            }
+            if lpp.pause_auto_screenshot {
+                // Pause any active continuous screenshot worker to eliminate background capture & disk I/O.
+                let _ = self.stop_auto_screenshot("low_power_enabled");
+            }
+            if lpp.trusted_devices_only {
+                self.notify_cancel_pending(None, None);
+            }
+            if lpp.disable_p2p {
+                self.p2p_relay_enabled.store(false, Ordering::Release);
+            }
+            if lpp.apply_low_power_polling {
+                *self.polling.lock().unwrap() = lpp.polling.clone();
+            }
+            if lpp.override_video {
+                let base_edge = self
+                    .low_power_snapshot
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|s| s.max_pixel_edge))
+                    .unwrap_or_else(|| self.video_settings().max_pixel_edge);
+                let _ = self.update_video_settings_inner(
+                    VideoSettingsPatch {
+                        fps: Some(lpp.fps),
+                        bitrate_mbps: Some(lpp.bitrate_mbps),
+                        hidpi: Some(lpp.hidpi),
+                        max_pixel_edge: Some(lpp.clamp_pixel_edge(base_edge)),
+                        ..Default::default()
+                    },
+                    false,
+                    false,
+                );
+            }
+            self.apply_low_power_to_captures();
         } else if prev {
             // Reversibly restore pre-low-power runtime settings (from snapshot, or from persisted YAML baseline).
             let restore = self.low_power_snapshot.lock().unwrap().take().unwrap_or_else(|| {
@@ -1699,6 +1910,7 @@ impl SessionRegistry {
                     fps: base.ipad.fps,
                     bitrate_mbps: base.ipad.bitrate_mbps,
                     hidpi: base.ipad.hidpi,
+                    max_pixel_edge: base.ipad.max_pixel_edge,
                     polling: base.polling.clone(),
                 }
             });
@@ -1711,14 +1923,15 @@ impl SessionRegistry {
                     fps: Some(restore.fps),
                     bitrate_mbps: Some(restore.bitrate_mbps),
                     hidpi: Some(restore.hidpi),
+                    max_pixel_edge: Some(restore.max_pixel_edge),
                     ..Default::default()
                 },
                 false,
                 false,
             );
-            self.apply_low_power_to_captures(false);
+            self.apply_low_power_to_captures();
         }
-        if prev != enabled {
+        if persist && prev != enabled {
             self.persist_config_patch(|c| {
                 c.low_power = enabled;
             });
@@ -2044,7 +2257,7 @@ impl SessionRegistry {
     /// (CFG-2 safe quick-open when generating/enabling Web viewer QR after idle auto-close or 0 baseline).
     pub fn auto_open_web_viewers_runtime(&self) -> usize {
         let _tx = self.config_tx_lock.lock().unwrap();
-        if self.is_low_power() {
+        if self.is_low_power_web_paused() {
             return 0;
         }
         let cur = self.max_web_viewers();
@@ -2058,12 +2271,12 @@ impl SessionRegistry {
     }
 
     fn set_max_web_viewers_inner(&self, max_viewers: usize, persist: bool) {
-        let low_power = self.is_low_power();
+        let lp_web_paused = self.is_low_power_web_paused();
         let requested = max_viewers.min(128);
-        let clamped = if low_power { 0 } else { requested };
+        let clamped = if lp_web_paused { 0 } else { requested };
         let prev = self.max_web_viewers.swap(clamped, Ordering::AcqRel);
-        if persist && low_power {
-            // Keep runtime Web viewers disabled while low_power is active, but update persisted
+        if persist && lp_web_paused {
+            // Keep runtime Web viewers disabled while low_power pauses Web sharing, but update persisted
             // baseline & low_power_snapshot so explicit changes/resets survive exiting low_power (Iter-7 P2-C2).
             if let Ok(mut snap) = self.low_power_snapshot.lock() {
                 if let Some(ref mut s) = *snap {
@@ -2078,7 +2291,7 @@ impl SessionRegistry {
             }
         }
         if clamped == 0 {
-            if low_power {
+            if lp_web_paused {
                 self.kick_all_web_viewers();
             } else {
                 self.kick_regular_web_viewers();

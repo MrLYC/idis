@@ -255,7 +255,7 @@ function WindowShareActionsBar({
             style={{ padding: '4px 8px', fontSize: '12px', maxWidth: '170px' }}
             onChange={(e) => onActivateTargetChange((e.currentTarget as HTMLSelectElement).value)}
           >
-            <option value="">当前屏幕</option>
+            <option value="current">当前屏幕</option>
             {activeScreenChoices.map((sc) => (
               <option key={sc.id} value={sc.id}>
                 {sc.name}
@@ -313,11 +313,14 @@ async function activateWindowRequest(
   effectiveActivateTarget: string,
   activeScreenChoices: ScreenChoice[],
 ): Promise<ActivateWindowResult> {
-  const targetObj = effectiveActivateTarget
-    ? activeScreenChoices.find((sc) => sc.id === effectiveActivateTarget)
+  const explicitTarget = effectiveActivateTarget && effectiveActivateTarget !== 'current'
+    ? effectiveActivateTarget
+    : '';
+  const targetObj = explicitTarget
+    ? activeScreenChoices.find((sc) => sc.id === explicitTarget)
     : null;
-  const payload: { window_id: number; target_screen?: string } = effectiveActivateTarget
-    ? { window_id: selWin.id, target_screen: effectiveActivateTarget }
+  const payload: { window_id: number; target_screen?: string } = explicitTarget
+    ? { window_id: selWin.id, target_screen: explicitTarget }
     : { window_id: selWin.id };
   const r = await apiPost<{ ok?: boolean; windows?: ShareableWindowInfo[]; error?: string }>(
     '/api/admin/windows/activate',
@@ -378,7 +381,7 @@ function isLowPowerWebPaused(settings: AdminState['settings']): boolean {
 }
 
 function resolveActivateTarget(target: string, choices: ScreenChoice[]): string {
-  return target && choices.some((sc) => sc.id === target) ? target : '';
+  return target && target !== 'current' && choices.some((sc) => sc.id === target) ? target : 'current';
 }
 
 export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
@@ -390,7 +393,7 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
   selectedIdRef.current = selectedId;
   const [closedNotice, setClosedNotice] = useState(false);
   const [includePreview, setIncludePreview] = useState(true);
-  const [activateTargetScreen, setActivateTargetScreen] = useState('');
+  const [activateTargetScreen, setActivateTargetScreen] = useState('current');
   const [msg, setMsg] = useState<{ text: string; kind: '' | 'ok' | 'err' | 'warn' }>({ text: '', kind: '' });
 
   useEffect(() => {

@@ -872,7 +872,7 @@ int32_t id_macos_move_cursor_to_display(void *handle, int32_t sidecar_touch) {
             CFRelease(move);
         }
     }
-    id_sidecar_arm_warp_suppress_at(80, pt);
+    id_sidecar_arm_warp_suppress_at(80, globalPt);
     atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
     id_sidecar_reassert_hidden_after_post(useSidecar, fallbackRestore);
     // Give WindowServer a brief moment to register the pointer on this display before hotkey injection.

@@ -13113,7 +13113,7 @@ fn multi_viewer_bidirectional_screen_annotations_and_unique_colors_e2e() {
     )
     .expect("start web");
     let admin_addr = web.addr;
-    let viewer_addr = web.viewer_addr().expect("viewer port");
+    let viewer_addr = SocketAddr::from(([127, 0, 0, 1], web.viewer_addr().expect("viewer port").port()));
 
     let (ca, ha, _) = http_json(admin_addr, "POST", "/api/admin/login", None, Some(r#"{"token":"annotadm99"}"#));
     assert_eq!(ca, 200);

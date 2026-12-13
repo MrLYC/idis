@@ -288,7 +288,7 @@ fn post_sub_auth_allowed(
     post_sub_auth_ok
         && post_sub_approval_ok
         && (is_preview_only || state.registry.max_web_viewers() > 0)
-        && !state.registry.is_low_power()
+        && !state.registry.is_low_power_web_paused()
 }
 
 fn complete_ws_upgrade(stream: &mut WebStream, ws_key: &str) -> Result<()> {
@@ -1196,7 +1196,7 @@ impl<'a> WsStreamSession<'a> {
                 .state
                 .is_web_viewer_approved(false, self.viewer_fingerprint);
         let viewers_enabled = (self.is_preview_only || self.state.registry.max_web_viewers() > 0)
-            && !self.state.registry.is_low_power();
+            && !self.state.registry.is_low_power_web_paused();
         if !ttl_valid || !approval_valid || !viewers_enabled {
             info!(
                 "[web {}] Closing WebSocket: session expired or approval/trust revoked (ttl_valid={ttl_valid}, approval_valid={approval_valid}, viewers_enabled={viewers_enabled}, preview={})",

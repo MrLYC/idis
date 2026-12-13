@@ -945,7 +945,7 @@ impl WebState {
         let _op_guard = self.viewer_listener_op_lock.lock().unwrap();
         let want_open = !self.stopping.load(Ordering::SeqCst)
             && !self.global_stop.load(Ordering::SeqCst)
-            && !self.registry.is_low_power()
+            && !self.registry.is_low_power_web_paused()
             && ((self.registry.max_web_viewers() > 0 && self.view_token.lock().unwrap().is_some())
                 || self.has_active_preview_access());
 
@@ -1565,7 +1565,7 @@ fn handle_power_web_toggle(st: &Arc<WebState>, open: bool) -> bool {
     if open {
         if st.stopping.load(Ordering::Acquire)
             || st.global_stop.load(Ordering::Acquire)
-            || st.registry.is_low_power()
+            || st.registry.is_low_power_web_paused()
         {
             return false;
         }

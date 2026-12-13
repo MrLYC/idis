@@ -937,7 +937,7 @@ async function main() {
 
     // 11a. Inject real Admin API 500 -> verify clientDiagnostics captures `api_error`
     srv.injectNextApiError('/api/admin/settings');
-    await switchTab(page, 'display');
+    await switchTab(page, 'screens');
     await page.locator('#webViewerLimitChips .sku-chip:has-text("8 人")').click();
     await page.locator('#btnApplyWeb').click();
     await page.waitForTimeout(150);

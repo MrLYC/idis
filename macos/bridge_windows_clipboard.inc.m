@@ -13,15 +13,13 @@ static BOOL id_is_regular_gui_pid(pid_t pid, NSMutableDictionary<NSNumber *, NSN
     return regular;
 }
 
-static BOOL id_window_passes_share_filter(
+static BOOL id_window_extract_share_identity(
     NSDictionary *info,
     pid_t selfPid,
-    NSMutableDictionary<NSNumber *, NSNumber *> *regularCache,
+    int *outLayer,
+    pid_t *outPid,
     NSString **outOwner,
-    NSString **outTitle,
-    uint32_t *outW,
-    uint32_t *outH,
-    BOOL *outOnScreen
+    NSString **outTitle
 ) {
     NSNumber *layerNum = info[(id)kCGWindowLayer];
     if (!layerNum) return NO;
@@ -37,6 +35,18 @@ static BOOL id_window_passes_share_filter(
     if (![title isKindOfClass:[NSString class]]) title = @"";
     title = [title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (id_is_skipped_shareable_window(owner, title)) return NO;
+    *outLayer = layer;
+    *outPid = pid;
+    *outOwner = owner;
+    *outTitle = title;
+    return YES;
+}
+
+static BOOL id_window_extract_share_geometry(
+    NSDictionary *info,
+    uint32_t *outW,
+    uint32_t *outH
+) {
     NSNumber *sharingNum = info[(id)kCGWindowSharingState];
     if (sharingNum && sharingNum.intValue == kCGWindowSharingNone) return NO;
     NSNumber *alphaNum = info[(id)kCGWindowAlpha];
@@ -47,16 +57,58 @@ static BOOL id_window_passes_share_filter(
     uint32_t w = (uint32_t)llround(bounds.size.width);
     uint32_t h = (uint32_t)llround(bounds.size.height);
     if (w < 120 || h < 80) return NO;
-    BOOL onScreen = [info[(id)kCGWindowIsOnscreen] boolValue];
-    BOOL isRegular = id_is_regular_gui_pid(pid, regularCache);
-    if (layer == 3 && !(isRegular && w >= 200 && h >= 140)) return NO;
+    *outW = w;
+    *outH = h;
+    return YES;
+}
+
+static BOOL id_window_passes_layer_and_title_rules(
+    int layer,
+    BOOL onScreen,
+    NSUInteger titleLen,
+    BOOL isRegular,
+    uint32_t w,
+    uint32_t h
+) {
+    BOOL substantial = (isRegular && w >= 200 && h >= 140);
+    if (layer == 3 && !substantial) return NO;
     // Stage Manager / Minimal-titlebar apps (such as iTerm2) frequently report an empty
     // kCGWindowName while docked off-stage (onScreen == NO). Retain them when owned by a
     // regular GUI application with non-trivial window dimensions, while skipping macOS's
     // unmapped 500x500 default NSWindow backing stubs that carry no real window content.
-    if (!onScreen && title.length == 0) {
+    if (!onScreen && titleLen == 0) {
         if (w == 500 && h == 500) return NO;
-        if (!(isRegular && w >= 200 && h >= 140)) return NO;
+        if (!substantial) return NO;
+    }
+    return YES;
+}
+
+static BOOL id_window_passes_share_filter(
+    NSDictionary *info,
+    pid_t selfPid,
+    NSMutableDictionary<NSNumber *, NSNumber *> *regularCache,
+    NSString **outOwner,
+    NSString **outTitle,
+    uint32_t *outW,
+    uint32_t *outH,
+    BOOL *outOnScreen
+) {
+    int layer = 0;
+    pid_t pid = 0;
+    NSString *owner = nil;
+    NSString *title = nil;
+    if (!id_window_extract_share_identity(info, selfPid, &layer, &pid, &owner, &title)) {
+        return NO;
+    }
+    uint32_t w = 0;
+    uint32_t h = 0;
+    if (!id_window_extract_share_geometry(info, &w, &h)) {
+        return NO;
+    }
+    BOOL onScreen = [info[(id)kCGWindowIsOnscreen] boolValue];
+    BOOL isRegular = id_is_regular_gui_pid(pid, regularCache);
+    if (!id_window_passes_layer_and_title_rules(layer, onScreen, title.length, isRegular, w, h)) {
+        return NO;
     }
     if (outOwner) *outOwner = owner;
     if (outTitle) *outTitle = title;
@@ -230,6 +282,192 @@ static BOOL id_ax_write_size(AXUIElementRef elem, CGSize sz) {
     return (err == kAXErrorSuccess);
 }
 
+static BOOL id_ax_window_matches_id_or_title(
+    AXUIElementRef wElem,
+    IDAXUIElementGetWindowFn axGetWin,
+    uint32_t windowId,
+    NSString *targetTitle
+) {
+    if (axGetWin) {
+        CGWindowID axWid = 0;
+        if (axGetWin(wElem, &axWid) == kAXErrorSuccess && axWid == (CGWindowID)windowId) {
+            return YES;
+        }
+    }
+    if (targetTitle.length > 0) {
+        CFTypeRef tRef = NULL;
+        if (AXUIElementCopyAttributeValue(wElem, kAXTitleAttribute, &tRef) == kAXErrorSuccess && tRef) {
+            BOOL titleMatch = (CFGetTypeID(tRef) == CFStringGetTypeID()
+                && [(__bridge NSString *)tRef isEqualToString:targetTitle]);
+            CFRelease(tRef);
+            if (titleMatch) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
+static AXUIElementRef id_ax_find_matching_window(
+    CFArrayRef wins,
+    uint32_t windowId,
+    NSString *targetTitle,
+    BOOL hasBounds,
+    CGRect targetBounds
+) {
+    IDAXUIElementGetWindowFn axGetWin =
+        (IDAXUIElementGetWindowFn)dlsym(RTLD_DEFAULT, "_AXUIElementGetWindow");
+    CFIndex n = CFArrayGetCount(wins);
+    AXUIElementRef bestWin = NULL;
+    double bestScore = 1e18;
+    for (CFIndex i = 0; i < n; i++) {
+        AXUIElementRef wElem = (AXUIElementRef)CFArrayGetValueAtIndex(wins, i);
+        if (!wElem) continue;
+        if (id_ax_window_matches_id_or_title(wElem, axGetWin, windowId, targetTitle)) {
+            return wElem;
+        }
+        if (hasBounds) {
+            CGSize axSize = CGSizeZero;
+            (void)id_ax_read_size(wElem, kAXSizeAttribute, &axSize);
+            double diff = fabs(axSize.width - targetBounds.size.width) + fabs(axSize.height - targetBounds.size.height);
+            if (diff < bestScore) {
+                bestScore = diff;
+                bestWin = wElem;
+            }
+        } else if (!bestWin) {
+            bestWin = wElem;
+        }
+    }
+    if (!bestWin && n > 0) {
+        bestWin = (AXUIElementRef)CFArrayGetValueAtIndex(wins, 0);
+    }
+    return bestWin;
+}
+
+static BOOL id_ax_clear_bool_attr(AXUIElementRef elem, CFStringRef attr) {
+    BOOL wasTrue = NO;
+    CFTypeRef ref = NULL;
+    if (AXUIElementCopyAttributeValue(elem, attr, &ref) == kAXErrorSuccess && ref) {
+        if (CFGetTypeID(ref) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)ref)) {
+            AXUIElementSetAttributeValue(elem, attr, kCFBooleanFalse);
+            wasTrue = YES;
+        }
+        CFRelease(ref);
+    }
+    return wasTrue;
+}
+
+static CGPoint id_ax_clamp_origin_in_rect(CGRect usable, CGSize sz, CGPoint pos) {
+    CGFloat effW = fmin(sz.width, usable.size.width);
+    CGFloat effH = fmin(sz.height, usable.size.height);
+    CGFloat maxX = usable.origin.x + fmax(0.0, usable.size.width - effW);
+    CGFloat maxY = usable.origin.y + fmax(0.0, usable.size.height - effH);
+    return CGPointMake(
+        fmax(usable.origin.x, fmin(maxX, pos.x)),
+        fmax(usable.origin.y, fmin(maxY, pos.y))
+    );
+}
+
+static int32_t id_ax_move_window_to_usable_rect(
+    AXUIElementRef appElem,
+    AXUIElementRef bestWin,
+    BOOL hasBounds,
+    CGRect targetBounds,
+    CGRect targetUsable
+) {
+    // Temporarily disable Electron/Chromium AXEnhancedUserInterface during move.
+    BOOL restoredEnhancedUi = id_ax_clear_bool_attr(appElem, CFSTR("AXEnhancedUserInterface"));
+    // Exit native macOS fullscreen Space before moving across displays.
+    (void)id_ax_clear_bool_attr(bestWin, CFSTR("AXFullScreen"));
+
+    CGPoint curPos = hasBounds ? targetBounds.origin : CGPointZero;
+    CGSize curSize = hasBounds ? targetBounds.size : CGSizeMake(800.0, 600.0);
+    (void)id_ax_read_point(bestWin, kAXPositionAttribute, &curPos);
+    (void)id_ax_read_size(bestWin, kAXSizeAttribute, &curSize);
+
+    CGFloat newW = fmin(fmax(curSize.width, 120.0), targetUsable.size.width);
+    CGFloat newH = fmin(fmax(curSize.height, 80.0), targetUsable.size.height);
+    BOOL needShrink = (curSize.width > targetUsable.size.width + 1.0 ||
+                       curSize.height > targetUsable.size.height + 1.0);
+    if (needShrink) {
+        (void)id_ax_write_size(bestWin, CGSizeMake(newW, newH));
+    }
+
+    CGPoint center = CGPointMake(curPos.x + curSize.width * 0.5, curPos.y + curSize.height * 0.5);
+    CGPoint newPos;
+    if (CGRectContainsPoint(targetUsable, center)) {
+        newPos = id_ax_clamp_origin_in_rect(targetUsable, CGSizeMake(newW, newH), curPos);
+    } else {
+        newPos = CGPointMake(
+            targetUsable.origin.x + floor(fmax(0.0, (targetUsable.size.width - newW) * 0.5)),
+            targetUsable.origin.y + floor(fmax(0.0, (targetUsable.size.height - newH) * 0.5))
+        );
+    }
+
+    int32_t moveResult = -4;
+    if (id_ax_write_point(bestWin, newPos)) {
+        moveResult = 0;
+        if (needShrink) {
+            (void)id_ax_write_size(bestWin, CGSizeMake(newW, newH));
+        }
+        // Re-read actual size after cross-DPI move and re-clamp origin inside targetUsable.
+        CGSize afterSz = CGSizeMake(newW, newH);
+        if (id_ax_read_size(bestWin, kAXSizeAttribute, &afterSz)) {
+            CGPoint clampedPos = id_ax_clamp_origin_in_rect(targetUsable, afterSz, newPos);
+            if (fabs(clampedPos.x - newPos.x) > 1.0 || fabs(clampedPos.y - newPos.y) > 1.0) {
+                (void)id_ax_write_point(bestWin, clampedPos);
+            }
+        }
+    }
+    if (restoredEnhancedUi) {
+        AXUIElementSetAttributeValue(appElem, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
+    }
+    return moveResult;
+}
+
+static int32_t id_ax_raise_and_optionally_move_window(
+    pid_t pid,
+    uint32_t windowId,
+    NSDictionary *info,
+    BOOL wantMove,
+    CGRect targetUsable
+) {
+    int32_t moveResult = wantMove ? -4 : 0;
+    NSString *targetTitle = info[(id)kCGWindowName];
+    if (![targetTitle isKindOfClass:[NSString class]]) targetTitle = @"";
+    CGRect targetBounds = CGRectZero;
+    CFDictionaryRef bDict = (__bridge CFDictionaryRef)info[(id)kCGWindowBounds];
+    BOOL hasBounds = (bDict && CGRectMakeWithDictionaryRepresentation(bDict, &targetBounds));
+
+    AXUIElementRef appElem = AXUIElementCreateApplication(pid);
+    if (!appElem) {
+        return moveResult;
+    }
+
+    AXUIElementSetMessagingTimeout(appElem, 0.5f);
+    CFTypeRef winsRef = NULL;
+    if (AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess
+        && winsRef && CFGetTypeID(winsRef) == CFArrayGetTypeID()) {
+        AXUIElementRef bestWin = id_ax_find_matching_window(
+            (CFArrayRef)winsRef, windowId, targetTitle, hasBounds, targetBounds
+        );
+        if (bestWin) {
+            AXUIElementSetAttributeValue(bestWin, kAXMinimizedAttribute, kCFBooleanFalse);
+            if (wantMove) {
+                moveResult = id_ax_move_window_to_usable_rect(
+                    appElem, bestWin, hasBounds, targetBounds, targetUsable
+                );
+            }
+            AXUIElementSetAttributeValue(bestWin, kAXMainAttribute, kCFBooleanTrue);
+            AXUIElementSetAttributeValue(appElem, kAXFocusedWindowAttribute, bestWin);
+            AXUIElementPerformAction(bestWin, kAXRaiseAction);
+        }
+    }
+    if (winsRef) CFRelease(winsRef);
+    CFRelease(appElem);
+    return moveResult;
+}
+
 int32_t id_macos_activate_window(uint32_t window_id, uint32_t target_display_id) {
     @autoreleasepool {
         if (window_id == 0) return -1;
@@ -263,146 +501,9 @@ int32_t id_macos_activate_window(uint32_t window_id, uint32_t target_display_id)
 
         int32_t moveResult = wantMove ? -4 : 0;
         if (AXIsProcessTrusted()) {
-            NSString *targetTitle = info[(id)kCGWindowName];
-            if (![targetTitle isKindOfClass:[NSString class]]) targetTitle = @"";
-            CGRect targetBounds = CGRectZero;
-            CFDictionaryRef bDict = (__bridge CFDictionaryRef)info[(id)kCGWindowBounds];
-            BOOL hasBounds = (bDict && CGRectMakeWithDictionaryRepresentation(bDict, &targetBounds));
-
-            AXUIElementRef appElem = AXUIElementCreateApplication(pid);
-            if (appElem) {
-                AXUIElementSetMessagingTimeout(appElem, 0.5f);
-                IDAXUIElementGetWindowFn axGetWin =
-                    (IDAXUIElementGetWindowFn)dlsym(RTLD_DEFAULT, "_AXUIElementGetWindow");
-                CFTypeRef winsRef = NULL;
-                if (AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess
-                    && winsRef && CFGetTypeID(winsRef) == CFArrayGetTypeID()) {
-                    CFArrayRef wins = (CFArrayRef)winsRef;
-                    CFIndex n = CFArrayGetCount(wins);
-                    AXUIElementRef bestWin = NULL;
-                    double bestScore = 1e18;
-                    for (CFIndex i = 0; i < n; i++) {
-                        AXUIElementRef wElem = (AXUIElementRef)CFArrayGetValueAtIndex(wins, i);
-                        if (!wElem) continue;
-                        if (axGetWin) {
-                            CGWindowID axWid = 0;
-                            if (axGetWin(wElem, &axWid) == kAXErrorSuccess && axWid == (CGWindowID)window_id) {
-                                bestWin = wElem;
-                                break;
-                            }
-                        }
-                        if (targetTitle.length > 0) {
-                            CFTypeRef tRef = NULL;
-                            if (AXUIElementCopyAttributeValue(wElem, kAXTitleAttribute, &tRef) == kAXErrorSuccess && tRef) {
-                                BOOL titleMatch = (CFGetTypeID(tRef) == CFStringGetTypeID()
-                                    && [(__bridge NSString *)tRef isEqualToString:targetTitle]);
-                                CFRelease(tRef);
-                                if (titleMatch) {
-                                    bestWin = wElem;
-                                    break;
-                                }
-                            }
-                        }
-                        if (hasBounds) {
-                            CGSize axSize = CGSizeZero;
-                            (void)id_ax_read_size(wElem, kAXSizeAttribute, &axSize);
-                            double diff = fabs(axSize.width - targetBounds.size.width) + fabs(axSize.height - targetBounds.size.height);
-                            if (diff < bestScore) {
-                                bestScore = diff;
-                                bestWin = wElem;
-                            }
-                        } else if (!bestWin) {
-                            bestWin = wElem;
-                        }
-                    }
-                    if (!bestWin && n > 0) {
-                        bestWin = (AXUIElementRef)CFArrayGetValueAtIndex(wins, 0);
-                    }
-                    if (bestWin) {
-                        AXUIElementSetAttributeValue(bestWin, kAXMinimizedAttribute, kCFBooleanFalse);
-                        if (wantMove) {
-                            // Temporarily disable Electron/Chromium AXEnhancedUserInterface during move.
-                            BOOL restoredEnhancedUi = NO;
-                            CFTypeRef enhRef = NULL;
-                            if (AXUIElementCopyAttributeValue(appElem, CFSTR("AXEnhancedUserInterface"), &enhRef) == kAXErrorSuccess && enhRef) {
-                                if (CFGetTypeID(enhRef) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)enhRef)) {
-                                    AXUIElementSetAttributeValue(appElem, CFSTR("AXEnhancedUserInterface"), kCFBooleanFalse);
-                                    restoredEnhancedUi = YES;
-                                }
-                                CFRelease(enhRef);
-                            }
-
-                            // Exit native macOS fullscreen Space before moving across displays.
-                            CFTypeRef fsRef = NULL;
-                            if (AXUIElementCopyAttributeValue(bestWin, CFSTR("AXFullScreen"), &fsRef) == kAXErrorSuccess && fsRef) {
-                                if (CFGetTypeID(fsRef) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)fsRef)) {
-                                    AXUIElementSetAttributeValue(bestWin, CFSTR("AXFullScreen"), kCFBooleanFalse);
-                                }
-                                CFRelease(fsRef);
-                            }
-
-                            CGPoint curPos = hasBounds ? targetBounds.origin : CGPointZero;
-                            CGSize curSize = hasBounds ? targetBounds.size : CGSizeMake(800.0, 600.0);
-                            (void)id_ax_read_point(bestWin, kAXPositionAttribute, &curPos);
-                            (void)id_ax_read_size(bestWin, kAXSizeAttribute, &curSize);
-
-                            CGFloat newW = fmin(fmax(curSize.width, 120.0), targetUsable.size.width);
-                            CGFloat newH = fmin(fmax(curSize.height, 80.0), targetUsable.size.height);
-                            BOOL needShrink = (curSize.width > targetUsable.size.width + 1.0 ||
-                                               curSize.height > targetUsable.size.height + 1.0);
-                            if (needShrink) {
-                                (void)id_ax_write_size(bestWin, CGSizeMake(newW, newH));
-                            }
-
-                            CGPoint center = CGPointMake(curPos.x + curSize.width * 0.5, curPos.y + curSize.height * 0.5);
-                            CGPoint newPos;
-                            if (CGRectContainsPoint(targetUsable, center)) {
-                                CGFloat maxX = targetUsable.origin.x + fmax(0.0, targetUsable.size.width - newW);
-                                CGFloat maxY = targetUsable.origin.y + fmax(0.0, targetUsable.size.height - newH);
-                                newPos = CGPointMake(
-                                    fmax(targetUsable.origin.x, fmin(maxX, curPos.x)),
-                                    fmax(targetUsable.origin.y, fmin(maxY, curPos.y))
-                                );
-                            } else {
-                                newPos = CGPointMake(
-                                    targetUsable.origin.x + floor(fmax(0.0, (targetUsable.size.width - newW) * 0.5)),
-                                    targetUsable.origin.y + floor(fmax(0.0, (targetUsable.size.height - newH) * 0.5))
-                                );
-                            }
-
-                            if (id_ax_write_point(bestWin, newPos)) {
-                                moveResult = 0;
-                                if (needShrink) {
-                                    (void)id_ax_write_size(bestWin, CGSizeMake(newW, newH));
-                                }
-                                // Re-read actual size after cross-DPI move and re-clamp origin inside targetUsable.
-                                CGSize afterSz = CGSizeMake(newW, newH);
-                                if (id_ax_read_size(bestWin, kAXSizeAttribute, &afterSz)) {
-                                    CGFloat effW = fmin(afterSz.width, targetUsable.size.width);
-                                    CGFloat effH = fmin(afterSz.height, targetUsable.size.height);
-                                    CGFloat maxX = targetUsable.origin.x + fmax(0.0, targetUsable.size.width - effW);
-                                    CGFloat maxY = targetUsable.origin.y + fmax(0.0, targetUsable.size.height - effH);
-                                    CGPoint clampedPos = CGPointMake(
-                                        fmax(targetUsable.origin.x, fmin(maxX, newPos.x)),
-                                        fmax(targetUsable.origin.y, fmin(maxY, newPos.y))
-                                    );
-                                    if (fabs(clampedPos.x - newPos.x) > 1.0 || fabs(clampedPos.y - newPos.y) > 1.0) {
-                                        (void)id_ax_write_point(bestWin, clampedPos);
-                                    }
-                                }
-                            }
-                            if (restoredEnhancedUi) {
-                                AXUIElementSetAttributeValue(appElem, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
-                            }
-                        }
-                        AXUIElementSetAttributeValue(bestWin, kAXMainAttribute, kCFBooleanTrue);
-                        AXUIElementSetAttributeValue(appElem, kAXFocusedWindowAttribute, bestWin);
-                        AXUIElementPerformAction(bestWin, kAXRaiseAction);
-                    }
-                }
-                if (winsRef) CFRelease(winsRef);
-                CFRelease(appElem);
-            }
+            moveResult = id_ax_raise_and_optionally_move_window(
+                pid, window_id, info, wantMove, targetUsable
+            );
         }
         if (wantMove) {
             if (moveResult == 0) {
@@ -582,6 +683,89 @@ void id_macos_capture_request_keyframe(void *handle) {
     });
 }
 
+static void id_capture_pause_locked(IDCaptureController *ctrl) {
+    // Keep CGVirtualDisplay alive (preserves window layout), but stop SCStream,
+    // release retained pixel buffer, and release display-sleep assertion so Mac can sleep.
+    atomic_fetch_add_explicit(&ctrl->_generation, 1, memory_order_acq_rel);
+    [ctrl stopScreenCaptureKitLocked];
+    if (ctrl.queue) {
+        dispatch_sync(ctrl.queue, ^{
+            ctrl.lastPixelBuffer = nil;
+            ctrl.needsRefine = NO;
+        });
+    }
+    if (ctrl.sleepAssertionID != 0) {
+        IOPMAssertionRelease(ctrl.sleepAssertionID);
+        ctrl.sleepAssertionID = 0;
+    }
+    id_diag_log("capture_paused", @"displayID=%u", atomic_load_explicit(&ctrl->_atomicDisplayID, memory_order_acquire));
+}
+
+static void id_capture_prepare_resume_encoder_locked(
+    IDCaptureController *ctrl,
+    uint32_t *outW,
+    uint32_t *outH
+) {
+    __block uint32_t pw = 0;
+    __block uint32_t ph = 0;
+    uint32_t minW = 320u, minH = 240u, minLogW = 320u, minLogH = 240u;
+    if (ctrl.windowID != 0) {
+        minW = 128u;
+        minH = 96u;
+        minLogW = 64u;
+        minLogH = 64u;
+    }
+    if (ctrl.queue) {
+        dispatch_sync(ctrl.queue, ^{
+            uint32_t logW = ctrl.requestedLogicalW >= minLogW ? ctrl.requestedLogicalW : 1024;
+            uint32_t logH = ctrl.requestedLogicalH >= minLogH ? ctrl.requestedLogicalH : 768;
+            [ctrl computeCapturePixelWidth:&pw height:&ph logicalWidth:logW logicalHeight:logH];
+            if (pw < minW || ph < minH) {
+                pw = ctrl.encWidth >= minW ? ctrl.encWidth : logW;
+                ph = ctrl.encHeight >= minH ? ctrl.encHeight : logH;
+            }
+            if (pw >= minW && ph >= minH) {
+                if (pw != ctrl.encWidth || ph != ctrl.encHeight || !ctrl.vtSession) {
+                    [ctrl createEncoderWidth:pw height:ph];
+                }
+                uint64_t packed = ((uint64_t)pw << 32) | (uint64_t)ph;
+                atomic_store_explicit(&ctrl->_atomicSize, packed, memory_order_release);
+            }
+        });
+    }
+    if (pw < minW || ph < minH) {
+        uint64_t packed = atomic_load_explicit(&ctrl->_atomicSize, memory_order_acquire);
+        pw = (uint32_t)(packed >> 32);
+        ph = (uint32_t)(packed & 0xFFFFFFFFu);
+    }
+    *outW = pw;
+    *outH = ph;
+}
+
+static void id_capture_resume_locked(IDCaptureController *ctrl) {
+    atomic_store_explicit(&ctrl->_forceNextKeyframe, YES, memory_order_release);
+    if (ctrl.sleepAssertionID == 0
+        && (atomic_load_explicit(&ctrl->_lowPowerFlags, memory_order_acquire) & 2u) == 0) {
+        IOPMAssertionID assertionID = 0;
+        if (IOPMAssertionCreateWithName(
+                kIOPMAssertionTypePreventUserIdleDisplaySleep,
+                kIOPMAssertionLevelOn,
+                CFSTR("idis active extended display session"),
+                &assertionID) == kIOReturnSuccess) {
+            ctrl.sleepAssertionID = assertionID;
+        }
+    }
+    if (!atomic_load_explicit(&ctrl->_sleeping, memory_order_acquire)) {
+        uint32_t pw = 0;
+        uint32_t ph = 0;
+        id_capture_prepare_resume_encoder_locked(ctrl, &pw, &ph);
+        if (![ctrl startScreenCaptureKitLockedWithWidth:pw height:ph]) {
+            [ctrl scheduleCaptureRestartAfterMs:300 targetW:pw targetH:ph attempt:0];
+        }
+    }
+    id_diag_log("capture_resumed", @"displayID=%u", atomic_load_explicit(&ctrl->_atomicDisplayID, memory_order_acquire));
+}
+
 int32_t id_macos_capture_set_paused(void *handle, int32_t paused) {
     @autoreleasepool {
         if (!handle) return -1;
@@ -593,67 +777,9 @@ int32_t id_macos_capture_set_paused(void *handle, int32_t paused) {
         dispatch_sync(ctrl.lifecycleQueue, ^{
             if (atomic_load_explicit(&ctrl->_stopped, memory_order_acquire)) return;
             if (wantPaused) {
-                // Keep CGVirtualDisplay alive (preserves window layout), but stop SCStream,
-                // release retained pixel buffer, and release display-sleep assertion so Mac can sleep.
-                atomic_fetch_add_explicit(&ctrl->_generation, 1, memory_order_acq_rel);
-                [ctrl stopScreenCaptureKitLocked];
-                if (ctrl.queue) {
-                    dispatch_sync(ctrl.queue, ^{
-                        ctrl.lastPixelBuffer = nil;
-                        ctrl.needsRefine = NO;
-                    });
-                }
-                if (ctrl.sleepAssertionID != 0) {
-                    IOPMAssertionRelease(ctrl.sleepAssertionID);
-                    ctrl.sleepAssertionID = 0;
-                }
-                id_diag_log("capture_paused", @"displayID=%u", atomic_load_explicit(&ctrl->_atomicDisplayID, memory_order_acquire));
+                id_capture_pause_locked(ctrl);
             } else {
-                atomic_store_explicit(&ctrl->_forceNextKeyframe, YES, memory_order_release);
-                if (ctrl.sleepAssertionID == 0
-                    && (atomic_load_explicit(&ctrl->_lowPowerFlags, memory_order_acquire) & 2u) == 0) {
-                    IOPMAssertionID assertionID = 0;
-                    if (IOPMAssertionCreateWithName(
-                            kIOPMAssertionTypePreventUserIdleDisplaySleep,
-                            kIOPMAssertionLevelOn,
-                            CFSTR("idis active extended display session"),
-                            &assertionID) == kIOReturnSuccess) {
-                        ctrl.sleepAssertionID = assertionID;
-                    }
-                }
-                if (!atomic_load_explicit(&ctrl->_sleeping, memory_order_acquire)) {
-                    __block uint32_t pw = 0;
-                    __block uint32_t ph = 0;
-                    uint32_t minW = ctrl.windowID != 0 ? 128u : 320u;
-                    uint32_t minH = ctrl.windowID != 0 ? 96u : 240u;
-                    if (ctrl.queue) {
-                        dispatch_sync(ctrl.queue, ^{
-                            uint32_t logW = ctrl.requestedLogicalW >= (ctrl.windowID != 0 ? 64u : 320u) ? ctrl.requestedLogicalW : 1024;
-                            uint32_t logH = ctrl.requestedLogicalH >= (ctrl.windowID != 0 ? 64u : 240u) ? ctrl.requestedLogicalH : 768;
-                            [ctrl computeCapturePixelWidth:&pw height:&ph logicalWidth:logW logicalHeight:logH];
-                            if (pw < minW || ph < minH) {
-                                pw = ctrl.encWidth >= minW ? ctrl.encWidth : logW;
-                                ph = ctrl.encHeight >= minH ? ctrl.encHeight : logH;
-                            }
-                            if (pw >= minW && ph >= minH) {
-                                if (pw != ctrl.encWidth || ph != ctrl.encHeight || !ctrl.vtSession) {
-                                    [ctrl createEncoderWidth:pw height:ph];
-                                }
-                                uint64_t packed = ((uint64_t)pw << 32) | (uint64_t)ph;
-                                atomic_store_explicit(&ctrl->_atomicSize, packed, memory_order_release);
-                            }
-                        });
-                    }
-                    if (pw < minW || ph < minH) {
-                        uint64_t packed = atomic_load_explicit(&ctrl->_atomicSize, memory_order_acquire);
-                        pw = (uint32_t)(packed >> 32);
-                        ph = (uint32_t)(packed & 0xFFFFFFFFu);
-                    }
-                    if (![ctrl startScreenCaptureKitLockedWithWidth:pw height:ph]) {
-                        [ctrl scheduleCaptureRestartAfterMs:300 targetW:pw targetH:ph attempt:0];
-                    }
-                }
-                id_diag_log("capture_resumed", @"displayID=%u", atomic_load_explicit(&ctrl->_atomicDisplayID, memory_order_acquire));
+                id_capture_resume_locked(ctrl);
             }
         });
         return 0;

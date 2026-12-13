@@ -356,6 +356,80 @@ void id_macos_bonjour_stop(void *handle) {
 // created in a process that already initialized CoreGraphics).
 // ============================================================================
 
+static CFArrayRef id_helper_copy_display_modes_with_retry(CGDirectDisplayID displayID) {
+    NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
+    for (int attempt = 0; attempt < 8; attempt++) {
+        CFArrayRef modes = CGDisplayCopyAllDisplayModes(displayID, (__bridge CFDictionaryRef)opts);
+        if (modes && CFArrayGetCount(modes) > 0) {
+            return modes;
+        }
+        if (modes) {
+            CFRelease(modes);
+        }
+        usleep(40000);
+    }
+    return NULL;
+}
+
+static CGDisplayModeRef id_helper_select_display_mode(
+    CFArrayRef modes,
+    uint32_t logicalW,
+    uint32_t logicalH,
+    uint32_t pixelW,
+    uint32_t pixelH,
+    const char **outKind,
+    BOOL *outIsExact
+) {
+    CGDisplayModeRef pixelHiDPIMatch = NULL;
+    CGDisplayModeRef logicalMatch = NULL;
+    CFIndex count = CFArrayGetCount(modes);
+    for (CFIndex i = 0; i < count; i++) {
+        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        size_t lw = CGDisplayModeGetWidth(m);
+        size_t lh = CGDisplayModeGetHeight(m);
+        size_t pw = CGDisplayModeGetPixelWidth(m);
+        size_t ph = CGDisplayModeGetPixelHeight(m);
+        BOOL logicalEq = (lw == logicalW && lh == logicalH);
+        BOOL pixelEq = (pw == pixelW && ph == pixelH);
+        if (logicalEq && pixelEq) {
+            *outKind = "exact";
+            *outIsExact = YES;
+            return m;
+        }
+        if (!pixelHiDPIMatch && pixelEq && pixelW > logicalW && lw < pw) {
+            pixelHiDPIMatch = m;
+        }
+        if (!logicalMatch && logicalEq) {
+            logicalMatch = m;
+        }
+    }
+    *outIsExact = NO;
+    if (pixelHiDPIMatch) {
+        *outKind = "hidpi_pix";
+        return pixelHiDPIMatch;
+    }
+    if (logicalMatch) {
+        *outKind = "logical";
+        return logicalMatch;
+    }
+    *outKind = "miss";
+    return NULL;
+}
+
+static void id_helper_print_available_modes(CFArrayRef modes) {
+    CFIndex count = CFArrayGetCount(modes);
+    NSMutableString *avail = [NSMutableString string];
+    for (CFIndex i = 0; i < count && i < 16; i++) {
+        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        [avail appendFormat:@"%zux%zu(%zux%zu) ",
+            CGDisplayModeGetWidth(m),
+            CGDisplayModeGetHeight(m),
+            CGDisplayModeGetPixelWidth(m),
+            CGDisplayModeGetPixelHeight(m)];
+    }
+    printf("miss count=%ld avail=[%s]\n", (long)count, avail.UTF8String ?: "");
+}
+
 int32_t id_macos_helper_set_display_mode(
     uint32_t display_id,
     uint32_t logical_w,
@@ -369,54 +443,25 @@ int32_t id_macos_helper_set_display_mode(
             fflush(stdout);
             return 1;
         }
-        NSDictionary *opts = @{ (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES };
-        CFArrayRef modes = NULL;
-        for (int attempt = 0; attempt < 8; attempt++) {
-            modes = CGDisplayCopyAllDisplayModes((CGDirectDisplayID)display_id, (__bridge CFDictionaryRef)opts);
-            if (modes && CFArrayGetCount(modes) > 0) {
-                break;
-            }
-            if (modes) {
-                CFRelease(modes);
-                modes = NULL;
-            }
-            usleep(40000);
-        }
+        CFArrayRef modes = id_helper_copy_display_modes_with_retry((CGDirectDisplayID)display_id);
         if (!modes) {
             printf("modes_null\n");
             fflush(stdout);
             return 1;
         }
 
-        CGDisplayModeRef exactMatch = NULL;
-        CGDisplayModeRef pixelHiDPIMatch = NULL;
-        CGDisplayModeRef logicalMatch = NULL;
         CFIndex count = CFArrayGetCount(modes);
-        for (CFIndex i = 0; i < count; i++) {
-            CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
-            size_t lw = CGDisplayModeGetWidth(m);
-            size_t lh = CGDisplayModeGetHeight(m);
-            size_t pw = CGDisplayModeGetPixelWidth(m);
-            size_t ph = CGDisplayModeGetPixelHeight(m);
-            if (lw == logical_w && lh == logical_h && pw == pixel_w && ph == pixel_h) {
-                exactMatch = m;
-                break;
-            }
-            if (!pixelHiDPIMatch && pixel_w > logical_w && pw == pixel_w && ph == pixel_h && lw < pw) {
-                pixelHiDPIMatch = m;
-            }
-            if (!logicalMatch && lw == logical_w && lh == logical_h) {
-                logicalMatch = m;
-            }
-        }
-
-        CGDisplayModeRef chosen = exactMatch ?: (pixelHiDPIMatch ?: logicalMatch);
+        const char *kind = "logical";
+        BOOL isExact = NO;
+        CGDisplayModeRef chosen = id_helper_select_display_mode(
+            modes, logical_w, logical_h, pixel_w, pixel_h, &kind, &isExact
+        );
         int32_t rc = 1;
         if (chosen) {
             CGError err = CGDisplaySetDisplayMode((CGDirectDisplayID)display_id, chosen, NULL);
             printf(
                 "%s chosen=%zux%zu(%zux%zu) err=%d count=%ld\n",
-                exactMatch ? "exact" : (pixelHiDPIMatch ? "hidpi_pix" : "logical"),
+                kind,
                 CGDisplayModeGetWidth(chosen),
                 CGDisplayModeGetHeight(chosen),
                 CGDisplayModeGetPixelWidth(chosen),
@@ -425,19 +470,10 @@ int32_t id_macos_helper_set_display_mode(
                 (long)count
             );
             if (err == kCGErrorSuccess) {
-                rc = exactMatch ? 0 : 2;
+                rc = isExact ? 0 : 2;
             }
         } else {
-            NSMutableString *avail = [NSMutableString string];
-            for (CFIndex i = 0; i < count && i < 16; i++) {
-                CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
-                [avail appendFormat:@"%zux%zu(%zux%zu) ",
-                    CGDisplayModeGetWidth(m),
-                    CGDisplayModeGetHeight(m),
-                    CGDisplayModeGetPixelWidth(m),
-                    CGDisplayModeGetPixelHeight(m)];
-            }
-            printf("miss count=%ld avail=[%s]\n", (long)count, avail.UTF8String ?: "");
+            id_helper_print_available_modes(modes);
         }
         fflush(stdout);
         CFRelease(modes);

@@ -68,6 +68,7 @@ jobs:
       - name: Run Web frontend & static integrity tests
         if: matrix.os == 'ubuntu-latest'
         run: |
+          python3 scripts/check_complexity.py --all --summary
           node tests/web_frontend_test.mjs
           node tests/docs_pages_test.mjs
 

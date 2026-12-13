@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.cargo/bin:$HOME/.local/share/mise/shims:$PATH"
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+STAGED="$(git diff --cached --name-only --diff-filter=ACM)"
+if [ -z "$STAGED" ]; then
+  exit 0
+fi
+
+# 1. Block accidental coverage / temp artifacts
+BAD_FILES="$(printf '%s\n' "$STAGED" | grep -E '(^|/)(lcov\.info|.*\.profraw)$' || true)"
+if [ -n "$BAD_FILES" ]; then
+  echo "ERROR [pre-commit]: Refusing to commit temporary coverage artifacts:" >&2
+  printf '  %s\n' $BAD_FILES >&2
+  exit 1
+fi
+
+# 2. Scan added lines in staged diff for conflict markers, private keys, PII, and stray dbg!()
+ADDED_DIFF="$(git diff --cached -U0 -- . ':!src/web/admin.html' ':!src/web/admin.html.gz' ':!src/web/viewer.html' ':!src/web/viewer.html.gz' ':!scripts/complexity_baseline.json')"
+
+if printf '%s\n' "$ADDED_DIFF" | grep -E '^\+(<<<<<<< |=======$|>>>>>>> )' >/dev/null 2>&1; then
+  echo "ERROR [pre-commit]: Merge conflict markers detected in staged changes." >&2
+  exit 1
+fi
+
+if printf '%s\n' "$ADDED_DIFF" | grep -E '^\+.*-----BEGIN (RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----' >/dev/null 2>&1; then
+  echo "ERROR [pre-commit]: Private key material detected in staged changes." >&2
+  exit 1
+fi
+
+# Check for personal home paths or Tailscale CGNAT IPs in staged production/docs additions
+PII_HITS="$(
+  git diff --cached -U0 -- src/ macos/ web-ui/src/ web-ui/viewer/ docs/ ':!src/web/admin.html' ':!src/web/admin.html.gz' ':!src/web/viewer.html' ':!src/web/viewer.html.gz' \
+    | grep -E '^\+' \
+    | grep -vE '^\+\+\+' \
+    | grep -E '(/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.[0-9]{1,3}\.[0-9]{1,3})' \
+    | grep -vE '(/Users/(alice|bob|user|runner|you)/|/home/(alice|bob|user|runner|you)/|100\.64\.0\.)' || true
+)"
+if [ -n "$PII_HITS" ]; then
+  echo "ERROR [pre-commit]: Possible PII (personal path or Tailscale IP) found in staged additions:" >&2
+  printf '%s\n' "$PII_HITS" | head -n 10 >&2
+  exit 1
+fi
+
+DBG_HITS="$(
+  git diff --cached -U0 -- 'src/*.rs' 'src/**/*.rs' ':!*tests.rs' \
+    | grep -E '^\+[^+]*\bdbg!\s*\(' || true
+)"
+if [ -n "$DBG_HITS" ]; then
+  echo "ERROR [pre-commit]: Stray dbg!() macro found in staged Rust production code:" >&2
+  printf '%s\n' "$DBG_HITS" | head -n 5 >&2
+  exit 1
+fi
+
+# 3. Cyclomatic complexity ratchet gate on staged production source files
+if command -v python3 >/dev/null 2>&1; then
+  python3 scripts/check_complexity.py --staged
+fi
+
+# 4. Verify web-ui built HTML artifacts stay in sync when web-ui sources change
+if printf '%s\n' "$STAGED" | grep -qE '^web-ui/src/'; then
+  if ! printf '%s\n' "$STAGED" | grep -qE '^src/web/admin\.html$'; then
+    echo "ERROR [pre-commit]: web-ui/src/ changed without staging rebuilt src/web/admin.html." >&2
+    echo "  Run: npm --prefix web-ui run build && git add src/web/admin.html src/web/admin.html.gz" >&2
+    exit 1
+  fi
+fi
+if printf '%s\n' "$STAGED" | grep -qE '^web-ui/viewer/'; then
+  if ! printf '%s\n' "$STAGED" | grep -qE '^src/web/viewer\.html$'; then
+    echo "ERROR [pre-commit]: web-ui/viewer/ changed without staging rebuilt src/web/viewer.html." >&2
+    echo "  Run: npm --prefix web-ui run build && git add src/web/viewer.html src/web/viewer.html.gz" >&2
+    exit 1
+  fi
+fi
+
+# 5. Fast path-triggered static guardrails & TypeScript check
+if printf '%s\n' "$STAGED" | grep -qE '^(web-ui/|src/web/|macos/)'; then
+  if command -v node >/dev/null 2>&1; then
+    node tests/web_frontend_test.mjs
+  fi
+fi
+
+if printf '%s\n' "$STAGED" | grep -qE '^web-ui/(src|viewer)/'; then
+  if command -v npm >/dev/null 2>&1 && [ -d web-ui/node_modules ]; then
+    npm --prefix web-ui run typecheck
+  fi
+fi
+
+if printf '%s\n' "$STAGED" | grep -qE '^docs/'; then
+  if command -v node >/dev/null 2>&1; then
+    node tests/docs_pages_test.mjs
+  fi
+fi

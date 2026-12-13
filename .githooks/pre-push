@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.cargo/bin:$HOME/.local/share/mise/shims:$PATH"
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+echo "[pre-push] Running cyclomatic complexity ratchet gate..."
+if command -v python3 >/dev/null 2>&1; then
+  python3 scripts/check_complexity.py --all
+fi
+
+echo "[pre-push] Running cargo clippy..."
+cargo clippy --locked --all-targets -- -D warnings
+
+echo "[pre-push] Running Rust unit tests..."
+cargo test --locked --lib
+
+if command -v npm >/dev/null 2>&1 && [ -d web-ui/node_modules ]; then
+  echo "[pre-push] Running Web UI typecheck & unit tests..."
+  npm --prefix web-ui run typecheck
+  npm --prefix web-ui run test:unit
+fi
+
+if command -v node >/dev/null 2>&1; then
+  echo "[pre-push] Running frontend & docs static guardrails..."
+  node tests/web_frontend_test.mjs
+  node tests/docs_pages_test.mjs
+fi
+
+# Run protocol_e2e when upstream diff touches core streaming/web/session/transport code
+UPSTREAM="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
+CHANGED_PUSH=""
+if [ -n "$UPSTREAM" ]; then
+  CHANGED_PUSH="$(git diff --name-only "$UPSTREAM"...HEAD || true)"
+fi
+if [ -z "$UPSTREAM" ] || printf '%s\n' "$CHANGED_PUSH" | grep -qE '^(src/web/|src/session/|src/transport/|src/protocol/|src/user_config\.rs|tests/protocol_e2e\.rs)'; then
+  echo "[pre-push] Running protocol_e2e integration suite..."
+  cargo test --locked --test protocol_e2e
+fi
+
+echo "[pre-push] All checks passed!"

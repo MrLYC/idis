@@ -1,0 +1,4 @@
+# Clippy thresholds for idis (applies alongside `scripts/check_complexity.py`).
+cognitive-complexity-threshold = 25
+too-many-arguments-threshold = 8
+type-complexity-threshold = 250

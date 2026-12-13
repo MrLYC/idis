@@ -122,9 +122,9 @@ async function main() {
     assert.ok(viewerPort && viewerPort !== adminPort, `viewer must listen on separate dynamic port (admin=${adminPort}, viewer=${viewerPort})`);
 
     // Save preset & apply & delete against real Rust backend
-    await switchTab(page, 'display');
+    await switchTab(page, 'screens');
     await page.locator('#presetNameInput').fill('全栈测试预设');
-    await page.locator('#panel-display button:has-text("另存当前配置为预设")').click();
+    await page.locator('#panel-screens button:has-text("另存当前配置为预设")').click();
     await page.waitForSelector('#presetsGrid .stat:has-text("全栈测试预设")', { timeout: 5000 });
     const presetCard = page.locator('#presetsGrid .stat', { hasText: '全栈测试预设' });
     await presetCard.locator('button:has-text("删除")').click();

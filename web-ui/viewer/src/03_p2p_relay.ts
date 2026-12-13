@@ -328,66 +328,75 @@ function prepareP2pChildForParent(parentId) {
   };
 }
 
+async function p2pFlushPendingCandidates(pc, pendingList, isStillCurrent) {
+  if (!Array.isArray(pendingList) || !pendingList.length) return;
+  const queued = pendingList.splice(0);
+  for (const cand of queued) {
+    if (!isStillCurrent()) return;
+    await pc.addIceCandidate(new RTCIceCandidate(cand));
+  }
+}
+
+async function handleP2pParentSignal(fromId, signal) {
+  const pc = p2pParentPc;
+  try {
+    if (signal.sdp) {
+      await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+      if (p2pParentPc !== pc) return;
+      await p2pFlushPendingCandidates(pc, pc._pendingCandidates, () => p2pParentPc === pc);
+      if (p2pParentPc !== pc) return;
+      if (signal.sdp.type === 'offer') {
+        const answer = await pc.createAnswer();
+        if (p2pParentPc !== pc) return;
+        await pc.setLocalDescription(answer);
+        if (p2pParentPc !== pc) return;
+        sendWsJson({ type: 'p2p_signal', to: fromId, signal: { sdp: pc.localDescription } });
+      }
+    } else if (signal.candidate) {
+      if (!pc.remoteDescription) {
+        if (!Array.isArray(pc._pendingCandidates)) pc._pendingCandidates = [];
+        pc._pendingCandidates.push(signal.candidate);
+      } else {
+        await pc.addIceCandidate(new RTCIceCandidate(signal.candidate));
+      }
+    }
+  } catch (_) {
+    if (p2pParentPc === pc) closeP2pParent('signal_error');
+  }
+}
+
+async function handleP2pChildSignal(fromId, child, signal) {
+  const childPc = child.pc;
+  try {
+    if (signal.sdp) {
+      await childPc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+      if (p2pChildren.get(fromId)?.pc !== childPc) return;
+      await p2pFlushPendingCandidates(
+        childPc,
+        child.pendingCandidates,
+        () => p2pChildren.get(fromId)?.pc === childPc
+      );
+    } else if (signal.candidate) {
+      if (!childPc.remoteDescription) {
+        child.pendingCandidates.push(signal.candidate);
+      } else {
+        await childPc.addIceCandidate(new RTCIceCandidate(signal.candidate));
+      }
+    }
+  } catch (_) {
+    if (p2pChildren.get(fromId)?.pc === childPc) closeP2pChild(fromId);
+  }
+}
+
 async function handleP2pSignal(fromId, signal) {
   if (!signal) return;
   if (fromId === p2pParentId && p2pParentPc) {
-    const pc = p2pParentPc;
-    try {
-      if (signal.sdp) {
-        await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
-        if (p2pParentPc !== pc) return;
-        if (Array.isArray(pc._pendingCandidates) && pc._pendingCandidates.length) {
-          const queued = pc._pendingCandidates.splice(0);
-          for (const cand of queued) {
-            if (p2pParentPc !== pc) return;
-            await pc.addIceCandidate(new RTCIceCandidate(cand));
-          }
-        }
-        if (p2pParentPc !== pc) return;
-        if (signal.sdp.type === 'offer') {
-          const answer = await pc.createAnswer();
-          if (p2pParentPc !== pc) return;
-          await pc.setLocalDescription(answer);
-          if (p2pParentPc !== pc) return;
-          sendWsJson({ type: 'p2p_signal', to: fromId, signal: { sdp: pc.localDescription } });
-        }
-      } else if (signal.candidate) {
-        if (!pc.remoteDescription) {
-          if (!Array.isArray(pc._pendingCandidates)) pc._pendingCandidates = [];
-          pc._pendingCandidates.push(signal.candidate);
-        } else {
-          await pc.addIceCandidate(new RTCIceCandidate(signal.candidate));
-        }
-      }
-    } catch (_) {
-      if (p2pParentPc === pc) closeP2pParent('signal_error');
-    }
+    await handleP2pParentSignal(fromId, signal);
     return;
   }
   const child = p2pChildren.get(fromId);
   if (child && child.pc) {
-    const childPc = child.pc;
-    try {
-      if (signal.sdp) {
-        await childPc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
-        if (p2pChildren.get(fromId)?.pc !== childPc) return;
-        if (Array.isArray(child.pendingCandidates) && child.pendingCandidates.length) {
-          const queued = child.pendingCandidates.splice(0);
-          for (const cand of queued) {
-            if (p2pChildren.get(fromId)?.pc !== childPc) return;
-            await childPc.addIceCandidate(new RTCIceCandidate(cand));
-          }
-        }
-      } else if (signal.candidate) {
-        if (!childPc.remoteDescription) {
-          child.pendingCandidates.push(signal.candidate);
-        } else {
-          await childPc.addIceCandidate(new RTCIceCandidate(signal.candidate));
-        }
-      }
-    } catch (_) {
-      if (p2pChildren.get(fromId)?.pc === childPc) closeP2pChild(fromId);
-    }
+    await handleP2pChildSignal(fromId, child, signal);
   }
 }
 

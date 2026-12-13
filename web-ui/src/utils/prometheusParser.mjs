@@ -31,6 +31,46 @@ function unescapeLabelValue(raw) {
 }
 
 /**
+ * Advance past spaces/tabs (and optionally commas).
+ * @param {string} str
+ * @param {number} startIdx
+ * @param {boolean} includeComma
+ * @returns {number}
+ */
+function skipLabelDelimiters(str, startIdx, includeComma) {
+  let i = startIdx;
+  const n = str.length;
+  while (i < n) {
+    const ch = str[i];
+    if (ch !== ' ' && ch !== '\t' && (!includeComma || ch !== ',')) break;
+    i++;
+  }
+  return i;
+}
+
+/**
+ * Read a double-quoted Prometheus label value starting right after the opening `"`.
+ * @param {string} body
+ * @param {number} startIdx
+ * @returns {{ raw: string, nextIdx: number }}
+ */
+function readQuotedLabelValue(body, startIdx) {
+  const n = body.length;
+  let i = startIdx;
+  while (i < n) {
+    if (body[i] === '\\' && i + 1 < n) {
+      i += 2;
+      continue;
+    }
+    if (body[i] === '"') break;
+    i++;
+  }
+  const raw = body.slice(startIdx, i);
+  if (i < n && body[i] === '"') i++;
+  return { raw, nextIdx: i };
+}
+
+/**
  * Parse `{k="v",k2="v2"}` label body into a plain object.
  * @param {string} body
  * @returns {Record<string, string>}
@@ -41,29 +81,18 @@ function parseLabels(body) {
   let i = 0;
   const n = body.length;
   while (i < n) {
-    while (i < n && (body[i] === ' ' || body[i] === '\t' || body[i] === ',')) i++;
+    i = skipLabelDelimiters(body, i, true);
     if (i >= n) break;
     const keyStart = i;
     while (i < n && body[i] !== '=' && body[i] !== ',' && body[i] !== ' ') i++;
     const key = body.slice(keyStart, i).trim();
-    while (i < n && (body[i] === ' ' || body[i] === '\t')) i++;
+    i = skipLabelDelimiters(body, i, false);
     if (i >= n || body[i] !== '=') break;
-    i++; // '='
-    while (i < n && (body[i] === ' ' || body[i] === '\t')) i++;
+    i = skipLabelDelimiters(body, i + 1, false);
     if (i >= n || body[i] !== '"') break;
-    i++; // opening '"'
-    const valStart = i;
-    while (i < n) {
-      if (body[i] === '\\' && i + 1 < n) {
-        i += 2;
-        continue;
-      }
-      if (body[i] === '"') break;
-      i++;
-    }
-    const valRaw = body.slice(valStart, i);
-    if (i < n && body[i] === '"') i++;
-    if (key) labels[key] = unescapeLabelValue(valRaw);
+    const { raw, nextIdx } = readQuotedLabelValue(body, i + 1);
+    i = nextIdx;
+    if (key) labels[key] = unescapeLabelValue(raw);
   }
   return labels;
 }
@@ -82,6 +111,110 @@ function parsePromNumber(token) {
 }
 
 /**
+ * Ensure a metric family entry exists in `families`.
+ * @param {Record<string, { name: string, help: string, type: string, samples: Array<{ name: string, labels: Record<string, string>, value: number }> }>} families
+ * @param {string} name
+ */
+function ensureMetricFamily(families, name) {
+  if (!families[name]) {
+    families[name] = { name, help: '', type: 'untyped', samples: [] };
+  }
+  return families[name];
+}
+
+/**
+ * Apply `# HELP` or `# TYPE` metadata lines to `families`.
+ * @param {Record<string, { name: string, help: string, type: string, samples: Array<{ name: string, labels: Record<string, string>, value: number }> }>} families
+ * @param {string} line
+ */
+function parseCommentLine(families, line) {
+  const mHelp = line.match(/^#\s+HELP\s+([A-Za-z_:][A-Za-z0-9_:]*)\s+(.*)$/);
+  if (mHelp) {
+    ensureMetricFamily(families, mHelp[1]).help = mHelp[2].trim();
+    return;
+  }
+  const mType = line.match(/^#\s+TYPE\s+([A-Za-z_:][A-Za-z0-9_:]*)\s+([a-zA-Z]+)$/);
+  if (mType) {
+    ensureMetricFamily(families, mType[1]).type = mType[2].toLowerCase();
+  }
+}
+
+/**
+ * Scan `{...}` label block starting at `openBraceIdx`, respecting quoted escapes.
+ * @param {string} line
+ * @param {number} openBraceIdx
+ * @returns {{ labels: Record<string, string>, nextIdx: number }}
+ */
+function scanLabelBlock(line, openBraceIdx) {
+  let idx = openBraceIdx + 1; // skip '{'
+  const lblStart = idx;
+  let inQuote = false;
+  while (idx < line.length) {
+    const ch = line[idx];
+    if (inQuote) {
+      if (ch === '\\' && idx + 1 < line.length) {
+        idx += 2;
+        continue;
+      }
+      if (ch === '"') inQuote = false;
+    } else if (ch === '"') {
+      inQuote = true;
+    } else if (ch === '}') {
+      break;
+    }
+    idx++;
+  }
+  const labels = parseLabels(line.slice(lblStart, idx));
+  if (idx < line.length && line[idx] === '}') idx++;
+  return { labels, nextIdx: idx };
+}
+
+/**
+ * Parse a non-comment Prometheus sample line (`metric_name[{labels}] value [timestamp]`).
+ * @param {string} line
+ * @returns {{ name: string, labels: Record<string, string>, value: number } | null}
+ */
+function parseSampleLine(line) {
+  let idx = 0;
+  while (idx < line.length && line[idx] !== '{' && line[idx] !== ' ' && line[idx] !== '\t') idx++;
+  const name = line.slice(0, idx);
+  if (!name) return null;
+
+  /** @type {Record<string, string>} */
+  let labels = {};
+  if (idx < line.length && line[idx] === '{') {
+    const parsedBlock = scanLabelBlock(line, idx);
+    labels = parsedBlock.labels;
+    idx = parsedBlock.nextIdx;
+  }
+
+  const rest = line.slice(idx).trim();
+  if (!rest) return null;
+  const valueToken = rest.split(/\s+/)[0];
+  const value = parsePromNumber(valueToken);
+  if (Number.isNaN(value)) return null;
+  return { name, labels, value };
+}
+
+/**
+ * Associate histogram `_bucket`/`_sum`/`_count` samples with their base family when known.
+ * @param {Record<string, { name: string, help: string, type: string, samples: Array<{ name: string, labels: Record<string, string>, value: number }> }>} families
+ * @param {string} sampleName
+ * @returns {string}
+ */
+function resolveSampleFamilyName(families, sampleName) {
+  if (families[sampleName]) return sampleName;
+  for (const suffix of ['_bucket', '_sum', '_count']) {
+    if (!sampleName.endsWith(suffix)) continue;
+    const base = sampleName.slice(0, -suffix.length);
+    if (families[base] && families[base].type === 'histogram') {
+      return base;
+    }
+  }
+  return sampleName;
+}
+
+/**
  * Parse raw Prometheus 0.0.4 text exposition into structured metric families.
  * @param {string} text
  */
@@ -91,81 +224,18 @@ export function parsePrometheusText(text) {
   /** @type {Array<{ name: string, labels: Record<string, string>, value: number }>} */
   const allSamples = [];
 
-  const ensureFamily = (name) => {
-    if (!families[name]) {
-      families[name] = { name, help: '', type: 'untyped', samples: [] };
-    }
-    return families[name];
-  };
-
   const lines = String(text || '').split(/\r?\n/);
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (!line) continue;
     if (line.startsWith('#')) {
-      const mHelp = line.match(/^#\s+HELP\s+([A-Za-z_:][A-Za-z0-9_:]*)\s+(.*)$/);
-      if (mHelp) {
-        ensureFamily(mHelp[1]).help = mHelp[2].trim();
-        continue;
-      }
-      const mType = line.match(/^#\s+TYPE\s+([A-Za-z_:][A-Za-z0-9_:]*)\s+([a-zA-Z]+)$/);
-      if (mType) {
-        ensureFamily(mType[1]).type = mType[2].toLowerCase();
-      }
+      parseCommentLine(families, line);
       continue;
     }
-
-    // Sample line: metric_name[{labels}] value [timestamp]
-    let idx = 0;
-    while (idx < line.length && line[idx] !== '{' && line[idx] !== ' ' && line[idx] !== '\t') idx++;
-    const sampleName = line.slice(0, idx);
-    if (!sampleName) continue;
-
-    /** @type {Record<string, string>} */
-    let labels = {};
-    if (idx < line.length && line[idx] === '{') {
-      idx++; // skip '{'
-      const lblStart = idx;
-      let inQuote = false;
-      while (idx < line.length) {
-        const ch = line[idx];
-        if (inQuote) {
-          if (ch === '\\' && idx + 1 < line.length) {
-            idx += 2;
-            continue;
-          }
-          if (ch === '"') inQuote = false;
-        } else {
-          if (ch === '"') inQuote = true;
-          else if (ch === '}') break;
-        }
-        idx++;
-      }
-      labels = parseLabels(line.slice(lblStart, idx));
-      if (idx < line.length && line[idx] === '}') idx++;
-    }
-
-    const rest = line.slice(idx).trim();
-    if (!rest) continue;
-    const valueToken = rest.split(/\s+/)[0];
-    const value = parsePromNumber(valueToken);
-    if (Number.isNaN(value)) continue;
-
-    // Associate histogram `_bucket`/`_sum`/`_count` samples with their base family when known.
-    let familyName = sampleName;
-    if (!families[sampleName]) {
-      for (const suffix of ['_bucket', '_sum', '_count']) {
-        if (sampleName.endsWith(suffix)) {
-          const base = sampleName.slice(0, -suffix.length);
-          if (families[base] && families[base].type === 'histogram') {
-            familyName = base;
-            break;
-          }
-        }
-      }
-    }
-    const sample = { name: sampleName, labels, value };
-    ensureFamily(familyName).samples.push(sample);
+    const sample = parseSampleLine(line);
+    if (!sample) continue;
+    const familyName = resolveSampleFamilyName(families, sample.name);
+    ensureMetricFamily(families, familyName).samples.push(sample);
     allSamples.push(sample);
   }
 

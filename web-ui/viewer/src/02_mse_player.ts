@@ -146,6 +146,78 @@ function softResetViewerSourceBuffer(codec, preserveQueue = false) {
   }
 }
 
+function attachResetMediaSourceVideoHandlers(video, myMs) {
+  video.onplaying = () => {
+    if (mediaSource !== myMs) return;
+    mseErrorCount = 0;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      setStreamStatus('实时画面中', 'ok');
+    }
+  };
+  video.onerror = () => {
+    if (mediaSource !== myMs) return;
+    const errCode = video.error ? video.error.code : null;
+    const errPayload = {
+      code: errCode,
+      message: video.error ? video.error.message : null,
+      codec: currentCodec,
+      dims: currentDims,
+    };
+    debugTrace('video_error', errPayload);
+    // Ignore MEDIA_ERR_ABORTED (code === 1) and hidden-tab/unload GPU decoder teardown.
+    if (errCode !== 1 && !viewerPageUnloading && !isViewerHidden()) {
+      reportViewerFault('mse_error', errPayload);
+    }
+    tryRecoverMediaSource('解码异常');
+  };
+}
+
+function onViewerSourceBufferUpdateEnd(mySb, video) {
+  if (sourceBuffer !== mySb) return;
+  if (deferredSoftResetCodec) {
+    const nextCodec = deferredSoftResetCodec;
+    deferredSoftResetCodec = null;
+    if (!softResetViewerSourceBuffer(nextCodec, true)) {
+      resetMediaSource(nextCodec, lastInitPayload);
+      requestStreamIdr();
+      return;
+    }
+    pumpQueue();
+    return;
+  }
+  if (lastAppendedKind === 2 && video && video.buffered.length > 0) {
+    lastIdrBufferedTime = video.buffered.end(video.buffered.length - 1);
+  }
+  lastAppendedKind = 0;
+  trimAndChaseLive(video);
+  pumpQueue();
+}
+
+function onResetMediaSourceOpen(myMs, video, mime, codec) {
+  if (mediaSource !== myMs || sourceBuffer || (myMs.sourceBuffers && myMs.sourceBuffers.length > 0)) return;
+  debugTrace('mse_sourceopen', { codec, dims: currentDims });
+  try {
+    const mySb = myMs.addSourceBuffer(mime);
+    sourceBuffer = mySb;
+    mySb.mode = 'segments';
+    mySb.addEventListener('error', () => {
+      if (sourceBuffer !== mySb) return;
+      debugTrace('mse_sb_error', { codec: currentCodec, dims: currentDims });
+      reportViewerFault('sourcebuffer_error', { codec: currentCodec, dims: currentDims });
+      tryRecoverMediaSource('缓冲异常');
+    });
+    mySb.addEventListener('updateend', () => onViewerSourceBufferUpdateEnd(mySb, video));
+    if (pendingInit) {
+      sbQueue.unshift({ kind: 1, payload: pendingInit });
+      pendingInit = null;
+    }
+    pumpQueue();
+  } catch (e) {
+    setStreamStatus('MSE 初始化失败: ' + e.message, 'err');
+    reportViewerFault('mse_error', { stage: 'sourceopen', msg: String(e && e.message || e).slice(0, 100) });
+  }
+}
+
 function resetMediaSource(codec, initToReplay = null) {
   const video = document.getElementById('screenVideo') as HTMLVideoElement | null;
   // Never swap `video.src` while Video PiP is active (macOS Chromium VideoOverlayWindowMac crash guard).
@@ -190,72 +262,8 @@ function resetMediaSource(codec, initToReplay = null) {
   const objUrl = URL.createObjectURL(myMs);
   video._msUrl = objUrl;
   video.src = objUrl;
-  video.onplaying = () => {
-    if (mediaSource !== myMs) return;
-    mseErrorCount = 0;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      setStreamStatus('实时画面中', 'ok');
-    }
-  };
-  video.onerror = () => {
-    if (mediaSource !== myMs) return;
-    const errCode = video.error ? video.error.code : null;
-    const errPayload = {
-      code: errCode,
-      message: video.error ? video.error.message : null,
-      codec: currentCodec,
-      dims: currentDims,
-    };
-    debugTrace('video_error', errPayload);
-    // Ignore MEDIA_ERR_ABORTED (code === 1) and hidden-tab/unload GPU decoder teardown.
-    if (errCode !== 1 && !viewerPageUnloading && !isViewerHidden()) {
-      reportViewerFault('mse_error', errPayload);
-    }
-    tryRecoverMediaSource('解码异常');
-  };
-  myMs.addEventListener('sourceopen', () => {
-    if (mediaSource !== myMs || sourceBuffer || (myMs.sourceBuffers && myMs.sourceBuffers.length > 0)) return;
-    debugTrace('mse_sourceopen', { codec, dims: currentDims });
-    try {
-      const mySb = myMs.addSourceBuffer(mime);
-      sourceBuffer = mySb;
-      mySb.mode = 'segments';
-      mySb.addEventListener('error', () => {
-        if (sourceBuffer !== mySb) return;
-        debugTrace('mse_sb_error', { codec: currentCodec, dims: currentDims });
-        reportViewerFault('sourcebuffer_error', { codec: currentCodec, dims: currentDims });
-        tryRecoverMediaSource('缓冲异常');
-      });
-      mySb.addEventListener('updateend', () => {
-        if (sourceBuffer !== mySb) return;
-        if (deferredSoftResetCodec) {
-          const nextCodec = deferredSoftResetCodec;
-          deferredSoftResetCodec = null;
-          if (!softResetViewerSourceBuffer(nextCodec, true)) {
-            resetMediaSource(nextCodec, lastInitPayload);
-            requestStreamIdr();
-            return;
-          }
-          pumpQueue();
-          return;
-        }
-        if (lastAppendedKind === 2 && video && video.buffered.length > 0) {
-          lastIdrBufferedTime = video.buffered.end(video.buffered.length - 1);
-        }
-        lastAppendedKind = 0;
-        trimAndChaseLive(video);
-        pumpQueue();
-      });
-      if (pendingInit) {
-        sbQueue.unshift({ kind: 1, payload: pendingInit });
-        pendingInit = null;
-      }
-      pumpQueue();
-    } catch (e) {
-      setStreamStatus('MSE 初始化失败: ' + e.message, 'err');
-      reportViewerFault('mse_error', { stage: 'sourceopen', msg: String(e && e.message || e).slice(0, 100) });
-    }
-  }, { once: true });
+  attachResetMediaSourceVideoHandlers(video, myMs);
+  myMs.addEventListener('sourceopen', () => onResetMediaSourceOpen(myMs, video, mime, codec), { once: true });
   video.play().catch(() => {});
 }
 
@@ -314,72 +322,83 @@ function pumpQueue() {
   }
 }
 
-function trimAndChaseLive(video) {
-  if (!sourceBuffer || sourceBuffer.updating) return;
-  if (video.buffered.length > 0) {
-    const start = video.buffered.start(0);
-    const lastIdx = video.buffered.length - 1;
-    const lastRangeStart = video.buffered.start(lastIdx);
-    const end = video.buffered.end(lastIdx);
-    const lag = end - video.currentTime;
-    const forceSeek = pendingSeekAfterReset;
-    if (forceSeek) pendingSeekAfterReset = false;
-    // 4-stage smooth live catch-up: use gentle playbackRate ramps up to 1.0s so mobile/Android
-    // MediaCodec never stutters on hard seeks mid-GOP; hard-seek immediately across multi-range
-    // gaps (currentTime < lastRangeStart), static-screen clock runaway (> end + 0.12), >1.0s lag, or soft-reset.
-    // Note: `video.currentTime > end + 0.12` is completely normal on static macOS ScreenCaptureKit
-    // desktops (no frames sent while <video> clock advances) and is silently clamped below — never
-    // report it as `mse_stall`. Only report sustained multi-range gaps during active foreground playback.
-    if (
-      !forceSeek &&
-      !isViewerHidden() &&
-      !pipUserPaused &&
-      !p2pHostLocked &&
-      !video.paused &&
-      !video.seeking &&
-      video.readyState >= 2 &&
-      video.buffered.length > 1 &&
-      video.currentTime < lastRangeStart
-    ) {
-      reportViewerFault('mse_stall', {
-        ranges: video.buffered.length,
-        ct: Number(video.currentTime.toFixed(2)),
-        range_start: Number(lastRangeStart.toFixed(2)),
-        end: Number(end.toFixed(2)),
-      });
+function reportMultiRangeMseStallIfNeeded(video, forceSeek, lastRangeStart, end) {
+  // Note: `video.currentTime > end + 0.12` is completely normal on static macOS ScreenCaptureKit
+  // desktops (no frames sent while <video> clock advances) and is silently clamped below — never
+  // report it as `mse_stall`. Only report sustained multi-range gaps during active foreground playback.
+  if (
+    !forceSeek &&
+    !isViewerHidden() &&
+    !pipUserPaused &&
+    !p2pHostLocked &&
+    !video.paused &&
+    !video.seeking &&
+    video.readyState >= 2 &&
+    video.buffered.length > 1 &&
+    video.currentTime < lastRangeStart
+  ) {
+    reportViewerFault('mse_stall', {
+      ranges: video.buffered.length,
+      ct: Number(video.currentTime.toFixed(2)),
+      range_start: Number(lastRangeStart.toFixed(2)),
+      end: Number(end.toFixed(2)),
+    });
+  }
+}
+
+function updateLivePlaybackCatchup(video, forceSeek, lastRangeStart, end, lag) {
+  // 4-stage smooth live catch-up: use gentle playbackRate ramps up to 1.0s so mobile/Android
+  // MediaCodec never stutters on hard seeks mid-GOP; hard-seek immediately across multi-range
+  // gaps (currentTime < lastRangeStart), static-screen clock runaway (> end + 0.12), >1.0s lag, or soft-reset.
+  if (forceSeek || video.currentTime < lastRangeStart || video.currentTime > end + 0.12 || lag > 1.0) {
+    video.playbackRate = 1.0;
+    video.currentTime = Math.max(lastRangeStart, end - 0.05);
+    if (lag > 1.0) requestStreamIdr();
+  } else if (lag > 0.45) {
+    if (video.playbackRate !== 1.25) video.playbackRate = 1.25;
+  } else if (lag > 0.25) {
+    if (video.playbackRate !== 1.12) video.playbackRate = 1.12;
+  } else if (lag > 0.12) {
+    if (video.playbackRate !== 1.05) video.playbackRate = 1.05;
+  } else if (lag <= 0.10 && video.playbackRate !== 1.0) {
+    video.playbackRate = 1.0;
+  }
+}
+
+function evictStaleMediaBuffer(video, start, lastRangeStart, end) {
+  // Evict dead pre-gap ranges first; otherwise evict old history only up to the latest safely-buffered
+  // IDR boundary so 2s and 8s GOP IPPP streams never orphan active P-frames.
+  if (lastRangeStart > start + 0.5 && video.currentTime >= lastRangeStart) {
+    const gapEvictEnd = Math.min(lastRangeStart - 0.05, video.currentTime - 0.05);
+    if (gapEvictEnd > start + 0.1) {
+      try { sourceBuffer.remove(start, gapEvictEnd); } catch (_) {}
     }
-    if (forceSeek || video.currentTime < lastRangeStart || video.currentTime > end + 0.12 || lag > 1.0) {
-      video.playbackRate = 1.0;
-      video.currentTime = Math.max(lastRangeStart, end - 0.05);
-      if (lag > 1.0) requestStreamIdr();
-    } else if (lag > 0.45) {
-      if (video.playbackRate !== 1.25) video.playbackRate = 1.25;
-    } else if (lag > 0.25) {
-      if (video.playbackRate !== 1.12) video.playbackRate = 1.12;
-    } else if (lag > 0.12) {
-      if (video.playbackRate !== 1.05) video.playbackRate = 1.05;
-    } else if (lag <= 0.10 && video.playbackRate !== 1.0) {
-      video.playbackRate = 1.0;
-    }
-    if (video.paused && !isViewerHidden() && !pipUserPaused) {
-      video.play().catch(() => {});
-    }
-    // Evict dead pre-gap ranges first; otherwise evict old history only up to the latest safely-buffered
-    // IDR boundary so 2s and 8s GOP IPPP streams never orphan active P-frames.
-    if (lastRangeStart > start + 0.5 && video.currentTime >= lastRangeStart) {
-      const gapEvictEnd = Math.min(lastRangeStart - 0.05, video.currentTime - 0.05);
-      if (gapEvictEnd > start + 0.1) {
-        try { sourceBuffer.remove(start, gapEvictEnd); } catch (_) {}
-      }
-    } else if (end - start > 9.5 && video.currentTime - start > 3.0) {
-      const idrGuard = (lastIdrBufferedTime > start + 0.1 && lastIdrBufferedTime <= video.currentTime)
-        ? (lastIdrBufferedTime - 0.05)
-        : (video.currentTime - 1.2);
-      const removeEnd = Math.min(video.currentTime - 1.2, idrGuard);
-      if (removeEnd > start + 0.5) {
-        try { sourceBuffer.remove(start, removeEnd); } catch (_) {}
-      }
+  } else if (end - start > 9.5 && video.currentTime - start > 3.0) {
+    const idrGuard = (lastIdrBufferedTime > start + 0.1 && lastIdrBufferedTime <= video.currentTime)
+      ? (lastIdrBufferedTime - 0.05)
+      : (video.currentTime - 1.2);
+    const removeEnd = Math.min(video.currentTime - 1.2, idrGuard);
+    if (removeEnd > start + 0.5) {
+      try { sourceBuffer.remove(start, removeEnd); } catch (_) {}
     }
   }
+}
+
+function trimAndChaseLive(video) {
+  if (!sourceBuffer || sourceBuffer.updating) return;
+  if (video.buffered.length === 0) return;
+  const start = video.buffered.start(0);
+  const lastIdx = video.buffered.length - 1;
+  const lastRangeStart = video.buffered.start(lastIdx);
+  const end = video.buffered.end(lastIdx);
+  const lag = end - video.currentTime;
+  const forceSeek = pendingSeekAfterReset;
+  if (forceSeek) pendingSeekAfterReset = false;
+  reportMultiRangeMseStallIfNeeded(video, forceSeek, lastRangeStart, end);
+  updateLivePlaybackCatchup(video, forceSeek, lastRangeStart, end, lag);
+  if (video.paused && !isViewerHidden() && !pipUserPaused) {
+    video.play().catch(() => {});
+  }
+  evictStaleMediaBuffer(video, start, lastRangeStart, end);
 }
 

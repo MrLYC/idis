@@ -37,6 +37,70 @@ function updateVideoPipButtons(active) {
   }
 }
 
+async function exitStandardVideoPip() {
+  if (!document.pictureInPictureElement || typeof document.exitPictureInPicture !== 'function') {
+    return '';
+  }
+  let timedOut = false;
+  try {
+    await Promise.race([
+      document.exitPictureInPicture(),
+      new Promise<void>((resolve) => setTimeout(() => { timedOut = true; resolve(); }, 800)),
+    ]);
+    if (timedOut && document.pictureInPictureElement) {
+      return 'exitPictureInPicture_timeout';
+    }
+    return '';
+  } catch (err) {
+    return String(err && err.message || err || 'exit_error');
+  }
+}
+
+function exitWebkitVideoPip(video) {
+  if (video.webkitPresentationMode !== 'picture-in-picture' || typeof video.webkitSetPresentationMode !== 'function') {
+    return '';
+  }
+  try {
+    video.webkitSetPresentationMode('inline');
+    return '';
+  } catch (err) {
+    return String(err && err.message || err || 'webkit_exit_error');
+  }
+}
+
+async function exitActiveVideoPip(video) {
+  let exitErr = await exitStandardVideoPip();
+  const webkitErr = exitWebkitVideoPip(video);
+  if (!exitErr && webkitErr) exitErr = webkitErr;
+  if (exitErr || isVideoPipActive()) {
+    reportViewerFault('pip_close_failed', { reason: (exitErr || 'pip_still_active').slice(0, 100) });
+  }
+  updateVideoPipButtons(isVideoPipActive());
+  syncViewerVisibilityState();
+}
+
+async function enterVideoPip(video) {
+  if (video.readyState < 2 || !video.videoWidth) {
+    showToast('画面尚未就绪，请等待首帧显示后再打开画中画', 'warn');
+    return;
+  }
+  if (typeof video.requestPictureInPicture === 'function' && document.pictureInPictureEnabled !== false) {
+    if (video.paused && !pipUserPaused) video.play().catch(() => {});
+    await video.requestPictureInPicture();
+    updateVideoPipButtons(true);
+    syncViewerVisibilityState();
+    return;
+  }
+  if (typeof video.webkitSupportsPresentationMode === 'function' && video.webkitSupportsPresentationMode('picture-in-picture')) {
+    if (video.paused && !pipUserPaused) video.play().catch(() => {});
+    video.webkitSetPresentationMode('picture-in-picture');
+    updateVideoPipButtons(true);
+    syncViewerVisibilityState();
+    return;
+  }
+  showToast('当前浏览器暂不支持视频画中画，请等待画面加载完成或使用 Chrome / Edge / Safari', 'warn');
+}
+
 async function toggleVideoPip() {
   if (isDocPipFrame) {
     showToast('当前已在独立置顶预览窗中，无需再嵌套画中画', 'info');
@@ -48,54 +112,10 @@ async function toggleVideoPip() {
     // Check BOTH standard and WebKit PiP states BEFORE entering, so Safari never gets stuck
     // trying to re-enter PiP when `webkitPresentationMode === 'picture-in-picture'`.
     if (document.pictureInPictureElement || video.webkitPresentationMode === 'picture-in-picture') {
-      let exitErr = '';
-      if (document.pictureInPictureElement && typeof document.exitPictureInPicture === 'function') {
-        let timedOut = false;
-        try {
-          await Promise.race([
-            document.exitPictureInPicture(),
-            new Promise<void>((resolve) => setTimeout(() => { timedOut = true; resolve(); }, 800)),
-          ]);
-          if (timedOut && document.pictureInPictureElement) {
-            exitErr = 'exitPictureInPicture_timeout';
-          }
-        } catch (err) {
-          exitErr = String(err && err.message || err || 'exit_error');
-        }
-      }
-      if (video.webkitPresentationMode === 'picture-in-picture' && typeof video.webkitSetPresentationMode === 'function') {
-        try {
-          video.webkitSetPresentationMode('inline');
-        } catch (err) {
-          exitErr = exitErr || String(err && err.message || err || 'webkit_exit_error');
-        }
-      }
-      if (exitErr || isVideoPipActive()) {
-        reportViewerFault('pip_close_failed', { reason: (exitErr || 'pip_still_active').slice(0, 100) });
-      }
-      updateVideoPipButtons(isVideoPipActive());
-      syncViewerVisibilityState();
+      await exitActiveVideoPip(video);
       return;
     }
-    if (video.readyState < 2 || !video.videoWidth) {
-      showToast('画面尚未就绪，请等待首帧显示后再打开画中画', 'warn');
-      return;
-    }
-    if (typeof video.requestPictureInPicture === 'function' && document.pictureInPictureEnabled !== false) {
-      if (video.paused && !pipUserPaused) video.play().catch(() => {});
-      await video.requestPictureInPicture();
-      updateVideoPipButtons(true);
-      syncViewerVisibilityState();
-      return;
-    }
-    if (typeof video.webkitSupportsPresentationMode === 'function' && video.webkitSupportsPresentationMode('picture-in-picture')) {
-      if (video.paused && !pipUserPaused) video.play().catch(() => {});
-      video.webkitSetPresentationMode('picture-in-picture');
-      updateVideoPipButtons(true);
-      syncViewerVisibilityState();
-      return;
-    }
-    showToast('当前浏览器暂不支持视频画中画，请等待画面加载完成或使用 Chrome / Edge / Safari', 'warn');
+    await enterVideoPip(video);
   } catch (e) {
     reportViewerFault('pip_error', { msg: String(e && e.message || e).slice(0, 100) });
     showToast('打开画中画失败（请先等待画面出现后再试）', 'warn');

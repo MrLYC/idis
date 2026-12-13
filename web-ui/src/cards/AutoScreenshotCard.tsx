@@ -4,7 +4,7 @@ import { CollapsibleCard } from '../components/CollapsibleCard';
 import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
 import { useServerDraft } from '../hooks/useServerDraft';
-import type { AdminState } from '../types';
+import type { AdminState, AutoScreenshotStatus, ScreenOption } from '../types';
 import { formatScreenTargetLabel } from '../utils/screenOptions';
 
 interface AutoScreenshotCardProps {
@@ -13,7 +13,41 @@ interface AutoScreenshotCardProps {
   onRefresh: () => Promise<void>;
 }
 
-const INTERVAL_PRESETS = [
+interface PresetOption {
+  value: string;
+  label: string;
+  okStyle?: boolean;
+}
+
+interface AutoShotDraft {
+  screenId: string;
+  mode: 'interval' | 'on_change';
+  ivKey: string;
+  intervalSecs: string;
+  thrKey: string;
+  minChangePercent: string;
+  durKey: string;
+  durationSecs: string;
+  cntKey: string;
+  maxCount: string;
+  stopOnLock: boolean;
+  stopOnScreenGone: boolean;
+}
+
+const DEFAULT_AUTO_SHOT: AutoScreenshotStatus = {
+  running: false,
+  mode: 'on_change',
+  screen_id: 'main',
+  interval_secs: 5,
+  min_change_percent: 0,
+  last_change_percent: null,
+  duration_secs: 0,
+  max_count: 0,
+  stop_on_lock: true,
+  stop_on_screen_gone: true,
+};
+
+const INTERVAL_PRESETS: PresetOption[] = [
   { value: '2', label: '2 秒' },
   { value: '5', label: '5 秒' },
   { value: '10', label: '10 秒' },
@@ -22,7 +56,7 @@ const INTERVAL_PRESETS = [
   { value: 'custom', label: '自定义' },
 ];
 
-const THRESHOLD_PRESETS = [
+const THRESHOLD_PRESETS: PresetOption[] = [
   { value: '0', label: '0% · 任何变化' },
   { value: '1', label: '1% · 忽略光标/时钟', okStyle: true },
   { value: '3', label: '3% · 轻微变化' },
@@ -31,7 +65,7 @@ const THRESHOLD_PRESETS = [
   { value: 'custom', label: '自定义' },
 ];
 
-const DURATION_PRESETS = [
+const DURATION_PRESETS: PresetOption[] = [
   { value: '0', label: '不限时长' },
   { value: '600', label: '10 分钟' },
   { value: '1800', label: '30 分钟' },
@@ -39,7 +73,7 @@ const DURATION_PRESETS = [
   { value: 'custom', label: '自定义' },
 ];
 
-const COUNT_PRESETS = [
+const COUNT_PRESETS: PresetOption[] = [
   { value: '0', label: '不限张数' },
   { value: '100', label: '100 张' },
   { value: '500', label: '500 张' },
@@ -62,75 +96,65 @@ const STOP_REASON_ZH: Record<string, string> = {
   shutdown: '服务已停止',
 };
 
-export function AutoScreenshotCard({ state, syncGen = 0, onRefresh }: AutoScreenshotCardProps) {
-  const showToast = useToast();
-  const a = state.auto_screenshot || {
-    running: false,
-    mode: 'on_change' as const,
-    screen_id: 'main',
-    interval_secs: 5,
-    min_change_percent: 0,
-    last_change_percent: null,
-    duration_secs: 0,
-    max_count: 0,
-    stop_on_lock: true,
-    stop_on_screen_gone: true,
-  };
-  const screens = state.screens || [];
-  const screenOpts = [
+function presetKeyOf(presets: PresetOption[], v: number): string {
+  return presets.some((p) => p.value === String(v)) ? String(v) : 'custom';
+}
+
+function buildScreenOptions(screens: ScreenOption[]): { value: string; label: string }[] {
+  return [
     ...(screens.length === 0 ? [{ value: 'main', label: '电脑主屏幕' }] : []),
     ...screens.map((sc) => ({
       value: sc.id,
       label: formatScreenTargetLabel(sc),
     })),
   ];
+}
 
-  const ivKeyOf = (v: number) => (INTERVAL_PRESETS.some((p) => p.value === String(v)) ? String(v) : 'custom');
-  const thrKeyOf = (v: number) => (THRESHOLD_PRESETS.some((p) => p.value === String(v)) ? String(v) : 'custom');
-  const durKeyOf = (v: number) => (DURATION_PRESETS.some((p) => p.value === String(v)) ? String(v) : 'custom');
-  const cntKeyOf = (v: number) => (COUNT_PRESETS.some((p) => p.value === String(v)) ? String(v) : 'custom');
-
+function buildAutoShotServerDraft(a: AutoScreenshotStatus): AutoShotDraft {
   const serverThr = Math.max(0, Math.min(100, Math.round(Number(a.min_change_percent ?? 0) || 0)));
-  const serverDraft = {
+  const iv = a.interval_secs || 5;
+  const dur = a.duration_secs || 0;
+  const cnt = a.max_count || 0;
+  return {
     screenId: a.screen_id || 'main',
     mode: a.mode || 'on_change',
-    ivKey: ivKeyOf(a.interval_secs || 5),
-    intervalSecs: String(a.interval_secs || 5),
-    thrKey: thrKeyOf(serverThr),
+    ivKey: presetKeyOf(INTERVAL_PRESETS, iv),
+    intervalSecs: String(iv),
+    thrKey: presetKeyOf(THRESHOLD_PRESETS, serverThr),
     minChangePercent: String(serverThr),
-    durKey: durKeyOf(a.duration_secs || 0),
-    durationSecs: String(a.duration_secs || 0),
-    cntKey: cntKeyOf(a.max_count || 0),
-    maxCount: String(a.max_count || 0),
+    durKey: presetKeyOf(DURATION_PRESETS, dur),
+    durationSecs: String(dur),
+    cntKey: presetKeyOf(COUNT_PRESETS, cnt),
+    maxCount: String(cnt),
     stopOnLock: a.stop_on_lock !== false,
     stopOnScreenGone: a.stop_on_screen_gone !== false,
   };
+}
 
-  const { draft, patchDraft, markSaved } = useServerDraft(serverDraft, syncGen);
-  const [msg, setMsg] = useState<{ text: string; kind: '' | 'ok' | 'err' }>({ text: '', kind: '' });
+type AutoShotValidationResult =
+  | { ok: true; payload: Record<string, unknown> }
+  | { ok: false; error: string };
 
-  const startCapture = async () => {
-    const iv = Number(draft.intervalSecs);
-    const thr = Number(draft.minChangePercent);
-    const dur = Number(draft.durationSecs);
-    const cnt = Number(draft.maxCount);
-    if (!Number.isInteger(iv) || iv < 1 || iv > 3600) {
-      setMsg({ text: '截屏间隔需在 1 ~ 3600 秒之间', kind: 'err' });
-      return;
-    }
-    if (!Number.isInteger(thr) || thr < 0 || thr > 100) {
-      setMsg({ text: '最小变化阈值需在 0 ~ 100% 之间', kind: 'err' });
-      return;
-    }
-    if (!Number.isInteger(dur) || dur < 0 || dur > 86400) {
-      setMsg({ text: '最长运行时间需在 0 ~ 86400 秒之间', kind: 'err' });
-      return;
-    }
-    if (!Number.isInteger(cnt) || cnt < 0 || cnt > 10000) {
-      setMsg({ text: '最多保存张数需在 0 ~ 10000 之间', kind: 'err' });
-      return;
-    }
-    const r = await apiPost('/api/admin/auto-screenshot/start', {
+function validateAutoShotStart(draft: AutoShotDraft): AutoShotValidationResult {
+  const iv = Number(draft.intervalSecs);
+  const thr = Number(draft.minChangePercent);
+  const dur = Number(draft.durationSecs);
+  const cnt = Number(draft.maxCount);
+  if (!Number.isInteger(iv) || iv < 1 || iv > 3600) {
+    return { ok: false, error: '截屏间隔需在 1 ~ 3600 秒之间' };
+  }
+  if (!Number.isInteger(thr) || thr < 0 || thr > 100) {
+    return { ok: false, error: '最小变化阈值需在 0 ~ 100% 之间' };
+  }
+  if (!Number.isInteger(dur) || dur < 0 || dur > 86400) {
+    return { ok: false, error: '最长运行时间需在 0 ~ 86400 秒之间' };
+  }
+  if (!Number.isInteger(cnt) || cnt < 0 || cnt > 10000) {
+    return { ok: false, error: '最多保存张数需在 0 ~ 10000 之间' };
+  }
+  return {
+    ok: true,
+    payload: {
       screen_id: draft.screenId,
       mode: draft.mode,
       interval_secs: iv,
@@ -139,7 +163,205 @@ export function AutoScreenshotCard({ state, syncGen = 0, onRefresh }: AutoScreen
       max_count: cnt,
       stop_on_lock: draft.stopOnLock,
       stop_on_screen_gone: draft.stopOnScreenGone,
-    });
+    },
+  };
+}
+
+function formatRunningAutoShotPreview(a: AutoScreenshotStatus): string {
+  const saved = a.captured_count ?? a.saved_count ?? 0;
+  const skipped = a.skipped_unchanged ?? 0;
+  const thrPart = a.mode === 'on_change' && (a.min_change_percent ?? 0) > 0
+    ? ` · 阈值 ≥${a.min_change_percent}%`
+    : '';
+  const changePart = typeof a.last_change_percent === 'number'
+    ? `（最近变化 ${a.last_change_percent.toFixed(1)}%）`
+    : '';
+  const waitPart = a.waiting_for_change ? ' · 画面静止等待变化' : '';
+  const remPart = typeof a.remaining_secs === 'number' ? ` · 剩余 ${a.remaining_secs}s` : '';
+  const lastFile = a.last_saved_path || a.last_file;
+  const filePart = lastFile ? ` · 最近：${lastFile}` : '';
+  return `已保存 ${saved} 张 · 去重跳过 ${skipped} 次${thrPart}${changePart}${waitPart}${remPart}${filePart}`;
+}
+
+function formatIdleAutoShotPreview(
+  a: AutoScreenshotStatus,
+  settings: AdminState['settings'],
+  stopReasonText: string,
+): string {
+  const reasonPart = stopReasonText ? `${stopReasonText} · ` : '';
+  const dir = a.output_dir || settings.screenshot_dir || settings.default_screenshot_dir || '系统默认图片目录';
+  const lastFile = a.last_saved_path || a.last_file;
+  const filePart = lastFile ? ` · 上次保存：${lastFile}` : '';
+  return `${reasonPart}保存目录：${dir}${filePart}`;
+}
+
+function formatAutoShotPreview(
+  a: AutoScreenshotStatus,
+  settings: AdminState['settings'],
+  stopReasonText: string,
+): string {
+  if (a.last_error) return `最近异常：${a.last_error}`;
+  if (a.running) return formatRunningAutoShotPreview(a);
+  return formatIdleAutoShotPreview(a, settings, stopReasonText);
+}
+
+function PresetNumberRow({
+  rowId,
+  label,
+  chipsId,
+  options,
+  selectedKey,
+  customValue,
+  disabled,
+  inputId,
+  min,
+  max,
+  inputWidth,
+  unitText,
+  noteText,
+  onSelect,
+  onCustomInput,
+}: {
+  rowId?: string;
+  label: string;
+  chipsId: string;
+  options: PresetOption[];
+  selectedKey: string;
+  customValue: string;
+  disabled: boolean;
+  inputId?: string;
+  min: number;
+  max: number;
+  inputWidth: string;
+  unitText: string;
+  noteText?: string;
+  onSelect: (val: string) => void;
+  onCustomInput: (val: string) => void;
+}) {
+  return (
+    <div class="sku-row" id={rowId}>
+      <div class="sku-label">{label}</div>
+      <div class="sku-body">
+        <SkuChips
+          id={chipsId}
+          disabled={disabled}
+          options={options}
+          selected={selectedKey}
+          onSelect={(val) => onSelect(String(val))}
+        />
+        {selectedKey === 'custom' && (
+          <div class="sku-custom">
+            <input
+              id={inputId}
+              type="number"
+              min={min}
+              max={max}
+              disabled={disabled}
+              style={{ width: inputWidth }}
+              value={customValue}
+              onInput={(e) => onCustomInput((e.currentTarget as HTMLInputElement).value)}
+            />
+            <span style={{ fontSize: '12px', color: 'var(--muted)' }}>{unitText}</span>
+          </div>
+        )}
+        {noteText && (
+          <div style={{ fontSize: '12px', color: 'var(--muted)', marginTop: '4px' }}>
+            {noteText}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function AutoShotStopPolicyRows({
+  draft,
+  locked,
+  screenLockDetectionUnsupported,
+  onPatchDraft,
+}: {
+  draft: AutoShotDraft;
+  locked: boolean;
+  screenLockDetectionUnsupported: boolean;
+  onPatchDraft: (patch: Partial<AutoShotDraft>) => void;
+}) {
+  return (
+    <>
+      <div class="sku-row">
+        <div class="sku-label">主机锁屏时</div>
+        <div class="sku-body">
+          <SkuChips
+            id="autoShotStopLockChips"
+            disabled={locked}
+            options={[
+              { value: 'on', label: '自动停止', okStyle: true },
+              { value: 'off', label: '继续截屏' },
+            ]}
+            selected={draft.stopOnLock ? 'on' : 'off'}
+            onSelect={(val) => onPatchDraft({ stopOnLock: val === 'on' })}
+          />
+          {screenLockDetectionUnsupported && (
+            <div class="sku-note">当前系统不支持自动检测系统手动锁屏，仅通过 idis 锁屏时会触发。</div>
+          )}
+        </div>
+      </div>
+
+      <div class="sku-row">
+        <div class="sku-label">目标屏断开时</div>
+        <div class="sku-body">
+          <SkuChips
+            id="autoShotStopGoneChips"
+            disabled={locked}
+            options={[
+              { value: 'on', label: '自动停止', okStyle: true },
+              { value: 'off', label: '等待重连' },
+            ]}
+            selected={draft.stopOnScreenGone ? 'on' : 'off'}
+            onSelect={(val) => onPatchDraft({ stopOnScreenGone: val === 'on' })}
+          />
+        </div>
+      </div>
+    </>
+  );
+}
+
+function AutoShotHeaderActions({
+  a,
+  stopReasonText,
+}: {
+  a: AutoScreenshotStatus;
+  stopReasonText: string;
+}) {
+  const statusBadgeText = a.running
+    ? `运行中 · 已保存 ${a.captured_count ?? a.saved_count ?? 0} 张`
+    : (stopReasonText ? `已停止（${stopReasonText}）` : '未运行');
+  return (
+    <>
+      {a.running && a.waiting_for_change && (
+        <span class="badge info">静止等待变化</span>
+      )}
+      <span id="autoShotStatusBadge" class={`badge ${a.running ? 'ok' : 'info'}`}>
+        {statusBadgeText}
+      </span>
+    </>
+  );
+}
+
+export function AutoScreenshotCard({ state, syncGen = 0, onRefresh }: AutoScreenshotCardProps) {
+  const showToast = useToast();
+  const a = state.auto_screenshot || DEFAULT_AUTO_SHOT;
+  const screenOpts = buildScreenOptions(state.screens || []);
+  const serverDraft = buildAutoShotServerDraft(a);
+  const { draft, patchDraft, markSaved } = useServerDraft(serverDraft, syncGen);
+  const [msg, setMsg] = useState<{ text: string; kind: '' | 'ok' | 'err' }>({ text: '', kind: '' });
+
+  const startCapture = async () => {
+    const validated = validateAutoShotStart(draft);
+    if (!validated.ok) {
+      setMsg({ text: validated.error, kind: 'err' });
+      return;
+    }
+    const r = await apiPost('/api/admin/auto-screenshot/start', validated.payload);
     if (!r.ok) {
       const err = r.data?.error || '启动持续截屏失败';
       setMsg({ text: err, kind: 'err' });
@@ -167,23 +389,13 @@ export function AutoScreenshotCard({ state, syncGen = 0, onRefresh }: AutoScreen
 
   const stopReasonText = a.stop_reason ? (STOP_REASON_ZH[a.stop_reason] || a.stop_reason) : '';
   const locked = !!a.running;
+  const previewText = formatAutoShotPreview(a, state.settings, stopReasonText);
 
   return (
     <CollapsibleCard
       id="autoScreenshotCard"
       title="持续截屏"
-      actions={
-        <>
-          {a.running && a.waiting_for_change && (
-            <span class="badge info">静止等待变化</span>
-          )}
-          <span id="autoShotStatusBadge" class={`badge ${a.running ? 'ok' : 'info'}`}>
-            {a.running
-              ? `运行中 · 已保存 ${a.captured_count ?? a.saved_count ?? 0} 张`
-              : (stopReasonText ? `已停止（${stopReasonText}）` : '未运行')}
-          </span>
-        </>
-      }
+      actions={<AutoShotHeaderActions a={a} stopReasonText={stopReasonText} />}
     >
       {locked && (
         <div style={{ color: 'var(--warn)', fontSize: '12px', marginBottom: '10px' }}>
@@ -221,174 +433,87 @@ export function AutoScreenshotCard({ state, syncGen = 0, onRefresh }: AutoScreen
         </div>
 
         {draft.mode === 'on_change' && (
-          <div class="sku-row" id="autoShotThresholdRow">
-            <div class="sku-label">最小变化阈值</div>
-            <div class="sku-body">
-              <SkuChips
-                id="autoShotThresholdChips"
-                disabled={locked}
-                options={THRESHOLD_PRESETS}
-                selected={draft.thrKey}
-                onSelect={(val) => {
-                  if (val === 'custom') patchDraft({ thrKey: 'custom' });
-                  else patchDraft({ thrKey: String(val), minChangePercent: String(val) });
-                }}
-              />
-              {draft.thrKey === 'custom' && (
-                <div class="sku-custom">
-                  <input
-                    id="autoShotThresholdInput"
-                    type="number"
-                    min={0}
-                    max={100}
-                    disabled={locked}
-                    style={{ width: '84px' }}
-                    value={draft.minChangePercent}
-                    onInput={(e) => patchDraft({ minChangePercent: (e.currentTarget as HTMLInputElement).value })}
-                  />
-                  <span style={{ fontSize: '12px', color: 'var(--muted)' }}>%（0=任何像素变化都保存）</span>
-                </div>
-              )}
-              <div style={{ fontSize: '12px', color: 'var(--muted)', marginTop: '4px' }}>
-                对比上一张已保存图片，变化比例低于阈值时自动跳过，避免存下时钟/光标等重复截屏。
-              </div>
-            </div>
-          </div>
+          <PresetNumberRow
+            rowId="autoShotThresholdRow"
+            label="最小变化阈值"
+            chipsId="autoShotThresholdChips"
+            options={THRESHOLD_PRESETS}
+            selectedKey={draft.thrKey}
+            customValue={draft.minChangePercent}
+            disabled={locked}
+            inputId="autoShotThresholdInput"
+            min={0}
+            max={100}
+            inputWidth="84px"
+            unitText="%（0=任何像素变化都保存）"
+            noteText="对比上一张已保存图片，变化比例低于阈值时自动跳过，避免存下时钟/光标等重复截屏。"
+            onSelect={(val) =>
+              patchDraft(val === 'custom' ? { thrKey: 'custom' } : { thrKey: val, minChangePercent: val })
+            }
+            onCustomInput={(val) => patchDraft({ minChangePercent: val })}
+          />
         )}
 
-        <div class="sku-row">
-          <div class="sku-label">检测 / 截屏间隔</div>
-          <div class="sku-body">
-            <SkuChips
-              id="autoShotIntervalChips"
-              disabled={locked}
-              options={INTERVAL_PRESETS}
-              selected={draft.ivKey}
-              onSelect={(val) => {
-                if (val === 'custom') patchDraft({ ivKey: 'custom' });
-                else patchDraft({ ivKey: String(val), intervalSecs: String(val) });
-              }}
-            />
-            {draft.ivKey === 'custom' && (
-              <div class="sku-custom">
-                <input
-                  type="number"
-                  min={1}
-                  max={3600}
-                  disabled={locked}
-                  style={{ width: '84px' }}
-                  value={draft.intervalSecs}
-                  onInput={(e) => patchDraft({ intervalSecs: (e.currentTarget as HTMLInputElement).value })}
-                />
-                <span style={{ fontSize: '12px', color: 'var(--muted)' }}>秒</span>
-              </div>
-            )}
-          </div>
-        </div>
+        <PresetNumberRow
+          label="检测 / 截屏间隔"
+          chipsId="autoShotIntervalChips"
+          options={INTERVAL_PRESETS}
+          selectedKey={draft.ivKey}
+          customValue={draft.intervalSecs}
+          disabled={locked}
+          min={1}
+          max={3600}
+          inputWidth="84px"
+          unitText="秒"
+          onSelect={(val) =>
+            patchDraft(val === 'custom' ? { ivKey: 'custom' } : { ivKey: val, intervalSecs: val })
+          }
+          onCustomInput={(val) => patchDraft({ intervalSecs: val })}
+        />
 
-        <div class="sku-row">
-          <div class="sku-label">最长运行时间</div>
-          <div class="sku-body">
-            <SkuChips
-              id="autoShotDurationChips"
-              disabled={locked}
-              options={DURATION_PRESETS}
-              selected={draft.durKey}
-              onSelect={(val) => {
-                if (val === 'custom') patchDraft({ durKey: 'custom' });
-                else patchDraft({ durKey: String(val), durationSecs: String(val) });
-              }}
-            />
-            {draft.durKey === 'custom' && (
-              <div class="sku-custom">
-                <input
-                  type="number"
-                  min={0}
-                  max={86400}
-                  disabled={locked}
-                  style={{ width: '84px' }}
-                  value={draft.durationSecs}
-                  onInput={(e) => patchDraft({ durationSecs: (e.currentTarget as HTMLInputElement).value })}
-                />
-                <span style={{ fontSize: '12px', color: 'var(--muted)' }}>秒（0=不限）</span>
-              </div>
-            )}
-          </div>
-        </div>
+        <PresetNumberRow
+          label="最长运行时间"
+          chipsId="autoShotDurationChips"
+          options={DURATION_PRESETS}
+          selectedKey={draft.durKey}
+          customValue={draft.durationSecs}
+          disabled={locked}
+          min={0}
+          max={86400}
+          inputWidth="84px"
+          unitText="秒（0=不限）"
+          onSelect={(val) =>
+            patchDraft(val === 'custom' ? { durKey: 'custom' } : { durKey: val, durationSecs: val })
+          }
+          onCustomInput={(val) => patchDraft({ durationSecs: val })}
+        />
 
-        <div class="sku-row">
-          <div class="sku-label">最多保存张数</div>
-          <div class="sku-body">
-            <SkuChips
-              id="autoShotCountChips"
-              disabled={locked}
-              options={COUNT_PRESETS}
-              selected={draft.cntKey}
-              onSelect={(val) => {
-                if (val === 'custom') patchDraft({ cntKey: 'custom' });
-                else patchDraft({ cntKey: String(val), maxCount: String(val) });
-              }}
-            />
-            {draft.cntKey === 'custom' && (
-              <div class="sku-custom">
-                <input
-                  type="number"
-                  min={0}
-                  max={10000}
-                  disabled={locked}
-                  style={{ width: '90px' }}
-                  value={draft.maxCount}
-                  onInput={(e) => patchDraft({ maxCount: (e.currentTarget as HTMLInputElement).value })}
-                />
-                <span style={{ fontSize: '12px', color: 'var(--muted)' }}>张（0=不限，上限 10000）</span>
-              </div>
-            )}
-          </div>
-        </div>
+        <PresetNumberRow
+          label="最多保存张数"
+          chipsId="autoShotCountChips"
+          options={COUNT_PRESETS}
+          selectedKey={draft.cntKey}
+          customValue={draft.maxCount}
+          disabled={locked}
+          min={0}
+          max={10000}
+          inputWidth="90px"
+          unitText="张（0=不限，上限 10000）"
+          onSelect={(val) =>
+            patchDraft(val === 'custom' ? { cntKey: 'custom' } : { cntKey: val, maxCount: val })
+          }
+          onCustomInput={(val) => patchDraft({ maxCount: val })}
+        />
 
-        <div class="sku-row">
-          <div class="sku-label">主机锁屏时</div>
-          <div class="sku-body">
-            <SkuChips
-              id="autoShotStopLockChips"
-              disabled={locked}
-              options={[
-                { value: 'on', label: '自动停止', okStyle: true },
-                { value: 'off', label: '继续截屏' },
-              ]}
-              selected={draft.stopOnLock ? 'on' : 'off'}
-              onSelect={(val) => patchDraft({ stopOnLock: val === 'on' })}
-            />
-            {state.host.capabilities?.screen_lock_detection === false && (
-              <div class="sku-note">当前系统不支持自动检测系统手动锁屏，仅通过 idis 锁屏时会触发。</div>
-            )}
-          </div>
-        </div>
-
-        <div class="sku-row">
-          <div class="sku-label">目标屏断开时</div>
-          <div class="sku-body">
-            <SkuChips
-              id="autoShotStopGoneChips"
-              disabled={locked}
-              options={[
-                { value: 'on', label: '自动停止', okStyle: true },
-                { value: 'off', label: '等待重连' },
-              ]}
-              selected={draft.stopOnScreenGone ? 'on' : 'off'}
-              onSelect={(val) => patchDraft({ stopOnScreenGone: val === 'on' })}
-            />
-          </div>
-        </div>
+        <AutoShotStopPolicyRows
+          draft={draft}
+          locked={locked}
+          screenLockDetectionUnsupported={state.host.capabilities?.screen_lock_detection === false}
+          onPatchDraft={patchDraft}
+        />
 
         <div class="sku-actions">
-          <span class="sku-preview">
-            {a.last_error
-              ? `最近异常：${a.last_error}`
-              : a.running
-                ? `已保存 ${a.captured_count ?? a.saved_count ?? 0} 张 · 去重跳过 ${a.skipped_unchanged ?? 0} 次${a.mode === 'on_change' && (a.min_change_percent ?? 0) > 0 ? ` · 阈值 ≥${a.min_change_percent}%` : ''}${typeof a.last_change_percent === 'number' ? `（最近变化 ${a.last_change_percent.toFixed(1)}%）` : ''}${a.waiting_for_change ? ' · 画面静止等待变化' : ''}${typeof a.remaining_secs === 'number' ? ` · 剩余 ${a.remaining_secs}s` : ''}${(a.last_saved_path || a.last_file) ? ` · 最近：${a.last_saved_path || a.last_file}` : ''}`
-                : `${stopReasonText ? `${stopReasonText} · ` : ''}保存目录：${a.output_dir || state.settings.screenshot_dir || state.settings.default_screenshot_dir || '系统默认图片目录'}${(a.last_saved_path || a.last_file) ? ` · 上次保存：${a.last_saved_path || a.last_file}` : ''}`}
-          </span>
+          <span class="sku-preview">{previewText}</span>
           <span class="row">
             {a.running ? (
               <button type="button" class="danger" id="btnStopAutoShot" onClick={() => void stopCapture()}>

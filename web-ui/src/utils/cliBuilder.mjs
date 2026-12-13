@@ -1,151 +1,180 @@
-export function buildCliCommand(d, opts = {}) {
-  const includeToken = !!opts.includeToken;
-  const showAll = !!opts.showAll;
-  const multiline = !!opts.multiline;
-  const c = d.cli_config || {};
-  const s = d.settings || {};
-  const v = d.video || {};
-  const isWin = d.host && d.host.os === 'windows';
-  const bin = isWin ? 'idis.exe' : 'idis';
+function quoteCliArg(val, isWin) {
+  const str = String(val);
+  if (/^[a-zA-Z0-9_./:@=+-]+$/.test(str)) return str;
+  if (isWin) return `"${str.replace(/"/g, '\\"')}"`;
+  return `'${str.replace(/'/g, `'\\''`)}'`;
+}
 
-  const quote = (val) => {
-    const str = String(val);
-    if (/^[a-zA-Z0-9_./:@=+-]+$/.test(str)) return str;
-    if (isWin) return `"${str.replace(/"/g, '\\"')}"`;
-    return `'${str.replace(/'/g, `'\\''`)}'`;
-  };
-
-  const parts = [bin];
-  const pushFlag = (flag, val) => {
-    if (val === undefined) parts.push(flag);
-    else parts.push(`${flag} ${quote(val)}`);
-  };
-
-  if (c.mode && (showAll || c.mode !== 'extend')) pushFlag('--mode', c.mode);
-  if (c.wifi) pushFlag('--wifi');
-  if (c.no_usb) pushFlag('--no-usb');
-  if (c.wifi && c.no_bonjour) pushFlag('--no-bonjour');
-  if (c.wifi && c.bind_addr && (showAll || c.bind_addr !== '0.0.0.0')) pushFlag('--bind-addr', c.bind_addr);
-  if (c.wifi && c.telemetry_port) pushFlag('--telemetry-port', c.telemetry_port);
-  if (c.wifi && c.data_port) pushFlag('--data-port', c.data_port);
-  if (c.host_name) pushFlag('--host-name', c.host_name);
-  if (c.display_id) pushFlag('--display-id', c.display_id);
-
-  if (v.width > 0 && v.height > 0) {
-    pushFlag('--width', v.width);
-    pushFlag('--height', v.height);
+function pushIfNotDefault(ctx, flag, val, defaultVal) {
+  if (val !== undefined && (ctx.showAll || val !== defaultVal)) {
+    ctx.pushFlag(flag, val);
   }
-  if (v.fps && (showAll || v.fps !== 30)) pushFlag('--fps', v.fps);
-  if (v.bitrate_mbps && (showAll || v.bitrate_mbps !== 16)) pushFlag('--bitrate-mbps', v.bitrate_mbps);
-  if (v.hidpi >= 2 || (showAll && v.hidpi)) pushFlag('--hidpi', v.hidpi >= 2 ? 2 : 1);
-  if (v.integer_scale) pushFlag('--integer-scale');
-  if (v.max_pixel_edge > 0) pushFlag('--max-pixel-edge', v.max_pixel_edge);
+}
+
+function pushTruthyIfNotDefault(ctx, flag, val, defaultVal) {
+  if (val && (ctx.showAll || val !== defaultVal)) {
+    ctx.pushFlag(flag, val);
+  }
+}
+
+function pickSetting(sVal, cVal) {
+  return sVal !== undefined ? sVal : cVal;
+}
+
+function appendTransportAndDisplayFlags(ctx) {
+  const { c } = ctx;
+  pushTruthyIfNotDefault(ctx, '--mode', c.mode, 'extend');
+  if (c.wifi) ctx.pushFlag('--wifi');
+  if (c.no_usb) ctx.pushFlag('--no-usb');
+  if (c.wifi) {
+    if (c.no_bonjour) ctx.pushFlag('--no-bonjour');
+    pushTruthyIfNotDefault(ctx, '--bind-addr', c.bind_addr, '0.0.0.0');
+    if (c.telemetry_port) ctx.pushFlag('--telemetry-port', c.telemetry_port);
+    if (c.data_port) ctx.pushFlag('--data-port', c.data_port);
+  }
+  if (c.host_name) ctx.pushFlag('--host-name', c.host_name);
+  if (c.display_id) ctx.pushFlag('--display-id', c.display_id);
+}
+
+function appendVideoFlags(ctx) {
+  const { d, v } = ctx;
+  if (v.width > 0 && v.height > 0) {
+    ctx.pushFlag('--width', v.width);
+    ctx.pushFlag('--height', v.height);
+  }
+  pushTruthyIfNotDefault(ctx, '--fps', v.fps, 30);
+  pushTruthyIfNotDefault(ctx, '--bitrate-mbps', v.bitrate_mbps, 16);
+  if (v.hidpi >= 2 || (ctx.showAll && v.hidpi)) ctx.pushFlag('--hidpi', v.hidpi >= 2 ? 2 : 1);
+  if (v.integer_scale) ctx.pushFlag('--integer-scale');
+  if (v.max_pixel_edge > 0) ctx.pushFlag('--max-pixel-edge', v.max_pixel_edge);
   const supportsLiveAbr = !(d.host && d.host.capabilities && d.host.capabilities.live_abr_quality === false);
   if (supportsLiveAbr) {
     if (v.adaptive_quality === false) {
-      pushFlag('--no-adaptive-quality');
-    } else if (v.abr_sensitivity && (showAll || v.abr_sensitivity !== 'balanced')) {
-      pushFlag('--abr-sensitivity', v.abr_sensitivity);
+      ctx.pushFlag('--no-adaptive-quality');
+    } else {
+      pushTruthyIfNotDefault(ctx, '--abr-sensitivity', v.abr_sensitivity, 'balanced');
     }
-    if (v.half_fps_when_unfocused) pushFlag('--half-fps-unfocused');
+    if (v.half_fps_when_unfocused) ctx.pushFlag('--half-fps-unfocused');
   }
+}
 
-  if (s.allow_input) pushFlag('--allow-input');
-  if (s.client_cursor || c.client_cursor) pushFlag('--client-cursor');
+function appendInputAndSessionFlags(ctx) {
+  const { c, s } = ctx;
+  if (s.allow_input) ctx.pushFlag('--allow-input');
+  if (s.client_cursor || c.client_cursor) ctx.pushFlag('--client-cursor');
   if (s.sidecar_touch === false || c.sidecar_touch === false) {
-    pushFlag('--no-sidecar-touch');
-  } else if (showAll) {
-    pushFlag('--sidecar-touch');
+    ctx.pushFlag('--no-sidecar-touch');
+  } else if (ctx.showAll) {
+    ctx.pushFlag('--sidecar-touch');
   }
-  if (s.max_extended_screens !== undefined && (showAll || s.max_extended_screens !== 2)) {
-    pushFlag('--max-extended-screens', s.max_extended_screens);
-  }
-  if (s.max_web_viewers !== undefined && (showAll || s.max_web_viewers !== 0)) {
-    pushFlag('--max-web-viewers', s.max_web_viewers);
-  }
+  pushIfNotDefault(ctx, '--max-extended-screens', s.max_extended_screens, 2);
+  pushIfNotDefault(ctx, '--max-web-viewers', s.max_web_viewers, 0);
   if (s.auto_max_in_flight === false) {
-    pushFlag('--max-in-flight', s.max_in_flight);
-  } else if (showAll) {
-    pushFlag('--max-in-flight', 'auto');
+    ctx.pushFlag('--max-in-flight', s.max_in_flight);
+  } else if (ctx.showAll) {
+    ctx.pushFlag('--max-in-flight', 'auto');
   }
+}
+
+function appendLockAndTimeoutFlags(ctx) {
+  const { c, s } = ctx;
   if (s.lock_action_ipad && s.lock_action_web) {
     if (s.lock_action_ipad === s.lock_action_web) {
-      if (showAll || s.lock_action_ipad !== 'pause') {
-        pushFlag('--on-lock', s.lock_action_ipad);
+      if (ctx.showAll || s.lock_action_ipad !== 'pause') {
+        ctx.pushFlag('--on-lock', s.lock_action_ipad);
       }
     } else {
-      pushFlag('--on-lock-ipad', s.lock_action_ipad);
-      pushFlag('--on-lock-web', s.lock_action_web);
+      ctx.pushFlag('--on-lock-ipad', s.lock_action_ipad);
+      ctx.pushFlag('--on-lock-web', s.lock_action_web);
     }
   }
   const anyLockAction =
     (s.lock_action_ipad && s.lock_action_ipad !== 'keep') ||
     (s.lock_action_web && s.lock_action_web !== 'keep');
-  if (anyLockAction && s.lock_delay_secs !== undefined && (showAll || s.lock_delay_secs !== 10)) {
-    pushFlag('--on-lock-delay-secs', s.lock_delay_secs);
+  if (anyLockAction) {
+    pushIfNotDefault(ctx, '--on-lock-delay-secs', s.lock_delay_secs, 10);
   }
-  if (s.auto_lock_on_disconnect_secs !== undefined && (showAll || s.auto_lock_on_disconnect_secs !== 0)) {
-    pushFlag('--auto-lock-on-disconnect-secs', s.auto_lock_on_disconnect_secs);
-  }
-  if (c.ping_timeout_secs !== undefined && (showAll || c.ping_timeout_secs !== 20)) {
-    pushFlag('--ping-timeout-secs', c.ping_timeout_secs);
-  }
-  if (c.idle_exit_secs !== undefined && (showAll || c.idle_exit_secs !== 300)) {
-    pushFlag('--idle-exit-secs', c.idle_exit_secs);
-  }
-  const portIdleSecs = s.port_idle_close_secs !== undefined ? s.port_idle_close_secs : c.port_idle_close_secs;
-  if (portIdleSecs !== undefined && (showAll || portIdleSecs !== 300)) {
-    pushFlag('--port-idle-close-secs', portIdleSecs);
-  }
-  const wifiSendTimeoutSecs =
-    s.wifi_send_timeout_secs !== undefined ? s.wifi_send_timeout_secs : c.wifi_send_timeout_secs;
-  if (wifiSendTimeoutSecs !== undefined && (showAll || wifiSendTimeoutSecs !== 8)) {
-    pushFlag('--wifi-send-timeout-secs', wifiSendTimeoutSecs);
-  }
-  if (c.require_usb_confirm) pushFlag('--require-usb-confirm');
-  if (s.low_power || c.low_power) pushFlag('--low-power');
-  if (c.auto_accept) pushFlag('--auto-accept');
-  if (c.no_confirm) pushFlag('--no-confirm');
-  for (const ip of c.allow_ips || []) pushFlag('--allow-ip', ip);
-  for (const fp of c.allow_fingerprints || []) pushFlag('--allow-fingerprint', fp);
+  pushIfNotDefault(ctx, '--auto-lock-on-disconnect-secs', s.auto_lock_on_disconnect_secs, 0);
+  pushIfNotDefault(ctx, '--ping-timeout-secs', c.ping_timeout_secs, 20);
+  pushIfNotDefault(ctx, '--idle-exit-secs', c.idle_exit_secs, 300);
+  pushIfNotDefault(ctx, '--port-idle-close-secs', pickSetting(s.port_idle_close_secs, c.port_idle_close_secs), 300);
+  pushIfNotDefault(ctx, '--wifi-send-timeout-secs', pickSetting(s.wifi_send_timeout_secs, c.wifi_send_timeout_secs), 8);
+}
 
-  pushFlag('--web');
-  if (c.web_bind && (showAll || c.web_bind !== '127.0.0.1:8787')) {
-    pushFlag('--web-bind', c.web_bind);
-  }
-  if (includeToken && s.view_token_enabled && s.view_token) {
-    pushFlag('--web-view-token', s.view_token);
+function appendSecurityAndAccessFlags(ctx) {
+  const { c, s } = ctx;
+  if (c.require_usb_confirm) ctx.pushFlag('--require-usb-confirm');
+  if (s.low_power || c.low_power) ctx.pushFlag('--low-power');
+  if (c.auto_accept) ctx.pushFlag('--auto-accept');
+  if (c.no_confirm) ctx.pushFlag('--no-confirm');
+  for (const ip of c.allow_ips || []) ctx.pushFlag('--allow-ip', ip);
+  for (const fp of c.allow_fingerprints || []) ctx.pushFlag('--allow-fingerprint', fp);
+}
+
+function appendWebServerFlags(ctx) {
+  const { c, s } = ctx;
+  ctx.pushFlag('--web');
+  pushTruthyIfNotDefault(ctx, '--web-bind', c.web_bind, '127.0.0.1:8787');
+  if (ctx.includeToken && s.view_token_enabled && s.view_token) {
+    ctx.pushFlag('--web-view-token', s.view_token);
   }
   if (s.web_screen_mode === 'main') {
-    pushFlag('--web-screen-mode', 'main');
+    ctx.pushFlag('--web-screen-mode', 'main');
   } else if (s.web_screen_mode === 'independent' || s.web_independent_screen) {
-    pushFlag('--web-screen-mode', 'independent');
+    ctx.pushFlag('--web-screen-mode', 'independent');
   }
-  if (s.web_require_approval) pushFlag('--web-require-approval');
-  if (s.web_client_cursor || c.web_client_cursor) pushFlag('--web-client-cursor');
-  const tTtl = s.trust_ttl_hours !== undefined ? s.trust_ttl_hours : c.trust_ttl_hours;
-  if (tTtl !== undefined && (showAll || tTtl !== 72)) pushFlag('--trust-ttl-hours', tTtl);
-  const tClean = s.trust_cleanup_mins !== undefined ? s.trust_cleanup_mins : c.trust_cleanup_mins;
-  if (tClean !== undefined && (showAll || tClean !== 120)) pushFlag('--trust-cleanup-mins', tClean);
-  const adminCookieTtl = s.admin_cookie_ttl_hours !== undefined ? s.admin_cookie_ttl_hours : c.admin_cookie_ttl_hours;
-  if (adminCookieTtl !== undefined && (showAll || adminCookieTtl !== 720)) {
-    pushFlag('--admin-cookie-ttl-hours', adminCookieTtl);
+  if (s.web_require_approval) ctx.pushFlag('--web-require-approval');
+  if (s.web_client_cursor || c.web_client_cursor) ctx.pushFlag('--web-client-cursor');
+  pushIfNotDefault(ctx, '--trust-ttl-hours', pickSetting(s.trust_ttl_hours, c.trust_ttl_hours), 72);
+  pushIfNotDefault(ctx, '--trust-cleanup-mins', pickSetting(s.trust_cleanup_mins, c.trust_cleanup_mins), 120);
+  pushIfNotDefault(ctx, '--admin-cookie-ttl-hours', pickSetting(s.admin_cookie_ttl_hours, c.admin_cookie_ttl_hours), 720);
+  if (s.tls_allow_http || c.tls_allow_http) ctx.pushFlag('--tls-allow-http');
+}
+
+function appendWebVideoAndMiscFlags(ctx) {
+  const { c, s } = ctx;
+  pushIfNotDefault(ctx, '--web-width', c.web_width, 1280);
+  pushIfNotDefault(ctx, '--web-height', c.web_height, 720);
+  pushTruthyIfNotDefault(ctx, '--web-fps', c.web_fps, 30);
+  pushTruthyIfNotDefault(ctx, '--web-bitrate-mbps', c.web_bitrate_mbps, 16);
+  if ((c.web_hidpi ?? 0) >= 2 || (ctx.showAll && c.web_hidpi)) {
+    ctx.pushFlag('--web-hidpi', (c.web_hidpi ?? 1) >= 2 ? 2 : 1);
   }
-  if (s.tls_allow_http || c.tls_allow_http) pushFlag('--tls-allow-http');
-  if (c.web_width !== undefined && (showAll || c.web_width !== 1280)) pushFlag('--web-width', c.web_width);
-  if (c.web_height !== undefined && (showAll || c.web_height !== 720)) pushFlag('--web-height', c.web_height);
-  if (c.web_fps && (showAll || c.web_fps !== 30)) pushFlag('--web-fps', c.web_fps);
-  if (c.web_bitrate_mbps && (showAll || c.web_bitrate_mbps !== 16)) pushFlag('--web-bitrate-mbps', c.web_bitrate_mbps);
-  if ((c.web_hidpi ?? 0) >= 2 || (showAll && c.web_hidpi)) pushFlag('--web-hidpi', (c.web_hidpi ?? 1) >= 2 ? 2 : 1);
-  if ((c.web_max_pixel_edge ?? 0) > 0) pushFlag('--web-max-pixel-edge', c.web_max_pixel_edge);
+  if ((c.web_max_pixel_edge ?? 0) > 0) ctx.pushFlag('--web-max-pixel-edge', c.web_max_pixel_edge);
 
   const effFfmpeg = s.ffmpeg_path && s.ffmpeg_path !== 'ffmpeg' ? s.ffmpeg_path : c.ffmpeg_path;
-  if (effFfmpeg && (showAll || effFfmpeg !== 'ffmpeg')) pushFlag('--ffmpeg-path', effFfmpeg);
-  if (s.screenshot_dir) pushFlag('--screenshot-dir', s.screenshot_dir);
-  if (c.use_system_proxy) pushFlag('--use-system-proxy');
-  if (c.all_intra) pushFlag('--all-intra');
-  if (c.qr) pushFlag('--qr');
-  if (c.debug) pushFlag('--debug');
+  pushTruthyIfNotDefault(ctx, '--ffmpeg-path', effFfmpeg, 'ffmpeg');
+  if (s.screenshot_dir) ctx.pushFlag('--screenshot-dir', s.screenshot_dir);
+  if (c.use_system_proxy) ctx.pushFlag('--use-system-proxy');
+  if (c.all_intra) ctx.pushFlag('--all-intra');
+  if (c.qr) ctx.pushFlag('--qr');
+  if (c.debug) ctx.pushFlag('--debug');
+}
 
+export function buildCliCommand(d, opts = {}) {
+  const isWin = !!(d.host && d.host.os === 'windows');
+  const parts = [isWin ? 'idis.exe' : 'idis'];
+  const ctx = {
+    d,
+    c: d.cli_config || {},
+    s: d.settings || {},
+    v: d.video || {},
+    includeToken: !!opts.includeToken,
+    showAll: !!opts.showAll,
+    pushFlag(flag, val) {
+      if (val === undefined) parts.push(flag);
+      else parts.push(`${flag} ${quoteCliArg(val, isWin)}`);
+    },
+  };
+
+  appendTransportAndDisplayFlags(ctx);
+  appendVideoFlags(ctx);
+  appendInputAndSessionFlags(ctx);
+  appendLockAndTimeoutFlags(ctx);
+  appendSecurityAndAccessFlags(ctx);
+  appendWebServerFlags(ctx);
+  appendWebVideoAndMiscFlags(ctx);
+
+  const multiline = !!opts.multiline;
   return multiline ? parts.join(isWin ? ' `\n  ' : ' \\\n  ') : parts.join(' ');
 }

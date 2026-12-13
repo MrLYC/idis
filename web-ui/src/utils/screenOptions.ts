@@ -41,20 +41,32 @@ export function formatScreenTargetLabel(sc: ScreenOption): string {
   return `${name}${dims}`;
 }
 
-export function buildGroupedScreenOptions({
-  mode,
-  screens,
-  windows = [],
-  supportsIndependent = false,
-  supportsVirtualDisplay = true,
-  excludeSelfIpadFp = '',
-  excludeSelfIpadName = '',
-}: BuildScreenGroupsParams): ScreenOptionGroup[] {
-  const selfFp = excludeSelfIpadFp.trim().toLowerCase();
-  const selfName = excludeSelfIpadName.trim().toLowerCase();
-  const safeScreens = Array.isArray(screens) ? screens.filter((s) => s && s.id) : [];
-  const safeWindows = Array.isArray(windows) ? windows.filter((w) => w && w.id) : [];
+interface PartitionedScreenOptions {
+  indepScreen?: ScreenOption;
+  physicalOpts: SelectOptionItem[];
+  virtualAndDeviceOpts: SelectOptionItem[];
+}
 
+function shouldIncludeIpadScreen(
+  sc: ScreenOption,
+  mode: ScreenSelectMode,
+  selfFp: string,
+  selfName: string,
+): boolean {
+  if (mode === 'ipad_mirror_default') return false;
+  if (mode !== 'ipad_session') return true;
+  const scFp = (sc.device_fingerprint || '').trim().toLowerCase();
+  if (selfFp && scFp && selfFp === scFp) return false;
+  if (!selfFp && selfName && sc.id.toLowerCase() === `ipad:${selfName}`) return false;
+  return true;
+}
+
+function partitionScreenOptions(
+  safeScreens: ScreenOption[],
+  mode: ScreenSelectMode,
+  selfFp: string,
+  selfName: string,
+): PartitionedScreenOptions {
   const indepScreen = safeScreens.find((s) => s.id === 'independent' || s.kind === 'web');
   const physicalOpts: SelectOptionItem[] = [];
   const virtualAndDeviceOpts: SelectOptionItem[] = [];
@@ -68,27 +80,13 @@ export function buildGroupedScreenOptions({
     if (sc.kind === 'main' || sc.id === 'main') {
       hasMain = true;
       physicalOpts.push({ value: 'main', label: formatScreenTargetLabel(sc) });
-      continue;
-    }
-    if (sc.kind === 'display') {
+    } else if (sc.kind === 'display') {
       physicalOpts.push({ value: sc.id, label: formatScreenTargetLabel(sc) });
+    } else if (sc.kind === 'ipad' && !shouldIncludeIpadScreen(sc, mode, selfFp, selfName)) {
       continue;
-    }
-    if (sc.kind === 'virtual') {
+    } else {
       virtualAndDeviceOpts.push({ value: sc.id, label: formatScreenTargetLabel(sc) });
-      continue;
     }
-    if (sc.kind === 'ipad') {
-      if (mode === 'ipad_mirror_default') continue;
-      if (mode === 'ipad_session') {
-        const scFp = (sc.device_fingerprint || '').trim().toLowerCase();
-        if (selfFp && scFp && selfFp === scFp) continue;
-        if (!selfFp && selfName && sc.id.toLowerCase() === `ipad:${selfName}`) continue;
-      }
-      virtualAndDeviceOpts.push({ value: sc.id, label: formatScreenTargetLabel(sc) });
-      continue;
-    }
-    virtualAndDeviceOpts.push({ value: sc.id, label: formatScreenTargetLabel(sc) });
   }
 
   if (!hasMain) {
@@ -103,59 +101,115 @@ export function buildGroupedScreenOptions({
     virtualAndDeviceOpts.push({ value: 'independent', label: formatScreenTargetLabel(indepScreen) });
   }
 
-  const groups: ScreenOptionGroup[] = [];
+  return { indepScreen, physicalOpts, virtualAndDeviceOpts };
+}
 
-  if (mode === 'ipad_session') {
-    const extOpts: SelectOptionItem[] = [
-      { value: '', label: '默认（跟随全局 iPad 模式）' },
-      { value: 'extend', label: '独立扩展屏', disabled: !supportsVirtualDisplay },
-    ];
-    groups.push({ label: '扩展屏', options: extOpts });
-    if (physicalOpts.length > 0) groups.push({ label: '镜像物理屏幕', options: physicalOpts });
-    if (virtualAndDeviceOpts.length > 0) {
-      groups.push({ label: '镜像虚拟屏 / 设备屏', options: virtualAndDeviceOpts });
-    }
-    return groups;
+function pushNonEmptyGroup(
+  groups: ScreenOptionGroup[],
+  label: string,
+  options: SelectOptionItem[],
+): void {
+  if (options.length > 0) groups.push({ label, options });
+}
+
+function buildIpadSessionGroups(
+  supportsVirtualDisplay: boolean,
+  physicalOpts: SelectOptionItem[],
+  virtualAndDeviceOpts: SelectOptionItem[],
+): ScreenOptionGroup[] {
+  const groups: ScreenOptionGroup[] = [
+    {
+      label: '扩展屏',
+      options: [
+        { value: '', label: '默认（跟随全局 iPad 模式）' },
+        { value: 'extend', label: '独立扩展屏', disabled: !supportsVirtualDisplay },
+      ],
+    },
+  ];
+  pushNonEmptyGroup(groups, '镜像物理屏幕', physicalOpts);
+  pushNonEmptyGroup(groups, '镜像虚拟屏 / 设备屏', virtualAndDeviceOpts);
+  return groups;
+}
+
+function buildWebOrPreviewGroups(
+  mode: 'web_viewer' | 'preview_target',
+  supportsIndependent: boolean,
+  indepScreen: ScreenOption | undefined,
+  physicalOpts: SelectOptionItem[],
+  virtualAndDeviceOpts: SelectOptionItem[],
+  safeWindows: ShareableWindowInfo[],
+): ScreenOptionGroup[] {
+  const defOpts: SelectOptionItem[] = [
+    {
+      value: '',
+      label: mode === 'preview_target' ? '默认网页画面' : '默认（跟随全局网页模式）',
+    },
+  ];
+  if (supportsIndependent || indepScreen) {
+    defOpts.push({
+      value: 'independent',
+      label: indepScreen ? formatScreenTargetLabel(indepScreen) : '独立网页副屏',
+    });
   }
-
-  if (mode === 'web_viewer' || mode === 'preview_target') {
-    const defOpts: SelectOptionItem[] = [
-      {
-        value: '',
-        label: mode === 'preview_target' ? '默认网页画面' : '默认（跟随全局网页模式）',
-      },
-    ];
-    if (supportsIndependent || indepScreen) {
-      defOpts.push({
-        value: 'independent',
-        label: indepScreen ? formatScreenTargetLabel(indepScreen) : '独立网页副屏',
-      });
-    }
-    groups.push({
+  const groups: ScreenOptionGroup[] = [
+    {
       label: mode === 'preview_target' ? '默认 / 扩展屏' : '全局默认 / 扩展屏',
       options: defOpts,
+    },
+  ];
+  pushNonEmptyGroup(groups, '镜像物理屏幕', physicalOpts);
+  pushNonEmptyGroup(groups, '镜像虚拟屏 / 设备屏', virtualAndDeviceOpts);
+  if (safeWindows.length > 0) {
+    groups.push({
+      label: '单窗口共享（仅观看）',
+      options: safeWindows.map((w) => ({
+        value: `window:${w.id}`,
+        label: `窗口 · ${formatWindowOptionLabel(w)}`,
+      })),
     });
-    if (physicalOpts.length > 0) groups.push({ label: '镜像物理屏幕', options: physicalOpts });
-    if (virtualAndDeviceOpts.length > 0) {
-      groups.push({ label: '镜像虚拟屏 / 设备屏', options: virtualAndDeviceOpts });
-    }
-    if (safeWindows.length > 0) {
-      groups.push({
-        label: '单窗口共享（仅观看）',
-        options: safeWindows.map((w) => ({
-          value: `window:${w.id}`,
-          label: `窗口 · ${formatWindowOptionLabel(w)}`,
-        })),
-      });
-    }
-    return groups;
+  }
+  return groups;
+}
+
+export function buildGroupedScreenOptions({
+  mode,
+  screens,
+  windows = [],
+  supportsIndependent = false,
+  supportsVirtualDisplay = true,
+  excludeSelfIpadFp = '',
+  excludeSelfIpadName = '',
+}: BuildScreenGroupsParams): ScreenOptionGroup[] {
+  const selfFp = excludeSelfIpadFp.trim().toLowerCase();
+  const selfName = excludeSelfIpadName.trim().toLowerCase();
+  const safeScreens = Array.isArray(screens) ? screens.filter((s) => s && s.id) : [];
+  const safeWindows = Array.isArray(windows) ? windows.filter((w) => w && w.id) : [];
+
+  const { indepScreen, physicalOpts, virtualAndDeviceOpts } = partitionScreenOptions(
+    safeScreens,
+    mode,
+    selfFp,
+    selfName,
+  );
+
+  if (mode === 'ipad_session') {
+    return buildIpadSessionGroups(supportsVirtualDisplay, physicalOpts, virtualAndDeviceOpts);
+  }
+  if (mode === 'web_viewer' || mode === 'preview_target') {
+    return buildWebOrPreviewGroups(
+      mode,
+      supportsIndependent,
+      indepScreen,
+      physicalOpts,
+      virtualAndDeviceOpts,
+      safeWindows,
+    );
   }
 
   // `ipad_mirror_default` / `web_mirror_default` / `screenshot_target`
-  if (physicalOpts.length > 0) groups.push({ label: '物理屏幕', options: physicalOpts });
-  if (virtualAndDeviceOpts.length > 0) {
-    groups.push({ label: '虚拟屏 / 设备屏', options: virtualAndDeviceOpts });
-  }
+  const groups: ScreenOptionGroup[] = [];
+  pushNonEmptyGroup(groups, '物理屏幕', physicalOpts);
+  pushNonEmptyGroup(groups, '虚拟屏 / 设备屏', virtualAndDeviceOpts);
   return groups;
 }
 

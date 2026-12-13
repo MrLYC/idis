@@ -97,6 +97,636 @@ function roleBadge(role: DiagnosticNodeResult['role']) {
   return { cls: 'badge ok', text: '正常' };
 }
 
+type ShowToast = ReturnType<typeof useToast>;
+type GraphNodePos = { x: number; y: number; cx: number; cy: number };
+type GraphLayout = { pos: Record<string, GraphNodePos>; svgH: number };
+
+function computeGraphLayout(report: DiagnosticReport | null): GraphLayout | null {
+  if (!report) return null;
+  const cols: DiagnosticNodeResult[][] = [[], [], []];
+  for (const n of report.nodes) {
+    const colIdx = Math.max(0, Math.min(2, n.layer));
+    cols[colIdx].push(n);
+  }
+  const maxRows = Math.max(1, ...cols.map((c) => c.length));
+  const topPad = 34;
+  const rowGap = 14;
+  const svgH = topPad + maxRows * NODE_H + (maxRows - 1) * rowGap + 18;
+  const pos: Record<string, GraphNodePos> = {};
+  cols.forEach((col, cIdx) => {
+    const colTotalH = col.length * NODE_H + Math.max(0, col.length - 1) * rowGap;
+    const startY = topPad + Math.max(0, Math.round((svgH - topPad - 18 - colTotalH) / 2));
+    col.forEach((n, rIdx) => {
+      const x = COL_X[cIdx];
+      const y = startY + rIdx * (NODE_H + rowGap);
+      pos[n.id] = { x, y, cx: x + NODE_W / 2, cy: y + NODE_H / 2 };
+    });
+  });
+  return { pos, svgH };
+}
+
+function computeDisplayScopes(
+  report: DiagnosticReport | null,
+  selectedNodeId: string,
+  nodeMap: Map<string, DiagnosticNodeResult>,
+): DiagnosticNodeResult[] {
+  if (!report) return [];
+  const abnormal = report.nodes
+    .filter((n) => n.status === 'error' || n.status === 'warn' || n.status === 'info')
+    .sort((a, b) => {
+      const rank = (r: string) => (r === 'root_cause' ? 3 : r === 'downstream' ? 2 : 1);
+      return rank(b.role) - rank(a.role) || b.score - a.score;
+    });
+  if (selectedNodeId) {
+    const sel = nodeMap.get(selectedNodeId);
+    if (sel) {
+      return [sel, ...abnormal.filter((n) => n.id !== sel.id)];
+    }
+  }
+  return abnormal;
+}
+
+function getOverallBadge(report: DiagnosticReport | null) {
+  if (!report) return null;
+  if (report.overall_status === 'error') return { cls: 'badge err', text: '发现异常' };
+  if (report.overall_status === 'warn') return { cls: 'badge warn', text: '存在警告' };
+  return { cls: 'badge ok', text: '运行正常' };
+}
+
+function computeTuningDeltaParts(
+  lastApplied: AppliedTuningRecord,
+  report: DiagnosticReport,
+  state?: AdminState,
+): string[] {
+  const liveNow = summarizeLiveTelemetry(state);
+  const deltaParts: string[] = [];
+  if (lastApplied.beforeMaxRtt !== null && liveNow.maxRtt !== null) {
+    deltaParts.push(`RTT ${lastApplied.beforeMaxRtt}ms → ${liveNow.maxRtt}ms`);
+  }
+  if (lastApplied.beforeMinFps !== null && liveNow.minFps !== null) {
+    deltaParts.push(`实测帧率 ${lastApplied.beforeMinFps.toFixed(1)} → ${liveNow.minFps.toFixed(1)} fps`);
+  }
+  const statusLabels: Record<string, string> = {
+    ok: '运行正常',
+    info: '常规提示',
+    warn: '存在风险',
+    error: '发现异常',
+  };
+  if (lastApplied.beforeStatus !== report.overall_status) {
+    deltaParts.push(
+      `自检状态 ${statusLabels[lastApplied.beforeStatus] || lastApplied.beforeStatus} → ${statusLabels[report.overall_status] || report.overall_status}`,
+    );
+  }
+  return deltaParts;
+}
+
+async function triggerDebugBundleDownload(showToast: ShowToast) {
+  const r = await api('/api/admin/debug/bundle');
+  if (!r.ok) {
+    showToast(r.data?.error || '导出诊断包失败', 'err');
+    return;
+  }
+  const blob = new Blob([JSON.stringify(r.data, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `idis-debug-bundle-${Math.floor(Date.now() / 1000)}.json`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+  showToast('已导出原始诊断包 JSON', 'ok');
+}
+
+async function applyTuningRecommendation(
+  rec: TuningRecommendation,
+  state: AdminState | undefined,
+  report: DiagnosticReport | null,
+  symptom: DiagnosticSymptom,
+  setApplyingCat: (c: string | null) => void,
+  setLastApplied: (r: AppliedTuningRecord | null) => void,
+  showToast: ShowToast,
+  onSettingsApplied: (() => Promise<void>) | undefined,
+  runAnalysis: (s: DiagnosticSymptom) => Promise<void>,
+) {
+  if (!rec.settings_patch || Object.keys(rec.settings_patch).length === 0) return;
+  const undoPatch = captureUndoPatch(rec.settings_patch, state);
+  const liveBefore = summarizeLiveTelemetry(state);
+  const beforeStatus = report?.overall_status || 'warn';
+  setApplyingCat(rec.category);
+  try {
+    const r = await apiPost('/api/admin/settings', {
+      ...rec.settings_patch,
+      tuning_action: 'apply',
+      tuning_category: rec.category,
+    });
+    if (!r.ok) {
+      showToast(r.data.error || '应用建议配置失败', 'err');
+      return;
+    }
+    setLastApplied({
+      title: rec.title,
+      category: rec.category,
+      appliedAt: Date.now(),
+      undoPatch,
+      beforeStatus,
+      beforeMaxRtt: liveBefore.maxRtt,
+      beforeDropped: liveBefore.totalDropped,
+      beforeMinFps: liveBefore.minFps,
+    });
+    showToast(`已应用「${rec.title}」并热生效，不满意可随时撤销`, 'ok');
+    if (onSettingsApplied) {
+      await onSettingsApplied();
+    }
+    await runAnalysis(symptom);
+  } finally {
+    setApplyingCat(null);
+  }
+}
+
+async function undoLastTuning(
+  lastApplied: AppliedTuningRecord | null,
+  symptom: DiagnosticSymptom,
+  setUndoing: (v: boolean) => void,
+  setLastApplied: (r: AppliedTuningRecord | null) => void,
+  showToast: ShowToast,
+  onSettingsApplied: (() => Promise<void>) | undefined,
+  runAnalysis: (s: DiagnosticSymptom) => Promise<void>,
+) {
+  if (!lastApplied || Object.keys(lastApplied.undoPatch).length === 0) return;
+  setUndoing(true);
+  try {
+    const r = await apiPost('/api/admin/settings', {
+      ...lastApplied.undoPatch,
+      tuning_action: 'undo',
+      tuning_category: lastApplied.category,
+    });
+    if (!r.ok) {
+      showToast(r.data.error || '撤销上次调优失败', 'err');
+      return;
+    }
+    showToast(`已撤销「${lastApplied.title}」并恢复原配置`, 'ok');
+    setLastApplied(null);
+    if (onSettingsApplied) {
+      await onSettingsApplied();
+    }
+    await runAnalysis(symptom);
+  } finally {
+    setUndoing(false);
+  }
+}
+
+function DiagSummaryPanel({
+  report,
+  onClearCrash,
+  onCopyReport,
+  onOpenIssue,
+}: {
+  report: DiagnosticReport;
+  onClearCrash: () => Promise<void>;
+  onCopyReport: () => void;
+  onOpenIssue: () => void;
+}) {
+  return (
+    <div
+      class="sub-panel"
+      style={{
+        display: 'flex',
+        justifyContent: 'space-between',
+        alignItems: 'center',
+        flexWrap: 'wrap',
+        gap: '10px',
+        marginTop: 0,
+      }}
+    >
+      <div style={{ flex: '1 1 280px', minWidth: 0 }}>
+        <div id="diagSummaryText" style={{ fontWeight: 600, fontSize: '13.5px' }}>
+          {report.summary}
+        </div>
+        <div style={{ color: 'var(--muted)', fontSize: '11.5px', marginTop: '2px' }}>
+          已扫描 {report.analyzed_log_count} 条日志 / {report.analyzed_event_count} 条运行事件 / {report.analyzed_client_event_count ?? 0} 条前端事件（近 {Math.round(report.recent_window_secs / 60)} 分钟活跃窗口）· 点击下方图谱节点可查看详情
+        </div>
+      </div>
+      <div class="row" style={{ gap: '8px' }}>
+        {report.has_crash_record && (
+          <button
+            type="button"
+            id="btnClearCrashRecord"
+            class="danger"
+            title="反馈问题后可清除本地崩溃标记"
+            onClick={() => void onClearCrash()}
+          >
+            清除崩溃标记
+          </button>
+        )}
+        <button
+          type="button"
+          id="btnCopyDiagReport"
+          onClick={onCopyReport}
+        >
+          复制反馈报告
+        </button>
+        <button
+          type="button"
+          id="btnOpenDiagIssue"
+          class="ok"
+          title="自动预填标题、标签与脱敏报告并打开 GitHub Issue 页面"
+          onClick={onOpenIssue}
+        >
+          一键提 GitHub Issue ↗
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function TuningUndoBar({
+  lastApplied,
+  report,
+  state,
+  undoing,
+  applyingCat,
+  onUndo,
+  onDismiss,
+}: {
+  lastApplied: AppliedTuningRecord;
+  report: DiagnosticReport;
+  state?: AdminState;
+  undoing: boolean;
+  applyingCat: string | null;
+  onUndo: () => Promise<void>;
+  onDismiss: () => void;
+}) {
+  const deltaParts = computeTuningDeltaParts(lastApplied, report, state);
+  const hasUndo = Object.keys(lastApplied.undoPatch).length > 0;
+  return (
+    <div
+      id="diagTuningUndoBar"
+      class="sub-panel"
+      style={{
+        marginTop: '10px',
+        borderColor: 'rgba(63, 185, 80, 0.5)',
+        background: 'rgba(63, 185, 80, 0.08)',
+      }}
+    >
+      <div class="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+        <div style={{ flex: '1 1 240px', minWidth: 0, fontSize: '12px' }}>
+          <strong style={{ color: 'var(--ok)' }}>已应用「{lastApplied.title}」</strong>
+          <div style={{ color: 'var(--muted)', marginTop: '2px' }}>
+            {deltaParts.length > 0
+              ? `实时对比：${deltaParts.join(' · ')}（可继续观察 15 秒或随时撤销）`
+              : '配置已热生效并持久化；若画面不符合预期，可随时一键恢复原参数。'}
+          </div>
+        </div>
+        <div class="row" style={{ gap: '6px' }}>
+          {hasUndo && (
+            <button
+              type="button"
+              id="btnUndoTuning"
+              disabled={undoing || applyingCat !== null}
+              onClick={() => void onUndo()}
+            >
+              {undoing ? '恢复中…' : '↩ 撤销上次调优'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onDismiss}
+          >
+            关闭提示
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function TuningRecommendationsBox({
+  recommendations,
+  applyingCat,
+  onApply,
+}: {
+  recommendations: TuningRecommendation[];
+  applyingCat: string | null;
+  onApply: (rec: TuningRecommendation) => Promise<void>;
+}) {
+  return (
+    <div id="diagTuningBox" style={{ marginTop: '10px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
+      {recommendations.map((rec) => (
+        <div
+          key={rec.category}
+          class="sub-panel"
+          style={{
+            marginTop: 0,
+            borderColor: 'rgba(210, 153, 34, 0.55)',
+            background: 'rgba(210, 153, 34, 0.06)',
+          }}
+        >
+          <div class="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+            <div style={{ flex: '1 1 260px', minWidth: 0 }}>
+              <div style={{ fontWeight: 600, fontSize: '13px' }}>{rec.title}</div>
+              <div style={{ color: 'var(--muted)', fontSize: '12px', marginTop: '2px' }}>
+                {rec.summary}
+              </div>
+            </div>
+            <button
+              type="button"
+              class="primary"
+              id={`btnApplyTuning-${rec.category}`}
+              disabled={applyingCat !== null}
+              onClick={() => void onApply(rec)}
+            >
+              {applyingCat === rec.category ? '应用中…' : '一键应用建议配置'}
+            </button>
+          </div>
+          <div style={{ marginTop: '8px', display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12px' }}>
+            {rec.changes.map((ch) => (
+              <div key={ch.key} style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'baseline' }}>
+                <span class="badge warn">{ch.label}</span>
+                <span>
+                  <code style={{ color: 'var(--muted)' }}>{ch.current}</code>
+                  {' → '}
+                  <strong style={{ color: 'var(--ok)' }}>{ch.recommended}</strong>
+                </span>
+                <span style={{ color: 'var(--muted)' }}>（{ch.reason}）</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function DiagGraphEdge({
+  edge: e,
+  pos,
+  selectedNodeId,
+}: {
+  edge: DiagnosticReport['edges'][number];
+  pos: Record<string, GraphNodePos>;
+  selectedNodeId: string;
+}) {
+  const p1 = pos[e.from];
+  const p2 = pos[e.to];
+  if (!p1 || !p2) return null;
+  const sameCol = Math.abs(p1.x - p2.x) < 10;
+  let d: string;
+  if (sameCol) {
+    const sideX = p1.x + NODE_W + 14;
+    d = `M ${p1.x + NODE_W} ${p1.cy} C ${sideX} ${p1.cy}, ${sideX} ${p2.cy}, ${p2.x + NODE_W} ${p2.cy}`;
+  } else {
+    const goingRight = p2.x > p1.x;
+    const x1 = goingRight ? p1.x + NODE_W : p1.x;
+    const x2 = goingRight ? p2.x : p2.x + NODE_W;
+    const mx = (x1 + x2) / 2;
+    d = `M ${x1} ${p1.cy} C ${mx} ${p1.cy}, ${mx} ${p2.cy}, ${x2} ${p2.cy}`;
+  }
+  const touchesSelected = selectedNodeId && (e.from === selectedNodeId || e.to === selectedNodeId);
+  const stroke = e.active
+    ? '#f85149'
+    : touchesSelected
+      ? '#58a6ff'
+      : 'rgba(139,148,158,0.25)';
+  const sw = e.active ? 2.2 : touchesSelected ? 1.6 : 1;
+  const marker = e.active
+    ? 'url(#diagArrowActive)'
+    : touchesSelected
+      ? 'url(#diagArrowFocus)'
+      : 'url(#diagArrowMuted)';
+  return (
+    <path
+      d={d}
+      fill="none"
+      stroke={stroke}
+      stroke-width={sw}
+      stroke-dasharray={e.active ? undefined : (touchesSelected ? '4 2' : undefined)}
+      marker-end={marker}
+    >
+      <title>{e.reason}</title>
+    </path>
+  );
+}
+
+function DiagGraphNode({
+  node: n,
+  pos: p,
+  isSelected,
+  onToggle,
+}: {
+  node: DiagnosticNodeResult;
+  pos: GraphNodePos;
+  isSelected: boolean;
+  onToggle: (id: string) => void;
+}) {
+  const c = nodeColors(n);
+  const isRoot = n.role === 'root_cause';
+  const dimmed = !n.symptom_relevant && n.status === 'ok' && !isSelected;
+  return (
+    <g
+      class="diag-node-g"
+      data-diag-node={n.id}
+      opacity={dimmed ? 0.55 : 1}
+      onClick={() => onToggle(n.id)}
+    >
+      {isRoot && (
+        <rect
+          x={p.x - 3}
+          y={p.y - 3}
+          width={NODE_W + 6}
+          height={NODE_H + 6}
+          rx={10}
+          fill="none"
+          stroke={c.stroke}
+          stroke-width="1.5"
+          stroke-opacity="0.55"
+        />
+      )}
+      <rect
+        class="diag-node-box"
+        x={p.x}
+        y={p.y}
+        width={NODE_W}
+        height={NODE_H}
+        rx={8}
+        fill={c.fill}
+        stroke={isSelected ? '#58a6ff' : c.stroke}
+        stroke-width={isSelected ? 2.4 : 1.3}
+      />
+      <circle cx={p.x + 14} cy={p.cy} r={4.5} fill={c.dot} />
+      <text
+        x={p.x + 26}
+        y={p.cy + 4}
+        fill={c.text}
+        font-size="12.5"
+        font-weight={isRoot || isSelected ? '700' : '500'}
+      >
+        {n.short_label}
+      </text>
+      {isRoot && (
+        <text
+          x={p.x + NODE_W - 10}
+          y={p.cy + 4}
+          text-anchor="end"
+          fill="#ff7b72"
+          font-size="10.5"
+          font-weight="700"
+        >
+          根因
+        </text>
+      )}
+      {n.role === 'downstream' && (
+        <text
+          x={p.x + NODE_W - 10}
+          y={p.cy + 4}
+          text-anchor="end"
+          fill="#f8e3a1"
+          font-size="10.5"
+          font-weight="600"
+        >
+          受影响
+        </text>
+      )}
+      <title>{`${n.label}（点击查看诊断详情）`}</title>
+    </g>
+  );
+}
+
+function DiagCausalGraph({
+  report,
+  graphLayout,
+  selectedNodeId,
+  onToggleNode,
+}: {
+  report: DiagnosticReport;
+  graphLayout: GraphLayout;
+  selectedNodeId: string;
+  onToggleNode: (id: string) => void;
+}) {
+  return (
+    <div class="diag-graph-wrap">
+      <svg
+        id="diagGraphSvg"
+        class="diag-graph-svg"
+        viewBox={`0 0 ${SVG_W} ${graphLayout.svgH}`}
+        role="img"
+        aria-label="子系统故障因果图谱"
+      >
+        <defs>
+          <marker id="diagArrowMuted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="rgba(139,148,158,0.45)" />
+          </marker>
+          <marker id="diagArrowActive" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#f85149" />
+          </marker>
+          <marker id="diagArrowFocus" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#58a6ff" />
+          </marker>
+        </defs>
+
+        {/* Column headers */}
+        {LAYER_TITLES.map((title, idx) => (
+          <text
+            key={title}
+            x={COL_X[idx] + NODE_W / 2}
+            y={18}
+            text-anchor="middle"
+            fill="#8b949e"
+            font-size="11.5"
+            font-weight="600"
+          >
+            {title}
+          </text>
+        ))}
+
+        {/* Causal edges */}
+        {report.edges.map((e) => (
+          <DiagGraphEdge
+            key={`${e.from}->${e.to}`}
+            edge={e}
+            pos={graphLayout.pos}
+            selectedNodeId={selectedNodeId}
+          />
+        ))}
+
+        {/* Subsystem nodes */}
+        {report.nodes.map((n) => {
+          const p = graphLayout.pos[n.id];
+          if (!p) return null;
+          return (
+            <DiagGraphNode
+              key={n.id}
+              node={n}
+              pos={p}
+              isSelected={selectedNodeId === n.id}
+              onToggle={onToggleNode}
+            />
+          );
+        })}
+      </svg>
+    </div>
+  );
+}
+
+function DiagScopeList({
+  report,
+  displayScopes,
+  nodeMap,
+  selectedNodeId,
+}: {
+  report: DiagnosticReport;
+  displayScopes: DiagnosticNodeResult[];
+  nodeMap: Map<string, DiagnosticNodeResult>;
+  selectedNodeId: string;
+}) {
+  return (
+    <div id="diagScopeList" style={{ marginTop: '10px' }}>
+      {displayScopes.length === 0 ? (
+        <div class="diag-scope-item sev-ok" style={{ fontSize: '12.5px', color: 'var(--muted)' }}>
+          所有 {report.nodes.length} 个子系统（含浏览器渲染端）当前均无异常告警；如果问题刚才发生但未捕获，可先在下方「系统信息与诊断」打开「调试日志」，复现问题后再点「重新分析」或直接点「一键提 GitHub Issue」。
+        </div>
+      ) : (
+        displayScopes.map((n) => {
+          const rb = roleBadge(n.role);
+          const causeLabels = n.caused_by
+            .map((cid) => nodeMap.get(cid)?.label || cid)
+            .join(' / ');
+          return (
+            <div
+              key={n.id}
+              class={`diag-scope-item sev-${n.status}`}
+              data-scope-node={n.id}
+              style={selectedNodeId === n.id ? { borderColor: 'var(--accent)' } : undefined}
+            >
+              <div class="row" style={{ gap: '6px' }}>
+                <strong>{n.label}</strong>
+                <span class={rb.cls}>{rb.text}</span>
+                {causeLabels && (
+                  <span class="badge info">← 由 {causeLabels} 引发</span>
+                )}
+              </div>
+              <div style={{ fontSize: '12.5px', marginTop: '6px', color: 'var(--text)' }}>
+                建议排查：{n.remediation}
+              </div>
+              {n.evidence.length > 0 && (
+                <ul class="diag-evidence-list">
+                  {n.evidence.map((ev, idx) => (
+                    <li key={`${ev.summary}-${idx}`}>
+                      <strong>{ev.summary}</strong>
+                      {ev.count > 1 && ` (×${ev.count})`}
+                      {ev.detail && <> — <code>{ev.detail}</code></>}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          );
+        })
+      )}
+    </div>
+  );
+}
+
 export function DiagnosticsCard({ state, autoRunTrigger = 0, onSettingsApplied }: DiagnosticsCardProps) {
   const showToast = useToast();
   const [symptom, setSymptom] = useState<DiagnosticSymptom>('auto');
@@ -137,29 +767,7 @@ export function DiagnosticsCard({ state, autoRunTrigger = 0, onSettingsApplied }
   }, [autoRunTrigger]);
 
   // Compute deterministic 3-column DAG node coordinates
-  const graphLayout = useMemo(() => {
-    if (!report) return null;
-    const cols: DiagnosticNodeResult[][] = [[], [], []];
-    for (const n of report.nodes) {
-      const colIdx = Math.max(0, Math.min(2, n.layer));
-      cols[colIdx].push(n);
-    }
-    const maxRows = Math.max(1, ...cols.map((c) => c.length));
-    const topPad = 34;
-    const rowGap = 14;
-    const svgH = topPad + maxRows * NODE_H + (maxRows - 1) * rowGap + 18;
-    const pos: Record<string, { x: number; y: number; cx: number; cy: number }> = {};
-    cols.forEach((col, cIdx) => {
-      const colTotalH = col.length * NODE_H + Math.max(0, col.length - 1) * rowGap;
-      const startY = topPad + Math.max(0, Math.round((svgH - topPad - 18 - colTotalH) / 2));
-      col.forEach((n, rIdx) => {
-        const x = COL_X[cIdx];
-        const y = startY + rIdx * (NODE_H + rowGap);
-        pos[n.id] = { x, y, cx: x + NODE_W / 2, cy: y + NODE_H / 2 };
-      });
-    });
-    return { pos, svgH };
-  }, [report]);
+  const graphLayout = useMemo(() => computeGraphLayout(report), [report]);
 
   const nodeMap = useMemo(() => {
     const m = new Map<string, DiagnosticNodeResult>();
@@ -169,22 +777,10 @@ export function DiagnosticsCard({ state, autoRunTrigger = 0, onSettingsApplied }
     return m;
   }, [report]);
 
-  const displayScopes = useMemo(() => {
-    if (!report) return [];
-    const abnormal = report.nodes
-      .filter((n) => n.status === 'error' || n.status === 'warn' || n.status === 'info')
-      .sort((a, b) => {
-        const rank = (r: string) => (r === 'root_cause' ? 3 : r === 'downstream' ? 2 : 1);
-        return rank(b.role) - rank(a.role) || b.score - a.score;
-      });
-    if (selectedNodeId) {
-      const sel = nodeMap.get(selectedNodeId);
-      if (sel) {
-        return [sel, ...abnormal.filter((n) => n.id !== sel.id)];
-      }
-    }
-    return abnormal;
-  }, [report, selectedNodeId, nodeMap]);
+  const displayScopes = useMemo(
+    () => computeDisplayScopes(report, selectedNodeId, nodeMap),
+    [report, selectedNodeId, nodeMap],
+  );
 
   const handleOpenIssue = () => {
     if (!report) return;
@@ -207,91 +803,32 @@ export function DiagnosticsCard({ state, autoRunTrigger = 0, onSettingsApplied }
     await runAnalysis(symptom);
   };
 
-  const handleApplyTuning = async (rec: TuningRecommendation) => {
-    if (!rec.settings_patch || Object.keys(rec.settings_patch).length === 0) return;
-    const undoPatch = captureUndoPatch(rec.settings_patch, state);
-    const liveBefore = summarizeLiveTelemetry(state);
-    const beforeStatus = report?.overall_status || 'warn';
-    setApplyingCat(rec.category);
-    try {
-      const r = await apiPost('/api/admin/settings', {
-        ...rec.settings_patch,
-        tuning_action: 'apply',
-        tuning_category: rec.category,
-      });
-      if (!r.ok) {
-        showToast(r.data.error || '应用建议配置失败', 'err');
-        return;
-      }
-      setLastApplied({
-        title: rec.title,
-        category: rec.category,
-        appliedAt: Date.now(),
-        undoPatch,
-        beforeStatus,
-        beforeMaxRtt: liveBefore.maxRtt,
-        beforeDropped: liveBefore.totalDropped,
-        beforeMinFps: liveBefore.minFps,
-      });
-      showToast(`已应用「${rec.title}」并热生效，不满意可随时撤销`, 'ok');
-      if (onSettingsApplied) {
-        await onSettingsApplied();
-      }
-      await runAnalysis(symptom);
-    } finally {
-      setApplyingCat(null);
-    }
-  };
+  const handleApplyTuning = (rec: TuningRecommendation) =>
+    applyTuningRecommendation(
+      rec,
+      state,
+      report,
+      symptom,
+      setApplyingCat,
+      setLastApplied,
+      showToast,
+      onSettingsApplied,
+      runAnalysis,
+    );
 
-  const handleUndoTuning = async () => {
-    if (!lastApplied || Object.keys(lastApplied.undoPatch).length === 0) return;
-    setUndoing(true);
-    try {
-      const r = await apiPost('/api/admin/settings', {
-        ...lastApplied.undoPatch,
-        tuning_action: 'undo',
-        tuning_category: lastApplied.category,
-      });
-      if (!r.ok) {
-        showToast(r.data.error || '撤销上次调优失败', 'err');
-        return;
-      }
-      showToast(`已撤销「${lastApplied.title}」并恢复原配置`, 'ok');
-      setLastApplied(null);
-      if (onSettingsApplied) {
-        await onSettingsApplied();
-      }
-      await runAnalysis(symptom);
-    } finally {
-      setUndoing(false);
-    }
-  };
+  const handleUndoTuning = () =>
+    undoLastTuning(
+      lastApplied,
+      symptom,
+      setUndoing,
+      setLastApplied,
+      showToast,
+      onSettingsApplied,
+      runAnalysis,
+    );
 
-  const overallBadge = report
-    ? report.overall_status === 'error'
-      ? { cls: 'badge err', text: '发现异常' }
-      : report.overall_status === 'warn'
-        ? { cls: 'badge warn', text: '存在警告' }
-        : { cls: 'badge ok', text: '运行正常' }
-    : null;
-
-  const downloadDebugBundle = async () => {
-    const r = await api('/api/admin/debug/bundle');
-    if (!r.ok) {
-      showToast(r.data?.error || '导出诊断包失败', 'err');
-      return;
-    }
-    const blob = new Blob([JSON.stringify(r.data, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `idis-debug-bundle-${Math.floor(Date.now() / 1000)}.json`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-    showToast('已导出原始诊断包 JSON', 'ok');
-  };
+  const overallBadge = getOverallBadge(report);
+  const downloadDebugBundle = () => triggerDebugBundleDownload(showToast);
 
   return (
     <CollapsibleCard
@@ -325,7 +862,6 @@ export function DiagnosticsCard({ state, autoRunTrigger = 0, onSettingsApplied }
         </>
       }
     >
-
       <div class="sku-form">
         <div class="sku-row">
           <div class="sku-label">遇到的问题</div>
@@ -349,374 +885,50 @@ export function DiagnosticsCard({ state, autoRunTrigger = 0, onSettingsApplied }
       {report && graphLayout && (
         <div id="diagResultArea" style={{ marginTop: '12px' }}>
           {/* Overall Summary & One-Click Issue / Copy Actions */}
-          <div
-            class="sub-panel"
-            style={{
-              display: 'flex',
-              justifyContent: 'space-between',
-              alignItems: 'center',
-              flexWrap: 'wrap',
-              gap: '10px',
-              marginTop: 0,
-            }}
-          >
-            <div style={{ flex: '1 1 280px', minWidth: 0 }}>
-              <div id="diagSummaryText" style={{ fontWeight: 600, fontSize: '13.5px' }}>
-                {report.summary}
-              </div>
-              <div style={{ color: 'var(--muted)', fontSize: '11.5px', marginTop: '2px' }}>
-                已扫描 {report.analyzed_log_count} 条日志 / {report.analyzed_event_count} 条运行事件 / {report.analyzed_client_event_count ?? 0} 条前端事件（近 {Math.round(report.recent_window_secs / 60)} 分钟活跃窗口）· 点击下方图谱节点可查看详情
-              </div>
-            </div>
-            <div class="row" style={{ gap: '8px' }}>
-              {report.has_crash_record && (
-                <button
-                  type="button"
-                  id="btnClearCrashRecord"
-                  class="danger"
-                  title="反馈问题后可清除本地崩溃标记"
-                  onClick={() => void handleClearCrash()}
-                >
-                  清除崩溃标记
-                </button>
-              )}
-              <button
-                type="button"
-                id="btnCopyDiagReport"
-                onClick={() => copyText(report.feedback_markdown, () => showToast('已复制脱敏诊断报告到剪贴板', 'ok'))}
-              >
-                复制反馈报告
-              </button>
-              <button
-                type="button"
-                id="btnOpenDiagIssue"
-                class="ok"
-                title="自动预填标题、标签与脱敏报告并打开 GitHub Issue 页面"
-                onClick={handleOpenIssue}
-              >
-                一键提 GitHub Issue ↗
-              </button>
-            </div>
-          </div>
+          <DiagSummaryPanel
+            report={report}
+            onClearCrash={handleClearCrash}
+            onCopyReport={() => copyText(report.feedback_markdown, () => showToast('已复制脱敏诊断报告到剪贴板', 'ok'))}
+            onOpenIssue={handleOpenIssue}
+          />
 
           {/* Before/After Effect Feedback & One-Click Undo for Last Applied Tuning */}
-          {lastApplied && (() => {
-            const liveNow = summarizeLiveTelemetry(state);
-            const deltaParts: string[] = [];
-            if (lastApplied.beforeMaxRtt !== null && liveNow.maxRtt !== null) {
-              deltaParts.push(`RTT ${lastApplied.beforeMaxRtt}ms → ${liveNow.maxRtt}ms`);
-            }
-            if (lastApplied.beforeMinFps !== null && liveNow.minFps !== null) {
-              deltaParts.push(`实测帧率 ${lastApplied.beforeMinFps.toFixed(1)} → ${liveNow.minFps.toFixed(1)} fps`);
-            }
-            const statusLabels: Record<string, string> = {
-              ok: '运行正常',
-              info: '常规提示',
-              warn: '存在风险',
-              error: '发现异常',
-            };
-            if (lastApplied.beforeStatus !== report.overall_status) {
-              deltaParts.push(
-                `自检状态 ${statusLabels[lastApplied.beforeStatus] || lastApplied.beforeStatus} → ${statusLabels[report.overall_status] || report.overall_status}`,
-              );
-            }
-            const hasUndo = Object.keys(lastApplied.undoPatch).length > 0;
-            return (
-              <div
-                id="diagTuningUndoBar"
-                class="sub-panel"
-                style={{
-                  marginTop: '10px',
-                  borderColor: 'rgba(63, 185, 80, 0.5)',
-                  background: 'rgba(63, 185, 80, 0.08)',
-                }}
-              >
-                <div class="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
-                  <div style={{ flex: '1 1 240px', minWidth: 0, fontSize: '12px' }}>
-                    <strong style={{ color: 'var(--ok)' }}>已应用「{lastApplied.title}」</strong>
-                    <div style={{ color: 'var(--muted)', marginTop: '2px' }}>
-                      {deltaParts.length > 0
-                        ? `实时对比：${deltaParts.join(' · ')}（可继续观察 15 秒或随时撤销）`
-                        : '配置已热生效并持久化；若画面不符合预期，可随时一键恢复原参数。'}
-                    </div>
-                  </div>
-                  <div class="row" style={{ gap: '6px' }}>
-                    {hasUndo && (
-                      <button
-                        type="button"
-                        id="btnUndoTuning"
-                        disabled={undoing || applyingCat !== null}
-                        onClick={() => void handleUndoTuning()}
-                      >
-                        {undoing ? '恢复中…' : '↩ 撤销上次调优'}
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => setLastApplied(null)}
-                    >
-                      关闭提示
-                    </button>
-                  </div>
-                </div>
-              </div>
-            );
-          })()}
+          {lastApplied && (
+            <TuningUndoBar
+              lastApplied={lastApplied}
+              report={report}
+              state={state}
+              undoing={undoing}
+              applyingCat={applyingCat}
+              onUndo={handleUndoTuning}
+              onDismiss={() => setLastApplied(null)}
+            />
+          )}
 
           {/* Quantitative Resolution / Decode / Network Tuning Recommendations */}
           {report.recommended_tuning && report.recommended_tuning.length > 0 && (
-            <div id="diagTuningBox" style={{ marginTop: '10px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              {report.recommended_tuning.map((rec) => (
-                <div
-                  key={rec.category}
-                  class="sub-panel"
-                  style={{
-                    marginTop: 0,
-                    borderColor: 'rgba(210, 153, 34, 0.55)',
-                    background: 'rgba(210, 153, 34, 0.06)',
-                  }}
-                >
-                  <div class="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
-                    <div style={{ flex: '1 1 260px', minWidth: 0 }}>
-                      <div style={{ fontWeight: 600, fontSize: '13px' }}>{rec.title}</div>
-                      <div style={{ color: 'var(--muted)', fontSize: '12px', marginTop: '2px' }}>
-                        {rec.summary}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      class="primary"
-                      id={`btnApplyTuning-${rec.category}`}
-                      disabled={applyingCat !== null}
-                      onClick={() => void handleApplyTuning(rec)}
-                    >
-                      {applyingCat === rec.category ? '应用中…' : '一键应用建议配置'}
-                    </button>
-                  </div>
-                  <div style={{ marginTop: '8px', display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12px' }}>
-                    {rec.changes.map((ch) => (
-                      <div key={ch.key} style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'baseline' }}>
-                        <span class="badge warn">{ch.label}</span>
-                        <span>
-                          <code style={{ color: 'var(--muted)' }}>{ch.current}</code>
-                          {' → '}
-                          <strong style={{ color: 'var(--ok)' }}>{ch.recommended}</strong>
-                        </span>
-                        <span style={{ color: 'var(--muted)' }}>（{ch.reason}）</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
+            <TuningRecommendationsBox
+              recommendations={report.recommended_tuning}
+              applyingCat={applyingCat}
+              onApply={handleApplyTuning}
+            />
           )}
 
           {/* Interactive 3-Layer SVG Causal Knowledge Graph */}
-          <div class="diag-graph-wrap">
-            <svg
-              id="diagGraphSvg"
-              class="diag-graph-svg"
-              viewBox={`0 0 ${SVG_W} ${graphLayout.svgH}`}
-              role="img"
-              aria-label="子系统故障因果图谱"
-            >
-              <defs>
-                <marker id="diagArrowMuted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
-                  <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="rgba(139,148,158,0.45)" />
-                </marker>
-                <marker id="diagArrowActive" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-                  <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#f85149" />
-                </marker>
-                <marker id="diagArrowFocus" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
-                  <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#58a6ff" />
-                </marker>
-              </defs>
-
-              {/* Column headers */}
-              {LAYER_TITLES.map((title, idx) => (
-                <text
-                  key={title}
-                  x={COL_X[idx] + NODE_W / 2}
-                  y={18}
-                  text-anchor="middle"
-                  fill="#8b949e"
-                  font-size="11.5"
-                  font-weight="600"
-                >
-                  {title}
-                </text>
-              ))}
-
-              {/* Causal edges */}
-              {report.edges.map((e) => {
-                const p1 = graphLayout.pos[e.from];
-                const p2 = graphLayout.pos[e.to];
-                if (!p1 || !p2) return null;
-                const sameCol = Math.abs(p1.x - p2.x) < 10;
-                let d: string;
-                if (sameCol) {
-                  const sideX = p1.x + NODE_W + 14;
-                  d = `M ${p1.x + NODE_W} ${p1.cy} C ${sideX} ${p1.cy}, ${sideX} ${p2.cy}, ${p2.x + NODE_W} ${p2.cy}`;
-                } else {
-                  const goingRight = p2.x > p1.x;
-                  const x1 = goingRight ? p1.x + NODE_W : p1.x;
-                  const x2 = goingRight ? p2.x : p2.x + NODE_W;
-                  const mx = (x1 + x2) / 2;
-                  d = `M ${x1} ${p1.cy} C ${mx} ${p1.cy}, ${mx} ${p2.cy}, ${x2} ${p2.cy}`;
-                }
-                const touchesSelected = selectedNodeId && (e.from === selectedNodeId || e.to === selectedNodeId);
-                const stroke = e.active
-                  ? '#f85149'
-                  : touchesSelected
-                    ? '#58a6ff'
-                    : 'rgba(139,148,158,0.25)';
-                const sw = e.active ? 2.2 : touchesSelected ? 1.6 : 1;
-                const marker = e.active
-                  ? 'url(#diagArrowActive)'
-                  : touchesSelected
-                    ? 'url(#diagArrowFocus)'
-                    : 'url(#diagArrowMuted)';
-                return (
-                  <path
-                    key={`${e.from}->${e.to}`}
-                    d={d}
-                    fill="none"
-                    stroke={stroke}
-                    stroke-width={sw}
-                    stroke-dasharray={e.active ? undefined : (touchesSelected ? '4 2' : undefined)}
-                    marker-end={marker}
-                  >
-                    <title>{e.reason}</title>
-                  </path>
-                );
-              })}
-
-              {/* Subsystem nodes */}
-              {report.nodes.map((n) => {
-                const p = graphLayout.pos[n.id];
-                if (!p) return null;
-                const c = nodeColors(n);
-                const isSelected = selectedNodeId === n.id;
-                const isRoot = n.role === 'root_cause';
-                const dimmed = !n.symptom_relevant && n.status === 'ok' && !isSelected;
-                return (
-                  <g
-                    key={n.id}
-                    class="diag-node-g"
-                    data-diag-node={n.id}
-                    opacity={dimmed ? 0.55 : 1}
-                    onClick={() => setSelectedNodeId((cur) => (cur === n.id ? '' : n.id))}
-                  >
-                    {isRoot && (
-                      <rect
-                        x={p.x - 3}
-                        y={p.y - 3}
-                        width={NODE_W + 6}
-                        height={NODE_H + 6}
-                        rx={10}
-                        fill="none"
-                        stroke={c.stroke}
-                        stroke-width="1.5"
-                        stroke-opacity="0.55"
-                      />
-                    )}
-                    <rect
-                      class="diag-node-box"
-                      x={p.x}
-                      y={p.y}
-                      width={NODE_W}
-                      height={NODE_H}
-                      rx={8}
-                      fill={c.fill}
-                      stroke={isSelected ? '#58a6ff' : c.stroke}
-                      stroke-width={isSelected ? 2.4 : 1.3}
-                    />
-                    <circle cx={p.x + 14} cy={p.cy} r={4.5} fill={c.dot} />
-                    <text
-                      x={p.x + 26}
-                      y={p.cy + 4}
-                      fill={c.text}
-                      font-size="12.5"
-                      font-weight={isRoot || isSelected ? '700' : '500'}
-                    >
-                      {n.short_label}
-                    </text>
-                    {isRoot && (
-                      <text
-                        x={p.x + NODE_W - 10}
-                        y={p.cy + 4}
-                        text-anchor="end"
-                        fill="#ff7b72"
-                        font-size="10.5"
-                        font-weight="700"
-                      >
-                        根因
-                      </text>
-                    )}
-                    {n.role === 'downstream' && (
-                      <text
-                        x={p.x + NODE_W - 10}
-                        y={p.cy + 4}
-                        text-anchor="end"
-                        fill="#f8e3a1"
-                        font-size="10.5"
-                        font-weight="600"
-                      >
-                        受影响
-                      </text>
-                    )}
-                    <title>{`${n.label}（点击查看诊断详情）`}</title>
-                  </g>
-                );
-              })}
-            </svg>
-          </div>
+          <DiagCausalGraph
+            report={report}
+            graphLayout={graphLayout}
+            selectedNodeId={selectedNodeId}
+            onToggleNode={(id) => setSelectedNodeId((cur) => (cur === id ? '' : id))}
+          />
 
           {/* Ranked Scope Details */}
-          <div id="diagScopeList" style={{ marginTop: '10px' }}>
-            {displayScopes.length === 0 ? (
-              <div class="diag-scope-item sev-ok" style={{ fontSize: '12.5px', color: 'var(--muted)' }}>
-                所有 {report.nodes.length} 个子系统（含浏览器渲染端）当前均无异常告警；如果问题刚才发生但未捕获，可先在下方「系统信息与诊断」打开「调试日志」，复现问题后再点「重新分析」或直接点「一键提 GitHub Issue」。
-              </div>
-            ) : (
-              displayScopes.map((n) => {
-                const rb = roleBadge(n.role);
-                const causeLabels = n.caused_by
-                  .map((cid) => nodeMap.get(cid)?.label || cid)
-                  .join(' / ');
-                return (
-                  <div
-                    key={n.id}
-                    class={`diag-scope-item sev-${n.status}`}
-                    data-scope-node={n.id}
-                    style={selectedNodeId === n.id ? { borderColor: 'var(--accent)' } : undefined}
-                  >
-                    <div class="row" style={{ gap: '6px' }}>
-                      <strong>{n.label}</strong>
-                      <span class={rb.cls}>{rb.text}</span>
-                      {causeLabels && (
-                        <span class="badge info">← 由 {causeLabels} 引发</span>
-                      )}
-                    </div>
-                    <div style={{ fontSize: '12.5px', marginTop: '6px', color: 'var(--text)' }}>
-                      建议排查：{n.remediation}
-                    </div>
-                    {n.evidence.length > 0 && (
-                      <ul class="diag-evidence-list">
-                        {n.evidence.map((ev, idx) => (
-                          <li key={`${ev.summary}-${idx}`}>
-                            <strong>{ev.summary}</strong>
-                            {ev.count > 1 && ` (×${ev.count})`}
-                            {ev.detail && <> — <code>{ev.detail}</code></>}
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </div>
-                );
-              })
-            )}
-          </div>
+          <DiagScopeList
+            report={report}
+            displayScopes={displayScopes}
+            nodeMap={nodeMap}
+            selectedNodeId={selectedNodeId}
+          />
 
           {/* Transparent sanitized report preview */}
           <details class="adv-section" style={{ marginTop: '10px' }}>

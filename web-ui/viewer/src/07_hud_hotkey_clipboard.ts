@@ -150,13 +150,97 @@ function setFsHudPositionPx(desiredLeft, desiredTop, pointerClientX?: number) {
   syncFsHudCustomPosition();
 }
 
-(function initFsHudHoverAndDrag() {
-  loadFsHudCustomPosition();
-  const hud = document.getElementById('fsHud');
-  const handle = document.getElementById('fsHudDragHandle');
-  const pull = document.getElementById('fsHudPull');
-  if (!hud || !hud.addEventListener) return;
+function canStartFsHudDrag(handle, target) {
+  if (!isFloatingHudMode()) return false;
+  if (handle && (target === handle || (handle.contains && handle.contains(target)))) return true;
+  if (!target || !target.closest) return false;
+  return !target.closest('button, input, select, textarea, a');
+}
 
+function startFsHudDrag(hud, el, kind, clientX, clientY, pointerId) {
+  const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 16, top: 14 };
+  el.classList.remove('hud-bottom');
+  fsHudDragState = {
+    el,
+    kind,
+    pointerId,
+    startX: clientX,
+    startY: clientY,
+    startLeft: rect.left,
+    startTop: rect.top,
+    lastLeft: rect.left,
+    lastTop: rect.top,
+    lastClientX: clientX,
+    moved: false,
+  };
+  el.classList.add('hud-dragging');
+  if (kind === 'hud') {
+    hud.classList.remove('idle');
+    if (fsHudTimer) {
+      clearTimeout(fsHudTimer);
+      fsHudTimer = null;
+    }
+  }
+}
+
+function moveFsHudDrag(clientX, clientY) {
+  if (!fsHudDragState) return;
+  const dx = clientX - fsHudDragState.startX;
+  const dy = clientY - fsHudDragState.startY;
+  const threshold = fsHudDragState.kind === 'pull' ? 5 : 3;
+  if (!fsHudDragState.moved && Math.hypot(dx, dy) < threshold) return;
+  fsHudDragState.moved = true;
+  fsHudDragState.lastClientX = clientX;
+  const desiredLeft = fsHudDragState.startLeft + dx;
+  const desiredTop = fsHudDragState.startTop + dy;
+  const fallbackW = fsHudDragState.kind === 'pull' ? 28 : 320;
+  const fallbackH = fsHudDragState.kind === 'pull' ? 22 : 40;
+  const metrics = moveFsHudElementFreePx(fsHudDragState.el, desiredLeft, desiredTop, fallbackW, fallbackH);
+  if (metrics) {
+    fsHudDragState.lastLeft = metrics.clampedLeft;
+    fsHudDragState.lastTop = metrics.clampedTop;
+  }
+}
+
+function endFsHudDrag(isCancel) {
+  if (!fsHudDragState) return;
+  const state = fsHudDragState;
+  fsHudDragState = null;
+  if (state.el) state.el.classList.remove('hud-dragging');
+  if (state.moved) {
+    const fallbackW = state.kind === 'pull' ? 28 : 320;
+    const fallbackH = state.kind === 'pull' ? 22 : 40;
+    const snapped = computeSnappedFsHudPos(
+      state.el,
+      state.lastLeft,
+      state.lastTop,
+      fallbackW,
+      fallbackH,
+      state.lastClientX,
+    );
+    fsHudCustomPos = { side: snapped.side, ry: snapped.ry };
+    saveFsHudCustomPosition();
+    syncFsHudCustomPosition();
+    if (state.kind === 'pull') lastPullDragEndAt = Date.now();
+  } else if (!isCancel && state.kind === 'pull') {
+    lastPullDragEndAt = Date.now();
+    wakeFsHud(true);
+    syncFsHudCustomPosition();
+    return;
+  }
+  if (state.kind === 'hud' && isFloatingHudMode() && !fsHudHovered) {
+    wakeFsHud(true);
+  }
+}
+
+function isFsHudDragPointerMatch(e) {
+  if (!fsHudDragState) return false;
+  return fsHudDragState.pointerId === undefined
+    || e.pointerId === undefined
+    || fsHudDragState.pointerId === e.pointerId;
+}
+
+function bindFsHudHoverAndHandleEvents(hud, handle) {
   hud.addEventListener('pointerenter', () => {
     fsHudHovered = true;
     if (fsHudTimer) {
@@ -170,7 +254,6 @@ function setFsHudPositionPx(desiredLeft, desiredTop, pointerClientX?: number) {
       wakeFsHud(true);
     }
   });
-
   if (handle) {
     handle.addEventListener('dblclick', (e) => {
       e.preventDefault();
@@ -178,96 +261,12 @@ function setFsHudPositionPx(desiredLeft, desiredTop, pointerClientX?: number) {
       resetFsHudPosition();
     });
   }
-
-  const canStartHudDrag = (target) => {
-    if (!isFloatingHudMode()) return false;
-    if (handle && (target === handle || (handle.contains && handle.contains(target)))) return true;
-    if (!target || !target.closest) return false;
-    return !target.closest('button, input, select, textarea, a');
-  };
-
-  const startDrag = (el, kind, clientX, clientY, pointerId) => {
-    const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 16, top: 14 };
-    el.classList.remove('hud-bottom');
-    fsHudDragState = {
-      el,
-      kind,
-      pointerId,
-      startX: clientX,
-      startY: clientY,
-      startLeft: rect.left,
-      startTop: rect.top,
-      lastLeft: rect.left,
-      lastTop: rect.top,
-      lastClientX: clientX,
-      moved: false,
-    };
-    el.classList.add('hud-dragging');
-    if (kind === 'hud') {
-      hud.classList.remove('idle');
-      if (fsHudTimer) {
-        clearTimeout(fsHudTimer);
-        fsHudTimer = null;
-      }
-    }
-  };
-
-  const moveDrag = (clientX, clientY) => {
-    if (!fsHudDragState) return;
-    const dx = clientX - fsHudDragState.startX;
-    const dy = clientY - fsHudDragState.startY;
-    const threshold = fsHudDragState.kind === 'pull' ? 5 : 3;
-    if (!fsHudDragState.moved && Math.hypot(dx, dy) < threshold) return;
-    fsHudDragState.moved = true;
-    fsHudDragState.lastClientX = clientX;
-    const desiredLeft = fsHudDragState.startLeft + dx;
-    const desiredTop = fsHudDragState.startTop + dy;
-    const fallbackW = fsHudDragState.kind === 'pull' ? 28 : 320;
-    const fallbackH = fsHudDragState.kind === 'pull' ? 22 : 40;
-    const metrics = moveFsHudElementFreePx(fsHudDragState.el, desiredLeft, desiredTop, fallbackW, fallbackH);
-    if (metrics) {
-      fsHudDragState.lastLeft = metrics.clampedLeft;
-      fsHudDragState.lastTop = metrics.clampedTop;
-    }
-  };
-
-  const endDrag = (isCancel) => {
-    if (!fsHudDragState) return;
-    const state = fsHudDragState;
-    fsHudDragState = null;
-    if (state.el) state.el.classList.remove('hud-dragging');
-    if (state.moved) {
-      const fallbackW = state.kind === 'pull' ? 28 : 320;
-      const fallbackH = state.kind === 'pull' ? 22 : 40;
-      const snapped = computeSnappedFsHudPos(
-        state.el,
-        state.lastLeft,
-        state.lastTop,
-        fallbackW,
-        fallbackH,
-        state.lastClientX,
-      );
-      fsHudCustomPos = { side: snapped.side, ry: snapped.ry };
-      saveFsHudCustomPosition();
-      syncFsHudCustomPosition();
-      if (state.kind === 'pull') lastPullDragEndAt = Date.now();
-    } else if (!isCancel && state.kind === 'pull') {
-      lastPullDragEndAt = Date.now();
-      wakeFsHud(true);
-      syncFsHudCustomPosition();
-      return;
-    }
-    if (state.kind === 'hud' && isFloatingHudMode() && !fsHudHovered) {
-      wakeFsHud(true);
-    }
-  };
-
   hud.addEventListener('pointerdown', (e) => {
     if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
-    if (!canStartHudDrag(e.target)) return;
+    if (!canStartFsHudDrag(handle, e.target)) return;
     e.preventDefault();
     e.stopPropagation();
-    startDrag(hud, 'hud', e.clientX, e.clientY, e.pointerId);
+    startFsHudDrag(hud, hud, 'hud', e.clientX, e.clientY, e.pointerId);
     if (hud.setPointerCapture && e.pointerId !== undefined) {
       try { hud.setPointerCapture(e.pointerId); } catch (_) {}
     }
@@ -276,88 +275,103 @@ function setFsHudPositionPx(desiredLeft, desiredTop, pointerClientX?: number) {
     // Do NOT leave fsHudDragState stuck if browser cancels capture mid-drag;
     // window-level pointermove/pointerup still tracks active drags cleanly.
   });
+}
 
-  if (pull && pull.addEventListener) {
-    pull.addEventListener('pointerdown', (e) => {
-      if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
-      if (!isFloatingHudMode()) return;
-      e.preventDefault();
-      e.stopPropagation();
-      startDrag(pull, 'pull', e.clientX, e.clientY, e.pointerId);
-      if (pull.setPointerCapture && e.pointerId !== undefined) {
-        try { pull.setPointerCapture(e.pointerId); } catch (_) {}
-      }
-    });
-    pull.addEventListener('mousedown', (e) => {
-      e.stopPropagation();
-    });
-    pull.addEventListener('click', (e) => {
-      e.stopPropagation();
-      // Keyboard / synthetic click fallback when pointerdown/up did not already handle tap
-      if (Date.now() - lastPullDragEndAt < 350) return;
-      wakeFsHud(true);
-      syncFsHudCustomPosition();
-    });
-    pull.addEventListener('dblclick', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      resetFsHudPosition();
-    });
-    pull.addEventListener('touchstart', (e) => {
-      if (fsHudDragState || !e.touches || e.touches.length !== 1) return;
-      if (!isFloatingHudMode()) return;
-      e.preventDefault();
-      e.stopPropagation();
-      startDrag(pull, 'pull', e.touches[0].clientX, e.touches[0].clientY, 'touch');
-    }, { passive: false });
-  }
-
-  if (typeof window !== 'undefined' && window.addEventListener) {
-    window.addEventListener('pointermove', (e) => {
-      if (!fsHudDragState) return;
-      if (fsHudDragState.pointerId !== undefined && e.pointerId !== undefined && fsHudDragState.pointerId !== e.pointerId) return;
-      e.preventDefault();
-      moveDrag(e.clientX, e.clientY);
-    }, { passive: false });
-    window.addEventListener('pointerup', (e) => {
-      if (!fsHudDragState) return;
-      if (fsHudDragState.pointerId !== undefined && e.pointerId !== undefined && fsHudDragState.pointerId !== e.pointerId) return;
-      const dragEl = fsHudDragState.el;
-      if (dragEl && dragEl.releasePointerCapture && e.pointerId !== undefined) {
-        try { dragEl.releasePointerCapture(e.pointerId); } catch (_) {}
-      }
-      endDrag(false);
-    });
-    window.addEventListener('pointercancel', (e) => {
-      if (!fsHudDragState) return;
-      if (fsHudDragState.pointerId !== undefined && e.pointerId !== undefined && fsHudDragState.pointerId !== e.pointerId) return;
-      endDrag(true);
-    });
-    // Fallback for browsers/WebViews where touch events fire without Pointer Events capture
-    hud.addEventListener('touchstart', (e) => {
-      if (fsHudDragState || !e.touches || e.touches.length !== 1) return;
-      if (!canStartHudDrag(e.target)) return;
-      e.preventDefault();
-      e.stopPropagation();
-      startDrag(hud, 'hud', e.touches[0].clientX, e.touches[0].clientY, 'touch');
-    }, { passive: false });
-    window.addEventListener('touchmove', (e) => {
-      if (!fsHudDragState || fsHudDragState.pointerId !== 'touch' || !e.touches || !e.touches.length) return;
-      e.preventDefault();
-      moveDrag(e.touches[0].clientX, e.touches[0].clientY);
-    }, { passive: false });
-    window.addEventListener('touchend', () => {
-      if (fsHudDragState && fsHudDragState.pointerId === 'touch') endDrag(false);
-    });
-    window.addEventListener('touchcancel', () => {
-      if (fsHudDragState && fsHudDragState.pointerId === 'touch') endDrag(true);
-    });
-    window.addEventListener('blur', () => endDrag(true));
-    window.addEventListener('resize', syncFsHudCustomPosition);
-    if (window.visualViewport && typeof window.visualViewport.addEventListener === 'function') {
-      window.visualViewport.addEventListener('resize', syncFsHudCustomPosition);
-      window.visualViewport.addEventListener('scroll', syncFsHudCustomPosition);
+function bindFsHudPullEvents(hud, pull) {
+  if (!pull || !pull.addEventListener) return;
+  pull.addEventListener('pointerdown', (e) => {
+    if (e.button !== undefined && e.button !== 0 && e.pointerType === 'mouse') return;
+    if (!isFloatingHudMode()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    startFsHudDrag(hud, pull, 'pull', e.clientX, e.clientY, e.pointerId);
+    if (pull.setPointerCapture && e.pointerId !== undefined) {
+      try { pull.setPointerCapture(e.pointerId); } catch (_) {}
     }
+  });
+  pull.addEventListener('mousedown', (e) => {
+    e.stopPropagation();
+  });
+  pull.addEventListener('click', (e) => {
+    e.stopPropagation();
+    // Keyboard / synthetic click fallback when pointerdown/up did not already handle tap
+    if (Date.now() - lastPullDragEndAt < 350) return;
+    wakeFsHud(true);
+    syncFsHudCustomPosition();
+  });
+  pull.addEventListener('dblclick', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    resetFsHudPosition();
+  });
+  pull.addEventListener('touchstart', (e) => {
+    if (fsHudDragState || !e.touches || e.touches.length !== 1) return;
+    if (!isFloatingHudMode()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    startFsHudDrag(hud, pull, 'pull', e.touches[0].clientX, e.touches[0].clientY, 'touch');
+  }, { passive: false });
+}
+
+function bindFsHudWindowPointerEvents() {
+  window.addEventListener('pointermove', (e) => {
+    if (!isFsHudDragPointerMatch(e)) return;
+    e.preventDefault();
+    moveFsHudDrag(e.clientX, e.clientY);
+  }, { passive: false });
+  window.addEventListener('pointerup', (e) => {
+    if (!isFsHudDragPointerMatch(e)) return;
+    const dragEl = fsHudDragState.el;
+    if (dragEl && dragEl.releasePointerCapture && e.pointerId !== undefined) {
+      try { dragEl.releasePointerCapture(e.pointerId); } catch (_) {}
+    }
+    endFsHudDrag(false);
+  });
+  window.addEventListener('pointercancel', (e) => {
+    if (!isFsHudDragPointerMatch(e)) return;
+    endFsHudDrag(true);
+  });
+  window.addEventListener('blur', () => endFsHudDrag(true));
+  window.addEventListener('resize', syncFsHudCustomPosition);
+  if (window.visualViewport && typeof window.visualViewport.addEventListener === 'function') {
+    window.visualViewport.addEventListener('resize', syncFsHudCustomPosition);
+    window.visualViewport.addEventListener('scroll', syncFsHudCustomPosition);
+  }
+}
+
+function bindFsHudTouchFallbackEvents(hud, handle) {
+  // Fallback for browsers/WebViews where touch events fire without Pointer Events capture
+  hud.addEventListener('touchstart', (e) => {
+    if (fsHudDragState || !e.touches || e.touches.length !== 1) return;
+    if (!canStartFsHudDrag(handle, e.target)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    startFsHudDrag(hud, hud, 'hud', e.touches[0].clientX, e.touches[0].clientY, 'touch');
+  }, { passive: false });
+  window.addEventListener('touchmove', (e) => {
+    if (!fsHudDragState || fsHudDragState.pointerId !== 'touch' || !e.touches || !e.touches.length) return;
+    e.preventDefault();
+    moveFsHudDrag(e.touches[0].clientX, e.touches[0].clientY);
+  }, { passive: false });
+  window.addEventListener('touchend', () => {
+    if (fsHudDragState && fsHudDragState.pointerId === 'touch') endFsHudDrag(false);
+  });
+  window.addEventListener('touchcancel', () => {
+    if (fsHudDragState && fsHudDragState.pointerId === 'touch') endFsHudDrag(true);
+  });
+}
+
+(function initFsHudHoverAndDrag() {
+  loadFsHudCustomPosition();
+  const hud = document.getElementById('fsHud');
+  const handle = document.getElementById('fsHudDragHandle');
+  const pull = document.getElementById('fsHudPull');
+  if (!hud || !hud.addEventListener) return;
+  bindFsHudHoverAndHandleEvents(hud, handle);
+  bindFsHudPullEvents(hud, pull);
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    bindFsHudWindowPointerEvents();
+    bindFsHudTouchFallbackEvents(hud, handle);
   }
 })();
 
@@ -486,34 +500,41 @@ loadControlLocalCursorPref();
 updateControlHotkeyPopoverUi();
 syncLocalCursorToggleUi();
 
+function isWakeFsHudBlockedByPull(evOrForce) {
+  if (evOrForce === true) return false;
+  if (fsHudDragState && fsHudDragState.kind === 'pull') return true;
+  if (Date.now() - lastPullDragEndAt < 500) return true;
+  return !!(evOrForce && evOrForce.target && evOrForce.target.closest && evOrForce.target.closest('#fsHudPull'));
+}
+
+function isWakeFsHudEdgeAllowedInControl(evOrForce) {
+  let cx = null;
+  if (evOrForce && typeof evOrForce.clientX === 'number') {
+    cx = evOrForce.clientX;
+  } else if (evOrForce && evOrForce.touches && evOrForce.touches[0] && typeof evOrForce.touches[0].clientX === 'number') {
+    cx = evOrForce.touches[0].clientX;
+  }
+  if (cx === null) return false;
+  const dockedSide = fsHudCustomPos ? fsHudCustomPos.side : 'right';
+  if (dockedSide === 'left') {
+    return cx <= 20;
+  }
+  const vp = getFloatingHudViewportRect();
+  return cx >= vp.left + vp.width - 20;
+}
+
 function wakeFsHud(evOrForce) {
   if (!isFloatingHudMode()) return;
   const hud = document.getElementById('fsHud');
   if (!hud) return;
   // Never expand #fsHud while the user is grabbing/dragging the collapsed #fsHudPull icon
   // (moving the pointer across #viewerStage would otherwise hide #fsHudPull mid-drag).
-  if (evOrForce !== true) {
-    if (fsHudDragState && fsHudDragState.kind === 'pull') return;
-    if (Date.now() - lastPullDragEndAt < 500) return;
-    if (evOrForce && evOrForce.target && evOrForce.target.closest && evOrForce.target.closest('#fsHudPull')) return;
-  }
+  if (isWakeFsHudBlockedByPull(evOrForce)) return;
   // While remote control is active, normal pointer/touch events on the remote desktop must NOT
   // pop up the floating HUD over the screen area (only docked left/right edge hover <= 20px or
   // explicit pull-tab / force wakes it), eliminating accidental clicks on fullscreen/screen controls.
-  if (evOrForce !== true && isRemoteControlActive()) {
-    let cx = null;
-    if (evOrForce && typeof evOrForce.clientX === 'number') {
-      cx = evOrForce.clientX;
-    } else if (evOrForce && evOrForce.touches && evOrForce.touches[0] && typeof evOrForce.touches[0].clientX === 'number') {
-      cx = evOrForce.touches[0].clientX;
-    }
-    const dockedSide = fsHudCustomPos ? fsHudCustomPos.side : 'right';
-    if (dockedSide === 'left') {
-      if (cx === null || cx > 20) return;
-    } else {
-      const vp = getFloatingHudViewportRect();
-      if (cx === null || cx < vp.left + vp.width - 20) return;
-    }
+  if (evOrForce !== true && isRemoteControlActive() && !isWakeFsHudEdgeAllowedInControl(evOrForce)) {
+    return;
   }
   hud.classList.remove('idle');
   if (fsHudTimer) clearTimeout(fsHudTimer);

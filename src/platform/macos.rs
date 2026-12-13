@@ -1134,7 +1134,8 @@ impl DisplayBackend for MacOsBackend {
 
     fn install_power_source_callback(&self, cb: std::sync::Arc<dyn Fn() + Send + Sync>) -> bool {
         use std::sync::{Arc, Mutex, OnceLock};
-        static POWER_CB: OnceLock<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = OnceLock::new();
+        type PowerSourceFn = Arc<dyn Fn() + Send + Sync>;
+        static POWER_CB: OnceLock<Mutex<Option<PowerSourceFn>>> = OnceLock::new();
         extern "C" fn power_source_trampoline() {
             if let Some(lock) = POWER_CB.get() {
                 let handler = lock.lock().ok().and_then(|g| g.clone());

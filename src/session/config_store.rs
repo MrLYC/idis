@@ -1763,6 +1763,10 @@ impl SessionRegistry {
         self.sidecar_touch.load(Ordering::Acquire)
     }
 
+    pub fn sidecar_tap_ready(&self) -> Option<bool> {
+        self.backend.sidecar_tap_ready()
+    }
+
     /// Dynamically toggle macOS Sidecar-style iPad touch (hide cursor during iPad touch; restore to previous screen/position on physical mouse move).
     pub fn set_sidecar_touch(&self, enabled: bool) {
         self.set_sidecar_touch_inner(enabled, true);

@@ -821,7 +821,7 @@ pub(super) fn classify_browser_fault(kind: &str) -> (Severity, &'static str, &'s
         "p2p_ice_failed" => (
             Severity::Warn,
             "浏览器 WebRTC P2P 连接建立失败（已自动回退直连）",
-            "局域网可能屏蔽了 P2P，可在「显示与手势 → 进阶调优」关闭 P2P。",
+            "局域网可能屏蔽了 P2P，可在「全局配置」关闭 P2P。",
             "src/web/viewer.html",
         ),
         "api_error" => (

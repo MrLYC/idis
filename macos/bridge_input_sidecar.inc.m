@@ -670,6 +670,10 @@ void id_macos_set_sidecar_touch_enabled(int32_t enabled) {
     }
 }
 
+int32_t id_macos_sidecar_tap_ready(void) {
+    return atomic_load_explicit(&gSidecarTapReady, memory_order_acquire) ? 1 : 0;
+}
+
 static void id_sidecar_clear_for_non_sidecar_input(
     CGDirectDisplayID targetDisplay,
     CGRect targetBounds,

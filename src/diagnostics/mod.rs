@@ -165,6 +165,86 @@ pub fn analyze_at_with_client_events(
             },
         );
     }
+    if let Some(ref summary) = rt.macos_codesign_summary {
+        if !rt.macos_tcc_stable {
+            let sev = if rt.macos_codesign_configured {
+                Severity::Warn
+            } else {
+                Severity::Info
+            };
+            push_evidence(
+                &mut evidence_map,
+                "permissions",
+                DiagnosticEvidence {
+                    kind: "live_state",
+                    severity: sev,
+                    event_id: None,
+                    summary: if rt.macos_codesign_configured {
+                        "macOS 升级免重授权未完全生效".into()
+                    } else {
+                        "当前为临时签名（升级后可能需重授 macOS 权限）".into()
+                    },
+                    detail: scrub_text(summary),
+                    remediation: if rt.macos_codesign_configured {
+                        "请在 Mac 终端执行 `idis daemon codesign-setup --sudo-trust` 写入系统信任域，并运行 `idis daemon migrate` 确保从 idis.app 启动。".into()
+                    } else {
+                        "如需升级免重授权，可在 Mac 终端执行 `idis daemon codesign-setup --sudo-trust`。".into()
+                    },
+                    source_hint: "src/macos_codesign.rs".into(),
+                    count: 1,
+                },
+            );
+        }
+    }
+    if !rt.inactive_virtual_display_names.is_empty()
+        && matches!(
+            symptom,
+            DiagnosticSymptom::Auto | DiagnosticSymptom::WindowOrVd | DiagnosticSymptom::BlackScreen
+        )
+    {
+        let names = truncate_chars(&scrub_text(&rt.inactive_virtual_display_names.join("、")), 80);
+        let sev = if symptom == DiagnosticSymptom::WindowOrVd && rt.active_virtual_displays == 0 {
+            Severity::Warn
+        } else {
+            Severity::Info
+        };
+        push_evidence(
+            &mut evidence_map,
+            "virtual_display",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: sev,
+                event_id: None,
+                summary: format!(
+                    "存在 {} 个处于「停用」状态的独立虚拟屏（不会出现在系统显示器排列中）",
+                    rt.inactive_virtual_display_names.len()
+                ),
+                detail: format!("未激活虚拟屏：{names}。停用状态下不会向操作系统注册显示器。"),
+                remediation: "前往「画面与共享 → 独立虚拟屏」点击「激活」，即可注册显示器并在系统「显示器 → 排列」中看到。".into(),
+                source_hint: "src/session/window_routing.rs".into(),
+                count: rt.inactive_virtual_display_names.len(),
+            },
+        );
+    }
+    if rt.sidecar_touch_enabled
+        && rt.sidecar_tap_ready == Some(false)
+        && (rt.active_ipad_sessions > 0 || symptom == DiagnosticSymptom::InputFailed)
+    {
+        push_evidence(
+            &mut evidence_map,
+            "input_gestures",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Warn,
+                event_id: None,
+                summary: "macOS 触控隐藏光标（Sidecar）事件监听未就绪".into(),
+                detail: "CGEventTap 未创建或已被系统挂起，iPad 触控时可能无法隐藏光标或动鼠无法回到主屏原位。".into(),
+                remediation: "确认系统「辅助功能」已勾选 idis，并在「全局配置」重新开关触控隐藏光标或重启服务。".into(),
+                source_hint: "macos/bridge_input_sidecar.inc.m".into(),
+                count: 1,
+            },
+        );
+    }
     if let Some(ref code) = rt.last_capture_error_code {
         let target_node = if code == "screen_recording_denied" {
             "permissions"
@@ -433,7 +513,7 @@ pub fn analyze_at_with_client_events(
                 event_id: None,
                 summary: "对外浏览器观看已启用但观看端口未在监听".into(),
                 detail: format!("上限={} · 口令=已设置 · 端口监听=关", rt.max_web_viewers),
-                remediation: "前往「连接与总览」尝试先暂停再恢复观看，或重启 idis 重新绑定端口。".into(),
+                remediation: "前往「在线连接」尝试先暂停再恢复观看，或重启 idis 重新绑定端口。".into(),
                 source_hint: "src/web/mod.rs".into(),
                 count: 1,
             },
@@ -456,7 +536,7 @@ pub fn analyze_at_with_client_events(
                     rt.max_web_viewers,
                     if rt.viewer_listener_active { "开" } else { "关" }
                 ),
-                remediation: "前往「连接与总览」点击「开启观看 / 恢复观看」即可重新生成扫码链接。".into(),
+                remediation: "前往「在线连接」点击「开启观看 / 恢复观看」即可重新生成扫码链接。".into(),
                 source_hint: "src/web/mod.rs".into(),
                 count: 1,
             },
@@ -497,7 +577,7 @@ pub fn analyze_at_with_client_events(
                     "局域网带宽波动或 RTT 升高会触发降档与丢帧。".into()
                 },
                 remediation: if usb_only {
-                    "检查 USB 数据线与主机接口速率，或在「显示与手势」适当调低分辨率/码率以减轻 iPad 解码压力。".into()
+                    "检查 USB 数据线与主机接口速率，或在「全局配置」适当调低分辨率/码率以减轻 iPad 解码压力。".into()
                 } else {
                     "靠近路由器、切至 5GHz Wi-Fi 或改用 USB 数据线直连，也可适当调低码率。".into()
                 },
@@ -604,7 +684,7 @@ pub fn analyze_at_with_client_events(
                     "在线 {} 位观众中，{} 位曾发生 P2P 回退直连。",
                     rt.p2p_total_viewers, rt.p2p_fallback_viewers
                 ),
-                remediation: "已自动回退 WS 直连保底；如局域网屏蔽 WebRTC，可在「显示与手势 → 进阶调优」关闭 P2P。".into(),
+                remediation: "已自动回退 WS 直连保底；如局域网屏蔽 WebRTC，可在「全局配置」关闭 P2P。".into(),
                 source_hint: "src/web/p2p.rs".into(),
                 count: rt.p2p_fallback_viewers.max(1),
             },
@@ -630,6 +710,30 @@ pub fn analyze_at_with_client_events(
     }
 
     // ==================== 2. Time-Windowed Log Buffer Scan (Strict IDIS-XXXX Event ID Binding) ====================
+    // Live-state recovery overrides: when real-time OS/session probes prove a previous transient
+    // fault has already recovered, downgrade stale logs inside the 5-minute window to `Info`
+    // so users see a green/healthy state immediately after fixing the problem.
+    let is_recovered_by_live_state = |c: LogCode| -> bool {
+        match c {
+            LogCode::ScreenRecordingDenied
+            | LogCode::MacScPermissionDenied
+            | LogCode::MacScProbeDenied => rt.screen_recording_required && rt.screen_recording_granted,
+            LogCode::AccessibilityNotGranted | LogCode::RemoteInputDroppedNoPermission => {
+                rt.accessibility_required && rt.accessibility_granted
+            }
+            LogCode::UsbUsbmuxdUnavailable => {
+                rt.usb_enabled && rt.usb_usbmuxd_up && rt.active_usb_sessions > 0
+            }
+            LogCode::WifiServerStartFailed => {
+                rt.wifi_enabled && rt.active_ipad_sessions > rt.active_usb_sessions
+            }
+            LogCode::WebViewerListenerBindFailed => {
+                rt.viewer_listener_active && rt.active_web_viewers > 0
+            }
+            _ => false,
+        }
+    };
+
     let push_code_evidence = |evidence_map: &mut HashMap<&'static str, Vec<DiagnosticEvidence>>,
                               code: LogCode,
                               is_recent: bool,
@@ -642,10 +746,11 @@ pub fn analyze_at_with_client_events(
             let Some(diag) = c.diagnostic() else {
                 continue;
             };
-            let effective_sev = if is_recent {
+            let recovered = is_recent && is_recovered_by_live_state(c);
+            let effective_sev = if is_recent && !recovered {
                 diag.severity
             } else {
-                // Historical log (>5 min ago): keep as low-noise reference, never trigger false red alert!
+                // Historical (>5 min ago) or already-recovered fault: keep as low-noise Info.
                 Severity::Info
             };
             push_evidence(
@@ -655,7 +760,9 @@ pub fn analyze_at_with_client_events(
                     kind: if is_recent { kind_recent } else { kind_hist },
                     severity: effective_sev,
                     event_id: Some(c.as_str().to_string()),
-                    summary: if is_recent {
+                    summary: if recovered {
+                        format!("{}（已恢复）", diag.summary)
+                    } else if is_recent {
                         diag.summary.to_string()
                     } else {
                         format!("{}{hist_suffix}", diag.summary)

@@ -149,6 +149,16 @@ pub(super) fn build_diagnostic_report(
         })
         .collect();
 
+    let codesign_status = (!state.registry.config().mock)
+        .then(crate::macos_codesign::inspect_codesign_status);
+    let virtual_displays = state.registry.list_standalone_virtual_displays();
+    let active_virtual_displays = virtual_displays.iter().filter(|v| v.active).count();
+    let inactive_virtual_display_names: Vec<String> = virtual_displays
+        .iter()
+        .filter(|v| !v.active)
+        .map(|v| v.name.clone())
+        .collect();
+
     let rt = crate::diagnostics::RuntimeDiagnosticInput {
         version: env!("CARGO_PKG_VERSION").to_string(),
         os: std::env::consts::OS.to_string(),
@@ -158,6 +168,15 @@ pub(super) fn build_diagnostic_report(
         screen_recording_granted: caps.screen_recording_granted,
         accessibility_required: caps.accessibility_permission_required,
         accessibility_granted: caps.accessibility_granted,
+        macos_codesign_configured: codesign_status.as_ref().is_some_and(|c| c.configured),
+        macos_tcc_stable: codesign_status.as_ref().is_some_and(|c| c.tcc_stable),
+        macos_codesign_summary: codesign_status
+            .filter(|c| c.supported && !c.summary.is_empty())
+            .map(|c| c.summary),
+        active_virtual_displays,
+        inactive_virtual_display_names,
+        sidecar_touch_enabled: state.registry.is_sidecar_touch(),
+        sidecar_tap_ready: state.registry.sidecar_tap_ready(),
         last_capture_error_code: last_err.as_ref().map(|e| e.code.clone()),
         last_capture_error_msg: last_err.as_ref().map(|e| e.message.clone()),
         config_corrupt: state.registry.is_config_corrupt(),

@@ -35,8 +35,10 @@ fn direct_event_id_binds_knowledge_graph_without_substring_matching() {
         arch: "arm64".into(),
         screen_recording_required: true,
         screen_recording_granted: true,
-        accessibility_required: true,
-        accessibility_granted: true,
+        // Keep accessibility_required=false so neither the live permission probe nor live
+        // recovery suppression interferes with verifying direct `event_id` -> `also_implicates`.
+        accessibility_required: false,
+        accessibility_granted: false,
         ..Default::default()
     };
     // Intentionally use completely arbitrary reworded text that matches ZERO legacy substrings:
@@ -1458,4 +1460,120 @@ fn usb_live_probes_and_log_codes_detect_usbmuxd_offline_app_closed_flapping_and_
     let usb_node_logs = r_logs.nodes.iter().find(|n| n.id == "usb_transport").unwrap();
     assert!(usb_node_logs.evidence.iter().any(|e| e.event_id.as_deref() == Some("IDIS-3005")));
     assert!(usb_node_logs.evidence.iter().any(|e| e.event_id.as_deref() == Some("IDIS-3006")));
+}
+
+#[test]
+fn pareto_probes_tcc_inactive_vd_sidecar_tap_and_recovered_log_suppression() {
+    let now = 1_710_000_500u64;
+    let base_rt = RuntimeDiagnosticInput {
+        os: "macos".into(),
+        screen_recording_required: true,
+        screen_recording_granted: true,
+        accessibility_required: true,
+        accessibility_granted: true,
+        allow_input: true,
+        wifi_enabled: true,
+        lan_ip_count: 1,
+        usb_enabled: true,
+        usb_usbmuxd_up: true,
+        ..Default::default()
+    };
+
+    // 1a) macOS TCC codesign configured but not trusted in System.keychain -> Warn on permissions
+    let rt_tcc_warn = RuntimeDiagnosticInput {
+        macos_codesign_configured: true,
+        macos_tcc_stable: false,
+        macos_codesign_summary: Some("本地证书未写入系统信任域".into()),
+        ..base_rt.clone()
+    };
+    let r_tcc_warn = analyze_at(now, DiagnosticSymptom::Auto, &rt_tcc_warn, &[], &[]);
+    assert_eq!(r_tcc_warn.overall_status, Severity::Warn);
+    assert!(r_tcc_warn.root_cause_ids.contains(&"permissions".to_string()));
+
+    // 1b) Unconfigured ad-hoc signing stays Info (never cries wolf on default install)
+    let rt_tcc_info = RuntimeDiagnosticInput {
+        macos_codesign_configured: false,
+        macos_tcc_stable: false,
+        macos_codesign_summary: Some("临时签名".into()),
+        ..base_rt.clone()
+    };
+    let r_tcc_info = analyze_at(now, DiagnosticSymptom::Auto, &rt_tcc_info, &[], &[]);
+    assert_eq!(r_tcc_info.overall_status, Severity::Info);
+    assert!(r_tcc_info.root_cause_ids.is_empty());
+
+    // 1c) Stable TCC stays Ok
+    let rt_tcc_ok = RuntimeDiagnosticInput {
+        macos_codesign_configured: true,
+        macos_tcc_stable: true,
+        macos_codesign_summary: Some("升级免重授权".into()),
+        ..base_rt.clone()
+    };
+    let r_tcc_ok = analyze_at(now, DiagnosticSymptom::Auto, &rt_tcc_ok, &[], &[]);
+    assert_eq!(r_tcc_ok.overall_status, Severity::Ok);
+
+    // 2) Inactive standalone virtual display: Warn under WindowOrVd when 0 active, Info under Auto
+    let rt_vd_inactive = RuntimeDiagnosticInput {
+        active_virtual_displays: 0,
+        inactive_virtual_display_names: vec!["隐藏屏".into()],
+        ..base_rt.clone()
+    };
+    let r_vd_warn = analyze_at(now, DiagnosticSymptom::WindowOrVd, &rt_vd_inactive, &[], &[]);
+    assert_eq!(r_vd_warn.overall_status, Severity::Warn);
+    assert!(r_vd_warn.root_cause_ids.contains(&"virtual_display".to_string()));
+    let r_vd_info = analyze_at(now, DiagnosticSymptom::Auto, &rt_vd_inactive, &[], &[]);
+    assert_eq!(r_vd_info.overall_status, Severity::Info);
+    assert!(r_vd_info.root_cause_ids.is_empty());
+
+    // 3) Sidecar CGEventTap not ready -> Warn on input_gestures when iPad active or InputFailed
+    let rt_tap_down = RuntimeDiagnosticInput {
+        sidecar_touch_enabled: true,
+        sidecar_tap_ready: Some(false),
+        active_ipad_sessions: 1,
+        ..base_rt.clone()
+    };
+    let r_tap_down = analyze_at(now, DiagnosticSymptom::Auto, &rt_tap_down, &[], &[]);
+    assert_eq!(r_tap_down.overall_status, Severity::Warn);
+    assert!(r_tap_down.root_cause_ids.contains(&"input_gestures".to_string()));
+    let rt_tap_up = RuntimeDiagnosticInput {
+        sidecar_touch_enabled: true,
+        sidecar_tap_ready: Some(true),
+        active_ipad_sessions: 1,
+        ..base_rt.clone()
+    };
+    assert_eq!(analyze_at(now, DiagnosticSymptom::Auto, &rt_tap_up, &[], &[]).overall_status, Severity::Ok);
+
+    // 4) Live-state recovery suppresses stale in-window logs to Info (已恢复)
+    let rt_recovered = RuntimeDiagnosticInput {
+        active_usb_sessions: 1,
+        active_ipad_sessions: 1,
+        ..base_rt.clone()
+    };
+    let stale_recovered_logs = vec![
+        LogEntry {
+            ts: now - 10,
+            level: "WARN".into(),
+            target: "idis::events".into(),
+            event_id: Some("IDIS-1001".into()),
+            message: "[IDIS-1001] Screen Recording permission denied".into(),
+        },
+        LogEntry {
+            ts: now - 8,
+            level: "WARN".into(),
+            target: "idis::events".into(),
+            event_id: Some("IDIS-3401".into()),
+            message: "[IDIS-3401] input dropped no accessibility".into(),
+        },
+        LogEntry {
+            ts: now - 6,
+            level: "WARN".into(),
+            target: "idis::events".into(),
+            event_id: Some("IDIS-3005".into()),
+            message: "[IDIS-3005] usbmuxd unavailable".into(),
+        },
+    ];
+    let r_rec = analyze_at(now, DiagnosticSymptom::Auto, &rt_recovered, &stale_recovered_logs, &[]);
+    assert_eq!(r_rec.overall_status, Severity::Info, "recovered logs must downgrade to Info: {:?}", r_rec.root_cause_ids);
+    assert!(r_rec.root_cause_ids.is_empty());
+    let perm_node = r_rec.nodes.iter().find(|n| n.id == "permissions").unwrap();
+    assert!(perm_node.evidence.iter().any(|e| e.summary.contains("已恢复")));
 }

@@ -374,7 +374,7 @@ pub const CATALOG: &[LogCodeMeta] = &[
             "auth_lock",
             Severity::Warn,
             "网页观看端出现口令错误",
-            "重新扫码或在「连接与总览」核对最新观看口令。",
+            "重新扫码或在「在线连接」核对最新观看口令。",
             "src/web/routes/mod.rs"
         ),
     },
@@ -492,7 +492,7 @@ pub const CATALOG: &[LogCodeMeta] = &[
             "virtual_display",
             Severity::Warn,
             "虚拟屏缩放比例与预期不一致（已触发自愈）",
-            "如画面比例异常，可在「显示与手势」重新应用分辨率与 HiDPI。",
+            "如画面比例异常，可在「全局配置」重新应用分辨率与 HiDPI。",
             "macos/bridge.m"
         ),
     },
@@ -531,7 +531,7 @@ pub const CATALOG: &[LogCodeMeta] = &[
         diagnostic: diag!(
             "window_share",
             Severity::Warn,
-            "单窗口采集过程中目标窗口被关闭或移出桌面",
+            "应用窗口采集过程中目标窗口被关闭或移出桌面",
             "重新打开该窗口并在「画面与共享」中再次推送。",
             "macos/bridge.m"
         ),
@@ -861,7 +861,7 @@ pub const CATALOG: &[LogCodeMeta] = &[
             "wifi_transport",
             Severity::Warn,
             "局域网 Bonjour/mDNS 自动发现广播不可用",
-            "不影响手动连接，可直接扫码或手动输入「连接与总览」中的 Wi-Fi IP 地址。",
+            "不影响手动连接，可直接扫码或手动输入「在线连接」中的 Wi-Fi IP 地址。",
             "src/transport/wifi.rs"
         ),
     },
@@ -1006,7 +1006,7 @@ pub const CATALOG: &[LogCodeMeta] = &[
             "p2p_relay",
             Severity::Warn,
             "P2P 信令通道拥塞或已关闭",
-            "如多人观看频繁掉线，可在「显示与手势 → 进阶调优」中关闭 P2P 改用直连。",
+            "如多人观看频繁掉线，可在「全局配置」中关闭 P2P 改用直连。",
             "src/web/p2p.rs"
         ),
     },

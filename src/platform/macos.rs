@@ -134,6 +134,7 @@ extern "C" {
     fn id_macos_clipboard_write(utf8: *const u8, len: usize) -> i32;
     fn id_macos_move_cursor_to_display(handle: *mut c_void, sidecar_touch: i32) -> i32;
     fn id_macos_set_sidecar_touch_enabled(enabled: i32);
+    fn id_macos_sidecar_tap_ready() -> i32;
     fn id_macos_restore_sidecar_cursor();
     fn id_macos_finish_sidecar_hotkey();
     fn id_macos_inject_mouse(
@@ -954,6 +955,10 @@ impl DisplayBackend for MacOsBackend {
 
     fn set_sidecar_touch_enabled(&self, enabled: bool) {
         unsafe { id_macos_set_sidecar_touch_enabled(if enabled { 1 } else { 0 }) };
+    }
+
+    fn sidecar_tap_ready(&self) -> Option<bool> {
+        Some(unsafe { id_macos_sidecar_tap_ready() != 0 })
     }
 
     fn restore_sidecar_cursor(&self) {

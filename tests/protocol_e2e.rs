@@ -9159,6 +9159,37 @@ fn diagnostics_all_13_nodes_fault_injection_matrix_e2e() {
     assert!(has_node(&r, "root_cause_ids", "browser_player"), "browser_player must be root_cause: {r}");
     assert_eq!(r["analyzed_client_event_count"], 2);
     assert!(r["feedback_markdown"].as_str().unwrap().contains("前端事件 2 条"));
+
+    // 14. Inactive standalone virtual display closed-loop: inactive -> Warn under window_or_vd; reactivate -> clears
+    let r_vd_inactive = run_case(
+        "vd_inactive",
+        "window_or_vd",
+        &|_, _, _, addr, cookie| {
+            let (c1, b1) = http_req(
+                addr,
+                "POST",
+                "/api/admin/virtual-displays",
+                Some(cookie),
+                Some(r#"{"name":"隐身屏","width":1280,"height":800}"#),
+            );
+            assert_eq!(c1, 200, "create vd failed: {b1}");
+            let v1: serde_json::Value = serde_json::from_str(&b1).unwrap();
+            let vd_id = v1["virtual_display"]["id"].as_u64().expect("vd id");
+            let (c2, b2) = http_req(
+                addr,
+                "POST",
+                "/api/admin/virtual-displays/toggle",
+                Some(cookie),
+                Some(&format!(r#"{{"id":{vd_id},"active":false}}"#)),
+            );
+            assert_eq!(c2, 200, "deactivate vd failed: {b2}");
+        },
+        serde_json::json!([]),
+    );
+    assert!(
+        has_node(&r_vd_inactive, "root_cause_ids", "virtual_display"),
+        "inactive virtual display under window_or_vd must flag virtual_display: {r_vd_inactive}"
+    );
 }
 
 #[test]

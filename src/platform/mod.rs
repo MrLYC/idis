@@ -651,6 +651,11 @@ pub trait DisplayBackend: Send + Sync {
     /// Enable or disable Sidecar-style iPad touch cursor hiding & physical-mouse restore (macOS only).
     fn set_sidecar_touch_enabled(&self, _enabled: bool) {}
 
+    /// Live readiness of the macOS Sidecar `CGEventTap` (`None` on platforms without Sidecar touch).
+    fn sidecar_tap_ready(&self) -> Option<bool> {
+        None
+    }
+
     /// Immediately restore any hidden Sidecar-style cursor (e.g. on iPad disconnect or shutdown).
     fn restore_sidecar_cursor(&self) {}
 

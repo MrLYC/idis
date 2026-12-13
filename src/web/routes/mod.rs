@@ -3,7 +3,7 @@ use crate::web::http::{
     is_json_content_type, is_loopback_peer, is_safe_loopback_host, origin_matches_host,
     parse_cookies, parse_query_param, percent_encode_query_val, read_http_request_web,
     send_admin_html_response, send_json, send_response, send_svg_response,
-    send_viewer_html_response,
+    send_viewer_html_response, HttpRequest,
 };
 use crate::web::tls::WebStream;
 use crate::web::ws_stream::{handle_ws_stream, WsAuth};
@@ -14,7 +14,8 @@ use crate::trust::{compute_web_viewer_fingerprint, parse_web_client_label};
 use crate::user_config::EdgeGesturesConfig;
 use anyhow::Result;
 use serde::Deserialize;
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use tracing::{info, warn};
@@ -441,6 +442,2221 @@ fn host_header_has_port(safe_host: &str) -> bool {
     }
 }
 
+struct RouteCtx {
+    stream: WebStream,
+    req: HttpRequest,
+    peer: SocketAddr,
+    state: Arc<WebState>,
+    stop_a: Arc<AtomicBool>,
+    stop_g: Arc<AtomicBool>,
+    scope: ListenerScope,
+    listen_ip: IpAddr,
+    secure_attr: &'static str,
+    admin_cookie: Option<String>,
+    viewer_cookie: Option<String>,
+    preview_cookie: Option<String>,
+    vid_set_cookie: Option<String>,
+    viewer_label: String,
+    viewer_fp: String,
+    loopback_auto_admin: bool,
+    admin_cookie_valid: bool,
+    is_admin: bool,
+    is_preview: bool,
+    preview_screen: Option<String>,
+    is_viewer_cookie: bool,
+    is_viewer: bool,
+}
+
+fn format_tls_dns_host(dns: &str, local_port: u16) -> String {
+    if local_port == 443 {
+        dns.to_string()
+    } else {
+        format!("{dns}:{local_port}")
+    }
+}
+
+fn resolve_tls_redirect_host(
+    stream: &WebStream,
+    safe_host: Option<&str>,
+    tls_dns: Option<&str>,
+    host_matches_dns: bool,
+    local_port: u16,
+) -> Option<String> {
+    if host_matches_dns {
+        if let Some(h) = safe_host.filter(|h| host_header_has_port(h)) {
+            return Some(h.to_string());
+        }
+        if let Some(dns) = tls_dns {
+            return Some(format_tls_dns_host(dns, local_port));
+        }
+        return safe_host.map(str::to_string);
+    }
+    if let Some(dns) = tls_dns {
+        return Some(format_tls_dns_host(dns, local_port));
+    }
+    // Guard against Host-header open redirect when no explicit `tls_dns` is known:
+    // only reflect `Host` when its hostname is a local IP/localhost; otherwise use the
+    // socket's own local IP address so an attacker cannot steer clients to external domains.
+    let host_is_safe_local = safe_host.is_some_and(|h| {
+        let hn = host_header_hostname(h).trim_end_matches('.');
+        hn.eq_ignore_ascii_case("localhost") || hn.parse::<IpAddr>().is_ok()
+    });
+    if host_is_safe_local {
+        return safe_host.map(str::to_string);
+    }
+    let local_ip = stream
+        .raw_tcp()
+        .local_addr()
+        .map(|a| a.ip())
+        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    Some(match local_ip {
+        IpAddr::V6(v6) => format!("[{v6}]:{local_port}"),
+        IpAddr::V4(v4) => format!("{v4}:{local_port}"),
+    })
+}
+
+fn handle_tls_or_http_redirect(
+    stream: &mut WebStream,
+    req: &HttpRequest,
+    state: &WebState,
+    scope: ListenerScope,
+) -> Result<bool> {
+    if !state.tls_enabled() || stream.is_tls() {
+        return Ok(false);
+    }
+    let fallback_port = if scope == ListenerScope::Admin {
+        state.web_addr.port()
+    } else {
+        state
+            .viewer_addr()
+            .map(|a| a.port())
+            .unwrap_or(state.web_addr.port())
+    };
+    let local_port = stream
+        .raw_tcp()
+        .local_addr()
+        .map(|a| a.port())
+        .unwrap_or(fallback_port);
+    let tls_status = state.tls_status();
+    let tls_dns = tls_status
+        .dns_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let safe_host = req.headers.get("host").and_then(|s| sanitize_http_host(s));
+    let host_matches_dns = tls_dns.zip(safe_host).is_some_and(|(dns, h)| {
+        host_header_hostname(h)
+            .trim_end_matches('.')
+            .eq_ignore_ascii_case(dns.trim_end_matches('.'))
+    });
+    let allow_plain_http = !host_matches_dns
+        && (state.registry.is_tls_allow_http()
+            || (scope == ListenerScope::Viewer && tls_dns.is_some()));
+    if allow_plain_http {
+        return Ok(false);
+    }
+    let req_target = if req.path.starts_with('/') {
+        if let Some(q) = req.query.as_deref().filter(|q| !q.is_empty()) {
+            format!("{}?{q}", req.path)
+        } else {
+            req.path.clone()
+        }
+    } else {
+        "/".to_string()
+    };
+    let redirect_host =
+        resolve_tls_redirect_host(stream, safe_host, tls_dns, host_matches_dns, local_port);
+    if let Some(host_val) = redirect_host {
+        let status = if host_matches_dns {
+            "301 Moved Permanently"
+        } else {
+            "302 Found"
+        };
+        let loc = format!("Location: https://{host_val}{req_target}");
+        let _ = send_response(stream, status, "text/plain; charset=utf-8", &[loc], b"");
+    }
+    stream.shutdown_both();
+    Ok(true)
+}
+
+fn resolve_viewer_identity(
+    cookies: &HashMap<String, String>,
+    headers: &HashMap<String, String>,
+    scope: ListenerScope,
+    secure_attr: &str,
+) -> (Option<String>, String, String) {
+    let existing_vid = cookies
+        .get("idis_vid")
+        .map(String::as_str)
+        .filter(|s| s.len() >= 16 && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+    let (viewer_id, vid_set_cookie) = if let Some(v) = existing_vid {
+        (v.to_string(), None)
+    } else if scope == ListenerScope::Viewer {
+        let v = generate_random_hex(16);
+        // Use `SameSite=Lax` (not `Strict`) for the non-auth device identity cookie `idis_vid`
+        // so top-level navigations from external apps / cross-host share links keep sending
+        // the existing device identity instead of minting a new fingerprint on every visit.
+        // Auth cookies (`idis_view`, `idis_admin`, `idis_preview`) remain `SameSite=Strict`.
+        let hdr = format!(
+            "Set-Cookie: idis_vid={v}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000{secure_attr}"
+        );
+        (v, Some(hdr))
+    } else {
+        (String::new(), None)
+    };
+    let viewer_label =
+        parse_web_client_label(headers.get("user-agent").map(String::as_str).unwrap_or(""));
+    let viewer_fp = compute_web_viewer_fingerprint(&viewer_id, &viewer_label);
+    (vid_set_cookie, viewer_label, viewer_fp)
+}
+
+fn resolve_admin_auth(
+    scope: ListenerScope,
+    peer: SocketAddr,
+    req: &HttpRequest,
+    state: &WebState,
+    is_tls: bool,
+    listen_ip: IpAddr,
+    admin_cookie: Option<&str>,
+) -> (bool, bool, bool) {
+    // Strictly isolate Admin vs Viewer privileges by listener port:
+    // - Admin port (`ListenerScope::Admin`) serves Admin Console & `/api/admin/*` only.
+    // - Viewer port (`ListenerScope::Viewer`, dynamic `0.0.0.0:<random_port>`) serves `/view`,
+    //   `/api/view/*`, and `/ws/stream` only and NEVER grants Admin privileges (even on loopback).
+    // Localhost convenience contract:
+    // - On `0.0.0.0` Admin bind, direct `127.0.0.1` access with safe loopback `Host` stays passwordless
+    //   while LAN / proxied / non-loopback `Host` requests require the Admin token.
+    // - On `127.0.0.1` Admin bind, passing explicit `--web-admin-token` enforces password login even locally.
+    if scope != ListenerScope::Admin {
+        return (false, false, false);
+    }
+    let loopback_auto_admin = (!state.admin_token_explicit || !state.web_addr.ip().is_loopback())
+        && is_loopback_peer(peer.ip())
+        && is_safe_loopback_host(&req.headers, state.web_addr.port(), is_tls);
+    if loopback_auto_admin {
+        return (true, false, true);
+    }
+    let admin_cookie_valid = state.verify_admin_cookie(admin_cookie);
+    if !admin_cookie_valid && admin_cookie.is_some_and(|c| !c.is_empty()) {
+        crate::metrics::inc_auth_invalid_cookie(listen_ip, "admin");
+    }
+    (false, admin_cookie_valid, admin_cookie_valid)
+}
+
+fn resolve_viewer_auth(
+    scope: ListenerScope,
+    state: &WebState,
+    listen_ip: IpAddr,
+    viewer_cookie: Option<&str>,
+    preview_cookie: Option<&str>,
+) -> (bool, Option<String>, bool, bool) {
+    if scope != ListenerScope::Viewer {
+        return (false, None, false, false);
+    }
+    let preview_session = state.verify_preview_cookie(preview_cookie);
+    let is_preview = preview_session.is_some();
+    let preview_screen = preview_session.flatten();
+    let is_viewer_cookie = state.verify_viewer_cookie(viewer_cookie);
+    if !is_viewer_cookie && viewer_cookie.is_some_and(|c| !c.is_empty()) {
+        crate::metrics::inc_auth_invalid_cookie(listen_ip, "viewer");
+    }
+    (is_preview, preview_screen, is_viewer_cookie, is_viewer_cookie || is_preview)
+}
+
+fn build_route_ctx(
+    stream: WebStream,
+    req: HttpRequest,
+    peer: SocketAddr,
+    state: Arc<WebState>,
+    stop_a: Arc<AtomicBool>,
+    stop_g: Arc<AtomicBool>,
+    scope: ListenerScope,
+) -> RouteCtx {
+    let is_tls = stream.is_tls();
+    let secure_attr = if is_tls { "; Secure" } else { "" };
+    let fallback_ip = if scope == ListenerScope::Admin {
+        state.web_addr.ip()
+    } else {
+        state
+            .viewer_addr()
+            .map(|a| a.ip())
+            .unwrap_or(state.web_addr.ip())
+    };
+    let listen_ip = stream
+        .raw_tcp()
+        .local_addr()
+        .map(|a| a.ip())
+        .unwrap_or(fallback_ip);
+    let mut cookies = parse_cookies(&req.headers);
+    let (vid_set_cookie, viewer_label, viewer_fp) =
+        resolve_viewer_identity(&cookies, &req.headers, scope, secure_attr);
+    let admin_cookie = cookies.remove("idis_admin");
+    let viewer_cookie = cookies.remove("idis_view");
+    let preview_cookie = cookies.remove("idis_preview");
+    let (loopback_auto_admin, admin_cookie_valid, is_admin) = resolve_admin_auth(
+        scope,
+        peer,
+        &req,
+        &state,
+        is_tls,
+        listen_ip,
+        admin_cookie.as_deref(),
+    );
+    let (is_preview, preview_screen, is_viewer_cookie, is_viewer) = resolve_viewer_auth(
+        scope,
+        &state,
+        listen_ip,
+        viewer_cookie.as_deref(),
+        preview_cookie.as_deref(),
+    );
+    // Gate idle activity refresh on authenticated requests so unauthenticated LAN scanners
+    // cannot perpetually defeat `--idle-exit-secs` or `--port-idle-close-secs`.
+    if is_admin || is_viewer {
+        state.registry.record_external_activity();
+        if scope == ListenerScope::Viewer {
+            state.registry.record_web_activity();
+        }
+    }
+    RouteCtx {
+        stream,
+        req,
+        peer,
+        state,
+        stop_a,
+        stop_g,
+        scope,
+        listen_ip,
+        secure_attr,
+        admin_cookie,
+        viewer_cookie,
+        preview_cookie,
+        vid_set_cookie,
+        viewer_label,
+        viewer_fp,
+        loopback_auto_admin,
+        admin_cookie_valid,
+        is_admin,
+        is_preview,
+        preview_screen,
+        is_viewer_cookie,
+        is_viewer,
+    }
+}
+
+fn send_not_found(stream: &mut WebStream) -> Result<()> {
+    send_json(
+        stream,
+        "404 Not Found",
+        &[],
+        &serde_json::json!({ "error": "not found" }),
+    )
+}
+
+fn send_invalid_json(stream: &mut WebStream) -> Result<()> {
+    send_json(
+        stream,
+        "400 Bad Request",
+        &[],
+        &serde_json::json!({ "error": "invalid json" }),
+    )
+}
+
+fn enforce_request_guards(ctx: &mut RouteCtx) -> Result<bool> {
+    if ctx.req.method == "POST"
+        && (!origin_matches_host(&ctx.req.headers, ctx.stream.is_tls())
+            || !is_json_content_type(&ctx.req.headers))
+    {
+        send_json(
+            &mut ctx.stream,
+            "403 Forbidden",
+            &[],
+            &serde_json::json!({ "error": "origin or content-type rejected" }),
+        )?;
+        return Ok(false);
+    }
+    let Some(policy) = route_policy(ctx.req.method.as_str(), ctx.req.path.as_str()) else {
+        send_not_found(&mut ctx.stream)?;
+        return Ok(false);
+    };
+    if !policy.allows_scope(ctx.scope) {
+        send_not_found(&mut ctx.stream)?;
+        return Ok(false);
+    }
+    if policy.require_admin && !ctx.is_admin {
+        send_json(
+            &mut ctx.stream,
+            "401 Unauthorized",
+            &[],
+            &serde_json::json!({ "error": "unauthorized" }),
+        )?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn viewer_nav_fetch_flags(headers: &HashMap<String, String>) -> (bool, bool, bool) {
+    let sfm_ok = headers
+        .get("sec-fetch-mode")
+        .map(|v| v.trim().eq_ignore_ascii_case("navigate"))
+        .unwrap_or(true);
+    let sfd_doc_ok = headers
+        .get("sec-fetch-dest")
+        .map(|v| v.trim().eq_ignore_ascii_case("document"))
+        .unwrap_or(true);
+    let sfd_same_site_iframe_ok = headers
+        .get("sec-fetch-dest")
+        .map(|v| v.trim().eq_ignore_ascii_case("iframe"))
+        .unwrap_or(false)
+        && headers
+            .get("sec-fetch-site")
+            .map(|v| {
+                let s = v.trim();
+                s.eq_ignore_ascii_case("same-site") || s.eq_ignore_ascii_case("same-origin")
+            })
+            .unwrap_or(false);
+    (sfm_ok, sfd_doc_ok, sfd_same_site_iframe_ok)
+}
+
+fn try_viewer_preview_ticket(ctx: &mut RouteCtx) -> Result<bool> {
+    let Some(raw_ticket) = parse_query_param(ctx.req.query.as_deref(), "ticket") else {
+        return Ok(false);
+    };
+    let candidate = raw_ticket.trim();
+    if candidate.is_empty() {
+        return Ok(false);
+    }
+    let Some((sid, bound_screen)) = ctx.state.consume_preview_ticket(candidate) else {
+        return Ok(false);
+    };
+    ctx.state.registry.record_external_activity();
+    ctx.state.registry.record_web_activity();
+    info!(
+        "[web {}] Admin popup preview authenticated for screen {:?}",
+        ctx.peer, bound_screen
+    );
+    let is_popup = parse_query_param(ctx.req.query.as_deref(), "popup").as_deref() == Some("1");
+    let is_doc_pip =
+        parse_query_param(ctx.req.query.as_deref(), "doc_pip").as_deref() == Some("1");
+    let mut qparts: Vec<String> = Vec::new();
+    if is_popup {
+        qparts.push("popup=1".to_string());
+    }
+    if is_doc_pip {
+        qparts.push("doc_pip=1".to_string());
+    }
+    if let Some(scr) = bound_screen.as_deref() {
+        qparts.push(format!("screen={}", percent_encode_query_val(scr)));
+    }
+    let redirect_loc = if qparts.is_empty() {
+        "Location: /view".to_string()
+    } else {
+        format!("Location: /view?{}", qparts.join("&"))
+    };
+    let secure_attr = ctx.secure_attr;
+    let hdrs = vec![
+        // Session cookie (no Max-Age): the preview dies with the browser
+        // session and is additionally bound to the parent admin session.
+        format!("Set-Cookie: idis_preview={sid}; HttpOnly; SameSite=Strict; Path=/{secure_attr}"),
+        redirect_loc,
+    ];
+    // Never mint/overwrite `idis_vid` on a cross-site 302 redirect; let the
+    // subsequent same-site `GET /view` observe any existing `idis_vid` first.
+    send_response(
+        &mut ctx.stream,
+        "302 Found",
+        "text/plain; charset=utf-8",
+        &hdrs,
+        b"Redirecting to preview",
+    )?;
+    Ok(true)
+}
+
+fn try_viewer_query_token(ctx: &mut RouteCtx) -> Result<bool> {
+    let Some(raw_tok) = parse_query_param(ctx.req.query.as_deref(), "token") else {
+        return Ok(false);
+    };
+    let candidate = raw_tok.trim();
+    if candidate.is_empty() {
+        return Ok(false);
+    }
+    if !ctx.state.check_rate_limit(ctx.peer.ip(), false) {
+        crate::metrics::inc_auth_attempt(ctx.listen_ip, "viewer", "query_token", "rate_limited");
+        if ctx
+            .state
+            .should_emit_rate_limit_log(ctx.peer.ip(), false, ctx.listen_ip)
+        {
+            crate::log_events::emit(crate::log_events::LogEvent::AuthRateLimited {
+                peer: crate::log_events::Sensitive(&ctx.peer),
+                listen_ip: crate::log_events::Sensitive(&ctx.listen_ip),
+                scope: crate::log_events::Public("viewer"),
+                entry: crate::log_events::Public("query_token"),
+            });
+        }
+        send_response(
+            &mut ctx.stream,
+            "429 Too Many Requests",
+            "text/plain; charset=utf-8",
+            &[],
+            "尝试次数过多，请 1 分钟后再试".as_bytes(),
+        )?;
+        return Ok(true);
+    }
+    if let Some(sid) = ctx
+        .state
+        .login_viewer_with_token(candidate, ctx.viewer_cookie.as_deref())
+    {
+        ctx.state.clear_login_failures(ctx.peer.ip(), false);
+        crate::metrics::inc_auth_attempt(ctx.listen_ip, "viewer", "query_token", "success");
+        ctx.state.registry.record_external_activity();
+        ctx.state.registry.record_web_activity();
+        info!(
+            "[web {}] Extended-screen viewer authenticated via URL ?token=",
+            ctx.peer
+        );
+        let secure_attr = ctx.secure_attr;
+        let hdrs = vec![
+            format!(
+                "Set-Cookie: idis_view={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{secure_attr}",
+                SESSION_TTL.as_secs()
+            ),
+            "Location: /view".to_string(),
+        ];
+        // Never mint/overwrite `idis_vid` on a `GET /view?token=` 302 redirect:
+        // if the link was opened cross-site and a strict client omitted cookies,
+        // setting a new `idis_vid` here would clobber the user's trusted identity.
+        // The redirected same-site `GET /view` will preserve existing `idis_vid`
+        // or mint one only if truly absent.
+        send_response(
+            &mut ctx.stream,
+            "302 Found",
+            "text/plain; charset=utf-8",
+            &hdrs,
+            b"Redirecting to /view",
+        )?;
+        return Ok(true);
+    }
+    ctx.state
+        .record_login_failure(ctx.peer.ip(), false, ctx.listen_ip);
+    crate::metrics::inc_auth_attempt(ctx.listen_ip, "viewer", "query_token", "invalid_token");
+    crate::log_events::emit(crate::log_events::LogEvent::ViewerPasscodeFailed {
+        peer: crate::log_events::Sensitive(&ctx.peer),
+    });
+    Ok(false)
+}
+
+fn build_popup_frame_ancestors(headers: &HashMap<String, String>, admin_port: u16) -> String {
+    let mut origins = vec![
+        "'self'".to_string(),
+        format!("http://localhost:{admin_port}"),
+        format!("http://127.0.0.1:{admin_port}"),
+        format!("https://localhost:{admin_port}"),
+        format!("https://127.0.0.1:{admin_port}"),
+    ];
+    if let Some(raw_host) = headers.get("host") {
+        let trimmed = raw_host.trim();
+        let host_only = if trimmed.starts_with('[') {
+            // Chromium rejects bracketed IPv6 literals in CSP `frame-ancestors`.
+            ""
+        } else {
+            trimmed.split(':').next().unwrap_or("").trim()
+        };
+        let valid_host = !host_only.is_empty()
+            && host_only.len() <= 128
+            && host_only
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+        if valid_host {
+            let http_origin = format!("http://{host_only}:{admin_port}");
+            let https_origin = format!("https://{host_only}:{admin_port}");
+            if !origins.contains(&http_origin) {
+                origins.push(http_origin);
+            }
+            if !origins.contains(&https_origin) {
+                origins.push(https_origin);
+            }
+        }
+    }
+    origins.join(" ")
+}
+
+fn handle_viewer_page(ctx: &mut RouteCtx) -> Result<()> {
+    // Standalone viewer authentication via URL parameter `/view?token=xxx`:
+    // Strictly validates against `view_token` only (never accepts `admin_token`),
+    // enforces per-IP rate limiting, sets an HttpOnly session cookie, and redirects
+    // to `/view` so the secret token is stripped from the browser URL bar.
+    // Only process `?token=` on top-level document navigations (`Sec-Fetch-Mode: navigate`
+    // and `Sec-Fetch-Dest: document`, when sent by modern browsers) so `<img>`/`<iframe>`/
+    // `fetch` subresource tags cannot trigger login-CSRF or rate-limit lockouts, while
+    // shared direct links from chat/email/QR scanners (`Sec-Fetch-Site: cross-site`) still work.
+    let (sfm_ok, sfd_doc_ok, sfd_same_site_iframe_ok) = viewer_nav_fetch_flags(&ctx.req.headers);
+    if sfm_ok && (sfd_doc_ok || sfd_same_site_iframe_ok) && try_viewer_preview_ticket(ctx)? {
+        return Ok(());
+    }
+    if sfm_ok && sfd_doc_ok && try_viewer_query_token(ctx)? {
+        return Ok(());
+    }
+    let mut extra: Vec<String> = if ctx.is_viewer || ctx.is_admin {
+        ctx.vid_set_cookie.take().into_iter().collect()
+    } else {
+        Vec::new()
+    };
+    let is_popup_preview =
+        ctx.is_preview && parse_query_param(ctx.req.query.as_deref(), "popup").as_deref() == Some("1");
+    let popup_frame_ancestors = if is_popup_preview {
+        Some(build_popup_frame_ancestors(
+            &ctx.req.headers,
+            ctx.state.web_addr.port(),
+        ))
+    } else {
+        None
+    };
+    let connect_src = csp_connect_src_for_host(&ctx.req.headers);
+    extra.push("Vary: Accept-Encoding".to_string());
+    let body: &[u8] = if client_accepts_gzip(&ctx.req.headers) {
+        extra.push("Content-Encoding: gzip".to_string());
+        VIEWER_HTML_GZ
+    } else {
+        viewer_html_plain()
+    };
+    send_viewer_html_response(
+        &mut ctx.stream,
+        &extra,
+        body,
+        popup_frame_ancestors.as_deref(),
+        &connect_src,
+    )
+}
+
+fn handle_admin_page(ctx: &mut RouteCtx) -> Result<()> {
+    let connect_src = csp_connect_src_for_host(&ctx.req.headers);
+    let frame_src = csp_frame_src_for_host(&ctx.req.headers);
+    let mut extra = vec!["Vary: Accept-Encoding".to_string()];
+    let body: &[u8] = if client_accepts_gzip(&ctx.req.headers) {
+        extra.push("Content-Encoding: gzip".to_string());
+        ADMIN_HTML_GZ
+    } else {
+        admin_html_plain()
+    };
+    send_admin_html_response(&mut ctx.stream, &extra, body, &connect_src, &frame_src)
+}
+
+fn handle_root_page(ctx: &mut RouteCtx) -> Result<()> {
+    if ctx.scope == ListenerScope::Viewer {
+        let loc = match ctx.req.query.as_deref().filter(|q| !q.is_empty()) {
+            Some(q) => format!("Location: /view?{q}"),
+            None => "Location: /view".to_string(),
+        };
+        return send_response(
+            &mut ctx.stream,
+            "302 Found",
+            "text/plain; charset=utf-8",
+            &[loc],
+            b"Redirecting to /view",
+        );
+    }
+    handle_admin_page(ctx)
+}
+
+fn handle_auth_status(ctx: &mut RouteCtx) -> Result<()> {
+    let viewer_enabled = ctx.state.view_token.lock().unwrap().is_some() || ctx.is_preview;
+    let authed = ctx.is_viewer || ctx.is_admin;
+    let mut body = serde_json::json!({
+        "admin_logged_in": ctx.is_admin,
+        "admin_auth_required": ctx.scope == ListenerScope::Admin && !ctx.loopback_auto_admin && ctx.state.admin_token.is_some(),
+        "viewer_logged_in": if ctx.scope == ListenerScope::Viewer { ctx.is_viewer } else { ctx.is_admin },
+        "viewer_enabled": viewer_enabled,
+        "viewer_is_preview": ctx.is_preview,
+        "can_switch_screen": ctx.is_admin || ctx.is_preview,
+        "viewer_target_screen": ctx.preview_screen,
+    });
+    if authed {
+        // Refresh OS lock state on demand (without cutting active sessions' grace windows)
+        // so a viewer recovering after zero-wakeup idle standby sees the live unlock state
+        // instead of a stale `host_lock_disconnect_blocked: true` lockout (Iter-6 P1-C1).
+        // On the Admin port, dispatch transitions asynchronously so FFmpeg restarts never
+        // stall admin HTTP requests.
+        if ctx.scope == ListenerScope::Viewer {
+            ctx.state.registry.refresh_host_lock_state_now(false);
+        } else {
+            ctx.state.trigger_async_lock_refresh();
+        }
+        body["total_screen_connections"] =
+            serde_json::json!(ctx.state.registry.total_screen_connections());
+        body["max_extended_screens"] =
+            serde_json::json!(ctx.state.registry.max_extended_screens());
+        body["max_web_viewers"] = serde_json::json!(ctx.state.registry.max_web_viewers());
+        body["active_web_viewers"] = serde_json::json!(ctx.state.registry.active_web_viewers());
+        body["max_screen_connections"] =
+            serde_json::json!(ctx.state.registry.max_extended_screens());
+        body["web_independent_screen"] =
+            serde_json::json!(ctx.state.registry.is_web_independent_screen());
+        body["web_screen_mode"] = serde_json::json!(ctx.state.registry.web_screen_mode());
+        body["web_require_approval"] =
+            serde_json::json!(ctx.state.registry.is_web_require_approval());
+        body["viewer_approved"] = serde_json::json!(
+            ctx.is_preview || ctx.state.is_web_viewer_approved(ctx.is_admin, Some(&ctx.viewer_fp))
+        );
+        body["viewer_fingerprint"] = serde_json::json!(ctx.viewer_fp);
+        body["viewer_label"] = serde_json::json!(ctx.viewer_label);
+        if ctx.is_preview {
+            body["viewer_screen_label"] = serde_json::json!(ctx
+                .state
+                .registry
+                .describe_target_screen(ctx.preview_screen.as_deref()));
+        }
+        body["supports_independent_web_screen"] =
+            serde_json::json!(ctx.state.registry.supports_independent_web_screen());
+        body["host_lock_disconnect_blocked"] =
+            serde_json::json!(ctx.state.registry.is_web_lock_disconnect_admit_blocked());
+        body["debug_enabled"] = serde_json::json!(crate::debug_trace::is_enabled());
+        body["debug_trace_active"] = serde_json::json!(crate::debug_trace::is_enabled());
+        body["debug_logging_enabled"] =
+            serde_json::json!(crate::debug_trace::is_debug_logging_enabled());
+    }
+    let extra: Vec<String> = ctx.vid_set_cookie.take().into_iter().collect();
+    send_json(&mut ctx.stream, "200 OK", &extra, &body)
+}
+
+fn handle_debug_event(ctx: &mut RouteCtx) -> Result<()> {
+    if !ctx.is_admin && !ctx.is_viewer {
+        return send_json(
+            &mut ctx.stream,
+            "401 Unauthorized",
+            &[],
+            &serde_json::json!({ "error": "unauthorized" }),
+        );
+    }
+    if !ctx.state.check_debug_event_rate(ctx.peer.ip()) {
+        return send_json(
+            &mut ctx.stream,
+            "429 Too Many Requests",
+            &[],
+            &serde_json::json!({ "error": "debug event rate limit exceeded" }),
+        );
+    }
+    let max_debug_body = if ctx.is_admin { 4096 } else { 512 };
+    if ctx.req.body.len() > max_debug_body {
+        return send_json(
+            &mut ctx.stream,
+            "413 Payload Too Large",
+            &[],
+            &serde_json::json!({ "error": "debug event too large" }),
+        );
+    }
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&ctx.req.body) {
+        let raw_name = val
+            .get("event")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ui_event");
+        let ev_name: String = raw_name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        let is_critical_fault = crate::diagnostics::is_critical_browser_fault(&ev_name);
+        if !crate::debug_trace::is_enabled() && !is_critical_fault {
+            return send_json(
+                &mut ctx.stream,
+                "200 OK",
+                &[],
+                &serde_json::json!({ "ok": false }),
+            );
+        }
+        let data = val
+            .get("data")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        let clean_payload = crate::debug_trace::sanitize_json_value(serde_json::json!({
+            "peer": crate::debug_trace::redact_bundle_network_text(&ctx.peer.ip().to_string()),
+            "role": if ctx.is_admin { "admin" } else { "viewer" },
+            "detail": data,
+        }));
+        let ev_non_empty = (!ev_name.is_empty()).then_some(ev_name.as_str());
+        // Critical browser player faults (MSE/PiP/JS/WS errors) always enter the bounded
+        // sanitized in-memory trace ring (`browser_fault`) so self-check catches them even
+        // without `--debug`. Routine viewer telemetry still uses `"log"` category only.
+        if is_critical_fault {
+            crate::metrics::inc_browser_fault(&ev_name);
+            crate::debug_trace::record("browser_fault", &ev_name, clean_payload);
+        } else if ctx.is_admin {
+            crate::debug_trace::record(
+                "web_ui",
+                ev_non_empty.unwrap_or("ui_event"),
+                clean_payload,
+            );
+        } else {
+            crate::debug_trace::record(
+                "log",
+                ev_non_empty.unwrap_or("viewer_ui_event"),
+                clean_payload,
+            );
+        }
+    }
+    send_json(
+        &mut ctx.stream,
+        "200 OK",
+        &[],
+        &serde_json::json!({ "ok": true }),
+    )
+}
+
+fn handle_admin_login(ctx: &mut RouteCtx) -> Result<()> {
+    if ctx.loopback_auto_admin {
+        return send_json(
+            &mut ctx.stream,
+            "200 OK",
+            &[],
+            &serde_json::json!({ "ok": true }),
+        );
+    }
+    let Some(expected) = ctx.state.admin_token.as_deref() else {
+        return send_json(
+            &mut ctx.stream,
+            "403 Forbidden",
+            &[],
+            &serde_json::json!({ "error": "forbidden" }),
+        );
+    };
+    if !ctx.state.check_rate_limit(ctx.peer.ip(), true) {
+        crate::metrics::inc_auth_attempt(ctx.listen_ip, "admin", "login", "rate_limited");
+        if ctx
+            .state
+            .should_emit_rate_limit_log(ctx.peer.ip(), true, ctx.listen_ip)
+        {
+            crate::log_events::emit(crate::log_events::LogEvent::AuthRateLimited {
+                peer: crate::log_events::Sensitive(&ctx.peer),
+                listen_ip: crate::log_events::Sensitive(&ctx.listen_ip),
+                scope: crate::log_events::Public("admin"),
+                entry: crate::log_events::Public("login"),
+            });
+        }
+        return send_json(
+            &mut ctx.stream,
+            "429 Too Many Requests",
+            &[],
+            &serde_json::json!({ "error": "登录失败次数过多，请 1 分钟后再试" }),
+        );
+    }
+    let Ok(payload) = serde_json::from_slice::<LoginReq>(&ctx.req.body) else {
+        return send_invalid_json(&mut ctx.stream);
+    };
+    if ct_eq(payload.token.trim(), expected) {
+        ctx.state.clear_login_failures(ctx.peer.ip(), true);
+        crate::metrics::inc_auth_attempt(ctx.listen_ip, "admin", "login", "success");
+        ctx.state.registry.record_external_activity();
+        ctx.state.revoke_admin_cookie(ctx.admin_cookie.as_deref());
+        let (sid, ttl_secs) = ctx.state.create_admin_session_with_ttl();
+        info!(
+            "[web {}] Admin logged in (cookie_ttl={}h)",
+            ctx.peer,
+            ctx.state.registry.admin_cookie_ttl_hours()
+        );
+        let secure_attr = ctx.secure_attr;
+        let cookie = format!(
+            "Set-Cookie: idis_admin={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={ttl_secs}{secure_attr}"
+        );
+        send_json(
+            &mut ctx.stream,
+            "200 OK",
+            &[cookie],
+            &serde_json::json!({
+                "ok": true,
+                "admin_cookie_ttl_hours": ctx.state.registry.admin_cookie_ttl_hours(),
+            }),
+        )
+    } else {
+        ctx.state
+            .record_login_failure(ctx.peer.ip(), true, ctx.listen_ip);
+        crate::metrics::inc_auth_attempt(ctx.listen_ip, "admin", "login", "invalid_token");
+        crate::log_events::emit(crate::log_events::LogEvent::AdminLoginFailed {
+            peer: crate::log_events::Sensitive(&ctx.peer),
+        });
+        send_json(
+            &mut ctx.stream,
+            "401 Unauthorized",
+            &[],
+            &serde_json::json!({ "error": "管理员口令错误" }),
+        )
+    }
+}
+
+fn handle_admin_logout(ctx: &mut RouteCtx) -> Result<()> {
+    if ctx.admin_cookie_valid {
+        if let Some(tok) = ctx.admin_cookie.as_deref() {
+            ctx.state.registry.kick_web_viewers_by_tag(tok);
+            // End every popup / Document PiP preview minted by this admin session as well.
+            for preview_sid in ctx.state.revoke_preview_sessions_for_admin(tok) {
+                ctx.state.registry.kick_web_viewers_by_tag(&preview_sid);
+            }
+        }
+        ctx.state.revoke_admin_cookie(ctx.admin_cookie.as_deref());
+        ctx.state.sync_viewer_listener();
+    }
+    let secure_attr = ctx.secure_attr;
+    let clear = format!(
+        "Set-Cookie: idis_admin=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{secure_attr}"
+    );
+    send_json(
+        &mut ctx.stream,
+        "200 OK",
+        &[clear],
+        &serde_json::json!({ "ok": true }),
+    )
+}
+
+fn handle_admin_auth_routes(ctx: &mut RouteCtx) -> Result<()> {
+    match ctx.req.path.as_str() {
+        "/api/admin/login" => handle_admin_login(ctx),
+        "/api/admin/logout" => handle_admin_logout(ctx),
+        _ => send_not_found(&mut ctx.stream),
+    }
+}
+
+fn handle_viewer_login(ctx: &mut RouteCtx) -> Result<()> {
+    if ctx.state.view_token.lock().unwrap().is_none() {
+        return send_json(
+            &mut ctx.stream,
+            "403 Forbidden",
+            &[],
+            &serde_json::json!({ "error": "管理员尚未开启网页副屏观看口令" }),
+        );
+    }
+    if !ctx.state.check_rate_limit(ctx.peer.ip(), false) {
+        crate::metrics::inc_auth_attempt(ctx.listen_ip, "viewer", "login", "rate_limited");
+        if ctx
+            .state
+            .should_emit_rate_limit_log(ctx.peer.ip(), false, ctx.listen_ip)
+        {
+            crate::log_events::emit(crate::log_events::LogEvent::AuthRateLimited {
+                peer: crate::log_events::Sensitive(&ctx.peer),
+                listen_ip: crate::log_events::Sensitive(&ctx.listen_ip),
+                scope: crate::log_events::Public("viewer"),
+                entry: crate::log_events::Public("login"),
+            });
+        }
+        return send_json(
+            &mut ctx.stream,
+            "429 Too Many Requests",
+            &[],
+            &serde_json::json!({ "error": "尝试次数过多，请 1 分钟后再试" }),
+        );
+    }
+    let Ok(payload) = serde_json::from_slice::<LoginReq>(&ctx.req.body) else {
+        return send_invalid_json(&mut ctx.stream);
+    };
+    if let Some(sid) = ctx
+        .state
+        .login_viewer_with_token(payload.token.trim(), ctx.viewer_cookie.as_deref())
+    {
+        ctx.state.clear_login_failures(ctx.peer.ip(), false);
+        crate::metrics::inc_auth_attempt(ctx.listen_ip, "viewer", "login", "success");
+        ctx.state.registry.record_external_activity();
+        ctx.state.registry.record_web_activity();
+        info!("[web {}] Extended-screen viewer authenticated", ctx.peer);
+        let secure_attr = ctx.secure_attr;
+        let mut hdrs = vec![format!(
+            "Set-Cookie: idis_view={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{secure_attr}",
+            SESSION_TTL.as_secs()
+        )];
+        if let Some(vc) = ctx.vid_set_cookie.take() {
+            hdrs.push(vc);
+        }
+        send_json(
+            &mut ctx.stream,
+            "200 OK",
+            &hdrs,
+            &serde_json::json!({ "ok": true }),
+        )
+    } else {
+        ctx.state
+            .record_login_failure(ctx.peer.ip(), false, ctx.listen_ip);
+        crate::metrics::inc_auth_attempt(ctx.listen_ip, "viewer", "login", "invalid_token");
+        crate::log_events::emit(crate::log_events::LogEvent::ViewerPasscodeFailed {
+            peer: crate::log_events::Sensitive(&ctx.peer),
+        });
+        send_json(
+            &mut ctx.stream,
+            "401 Unauthorized",
+            &[],
+            &serde_json::json!({ "error": "观看口令错误" }),
+        )
+    }
+}
+
+fn send_viewer_session_expired(
+    stream: &mut WebStream,
+    extra: &[String],
+    peer_closed: bool,
+) -> Result<()> {
+    if peer_closed {
+        return Ok(());
+    }
+    send_json(
+        stream,
+        "401 Unauthorized",
+        extra,
+        &serde_json::json!({
+            "ok": false,
+            "approved": false,
+            "error": "会话已失效，请重新登录",
+        }),
+    )
+}
+
+fn finish_viewer_approval_decision(
+    ctx: &mut RouteCtx,
+    decision: ConfirmDecision,
+    extra: &[String],
+) -> Result<()> {
+    // Final guard against ghost approval/trust if the browser tab closed (FIN/RST),
+    // logged out, or the admin rotated/disabled `view_token` while waiting (P1-C1).
+    let peer_closed = crate::transport::is_tcp_peer_closed(ctx.stream.raw_tcp());
+    let still_authed =
+        ctx.is_admin || ctx.state.verify_viewer_cookie(ctx.viewer_cookie.as_deref());
+    match decision {
+        ConfirmDecision::AllowAndTrust => {
+            if peer_closed || !still_authed {
+                info!(
+                    "[web {}] Web viewer disconnected or session invalidated before AllowAndTrust completed; skipping trust persistence",
+                    ctx.peer
+                );
+                return send_viewer_session_expired(&mut ctx.stream, extra, peer_closed);
+            }
+            if let Err(e) = ctx.state.registry.trust_device_and_save(
+                &ctx.viewer_fp,
+                "",
+                &ctx.viewer_label,
+                "Web Browser",
+            ) {
+                warn!(
+                    "[web {}] Failed to persist trusted web viewer: {e:#}",
+                    ctx.peer
+                );
+                ctx.state.approve_web_viewer_once(&ctx.viewer_fp);
+            }
+            send_json(
+                &mut ctx.stream,
+                "200 OK",
+                extra,
+                &serde_json::json!({
+                    "ok": true,
+                    "approved": true,
+                    "decision": "allow_and_trust",
+                    "fingerprint": ctx.viewer_fp,
+                }),
+            )
+        }
+        ConfirmDecision::AllowOnce => {
+            if peer_closed || !still_authed {
+                info!(
+                    "[web {}] Web viewer disconnected or session invalidated before AllowOnce completed; skipping one-time approval",
+                    ctx.peer
+                );
+                return send_viewer_session_expired(&mut ctx.stream, extra, peer_closed);
+            }
+            ctx.state.approve_web_viewer_once(&ctx.viewer_fp);
+            send_json(
+                &mut ctx.stream,
+                "200 OK",
+                extra,
+                &serde_json::json!({
+                    "ok": true,
+                    "approved": true,
+                    "decision": "allow_once",
+                    "fingerprint": ctx.viewer_fp,
+                }),
+            )
+        }
+        ConfirmDecision::Deny => {
+            if !still_authed && !peer_closed {
+                return send_viewer_session_expired(&mut ctx.stream, extra, false);
+            }
+            send_json(
+                &mut ctx.stream,
+                "403 Forbidden",
+                extra,
+                &serde_json::json!({
+                    "ok": false,
+                    "approved": false,
+                    "decision": "deny",
+                    "error": "管理员拒绝了本次观看请求或审批超时",
+                }),
+            )
+        }
+    }
+}
+
+fn handle_viewer_request_approval(ctx: &mut RouteCtx) -> Result<()> {
+    if !ctx.is_viewer && !ctx.is_admin {
+        return send_json(
+            &mut ctx.stream,
+            "401 Unauthorized",
+            &[],
+            &serde_json::json!({ "error": "viewer authentication required" }),
+        );
+    }
+    let extra: Vec<String> = ctx.vid_set_cookie.take().into_iter().collect();
+    if ctx
+        .state
+        .is_web_viewer_approved(ctx.is_admin, Some(&ctx.viewer_fp))
+    {
+        return send_json(
+            &mut ctx.stream,
+            "200 OK",
+            &extra,
+            &serde_json::json!({
+                "ok": true,
+                "approved": true,
+                "decision": "trusted",
+                "fingerprint": ctx.viewer_fp,
+            }),
+        );
+    }
+    if ctx.state.registry.is_low_power_trusted_only() || ctx.state.registry.config().no_confirm {
+        return send_json(
+            &mut ctx.stream,
+            "403 Forbidden",
+            &extra,
+            &serde_json::json!({
+                "ok": false,
+                "approved": false,
+                "decision": "deny",
+                "error": "当前处于严格/低电量模式，仅允许已受信设备观看",
+            }),
+        );
+    }
+    let pending = PendingDevice {
+        session_id: 0,
+        addr: ctx.peer.ip().to_string(),
+        fingerprint: ctx.viewer_fp.clone(),
+        uid: String::new(),
+        name: ctx.viewer_label.clone(),
+        model: "Web Browser".to_string(),
+        is_usb: false,
+        is_web: true,
+    };
+    let decision = ctx
+        .state
+        .enqueue_pending_approval_with_liveness(&pending, || {
+            crate::transport::is_tcp_peer_closed(ctx.stream.raw_tcp())
+        });
+    finish_viewer_approval_decision(ctx, decision, &extra)
+}
+
+fn handle_viewer_logout(ctx: &mut RouteCtx) -> Result<()> {
+    // Only mutate viewer state when the caller actually owns a valid viewer/preview session
+    // or open approval for this fingerprint; always clear browser cookies cleanly.
+    if ctx.is_viewer_cookie || ctx.is_preview {
+        // Revoke the viewer session cookie FIRST so any concurrent waking `request-approval`
+        // handler sees `still_authed == false` and skips ghost trust / AllowOnce (Iter-6 P1-C3).
+        if ctx.is_viewer_cookie {
+            ctx.state.revoke_viewer_cookie(ctx.viewer_cookie.as_deref());
+            if let Some(tok) = ctx.viewer_cookie.as_deref() {
+                ctx.state.registry.kick_web_viewers_by_tag(tok);
+            }
+        }
+        if ctx.is_preview {
+            ctx.state
+                .revoke_preview_cookie(ctx.preview_cookie.as_deref());
+            if let Some(tok) = ctx.preview_cookie.as_deref() {
+                ctx.state.registry.kick_web_viewers_by_tag(tok);
+            }
+        }
+        ctx.state.cancel_pending_web_approvals(Some(&ctx.viewer_fp));
+        ctx.state.revoke_web_viewer_once(&ctx.viewer_fp);
+        ctx.state
+            .registry
+            .kick_web_viewers_by_fingerprint(&ctx.viewer_fp);
+        ctx.state.sync_viewer_listener();
+    } else {
+        ctx.state.cancel_pending_web_approvals(Some(&ctx.viewer_fp));
+    }
+    let secure_attr = ctx.secure_attr;
+    let clear = format!(
+        "Set-Cookie: idis_view=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{secure_attr}"
+    );
+    let clear_preview = format!(
+        "Set-Cookie: idis_preview=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{secure_attr}"
+    );
+    send_json(
+        &mut ctx.stream,
+        "200 OK",
+        &[clear, clear_preview],
+        &serde_json::json!({ "ok": true }),
+    )
+}
+
+fn handle_viewer_auth_routes(ctx: &mut RouteCtx) -> Result<()> {
+    match ctx.req.path.as_str() {
+        "/api/view/login" => handle_viewer_login(ctx),
+        "/api/view/request-approval" => handle_viewer_request_approval(ctx),
+        "/api/view/logout" => handle_viewer_logout(ctx),
+        _ => send_not_found(&mut ctx.stream),
+    }
+}
+
+enum WsQueryAuthResult {
+    Authed(Option<u64>),
+    Unauthed,
+    Responded,
+}
+
+fn try_ws_query_token_auth(ctx: &mut RouteCtx) -> Result<WsQueryAuthResult> {
+    if ctx.is_viewer || ctx.is_admin {
+        return Ok(WsQueryAuthResult::Authed(None));
+    }
+    let Some(raw_tok) = parse_query_param(ctx.req.query.as_deref(), "token") else {
+        return Ok(WsQueryAuthResult::Unauthed);
+    };
+    let candidate = raw_tok.trim();
+    if candidate.is_empty() {
+        return Ok(WsQueryAuthResult::Unauthed);
+    }
+    if !ctx.state.check_rate_limit(ctx.peer.ip(), false) {
+        crate::metrics::inc_auth_attempt(ctx.listen_ip, "viewer", "ws_token", "rate_limited");
+        if ctx
+            .state
+            .should_emit_rate_limit_log(ctx.peer.ip(), false, ctx.listen_ip)
+        {
+            crate::log_events::emit(crate::log_events::LogEvent::AuthRateLimited {
+                peer: crate::log_events::Sensitive(&ctx.peer),
+                listen_ip: crate::log_events::Sensitive(&ctx.listen_ip),
+                scope: crate::log_events::Public("viewer"),
+                entry: crate::log_events::Public("ws_token"),
+            });
+        }
+        send_response(
+            &mut ctx.stream,
+            "429 Too Many Requests",
+            "text/plain",
+            &[],
+            b"too many authentication attempts",
+        )?;
+        return Ok(WsQueryAuthResult::Responded);
+    }
+    if let Some(tok_gen) = ctx.state.verify_view_token_with_gen(candidate) {
+        ctx.state.clear_login_failures(ctx.peer.ip(), false);
+        crate::metrics::inc_auth_attempt(ctx.listen_ip, "viewer", "ws_token", "success");
+        ctx.state.registry.record_external_activity();
+        ctx.state.registry.record_web_activity();
+        info!(
+            "[web {}] WebSocket viewer authenticated via URL ?token=",
+            ctx.peer
+        );
+        return Ok(WsQueryAuthResult::Authed(Some(tok_gen)));
+    }
+    ctx.state
+        .record_login_failure(ctx.peer.ip(), false, ctx.listen_ip);
+    crate::metrics::inc_auth_attempt(ctx.listen_ip, "viewer", "ws_token", "invalid_token");
+    crate::log_events::emit(crate::log_events::LogEvent::ViewerPasscodeFailed {
+        peer: crate::log_events::Sensitive(&ctx.peer),
+    });
+    Ok(WsQueryAuthResult::Unauthed)
+}
+
+fn check_viewer_ws_admission(ctx: &mut RouteCtx) -> Result<bool> {
+    ctx.state.registry.refresh_host_lock_state_now(true);
+    if ctx.state.registry.is_web_lock_disconnect_admit_blocked() {
+        send_json(
+            &mut ctx.stream,
+            "423 Locked",
+            &[],
+            &serde_json::json!({ "error": "主机已锁屏（当前网页端锁屏策略为自动断开），请先解锁主机" }),
+        )?;
+        return Ok(false);
+    }
+    if ctx.state.registry.is_low_power_web_paused() {
+        send_json(
+            &mut ctx.stream,
+            "403 Forbidden",
+            &[],
+            &serde_json::json!({ "error": "当前处于极简省电模式，已暂停网页副屏观看" }),
+        )?;
+        return Ok(false);
+    }
+    if !ctx.is_preview && ctx.state.registry.max_web_viewers() == 0 {
+        send_json(
+            &mut ctx.stream,
+            "403 Forbidden",
+            &[],
+            &serde_json::json!({ "error": "网页观看已关闭（当前网页观看上限为 0，请在管理后台调大观看上限）" }),
+        )?;
+        return Ok(false);
+    }
+    if !ctx.is_preview
+        && !ctx
+            .state
+            .is_web_viewer_approved(ctx.is_admin, Some(&ctx.viewer_fp))
+    {
+        send_json(
+            &mut ctx.stream,
+            "403 Forbidden",
+            &[],
+            &serde_json::json!({
+                "error": "需要管理员审批通过后才能观看",
+                "approval_required": true,
+                "fingerprint": ctx.viewer_fp,
+            }),
+        )?;
+        return Ok(false);
+    }
+    // Trigger unified trusted-device refresh on every Web viewer stream connection.
+    if !ctx.is_preview && !ctx.viewer_fp.is_empty() {
+        let _ = ctx
+            .state
+            .registry
+            .refresh_trusted_devices(Some(&ctx.viewer_fp));
+    }
+    Ok(true)
+}
+
+fn resolve_viewer_ws_auth(ctx: &RouteCtx, matched_query_token_gen: Option<u64>) -> Option<WsAuth> {
+    if ctx.is_admin {
+        if ctx.loopback_auto_admin {
+            return Some(WsAuth::LoopbackAdmin);
+        }
+        return ctx
+            .admin_cookie
+            .as_deref()
+            .filter(|t| ctx.state.verify_admin_cookie(Some(t)))
+            .map(|tok| WsAuth::AdminCookie(tok.to_string()));
+    }
+    if ctx.is_preview {
+        return Some(WsAuth::PreviewCookie(
+            ctx.preview_cookie.clone().unwrap_or_default(),
+        ));
+    }
+    if ctx.is_viewer_cookie {
+        if let Some(tok) = ctx.viewer_cookie.as_deref() {
+            return Some(WsAuth::ViewerCookie(tok.to_string()));
+        }
+    }
+    Some(WsAuth::QueryViewToken(matched_query_token_gen.unwrap_or(0)))
+}
+
+fn handle_viewer_ws_stream(mut ctx: RouteCtx) -> Result<()> {
+    if !origin_matches_host(&ctx.req.headers, ctx.stream.is_tls()) {
+        return send_response(
+            &mut ctx.stream,
+            "403 Forbidden",
+            "text/plain",
+            &[],
+            b"forbidden",
+        );
+    }
+    let matched_query_token_gen = match try_ws_query_token_auth(&mut ctx)? {
+        WsQueryAuthResult::Authed(tok_gen) => tok_gen,
+        WsQueryAuthResult::Responded => return Ok(()),
+        WsQueryAuthResult::Unauthed => {
+            return send_response(
+                &mut ctx.stream,
+                "401 Unauthorized",
+                "text/plain",
+                &[],
+                b"viewer authentication required",
+            );
+        }
+    };
+    if !check_viewer_ws_admission(&mut ctx)? {
+        return Ok(());
+    }
+    let Some(ws_auth) = resolve_viewer_ws_auth(&ctx, matched_query_token_gen) else {
+        return send_response(
+            &mut ctx.stream,
+            "401 Unauthorized",
+            "text/plain",
+            &[],
+            b"admin authentication required",
+        );
+    };
+    // Only admin-issued preview popups can bind their initial target screen via URL/cookie;
+    // normal external passcode viewers start on default and are assigned screens by Admin.
+    let initial_target_screen = if ctx.is_preview {
+        ctx.preview_screen
+    } else if ctx.is_admin {
+        parse_query_param(ctx.req.query.as_deref(), "screen")
+    } else {
+        None
+    };
+    handle_ws_stream(
+        ctx.stream,
+        ctx.peer,
+        &ctx.req.headers,
+        ws_auth,
+        Some(ctx.viewer_fp),
+        Some(ctx.viewer_label),
+        initial_target_screen,
+        ctx.is_preview,
+        false,
+        ctx.state,
+        ctx.stop_a,
+        ctx.stop_g,
+    )
+}
+
+fn handle_admin_qr_get(ctx: &mut RouteCtx) -> Result<()> {
+    let raw_text = parse_query_param(ctx.req.query.as_deref(), "text").unwrap_or_default();
+    let text = raw_text.trim();
+    if text.is_empty() || text.len() > 512 {
+        return send_json(
+            &mut ctx.stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": "二维码内容为空或超过 512 字节限制" }),
+        );
+    }
+    let want_svg = parse_query_param(ctx.req.query.as_deref(), "format")
+        .map(|v| v.trim().eq_ignore_ascii_case("svg"))
+        .unwrap_or(false);
+    match ctx.state.cached_qr_svg(text) {
+        Some(svg) if want_svg => send_svg_response(&mut ctx.stream, svg.as_bytes()),
+        Some(svg) => send_json(
+            &mut ctx.stream,
+            "200 OK",
+            &[],
+            &serde_json::json!({ "ok": true, "svg": svg }),
+        ),
+        None => send_json(
+            &mut ctx.stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": "二维码生成失败" }),
+        ),
+    }
+}
+
+fn handle_admin_qr_post(ctx: &mut RouteCtx) -> Result<()> {
+    #[derive(Deserialize)]
+    struct QrReq {
+        text: String,
+    }
+    let Ok(payload) = serde_json::from_slice::<QrReq>(&ctx.req.body) else {
+        return send_invalid_json(&mut ctx.stream);
+    };
+    let text = payload.text.trim();
+    if text.is_empty() || text.len() > 512 {
+        return send_json(
+            &mut ctx.stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": "二维码内容为空或超过 512 字节限制" }),
+        );
+    }
+    match ctx.state.cached_qr_svg(text) {
+        Some(svg) => send_json(
+            &mut ctx.stream,
+            "200 OK",
+            &[],
+            &serde_json::json!({ "ok": true, "svg": svg }),
+        ),
+        None => send_json(
+            &mut ctx.stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": "二维码生成失败" }),
+        ),
+    }
+}
+
+fn handle_admin_sessions_disconnect(ctx: &mut RouteCtx) -> Result<()> {
+    let Ok(payload) = serde_json::from_slice::<DisconnectReq>(&ctx.req.body) else {
+        return send_invalid_json(&mut ctx.stream);
+    };
+    if payload.key == "*" {
+        info!("[web {}] Admin disconnected ALL sessions", ctx.peer);
+        ctx.state.registry.close_all();
+    } else {
+        info!(
+            "[web {}] Admin disconnected session {:?}",
+            ctx.peer, payload.key
+        );
+        ctx.state.registry.close_session(&payload.key);
+    }
+    send_json(
+        &mut ctx.stream,
+        "200 OK",
+        &[],
+        &serde_json::json!({ "ok": true }),
+    )
+}
+
+fn handle_admin_viewers_disconnect(ctx: &mut RouteCtx) -> Result<()> {
+    let payload = if ctx.req.body.is_empty() {
+        KickViewerReq { id: None }
+    } else {
+        match serde_json::from_slice::<KickViewerReq>(&ctx.req.body) {
+            Ok(p) => p,
+            Err(_) => return send_invalid_json(&mut ctx.stream),
+        }
+    };
+    if let Some(id) = payload.id {
+        let preview_tag = ctx.state.registry.web_viewer_preview_session_tag(id);
+        if let Some(Some(fp)) = ctx.state.registry.kick_web_viewer(id) {
+            ctx.state.revoke_web_viewer_once(&fp);
+        }
+        if preview_tag.is_some() {
+            ctx.state.revoke_preview_cookie(preview_tag.as_deref());
+            ctx.state.sync_viewer_listener();
+        }
+    } else {
+        for fp in ctx
+            .state
+            .registry
+            .kick_external_web_viewers_with_fingerprints()
+        {
+            ctx.state.revoke_web_viewer_once(&fp);
+        }
+        ctx.state.clear_web_once_approvals();
+        ctx.state.clear_preview_access();
+        ctx.state.sync_viewer_listener();
+    }
+    send_json(
+        &mut ctx.stream,
+        "200 OK",
+        &[],
+        &serde_json::json!({ "ok": true }),
+    )
+}
+
+fn handle_admin_pending_decide(ctx: &mut RouteCtx) -> Result<()> {
+    let Ok(payload) = serde_json::from_slice::<DecidePendingReq>(&ctx.req.body) else {
+        return send_invalid_json(&mut ctx.stream);
+    };
+    let decision = match payload.decision.as_str() {
+        "allow_and_trust" => ConfirmDecision::AllowAndTrust,
+        "allow_once" => ConfirmDecision::AllowOnce,
+        "deny" => ConfirmDecision::Deny,
+        _ => {
+            return send_json(
+                &mut ctx.stream,
+                "400 Bad Request",
+                &[],
+                &serde_json::json!({ "error": "invalid decision" }),
+            );
+        }
+    };
+    match ctx
+        .state
+        .resolve_pending_approval(payload.id, decision, true)
+    {
+        Ok(resolved) => {
+            info!(
+                "[web {}] Admin pending approval #{} => {:?} (resolved={resolved})",
+                ctx.peer, payload.id, decision
+            );
+            send_json(
+                &mut ctx.stream,
+                "200 OK",
+                &[],
+                &serde_json::json!({ "ok": resolved }),
+            )
+        }
+        Err(err_msg) => send_json(
+            &mut ctx.stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": err_msg }),
+        ),
+    }
+}
+
+fn handle_admin_trusted_add(ctx: &mut RouteCtx) -> Result<()> {
+    let Ok(payload) = serde_json::from_slice::<TrustedAddReq>(&ctx.req.body) else {
+        return send_invalid_json(&mut ctx.stream);
+    };
+    let Some(fp_clean) = payload
+        .fingerprint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return send_json(
+            &mut ctx.stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": "请填写设备指纹（格式 fp:<24位十六进制>）" }),
+        );
+    };
+    if crate::trust::normalize_fingerprint(fp_clean).is_none() {
+        return send_json(
+            &mut ctx.stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": "设备指纹格式无效（示例 fp:a1b2c3d4e5f60718293a4b5c）" }),
+        );
+    }
+    let name = payload.name.as_deref().unwrap_or("Manual Device");
+    let model = payload.model.as_deref().unwrap_or("iPad");
+    match ctx
+        .state
+        .registry
+        .trust_device_and_save(fp_clean, "", name, model)
+    {
+        Ok(rec) => send_json(
+            &mut ctx.stream,
+            "200 OK",
+            &[],
+            &serde_json::json!({ "ok": true, "device": rec }),
+        ),
+        Err(e) => send_json(
+            &mut ctx.stream,
+            "500 Internal Server Error",
+            &[],
+            &serde_json::json!({ "error": format!("{e:#}") }),
+        ),
+    }
+}
+
+fn handle_admin_trusted_revoke(ctx: &mut RouteCtx) -> Result<()> {
+    let Ok(payload) = serde_json::from_slice::<TrustedRevokeReq>(&ctx.req.body) else {
+        return send_invalid_json(&mut ctx.stream);
+    };
+    let Some(fp_clean) = payload
+        .fingerprint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return send_json(
+            &mut ctx.stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": "缺少设备指纹" }),
+        );
+    };
+    match ctx
+        .state
+        .registry
+        .revoke_trusted_device_and_save(fp_clean)
+    {
+        Ok(removed) => {
+            ctx.state.revoke_web_viewer_once(fp_clean);
+            ctx.state.registry.kick_web_viewers_by_fingerprint(fp_clean);
+            send_json(
+                &mut ctx.stream,
+                "200 OK",
+                &[],
+                &serde_json::json!({ "ok": removed }),
+            )
+        }
+        Err(e) => send_json(
+            &mut ctx.stream,
+            "500 Internal Server Error",
+            &[],
+            &serde_json::json!({ "error": format!("{e:#}") }),
+        ),
+    }
+}
+
+fn handle_admin_trusted_auto_control(ctx: &mut RouteCtx) -> Result<()> {
+    #[derive(Deserialize)]
+    struct AutoControlReq {
+        fingerprint: Option<String>,
+        enabled: bool,
+    }
+    let Ok(payload) = serde_json::from_slice::<AutoControlReq>(&ctx.req.body) else {
+        return send_invalid_json(&mut ctx.stream);
+    };
+    let Some(fp_clean) = payload
+        .fingerprint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return send_json(
+            &mut ctx.stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": "缺少设备指纹" }),
+        );
+    };
+    match ctx
+        .state
+        .registry
+        .set_trusted_auto_web_control(fp_clean, payload.enabled)
+    {
+        Ok(true) => send_json(
+            &mut ctx.stream,
+            "200 OK",
+            &[],
+            &serde_json::json!({
+                "ok": true,
+                "fingerprint": fp_clean,
+                "auto_web_control": payload.enabled,
+            }),
+        ),
+        Ok(false) => send_json(
+            &mut ctx.stream,
+            "404 Not Found",
+            &[],
+            &serde_json::json!({ "error": "未找到对应的受信设备" }),
+        ),
+        Err(e) => send_json(
+            &mut ctx.stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": format!("{e:#}") }),
+        ),
+    }
+}
+
+fn handle_admin_trusted_clear_prefs(ctx: &mut RouteCtx) -> Result<()> {
+    let Ok(payload) = serde_json::from_slice::<TrustedRevokeReq>(&ctx.req.body) else {
+        return send_invalid_json(&mut ctx.stream);
+    };
+    let Some(fp_clean) = payload
+        .fingerprint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return send_json(
+            &mut ctx.stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": "缺少设备指纹" }),
+        );
+    };
+    match ctx
+        .state
+        .registry
+        .clear_trusted_device_prefs_and_save(fp_clean)
+    {
+        Ok(cleared) => send_json(
+            &mut ctx.stream,
+            "200 OK",
+            &[],
+            &serde_json::json!({ "ok": cleared }),
+        ),
+        Err(e) => send_json(
+            &mut ctx.stream,
+            "500 Internal Server Error",
+            &[],
+            &serde_json::json!({ "error": format!("{e:#}") }),
+        ),
+    }
+}
+
+fn handle_admin_debug_toggle(ctx: &mut RouteCtx) -> Result<()> {
+    #[derive(Deserialize)]
+    struct DebugToggleReq {
+        enabled: bool,
+    }
+    let Ok(payload) = serde_json::from_slice::<DebugToggleReq>(&ctx.req.body) else {
+        return send_invalid_json(&mut ctx.stream);
+    };
+    crate::debug_trace::set_runtime_debug_enabled(payload.enabled);
+    info!(
+        "[web {}] Admin set runtime debug logging={}",
+        ctx.peer, payload.enabled
+    );
+    send_json(
+        &mut ctx.stream,
+        "200 OK",
+        &[],
+        &serde_json::json!({
+            "ok": true,
+            "debug_enabled": crate::debug_trace::is_debug_logging_enabled(),
+            "debug_logging_enabled": crate::debug_trace::is_debug_logging_enabled(),
+            "debug_trace_active": crate::debug_trace::is_enabled(),
+        }),
+    )
+}
+
+fn handle_admin_diagnostics_clear_crash(ctx: &mut RouteCtx) -> Result<()> {
+    if let Some(cp) = crate::diagnostics::crash_log_path_for(ctx.state.registry.config_path()) {
+        crate::diagnostics::clear_last_crash_record(&cp);
+    }
+    send_json(
+        &mut ctx.stream,
+        "200 OK",
+        &[],
+        &serde_json::json!({ "ok": true }),
+    )
+}
+
+fn handle_admin_windows_list(ctx: &mut RouteCtx) -> Result<()> {
+    send_json(
+        &mut ctx.stream,
+        "200 OK",
+        &[],
+        &serde_json::json!({
+            "supported": ctx.state.registry.supports_window_capture(),
+            "windows": ctx.state.registry.list_shareable_windows(),
+        }),
+    )
+}
+
+fn handle_admin_annotations_host_draw(ctx: &mut RouteCtx) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Req {
+        #[serde(default)]
+        screen_id: Option<String>,
+        enabled: bool,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(default)]
+        width: Option<f32>,
+        #[serde(default)]
+        laser: Option<bool>,
+    }
+    match serde_json::from_slice::<Req>(&ctx.req.body) {
+        Ok(p) => {
+            let sid = p.screen_id.as_deref().unwrap_or("main");
+            match ctx.state.registry.admin_set_host_draw(
+                sid,
+                p.enabled,
+                p.color.as_deref(),
+                p.width,
+                p.laser,
+            ) {
+                Ok(snap) => send_json(
+                    &mut ctx.stream,
+                    "200 OK",
+                    &[],
+                    &serde_json::json!({ "ok": true, "annotations": snap }),
+                ),
+                Err(e) => send_json(
+                    &mut ctx.stream,
+                    "400 Bad Request",
+                    &[],
+                    &serde_json::json!({ "error": format!("{e:#}") }),
+                ),
+            }
+        }
+        Err(_) => send_invalid_json(&mut ctx.stream),
+    }
+}
+
+fn handle_admin_annotations_ipad_draw(ctx: &mut RouteCtx) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Req {
+        key: String,
+        enabled: bool,
+    }
+    match serde_json::from_slice::<Req>(&ctx.req.body) {
+        Ok(p) => match ctx
+            .state
+            .registry
+            .set_ipad_annotation_draw(&p.key, p.enabled)
+        {
+            Ok(active) => send_json(
+                &mut ctx.stream,
+                "200 OK",
+                &[],
+                &serde_json::json!({
+                    "ok": true,
+                    "enabled": active,
+                    "annotations": ctx.state.registry.annotation_admin_snapshot(),
+                }),
+            ),
+            Err(e) => send_json(
+                &mut ctx.stream,
+                "400 Bad Request",
+                &[],
+                &serde_json::json!({ "error": format!("{e:#}") }),
+            ),
+        },
+        Err(_) => send_invalid_json(&mut ctx.stream),
+    }
+}
+
+fn handle_admin_annotations_undo(ctx: &mut RouteCtx) -> Result<()> {
+    #[derive(serde::Deserialize, Default)]
+    struct Req {
+        #[serde(default)]
+        screen_id: Option<String>,
+    }
+    let p: Req = if ctx.req.body.is_empty() {
+        Req::default()
+    } else {
+        serde_json::from_slice(&ctx.req.body).unwrap_or_default()
+    };
+    let sid = p.screen_id.as_deref().unwrap_or("main");
+    let undone = ctx.state.registry.admin_undo_annotation(sid);
+    send_json(
+        &mut ctx.stream,
+        "200 OK",
+        &[],
+        &serde_json::json!({
+            "ok": true,
+            "undone": undone,
+            "annotations": ctx.state.registry.annotation_admin_snapshot(),
+        }),
+    )
+}
+
+fn handle_admin_annotations_clear(ctx: &mut RouteCtx) -> Result<()> {
+    #[derive(serde::Deserialize, Default)]
+    struct Req {
+        #[serde(default)]
+        screen_id: Option<String>,
+    }
+    let p: Req = if ctx.req.body.is_empty() {
+        Req::default()
+    } else {
+        serde_json::from_slice(&ctx.req.body).unwrap_or_default()
+    };
+    ctx.state
+        .registry
+        .admin_clear_annotations(p.screen_id.as_deref());
+    send_json(
+        &mut ctx.stream,
+        "200 OK",
+        &[],
+        &serde_json::json!({
+            "ok": true,
+            "annotations": ctx.state.registry.annotation_admin_snapshot(),
+        }),
+    )
+}
+
+fn handle_admin_hotkeys_trigger(ctx: &mut RouteCtx) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Req {
+        id: String,
+    }
+    match serde_json::from_slice::<Req>(&ctx.req.body) {
+        Ok(p) => match ctx.state.registry.trigger_global_hotkey_by_id(&p.id, 0) {
+            Ok(snap) => send_json(
+                &mut ctx.stream,
+                "200 OK",
+                &[],
+                &serde_json::json!({
+                    "ok": snap.ok,
+                    "last_hotkey": snap,
+                    "annotations": ctx.state.registry.annotation_admin_snapshot(),
+                }),
+            ),
+            Err(e) => send_json(
+                &mut ctx.stream,
+                "400 Bad Request",
+                &[],
+                &serde_json::json!({ "error": format!("{e:#}") }),
+            ),
+        },
+        Err(_) => send_invalid_json(&mut ctx.stream),
+    }
+}
+
+fn handle_admin_windows_activate(ctx: &mut RouteCtx) -> Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Req {
+        window_id: u32,
+        #[serde(default)]
+        target_screen: Option<String>,
+    }
+    let parsed: Req = match serde_json::from_slice(&ctx.req.body) {
+        Ok(v) => v,
+        Err(_) => {
+            return send_json(
+                &mut ctx.stream,
+                "400 Bad Request",
+                &[],
+                &serde_json::json!({ "error": "invalid window_id" }),
+            );
+        }
+    };
+    match ctx.state.registry.activate_shareable_window_on_screen(
+        parsed.window_id,
+        parsed.target_screen.as_deref(),
+    ) {
+        Ok(windows) => send_json(
+            &mut ctx.stream,
+            "200 OK",
+            &[],
+            &serde_json::json!({ "ok": true, "windows": windows }),
+        ),
+        Err(e) => send_json(
+            &mut ctx.stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": format!("{e:#}") }),
+        ),
+    }
+}
+
+fn handle_admin_screens_browse_route(ctx: &mut RouteCtx) -> Result<()> {
+    let admin_tag = ctx
+        .admin_cookie
+        .as_deref()
+        .filter(|t| ctx.state.verify_admin_cookie(Some(t)))
+        .map(str::to_string);
+    handle_admin_screens_browse(
+        &mut ctx.stream,
+        ctx.peer,
+        &ctx.state,
+        &ctx.req.body,
+        admin_tag,
+    )
+}
+
+fn handle_admin_screens_ws(mut ctx: RouteCtx) -> Result<()> {
+    if !origin_matches_host(&ctx.req.headers, ctx.stream.is_tls()) {
+        return send_response(
+            &mut ctx.stream,
+            "403 Forbidden",
+            "text/plain",
+            &[],
+            b"forbidden",
+        );
+    }
+    ctx.state.registry.refresh_host_lock_state_now(true);
+    if ctx.state.registry.is_web_lock_disconnect_admit_blocked() {
+        return send_json(
+            &mut ctx.stream,
+            "423 Locked",
+            &[],
+            &serde_json::json!({ "error": "主机已锁屏（当前网页端锁屏策略为自动断开），请先解锁主机" }),
+        );
+    }
+    if ctx.state.registry.is_low_power_web_paused() {
+        return send_json(
+            &mut ctx.stream,
+            "403 Forbidden",
+            &[],
+            &serde_json::json!({ "error": "当前处于极简省电模式，已暂停画中画预览" }),
+        );
+    }
+    let raw_screen = parse_query_param(ctx.req.query.as_deref(), "screen")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let screen_id_opt = if raw_screen.is_empty() || raw_screen.eq_ignore_ascii_case("default") {
+        None
+    } else {
+        match ctx.state.registry.resolve_browse_screen(&raw_screen) {
+            Ok((sid, _, _, _)) => Some(sid),
+            Err(e) => {
+                return send_json(
+                    &mut ctx.stream,
+                    "400 Bad Request",
+                    &[],
+                    &serde_json::json!({ "error": format!("{e:#}") }),
+                );
+            }
+        }
+    };
+    let ws_auth = if ctx.loopback_auto_admin {
+        WsAuth::LoopbackAdmin
+    } else if let Some(tok) = ctx
+        .admin_cookie
+        .as_deref()
+        .filter(|t| ctx.state.verify_admin_cookie(Some(t)))
+    {
+        WsAuth::AdminCookie(tok.to_string())
+    } else {
+        // Never fall back to an unrevocable LoopbackAdmin stream for non-loopback callers.
+        return send_response(
+            &mut ctx.stream,
+            "401 Unauthorized",
+            "text/plain",
+            &[],
+            b"admin authentication required",
+        );
+    };
+    let label = format!("控制端画中画 · {}", ctx.viewer_label);
+    handle_ws_stream(
+        ctx.stream,
+        ctx.peer,
+        &ctx.req.headers,
+        ws_auth,
+        Some(ctx.viewer_fp),
+        Some(label),
+        screen_id_opt,
+        true,
+        true,
+        ctx.state,
+        ctx.stop_a,
+        ctx.stop_g,
+    )
+}
+
+fn dispatch_admin_get_route(mut ctx: RouteCtx) -> Result<()> {
+    match ctx.req.path.as_str() {
+        "/api/admin/qr" => handle_admin_qr_get(&mut ctx),
+        "/api/admin/state" => handle_admin_state(&mut ctx.stream, &ctx.state),
+        "/api/admin/events" => {
+            handle_admin_events(&mut ctx.stream, &ctx.state, &ctx.stop_a, &ctx.stop_g)
+        }
+        "/metrics" => handle_admin_metrics(&mut ctx.stream, &ctx.state),
+        "/api/admin/config" => handle_admin_config_get(&mut ctx.stream, &ctx.state),
+        "/api/admin/debug/bundle" => handle_admin_debug_bundle(&mut ctx.stream, &ctx.state),
+        "/api/admin/diagnostics/analyze" => {
+            handle_admin_diagnostics_analyze(&mut ctx.stream, &ctx.state, b"{}")
+        }
+        "/api/admin/screens" => handle_admin_screens(&mut ctx.stream, &ctx.state),
+        "/api/admin/windows" => handle_admin_windows_list(&mut ctx),
+        "/api/admin/screens/ws" => handle_admin_screens_ws(ctx),
+        "/api/admin/system/status" => {
+            let snap = ctx.state.system_status_snapshot();
+            send_json(&mut ctx.stream, "200 OK", &[], &serde_json::json!(snap))
+        }
+        _ => send_not_found(&mut ctx.stream),
+    }
+}
+
+fn dispatch_admin_post_session_route(ctx: &mut RouteCtx) -> Result<()> {
+    match ctx.req.path.as_str() {
+        "/api/admin/sessions/disconnect" => handle_admin_sessions_disconnect(ctx),
+        "/api/admin/sessions/screen" => {
+            handle_admin_session_set_screen(&mut ctx.stream, ctx.peer, &ctx.state, &ctx.req.body)
+        }
+        "/api/admin/viewers/disconnect" => handle_admin_viewers_disconnect(ctx),
+        "/api/admin/viewers/screen" => {
+            handle_admin_viewer_set_screen(&mut ctx.stream, ctx.peer, &ctx.state, &ctx.req.body)
+        }
+        "/api/admin/viewers/control" => {
+            handle_admin_viewer_set_control(&mut ctx.stream, ctx.peer, &ctx.state, &ctx.req.body)
+        }
+        "/api/admin/pending/decide" => handle_admin_pending_decide(ctx),
+        "/api/admin/trusted/add" => handle_admin_trusted_add(ctx),
+        "/api/admin/trusted/revoke" => handle_admin_trusted_revoke(ctx),
+        "/api/admin/trusted/auto-control" => handle_admin_trusted_auto_control(ctx),
+        "/api/admin/trusted/rename" => {
+            handle_admin_trusted_rename(&mut ctx.stream, ctx.peer, &ctx.state, &ctx.req.body)
+        }
+        "/api/admin/trusted/clear-prefs" => handle_admin_trusted_clear_prefs(ctx),
+        _ => send_not_found(&mut ctx.stream),
+    }
+}
+
+fn dispatch_admin_post_annotation_route(ctx: &mut RouteCtx) -> Result<()> {
+    match ctx.req.path.as_str() {
+        "/api/admin/annotations/host-draw" => handle_admin_annotations_host_draw(ctx),
+        "/api/admin/annotations/ipad-draw" => handle_admin_annotations_ipad_draw(ctx),
+        "/api/admin/annotations/undo" => handle_admin_annotations_undo(ctx),
+        "/api/admin/annotations/clear" => handle_admin_annotations_clear(ctx),
+        "/api/admin/hotkeys/trigger" => handle_admin_hotkeys_trigger(ctx),
+        "/api/admin/windows/activate" => handle_admin_windows_activate(ctx),
+        _ => send_not_found(&mut ctx.stream),
+    }
+}
+
+fn dispatch_admin_post_device_route(ctx: &mut RouteCtx) -> Result<()> {
+    match ctx.req.path.as_str() {
+        "/api/admin/virtual-displays" => {
+            handle_admin_virtual_display_create(&mut ctx.stream, ctx.peer, &ctx.state, &ctx.req.body)
+        }
+        "/api/admin/virtual-displays/toggle" => {
+            handle_admin_virtual_display_toggle(&mut ctx.stream, ctx.peer, &ctx.state, &ctx.req.body)
+        }
+        "/api/admin/virtual-displays/rename" => {
+            handle_admin_virtual_display_rename(&mut ctx.stream, ctx.peer, &ctx.state, &ctx.req.body)
+        }
+        "/api/admin/virtual-displays/remove" => {
+            handle_admin_virtual_display_remove(&mut ctx.stream, ctx.peer, &ctx.state, &ctx.req.body)
+        }
+        "/api/admin/screens/browse" => handle_admin_screens_browse_route(ctx),
+        "/api/admin/auto-screenshot/start" => {
+            handle_admin_auto_screenshot_start(&mut ctx.stream, ctx.peer, &ctx.state, &ctx.req.body)
+        }
+        "/api/admin/auto-screenshot/stop" => {
+            handle_admin_auto_screenshot_stop(&mut ctx.stream, ctx.peer, &ctx.state)
+        }
+        "/api/admin/permissions/request" => {
+            handle_admin_permissions_request(&mut ctx.stream, ctx.peer, &ctx.state, &ctx.req.body)
+        }
+        "/api/admin/system/check-update" => {
+            handle_admin_system_check_update(&mut ctx.stream, ctx.peer, &ctx.state)
+        }
+        "/api/admin/system/update" => {
+            handle_admin_system_update(&mut ctx.stream, ctx.peer, &ctx.state, &ctx.req.body)
+        }
+        "/api/admin/daemon/restart" => {
+            handle_admin_daemon_restart(&mut ctx.stream, ctx.peer, &ctx.state, &ctx.req.body)
+        }
+        _ => send_not_found(&mut ctx.stream),
+    }
+}
+
+fn dispatch_admin_post_config_route(ctx: &mut RouteCtx) -> Result<()> {
+    match ctx.req.path.as_str() {
+        "/api/admin/qr" => handle_admin_qr_post(ctx),
+        "/api/admin/settings" => handle_admin_settings(
+            &mut ctx.stream,
+            ctx.peer,
+            &ctx.state,
+            &ctx.req.body,
+            ctx.admin_cookie.as_deref(),
+            ctx.secure_attr,
+        ),
+        "/api/admin/debug" => handle_admin_debug_toggle(ctx),
+        "/api/admin/diagnostics/analyze" => {
+            handle_admin_diagnostics_analyze(&mut ctx.stream, &ctx.state, &ctx.req.body)
+        }
+        "/api/admin/diagnostics/clear-crash" => handle_admin_diagnostics_clear_crash(ctx),
+        "/api/admin/config" => {
+            handle_admin_config_save(&mut ctx.stream, ctx.peer, &ctx.state, &ctx.req.body)
+        }
+        "/api/admin/config/reload" => {
+            handle_admin_config_reload(&mut ctx.stream, ctx.peer, &ctx.state)
+        }
+        "/api/admin/config/reset" => {
+            handle_admin_config_reset(&mut ctx.stream, ctx.peer, &ctx.state, &ctx.req.body)
+        }
+        "/api/admin/presets/apply" => {
+            handle_admin_preset_apply(&mut ctx.stream, ctx.peer, &ctx.state, &ctx.req.body)
+        }
+        "/api/admin/presets/save" => {
+            handle_admin_preset_save(&mut ctx.stream, ctx.peer, &ctx.state, &ctx.req.body)
+        }
+        "/api/admin/presets/delete" => {
+            handle_admin_preset_delete(&mut ctx.stream, ctx.peer, &ctx.state, &ctx.req.body)
+        }
+        "/api/admin/presets/rename" => {
+            handle_admin_preset_rename(&mut ctx.stream, ctx.peer, &ctx.state, &ctx.req.body)
+        }
+        _ => send_not_found(&mut ctx.stream),
+    }
+}
+
+fn dispatch_admin_post_route(ctx: &mut RouteCtx) -> Result<()> {
+    let path = ctx.req.path.as_str();
+    if path.starts_with("/api/admin/sessions/")
+        || path.starts_with("/api/admin/viewers/")
+        || path.starts_with("/api/admin/pending/")
+        || path.starts_with("/api/admin/trusted/")
+    {
+        return dispatch_admin_post_session_route(ctx);
+    }
+    if path.starts_with("/api/admin/annotations/")
+        || path.starts_with("/api/admin/hotkeys/")
+        || path.starts_with("/api/admin/windows/")
+    {
+        return dispatch_admin_post_annotation_route(ctx);
+    }
+    if path.starts_with("/api/admin/virtual-displays")
+        || path.starts_with("/api/admin/screens/")
+        || path.starts_with("/api/admin/auto-screenshot/")
+        || path.starts_with("/api/admin/permissions/")
+        || path.starts_with("/api/admin/system/")
+        || path.starts_with("/api/admin/daemon/")
+    {
+        return dispatch_admin_post_device_route(ctx);
+    }
+    dispatch_admin_post_config_route(ctx)
+}
+
+fn dispatch_route(mut ctx: RouteCtx) -> Result<()> {
+    match (ctx.req.method.as_str(), ctx.req.path.as_str()) {
+        ("GET", "/view") => handle_viewer_page(&mut ctx),
+        ("GET", "/") => handle_root_page(&mut ctx),
+        ("GET", "/admin") => handle_admin_page(&mut ctx),
+        ("GET", "/api/auth/status") => handle_auth_status(&mut ctx),
+        ("POST", "/api/debug/event") => handle_debug_event(&mut ctx),
+        ("GET", "/ws/stream") => handle_viewer_ws_stream(ctx),
+        ("POST", "/api/admin/login") | ("POST", "/api/admin/logout") => {
+            handle_admin_auth_routes(&mut ctx)
+        }
+        ("POST", "/api/view/login")
+        | ("POST", "/api/view/request-approval")
+        | ("POST", "/api/view/logout") => handle_viewer_auth_routes(&mut ctx),
+        ("GET", _) => dispatch_admin_get_route(ctx),
+        ("POST", _) => dispatch_admin_post_route(&mut ctx),
+        _ => send_not_found(&mut ctx.stream),
+    }
+}
+
 pub(super) fn handle_connection(
     mut stream: WebStream,
     peer: SocketAddr,
@@ -459,1877 +2675,14 @@ pub(super) fn handle_connection(
     let Some(req) = read_http_request_web(&mut stream)? else {
         return Ok(());
     };
-    if state.tls_enabled() && !stream.is_tls() {
-        let local_port = stream
-            .raw_tcp()
-            .local_addr()
-            .map(|a| a.port())
-            .unwrap_or_else(|_| match scope {
-                ListenerScope::Admin => state.web_addr.port(),
-                ListenerScope::Viewer => state
-                    .viewer_addr()
-                    .map(|a| a.port())
-                    .unwrap_or(state.web_addr.port()),
-            });
-        let tls_status = state.tls_status();
-        let tls_dns = tls_status
-            .dns_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let safe_host = req.headers.get("host").and_then(|s| sanitize_http_host(s));
-        let host_matches_dns = match (tls_dns, safe_host) {
-            (Some(dns), Some(h)) => host_header_hostname(h)
-                .trim_end_matches('.')
-                .eq_ignore_ascii_case(dns.trim_end_matches('.')),
-            _ => false,
-        };
-        let allow_plain_http = if host_matches_dns {
-            false
-        } else {
-            match scope {
-                ListenerScope::Viewer => tls_dns.is_some() || state.registry.is_tls_allow_http(),
-                ListenerScope::Admin => state.registry.is_tls_allow_http(),
-            }
-        };
-        if !allow_plain_http {
-            let req_target = if !req.path.is_empty() && req.path.starts_with('/') {
-                match req.query.as_deref() {
-                    Some(q) if !q.is_empty() => format!("{}?{q}", req.path),
-                    _ => req.path.clone(),
-                }
-            } else {
-                "/".to_string()
-            };
-            let redirect_host = if host_matches_dns {
-                match (safe_host, tls_dns) {
-                    (Some(h), _) if host_header_has_port(h) => Some(h.to_string()),
-                    (_, Some(dns)) => Some(if local_port == 443 {
-                        dns.to_string()
-                    } else {
-                        format!("{dns}:{local_port}")
-                    }),
-                    _ => safe_host.map(str::to_string),
-                }
-            } else if let Some(dns) = tls_dns {
-                Some(if local_port == 443 {
-                    dns.to_string()
-                } else {
-                    format!("{dns}:{local_port}")
-                })
-            } else {
-                // Guard against Host-header open redirect when no explicit `tls_dns` is known:
-                // only reflect `Host` when its hostname is a local IP/localhost; otherwise use the
-                // socket's own local IP address so an attacker cannot steer clients to external domains.
-                let host_is_safe_local = safe_host.is_some_and(|h| {
-                    let hn = host_header_hostname(h).trim_end_matches('.');
-                    hn.eq_ignore_ascii_case("localhost") || hn.parse::<std::net::IpAddr>().is_ok()
-                });
-                if host_is_safe_local {
-                    safe_host.map(str::to_string)
-                } else {
-                    let local_ip = stream
-                        .raw_tcp()
-                        .local_addr()
-                        .map(|a| a.ip())
-                        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-                    Some(match local_ip {
-                        std::net::IpAddr::V6(v6) => format!("[{v6}]:{local_port}"),
-                        std::net::IpAddr::V4(v4) => format!("{v4}:{local_port}"),
-                    })
-                }
-            };
-            if let Some(host_val) = redirect_host {
-                let status = if host_matches_dns {
-                    "301 Moved Permanently"
-                } else {
-                    "302 Found"
-                };
-                let loc = format!("Location: https://{host_val}{req_target}");
-                let _ = send_response(
-                    &mut stream,
-                    status,
-                    "text/plain; charset=utf-8",
-                    &[loc],
-                    b"",
-                );
-            }
-            stream.shutdown_both();
-            return Ok(());
-        }
+    if handle_tls_or_http_redirect(&mut stream, &req, &state, scope)? {
+        return Ok(());
     }
-    let secure_attr = if stream.is_tls() { "; Secure" } else { "" };
-    let listen_ip = stream
-        .raw_tcp()
-        .local_addr()
-        .map(|a| a.ip())
-        .unwrap_or_else(|_| match scope {
-            ListenerScope::Admin => state.web_addr.ip(),
-            ListenerScope::Viewer => state
-                .viewer_addr()
-                .map(|a| a.ip())
-                .unwrap_or(state.web_addr.ip()),
-        });
-    let cookies = parse_cookies(&req.headers);
-    let admin_cookie = cookies.get("idis_admin").map(String::as_str);
-    let viewer_cookie = cookies.get("idis_view").map(String::as_str);
-    let preview_cookie = cookies.get("idis_preview").map(String::as_str);
-    let existing_vid = cookies
-        .get("idis_vid")
-        .map(String::as_str)
-        .filter(|s| s.len() >= 16 && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
-    let (viewer_id, vid_set_cookie) = match existing_vid {
-        Some(v) => (v.to_string(), None),
-        None if scope == ListenerScope::Viewer => {
-            let v = generate_random_hex(16);
-            // Use `SameSite=Lax` (not `Strict`) for the non-auth device identity cookie `idis_vid`
-            // so top-level navigations from external apps / cross-host share links keep sending
-            // the existing device identity instead of minting a new fingerprint on every visit.
-            // Auth cookies (`idis_view`, `idis_admin`, `idis_preview`) remain `SameSite=Strict`.
-            let hdr = format!(
-                "Set-Cookie: idis_vid={v}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000{secure_attr}"
-            );
-            (v, Some(hdr))
-        }
-        None => (String::new(), None),
-    };
-    let viewer_label = parse_web_client_label(
-        req.headers
-            .get("user-agent")
-            .map(String::as_str)
-            .unwrap_or(""),
-    );
-    let viewer_fp = compute_web_viewer_fingerprint(&viewer_id, &viewer_label);
-    // Strictly isolate Admin vs Viewer privileges by listener port:
-    // - Admin port (`ListenerScope::Admin`) serves Admin Console & `/api/admin/*` only.
-    // - Viewer port (`ListenerScope::Viewer`, dynamic `0.0.0.0:<random_port>`) serves `/view`,
-    //   `/api/view/*`, and `/ws/stream` only and NEVER grants Admin privileges (even on loopback).
-    // Localhost convenience contract:
-    // - On `0.0.0.0` Admin bind, direct `127.0.0.1` access with safe loopback `Host` stays passwordless
-    //   while LAN / proxied / non-loopback `Host` requests require the Admin token.
-    // - On `127.0.0.1` Admin bind, passing explicit `--web-admin-token` enforces password login even locally.
-    let loopback_auto_admin = scope == ListenerScope::Admin
-        && (!state.admin_token_explicit || !state.web_addr.ip().is_loopback())
-        && is_loopback_peer(peer.ip())
-        && is_safe_loopback_host(&req.headers, state.web_addr.port(), stream.is_tls());
-    let admin_cookie_valid = scope == ListenerScope::Admin
-        && !loopback_auto_admin
-        && state.verify_admin_cookie(admin_cookie);
-    if scope == ListenerScope::Admin
-        && !loopback_auto_admin
-        && admin_cookie.is_some_and(|c| !c.is_empty())
-        && !admin_cookie_valid
-    {
-        crate::metrics::inc_auth_invalid_cookie(listen_ip, "admin");
+    let mut ctx = build_route_ctx(stream, req, peer, state, stop_a, stop_g, scope);
+    if !enforce_request_guards(&mut ctx)? {
+        return Ok(());
     }
-    let is_admin = scope == ListenerScope::Admin && (loopback_auto_admin || admin_cookie_valid);
-    let preview_session = if scope == ListenerScope::Viewer {
-        state.verify_preview_cookie(preview_cookie)
-    } else {
-        None
-    };
-    let is_preview = preview_session.is_some();
-    let preview_screen = preview_session.flatten();
-    let is_viewer_cookie =
-        scope == ListenerScope::Viewer && state.verify_viewer_cookie(viewer_cookie);
-    if scope == ListenerScope::Viewer
-        && viewer_cookie.is_some_and(|c| !c.is_empty())
-        && !is_viewer_cookie
-    {
-        crate::metrics::inc_auth_invalid_cookie(listen_ip, "viewer");
-    }
-    let is_viewer = is_viewer_cookie || is_preview;
-
-    // Gate idle activity refresh on authenticated requests so unauthenticated LAN scanners
-    // cannot perpetually defeat `--idle-exit-secs` or `--port-idle-close-secs`.
-    if is_admin || is_viewer {
-        state.registry.record_external_activity();
-        if scope == ListenerScope::Viewer {
-            state.registry.record_web_activity();
-        }
-    }
-
-    if req.method == "POST"
-        && (!origin_matches_host(&req.headers, stream.is_tls())
-            || !is_json_content_type(&req.headers))
-    {
-        return send_json(
-            &mut stream,
-            "403 Forbidden",
-            &[],
-            &serde_json::json!({ "error": "origin or content-type rejected" }),
-        );
-    }
-
-    let path = req.path.as_str();
-    let Some(policy) = route_policy(req.method.as_str(), path) else {
-        return send_json(
-            &mut stream,
-            "404 Not Found",
-            &[],
-            &serde_json::json!({ "error": "not found" }),
-        );
-    };
-    if !policy.allows_scope(scope) {
-        return send_json(
-            &mut stream,
-            "404 Not Found",
-            &[],
-            &serde_json::json!({ "error": "not found" }),
-        );
-    }
-    if policy.require_admin && !is_admin {
-        return send_json(
-            &mut stream,
-            "401 Unauthorized",
-            &[],
-            &serde_json::json!({ "error": "unauthorized" }),
-        );
-    }
-
-    match (req.method.as_str(), path) {
-        ("GET", "/view") => {
-            // Standalone viewer authentication via URL parameter `/view?token=xxx`:
-            // Strictly validates against `view_token` only (never accepts `admin_token`),
-            // enforces per-IP rate limiting, sets an HttpOnly session cookie, and redirects
-            // to `/view` so the secret token is stripped from the browser URL bar.
-            // Only process `?token=` on top-level document navigations (`Sec-Fetch-Mode: navigate`
-            // and `Sec-Fetch-Dest: document`, when sent by modern browsers) so `<img>`/`<iframe>`/
-            // `fetch` subresource tags cannot trigger login-CSRF or rate-limit lockouts, while
-            // shared direct links from chat/email/QR scanners (`Sec-Fetch-Site: cross-site`) still work.
-            let sfm_ok = req
-                .headers
-                .get("sec-fetch-mode")
-                .map(|v| v.trim().eq_ignore_ascii_case("navigate"))
-                .unwrap_or(true);
-            let sfd_doc_ok = req
-                .headers
-                .get("sec-fetch-dest")
-                .map(|v| v.trim().eq_ignore_ascii_case("document"))
-                .unwrap_or(true);
-            let sfd_same_site_iframe_ok = req
-                .headers
-                .get("sec-fetch-dest")
-                .map(|v| v.trim().eq_ignore_ascii_case("iframe"))
-                .unwrap_or(false)
-                && req
-                    .headers
-                    .get("sec-fetch-site")
-                    .map(|v| {
-                        let s = v.trim();
-                        s.eq_ignore_ascii_case("same-site")
-                            || s.eq_ignore_ascii_case("same-origin")
-                    })
-                    .unwrap_or(false);
-            if sfm_ok && (sfd_doc_ok || sfd_same_site_iframe_ok) {
-                if let Some(raw_ticket) = parse_query_param(req.query.as_deref(), "ticket") {
-                    let candidate = raw_ticket.trim();
-                    if !candidate.is_empty() {
-                        if let Some((sid, bound_screen)) = state.consume_preview_ticket(candidate) {
-                            state.registry.record_external_activity();
-                            state.registry.record_web_activity();
-                            info!(
-                                "[web {peer}] Admin popup preview authenticated for screen {:?}",
-                                bound_screen
-                            );
-                            let is_popup = parse_query_param(req.query.as_deref(), "popup")
-                                .as_deref()
-                                == Some("1");
-                            let is_doc_pip = parse_query_param(req.query.as_deref(), "doc_pip")
-                                .as_deref()
-                                == Some("1");
-                            let mut qparts: Vec<String> = Vec::new();
-                            if is_popup {
-                                qparts.push("popup=1".to_string());
-                            }
-                            if is_doc_pip {
-                                qparts.push("doc_pip=1".to_string());
-                            }
-                            if let Some(scr) = bound_screen.as_deref() {
-                                qparts.push(format!("screen={}", percent_encode_query_val(scr)));
-                            }
-                            let redirect_loc = if qparts.is_empty() {
-                                "Location: /view".to_string()
-                            } else {
-                                format!("Location: /view?{}", qparts.join("&"))
-                            };
-                            let hdrs = vec![
-                                // Session cookie (no Max-Age): the preview dies with the browser
-                                // session and is additionally bound to the parent admin session.
-                                format!("Set-Cookie: idis_preview={sid}; HttpOnly; SameSite=Strict; Path=/{secure_attr}"),
-                                redirect_loc,
-                            ];
-                            // Never mint/overwrite `idis_vid` on a cross-site 302 redirect; let the
-                            // subsequent same-site `GET /view` observe any existing `idis_vid` first.
-                            return send_response(
-                                &mut stream,
-                                "302 Found",
-                                "text/plain; charset=utf-8",
-                                &hdrs,
-                                b"Redirecting to preview",
-                            );
-                        }
-                    }
-                }
-            }
-            if sfm_ok && sfd_doc_ok {
-                if let Some(raw_tok) = parse_query_param(req.query.as_deref(), "token") {
-                    let candidate = raw_tok.trim();
-                    if !candidate.is_empty() {
-                        if !state.check_rate_limit(peer.ip(), false) {
-                            crate::metrics::inc_auth_attempt(
-                                listen_ip,
-                                "viewer",
-                                "query_token",
-                                "rate_limited",
-                            );
-                            if state.should_emit_rate_limit_log(peer.ip(), false, listen_ip) {
-                                crate::log_events::emit(crate::log_events::LogEvent::AuthRateLimited {
-                                    peer: crate::log_events::Sensitive(&peer),
-                                    listen_ip: crate::log_events::Sensitive(&listen_ip),
-                                    scope: crate::log_events::Public("viewer"),
-                                    entry: crate::log_events::Public("query_token"),
-                                });
-                            }
-                            return send_response(
-                                &mut stream,
-                                "429 Too Many Requests",
-                                "text/plain; charset=utf-8",
-                                &[],
-                                "尝试次数过多，请 1 分钟后再试".as_bytes(),
-                            );
-                        }
-                        if let Some(sid) = state.login_viewer_with_token(candidate, viewer_cookie) {
-                            state.clear_login_failures(peer.ip(), false);
-                            crate::metrics::inc_auth_attempt(
-                                listen_ip,
-                                "viewer",
-                                "query_token",
-                                "success",
-                            );
-                            state.registry.record_external_activity();
-                            state.registry.record_web_activity();
-                            info!("[web {peer}] Extended-screen viewer authenticated via URL ?token=");
-                            let hdrs = vec![
-                                format!(
-                                    "Set-Cookie: idis_view={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{secure_attr}",
-                                    SESSION_TTL.as_secs()
-                                ),
-                                "Location: /view".to_string(),
-                            ];
-                            // Never mint/overwrite `idis_vid` on a `GET /view?token=` 302 redirect:
-                            // if the link was opened cross-site and a strict client omitted cookies,
-                            // setting a new `idis_vid` here would clobber the user's trusted identity.
-                            // The redirected same-site `GET /view` will preserve existing `idis_vid`
-                            // or mint one only if truly absent.
-                            return send_response(
-                                &mut stream,
-                                "302 Found",
-                                "text/plain; charset=utf-8",
-                                &hdrs,
-                                b"Redirecting to /view",
-                            );
-                        }
-                        state.record_login_failure(peer.ip(), false, listen_ip);
-                        crate::metrics::inc_auth_attempt(
-                            listen_ip,
-                            "viewer",
-                            "query_token",
-                            "invalid_token",
-                        );
-                        crate::log_events::emit(crate::log_events::LogEvent::ViewerPasscodeFailed {
-                            peer: crate::log_events::Sensitive(&peer),
-                        });
-                    }
-                }
-            }
-            let extra: Vec<String> = if is_viewer || is_admin {
-                vid_set_cookie.into_iter().collect()
-            } else {
-                Vec::new()
-            };
-            let is_popup_preview = is_preview
-                && parse_query_param(req.query.as_deref(), "popup").as_deref() == Some("1");
-            let popup_frame_ancestors = if is_popup_preview {
-                let admin_port = state.web_addr.port();
-                let mut origins = vec![
-                    "'self'".to_string(),
-                    format!("http://localhost:{admin_port}"),
-                    format!("http://127.0.0.1:{admin_port}"),
-                    format!("https://localhost:{admin_port}"),
-                    format!("https://127.0.0.1:{admin_port}"),
-                ];
-                if let Some(raw_host) = req.headers.get("host") {
-                    let trimmed = raw_host.trim();
-                    let host_only = if trimmed.starts_with('[') {
-                        // Chromium rejects bracketed IPv6 literals in CSP `frame-ancestors`.
-                        ""
-                    } else {
-                        trimmed.split(':').next().unwrap_or("").trim()
-                    };
-                    let valid_host = !host_only.is_empty()
-                        && host_only.len() <= 128
-                        && host_only
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
-                    if valid_host {
-                        let http_origin = format!("http://{host_only}:{admin_port}");
-                        let https_origin = format!("https://{host_only}:{admin_port}");
-                        if !origins.contains(&http_origin) {
-                            origins.push(http_origin);
-                        }
-                        if !origins.contains(&https_origin) {
-                            origins.push(https_origin);
-                        }
-                    }
-                }
-                Some(origins.join(" "))
-            } else {
-                None
-            };
-            let connect_src = csp_connect_src_for_host(&req.headers);
-            let mut extra = extra;
-            extra.push("Vary: Accept-Encoding".to_string());
-            let body: &[u8] = if client_accepts_gzip(&req.headers) {
-                extra.push("Content-Encoding: gzip".to_string());
-                VIEWER_HTML_GZ
-            } else {
-                viewer_html_plain()
-            };
-            send_viewer_html_response(
-                &mut stream,
-                &extra,
-                body,
-                popup_frame_ancestors.as_deref(),
-                &connect_src,
-            )
-        }
-        ("GET", "/") if scope == ListenerScope::Viewer => {
-            let loc = match req.query.as_deref().filter(|q| !q.is_empty()) {
-                Some(q) => format!("Location: /view?{q}"),
-                None => "Location: /view".to_string(),
-            };
-            send_response(
-                &mut stream,
-                "302 Found",
-                "text/plain; charset=utf-8",
-                &[loc],
-                b"Redirecting to /view",
-            )
-        }
-        ("GET", "/") | ("GET", "/admin") => {
-            let connect_src = csp_connect_src_for_host(&req.headers);
-            let frame_src = csp_frame_src_for_host(&req.headers);
-            let mut extra = vec!["Vary: Accept-Encoding".to_string()];
-            let body: &[u8] = if client_accepts_gzip(&req.headers) {
-                extra.push("Content-Encoding: gzip".to_string());
-                ADMIN_HTML_GZ
-            } else {
-                admin_html_plain()
-            };
-            send_admin_html_response(&mut stream, &extra, body, &connect_src, &frame_src)
-        }
-        ("GET", "/api/auth/status") => {
-            let viewer_enabled = state.view_token.lock().unwrap().is_some() || is_preview;
-            let authed = is_viewer || is_admin;
-            let mut body = serde_json::json!({
-                "admin_logged_in": is_admin,
-                "admin_auth_required": scope == ListenerScope::Admin && !loopback_auto_admin && state.admin_token.is_some(),
-                "viewer_logged_in": if scope == ListenerScope::Viewer { is_viewer } else { is_admin },
-                "viewer_enabled": viewer_enabled,
-                "viewer_is_preview": is_preview,
-                "can_switch_screen": is_admin || is_preview,
-                "viewer_target_screen": preview_screen,
-            });
-            if authed {
-                // Refresh OS lock state on demand (without cutting active sessions' grace windows)
-                // so a viewer recovering after zero-wakeup idle standby sees the live unlock state
-                // instead of a stale `host_lock_disconnect_blocked: true` lockout (Iter-6 P1-C1).
-                // On the Admin port, dispatch transitions asynchronously so FFmpeg restarts never
-                // stall admin HTTP requests.
-                if scope == ListenerScope::Viewer {
-                    state.registry.refresh_host_lock_state_now(false);
-                } else {
-                    state.trigger_async_lock_refresh();
-                }
-                body["total_screen_connections"] =
-                    serde_json::json!(state.registry.total_screen_connections());
-                body["max_extended_screens"] =
-                    serde_json::json!(state.registry.max_extended_screens());
-                body["max_web_viewers"] =
-                    serde_json::json!(state.registry.max_web_viewers());
-                body["active_web_viewers"] =
-                    serde_json::json!(state.registry.active_web_viewers());
-                body["max_screen_connections"] =
-                    serde_json::json!(state.registry.max_extended_screens());
-                body["web_independent_screen"] =
-                    serde_json::json!(state.registry.is_web_independent_screen());
-                body["web_screen_mode"] = serde_json::json!(state.registry.web_screen_mode());
-                body["web_require_approval"] =
-                    serde_json::json!(state.registry.is_web_require_approval());
-                body["viewer_approved"] = serde_json::json!(
-                    is_preview || state.is_web_viewer_approved(is_admin, Some(&viewer_fp))
-                );
-                body["viewer_fingerprint"] = serde_json::json!(viewer_fp);
-                body["viewer_label"] = serde_json::json!(viewer_label);
-                if is_preview {
-                    body["viewer_screen_label"] =
-                        serde_json::json!(state.registry.describe_target_screen(preview_screen.as_deref()));
-                }
-                body["supports_independent_web_screen"] =
-                    serde_json::json!(state.registry.supports_independent_web_screen());
-                body["host_lock_disconnect_blocked"] =
-                    serde_json::json!(state.registry.is_web_lock_disconnect_admit_blocked());
-                body["debug_enabled"] = serde_json::json!(crate::debug_trace::is_enabled());
-                body["debug_trace_active"] = serde_json::json!(crate::debug_trace::is_enabled());
-                body["debug_logging_enabled"] =
-                    serde_json::json!(crate::debug_trace::is_debug_logging_enabled());
-            }
-            let extra: Vec<String> = vid_set_cookie.into_iter().collect();
-            send_json(&mut stream, "200 OK", &extra, &body)
-        }
-        ("POST", "/api/debug/event") => {
-            if !is_admin && !is_viewer {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "unauthorized" }),
-                );
-            }
-            if !state.check_debug_event_rate(peer.ip()) {
-                return send_json(
-                    &mut stream,
-                    "429 Too Many Requests",
-                    &[],
-                    &serde_json::json!({ "error": "debug event rate limit exceeded" }),
-                );
-            }
-            let max_debug_body = if is_admin { 4096 } else { 512 };
-            if req.body.len() > max_debug_body {
-                return send_json(
-                    &mut stream,
-                    "413 Payload Too Large",
-                    &[],
-                    &serde_json::json!({ "error": "debug event too large" }),
-                );
-            }
-            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&req.body) {
-                let raw_name = val
-                    .get("event")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("ui_event");
-                let ev_name: String = raw_name
-                    .chars()
-                    .filter(|c| !c.is_control())
-                    .take(64)
-                    .collect();
-                let is_critical_fault = crate::diagnostics::is_critical_browser_fault(&ev_name);
-                if !crate::debug_trace::is_enabled() && !is_critical_fault {
-                    return send_json(&mut stream, "200 OK", &[], &serde_json::json!({ "ok": false }));
-                }
-                let data = val
-                    .get("data")
-                    .cloned()
-                    .unwrap_or_else(|| serde_json::json!({}));
-                let clean_payload = crate::debug_trace::sanitize_json_value(serde_json::json!({
-                    "peer": crate::debug_trace::redact_bundle_network_text(&peer.ip().to_string()),
-                    "role": if is_admin { "admin" } else { "viewer" },
-                    "detail": data,
-                }));
-                // Critical browser player faults (MSE/PiP/JS/WS errors) always enter the bounded
-                // sanitized in-memory trace ring (`browser_fault`) so self-check catches them even
-                // without `--debug`. Routine viewer telemetry still uses `"log"` category only.
-                if is_critical_fault {
-                    crate::metrics::inc_browser_fault(&ev_name);
-                    crate::debug_trace::record("browser_fault", &ev_name, clean_payload);
-                } else if is_admin {
-                    crate::debug_trace::record(
-                        "web_ui",
-                        if ev_name.is_empty() { "ui_event" } else { &ev_name },
-                        clean_payload,
-                    );
-                } else {
-                    crate::debug_trace::record(
-                        "log",
-                        if ev_name.is_empty() { "viewer_ui_event" } else { &ev_name },
-                        clean_payload,
-                    );
-                }
-            }
-            send_json(&mut stream, "200 OK", &[], &serde_json::json!({ "ok": true }))
-        }
-        ("POST", "/api/admin/login") => {
-            if loopback_auto_admin {
-                return send_json(&mut stream, "200 OK", &[], &serde_json::json!({ "ok": true }));
-            }
-            let Some(expected) = state.admin_token.as_deref() else {
-                return send_json(
-                    &mut stream,
-                    "403 Forbidden",
-                    &[],
-                    &serde_json::json!({ "error": "forbidden" }),
-                );
-            };
-            if !state.check_rate_limit(peer.ip(), true) {
-                crate::metrics::inc_auth_attempt(listen_ip, "admin", "login", "rate_limited");
-                if state.should_emit_rate_limit_log(peer.ip(), true, listen_ip) {
-                    crate::log_events::emit(crate::log_events::LogEvent::AuthRateLimited {
-                        peer: crate::log_events::Sensitive(&peer),
-                        listen_ip: crate::log_events::Sensitive(&listen_ip),
-                        scope: crate::log_events::Public("admin"),
-                        entry: crate::log_events::Public("login"),
-                    });
-                }
-                return send_json(
-                    &mut stream,
-                    "429 Too Many Requests",
-                    &[],
-                    &serde_json::json!({ "error": "登录失败次数过多，请 1 分钟后再试" }),
-                );
-            }
-            let Ok(payload) = serde_json::from_slice::<LoginReq>(&req.body) else {
-                return send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "invalid json" }),
-                );
-            };
-            if ct_eq(payload.token.trim(), expected) {
-                state.clear_login_failures(peer.ip(), true);
-                crate::metrics::inc_auth_attempt(listen_ip, "admin", "login", "success");
-                state.registry.record_external_activity();
-                state.revoke_admin_cookie(admin_cookie);
-                let (sid, ttl_secs) = state.create_admin_session_with_ttl();
-                info!("[web {peer}] Admin logged in (cookie_ttl={}h)", state.registry.admin_cookie_ttl_hours());
-                let cookie = format!(
-                    "Set-Cookie: idis_admin={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={ttl_secs}{secure_attr}"
-                );
-                send_json(
-                    &mut stream,
-                    "200 OK",
-                    &[cookie],
-                    &serde_json::json!({
-                        "ok": true,
-                        "admin_cookie_ttl_hours": state.registry.admin_cookie_ttl_hours(),
-                    }),
-                )
-            } else {
-                state.record_login_failure(peer.ip(), true, listen_ip);
-                crate::metrics::inc_auth_attempt(listen_ip, "admin", "login", "invalid_token");
-                crate::log_events::emit(crate::log_events::LogEvent::AdminLoginFailed {
-                    peer: crate::log_events::Sensitive(&peer),
-                });
-                send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "管理员口令错误" }),
-                )
-            }
-        }
-        ("POST", "/api/admin/logout") => {
-            if admin_cookie_valid {
-                if let Some(tok) = admin_cookie {
-                    state.registry.kick_web_viewers_by_tag(tok);
-                    // End every popup / Document PiP preview minted by this admin session as well.
-                    for preview_sid in state.revoke_preview_sessions_for_admin(tok) {
-                        state.registry.kick_web_viewers_by_tag(&preview_sid);
-                    }
-                }
-                state.revoke_admin_cookie(admin_cookie);
-                state.sync_viewer_listener();
-            }
-            let clear = format!(
-                "Set-Cookie: idis_admin=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{secure_attr}"
-            );
-            send_json(
-                &mut stream,
-                "200 OK",
-                &[clear],
-                &serde_json::json!({ "ok": true }),
-            )
-        }
-        ("POST", "/api/view/login") => {
-            if state.view_token.lock().unwrap().is_none() {
-                return send_json(
-                    &mut stream,
-                    "403 Forbidden",
-                    &[],
-                    &serde_json::json!({ "error": "管理员尚未开启网页副屏观看口令" }),
-                );
-            }
-            if !state.check_rate_limit(peer.ip(), false) {
-                crate::metrics::inc_auth_attempt(listen_ip, "viewer", "login", "rate_limited");
-                if state.should_emit_rate_limit_log(peer.ip(), false, listen_ip) {
-                    crate::log_events::emit(crate::log_events::LogEvent::AuthRateLimited {
-                        peer: crate::log_events::Sensitive(&peer),
-                        listen_ip: crate::log_events::Sensitive(&listen_ip),
-                        scope: crate::log_events::Public("viewer"),
-                        entry: crate::log_events::Public("login"),
-                    });
-                }
-                return send_json(
-                    &mut stream,
-                    "429 Too Many Requests",
-                    &[],
-                    &serde_json::json!({ "error": "尝试次数过多，请 1 分钟后再试" }),
-                );
-            }
-            let Ok(payload) = serde_json::from_slice::<LoginReq>(&req.body) else {
-                return send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "invalid json" }),
-                );
-            };
-            if let Some(sid) = state.login_viewer_with_token(payload.token.trim(), viewer_cookie) {
-                state.clear_login_failures(peer.ip(), false);
-                crate::metrics::inc_auth_attempt(listen_ip, "viewer", "login", "success");
-                state.registry.record_external_activity();
-                state.registry.record_web_activity();
-                info!("[web {peer}] Extended-screen viewer authenticated");
-                let mut hdrs = vec![format!(
-                    "Set-Cookie: idis_view={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{secure_attr}",
-                    SESSION_TTL.as_secs()
-                )];
-                if let Some(vc) = vid_set_cookie {
-                    hdrs.push(vc);
-                }
-                send_json(
-                    &mut stream,
-                    "200 OK",
-                    &hdrs,
-                    &serde_json::json!({ "ok": true }),
-                )
-            } else {
-                state.record_login_failure(peer.ip(), false, listen_ip);
-                crate::metrics::inc_auth_attempt(listen_ip, "viewer", "login", "invalid_token");
-                crate::log_events::emit(crate::log_events::LogEvent::ViewerPasscodeFailed {
-                    peer: crate::log_events::Sensitive(&peer),
-                });
-                send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "观看口令错误" }),
-                )
-            }
-        }
-        ("POST", "/api/view/request-approval") => {
-            if !is_viewer && !is_admin {
-                return send_json(
-                    &mut stream,
-                    "401 Unauthorized",
-                    &[],
-                    &serde_json::json!({ "error": "viewer authentication required" }),
-                );
-            }
-            let extra: Vec<String> = vid_set_cookie.into_iter().collect();
-            if state.is_web_viewer_approved(is_admin, Some(&viewer_fp)) {
-                return send_json(
-                    &mut stream,
-                    "200 OK",
-                    &extra,
-                    &serde_json::json!({
-                        "ok": true,
-                        "approved": true,
-                        "decision": "trusted",
-                        "fingerprint": viewer_fp,
-                    }),
-                );
-            }
-            if state.registry.is_low_power_trusted_only() || state.registry.config().no_confirm {
-                return send_json(
-                    &mut stream,
-                    "403 Forbidden",
-                    &extra,
-                    &serde_json::json!({
-                        "ok": false,
-                        "approved": false,
-                        "decision": "deny",
-                        "error": "当前处于严格/低电量模式，仅允许已受信设备观看",
-                    }),
-                );
-            }
-            let pending = PendingDevice {
-                session_id: 0,
-                addr: peer.ip().to_string(),
-                fingerprint: viewer_fp.clone(),
-                uid: String::new(),
-                name: viewer_label.clone(),
-                model: "Web Browser".to_string(),
-                is_usb: false,
-                is_web: true,
-            };
-            let decision = state.enqueue_pending_approval_with_liveness(&pending, || {
-                crate::transport::is_tcp_peer_closed(stream.raw_tcp())
-            });
-            // Final guard against ghost approval/trust if the browser tab closed (FIN/RST),
-            // logged out, or the admin rotated/disabled `view_token` while waiting (P1-C1).
-            let peer_closed = crate::transport::is_tcp_peer_closed(stream.raw_tcp());
-            let still_authed = is_admin || state.verify_viewer_cookie(viewer_cookie);
-            match decision {
-                ConfirmDecision::AllowAndTrust => {
-                    if peer_closed || !still_authed {
-                        info!("[web {peer}] Web viewer disconnected or session invalidated before AllowAndTrust completed; skipping trust persistence");
-                        if !peer_closed {
-                            return send_json(
-                                &mut stream,
-                                "401 Unauthorized",
-                                &extra,
-                                &serde_json::json!({
-                                    "ok": false,
-                                    "approved": false,
-                                    "error": "会话已失效，请重新登录",
-                                }),
-                            );
-                        }
-                        return Ok(());
-                    }
-                    if let Err(e) = state.registry.trust_device_and_save(
-                        &viewer_fp,
-                        "",
-                        &viewer_label,
-                        "Web Browser",
-                    ) {
-                        warn!("[web {peer}] Failed to persist trusted web viewer: {e:#}");
-                        state.approve_web_viewer_once(&viewer_fp);
-                    }
-                    send_json(
-                        &mut stream,
-                        "200 OK",
-                        &extra,
-                        &serde_json::json!({
-                            "ok": true,
-                            "approved": true,
-                            "decision": "allow_and_trust",
-                            "fingerprint": viewer_fp,
-                        }),
-                    )
-                }
-                ConfirmDecision::AllowOnce => {
-                    if peer_closed || !still_authed {
-                        info!("[web {peer}] Web viewer disconnected or session invalidated before AllowOnce completed; skipping one-time approval");
-                        if !peer_closed {
-                            return send_json(
-                                &mut stream,
-                                "401 Unauthorized",
-                                &extra,
-                                &serde_json::json!({
-                                    "ok": false,
-                                    "approved": false,
-                                    "error": "会话已失效，请重新登录",
-                                }),
-                            );
-                        }
-                        return Ok(());
-                    }
-                    state.approve_web_viewer_once(&viewer_fp);
-                    send_json(
-                        &mut stream,
-                        "200 OK",
-                        &extra,
-                        &serde_json::json!({
-                            "ok": true,
-                            "approved": true,
-                            "decision": "allow_once",
-                            "fingerprint": viewer_fp,
-                        }),
-                    )
-                }
-                ConfirmDecision::Deny => {
-                    if !still_authed && !peer_closed {
-                        return send_json(
-                            &mut stream,
-                            "401 Unauthorized",
-                            &extra,
-                            &serde_json::json!({
-                                "ok": false,
-                                "approved": false,
-                                "error": "会话已失效，请重新登录",
-                            }),
-                        );
-                    }
-                    send_json(
-                        &mut stream,
-                        "403 Forbidden",
-                        &extra,
-                        &serde_json::json!({
-                            "ok": false,
-                            "approved": false,
-                            "decision": "deny",
-                            "error": "管理员拒绝了本次观看请求或审批超时",
-                        }),
-                    )
-                }
-            }
-        }
-        ("POST", "/api/view/logout") => {
-            // Only mutate viewer state when the caller actually owns a valid viewer/preview session
-            // or open approval for this fingerprint; always clear browser cookies cleanly.
-            if is_viewer_cookie || is_preview {
-                // Revoke the viewer session cookie FIRST so any concurrent waking `request-approval`
-                // handler sees `still_authed == false` and skips ghost trust / AllowOnce (Iter-6 P1-C3).
-                if is_viewer_cookie {
-                    state.revoke_viewer_cookie(viewer_cookie);
-                    if let Some(tok) = viewer_cookie {
-                        state.registry.kick_web_viewers_by_tag(tok);
-                    }
-                }
-                if is_preview {
-                    state.revoke_preview_cookie(preview_cookie);
-                    if let Some(tok) = preview_cookie {
-                        state.registry.kick_web_viewers_by_tag(tok);
-                    }
-                }
-                state.cancel_pending_web_approvals(Some(&viewer_fp));
-                state.revoke_web_viewer_once(&viewer_fp);
-                state.registry.kick_web_viewers_by_fingerprint(&viewer_fp);
-                state.sync_viewer_listener();
-            } else {
-                state.cancel_pending_web_approvals(Some(&viewer_fp));
-            }
-            let clear = format!(
-                "Set-Cookie: idis_view=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{secure_attr}"
-            );
-            let clear_preview = format!(
-                "Set-Cookie: idis_preview=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{secure_attr}"
-            );
-            send_json(
-                &mut stream,
-                "200 OK",
-                &[clear, clear_preview],
-                &serde_json::json!({ "ok": true }),
-            )
-        }
-        ("GET", "/ws/stream") => {
-            if !origin_matches_host(&req.headers, stream.is_tls()) {
-                return send_response(&mut stream, "403 Forbidden", "text/plain", &[], b"forbidden");
-            }
-            let mut ws_authed = is_viewer || is_admin;
-            let mut matched_query_token_gen: Option<u64> = None;
-            if !ws_authed {
-                if let Some(raw_tok) = parse_query_param(req.query.as_deref(), "token") {
-                    let candidate = raw_tok.trim();
-                    if !candidate.is_empty() {
-                        if !state.check_rate_limit(peer.ip(), false) {
-                            crate::metrics::inc_auth_attempt(
-                                listen_ip,
-                                "viewer",
-                                "ws_token",
-                                "rate_limited",
-                            );
-                            if state.should_emit_rate_limit_log(peer.ip(), false, listen_ip) {
-                                crate::log_events::emit(crate::log_events::LogEvent::AuthRateLimited {
-                                    peer: crate::log_events::Sensitive(&peer),
-                                    listen_ip: crate::log_events::Sensitive(&listen_ip),
-                                    scope: crate::log_events::Public("viewer"),
-                                    entry: crate::log_events::Public("ws_token"),
-                                });
-                            }
-                            return send_response(
-                                &mut stream,
-                                "429 Too Many Requests",
-                                "text/plain",
-                                &[],
-                                b"too many authentication attempts",
-                            );
-                        }
-                        if let Some(tok_gen) = state.verify_view_token_with_gen(candidate) {
-                            state.clear_login_failures(peer.ip(), false);
-                            crate::metrics::inc_auth_attempt(
-                                listen_ip,
-                                "viewer",
-                                "ws_token",
-                                "success",
-                            );
-                            state.registry.record_external_activity();
-                            state.registry.record_web_activity();
-                            info!("[web {peer}] WebSocket viewer authenticated via URL ?token=");
-                            ws_authed = true;
-                            matched_query_token_gen = Some(tok_gen);
-                        } else {
-                            state.record_login_failure(peer.ip(), false, listen_ip);
-                            crate::metrics::inc_auth_attempt(
-                                listen_ip,
-                                "viewer",
-                                "ws_token",
-                                "invalid_token",
-                            );
-                            crate::log_events::emit(crate::log_events::LogEvent::ViewerPasscodeFailed {
-                                peer: crate::log_events::Sensitive(&peer),
-                            });
-                        }
-                    }
-                }
-            }
-            if !ws_authed {
-                return send_response(
-                    &mut stream,
-                    "401 Unauthorized",
-                    "text/plain",
-                    &[],
-                    b"viewer authentication required",
-                );
-            }
-            state.registry.refresh_host_lock_state_now(true);
-            if state.registry.is_web_lock_disconnect_admit_blocked() {
-                return send_json(
-                    &mut stream,
-                    "423 Locked",
-                    &[],
-                    &serde_json::json!({ "error": "主机已锁屏（当前网页端锁屏策略为自动断开），请先解锁主机" }),
-                );
-            }
-            if state.registry.is_low_power_web_paused() {
-                return send_json(
-                    &mut stream,
-                    "403 Forbidden",
-                    &[],
-                    &serde_json::json!({ "error": "当前处于极简省电模式，已暂停网页副屏观看" }),
-                );
-            }
-            if !is_preview && state.registry.max_web_viewers() == 0 {
-                return send_json(
-                    &mut stream,
-                    "403 Forbidden",
-                    &[],
-                    &serde_json::json!({ "error": "网页观看已关闭（当前网页观看上限为 0，请在管理后台调大观看上限）" }),
-                );
-            }
-            if !is_preview && !state.is_web_viewer_approved(is_admin, Some(&viewer_fp)) {
-                return send_json(
-                    &mut stream,
-                    "403 Forbidden",
-                    &[],
-                    &serde_json::json!({
-                        "error": "需要管理员审批通过后才能观看",
-                        "approval_required": true,
-                        "fingerprint": viewer_fp,
-                    }),
-                );
-            }
-            // Trigger unified trusted-device refresh on every Web viewer stream connection.
-            if !is_preview && !viewer_fp.is_empty() {
-                let _ = state.registry.refresh_trusted_devices(Some(&viewer_fp));
-            }
-            let ws_auth = if is_admin {
-                if loopback_auto_admin {
-                    WsAuth::LoopbackAdmin
-                } else if let Some(tok) = admin_cookie.filter(|t| state.verify_admin_cookie(Some(t))) {
-                    WsAuth::AdminCookie(tok.to_string())
-                } else {
-                    return send_response(
-                        &mut stream,
-                        "401 Unauthorized",
-                        "text/plain",
-                        &[],
-                        b"admin authentication required",
-                    );
-                }
-            } else if is_preview {
-                WsAuth::PreviewCookie(preview_cookie.unwrap_or_default().to_string())
-            } else if is_viewer_cookie {
-                match viewer_cookie {
-                    Some(tok) => WsAuth::ViewerCookie(tok.to_string()),
-                    None => WsAuth::QueryViewToken(matched_query_token_gen.unwrap_or(0)),
-                }
-            } else {
-                WsAuth::QueryViewToken(matched_query_token_gen.unwrap_or(0))
-            };
-            // Only admin-issued preview popups can bind their initial target screen via URL/cookie;
-            // normal external passcode viewers start on default and are assigned screens by Admin.
-            let initial_target_screen = if is_preview {
-                preview_screen
-            } else if is_admin {
-                parse_query_param(req.query.as_deref(), "screen")
-            } else {
-                None
-            };
-            handle_ws_stream(
-                stream,
-                peer,
-                &req.headers,
-                ws_auth,
-                Some(viewer_fp),
-                Some(viewer_label),
-                initial_target_screen,
-                is_preview,
-                false,
-                state,
-                stop_a,
-                stop_g,
-            )
-        }
-        // Admin-only APIs below
-        ("GET", "/api/admin/qr") => {
-            let raw_text = parse_query_param(req.query.as_deref(), "text").unwrap_or_default();
-            let text = raw_text.trim();
-            if text.is_empty() || text.len() > 512 {
-                return send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "二维码内容为空或超过 512 字节限制" }),
-                );
-            }
-            let want_svg = parse_query_param(req.query.as_deref(), "format")
-                .map(|v| v.trim().eq_ignore_ascii_case("svg"))
-                .unwrap_or(false);
-            match state.cached_qr_svg(text) {
-                Some(svg) if want_svg => send_svg_response(&mut stream, svg.as_bytes()),
-                Some(svg) => send_json(
-                    &mut stream,
-                    "200 OK",
-                    &[],
-                    &serde_json::json!({ "ok": true, "svg": svg }),
-                ),
-                None => send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "二维码生成失败" }),
-                ),
-            }
-        }
-        ("POST", "/api/admin/qr") => {
-            #[derive(Deserialize)]
-            struct QrReq {
-                text: String,
-            }
-            let Ok(payload) = serde_json::from_slice::<QrReq>(&req.body) else {
-                return send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "invalid json" }),
-                );
-            };
-            let text = payload.text.trim();
-            if text.is_empty() || text.len() > 512 {
-                return send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "二维码内容为空或超过 512 字节限制" }),
-                );
-            }
-            match state.cached_qr_svg(text) {
-                Some(svg) => send_json(
-                    &mut stream,
-                    "200 OK",
-                    &[],
-                    &serde_json::json!({ "ok": true, "svg": svg }),
-                ),
-                None => send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "二维码生成失败" }),
-                ),
-            }
-        }
-        ("GET", "/api/admin/state") => {
-            handle_admin_state(&mut stream, &state)
-        }
-        ("GET", "/api/admin/events") => {
-            handle_admin_events(&mut stream, &state, &stop_a, &stop_g)
-        }
-        ("GET", "/metrics") => {
-            handle_admin_metrics(&mut stream, &state)
-        }
-        ("POST", "/api/admin/sessions/disconnect") => {
-            let Ok(payload) = serde_json::from_slice::<DisconnectReq>(&req.body) else {
-                return send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "invalid json" }),
-                );
-            };
-            if payload.key == "*" {
-                info!("[web {peer}] Admin disconnected ALL sessions");
-                state.registry.close_all();
-            } else {
-                info!("[web {peer}] Admin disconnected session {:?}", payload.key);
-                state.registry.close_session(&payload.key);
-            }
-            send_json(&mut stream, "200 OK", &[], &serde_json::json!({ "ok": true }))
-        }
-        ("POST", "/api/admin/viewers/disconnect") => {
-            let payload = if req.body.is_empty() {
-                KickViewerReq { id: None }
-            } else {
-                match serde_json::from_slice::<KickViewerReq>(&req.body) {
-                    Ok(p) => p,
-                    Err(_) => {
-                        return send_json(
-                            &mut stream,
-                            "400 Bad Request",
-                            &[],
-                            &serde_json::json!({ "error": "invalid json" }),
-                        );
-                    }
-                }
-            };
-            if let Some(id) = payload.id {
-                let preview_tag = state.registry.web_viewer_preview_session_tag(id);
-                if let Some(Some(fp)) = state.registry.kick_web_viewer(id) {
-                    state.revoke_web_viewer_once(&fp);
-                }
-                if preview_tag.is_some() {
-                    state.revoke_preview_cookie(preview_tag.as_deref());
-                    state.sync_viewer_listener();
-                }
-            } else {
-                for fp in state.registry.kick_external_web_viewers_with_fingerprints() {
-                    state.revoke_web_viewer_once(&fp);
-                }
-                state.clear_web_once_approvals();
-                state.clear_preview_access();
-                state.sync_viewer_listener();
-            }
-            send_json(&mut stream, "200 OK", &[], &serde_json::json!({ "ok": true }))
-        }
-        ("POST", "/api/admin/viewers/screen") => {
-            handle_admin_viewer_set_screen(&mut stream, peer, &state, &req.body)
-        }
-        ("POST", "/api/admin/viewers/control") => {
-            handle_admin_viewer_set_control(&mut stream, peer, &state, &req.body)
-        }
-        ("POST", "/api/admin/pending/decide") => {
-            let Ok(payload) = serde_json::from_slice::<DecidePendingReq>(&req.body) else {
-                return send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "invalid json" }),
-                );
-            };
-            let decision = match payload.decision.as_str() {
-                "allow_and_trust" => ConfirmDecision::AllowAndTrust,
-                "allow_once" => ConfirmDecision::AllowOnce,
-                "deny" => ConfirmDecision::Deny,
-                _ => {
-                    return send_json(
-                        &mut stream,
-                        "400 Bad Request",
-                        &[],
-                        &serde_json::json!({ "error": "invalid decision" }),
-                    );
-                }
-            };
-            match state.resolve_pending_approval(payload.id, decision, true) {
-                Ok(resolved) => {
-                    info!(
-                        "[web {peer}] Admin pending approval #{} => {:?} (resolved={resolved})",
-                        payload.id, decision
-                    );
-                    send_json(
-                        &mut stream,
-                        "200 OK",
-                        &[],
-                        &serde_json::json!({ "ok": resolved }),
-                    )
-                }
-                Err(err_msg) => send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": err_msg }),
-                ),
-            }
-        }
-        ("POST", "/api/admin/trusted/add") => {
-            let Ok(payload) = serde_json::from_slice::<TrustedAddReq>(&req.body) else {
-                return send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "invalid json" }),
-                );
-            };
-            let Some(fp_clean) = payload
-                .fingerprint
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "请填写设备指纹（格式 fp:<24位十六进制>）" }),
-                );
-            };
-            if crate::trust::normalize_fingerprint(fp_clean).is_none() {
-                return send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "设备指纹格式无效（示例 fp:a1b2c3d4e5f60718293a4b5c）" }),
-                );
-            }
-            let name = payload.name.as_deref().unwrap_or("Manual Device");
-            let model = payload.model.as_deref().unwrap_or("iPad");
-            match state
-                .registry
-                .trust_device_and_save(fp_clean, "", name, model)
-            {
-                Ok(rec) => send_json(
-                    &mut stream,
-                    "200 OK",
-                    &[],
-                    &serde_json::json!({ "ok": true, "device": rec }),
-                ),
-                Err(e) => send_json(
-                    &mut stream,
-                    "500 Internal Server Error",
-                    &[],
-                    &serde_json::json!({ "error": format!("{e:#}") }),
-                ),
-            }
-        }
-        ("POST", "/api/admin/trusted/revoke") => {
-            let Ok(payload) = serde_json::from_slice::<TrustedRevokeReq>(&req.body) else {
-                return send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "invalid json" }),
-                );
-            };
-            let Some(fp_clean) = payload
-                .fingerprint
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "缺少设备指纹" }),
-                );
-            };
-            match state.registry.revoke_trusted_device_and_save(fp_clean) {
-                Ok(removed) => {
-                    state.revoke_web_viewer_once(fp_clean);
-                    state.registry.kick_web_viewers_by_fingerprint(fp_clean);
-                    send_json(
-                        &mut stream,
-                        "200 OK",
-                        &[],
-                        &serde_json::json!({ "ok": removed }),
-                    )
-                }
-                Err(e) => send_json(
-                    &mut stream,
-                    "500 Internal Server Error",
-                    &[],
-                    &serde_json::json!({ "error": format!("{e:#}") }),
-                ),
-            }
-        }
-        ("POST", "/api/admin/trusted/auto-control") => {
-            #[derive(Deserialize)]
-            struct AutoControlReq {
-                fingerprint: Option<String>,
-                enabled: bool,
-            }
-            let Ok(payload) = serde_json::from_slice::<AutoControlReq>(&req.body) else {
-                return send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "invalid json" }),
-                );
-            };
-            let Some(fp_clean) = payload
-                .fingerprint
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "缺少设备指纹" }),
-                );
-            };
-            match state
-                .registry
-                .set_trusted_auto_web_control(fp_clean, payload.enabled)
-            {
-                Ok(true) => send_json(
-                    &mut stream,
-                    "200 OK",
-                    &[],
-                    &serde_json::json!({
-                        "ok": true,
-                        "fingerprint": fp_clean,
-                        "auto_web_control": payload.enabled,
-                    }),
-                ),
-                Ok(false) => send_json(
-                    &mut stream,
-                    "404 Not Found",
-                    &[],
-                    &serde_json::json!({ "error": "未找到对应的受信设备" }),
-                ),
-                Err(e) => send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": format!("{e:#}") }),
-                ),
-            }
-        }
-        ("POST", "/api/admin/trusted/rename") => {
-            handle_admin_trusted_rename(&mut stream, peer, &state, &req.body)
-        }
-        ("POST", "/api/admin/trusted/clear-prefs") => {
-            let Ok(payload) = serde_json::from_slice::<TrustedRevokeReq>(&req.body) else {
-                return send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "invalid json" }),
-                );
-            };
-            let Some(fp_clean) = payload
-                .fingerprint
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "缺少设备指纹" }),
-                );
-            };
-            match state.registry.clear_trusted_device_prefs_and_save(fp_clean) {
-                Ok(cleared) => send_json(
-                    &mut stream,
-                    "200 OK",
-                    &[],
-                    &serde_json::json!({ "ok": cleared }),
-                ),
-                Err(e) => send_json(
-                    &mut stream,
-                    "500 Internal Server Error",
-                    &[],
-                    &serde_json::json!({ "error": format!("{e:#}") }),
-                ),
-            }
-        }
-        ("POST", "/api/admin/settings") => handle_admin_settings(
-            &mut stream,
-            peer,
-            &state,
-            &req.body,
-            admin_cookie,
-            secure_attr,
-        ),
-        ("GET", "/api/admin/config") => {
-            handle_admin_config_get(&mut stream, &state)
-        }
-        ("POST", "/api/admin/debug") => {
-            #[derive(Deserialize)]
-            struct DebugToggleReq {
-                enabled: bool,
-            }
-            let Ok(payload) = serde_json::from_slice::<DebugToggleReq>(&req.body) else {
-                return send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "invalid json" }),
-                );
-            };
-            crate::debug_trace::set_runtime_debug_enabled(payload.enabled);
-            info!("[web {peer}] Admin set runtime debug logging={}", payload.enabled);
-            send_json(
-                &mut stream,
-                "200 OK",
-                &[],
-                &serde_json::json!({
-                    "ok": true,
-                    "debug_enabled": crate::debug_trace::is_debug_logging_enabled(),
-                    "debug_logging_enabled": crate::debug_trace::is_debug_logging_enabled(),
-                    "debug_trace_active": crate::debug_trace::is_enabled(),
-                }),
-            )
-        }
-        ("GET", "/api/admin/debug/bundle") => {
-            handle_admin_debug_bundle(&mut stream, &state)
-        }
-        ("GET", "/api/admin/diagnostics/analyze") => {
-            handle_admin_diagnostics_analyze(&mut stream, &state, b"{}")
-        }
-        ("POST", "/api/admin/diagnostics/analyze") => {
-            handle_admin_diagnostics_analyze(&mut stream, &state, &req.body)
-        }
-        ("POST", "/api/admin/diagnostics/clear-crash") => {
-            if let Some(cp) =
-                crate::diagnostics::crash_log_path_for(state.registry.config_path())
-            {
-                crate::diagnostics::clear_last_crash_record(&cp);
-            }
-            send_json(&mut stream, "200 OK", &[], &serde_json::json!({ "ok": true }))
-        }
-        ("POST", "/api/admin/config") => {
-            handle_admin_config_save(&mut stream, peer, &state, &req.body)
-        }
-        ("POST", "/api/admin/config/reload") => {
-            handle_admin_config_reload(&mut stream, peer, &state)
-        }
-        ("POST", "/api/admin/config/reset") => {
-            handle_admin_config_reset(&mut stream, peer, &state, &req.body)
-        }
-        ("POST", "/api/admin/presets/apply") => {
-            handle_admin_preset_apply(&mut stream, peer, &state, &req.body)
-        }
-        ("POST", "/api/admin/presets/save") => {
-            handle_admin_preset_save(&mut stream, peer, &state, &req.body)
-        }
-        ("POST", "/api/admin/presets/delete") => {
-            handle_admin_preset_delete(&mut stream, peer, &state, &req.body)
-        }
-        ("POST", "/api/admin/presets/rename") => {
-            handle_admin_preset_rename(&mut stream, peer, &state, &req.body)
-        }
-        ("GET", "/api/admin/screens") => {
-            handle_admin_screens(&mut stream, &state)
-        }
-        ("POST", "/api/admin/virtual-displays") => {
-            handle_admin_virtual_display_create(&mut stream, peer, &state, &req.body)
-        }
-        ("POST", "/api/admin/virtual-displays/toggle") => {
-            handle_admin_virtual_display_toggle(&mut stream, peer, &state, &req.body)
-        }
-        ("POST", "/api/admin/virtual-displays/rename") => {
-            handle_admin_virtual_display_rename(&mut stream, peer, &state, &req.body)
-        }
-        ("POST", "/api/admin/virtual-displays/remove") => {
-            handle_admin_virtual_display_remove(&mut stream, peer, &state, &req.body)
-        }
-        ("POST", "/api/admin/sessions/screen") => {
-            handle_admin_session_set_screen(&mut stream, peer, &state, &req.body)
-        }
-        ("POST", "/api/admin/auto-screenshot/start") => {
-            handle_admin_auto_screenshot_start(&mut stream, peer, &state, &req.body)
-        }
-        ("POST", "/api/admin/auto-screenshot/stop") => {
-            handle_admin_auto_screenshot_stop(&mut stream, peer, &state)
-        }
-        ("GET", "/api/admin/windows") => {
-            send_json(
-                &mut stream,
-                "200 OK",
-                &[],
-                &serde_json::json!({
-                    "supported": state.registry.supports_window_capture(),
-                    "windows": state.registry.list_shareable_windows(),
-                }),
-            )
-        }
-        ("POST", "/api/admin/annotations/host-draw") => {
-            #[derive(serde::Deserialize)]
-            struct Req {
-                #[serde(default)]
-                screen_id: Option<String>,
-                enabled: bool,
-                #[serde(default)]
-                color: Option<String>,
-                #[serde(default)]
-                width: Option<f32>,
-                #[serde(default)]
-                laser: Option<bool>,
-            }
-            match serde_json::from_slice::<Req>(&req.body) {
-                Ok(p) => {
-                    let sid = p.screen_id.as_deref().unwrap_or("main");
-                    match state.registry.admin_set_host_draw(
-                        sid,
-                        p.enabled,
-                        p.color.as_deref(),
-                        p.width,
-                        p.laser,
-                    ) {
-                        Ok(snap) => send_json(
-                            &mut stream,
-                            "200 OK",
-                            &[],
-                            &serde_json::json!({ "ok": true, "annotations": snap }),
-                        ),
-                        Err(e) => send_json(
-                            &mut stream,
-                            "400 Bad Request",
-                            &[],
-                            &serde_json::json!({ "error": format!("{e:#}") }),
-                        ),
-                    }
-                }
-                Err(_) => send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "invalid json" }),
-                ),
-            }
-        }
-        ("POST", "/api/admin/annotations/ipad-draw") => {
-            #[derive(serde::Deserialize)]
-            struct Req {
-                key: String,
-                enabled: bool,
-            }
-            match serde_json::from_slice::<Req>(&req.body) {
-                Ok(p) => match state.registry.set_ipad_annotation_draw(&p.key, p.enabled) {
-                    Ok(active) => send_json(
-                        &mut stream,
-                        "200 OK",
-                        &[],
-                        &serde_json::json!({
-                            "ok": true,
-                            "enabled": active,
-                            "annotations": state.registry.annotation_admin_snapshot(),
-                        }),
-                    ),
-                    Err(e) => send_json(
-                        &mut stream,
-                        "400 Bad Request",
-                        &[],
-                        &serde_json::json!({ "error": format!("{e:#}") }),
-                    ),
-                },
-                Err(_) => send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "invalid json" }),
-                ),
-            }
-        }
-        ("POST", "/api/admin/annotations/undo") => {
-            #[derive(serde::Deserialize, Default)]
-            struct Req {
-                #[serde(default)]
-                screen_id: Option<String>,
-            }
-            let p: Req = if req.body.is_empty() {
-                Req::default()
-            } else {
-                serde_json::from_slice(&req.body).unwrap_or_default()
-            };
-            let sid = p.screen_id.as_deref().unwrap_or("main");
-            let undone = state.registry.admin_undo_annotation(sid);
-            send_json(
-                &mut stream,
-                "200 OK",
-                &[],
-                &serde_json::json!({
-                    "ok": true,
-                    "undone": undone,
-                    "annotations": state.registry.annotation_admin_snapshot(),
-                }),
-            )
-        }
-        ("POST", "/api/admin/annotations/clear") => {
-            #[derive(serde::Deserialize, Default)]
-            struct Req {
-                #[serde(default)]
-                screen_id: Option<String>,
-            }
-            let p: Req = if req.body.is_empty() {
-                Req::default()
-            } else {
-                serde_json::from_slice(&req.body).unwrap_or_default()
-            };
-            state.registry.admin_clear_annotations(p.screen_id.as_deref());
-            send_json(
-                &mut stream,
-                "200 OK",
-                &[],
-                &serde_json::json!({
-                    "ok": true,
-                    "annotations": state.registry.annotation_admin_snapshot(),
-                }),
-            )
-        }
-        ("POST", "/api/admin/hotkeys/trigger") => {
-            #[derive(serde::Deserialize)]
-            struct Req {
-                id: String,
-            }
-            match serde_json::from_slice::<Req>(&req.body) {
-                Ok(p) => match state.registry.trigger_global_hotkey_by_id(&p.id, 0) {
-                    Ok(snap) => send_json(
-                        &mut stream,
-                        "200 OK",
-                        &[],
-                        &serde_json::json!({
-                            "ok": snap.ok,
-                            "last_hotkey": snap,
-                            "annotations": state.registry.annotation_admin_snapshot(),
-                        }),
-                    ),
-                    Err(e) => send_json(
-                        &mut stream,
-                        "400 Bad Request",
-                        &[],
-                        &serde_json::json!({ "error": format!("{e:#}") }),
-                    ),
-                },
-                Err(_) => send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "invalid json" }),
-                ),
-            }
-        }
-        ("POST", "/api/admin/windows/activate") => {
-            #[derive(serde::Deserialize)]
-            struct Req {
-                window_id: u32,
-                #[serde(default)]
-                target_screen: Option<String>,
-            }
-            let parsed: Req = match serde_json::from_slice(&req.body) {
-                Ok(v) => v,
-                Err(_) => {
-                    return send_json(
-                        &mut stream,
-                        "400 Bad Request",
-                        &[],
-                        &serde_json::json!({ "error": "invalid window_id" }),
-                    );
-                }
-            };
-            match state
-                .registry
-                .activate_shareable_window_on_screen(parsed.window_id, parsed.target_screen.as_deref())
-            {
-                Ok(windows) => send_json(
-                    &mut stream,
-                    "200 OK",
-                    &[],
-                    &serde_json::json!({ "ok": true, "windows": windows }),
-                ),
-                Err(e) => send_json(
-                    &mut stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": format!("{e:#}") }),
-                ),
-            }
-        }
-        ("POST", "/api/admin/screens/browse") => {
-            let admin_tag = admin_cookie
-                .filter(|t| state.verify_admin_cookie(Some(t)))
-                .map(str::to_string);
-            handle_admin_screens_browse(&mut stream, peer, &state, &req.body, admin_tag)
-        }
-        ("GET", "/api/admin/screens/ws") => {
-            if !origin_matches_host(&req.headers, stream.is_tls()) {
-                return send_response(&mut stream, "403 Forbidden", "text/plain", &[], b"forbidden");
-            }
-            state.registry.refresh_host_lock_state_now(true);
-            if state.registry.is_web_lock_disconnect_admit_blocked() {
-                return send_json(
-                    &mut stream,
-                    "423 Locked",
-                    &[],
-                    &serde_json::json!({ "error": "主机已锁屏（当前网页端锁屏策略为自动断开），请先解锁主机" }),
-                );
-            }
-            if state.registry.is_low_power_web_paused() {
-                return send_json(
-                    &mut stream,
-                    "403 Forbidden",
-                    &[],
-                    &serde_json::json!({ "error": "当前处于极简省电模式，已暂停画中画预览" }),
-                );
-            }
-            let raw_screen = parse_query_param(req.query.as_deref(), "screen")
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default();
-            let screen_id_opt = if raw_screen.is_empty() || raw_screen.eq_ignore_ascii_case("default")
-            {
-                None
-            } else {
-                match state.registry.resolve_browse_screen(&raw_screen) {
-                    Ok((sid, _, _, _)) => Some(sid),
-                    Err(e) => {
-                        return send_json(
-                            &mut stream,
-                            "400 Bad Request",
-                            &[],
-                            &serde_json::json!({ "error": format!("{e:#}") }),
-                        );
-                    }
-                }
-            };
-            let ws_auth = if loopback_auto_admin {
-                WsAuth::LoopbackAdmin
-            } else if let Some(tok) = admin_cookie.filter(|t| state.verify_admin_cookie(Some(t))) {
-                WsAuth::AdminCookie(tok.to_string())
-            } else {
-                // Never fall back to an unrevocable LoopbackAdmin stream for non-loopback callers.
-                return send_response(
-                    &mut stream,
-                    "401 Unauthorized",
-                    "text/plain",
-                    &[],
-                    b"admin authentication required",
-                );
-            };
-            handle_ws_stream(
-                stream,
-                peer,
-                &req.headers,
-                ws_auth,
-                Some(viewer_fp),
-                Some(format!("控制端画中画 · {viewer_label}")),
-                screen_id_opt,
-                true,
-                true,
-                state,
-                stop_a,
-                stop_g,
-            )
-        }
-        ("POST", "/api/admin/permissions/request") => {
-            handle_admin_permissions_request(&mut stream, peer, &state, &req.body)
-        }
-        ("GET", "/api/admin/system/status") => {
-            let snap = state.system_status_snapshot();
-            send_json(&mut stream, "200 OK", &[], &serde_json::json!(snap))
-        }
-        ("POST", "/api/admin/system/check-update") => {
-            handle_admin_system_check_update(&mut stream, peer, &state)
-        }
-        ("POST", "/api/admin/system/update") => {
-            handle_admin_system_update(&mut stream, peer, &state, &req.body)
-        }
-        ("POST", "/api/admin/daemon/restart") => {
-            handle_admin_daemon_restart(&mut stream, peer, &state, &req.body)
-        }
-        _ => send_json(
-            &mut stream,
-            "404 Not Found",
-            &[],
-            &serde_json::json!({ "error": "not found" }),
-        ),
-    }
+    dispatch_route(ctx)
 }
 
 

@@ -1,27 +1,37 @@
 use super::flow_control::{
     extract_sps_hex, send_frame_to_web_subscribers_for_target,
-    send_frame_to_web_subscribers_tagged, stable_display_serial, ActiveCapture, StreamTelemetry,
+    send_frame_to_web_subscribers_tagged, stable_display_serial, ActiveCapture,
+    SharedCaptureHandle, StreamTelemetry, WebSubscriberEntry,
 };
-use super::SessionRegistry;
+use super::{
+    CachedWebFrameSlot, CaptureErrorNotice, ClientSession, CustomWebLastFramesMap, FlowControl,
+    SessionRegistry, VideoSettings,
+};
 use crate::abr::{
     tier_spec, AbrController, AbrStatusSnapshot, AbrTargets, AbrWindowSample, InFlightController,
 };
 use crate::config::WebScreenMode;
 use crate::platform::{
-    clamp_pixel_dimensions, CaptureParams, CursorState, EncodedFrame, RecvFrameError,
+    clamp_pixel_dimensions, CaptureParams, CursorState, EncodedFrame, FrameReceiver, FrameWaker,
+    RecvFrameError,
 };
 use crate::protocol::messages::{
     build_cursor_image_packet, build_cursor_position_packet, build_cursor_visible_packet,
     build_udp_cursor_position_packet, decode_input_event, describe_archived_bplist,
+    ClientHandshake, InputEvent,
 };
 use crate::protocol::video::{build_video_header, COMPRESSION_H264};
 use crate::transport::SharedFrameWriter;
+use crate::trust::TrustStore;
+use crate::user_config::{
+    EdgeGestureSlot, EdgeGesturesConfig, GestureAction, LowPowerConfig, PollingConfigSection,
+};
 use anyhow::{anyhow, Result};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
@@ -51,89 +61,10 @@ impl SessionRegistry {
         key: &str,
         raw_screen: Option<&str>,
     ) -> Result<Option<String>> {
-        let normalized = raw_screen
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
-            .map(|s| {
-                if s.eq_ignore_ascii_case("extend") {
-                    "extend".to_string()
-                } else if let Some(canon) = super::web_screen::normalize_target_screen_id(Some(s)) {
-                    canon
-                } else {
-                    s.to_string()
-                }
-            });
-        let own_extend_display_id = {
-            let hdl_opt = self.sessions.lock().ok().and_then(|map| {
-                map.get(key).and_then(|s| {
-                    s.capture
-                        .as_ref()
-                        .filter(|c| c.owns_virtual_display)
-                        .map(|c| c.handle.clone())
-                })
-            });
-            hdl_opt.and_then(|hdl| hdl.lock().ok().and_then(|g| g.display_id()))
-        };
+        let normalized = normalize_ipad_target_screen(raw_screen);
+        let own_extend_display_id = self.own_extend_display_id(key);
         if let Some(ref sid) = normalized {
-            if let Some(target_ipad) = sid.strip_prefix("ipad:") {
-                let target_clean = target_ipad.trim();
-                if let Ok(map) = self.sessions.lock() {
-                    if let Some(sess) = map.get(key) {
-                        let is_self = sess
-                            .fingerprint
-                            .as_deref()
-                            .is_some_and(|fp| !fp.is_empty() && fp.eq_ignore_ascii_case(target_clean))
-                            || sess
-                                .handshake
-                                .as_ref()
-                                .is_some_and(|h| !h.name.trim().is_empty() && h.name.trim().eq_ignore_ascii_case(target_clean))
-                            || key.eq_ignore_ascii_case(target_clean);
-                        if is_self {
-                            return Err(anyhow!("不能将 iPad 镜像到它自身的屏幕"));
-                        }
-                    }
-                    // Reject mirroring another iPad that does not own an independent virtual display
-                    // (prevents cycles and mirror-of-mirror chains across all platforms).
-                    if let Some((_, target_sess)) = map.iter().find(|(k, s)| {
-                        s.capture.is_some()
-                            && (s
-                                .fingerprint
-                                .as_deref()
-                                .is_some_and(|f| f.eq_ignore_ascii_case(target_clean))
-                                || s.handshake
-                                    .as_ref()
-                                    .is_some_and(|h| h.name.trim().eq_ignore_ascii_case(target_clean))
-                                || k.eq_ignore_ascii_case(target_clean))
-                    }) {
-                        if target_sess
-                            .capture
-                            .as_ref()
-                            .is_some_and(|c| !c.owns_virtual_display)
-                        {
-                            return Err(anyhow!("目标 iPad 当前处于镜像模式，无法被二次镜像"));
-                        }
-                    }
-                }
-            }
-            if sid.eq_ignore_ascii_case("extend") {
-                if !self.backend.supports_virtual_display() {
-                    return Err(anyhow!("当前平台不支持独立虚拟扩展屏，仅支持镜像屏幕"));
-                }
-            } else {
-                let Some(resolved) = super::window_routing::resolve_screen_target_from_parts(
-                    sid,
-                    &self.backend,
-                    &self.sessions,
-                    &self.standalone_virtual_displays,
-                    &self.standalone_web_capture,
-                    &self.custom_web_captures,
-                ) else {
-                    return Err(anyhow!("目标屏幕「{sid}」不存在或未处于活跃状态"));
-                };
-                if own_extend_display_id.is_some_and(|own_did| own_did != 0 && own_did == resolved.display_id) {
-                    return Err(anyhow!("不能将 iPad 镜像到它自身的屏幕"));
-                }
-            }
+            self.validate_ipad_target_screen(key, sid, own_extend_display_id)?;
         }
         let (prev_target_screen, restart_info) = {
             let mut map = self.sessions.lock().unwrap();
@@ -156,39 +87,13 @@ impl SessionRegistry {
         };
         if let Some((sid, dw)) = restart_info {
             if let Err(e) = self.attach_data_channel_inner(key, Some(sid), dw.clone(), false) {
-                let should_restore = {
-                    let mut map = self.sessions.lock().unwrap();
-                    if let Some(sess) = map.get_mut(key).filter(|s| s.id == sid) {
-                        if sess.target_screen == normalized {
-                            sess.target_screen = prev_target_screen;
-                            sess.capture.is_none()
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                };
-                // Re-attach previous capture so the iPad is never left frozen on an open socket;
-                // if fallback capture also fails, close the socket so the iPad cleanly reconnects.
-                if should_restore
-                    && self
-                        .attach_data_channel_inner(key, Some(sid), dw, false)
-                        .is_err()
-                {
-                    let failed_dw = {
-                        let mut map = self.sessions.lock().unwrap();
-                        map.get_mut(key)
-                            .filter(|s| s.id == sid && s.capture.is_none())
-                            .and_then(|s| {
-                                s.data_detached_at = Some(Instant::now());
-                                s.data_writer.take()
-                            })
-                    };
-                    if let Some(close_dw) = failed_dw {
-                        close_dw.close();
-                    }
-                }
+                self.rollback_failed_target_screen_switch(
+                    key,
+                    sid,
+                    dw,
+                    &normalized,
+                    prev_target_screen,
+                );
                 return Err(e);
             }
         }
@@ -196,6 +101,122 @@ impl SessionRegistry {
         self.notify_auto_screenshot_wake();
         self.record_external_activity();
         Ok(normalized)
+    }
+
+    fn own_extend_display_id(&self, key: &str) -> Option<u32> {
+        let hdl_opt = self.sessions.lock().ok().and_then(|map| {
+            map.get(key).and_then(|s| {
+                s.capture
+                    .as_ref()
+                    .filter(|c| c.owns_virtual_display)
+                    .map(|c| c.handle.clone())
+            })
+        });
+        hdl_opt.and_then(|hdl| hdl.lock().ok().and_then(|g| g.display_id()))
+    }
+
+    fn validate_ipad_target_screen(
+        &self,
+        key: &str,
+        sid: &str,
+        own_extend_display_id: Option<u32>,
+    ) -> Result<()> {
+        if let Some(target_ipad) = sid.strip_prefix("ipad:") {
+            self.validate_ipad_mirror_source(key, target_ipad.trim())?;
+        }
+        if sid.eq_ignore_ascii_case("extend") {
+            if !self.backend.supports_virtual_display() {
+                return Err(anyhow!("当前平台不支持独立虚拟扩展屏，仅支持镜像屏幕"));
+            }
+            return Ok(());
+        }
+        let Some(resolved) = super::window_routing::resolve_screen_target_from_parts(
+            sid,
+            &self.backend,
+            &self.sessions,
+            &self.standalone_virtual_displays,
+            &self.standalone_web_capture,
+            &self.custom_web_captures,
+        ) else {
+            return Err(anyhow!("目标屏幕「{sid}」不存在或未处于活跃状态"));
+        };
+        if own_extend_display_id
+            .is_some_and(|own_did| own_did != 0 && own_did == resolved.display_id)
+        {
+            return Err(anyhow!("不能将 iPad 镜像到它自身的屏幕"));
+        }
+        Ok(())
+    }
+
+    fn validate_ipad_mirror_source(&self, key: &str, target_clean: &str) -> Result<()> {
+        let Ok(map) = self.sessions.lock() else {
+            return Ok(());
+        };
+        if let Some(sess) = map.get(key) {
+            if session_matches_ipad_target(key, sess, target_clean, true) {
+                return Err(anyhow!("不能将 iPad 镜像到它自身的屏幕"));
+            }
+        }
+        // Reject mirroring another iPad that does not own an independent virtual display
+        // (prevents cycles and mirror-of-mirror chains across all platforms).
+        let target_is_mirror = map.iter().find_map(|(k, s)| {
+            if s.capture.is_some() && session_matches_ipad_target(k, s, target_clean, false) {
+                Some(
+                    s.capture
+                        .as_ref()
+                        .is_some_and(|c| !c.owns_virtual_display),
+                )
+            } else {
+                None
+            }
+        });
+        if target_is_mirror == Some(true) {
+            return Err(anyhow!("目标 iPad 当前处于镜像模式，无法被二次镜像"));
+        }
+        Ok(())
+    }
+
+    fn rollback_failed_target_screen_switch(
+        &self,
+        key: &str,
+        sid: u64,
+        dw: SharedFrameWriter,
+        normalized: &Option<String>,
+        prev_target_screen: Option<String>,
+    ) {
+        let should_restore = {
+            let mut map = self.sessions.lock().unwrap();
+            if let Some(sess) = map.get_mut(key).filter(|s| s.id == sid) {
+                if sess.target_screen == *normalized {
+                    sess.target_screen = prev_target_screen;
+                    sess.capture.is_none()
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        // Re-attach previous capture so the iPad is never left frozen on an open socket;
+        // if fallback capture also fails, close the socket so the iPad cleanly reconnects.
+        if should_restore
+            && self
+                .attach_data_channel_inner(key, Some(sid), dw, false)
+                .is_err()
+        {
+            let failed_dw = {
+                let mut map = self.sessions.lock().unwrap();
+                map.get_mut(key)
+                    .filter(|s| s.id == sid && s.capture.is_none())
+                    .and_then(|s| {
+                        s.data_detached_at = Some(Instant::now());
+                        s.data_writer.take()
+                    })
+            };
+            if let Some(close_dw) = failed_dw {
+                close_dw.close();
+            }
+        }
     }
 
     pub(super) fn restart_default_following_ipad_captures(&self) {
@@ -263,91 +284,132 @@ impl SessionRegistry {
         close_prev_writer: bool,
     ) -> Result<(u64, u64)> {
         let capture_gen = self.next_session_id.fetch_add(1, Ordering::Relaxed);
-        let (
-            session_id,
-            transport_data_gen,
+        let mut prep = self.prepare_data_channel_attachment(
+            key,
+            expected_session_id,
+            &data_writer,
+            close_prev_writer,
+            capture_gen,
+        )?;
+        self.teardown_previous_attachment(key, &mut prep);
+        let (started, frame_rx) =
+            self.start_ipad_capture_backend(key, &prep, capture_gen, close_prev_writer)?;
+        let stream_thread = self.spawn_ipad_stream_thread(
+            key,
+            &prep,
+            &started,
+            &data_writer,
+            frame_rx,
+            capture_gen,
+        );
+        let cursor_thread = self.spawn_ipad_cursor_thread(key, &prep, &started);
+        self.install_active_capture(
+            key,
+            InstallCaptureParams {
+                session_id: prep.session_id,
+                capture_gen,
+                close_prev_writer,
+                data_writer,
+                initial_show_cursor: started.initial_show_cursor,
+                frame_waker: started.frame_waker,
+                active: ActiveCapture {
+                    id: started.cap_id,
+                    handle: started.shared_handle,
+                    owns_virtual_display: started.owns_virtual_display,
+                    stop_flag: started.stop_flag,
+                    actual_size: started.actual_size,
+                    frame_seq: started.frame_seq,
+                    abr_status: started.abr_status,
+                    telemetry: started.telemetry,
+                    stream_thread: Some(stream_thread),
+                    cursor_thread,
+                    cursor_wake: Some(self.client_cursor_wake.clone()),
+                },
+            },
+        )?;
+        Ok((prep.session_id, prep.transport_data_gen))
+    }
+
+    fn prepare_data_channel_attachment(
+        &self,
+        key: &str,
+        expected_session_id: Option<u64>,
+        data_writer: &SharedFrameWriter,
+        close_prev_writer: bool,
+        capture_gen: u64,
+    ) -> Result<PreparedAttachment> {
+        let mut map = self.sessions.lock().unwrap();
+        let sess = map
+            .get_mut(key)
+            .ok_or_else(|| anyhow!("data channel arrived for unknown client {key}"))?;
+        if let Some(eid) = expected_session_id {
+            if sess.id != eid {
+                return Err(anyhow!(
+                    "data channel rejected: session_id mismatch for {key} (expected {eid}, current {})",
+                    sess.id
+                ));
+            }
+        }
+        if !sess.authorized {
+            return Err(anyhow!("data channel rejected: session {key} not authorized"));
+        }
+        let hs = sess
+            .handshake
+            .clone()
+            .ok_or_else(|| anyhow!("data channel arrived before Handshake for {key}"))?;
+        let prev_capture = sess.capture.take();
+        let prev_dw = if close_prev_writer {
+            sess.data_generation = capture_gen;
+            sess.data_writer.replace(data_writer.clone())
+        } else {
+            None
+        };
+        let prev_stuck_mouse = sess.mouse_left_down.take();
+        sess.suppress_right_click_tail = false;
+        sess.capture_generation = capture_gen;
+        sess.flow.reset_in_flight();
+        sess.stream_paused.store(false, Ordering::Release);
+        sess.data_detached_at = None;
+        sess.last_activity = Instant::now();
+        Ok(PreparedAttachment {
+            session_id: sess.id,
+            transport_data_gen: sess.data_generation,
             hs,
-            fingerprint,
-            target_screen,
-            tel_writer,
-            flow,
-            is_usb,
-            udp_cursor_enabled,
-            stream_paused,
+            fingerprint: sess.fingerprint.clone(),
+            target_screen: sess.target_screen.clone(),
+            tel_writer: sess.telemetry_writer.clone(),
+            flow: sess.flow.clone(),
+            is_usb: sess.is_usb,
+            udp_cursor_enabled: sess.udp_cursor_enabled.clone(),
+            stream_paused: sess.stream_paused.clone(),
             prev_capture,
             prev_dw,
             prev_stuck_mouse,
-        ) = {
-            let mut map = self.sessions.lock().unwrap();
-            let sess = map
-                .get_mut(key)
-                .ok_or_else(|| anyhow!("data channel arrived for unknown client {key}"))?;
-            if let Some(eid) = expected_session_id {
-                if sess.id != eid {
-                    return Err(anyhow!(
-                        "data channel rejected: session_id mismatch for {key} (expected {eid}, current {})",
-                        sess.id
-                    ));
-                }
-            }
-            if !sess.authorized {
-                return Err(anyhow!("data channel rejected: session {key} not authorized"));
-            }
-            let hs = sess
-                .handshake
-                .clone()
-                .ok_or_else(|| anyhow!("data channel arrived before Handshake for {key}"))?;
-            let prev_capture = sess.capture.take();
-            let prev_dw = if close_prev_writer {
-                sess.data_generation = capture_gen;
-                sess.data_writer.replace(data_writer.clone())
-            } else {
-                None
-            };
-            let prev_stuck_mouse = sess.mouse_left_down.take();
-            sess.suppress_right_click_tail = false;
-            sess.capture_generation = capture_gen;
-            sess.flow.reset_in_flight();
-            sess.stream_paused.store(false, Ordering::Release);
-            sess.data_detached_at = None;
-            sess.last_activity = Instant::now();
-            (
-                sess.id,
-                sess.data_generation,
-                hs,
-                sess.fingerprint.clone(),
-                sess.target_screen.clone(),
-                sess.telemetry_writer.clone(),
-                sess.flow.clone(),
-                sess.is_usb,
-                sess.udp_cursor_enabled.clone(),
-                sess.stream_paused.clone(),
-                prev_capture,
-                prev_dw,
-                prev_stuck_mouse,
-            )
-        };
+        })
+    }
+
+    fn teardown_previous_attachment(&self, key: &str, prep: &mut PreparedAttachment) {
         // Close old socket FIRST (lock-free shutdown), release any stuck mouse button, join old
         // capture threads, and release FollowIpad ownership before starting the replacement capture.
-        if let Some(old_dw) = prev_dw {
+        if let Some(old_dw) = prep.prev_dw.take() {
             old_dw.close();
         }
-        if let Some(mut prev) = prev_capture {
+        if let Some(mut prev) = prep.prev_capture.take() {
             // Reset any OTHER iPads mirroring this iPad BEFORE destroying its virtual display.
-            let self_aliases = super::ClientSession::build_ipad_aliases(
+            let self_aliases = ClientSession::build_ipad_aliases(
                 key,
-                fingerprint.as_deref(),
-                Some(hs.name.as_str()),
+                prep.fingerprint.as_deref(),
+                Some(prep.hs.name.as_str()),
             );
             self.reset_ipad_sessions_targeting(&self_aliases);
-            Self::release_stuck_mouse_handle(&prev.handle, prev_stuck_mouse);
+            Self::release_stuck_mouse_handle(&prev.handle, prep.prev_stuck_mouse.take());
             prev.shutdown();
             if self
                 .web_follow_ipad_session_id
-                .compare_exchange(session_id, 0, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(prep.session_id, 0, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
-                if self.web_screen_mode() == crate::config::WebScreenMode::FollowIpad {
+                if self.web_screen_mode() == WebScreenMode::FollowIpad {
                     self.bump_web_source_epoch();
                 }
                 if let Ok(mut lf) = self.last_ipad_web_frame.lock() {
@@ -361,13 +423,19 @@ impl SessionRegistry {
             *g = None;
         }
         self.stop_standalone_web_capture_if_following_ipad();
+    }
 
-        let vs = self.effective_video_for_fingerprint(fingerprint.as_deref());
-        let trust_store_v = self.trust_store.clone();
-        let fingerprint_v = fingerprint.clone();
-        let low_power_v = self.low_power.clone();
+    fn start_ipad_capture_backend(
+        &self,
+        key: &str,
+        prep: &PreparedAttachment,
+        capture_gen: u64,
+        close_prev_writer: bool,
+    ) -> Result<(StartedCapture, FrameReceiver)> {
+        let vs = self.effective_video_for_fingerprint(prep.fingerprint.as_deref());
         if !self.is_low_power_video_overridden() {
-            if let Some(dev) = fingerprint
+            if let Some(dev) = prep
+                .fingerprint
                 .as_deref()
                 .and_then(|fp| self.trust_store.get_device(fp))
             {
@@ -384,18 +452,19 @@ impl SessionRegistry {
         } else {
             1
         };
-        let (w, h) = Self::resolve_dimensions_for_settings(&hs, &vs, self.backend.supports_hidpi());
-        let eff_edge = Self::effective_ipad_max_pixel_edge(&hs, &vs);
+        let (w, h) =
+            Self::resolve_dimensions_for_settings(&prep.hs, &vs, self.backend.supports_hidpi());
+        let eff_edge = Self::effective_ipad_max_pixel_edge(&prep.hs, &vs);
         let fps = vs.fps.max(1);
         let (eff_capture_mode, eff_display_id) =
-            self.resolve_ipad_capture_target(target_screen.as_deref());
+            self.resolve_ipad_capture_target(prep.target_screen.as_deref());
         info!(
             "[{key}] Starting capture ({:?}, display_id={eff_display_id}) at {w}x{h} @ {fps}fps, {}Mbps H.264 (hidpi={}x, integer_scale={}, max_edge={eff_edge}px, proto v{}, max_in_flight={})",
             eff_capture_mode,
             vs.bitrate_mbps,
             eff_hidpi,
             vs.integer_scale,
-            hs.data_protocol_version,
+            prep.hs.data_protocol_version,
             if self.is_auto_max_in_flight() {
                 "auto".to_string()
             } else {
@@ -408,6 +477,11 @@ impl SessionRegistry {
             || (cfg!(target_os = "windows")
                 && self.is_host_screen_locked()
                 && !self.backend.capabilities().secure_desktop_capture);
+        let serial_seed = if !prep.hs.uid.is_empty() {
+            &prep.hs.uid
+        } else {
+            &prep.hs.name
+        };
         let (mut cap_handle, frame_rx) = match self.backend.start_capture(&CaptureParams {
             mode: eff_capture_mode,
             display_id: eff_display_id,
@@ -424,42 +498,21 @@ impl SessionRegistry {
             encoder: self.config.encoder.clone(),
             ffmpeg_path: self.ffmpeg_path(),
             show_cursor: initial_show_cursor,
-            client_name: hs.name.clone(),
-            display_serial: stable_display_serial(if !hs.uid.is_empty() {
-                &hs.uid
-            } else {
-                &hs.name
-            }),
+            client_name: prep.hs.name.clone(),
+            display_serial: stable_display_serial(serial_seed),
         }) {
             Ok(v) => {
                 self.clear_capture_error();
                 v
             }
             Err(e) => {
-                self.record_capture_error("ipad", &e);
-                let err_msg = format!("{e:#}");
-                crate::log_events::emit(crate::log_events::LogEvent::DisplayCaptureStartFailed {
-                    session: crate::log_events::Sensitive(key),
-                    err: crate::log_events::Scrubbed(&err_msg),
-                });
-                // Clear & close the stored data_writer ONLY for new socket attachments (not live screen switches)
-                // so a failed live screen switch never kills the healthy iPad TCP/USB socket.
-                if close_prev_writer {
-                    let failed_dw = {
-                        let mut map = self.sessions.lock().unwrap();
-                        map.get_mut(key)
-                            .filter(|s| s.id == session_id && s.capture_generation == capture_gen)
-                            .and_then(|s| {
-                                s.data_detached_at = Some(Instant::now());
-                                s.data_writer.take()
-                            })
-                    };
-                    if let Some(dw) = failed_dw {
-                        dw.close();
-                    }
-                }
-                self.resume_standalone_web_capture_if_needed();
-                self.sync_capture_pause_states();
+                self.handle_capture_start_failure(
+                    key,
+                    prep.session_id,
+                    capture_gen,
+                    close_prev_writer,
+                    &e,
+                );
                 return Err(e);
             }
         };
@@ -467,7 +520,6 @@ impl SessionRegistry {
         if lp_flags != 0 {
             let _ = cap_handle.set_low_power_flags(lp_flags);
         }
-
         let initial_backend_label = cap_handle.backend_label();
         let frame_waker = frame_rx.waker();
         let cap_id = self.next_capture_id.fetch_add(1, Ordering::Relaxed);
@@ -476,17 +528,13 @@ impl SessionRegistry {
         let init_pix = clamp_pixel_dimensions(w * eff_hidpi.max(1), h * eff_hidpi.max(1), eff_edge);
         let actual_size = Arc::new(Mutex::new(init_pix));
         let frame_seq = Arc::new(AtomicU64::new(0));
-        let frame_seq_v = frame_seq.clone();
-        let auto_shot_v = self.auto_screenshot.clone();
         let telemetry = Arc::new(StreamTelemetry::default());
         if let Ok(mut b) = telemetry.backend_label.lock() {
             *b = initial_backend_label;
         }
-        let telemetry_v = telemetry.clone();
-        let last_capture_err_v = self.last_capture_error.clone();
-        let supports_live_abr_v = self.backend.capabilities().live_abr_quality;
+        let supports_live_abr = self.backend.capabilities().live_abr_quality;
         let abr_status = Arc::new(Mutex::new(AbrStatusSnapshot {
-            enabled: supports_live_abr_v && vs.adaptive_quality,
+            enabled: supports_live_abr && vs.adaptive_quality,
             tier: 0,
             scale_pct: 100,
             target_fps: fps,
@@ -494,1267 +542,179 @@ impl SessionRegistry {
             rtt_ms: None,
             unfocused_fps_halved: false,
         }));
+        let owns_virtual_display = eff_capture_mode == crate::config::CaptureMode::Extend
+            && self.backend.supports_virtual_display();
+        Ok((
+            StartedCapture {
+                cap_id,
+                shared_handle,
+                owns_virtual_display,
+                stop_flag,
+                actual_size,
+                frame_seq,
+                abr_status,
+                telemetry,
+                frame_waker,
+                initial_show_cursor,
+                supports_live_abr,
+            },
+            frame_rx,
+        ))
+    }
 
-        // Video frame streaming thread with ACK backpressure, Web viewer fan-out, tiered ABR,
-        // and optional cursor-focus half-FPS power saving.
-        let proto_ver = hs.data_protocol_version;
-        let stop_v = stop_flag.clone();
-        let dw = data_writer.clone();
-        let key_v = key.to_string();
-        let flow_v = flow.clone();
-        let web_subs_v = self.web_subscribers.clone();
-        let last_ipad_f_v = self.last_ipad_web_frame.clone();
-        let custom_last_f_v = self.custom_web_last_frames.clone();
-        let my_ipad_screen_id_v = format!(
+    fn handle_capture_start_failure(
+        &self,
+        key: &str,
+        session_id: u64,
+        capture_gen: u64,
+        close_prev_writer: bool,
+        e: &anyhow::Error,
+    ) {
+        self.record_capture_error("ipad", e);
+        let err_msg = format!("{e:#}");
+        crate::log_events::emit(crate::log_events::LogEvent::DisplayCaptureStartFailed {
+            session: crate::log_events::Sensitive(key),
+            err: crate::log_events::Scrubbed(&err_msg),
+        });
+        // Clear & close the stored data_writer ONLY for new socket attachments (not live screen switches)
+        // so a failed live screen switch never kills the healthy iPad TCP/USB socket.
+        if close_prev_writer {
+            let failed_dw = {
+                let mut map = self.sessions.lock().unwrap();
+                map.get_mut(key)
+                    .filter(|s| s.id == session_id && s.capture_generation == capture_gen)
+                    .and_then(|s| {
+                        s.data_detached_at = Some(Instant::now());
+                        s.data_writer.take()
+                    })
+            };
+            if let Some(dw) = failed_dw {
+                dw.close();
+            }
+        }
+        self.resume_standalone_web_capture_if_needed();
+        self.sync_capture_pause_states();
+    }
+
+    fn spawn_ipad_stream_thread(
+        &self,
+        key: &str,
+        prep: &PreparedAttachment,
+        started: &StartedCapture,
+        data_writer: &SharedFrameWriter,
+        frame_rx: FrameReceiver,
+        capture_gen: u64,
+    ) -> thread::JoinHandle<()> {
+        let my_ipad_screen_id = format!(
             "ipad:{}",
-            fingerprint
+            prep.fingerprint
                 .as_deref()
                 .map(|fp| fp.to_ascii_lowercase())
-                .unwrap_or_else(|| hs.name.trim().to_string())
+                .unwrap_or_else(|| prep.hs.name.trim().to_string())
         );
-        let web_screen_mode_v = self.web_screen_mode.clone();
-        let web_follow_sid_v = self.web_follow_ipad_session_id.clone();
-        let web_source_epoch_v = self.web_source_epoch.clone();
-        let sessions_v = self.sessions.clone();
-        let my_session_id_v = session_id;
-        let paused_v = stream_paused.clone();
-        let host_lock_paused_ipad_v = self.host_lock_paused_ipad.clone();
-        let host_lock_paused_web_v = self.host_lock_paused_web.clone();
-        let web_lock_disconnecting_v = self.web_lock_disconnecting.clone();
-        let size_v = actual_size.clone();
-        let abr_status_v = abr_status.clone();
-        let hdl_v = shared_handle.clone();
-        let video_v = self.video.clone();
-        let video_gen_v = self.ipad_video_settings_gen.clone();
-        let auto_mif_v = self.auto_max_in_flight.clone();
-        let all_intra_v = self.config.all_intra;
-        let is_usb_v = is_usb;
-        let hs_v = hs.clone();
-        let stream_thread = thread::spawn(move || {
-            let mut sent_frames: u64 = 0;
-            let mut last_sent_frame_at: Option<Instant> = None;
-            let mut last_logged_size = (0u32, 0u32);
-            // Bounded consecutive-frame pacing queue for iPad:
-            // - All-intra mode keeps cap=1 (latest independent IDR only, zero lag).
-            // - IPPP mode starts at 4 consecutive P-frames / 180ms and elastically expands up to
-            //   8 frames / 300ms under fluctuating Wi-Fi RTT (`inflight_ctrl.suggested_pending_budget`)
-            //   to absorb brief jitter spikes without breaking the P-frame chain into IDR snowballs.
-            let mut pending_cap: usize = if all_intra_v { 1 } else { 4 };
-            let mut max_pending_age: Duration = Duration::from_millis(180);
-            let mut pending_queue: VecDeque<(Instant, Arc<EncodedFrame>)> =
-                VecDeque::with_capacity(8);
-            let mut last_sent_idr: Option<Arc<EncodedFrame>> = None;
-            // Separate upstream slot DPB gate (affects both iPad & shared Web) from iPad-local
-            // DPB gate (StopStream / iPad lock-pause / iPad pending_queue overflow) so iPad congestion
-            // or pause NEVER starves shared-mode Web viewers!
-            let mut slot_awaiting_idr = true;
-            let mut ipad_awaiting_idr = true;
-            let mut last_kf_req = Instant::now() - Duration::from_secs(1);
-            let mut was_paused = false;
-            let mut stats_started = Instant::now();
-            let mut stats_frames: u64 = 0;
-            let mut stats_bytes: u64 = 0;
-            let mut stats_max_bytes: usize = 0;
-            let mut stats_non_idr_drops: u64 = 0;
+        let cfg = IpadStreamConfig {
+            key: key.to_string(),
+            session_id: prep.session_id,
+            capture_gen,
+            proto_ver: prep.hs.data_protocol_version,
+            is_usb: prep.is_usb,
+            all_intra: self.config.all_intra,
+            supports_live_abr: started.supports_live_abr,
+            my_ipad_screen_id,
+            fingerprint: prep.fingerprint.clone(),
+            hs: prep.hs.clone(),
+            stop: started.stop_flag.clone(),
+            dw: data_writer.clone(),
+            flow: prep.flow.clone(),
+            hdl: started.shared_handle.clone(),
+            frame_rx,
+            paused: prep.stream_paused.clone(),
+            host_lock_paused_ipad: self.host_lock_paused_ipad.clone(),
+            host_lock_paused_web: self.host_lock_paused_web.clone(),
+            web_lock_disconnecting: self.web_lock_disconnecting.clone(),
+            web_subs: self.web_subscribers.clone(),
+            last_ipad_web_frame: self.last_ipad_web_frame.clone(),
+            custom_web_last_frames: self.custom_web_last_frames.clone(),
+            web_screen_mode: self.web_screen_mode.clone(),
+            web_follow_sid: self.web_follow_ipad_session_id.clone(),
+            web_source_epoch: self.web_source_epoch.clone(),
+            sessions: self.sessions.clone(),
+            actual_size: started.actual_size.clone(),
+            frame_seq: started.frame_seq.clone(),
+            auto_shot: self.auto_screenshot.clone(),
+            telemetry: started.telemetry.clone(),
+            last_capture_err: self.last_capture_error.clone(),
+            abr_status: started.abr_status.clone(),
+            video: self.video.clone(),
+            video_gen: self.ipad_video_settings_gen.clone(),
+            trust_store: self.trust_store.clone(),
+            low_power: self.low_power.clone(),
+            auto_mif: self.auto_max_in_flight.clone(),
+        };
+        // Video frame streaming thread with ACK backpressure, Web viewer fan-out, tiered ABR,
+        // and optional cursor-focus half-FPS power saving.
+        thread::spawn(move || IpadStreamLoop::new(cfg).run())
+    }
 
-            // ABR & adaptive in-flight window 1s sliding accumulators
-            let mut abr = AbrController::new(Instant::now());
-            let mut inflight_ctrl = InFlightController::new(is_usb_v, Instant::now());
-            let mut last_video_gen = video_gen_v.load(Ordering::Acquire);
-            let mut abr_win_start = Instant::now();
-            let mut abr_win_sent: u64 = 0;
-            let mut abr_win_bytes: u64 = 0;
-            let mut abr_win_flow_blocked: u64 = 0;
-            let mut abr_win_send_ms_sum: u64 = 0;
-            let mut abr_win_max_send_ms: u64 = 0;
-            let mut abr_prev_drops_total: u64 = flow_v.dropped_frames();
-            let mut pending_abr_apply: Option<(u8, u8, AbrTargets)> = None;
-            let mut last_focus_check = Instant::now() - Duration::from_secs(1);
-            let mut last_cursor_on_ipad = Instant::now();
-            let mut desired_unfocused_halved = false;
-            let mut applied_unfocused_halved = false;
-            let mut last_applied_stream: Option<(u32, u32, u32)> = None;
-            let mut web_follow_needs_idr = true;
-            let mut last_web_source_epoch = web_source_epoch_v.load(Ordering::Acquire);
-            const UNFOCUSED_GRACE: Duration = Duration::from_millis(2000);
-
-            while !stop_v.load(Ordering::SeqCst) {
-                let is_paused = paused_v.load(Ordering::Acquire)
-                    || host_lock_paused_ipad_v.load(Ordering::Acquire);
-                let wait = if !is_paused && !pending_queue.is_empty() {
-                    Duration::from_millis(2)
-                } else {
-                    Duration::from_millis(120)
-                };
-                let mut skip_send_phase = false;
-                match frame_rx.recv_timeout_shared(wait) {
-                    Ok((_seq, frame, slot_overwritten)) => {
-                        if slot_overwritten > 0 {
-                            if !is_paused {
-                                flow_v.record_drops(slot_overwritten);
-                            }
-                            if !all_intra_v {
-                                if !pending_queue.is_empty() {
-                                    if !is_paused {
-                                        flow_v.record_drops(pending_queue.len() as u64);
-                                    }
-                                    pending_queue.clear();
-                                }
-                                let got_fresh_idr = frame.is_keyframe
-                                    && crate::protocol::annexb::is_self_contained_idr(&frame.annex_b);
-                                if !got_fresh_idr {
-                                    slot_awaiting_idr = true;
-                                    ipad_awaiting_idr = true;
-                                    if last_kf_req.elapsed() >= Duration::from_millis(250) {
-                                        last_kf_req = Instant::now();
-                                        if let Ok(hdl) = hdl_v.try_lock() {
-                                            hdl.request_keyframe();
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        // Load `web_source_epoch` BEFORE lock flags (preserving Release-Acquire order with
-                        // `lock_policy.rs`, which sets lock flags before bumping `web_source_epoch`; Iter-8 P1-B1).
-                        let cur_web_epoch = web_source_epoch_v.load(Ordering::Acquire);
-                        let ipad_locked_pause = host_lock_paused_ipad_v.load(Ordering::Acquire);
-                        let web_locked_pause = host_lock_paused_web_v.load(Ordering::Acquire);
-                        let web_locked_disc = web_lock_disconnecting_v.load(Ordering::Acquire);
-                        if ipad_locked_pause && (web_locked_pause || web_locked_disc) {
-                            was_paused = true;
-                            pending_queue.clear();
-                            last_sent_idr = None;
-                            slot_awaiting_idr = true;
-                            ipad_awaiting_idr = true;
-                            skip_send_phase = true;
-                        } else {
-                            let mut accept_frame = true;
-                            if all_intra_v {
-                                if !frame.is_keyframe
-                                    || !crate::protocol::annexb::is_self_contained_idr(
-                                        &frame.annex_b,
-                                    )
-                                {
-                                    stats_non_idr_drops += 1;
-                                    debug!(
-                                        "[{key_v}] Dropping non-IDR / incomplete H.264 frame ({}B) in --all-intra mode",
-                                        frame.annex_b.len()
-                                    );
-                                    accept_frame = false;
-                                }
-                            } else if frame.is_keyframe {
-                                if !crate::protocol::annexb::is_self_contained_idr(&frame.annex_b) {
-                                    stats_non_idr_drops += 1;
-                                    slot_awaiting_idr = true;
-                                    ipad_awaiting_idr = true;
-                                    accept_frame = false;
-                                } else {
-                                    slot_awaiting_idr = false;
-                                    ipad_awaiting_idr = false;
-                                }
-                            } else if slot_awaiting_idr {
-                                stats_non_idr_drops += 1;
-                                if last_kf_req.elapsed() >= Duration::from_millis(250) {
-                                    last_kf_req = Instant::now();
-                                    if let Ok(hdl) = hdl_v.try_lock() {
-                                        hdl.request_keyframe();
-                                    }
-                                }
-                                accept_frame = false;
-                            }
-
-                            if accept_frame {
-                                frame_seq_v.fetch_add(1, Ordering::Release);
-                                if frame.is_keyframe {
-                                    auto_shot_v.notify_frame_refresh();
-                                }
-                                if (frame.width, frame.height) != last_logged_size {
-                                    last_logged_size = (frame.width, frame.height);
-                                    if let Ok(mut g) = size_v.lock() {
-                                        *g = last_logged_size;
-                                    }
-                                    info!(
-                                        "[{key_v}] Active video stream pixel resolution: {}x{}",
-                                        frame.width, frame.height
-                                    );
-                                    crate::debug_trace::record(
-                                        "stream",
-                                        "resolution_changed",
-                                        serde_json::json!({
-                                            "key": key_v,
-                                            "pixel_width": frame.width,
-                                            "pixel_height": frame.height,
-                                            "frame_bytes": frame.annex_b.len(),
-                                            "sps_hex": extract_sps_hex(&frame.annex_b),
-                                        }),
-                                    );
-                                }
-                                // Fan out to shared-mode Web viewers BEFORE iPad-local pause/congestion gates!
-                                // Only ONE primary iPad session fans out in FollowIpad mode so multiple
-                                // concurrent iPads never interleave incompatible IPPP GOPs into one MSE decoder.
-                                if cur_web_epoch != last_web_source_epoch {
-                                    last_web_source_epoch = cur_web_epoch;
-                                    web_follow_needs_idr = true;
-                                }
-                                let web_blocked_now = web_locked_pause
-                                    || web_locked_disc
-                                    || host_lock_paused_web_v.load(Ordering::Acquire)
-                                    || web_lock_disconnecting_v.load(Ordering::Acquire);
-                                if !web_blocked_now
-                                    && !stop_v.load(Ordering::Acquire)
-                                    && WebScreenMode::from_u8(
-                                        web_screen_mode_v.load(Ordering::Acquire),
-                                    ) == WebScreenMode::FollowIpad
-                                {
-                                    let mut owner = web_follow_sid_v.load(Ordering::Acquire);
-                                    let mut broadcast_epoch = cur_web_epoch;
-                                    if owner != my_session_id_v {
-                                        let (owner_alive, self_alive) = sessions_v
-                                            .try_lock()
-                                            .map(|m| {
-                                                let oa = owner != 0
-                                                    && m.values().any(|s| {
-                                                        s.id == owner && s.capture.is_some()
-                                                    });
-                                                let sa = m.values().any(|s| {
-                                                    s.id == my_session_id_v && s.capture.is_some()
-                                                });
-                                                (oa, sa)
-                                            })
-                                            .unwrap_or((true, false));
-                                        if !owner_alive
-                                            && self_alive
-                                            && !stop_v.load(Ordering::Acquire)
-                                            && web_follow_sid_v
-                                                .compare_exchange(
-                                                    owner,
-                                                    my_session_id_v,
-                                                    Ordering::AcqRel,
-                                                    Ordering::Acquire,
-                                                )
-                                                .is_ok()
-                                        {
-                                            // Re-verify mode & stop AFTER CAS so a concurrent mode leave
-                                            // or teardown never leaves `web_follow_ipad_session_id` stuck (Iter-8 P2-B3).
-                                            if stop_v.load(Ordering::Acquire)
-                                                || WebScreenMode::from_u8(
-                                                    web_screen_mode_v.load(Ordering::Acquire),
-                                                ) != WebScreenMode::FollowIpad
-                                            {
-                                                let _ = web_follow_sid_v.compare_exchange(
-                                                    my_session_id_v,
-                                                    0,
-                                                    Ordering::AcqRel,
-                                                    Ordering::Acquire,
-                                                );
-                                                owner = 0;
-                                            } else {
-                                                owner = my_session_id_v;
-                                                broadcast_epoch =
-                                                    web_source_epoch_v.fetch_add(1, Ordering::AcqRel) + 1;
-                                                last_web_source_epoch = broadcast_epoch;
-                                                // Freshly claimed FollowIpad ownership (failover from dead iPad):
-                                                // clear stale cached IDR and gate Web fan-out until THIS iPad emits a live IDR!
-                                                web_follow_needs_idr = true;
-                                                if let Ok(mut lf) = last_ipad_f_v.lock() {
-                                                    *lf = None;
-                                                }
-                                                if let Ok(hdl) = hdl_v.try_lock() {
-                                                    hdl.request_keyframe();
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if owner == my_session_id_v
-                                        && !stop_v.load(Ordering::Acquire)
-                                        && !host_lock_paused_web_v.load(Ordering::Acquire)
-                                        && !web_lock_disconnecting_v.load(Ordering::Acquire)
-                                        && WebScreenMode::from_u8(
-                                            web_screen_mode_v.load(Ordering::Acquire),
-                                        ) == WebScreenMode::FollowIpad
-                                        && web_follow_sid_v.load(Ordering::Acquire)
-                                            == my_session_id_v
-                                    {
-                                        if frame.is_keyframe {
-                                            web_follow_needs_idr = false;
-                                            if let Ok(mut lf) = last_ipad_f_v.lock() {
-                                                *lf = Some((broadcast_epoch, frame.clone()));
-                                            }
-                                            send_frame_to_web_subscribers_tagged(
-                                                &web_subs_v,
-                                                broadcast_epoch,
-                                                frame.clone(),
-                                            );
-                                        } else if !web_follow_needs_idr {
-                                            send_frame_to_web_subscribers_tagged(
-                                                &web_subs_v,
-                                                broadcast_epoch,
-                                                frame.clone(),
-                                            );
-                                        } else if last_kf_req.elapsed() >= Duration::from_millis(250) {
-                                            last_kf_req = Instant::now();
-                                            if let Ok(hdl) = hdl_v.try_lock() {
-                                                hdl.request_keyframe();
-                                            }
-                                        }
-                                    } else {
-                                        // Not currently the FollowIpad owner; require a fresh IDR before
-                                        // fanning out if we later take over ownership.
-                                        web_follow_needs_idr = true;
-                                    }
-                                } else {
-                                    // Leaving FollowIpad mode (Main/Independent) or host-locked Web pause:
-                                    // require a fresh IDR before resuming FollowIpad Web fan-out (P1-B1).
-                                    web_follow_needs_idr = true;
-                                }
-                                // Fan out directly to any Web viewer explicitly pinned to THIS iPad screen.
-                                if !stop_v.load(Ordering::Acquire)
-                                    && !host_lock_paused_web_v.load(Ordering::Acquire)
-                                    && !web_lock_disconnecting_v.load(Ordering::Acquire)
-                                {
-                                    if frame.is_keyframe {
-                                        if let Ok(mut cf) = custom_last_f_v.lock() {
-                                            let cur_fps = video_v.lock().map(|v| v.fps.max(1)).unwrap_or(30);
-                                            let ep = web_source_epoch_v.load(Ordering::Acquire);
-                                            cf.insert(
-                                                my_ipad_screen_id_v.clone(),
-                                                (ep, cur_fps, frame.clone()),
-                                            );
-                                        }
-                                    }
-                                    send_frame_to_web_subscribers_for_target(
-                                        &web_subs_v,
-                                        &my_ipad_screen_id_v,
-                                        frame.clone(),
-                                    );
-                                }
-                                if ipad_locked_pause || paused_v.load(Ordering::Acquire) {
-                                    was_paused = true;
-                                    pending_queue.clear();
-                                    if ipad_locked_pause {
-                                        last_sent_idr = None;
-                                    }
-                                    ipad_awaiting_idr = true;
-                                    skip_send_phase = true;
-                                } else if !all_intra_v && !frame.is_keyframe && ipad_awaiting_idr {
-                                    stats_non_idr_drops += 1;
-                                    let lim = flow_v.max_in_flight();
-                                    let kf_interval = if lim == 0 || flow_v.in_flight() < lim {
-                                        Duration::from_millis(120)
-                                    } else {
-                                        Duration::from_millis(250)
-                                    };
-                                    if last_kf_req.elapsed() >= kf_interval {
-                                        last_kf_req = Instant::now();
-                                        if let Ok(hdl) = hdl_v.try_lock() {
-                                            hdl.request_keyframe();
-                                        }
-                                    }
-                                } else if frame.is_keyframe {
-                                    // Fresh self-contained IDR resets the iPad queue cleanly to latest state.
-                                    if !pending_queue.is_empty() {
-                                        flow_v.record_drops(pending_queue.len() as u64);
-                                        pending_queue.clear();
-                                    }
-                                    pending_queue.push_back((Instant::now(), frame));
-                                } else if pending_queue.len() < pending_cap {
-                                    // Keep consecutive P-frame chain intact while waiting briefly for iPad ACK.
-                                    pending_queue.push_back((Instant::now(), frame));
-                                } else {
-                                    // Sustained iPad stall (>4 consecutive frames): count ALL dropped
-                                    // frames accurately (queued + incoming) and resync on IDR.
-                                    let dropped_now = (pending_queue.len() as u64) + 1;
-                                    flow_v.record_drops(dropped_now);
-                                    stats_non_idr_drops += dropped_now;
-                                    pending_queue.clear();
-                                    if !all_intra_v {
-                                        ipad_awaiting_idr = true;
-                                        let lim = flow_v.max_in_flight();
-                                        let kf_interval = if lim == 0 || flow_v.in_flight() < lim {
-                                            Duration::from_millis(120)
-                                        } else {
-                                            Duration::from_millis(250)
-                                        };
-                                        if last_kf_req.elapsed() >= kf_interval {
-                                            last_kf_req = Instant::now();
-                                            if let Ok(hdl) = hdl_v.try_lock() {
-                                                hdl.request_keyframe();
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Err(RecvFrameError::Timeout) => {
-                        let cur_web_epoch = web_source_epoch_v.load(Ordering::Acquire);
-                        let follow_owner = web_follow_sid_v.load(Ordering::Acquire);
-                        let in_follow_mode =
-                            WebScreenMode::from_u8(web_screen_mode_v.load(Ordering::Acquire))
-                                == WebScreenMode::FollowIpad;
-                        if cur_web_epoch != last_web_source_epoch
-                            || !in_follow_mode
-                            || host_lock_paused_web_v.load(Ordering::Acquire)
-                            || web_lock_disconnecting_v.load(Ordering::Acquire)
-                            || (follow_owner != 0 && follow_owner != my_session_id_v)
-                        {
-                            last_web_source_epoch = cur_web_epoch;
-                            web_follow_needs_idr = true;
-                        }
-                        let shared_web_needs_kf = (slot_awaiting_idr
-                            || (web_follow_needs_idr
-                                && (follow_owner == my_session_id_v || follow_owner == 0)))
-                            && in_follow_mode
-                            && !host_lock_paused_web_v.load(Ordering::Acquire)
-                            && !web_lock_disconnecting_v.load(Ordering::Acquire)
-                            && web_subs_v
-                                .lock()
-                                .ok()
-                                .is_some_and(|s| s.iter().any(|e| e.visible.load(Ordering::Acquire)));
-                        let ipad_needs_kf =
-                            !is_paused && (ipad_awaiting_idr || slot_awaiting_idr);
-                        if !all_intra_v
-                            && (ipad_needs_kf || shared_web_needs_kf)
-                            && last_kf_req.elapsed() >= Duration::from_millis(500)
-                        {
-                            last_kf_req = Instant::now();
-                            if let Ok(hdl) = hdl_v.try_lock() {
-                                hdl.request_keyframe();
-                            }
-                        }
-                    }
-                    Err(RecvFrameError::Disconnected) => {
-                        // Capture backend terminated unexpectedly — record runtime stderr & close data writer so session tears down.
-                        if !stop_v.load(Ordering::SeqCst) {
-                            let err_detail = hdl_v
-                                .try_lock()
-                                .ok()
-                                .and_then(|h| h.last_runtime_error())
-                                .unwrap_or_else(|| {
-                                    "采集/编码进程意外退出，视频流已中断".to_string()
-                                });
-                            crate::log_events::emit(
-                                crate::log_events::LogEvent::CaptureFrameChannelClosed {
-                                    session: crate::log_events::Sensitive(key_v.as_str()),
-                                    detail: crate::log_events::Scrubbed(err_detail.as_str()),
-                                },
-                            );
-                            Self::record_capture_error_raw(
-                                &last_capture_err_v,
-                                "ipad",
-                                err_detail,
-                                false,
-                            );
-                            dw.close();
-                        }
-                        break;
-                    }
-                }
-
-                // Re-read pause state AFTER recv_timeout so a `StartStream` or host unlock wakeup
-                // resumes immediately without waiting an extra 120ms cycle.
-                let is_paused = paused_v.load(Ordering::Acquire)
-                    || host_lock_paused_ipad_v.load(Ordering::Acquire);
-                if is_paused {
-                    was_paused = true;
-                    pending_queue.clear();
-                    if host_lock_paused_ipad_v.load(Ordering::Acquire) {
-                        // Clear cached pre-lock IDR even on the quiet/Timeout path (when hardware
-                        // SCStream pause prevents any frames from arriving) so unlock never flashes
-                        // a stale pre-lock frame before a live post-unlock IDR arrives.
-                        last_sent_idr = None;
-                    }
-                    ipad_awaiting_idr = true;
-                    skip_send_phase = true;
-                } else if was_paused {
-                    // On StartStream resume, if a fresh live IDR did not already arrive in this tick,
-                    // seed pending_queue from THIS session's own last sent IDR for instant static display
-                    // while keeping `ipad_awaiting_idr = true` until a live IDR arrives!
-                    was_paused = false;
-                    let already_got_live_idr = pending_queue
-                        .back()
-                        .is_some_and(|(_, f)| f.is_keyframe);
-                    if !already_got_live_idr {
-                        ipad_awaiting_idr = true;
-                        if pending_queue.is_empty() {
-                            if let Some(idr) = last_sent_idr.clone() {
-                                pending_queue.push_back((Instant::now(), idr));
-                            }
-                        }
-                        if let Ok(hdl) = hdl_v.try_lock() {
-                            hdl.request_keyframe();
-                        }
-                    }
-                }
-
-                // Enforce wall-clock age cap on queued IPPP frames (protects low-FPS 10-15fps modes
-                // from delivering 267-400ms stale frames).
-                if !skip_send_phase && !all_intra_v {
-                    if let Some((enqueued_at, first_f)) = pending_queue.front() {
-                        if !first_f.is_keyframe && enqueued_at.elapsed() > max_pending_age {
-                            let stale_n = pending_queue.len() as u64;
-                            flow_v.record_drops(stale_n);
-                            stats_non_idr_drops += stale_n;
-                            pending_queue.clear();
-                            ipad_awaiting_idr = true;
-                            if last_kf_req.elapsed() >= Duration::from_millis(120) {
-                                last_kf_req = Instant::now();
-                                if let Ok(hdl) = hdl_v.try_lock() {
-                                    hdl.request_keyframe();
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Drain at most 2 queued frames per loop iteration so `frame_rx` is polled promptly
-                // and shared-mode Web viewers never suffer `slot_overwritten > 0` during catch-up bursts.
-                let mut send_failed = false;
-                let mut drained_this_tick: usize = 0;
-                let mut prev_drained_bytes: usize = 0;
-                while !skip_send_phase && drained_this_tick < 2 {
-                    let Some((_, frame)) = pending_queue.front().cloned() else {
-                        break;
-                    };
-                    if !flow_v.try_acquire_send_no_drop_count() {
-                        // Hold consecutive P-frames so once an ACK wakes us, the intact chain drains smoothly!
-                        abr_win_flow_blocked = abr_win_flow_blocked.saturating_add(1);
-                        break;
-                    }
-                    // Gentle Wi-Fi burst pacing: avoid slamming two large frames back-to-back into
-                    // a shallow AP TX queue right after a jitter recovery wakeup.
-                    if !is_usb_v && drained_this_tick > 0 && prev_drained_bytes >= 32 * 1024 {
-                        thread::sleep(Duration::from_millis(2));
-                    }
-                    pending_queue.pop_front();
-                    drained_this_tick += 1;
-                    let frame_len = frame.annex_b.len();
-                    prev_drained_bytes = frame_len;
-                    let (hdr, hdr_len) = build_video_header(
-                        frame.width,
-                        frame.height,
-                        frame.bytes_per_row,
-                        COMPRESSION_H264,
-                        proto_ver,
-                    );
-                    let send_t0 = Instant::now();
-                    if let Err(e) = dw.send_frame_parts(&[&hdr[..hdr_len], &frame.annex_b]) {
-                        let err_msg = format!("{e:#}");
-                        if is_usb_v {
-                            crate::metrics::inc_usb_disconnect("write_error");
-                            crate::log_events::emit(crate::log_events::LogEvent::UsbVideoSendFailed {
-                                session: crate::log_events::Sensitive(&key_v),
-                                sent_frames: crate::log_events::Public(sent_frames),
-                                err: crate::log_events::Scrubbed(&err_msg),
-                            });
-                        } else {
-                            crate::log_events::emit(crate::log_events::LogEvent::WifiVideoSendFailed {
-                                session: crate::log_events::Sensitive(&key_v),
-                                sent_frames: crate::log_events::Public(sent_frames),
-                                err: crate::log_events::Scrubbed(&err_msg),
-                            });
-                        }
-                        dw.close();
-                        send_failed = true;
-                        break;
-                    }
-                    let send_elapsed = send_t0.elapsed();
-                    let send_ms = send_elapsed.as_millis() as u64;
-                    let now_sent = Instant::now();
-                    if let Some(prev) = last_sent_frame_at {
-                        crate::metrics::observe_frame_interval("ipad", now_sent.saturating_duration_since(prev));
-                    }
-                    last_sent_frame_at = Some(now_sent);
-                    crate::metrics::inc_frames_sent("ipad");
-                    crate::metrics::observe_frame_bytes(frame.is_keyframe, frame_len);
-                    crate::metrics::observe_frame_write_duration("ipad", send_elapsed);
-                    abr_win_sent += 1;
-                    abr_win_bytes += frame_len as u64;
-                    abr_win_send_ms_sum += send_ms;
-                    abr_win_max_send_ms = abr_win_max_send_ms.max(send_ms);
-
-                    if frame.is_keyframe {
-                        last_sent_idr = Some(frame);
-                    }
-                    sent_frames += 1;
-                    telemetry_v.frames_sent.store(sent_frames, Ordering::Relaxed);
-                    stats_frames += 1;
-                    stats_bytes += frame_len as u64;
-                    stats_max_bytes = stats_max_bytes.max(frame_len);
-                    if sent_frames == 1 || sent_frames.is_multiple_of(300) {
-                        debug!(
-                            "[{key_v}] streamed frame #{sent_frames} ({}x{}, {}B H.264, in_flight={}, backpressure_drops={})",
-                            last_logged_size.0,
-                            last_logged_size.1,
-                            frame_len,
-                            flow_v.in_flight(),
-                            flow_v.dropped_frames()
-                        );
-                    }
-                }
-                if send_failed {
-                    break;
-                }
-
-                // Check for runtime video setting / ResolutionChange / OrientationChange generation bumps
-                // BEFORE the 200ms focus-FPS check so a stale ABR tier can never overwrite a fresh
-                // `reconfigure()` (P1-B3).
-                let cur_video_gen = video_gen_v.load(Ordering::Acquire);
-                if cur_video_gen != last_video_gen {
-                    last_video_gen = cur_video_gen;
-                    abr.reset(Instant::now());
-                    pending_abr_apply = None;
-                    last_applied_stream = None;
-                    applied_unfocused_halved = false;
-                    last_sent_idr = None;
-                }
-
-                // Fast cursor-focus check (~200ms): halve iPad FPS after 1.5s unfocused and restore
-                // full FPS instantaneously (<200ms) the moment the cursor enters the iPad display.
-                // Only runs on backends that support live stream FPS/quality updates (`live_abr_quality`)
-                // so Linux/Windows FFmpeg backends never waste cursor polling or misreport halved FPS.
-                if supports_live_abr_v
-                    && !is_paused
-                    && last_focus_check.elapsed() >= Duration::from_millis(200)
-                {
-                    last_focus_check = Instant::now();
-                    let want_half_unfocused = video_v
-                        .lock()
-                        .map(|v| v.half_fps_when_unfocused)
-                        .unwrap_or(false);
-                    if !want_half_unfocused {
-                        desired_unfocused_halved = false;
-                        last_cursor_on_ipad = Instant::now();
-                    } else if let Ok(hdl) = hdl_v.try_lock() {
-                        if let Some(cur) = hdl.query_cursor() {
-                            if cur.visible {
-                                last_cursor_on_ipad = Instant::now();
-                                desired_unfocused_halved = false;
-                            } else if !desired_unfocused_halved
-                                && last_cursor_on_ipad.elapsed() >= UNFOCUSED_GRACE
-                            {
-                                desired_unfocused_halved = true;
-                            }
-                        }
-                    }
-                    if desired_unfocused_halved != applied_unfocused_halved
-                        && !stop_v.load(Ordering::SeqCst)
-                    {
-                        let dev_prefs = fingerprint_v
-                            .as_deref()
-                            .and_then(|fp| trust_store_v.get_device(fp))
-                            .map(|d| d.prefs);
-                        let cur_vs = Self::overlay_device_prefs(
-                            video_v.lock().unwrap().clone(),
-                            dev_prefs.as_ref(),
-                            low_power_v.load(Ordering::Acquire),
-                        );
-                        let live_hs = sessions_v
-                            .try_lock()
-                            .ok()
-                            .and_then(|m| m.get(&key_v).and_then(|s| s.handshake.clone()))
-                            .unwrap_or_else(|| hs_v.clone());
-                        let base_edge = Self::effective_ipad_max_pixel_edge(&live_hs, &cur_vs);
-                        let targets = AbrTargets::compute(
-                            abr.tier(),
-                            cur_vs.fps.max(5),
-                            cur_vs.bitrate_mbps.max(2),
-                            base_edge,
-                        );
-                        let eff_fps = if desired_unfocused_halved {
-                            (targets.fps / 2).max(5)
-                        } else {
-                            targets.fps
-                        };
-                        if let Ok(mut hdl) = hdl_v.try_lock() {
-                            if last_applied_stream
-                                == Some((eff_fps, targets.bitrate_mbps, targets.max_pixel_edge))
-                            {
-                                applied_unfocused_halved = desired_unfocused_halved;
-                            } else {
-                                debug!(
-                                    "[{key_v}] Cursor focus {}: streaming FPS -> {eff_fps}fps (base={}fps)",
-                                    if desired_unfocused_halved { "left iPad" } else { "entered iPad" },
-                                    targets.fps
-                                );
-                                if let Err(e) = hdl.update_stream_quality(
-                                    eff_fps,
-                                    targets.bitrate_mbps,
-                                    targets.max_pixel_edge,
-                                ) {
-                                    warn!("[{key_v}] Focus FPS update failed (will retry): {e:#}");
-                                } else {
-                                    last_applied_stream = Some((
-                                        eff_fps,
-                                        targets.bitrate_mbps,
-                                        targets.max_pixel_edge,
-                                    ));
-                                    applied_unfocused_halved = desired_unfocused_halved;
-                                    if let Ok(mut st) = abr_status_v.lock() {
-                                        st.target_fps = eff_fps;
-                                        st.unfocused_fps_halved = eff_fps < targets.fps;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Evaluate network-adaptive quality (ABR) once per second.
-                if abr_win_start.elapsed() >= Duration::from_secs(1) {
-                    let now = Instant::now();
-                    let cur_gen = video_gen_v.load(Ordering::Acquire);
-                    let dev_prefs = fingerprint_v
-                        .as_deref()
-                        .and_then(|fp| trust_store_v.get_device(fp))
-                        .map(|d| d.prefs);
-                    let cur_vs = Self::overlay_device_prefs(
-                        video_v.lock().unwrap().clone(),
-                        dev_prefs.as_ref(),
-                        low_power_v.load(Ordering::Acquire),
-                    );
-                    let live_hs = sessions_v
-                        .try_lock()
-                        .ok()
-                        .and_then(|m| m.get(&key_v).and_then(|s| s.handshake.clone()))
-                        .unwrap_or_else(|| hs_v.clone());
-                    let base_edge = Self::effective_ipad_max_pixel_edge(&live_hs, &cur_vs);
-                    let cur_drops_total = flow_v.dropped_frames();
-                    let win_drops = cur_drops_total.saturating_sub(abr_prev_drops_total);
-                    abr_prev_drops_total = cur_drops_total;
-
-                    let avg_send_ms = if abr_win_sent > 0 {
-                        abr_win_send_ms_sum as f64 / abr_win_sent as f64
-                    } else {
-                        0.0
-                    };
-                    let rtt_ms = flow_v.ewma_rtt_ms();
-                    let limit = flow_v.max_in_flight();
-                    let sample = AbrWindowSample {
-                        sent_frames: abr_win_sent,
-                        dropped_frames: win_drops,
-                        avg_send_ms,
-                        max_send_ms: abr_win_max_send_ms,
-                        avg_ack_rtt_ms: rtt_ms,
-                        in_flight_saturated: limit > 0 && abr_win_flow_blocked > 0,
-                    };
-
-                    let abr_active = supports_live_abr_v && cur_vs.adaptive_quality;
-                    abr.set_sensitivity(cur_vs.abr_sensitivity);
-                    let mut target_change: Option<(u8, u8)> = None;
-                    if cur_gen != last_video_gen {
-                        last_video_gen = cur_gen;
-                        abr.reset(now);
-                        pending_abr_apply = None;
-                        last_applied_stream = None;
-                        applied_unfocused_halved = false;
-                        last_sent_idr = None;
-                    } else if !abr_active {
-                        let prev_t = abr.tier();
-                        if abr.reset(now) {
-                            target_change = Some((prev_t, 0));
-                        }
-                    } else {
-                        let prev_t = abr.tier();
-                        if let Some(new_t) = abr.evaluate(&sample, now) {
-                            target_change = Some((prev_t, new_t));
-                        }
-                    }
-
-                    let targets = AbrTargets::compute(
-                        abr.tier(),
-                        cur_vs.fps.max(5),
-                        cur_vs.bitrate_mbps.max(2),
-                        base_edge,
-                    );
-                    let eff_fps = if applied_unfocused_halved {
-                        (targets.fps / 2).max(5)
-                    } else {
-                        targets.fps
-                    };
-                    if let Ok(mut st) = abr_status_v.lock() {
-                        *st = AbrStatusSnapshot {
-                            enabled: abr_active,
-                            tier: targets.tier,
-                            scale_pct: targets.scale_pct,
-                            target_fps: eff_fps,
-                            target_bitrate_mbps: targets.bitrate_mbps,
-                            rtt_ms: rtt_ms.map(|r| r.round() as u32),
-                            unfocused_fps_halved: eff_fps < targets.fps,
-                        };
-                    }
-                    let win_secs = abr_win_start.elapsed().as_secs_f64().max(0.2);
-                    let fps_x10 = ((abr_win_sent as f64 / win_secs) * 10.0).round() as u32;
-                    let kbps = ((abr_win_bytes as f64 * 8.0) / (win_secs * 1000.0)).round() as u32;
-                    telemetry_v.actual_fps_x10.store(fps_x10, Ordering::Relaxed);
-                    telemetry_v.actual_bitrate_kbps.store(kbps, Ordering::Relaxed);
-                    if let Ok(hdl) = hdl_v.try_lock() {
-                        if let Some(lbl) = hdl.backend_label() {
-                            if let Ok(mut b) = telemetry_v.backend_label.lock() {
-                                *b = Some(lbl);
-                            }
-                        }
-                    }
-
-                    // Adaptive in-flight window control (when auto mode is active).
-                    if auto_mif_v.load(Ordering::Acquire) {
-                        // Reconcile live flow window with controller state after manual -> auto transitions (Iter-9 P2-C1).
-                        if flow_v.max_in_flight() != inflight_ctrl.limit() {
-                            flow_v.set_max_in_flight(inflight_ctrl.limit());
-                        }
-                        if let Some(new_limit) = inflight_ctrl.evaluate(&sample, eff_fps, now) {
-                            let old_limit = flow_v.max_in_flight();
-                            flow_v.set_max_in_flight(new_limit);
-                            info!(
-                                "[{key_v}] Auto max_in_flight {old_limit} -> {new_limit} ({}, fps={}, avg_send={:.1}ms, rtt={})",
-                                if is_usb_v { "USB" } else { "Wi-Fi" },
-                                eff_fps,
-                                sample.avg_send_ms,
-                                rtt_ms
-                                    .map(|r| format!("{r:.0}ms"))
-                                    .unwrap_or_else(|| "n/a".to_string())
-                            );
-                            crate::debug_trace::record(
-                                "abr",
-                                "in_flight_window_change",
-                                serde_json::json!({
-                                    "key": key_v,
-                                    "transport": if is_usb_v { "usb" } else { "wifi" },
-                                    "from": old_limit,
-                                    "to": new_limit,
-                                    "target_fps": eff_fps,
-                                    "avg_send_ms": sample.avg_send_ms,
-                                    "rtt_ms": rtt_ms,
-                                }),
-                            );
-                        }
-                    } else {
-                        inflight_ctrl.sync_manual(flow_v.max_in_flight(), now);
-                    }
-                    if !all_intra_v {
-                        let (next_cap, next_age) = inflight_ctrl.suggested_pending_budget();
-                        pending_cap = next_cap;
-                        max_pending_age = next_age;
-                    }
-
-                    if let Some((old_t, new_t)) = target_change {
-                        pending_abr_apply = Some((old_t, new_t, targets));
-                    }
-                    if let Some((old_t, new_t, apply_t)) = pending_abr_apply {
-                        if !stop_v.load(Ordering::SeqCst) {
-                            if let Ok(mut hdl) = hdl_v.try_lock() {
-                                let spec = tier_spec(new_t);
-                                info!(
-                                    "[{key_v}] ABR tier {old_t} -> {new_t} ({}): {}% stream, {}fps, {}Mbps, max_edge={}px (win sent={}, drops={}, avg_send={:.1}ms, rtt={})",
-                                    spec.label,
-                                    apply_t.scale_pct,
-                                    apply_t.fps,
-                                    apply_t.bitrate_mbps,
-                                    apply_t.max_pixel_edge,
-                                    sample.sent_frames,
-                                    sample.dropped_frames,
-                                    sample.avg_send_ms,
-                                    rtt_ms
-                                        .map(|r| format!("{r:.0}ms"))
-                                        .unwrap_or_else(|| "n/a".to_string())
-                                );
-                                crate::debug_trace::record(
-                                    "abr",
-                                    "tier_change",
-                                    serde_json::json!({
-                                        "key": key_v,
-                                        "from_tier": old_t,
-                                        "to_tier": new_t,
-                                        "scale_pct": apply_t.scale_pct,
-                                        "target_fps": apply_t.fps,
-                                        "target_bitrate_mbps": apply_t.bitrate_mbps,
-                                        "target_max_edge": apply_t.max_pixel_edge,
-                                        "win_sent": sample.sent_frames,
-                                        "win_drops": sample.dropped_frames,
-                                        "avg_send_ms": sample.avg_send_ms,
-                                        "max_send_ms": sample.max_send_ms,
-                                        "rtt_ms": rtt_ms,
-                                    }),
-                                );
-                                let apply_fps = if desired_unfocused_halved {
-                                    (apply_t.fps / 2).max(5)
-                                } else {
-                                    apply_t.fps
-                                };
-                                if let Err(e) = hdl.update_stream_quality(
-                                    apply_fps,
-                                    apply_t.bitrate_mbps,
-                                    apply_t.max_pixel_edge,
-                                ) {
-                                    let err_msg = format!("{e:#}");
-                                    crate::log_events::emit(
-                                        crate::log_events::LogEvent::AbrQualityUpdateFailed {
-                                            scope: crate::log_events::Sensitive(key_v.as_str()),
-                                            err: crate::log_events::Scrubbed(&err_msg),
-                                        },
-                                    );
-                                } else {
-                                    last_applied_stream = Some((
-                                        apply_fps,
-                                        apply_t.bitrate_mbps,
-                                        apply_t.max_pixel_edge,
-                                    ));
-                                    applied_unfocused_halved = desired_unfocused_halved;
-                                    pending_abr_apply = None;
-                                    if let Ok(mut st) = abr_status_v.lock() {
-                                        st.target_fps = apply_fps;
-                                        st.target_bitrate_mbps = apply_t.bitrate_mbps;
-                                        st.unfocused_fps_halved = apply_fps < apply_t.fps;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    abr_win_start = now;
-                    abr_win_sent = 0;
-                    abr_win_bytes = 0;
-                    abr_win_flow_blocked = 0;
-                    abr_win_send_ms_sum = 0;
-                    abr_win_max_send_ms = 0;
-                }
-
-                if crate::debug_trace::is_enabled()
-                    && stats_started.elapsed() >= Duration::from_secs(2)
-                {
-                    let elapsed_ms = stats_started.elapsed().as_millis() as u64;
-                    let avg_bytes = stats_bytes.checked_div(stats_frames).unwrap_or(0);
-                    crate::debug_trace::record(
-                        "stream",
-                        "stats",
-                        serde_json::json!({
-                            "key": key_v,
-                            "window_ms": elapsed_ms,
-                            "pixel_width": last_logged_size.0,
-                            "pixel_height": last_logged_size.1,
-                            "sent_frames_window": stats_frames,
-                            "sent_frames_total": sent_frames,
-                            "avg_frame_bytes": avg_bytes,
-                            "max_frame_bytes": stats_max_bytes,
-                            "in_flight": flow_v.in_flight(),
-                            "backpressure_drops_total": flow_v.dropped_frames(),
-                            "non_idr_drops_window": stats_non_idr_drops,
-                            "abr_tier": abr.tier(),
-                            "paused": is_paused,
-                        }),
-                    );
-                    stats_started = Instant::now();
-                    stats_frames = 0;
-                    stats_bytes = 0;
-                    stats_max_bytes = 0;
-                    stats_non_idr_drops = 0;
-                }
-            }
-            flow_v.clear_waker_if_gen(capture_gen);
-            debug!(
-                "[{key_v}] video streaming loop stopped (sent={sent_frames}, backpressure_drops={})",
-                flow_v.dropped_frames()
-            );
-        });
-
+    fn spawn_ipad_cursor_thread(
+        &self,
+        key: &str,
+        prep: &PreparedAttachment,
+        started: &StartedCapture,
+    ) -> Option<thread::JoinHandle<()>> {
         // Cursor handling (hot-toggleable at runtime via Web Admin `client_cursor`):
         // - `client_cursor == false` (default): OS cursor is composited directly into video frames;
         //   cursor thread stays idle (0 cursor polling) and hides any client-side overlay on iPad.
         // - `client_cursor == true`: 120Hz (8ms) ultra-low-latency cursor updates using the 9-byte
         //   native UDP cursor channel on Wi-Fi (when `udp_port > 0` and not disabled) or Telemetry
         //   fallback, throttling cursor PNG polling to ~8Hz so touch input never contends on locks.
-        let cursor_thread = if hs.supports_telemetry_cursor || (!is_usb && hs.udp_port > 0) {
-            let stop_c = stop_flag.clone();
-            let hdl_c = shared_handle.clone();
-            let tw_c = tel_writer.clone();
-            let udp_flag = udp_cursor_enabled.clone();
-            let paused_c = stream_paused.clone();
-            let host_lock_paused_c = self.host_lock_paused_ipad.clone();
-            let client_cursor_c = self.client_cursor.clone();
-            let cursor_wake_c = self.client_cursor_wake.clone();
-            let supports_tel_cursor = hs.supports_telemetry_cursor;
-            let udp_target = if !is_usb && hs.udp_port > 0 {
-                key.parse::<IpAddr>()
-                    .ok()
-                    .map(|ip| SocketAddr::new(ip, hs.udp_port))
-            } else {
-                None
-            };
-            let udp_sock = udp_target.and_then(|addr| {
-                let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
-                UdpSocket::bind(bind_addr).ok().map(|s| (s, addr))
-            });
-            if udp_sock.is_none() {
-                udp_flag.store(false, Ordering::Release);
-            }
-            let key_c = key.to_string();
-            let polling_c = self.polling.clone();
-            let low_power_c = self.low_power.clone();
-            let low_power_policy_c = self.low_power_policy.clone();
-            let size_c = actual_size.clone();
-            let flow_c = flow.clone();
-            let is_usb_c = is_usb;
-            Some(thread::spawn(move || {
-                let mut prev: Option<CursorState> = None;
-                let mut prev_png_hash: u64 = 0;
-                let mut prev_stream_size: (u32, u32) = (0, 0);
-                let mut last_png_poll = Instant::now() - Duration::from_secs(1);
-                let mut udp_err_streak: u32 = 0;
-                let mut last_motion = Instant::now();
-                let mut was_enabled = client_cursor_c.load(Ordering::Acquire);
-                if was_enabled {
-                    if let Some((_, addr)) = &udp_sock {
-                        info!("[{key_c}] Enabled 120Hz ultra-low-latency UDP cursor channel -> {addr}");
-                    }
-                } else if supports_tel_cursor {
-                    if let Ok(bytes) = build_cursor_visible_packet(false).encode() {
-                        let _ = tw_c.send_frame(&bytes);
-                    }
-                }
-                while !stop_c.load(Ordering::SeqCst) {
-                    let enabled = client_cursor_c.load(Ordering::Acquire);
-                    if !enabled {
-                        if was_enabled {
-                            was_enabled = false;
-                            prev = None;
-                            prev_png_hash = 0;
-                            if let Some((ref sock, target)) = udp_sock {
-                                if udp_flag.load(Ordering::Acquire) {
-                                    let hide_pkt = build_udp_cursor_position_packet(0, 0, false);
-                                    let _ = sock.send_to(&hide_pkt, target);
-                                }
-                            }
-                            if supports_tel_cursor {
-                                if let Ok(bytes) = build_cursor_visible_packet(false).encode() {
-                                    let _ = tw_c.send_frame(&bytes);
-                                }
-                            }
-                        }
-                        let (ref lk, ref cv) = *cursor_wake_c;
-                        if let Ok(g) = lk.lock() {
-                            if !stop_c.load(Ordering::SeqCst)
-                                && !client_cursor_c.load(Ordering::Acquire)
-                            {
-                                let _ = cv.wait_timeout(g, Duration::from_secs(10));
-                            }
-                        }
-                        continue;
-                    }
-                    if !was_enabled {
-                        was_enabled = true;
-                        prev = None;
-                        prev_png_hash = 0;
-                        if let Some((_, addr)) = &udp_sock {
-                            info!("[{key_c}] Enabled 120Hz ultra-low-latency UDP cursor channel -> {addr}");
-                        }
-                    }
-                    if paused_c.load(Ordering::Acquire)
-                        || host_lock_paused_c.load(Ordering::Acquire)
-                    {
-                        thread::sleep(Duration::from_millis(50));
-                        continue;
-                    }
-                    // Non-blocking lock for position (~10us) so `SCStream updateConfiguration:`
-                    // during ABR/focus shifts never blocks cursor_thread or piles up contention.
-                    let cur = match hdl_c.try_lock() {
-                        Ok(g) => g.query_cursor(),
-                        Err(_) => {
-                            thread::sleep(Duration::from_millis(4));
-                            continue;
-                        }
-                    };
-                    if let Some(mut c) = cur {
-                        let cur_stream_size = size_c.lock().map(|g| *g).unwrap_or((0, 0));
-                        let size_changed = cur_stream_size != prev_stream_size;
-                        let mut png_updated = false;
-
-                        // Poll cursor PNG only when Telemetry cursor is supported, on first
-                        // visibility, stream resolution/ABR change, or every ~125ms wall-clock
-                        // (independent of active cursor_poll_ms so 50ms Wi-Fi fallback stays snappy).
-                        if supports_tel_cursor
-                            && c.visible
-                            && (prev_png_hash == 0
-                                || size_changed
-                                || last_png_poll.elapsed() >= Duration::from_millis(125))
-                        {
-                            if let Ok(g) = hdl_c.try_lock() {
-                                prev_stream_size = cur_stream_size;
-                                last_png_poll = Instant::now();
-                                let png = g.cursor_image_png_if_changed(&mut prev_png_hash);
-                                drop(g);
-                                if let Some(img) = png {
-                                    let img_len = img.len();
-                                    if let Ok(bytes) = build_cursor_image_packet(img).encode() {
-                                        if tw_c.send_frame(&bytes).is_err() {
-                                            break;
-                                        }
-                                    }
-                                    debug!(
-                                        "[{key_c}] Sent ChangeCursorImage ({img_len}B PNG, stream={}x{})",
-                                        cur_stream_size.0, cur_stream_size.1
-                                    );
-                                    png_updated = true;
-                                    // Re-query cursor position once so the hotspot offset matches the newly pushed PNG.
-                                    if let Some(fresh) =
-                                        hdl_c.try_lock().ok().and_then(|g2| g2.query_cursor())
-                                    {
-                                        c = fresh;
-                                    }
-                                } else if prev_png_hash == 0 {
-                                    debug!("[{key_c}] cursor_image_png_if_changed() returned None while cursor visible");
-                                }
-                            }
-                        }
-
-                        let vis_changed = prev.map(|p| p.visible != c.visible).unwrap_or(true);
-                        let pos_changed = png_updated
-                            || prev.map(|p| p.x != c.x || p.y != c.y).unwrap_or(true);
-
-                        let mut pos_suppressed = false;
-                        if vis_changed || (c.visible && pos_changed) {
-                            last_motion = Instant::now();
-                            let use_udp = udp_sock.is_some() && udp_flag.load(Ordering::Acquire);
-                            if use_udp {
-                                if let Some((ref sock, target)) = udp_sock {
-                                    let pkt = build_udp_cursor_position_packet(c.x, c.y, c.visible);
-                                    match sock.send_to(&pkt, target) {
-                                        Ok(_) => udp_err_streak = 0,
-                                        Err(e) => {
-                                            udp_err_streak += 1;
-                                            let fatal = matches!(
-                                                e.kind(),
-                                                io::ErrorKind::PermissionDenied
-                                                    | io::ErrorKind::InvalidInput
-                                                    | io::ErrorKind::AddrNotAvailable
-                                            );
-                                            if fatal || udp_err_streak >= 5 {
-                                                let reason = format!("to {target}: {e}");
-                                                crate::log_events::emit(
-                                                    crate::log_events::LogEvent::UdpCursorFallbackTelemetry {
-                                                        session: crate::log_events::Sensitive(key_c.as_str()),
-                                                        reason: crate::log_events::Scrubbed(reason.as_str()),
-                                                        is_client_request: crate::log_events::Public(false),
-                                                    },
-                                                );
-                                                udp_flag.store(false, Ordering::Release);
-                                            }
-                                        }
-                                    }
-                                }
-                                if vis_changed && supports_tel_cursor {
-                                    if let Ok(bytes) =
-                                        build_cursor_visible_packet(c.visible).encode()
-                                    {
-                                        if tw_c.send_frame(&bytes).is_err() {
-                                            break;
-                                        }
-                                    }
-                                }
-                            } else if supports_tel_cursor {
-                                if vis_changed {
-                                    if let Ok(bytes) =
-                                        build_cursor_visible_packet(c.visible).encode()
-                                    {
-                                        if tw_c.send_frame(&bytes).is_err() {
-                                            break;
-                                        }
-                                    }
-                                    debug!(
-                                        "[{key_c}] Sent ChangeCursorVisible({}) via telemetry (pos={},{})",
-                                        c.visible, c.x, c.y
-                                    );
-                                }
-                                // Telemetry TCP shares the exact runloop and socket that carries
-                                // video `PictureRendered` ACKs on legacy iOS clients (`udp_port=0`).
-                                // Defer intermediate position bplists while the video ACK window is
-                                // saturated so cursor traffic never starves video ACKs, preserving
-                                // `prev`'s last sent (x,y) so the final resting position flushes
-                                // immediately once ACKs drain.
-                                let flow_lim = flow_c.max_in_flight();
-                                let video_ack_saturated =
-                                    !is_usb_c && flow_lim > 0 && flow_c.in_flight() >= flow_lim;
-                                if c.visible && pos_changed {
-                                    if video_ack_saturated {
-                                        pos_suppressed = true;
-                                    } else if let Ok(bytes) =
-                                        build_cursor_position_packet(c.x, c.y).encode()
-                                    {
-                                        if tw_c.send_frame(&bytes).is_err() {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if pos_suppressed {
-                            let (last_x, last_y) = prev
-                                .map(|p| (p.x, p.y))
-                                .unwrap_or((u32::MAX, u32::MAX));
-                            prev = Some(CursorState {
-                                x: last_x,
-                                y: last_y,
-                                visible: c.visible,
-                            });
-                        } else {
-                            prev = Some(c);
-                        }
-                    }
-                    let base_ms = polling_c
-                        .lock()
-                        .map(|p| p.cursor_poll_ms)
-                        .unwrap_or(8);
-                    let using_udp = udp_sock.is_some() && udp_flag.load(Ordering::Acquire);
-                    // Wi-Fi Telemetry TCP fallback (`udp_port=0`) serializes ~600B bplists on the
-                    // same runloop as video ACKs — cap fallback polling to <=20Hz (50ms); keep USB
-                    // responsive (>=60Hz / 16ms) and native 9-byte UDP at full `base_ms` (125Hz).
-                    let active_ms = if using_udp {
-                        base_ms
-                    } else if is_usb_c {
-                        base_ms.max(16)
-                    } else {
-                        base_ms.max(50)
-                    };
-                    let idle_elapsed = last_motion.elapsed();
-                    let lp_backoff = low_power_c.load(Ordering::Acquire)
-                        && low_power_policy_c
-                            .lock()
-                            .map(|p| p.idle_cursor_backoff)
-                            .unwrap_or(true);
-                    let sleep_ms = if lp_backoff && idle_elapsed > Duration::from_secs(2) {
-                        // Under low-power mode, back off stationary cursor polling to 5Hz (200ms)
-                        // and snap right back to active cadence on the first pixel of movement.
-                        active_ms.max(200)
-                    } else if idle_elapsed > Duration::from_millis(500) {
-                        active_ms.max(50)
-                    } else {
-                        active_ms
-                    };
-                    thread::sleep(Duration::from_millis(sleep_ms));
-                }
-            }))
+        if !prep.hs.supports_telemetry_cursor && (prep.is_usb || prep.hs.udp_port == 0) {
+            return None;
+        }
+        let udp_target = if !prep.is_usb && prep.hs.udp_port > 0 {
+            key.parse::<IpAddr>()
+                .ok()
+                .map(|ip| SocketAddr::new(ip, prep.hs.udp_port))
         } else {
             None
         };
-
-        let mut active = Some(ActiveCapture {
-            id: cap_id,
-            handle: shared_handle,
-            owns_virtual_display: eff_capture_mode == crate::config::CaptureMode::Extend
-                && self.backend.supports_virtual_display(),
-            stop_flag,
-            actual_size,
-            frame_seq,
-            abr_status,
-            telemetry,
-            stream_thread: Some(stream_thread),
-            cursor_thread,
-            cursor_wake: Some(self.client_cursor_wake.clone()),
+        let udp_sock = udp_target.and_then(|addr| {
+            let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+            UdpSocket::bind(bind_addr).ok().map(|s| (s, addr))
         });
+        if udp_sock.is_none() {
+            prep.udp_cursor_enabled.store(false, Ordering::Release);
+        }
+        let cfg = IpadCursorConfig {
+            key: key.to_string(),
+            is_usb: prep.is_usb,
+            supports_tel_cursor: prep.hs.supports_telemetry_cursor,
+            udp_sock,
+            stop: started.stop_flag.clone(),
+            hdl: started.shared_handle.clone(),
+            tw: prep.tel_writer.clone(),
+            udp_flag: prep.udp_cursor_enabled.clone(),
+            paused: prep.stream_paused.clone(),
+            host_lock_paused: self.host_lock_paused_ipad.clone(),
+            client_cursor: self.client_cursor.clone(),
+            cursor_wake: self.client_cursor_wake.clone(),
+            polling: self.polling.clone(),
+            low_power: self.low_power.clone(),
+            low_power_policy: self.low_power_policy.clone(),
+            size: started.actual_size.clone(),
+            flow: prep.flow.clone(),
+        };
+        Some(thread::spawn(move || IpadCursorLoop::new(cfg).run()))
+    }
+
+    fn install_active_capture(&self, key: &str, params: InstallCaptureParams) -> Result<()> {
+        let mut active = Some(params.active);
         let displaced = {
             let mut map = self.sessions.lock().unwrap();
             if let Some(sess) = map.get_mut(key) {
-                if sess.id == session_id && sess.capture_generation == capture_gen {
-                    sess.flow.set_waker_for_gen(capture_gen, frame_waker);
+                if sess.id == params.session_id && sess.capture_generation == params.capture_gen {
+                    sess.flow
+                        .set_waker_for_gen(params.capture_gen, params.frame_waker);
                     std::mem::replace(&mut sess.capture, active.take())
                 } else {
                     None
@@ -1768,39 +728,38 @@ impl SessionRegistry {
             prev.shutdown();
         }
         if let Some(mut orphan) = active {
-            if close_prev_writer {
-                data_writer.close();
+            if params.close_prev_writer {
+                params.data_writer.close();
             }
             orphan.shutdown();
             self.schedule_standalone_web_resume_after(Duration::from_secs(6));
             return Err(anyhow!(
                 "data channel attachment superseded or closed during start_capture"
             ));
-        } else {
-            // Re-sync OS cursor visibility in case `client_cursor` was toggled during blocking `start_capture()` (P2-B3).
-            let want_show_cursor = !self.is_client_cursor();
-            if want_show_cursor != initial_show_cursor {
-                let hdl_opt = self
-                    .sessions
-                    .lock()
-                    .unwrap()
-                    .get(key)
-                    .filter(|s| s.id == session_id && s.capture_generation == capture_gen)
-                    .and_then(|s| s.capture.as_ref().map(|c| c.handle.clone()));
-                if let Some(hdl) = hdl_opt {
-                    if let Ok(mut g) = hdl.lock() {
-                        let _ = g.set_show_cursor(want_show_cursor);
-                    }
+        }
+        // Re-sync OS cursor visibility in case `client_cursor` was toggled during blocking `start_capture()` (P2-B3).
+        let want_show_cursor = !self.is_client_cursor();
+        if want_show_cursor != params.initial_show_cursor {
+            let hdl_opt = self
+                .sessions
+                .lock()
+                .unwrap()
+                .get(key)
+                .filter(|s| s.id == params.session_id && s.capture_generation == params.capture_gen)
+                .and_then(|s| s.capture.as_ref().map(|c| c.handle.clone()));
+            if let Some(hdl) = hdl_opt {
+                if let Ok(mut g) = hdl.lock() {
+                    let _ = g.set_show_cursor(want_show_cursor);
                 }
             }
-            // Re-stop standalone Web capture in follow-iPad mode in case a Web viewer subscribed during `start_capture()`.
-            self.stop_standalone_web_capture_if_following_ipad();
-            // Immediately sync hardware capture pause state in case host lock or stream pause is already active.
-            self.sync_capture_pause_states();
-            // Wake main thread so macOS immediately pumps CoreGraphics display reconfiguration notifications.
-            self.notify_lifecycle_wakeup();
         }
-        Ok((session_id, transport_data_gen))
+        // Re-stop standalone Web capture in follow-iPad mode in case a Web viewer subscribed during `start_capture()`.
+        self.stop_standalone_web_capture_if_following_ipad();
+        // Immediately sync hardware capture pause state in case host lock or stream pause is already active.
+        self.sync_capture_pause_states();
+        // Wake main thread so macOS immediately pumps CoreGraphics display reconfiguration notifications.
+        self.notify_lifecycle_wakeup();
+        Ok(())
     }
 
     /// Synthesize a safety `MouseUp` outside `self.sessions` lock so an abrupt disconnect,
@@ -1950,6 +909,79 @@ impl SessionRegistry {
             return Ok(());
         }
         let gestures_cfg = self.gestures_config();
+        let caps = self.backend.capabilities();
+        let has_accessibility =
+            !caps.accessibility_permission_required || caps.accessibility_granted;
+        if !self.check_data_input_gates(key, bytes.len(), &gestures_cfg, has_accessibility) {
+            return Ok(());
+        }
+        let dispatch_ctx = DataInputDispatchCtx {
+            key,
+            expected_session_id,
+            expected_data_gen,
+            stream_size,
+            has_accessibility,
+            handle_opt: &handle_opt,
+        };
+        // Extract 1 or more `bplist` input payloads from USB PeerTalk / Wi-Fi Canal framing:
+        // handles raw `bplist`, single or coalesced `[u32_le len][bplist...]`, single or coalesced
+        // `[u32_be len][bplist...]`, and small (<=32B) protocol prefix headers before `bplist`.
+        let payloads = extract_bplist_payloads(bytes);
+        let mut last_err: Option<anyhow::Error> = None;
+        for payload in payloads {
+            let event = match self.decode_data_input_payload(key, bytes, payload) {
+                Ok(Some(ev)) => ev,
+                Ok(None) => continue,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            let decision =
+                self.evaluate_edge_gesture_decision(&dispatch_ctx, &event, &gestures_cfg);
+            let events_to_inject = match decision {
+                super::gestures::GestureDecision::Swallow => continue,
+                super::gestures::GestureDecision::Trigger {
+                    slot,
+                    action,
+                    start_x,
+                    start_y,
+                } => {
+                    let disconnected = self.execute_edge_gesture(EdgeGestureCtx {
+                        key,
+                        session_id: actual_session_id,
+                        handle_opt: &handle_opt,
+                        slot,
+                        action,
+                        start_x,
+                        start_y,
+                        has_accessibility,
+                    })?;
+                    if disconnected {
+                        break;
+                    }
+                    continue;
+                }
+                super::gestures::GestureDecision::Passthrough => vec![event],
+                super::gestures::GestureDecision::Replay(evts) => evts,
+            };
+            for ev in events_to_inject {
+                self.dispatch_decoded_input_event(&dispatch_ctx, &ev)?;
+            }
+        }
+        if let Some(e) = last_err {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn check_data_input_gates(
+        &self,
+        key: &str,
+        bytes_len: usize,
+        gestures_cfg: &EdgeGesturesConfig,
+        has_accessibility: bool,
+    ) -> bool {
         let input_allowed = self.is_input_allowed();
         let ipad_annot_draw = self.is_ipad_annotation_drawing(key);
         if !input_allowed && !ipad_annot_draw && !gestures_cfg.has_any_active_action() {
@@ -1964,14 +996,11 @@ impl SessionRegistry {
                 crate::debug_trace::record(
                     "input",
                     "ignored_view_only",
-                    serde_json::json!({ "key": key, "len": bytes.len(), "dropped_count": n + 1 }),
+                    serde_json::json!({ "key": key, "len": bytes_len, "dropped_count": n + 1 }),
                 );
             }
-            return Ok(());
+            return false;
         }
-        let caps = self.backend.capabilities();
-        let has_accessibility =
-            !caps.accessibility_permission_required || caps.accessibility_granted;
         if input_allowed
             && !has_accessibility
             && !ipad_annot_draw
@@ -1990,320 +1019,270 @@ impl SessionRegistry {
                 crate::debug_trace::record(
                     "input",
                     "dropped_no_accessibility",
-                    serde_json::json!({ "key": key, "len": bytes.len(), "dropped_count": n + 1 }),
+                    serde_json::json!({ "key": key, "len": bytes_len, "dropped_count": n + 1 }),
                 );
             }
-            return Ok(());
+            return false;
         }
-        // Extract 1 or more `bplist` input payloads from USB PeerTalk / Wi-Fi Canal framing:
-        // handles raw `bplist`, single or coalesced `[u32_le len][bplist...]`, single or coalesced
-        // `[u32_be len][bplist...]`, and small (<=32B) protocol prefix headers before `bplist`.
-        let payloads = extract_bplist_payloads(bytes);
-        let mut last_err: Option<anyhow::Error> = None;
-        for payload in payloads {
-            let event = match decode_input_event(payload) {
-                Ok(Some(ev)) => ev,
-                Ok(None) => {
-                    self.input_counters
-                        .decode_errors
-                        .fetch_add(1, Ordering::Relaxed);
-                    static UNKNOWN_INPUT_LOGS: AtomicU32 = AtomicU32::new(0);
-                    if UNKNOWN_INPUT_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
-                        let head_hex: String = payload
-                            .iter()
-                            .take(16)
-                            .map(|b| format!("{b:02x}"))
-                            .collect();
-                        let desc = describe_archived_bplist(payload)
-                            .unwrap_or_else(|| "unparseable".to_string());
-                        warn!(
-                            "[{key}] Received unrecognized input object on Data channel (len={}, head={head_hex}, {desc})",
-                            payload.len()
-                        );
-                        crate::debug_trace::record(
-                            "input",
-                            "unrecognized_object",
-                            serde_json::json!({ "key": key, "len": payload.len(), "head_hex": head_hex, "desc": desc }),
-                        );
-                    }
-                    continue;
-                }
-                Err(e) => {
-                    self.input_counters
-                        .decode_errors
-                        .fetch_add(1, Ordering::Relaxed);
-                    static DECODE_ERR_LOGS: AtomicU32 = AtomicU32::new(0);
-                    if DECODE_ERR_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
-                        let head_hex: String = bytes
-                            .iter()
-                            .take(24)
-                            .map(|b| format!("{b:02x}"))
-                            .collect();
-                        let err_msg = format!("{e:#}");
-                        crate::log_events::emit(
-                            crate::log_events::LogEvent::RemoteInputDecodeFailed {
-                                session: crate::log_events::Sensitive(key),
-                                len: crate::log_events::Public(bytes.len()),
-                                head_hex: crate::log_events::Public(head_hex.as_str()),
-                                err: crate::log_events::Scrubbed(&err_msg),
-                            },
-                        );
-                        crate::debug_trace::record(
-                            "input",
-                            "decode_error",
-                            serde_json::json!({ "key": key, "len": bytes.len(), "head_hex": head_hex, "err": format!("{e:#}") }),
-                        );
-                    }
-                    last_err = Some(e);
-                    continue;
-                }
-            };
+        true
+    }
 
-            let decision = {
-                let mut map = self.sessions.lock().unwrap();
-                if self.host_lock_paused_ipad.load(Ordering::Acquire)
-                    || self.is_ipad_lock_disconnect_blocking()
-                {
-                    super::gestures::GestureDecision::Swallow
-                } else if let Some(sess) = map.get_mut(key).filter(|s| {
-                    expected_session_id.is_none_or(|eid| s.id == eid)
-                        && expected_data_gen.is_none_or(|dg| s.data_generation == dg)
-                }) {
-                    sess.edge_gesture
-                        .on_event(&event, stream_size, &gestures_cfg, Instant::now())
-                } else {
-                    super::gestures::GestureDecision::Swallow
-                }
-            };
-
-            let events_to_inject: Vec<crate::protocol::messages::InputEvent> = match decision {
-                super::gestures::GestureDecision::Swallow => continue,
-                super::gestures::GestureDecision::Trigger {
-                    slot,
-                    action,
-                    start_x,
-                    start_y,
-                } => {
-                    let disconnected = self.execute_edge_gesture(
-                        key,
-                        actual_session_id,
-                        &handle_opt,
-                        slot,
-                        action,
-                        start_x,
-                        start_y,
-                        has_accessibility,
-                    )?;
-                    if disconnected {
-                        break;
-                    }
-                    continue;
-                }
-                super::gestures::GestureDecision::Passthrough => vec![event],
-                super::gestures::GestureDecision::Replay(evts) => evts,
-            };
-
-            for ev in events_to_inject {
-                if self.is_ipad_annotation_drawing(key) {
-                    let (sw, sh) = (
-                        (stream_size.0.max(1)) as f64,
-                        (stream_size.1.max(1)) as f64,
+    fn decode_data_input_payload(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        payload: &[u8],
+    ) -> Result<Option<InputEvent>> {
+        match decode_input_event(payload) {
+            Ok(Some(ev)) => Ok(Some(ev)),
+            Ok(None) => {
+                self.input_counters
+                    .decode_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                static UNKNOWN_INPUT_LOGS: AtomicU32 = AtomicU32::new(0);
+                if UNKNOWN_INPUT_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+                    let head_hex: String = payload
+                        .iter()
+                        .take(16)
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    let desc = describe_archived_bplist(payload)
+                        .unwrap_or_else(|| "unparseable".to_string());
+                    warn!(
+                        "[{key}] Received unrecognized input object on Data channel (len={}, head={head_hex}, {desc})",
+                        payload.len()
                     );
-                    match &ev {
-                        crate::protocol::messages::InputEvent::MouseDown {
-                            x,
-                            y,
-                            right_click,
-                            ..
-                        } => {
-                            if !*right_click {
-                                self.ipad_annotation_start(key, (*x / sw) as f32, (*y / sh) as f32);
-                            }
-                            continue;
-                        }
-                        crate::protocol::messages::InputEvent::MouseDragged { x, y } => {
-                            self.ipad_annotation_append(key, (*x / sw) as f32, (*y / sh) as f32);
-                            continue;
-                        }
-                        crate::protocol::messages::InputEvent::MouseUp { .. } => {
-                            self.ipad_annotation_finish(key);
-                            continue;
-                        }
-                        _ => {}
-                    }
+                    crate::debug_trace::record(
+                        "input",
+                        "unrecognized_object",
+                        serde_json::json!({ "key": key, "len": payload.len(), "head_hex": head_hex, "desc": desc }),
+                    );
                 }
-                if !self.is_input_allowed() {
-                    self.input_counters
-                        .dropped_view_only
-                        .fetch_add(1, Ordering::Relaxed);
-                    continue;
+                Ok(None)
+            }
+            Err(e) => {
+                self.input_counters
+                    .decode_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                static DECODE_ERR_LOGS: AtomicU32 = AtomicU32::new(0);
+                if DECODE_ERR_LOGS.fetch_add(1, Ordering::Relaxed) < 8 {
+                    let head_hex: String = bytes
+                        .iter()
+                        .take(24)
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    let err_msg = format!("{e:#}");
+                    crate::log_events::emit(
+                        crate::log_events::LogEvent::RemoteInputDecodeFailed {
+                            session: crate::log_events::Sensitive(key),
+                            len: crate::log_events::Public(bytes.len()),
+                            head_hex: crate::log_events::Public(head_hex.as_str()),
+                            err: crate::log_events::Scrubbed(&err_msg),
+                        },
+                    );
+                    crate::debug_trace::record(
+                        "input",
+                        "decode_error",
+                        serde_json::json!({ "key": key, "len": bytes.len(), "head_hex": head_hex, "err": format!("{e:#}") }),
+                    );
                 }
-                if !has_accessibility {
-                    self.input_counters
-                        .dropped_no_permission
-                        .fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                let should_inject = {
-                    let mut map = self.sessions.lock().unwrap();
-                    if !self.is_input_allowed()
-                        || self.host_lock_paused_ipad.load(Ordering::Acquire)
-                        || self.is_ipad_lock_disconnect_blocking()
-                    {
-                        false
-                    } else if let Some(sess) = map.get_mut(key).filter(|s| {
-                        expected_session_id.is_none_or(|eid| s.id == eid)
-                            && expected_data_gen.is_none_or(|dg| s.data_generation == dg)
-                    }) {
-                        match &ev {
-                            crate::protocol::messages::InputEvent::MouseDown {
-                                x,
-                                y,
-                                right_click,
-                                ..
-                            } => {
-                                if *right_click {
-                                    sess.suppress_right_click_tail = true;
-                                    sess.mouse_left_down = None;
-                                } else {
-                                    sess.suppress_right_click_tail = false;
-                                    sess.mouse_left_down = Some((*x, *y));
-                                }
-                                true
-                            }
-                            crate::protocol::messages::InputEvent::MouseDragged { x, y } => {
-                                if sess.suppress_right_click_tail {
-                                    false
-                                } else {
-                                    if sess.mouse_left_down.is_some() {
-                                        sess.mouse_left_down = Some((*x, *y));
-                                    }
-                                    true
-                                }
-                            }
-                            crate::protocol::messages::InputEvent::MouseUp { .. } => {
-                                if sess.suppress_right_click_tail {
-                                    sess.suppress_right_click_tail = false;
-                                    false
-                                } else {
-                                    sess.mouse_left_down = None;
-                                    true
-                                }
-                            }
-                            _ => true,
-                        }
-                    } else {
-                        false
-                    }
-                };
-                if should_inject {
-                    if let Some(ref hdl) = handle_opt {
-                        if let Ok(g) = hdl.lock() {
-                            g.inject_input_with_sidecar_touch(&ev, self.is_sidecar_touch())?;
-                            self.input_counters.injected.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                }
+                Err(e)
             }
         }
-        if let Some(e) = last_err {
-            return Err(e);
+    }
+
+    fn evaluate_edge_gesture_decision(
+        &self,
+        ctx: &DataInputDispatchCtx<'_>,
+        event: &InputEvent,
+        gestures_cfg: &EdgeGesturesConfig,
+    ) -> super::gestures::GestureDecision {
+        let mut map = self.sessions.lock().unwrap();
+        if self.host_lock_paused_ipad.load(Ordering::Acquire)
+            || self.is_ipad_lock_disconnect_blocking()
+        {
+            return super::gestures::GestureDecision::Swallow;
+        }
+        if let Some(sess) = map.get_mut(ctx.key).filter(|s| {
+            ctx.expected_session_id.is_none_or(|eid| s.id == eid)
+                && ctx.expected_data_gen.is_none_or(|dg| s.data_generation == dg)
+        }) {
+            sess.edge_gesture
+                .on_event(event, ctx.stream_size, gestures_cfg, Instant::now())
+        } else {
+            super::gestures::GestureDecision::Swallow
+        }
+    }
+
+    fn try_intercept_ipad_annotation(
+        &self,
+        key: &str,
+        stream_size: (u32, u32),
+        ev: &InputEvent,
+    ) -> bool {
+        if !self.is_ipad_annotation_drawing(key) {
+            return false;
+        }
+        let (sw, sh) = ((stream_size.0.max(1)) as f64, (stream_size.1.max(1)) as f64);
+        match ev {
+            InputEvent::MouseDown {
+                x, y, right_click, ..
+            } => {
+                if !*right_click {
+                    self.ipad_annotation_start(key, (*x / sw) as f32, (*y / sh) as f32);
+                }
+                true
+            }
+            InputEvent::MouseDragged { x, y } => {
+                self.ipad_annotation_append(key, (*x / sw) as f32, (*y / sh) as f32);
+                true
+            }
+            InputEvent::MouseUp { .. } => {
+                self.ipad_annotation_finish(key);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn dispatch_decoded_input_event(
+        &self,
+        ctx: &DataInputDispatchCtx<'_>,
+        ev: &InputEvent,
+    ) -> Result<()> {
+        if self.try_intercept_ipad_annotation(ctx.key, ctx.stream_size, ev) {
+            return Ok(());
+        }
+        if !self.is_input_allowed() {
+            self.input_counters
+                .dropped_view_only
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        if !ctx.has_accessibility {
+            self.input_counters
+                .dropped_no_permission
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        if self.update_mouse_state_for_injection(ctx, ev) {
+            if let Some(ref hdl) = ctx.handle_opt {
+                if let Ok(g) = hdl.lock() {
+                    g.inject_input_with_sidecar_touch(ev, self.is_sidecar_touch())?;
+                    self.input_counters.injected.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn execute_edge_gesture(
+    fn update_mouse_state_for_injection(
         &self,
-        key: &str,
-        session_id: u64,
-        handle_opt: &Option<super::flow_control::SharedCaptureHandle>,
-        slot: crate::user_config::EdgeGestureSlot,
-        action: crate::user_config::GestureAction,
-        start_x: f64,
-        start_y: f64,
-        has_accessibility: bool,
-    ) -> Result<bool> {
-        use crate::user_config::{parse_hotkey_spec, GestureAction};
+        ctx: &DataInputDispatchCtx<'_>,
+        ev: &InputEvent,
+    ) -> bool {
+        let mut map = self.sessions.lock().unwrap();
+        if !self.is_input_allowed()
+            || self.host_lock_paused_ipad.load(Ordering::Acquire)
+            || self.is_ipad_lock_disconnect_blocking()
+        {
+            return false;
+        }
+        let Some(sess) = map.get_mut(ctx.key).filter(|s| {
+            ctx.expected_session_id.is_none_or(|eid| s.id == eid)
+                && ctx.expected_data_gen.is_none_or(|dg| s.data_generation == dg)
+        }) else {
+            return false;
+        };
+        apply_mouse_event_to_session(sess, ev)
+    }
 
-        if action.is_none() {
+    fn execute_edge_gesture(&self, ctx: EdgeGestureCtx<'_>) -> Result<bool> {
+        if ctx.action.is_none() {
             return Ok(false);
         }
-        if action.requires_host_input() {
-            if !self.is_input_allowed() {
-                self.input_counters
-                    .dropped_view_only
-                    .fetch_add(1, Ordering::Relaxed);
-                *self.last_gesture.lock().unwrap() = Some(super::gestures::LastGestureSnapshot::now(
-                    slot,
-                    &action,
-                    key,
-                    None,
-                    Some("已关闭远程触控".to_string()),
-                ));
-                return Ok(false);
-            }
-            if !has_accessibility {
-                self.input_counters
-                    .dropped_no_permission
-                    .fetch_add(1, Ordering::Relaxed);
-                *self.last_gesture.lock().unwrap() = Some(super::gestures::LastGestureSnapshot::now(
-                    slot,
-                    &action,
-                    key,
-                    None,
-                    Some("缺少系统辅助功能权限".to_string()),
-                ));
-                return Ok(false);
-            }
+        if !self.check_edge_gesture_permission(&ctx) {
+            return Ok(false);
         }
 
         self.input_counters
             .gestures_triggered
             .fetch_add(1, Ordering::Relaxed);
         info!(
-            "[{key}] Edge gesture triggered: {} -> {}",
-            slot.as_str(),
-            action.describe()
+            "[{}] Edge gesture triggered: {} -> {}",
+            ctx.key,
+            ctx.slot.as_str(),
+            ctx.action.describe()
         );
         crate::debug_trace::record(
             "gesture",
             "triggered",
             serde_json::json!({
-                "key": key,
-                "slot": slot.as_str(),
-                "action": action.describe(),
+                "key": ctx.key,
+                "slot": ctx.slot.as_str(),
+                "action": ctx.action.describe(),
             }),
         );
 
-        let mut detail: Option<String> = None;
-        let mut blocked_reason: Option<String> = None;
-        let mut disconnected = false;
-        match &action {
+        let outcome = match self.execute_session_control_gesture(&ctx) {
+            Some(outcome) => outcome,
+            None => self.execute_host_and_input_gesture(&ctx)?,
+        };
+
+        *self.last_gesture.lock().unwrap() = Some(super::gestures::LastGestureSnapshot::now(
+            ctx.slot,
+            &ctx.action,
+            ctx.key,
+            outcome.detail,
+            outcome.blocked_reason,
+        ));
+        Ok(outcome.disconnected)
+    }
+
+    fn check_edge_gesture_permission(&self, ctx: &EdgeGestureCtx<'_>) -> bool {
+        if !ctx.action.requires_host_input() {
+            return true;
+        }
+        if !self.is_input_allowed() {
+            self.input_counters
+                .dropped_view_only
+                .fetch_add(1, Ordering::Relaxed);
+            *self.last_gesture.lock().unwrap() = Some(super::gestures::LastGestureSnapshot::now(
+                ctx.slot,
+                &ctx.action,
+                ctx.key,
+                None,
+                Some("已关闭远程触控".to_string()),
+            ));
+            return false;
+        }
+        if !ctx.has_accessibility {
+            self.input_counters
+                .dropped_no_permission
+                .fetch_add(1, Ordering::Relaxed);
+            *self.last_gesture.lock().unwrap() = Some(super::gestures::LastGestureSnapshot::now(
+                ctx.slot,
+                &ctx.action,
+                ctx.key,
+                None,
+                Some("缺少系统辅助功能权限".to_string()),
+            ));
+            return false;
+        }
+        true
+    }
+
+    fn execute_session_control_gesture(&self, ctx: &EdgeGestureCtx<'_>) -> Option<GestureOutcome> {
+        let mut outcome = GestureOutcome::default();
+        match &ctx.action {
             GestureAction::None => {}
             GestureAction::TogglePause => {
-                let toggled = {
-                    let map = self.sessions.lock().unwrap();
-                    if let Some(sess) = map.get(key).filter(|s| s.id == session_id) {
-                        let next = !sess.stream_paused.load(Ordering::Acquire);
-                        sess.stream_paused.store(next, Ordering::Release);
-                        if !next {
-                            sess.flow.reset_in_flight();
-                        }
-                        Some(next)
-                    } else {
-                        None
-                    }
-                };
-                if let Some(paused) = toggled {
-                    info!("[{key}] Gesture TogglePause -> stream_paused={paused}");
-                    self.sync_capture_pause_states();
-                }
+                self.gesture_toggle_pause(ctx.key, ctx.session_id);
             }
             GestureAction::Disconnect => {
-                info!("[{key}] Gesture Disconnect -> closing iPad session");
-                self.close_session_if_id(key, session_id);
-                disconnected = true;
+                info!("[{}] Gesture Disconnect -> closing iPad session", ctx.key);
+                self.close_session_if_id(ctx.key, ctx.session_id);
+                outcome.disconnected = true;
             }
             GestureAction::ToggleInput => {
                 let next = !self.is_input_allowed();
@@ -2314,240 +1293,1969 @@ impl SessionRegistry {
                 self.set_low_power(next);
             }
             GestureAction::CyclePreset => {
-                let (active, custom_presets) = self.list_presets();
-                let mut merged: Vec<String> = crate::user_config::ConfigPreset::builtin_presets()
-                    .into_iter()
-                    .map(|p| p.name)
-                    .collect();
-                for p in custom_presets {
-                    if !merged.iter().any(|n| n == &p.name) {
-                        merged.push(p.name);
-                    }
-                }
-                if let Some(next_name) = if merged.is_empty() {
-                    None
-                } else {
-                    let next_idx = active
-                        .as_deref()
-                        .and_then(|cur| merged.iter().position(|n| n == cur))
-                        .map(|i| (i + 1) % merged.len())
-                        .unwrap_or(0);
-                    Some(merged[next_idx].clone())
-                } {
-                    if let Err(e) = self.apply_preset(&next_name) {
-                        warn!("[{key}] Gesture CyclePreset({next_name}) failed: {e:#}");
-                        blocked_reason = Some(format!("切换预设失败: {e}"));
-                    }
-                }
+                outcome.blocked_reason = self.gesture_cycle_preset(ctx.key);
             }
             GestureAction::ApplyPreset { preset } => {
                 if let Err(e) = self.apply_preset(preset) {
-                    warn!("[{key}] Gesture ApplyPreset({preset}) failed: {e:#}");
-                    blocked_reason = Some(format!("应用预设失败: {e}"));
+                    warn!("[{}] Gesture ApplyPreset({preset}) failed: {e:#}", ctx.key);
+                    outcome.blocked_reason = Some(format!("应用预设失败: {e}"));
                 }
             }
             GestureAction::RequestKeyframe => {
-                if let Some(ref hdl) = handle_opt {
+                if let Some(ref hdl) = ctx.handle_opt {
                     if let Ok(g) = hdl.lock() {
                         g.request_keyframe();
                     }
                 }
             }
             GestureAction::Screenshot => {
-                let dir_raw = self.screenshot_dir();
-                let base_dir = crate::user_config::resolve_screenshot_base_dir(&dir_raw);
-                let parts = super::gestures::local_date_time_now();
-                let dated_dir = super::gestures::dated_screenshot_dir(&base_dir, parts);
-                let stem = format!("idis-{}", super::gestures::format_screenshot_timestamp(parts));
-                let dest_path = super::gestures::next_unique_png_path(&dated_dir, &stem);
-                match super::gestures::ensure_dated_screenshot_dir(&dated_dir) {
-                    Ok(()) => {
-                        if std::fs::symlink_metadata(&dest_path).is_ok() {
-                            blocked_reason = Some("目标截屏路径已存在或为符号链接".to_string());
-                        } else if let Some(ref hdl) = handle_opt {
-                            match hdl.lock() {
-                                Ok(g) => match g.save_screenshot_png(&dest_path) {
-                                    Ok(()) => {
-                                        let saved = dest_path.to_string_lossy().into_owned();
-                                        info!("[{key}] Gesture Screenshot saved to {saved}");
-                                        detail = Some(saved);
-                                    }
-                                    Err(e) => {
-                                        warn!("[{key}] Gesture Screenshot failed: {e:#}");
-                                        blocked_reason = Some(format!("截屏保存失败: {e}"));
-                                    }
-                                },
-                                Err(_) => {
-                                    blocked_reason = Some("采集句柄不可用".to_string());
-                                }
-                            }
-                        } else {
-                            blocked_reason = Some("当前无活跃画面采集".to_string());
-                        }
-                    }
-                    Err(e) => {
-                        warn!(
-                            "[{key}] Gesture Screenshot failed to create directory {}: {e:#}",
-                            dated_dir.display()
-                        );
-                        blocked_reason = Some(format!("创建目录失败: {e}"));
-                    }
-                }
+                return Some(self.gesture_screenshot(ctx.key, ctx.handle_opt));
             }
             GestureAction::ToggleAutoScreenshot { use_ipad_screen } => {
-                let ipad_sid = {
-                    let map = self.sessions.lock().unwrap();
-                    map.get(key)
-                        .map(|s| {
-                            if let Some(ref ts) = s.target_screen {
-                                ts.clone()
-                            } else if let Some(ref fp) = s.fingerprint {
-                                format!("ipad:{}", fp.to_ascii_lowercase())
-                            } else {
-                                format!("ipad:{key}")
-                            }
-                        })
-                        .unwrap_or_else(|| "main".to_string())
-                };
-                match self.toggle_auto_screenshot(&ipad_sid, *use_ipad_screen) {
-                    Ok((_running, msg)) => {
-                        detail = Some(msg);
-                    }
-                    Err(e) => {
-                        warn!("[{key}] Gesture ToggleAutoScreenshot failed: {e:#}");
-                        blocked_reason = Some(format!("开启持续截屏失败: {e}"));
-                    }
+                return Some(self.gesture_toggle_auto_screenshot(ctx.key, *use_ipad_screen));
+            }
+            GestureAction::LockHost
+            | GestureAction::CloseWebSharing
+            | GestureAction::ToggleAnnotation
+            | GestureAction::ClearAnnotations
+            | GestureAction::Hotkey { .. }
+            | GestureAction::RightClick
+            | GestureAction::Scroll { .. } => return None,
+        }
+        Some(outcome)
+    }
+
+    fn execute_host_and_input_gesture(&self, ctx: &EdgeGestureCtx<'_>) -> Result<GestureOutcome> {
+        let mut outcome = GestureOutcome::default();
+        match &ctx.action {
+            GestureAction::LockHost => return Ok(self.gesture_lock_host(ctx.key)),
+            GestureAction::CloseWebSharing => return Ok(self.gesture_close_web_sharing(ctx.key)),
+            GestureAction::ToggleAnnotation => match self.toggle_ipad_annotation_draw(ctx.key) {
+                Ok(active) => {
+                    outcome.detail = Some(if active {
+                        "已开启 iPad 涂鸦模式".to_string()
+                    } else {
+                        "已退出 iPad 涂鸦模式".to_string()
+                    });
                 }
-            }
-            GestureAction::LockHost => {
-                self.release_all_stuck_mouse_buttons();
-                match self.backend.lock_host_screen() {
-                    Ok(()) => {
-                        info!("[{key}] Gesture LockHost -> locked host screen");
-                        self.refresh_host_lock_state_now(true);
-                        self.stop_auto_screenshot_if_stop_on_lock();
-                        detail = Some("已锁定主机屏幕".to_string());
-                    }
-                    Err(e) => {
-                        warn!("[{key}] Gesture LockHost failed: {e:#}");
-                        blocked_reason = Some(format!("锁屏失败: {e}"));
-                    }
+                Err(e) => {
+                    outcome.blocked_reason = Some(format!("{e:#}"));
                 }
-            }
-            GestureAction::CloseWebSharing => {
-                let prev_viewers = self.active_web_viewers();
-                let was_open = self.trigger_close_web_sharing();
-                self.kick_external_web_viewers();
-                info!(
-                    "[{key}] Gesture CloseWebSharing -> was_open={was_open}, disconnected_viewers={prev_viewers}"
-                );
-                detail = Some(if prev_viewers > 0 {
-                    format!("已关闭网页分享并断开 {prev_viewers} 个观看端")
-                } else if was_open {
-                    "已关闭网页分享入口".to_string()
-                } else {
-                    "网页分享当前未开启".to_string()
-                });
-            }
-            GestureAction::ToggleAnnotation => {
-                match self.toggle_ipad_annotation_draw(key) {
-                    Ok(active) => {
-                        detail = Some(if active {
-                            "已开启 iPad 涂鸦模式".to_string()
-                        } else {
-                            "已退出 iPad 涂鸦模式".to_string()
-                        });
-                    }
-                    Err(e) => {
-                        blocked_reason = Some(format!("{e:#}"));
-                    }
-                }
-            }
+            },
             GestureAction::ClearAnnotations => {
-                let sid = self.ipad_effective_annotation_screen(key);
+                let sid = self.ipad_effective_annotation_screen(ctx.key);
                 self.admin_clear_annotations(Some(&sid));
-                detail = Some(format!("已清空屏幕 {sid} 的涂鸦"));
+                outcome.detail = Some(format!("已清空屏幕 {sid} 的涂鸦"));
             }
             GestureAction::Hotkey {
                 keys,
                 move_cursor_to_ipad,
-            } => match parse_hotkey_spec(keys) {
-                Ok(parsed) => {
-                    let move_cursor = move_cursor_to_ipad
-                        .unwrap_or_else(|| self.gestures_config().move_cursor_on_hotkey);
-                    if let Some(ref hdl) = handle_opt {
-                        if let Ok(g) = hdl.lock() {
-                            let fallback_restore = if move_cursor {
-                                match g.move_cursor_to_display_with_sidecar_touch(
-                                    self.is_sidecar_touch(),
-                                ) {
-                                    Ok(need_restore) => need_restore,
-                                    Err(e) => {
-                                        warn!(
-                                            "[{key}] Gesture Hotkey({keys}) move_cursor_to_display failed: {e:#}"
-                                        );
-                                        false
-                                    }
-                                }
-                            } else {
-                                false
-                            };
-                            let inject_res = g.inject_input(&parsed.to_input_event());
-                            if fallback_restore {
-                                self.backend.restore_sidecar_cursor();
-                            } else if move_cursor && self.is_sidecar_touch() {
-                                self.backend.finish_sidecar_hotkey();
-                            }
-                            inject_res?;
-                            self.input_counters.injected.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                }
-                Err(e) => {
-                    warn!("[{key}] Gesture Hotkey({keys}) invalid: {e:#}");
-                    blocked_reason = Some(format!("快捷键无效: {e}"));
-                }
-            },
+            } => {
+                return self.gesture_hotkey(ctx.key, ctx.handle_opt, keys, *move_cursor_to_ipad);
+            }
             GestureAction::RightClick => {
-                if let Some(ref hdl) = handle_opt {
-                    if let Ok(g) = hdl.lock() {
-                        g.inject_input_with_sidecar_touch(
-                            &crate::protocol::messages::InputEvent::MouseDown {
-                                x: start_x,
-                                y: start_y,
-                                right_click: true,
-                                tap_count: 1,
-                            },
-                            self.is_sidecar_touch(),
-                        )?;
-                        self.input_counters.injected.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
+                self.gesture_inject_handle_input(
+                    ctx.handle_opt,
+                    &InputEvent::MouseDown {
+                        x: ctx.start_x,
+                        y: ctx.start_y,
+                        right_click: true,
+                        tap_count: 1,
+                    },
+                )?;
             }
             GestureAction::Scroll { delta } => {
-                if let Some(ref hdl) = handle_opt {
-                    if let Ok(g) = hdl.lock() {
-                        g.inject_input_with_sidecar_touch(
-                            &crate::protocol::messages::InputEvent::Scroll {
-                                dx: 0.0,
-                                dy: *delta as f64,
+                self.gesture_inject_handle_input(
+                    ctx.handle_opt,
+                    &InputEvent::Scroll {
+                        dx: 0.0,
+                        dy: *delta as f64,
+                    },
+                )?;
+            }
+            GestureAction::None
+            | GestureAction::TogglePause
+            | GestureAction::Disconnect
+            | GestureAction::ToggleInput
+            | GestureAction::ToggleLowPower
+            | GestureAction::CyclePreset
+            | GestureAction::ApplyPreset { .. }
+            | GestureAction::RequestKeyframe
+            | GestureAction::Screenshot
+            | GestureAction::ToggleAutoScreenshot { .. } => {}
+        }
+        Ok(outcome)
+    }
+
+    fn gesture_toggle_pause(&self, key: &str, session_id: u64) {
+        let toggled = {
+            let map = self.sessions.lock().unwrap();
+            if let Some(sess) = map.get(key).filter(|s| s.id == session_id) {
+                let next = !sess.stream_paused.load(Ordering::Acquire);
+                sess.stream_paused.store(next, Ordering::Release);
+                if !next {
+                    sess.flow.reset_in_flight();
+                }
+                Some(next)
+            } else {
+                None
+            }
+        };
+        if let Some(paused) = toggled {
+            info!("[{key}] Gesture TogglePause -> stream_paused={paused}");
+            self.sync_capture_pause_states();
+        }
+    }
+
+    fn gesture_cycle_preset(&self, key: &str) -> Option<String> {
+        let (active, custom_presets) = self.list_presets();
+        let mut merged: Vec<String> = crate::user_config::ConfigPreset::builtin_presets()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        for p in custom_presets {
+            if !merged.iter().any(|n| n == &p.name) {
+                merged.push(p.name);
+            }
+        }
+        if merged.is_empty() {
+            return None;
+        }
+        let next_idx = active
+            .as_deref()
+            .and_then(|cur| merged.iter().position(|n| n == cur))
+            .map(|i| (i + 1) % merged.len())
+            .unwrap_or(0);
+        let next_name = &merged[next_idx];
+        if let Err(e) = self.apply_preset(next_name) {
+            warn!("[{key}] Gesture CyclePreset({next_name}) failed: {e:#}");
+            return Some(format!("切换预设失败: {e}"));
+        }
+        None
+    }
+
+    fn gesture_screenshot(
+        &self,
+        key: &str,
+        handle_opt: &Option<SharedCaptureHandle>,
+    ) -> GestureOutcome {
+        let dir_raw = self.screenshot_dir();
+        let base_dir = crate::user_config::resolve_screenshot_base_dir(&dir_raw);
+        let parts = super::gestures::local_date_time_now();
+        let dated_dir = super::gestures::dated_screenshot_dir(&base_dir, parts);
+        let stem = format!(
+            "idis-{}",
+            super::gestures::format_screenshot_timestamp(parts)
+        );
+        let dest_path = super::gestures::next_unique_png_path(&dated_dir, &stem);
+        let mut outcome = GestureOutcome::default();
+        if let Err(e) = super::gestures::ensure_dated_screenshot_dir(&dated_dir) {
+            warn!(
+                "[{key}] Gesture Screenshot failed to create directory {}: {e:#}",
+                dated_dir.display()
+            );
+            outcome.blocked_reason = Some(format!("创建目录失败: {e}"));
+            return outcome;
+        }
+        if std::fs::symlink_metadata(&dest_path).is_ok() {
+            outcome.blocked_reason = Some("目标截屏路径已存在或为符号链接".to_string());
+            return outcome;
+        }
+        let Some(ref hdl) = handle_opt else {
+            outcome.blocked_reason = Some("当前无活跃画面采集".to_string());
+            return outcome;
+        };
+        let Ok(g) = hdl.lock() else {
+            outcome.blocked_reason = Some("采集句柄不可用".to_string());
+            return outcome;
+        };
+        match g.save_screenshot_png(&dest_path) {
+            Ok(()) => {
+                let saved = dest_path.to_string_lossy().into_owned();
+                info!("[{key}] Gesture Screenshot saved to {saved}");
+                outcome.detail = Some(saved);
+            }
+            Err(e) => {
+                warn!("[{key}] Gesture Screenshot failed: {e:#}");
+                outcome.blocked_reason = Some(format!("截屏保存失败: {e}"));
+            }
+        }
+        outcome
+    }
+
+    fn gesture_toggle_auto_screenshot(&self, key: &str, use_ipad_screen: bool) -> GestureOutcome {
+        let ipad_sid = {
+            let map = self.sessions.lock().unwrap();
+            map.get(key)
+                .map(|s| {
+                    if let Some(ref ts) = s.target_screen {
+                        ts.clone()
+                    } else if let Some(ref fp) = s.fingerprint {
+                        format!("ipad:{}", fp.to_ascii_lowercase())
+                    } else {
+                        format!("ipad:{key}")
+                    }
+                })
+                .unwrap_or_else(|| "main".to_string())
+        };
+        let mut outcome = GestureOutcome::default();
+        match self.toggle_auto_screenshot(&ipad_sid, use_ipad_screen) {
+            Ok((_running, msg)) => outcome.detail = Some(msg),
+            Err(e) => {
+                warn!("[{key}] Gesture ToggleAutoScreenshot failed: {e:#}");
+                outcome.blocked_reason = Some(format!("开启持续截屏失败: {e}"));
+            }
+        }
+        outcome
+    }
+
+    fn gesture_lock_host(&self, key: &str) -> GestureOutcome {
+        let mut outcome = GestureOutcome::default();
+        self.release_all_stuck_mouse_buttons();
+        match self.backend.lock_host_screen() {
+            Ok(()) => {
+                info!("[{key}] Gesture LockHost -> locked host screen");
+                self.refresh_host_lock_state_now(true);
+                self.stop_auto_screenshot_if_stop_on_lock();
+                outcome.detail = Some("已锁定主机屏幕".to_string());
+            }
+            Err(e) => {
+                warn!("[{key}] Gesture LockHost failed: {e:#}");
+                outcome.blocked_reason = Some(format!("锁屏失败: {e}"));
+            }
+        }
+        outcome
+    }
+
+    fn gesture_close_web_sharing(&self, key: &str) -> GestureOutcome {
+        let prev_viewers = self.active_web_viewers();
+        let was_open = self.trigger_close_web_sharing();
+        self.kick_external_web_viewers();
+        info!(
+            "[{key}] Gesture CloseWebSharing -> was_open={was_open}, disconnected_viewers={prev_viewers}"
+        );
+        let detail = if prev_viewers > 0 {
+            format!("已关闭网页分享并断开 {prev_viewers} 个观看端")
+        } else if was_open {
+            "已关闭网页分享入口".to_string()
+        } else {
+            "网页分享当前未开启".to_string()
+        };
+        GestureOutcome {
+            detail: Some(detail),
+            blocked_reason: None,
+            disconnected: false,
+        }
+    }
+
+    fn gesture_hotkey(
+        &self,
+        key: &str,
+        handle_opt: &Option<SharedCaptureHandle>,
+        keys: &str,
+        move_cursor_to_ipad: Option<bool>,
+    ) -> Result<GestureOutcome> {
+        let mut outcome = GestureOutcome::default();
+        let parsed = match crate::user_config::parse_hotkey_spec(keys) {
+            Ok(p) => p,
+            Err(e) => {
+                warn!("[{key}] Gesture Hotkey({keys}) invalid: {e:#}");
+                outcome.blocked_reason = Some(format!("快捷键无效: {e}"));
+                return Ok(outcome);
+            }
+        };
+        let move_cursor =
+            move_cursor_to_ipad.unwrap_or_else(|| self.gestures_config().move_cursor_on_hotkey);
+        if let Some(ref hdl) = handle_opt {
+            if let Ok(g) = hdl.lock() {
+                let fallback_restore = if move_cursor {
+                    match g.move_cursor_to_display_with_sidecar_touch(self.is_sidecar_touch()) {
+                        Ok(need_restore) => need_restore,
+                        Err(e) => {
+                            warn!(
+                                "[{key}] Gesture Hotkey({keys}) move_cursor_to_display failed: {e:#}"
+                            );
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                let inject_res = g.inject_input(&parsed.to_input_event());
+                if fallback_restore {
+                    self.backend.restore_sidecar_cursor();
+                } else if move_cursor && self.is_sidecar_touch() {
+                    self.backend.finish_sidecar_hotkey();
+                }
+                inject_res?;
+                self.input_counters.injected.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(outcome)
+    }
+
+    fn gesture_inject_handle_input(
+        &self,
+        handle_opt: &Option<SharedCaptureHandle>,
+        event: &InputEvent,
+    ) -> Result<()> {
+        if let Some(ref hdl) = handle_opt {
+            if let Ok(g) = hdl.lock() {
+                g.inject_input_with_sidecar_touch(event, self.is_sidecar_touch())?;
+                self.input_counters.injected.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+}
+
+struct DataInputDispatchCtx<'a> {
+    key: &'a str,
+    expected_session_id: Option<u64>,
+    expected_data_gen: Option<u64>,
+    stream_size: (u32, u32),
+    has_accessibility: bool,
+    handle_opt: &'a Option<SharedCaptureHandle>,
+}
+
+struct EdgeGestureCtx<'a> {
+    key: &'a str,
+    session_id: u64,
+    handle_opt: &'a Option<SharedCaptureHandle>,
+    slot: EdgeGestureSlot,
+    action: GestureAction,
+    start_x: f64,
+    start_y: f64,
+    has_accessibility: bool,
+}
+
+#[derive(Default)]
+struct GestureOutcome {
+    detail: Option<String>,
+    blocked_reason: Option<String>,
+    disconnected: bool,
+}
+
+fn normalize_ipad_target_screen(raw_screen: Option<&str>) -> Option<String> {
+    raw_screen
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+        .map(|s| {
+            if s.eq_ignore_ascii_case("extend") {
+                "extend".to_string()
+            } else if let Some(canon) = super::web_screen::normalize_target_screen_id(Some(s)) {
+                canon
+            } else {
+                s.to_string()
+            }
+        })
+}
+
+fn session_matches_ipad_target(
+    key: &str,
+    sess: &ClientSession,
+    target_clean: &str,
+    require_non_empty: bool,
+) -> bool {
+    let fp_match = sess.fingerprint.as_deref().is_some_and(|fp| {
+        (!require_non_empty || !fp.is_empty()) && fp.eq_ignore_ascii_case(target_clean)
+    });
+    let name_match = sess.handshake.as_ref().is_some_and(|h| {
+        let name = h.name.trim();
+        (!require_non_empty || !name.is_empty()) && name.eq_ignore_ascii_case(target_clean)
+    });
+    fp_match || name_match || key.eq_ignore_ascii_case(target_clean)
+}
+
+fn apply_mouse_event_to_session(sess: &mut ClientSession, ev: &InputEvent) -> bool {
+    match ev {
+        InputEvent::MouseDown {
+            x, y, right_click, ..
+        } => {
+            if *right_click {
+                sess.suppress_right_click_tail = true;
+                sess.mouse_left_down = None;
+            } else {
+                sess.suppress_right_click_tail = false;
+                sess.mouse_left_down = Some((*x, *y));
+            }
+            true
+        }
+        InputEvent::MouseDragged { x, y } => {
+            if sess.suppress_right_click_tail {
+                false
+            } else {
+                if sess.mouse_left_down.is_some() {
+                    sess.mouse_left_down = Some((*x, *y));
+                }
+                true
+            }
+        }
+        InputEvent::MouseUp { .. } => {
+            if sess.suppress_right_click_tail {
+                sess.suppress_right_click_tail = false;
+                false
+            } else {
+                sess.mouse_left_down = None;
+                true
+            }
+        }
+        _ => true,
+    }
+}
+
+struct PreparedAttachment {
+    session_id: u64,
+    transport_data_gen: u64,
+    hs: ClientHandshake,
+    fingerprint: Option<String>,
+    target_screen: Option<String>,
+    tel_writer: SharedFrameWriter,
+    flow: Arc<FlowControl>,
+    is_usb: bool,
+    udp_cursor_enabled: Arc<AtomicBool>,
+    stream_paused: Arc<AtomicBool>,
+    prev_capture: Option<ActiveCapture>,
+    prev_dw: Option<SharedFrameWriter>,
+    prev_stuck_mouse: Option<(f64, f64)>,
+}
+
+struct StartedCapture {
+    cap_id: u64,
+    shared_handle: SharedCaptureHandle,
+    owns_virtual_display: bool,
+    stop_flag: Arc<AtomicBool>,
+    actual_size: Arc<Mutex<(u32, u32)>>,
+    frame_seq: Arc<AtomicU64>,
+    abr_status: Arc<Mutex<AbrStatusSnapshot>>,
+    telemetry: Arc<StreamTelemetry>,
+    frame_waker: FrameWaker,
+    initial_show_cursor: bool,
+    supports_live_abr: bool,
+}
+
+struct InstallCaptureParams {
+    session_id: u64,
+    capture_gen: u64,
+    close_prev_writer: bool,
+    data_writer: SharedFrameWriter,
+    initial_show_cursor: bool,
+    frame_waker: FrameWaker,
+    active: ActiveCapture,
+}
+
+struct IpadCursorConfig {
+    key: String,
+    is_usb: bool,
+    supports_tel_cursor: bool,
+    udp_sock: Option<(UdpSocket, SocketAddr)>,
+    stop: Arc<AtomicBool>,
+    hdl: SharedCaptureHandle,
+    tw: SharedFrameWriter,
+    udp_flag: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    host_lock_paused: Arc<AtomicBool>,
+    client_cursor: Arc<AtomicBool>,
+    cursor_wake: Arc<(Mutex<()>, Condvar)>,
+    polling: Arc<Mutex<PollingConfigSection>>,
+    low_power: Arc<AtomicBool>,
+    low_power_policy: Arc<Mutex<LowPowerConfig>>,
+    size: Arc<Mutex<(u32, u32)>>,
+    flow: Arc<FlowControl>,
+}
+
+struct IpadCursorState {
+    prev: Option<CursorState>,
+    prev_png_hash: u64,
+    prev_stream_size: (u32, u32),
+    last_png_poll: Instant,
+    udp_err_streak: u32,
+    last_motion: Instant,
+    was_enabled: bool,
+}
+
+struct IpadCursorLoop {
+    cfg: IpadCursorConfig,
+    st: IpadCursorState,
+}
+
+impl IpadCursorLoop {
+    fn new(cfg: IpadCursorConfig) -> Self {
+        let now = Instant::now();
+        let was_enabled = cfg.client_cursor.load(Ordering::Acquire);
+        Self {
+            cfg,
+            st: IpadCursorState {
+                prev: None,
+                prev_png_hash: 0,
+                prev_stream_size: (0, 0),
+                last_png_poll: now - Duration::from_secs(1),
+                udp_err_streak: 0,
+                last_motion: now,
+                was_enabled,
+            },
+        }
+    }
+
+    fn run(mut self) {
+        if self.st.was_enabled {
+            if let Some((_, addr)) = &self.cfg.udp_sock {
+                info!(
+                    "[{}] Enabled 120Hz ultra-low-latency UDP cursor channel -> {addr}",
+                    self.cfg.key
+                );
+            }
+        } else if self.cfg.supports_tel_cursor {
+            if let Ok(bytes) = build_cursor_visible_packet(false).encode() {
+                let _ = self.cfg.tw.send_frame(&bytes);
+            }
+        }
+        while !self.cfg.stop.load(Ordering::SeqCst) {
+            if !self.cfg.client_cursor.load(Ordering::Acquire) {
+                self.handle_disabled_wait();
+                continue;
+            }
+            if !self.st.was_enabled {
+                self.st.was_enabled = true;
+                self.st.prev = None;
+                self.st.prev_png_hash = 0;
+                if let Some((_, addr)) = &self.cfg.udp_sock {
+                    info!(
+                        "[{}] Enabled 120Hz ultra-low-latency UDP cursor channel -> {addr}",
+                        self.cfg.key
+                    );
+                }
+            }
+            if self.cfg.paused.load(Ordering::Acquire)
+                || self.cfg.host_lock_paused.load(Ordering::Acquire)
+            {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            // Non-blocking lock for position (~10us) so `SCStream updateConfiguration:`
+            // during ABR/focus shifts never blocks cursor_thread or piles up contention.
+            let cur = match self.cfg.hdl.try_lock() {
+                Ok(g) => g.query_cursor(),
+                Err(_) => {
+                    thread::sleep(Duration::from_millis(4));
+                    continue;
+                }
+            };
+            if let Some(c) = cur {
+                if !self.process_cursor_sample(c) {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(self.compute_poll_sleep_ms()));
+        }
+    }
+
+    fn handle_disabled_wait(&mut self) {
+        if self.st.was_enabled {
+            self.st.was_enabled = false;
+            self.st.prev = None;
+            self.st.prev_png_hash = 0;
+            if let Some((ref sock, target)) = self.cfg.udp_sock {
+                if self.cfg.udp_flag.load(Ordering::Acquire) {
+                    let hide_pkt = build_udp_cursor_position_packet(0, 0, false);
+                    let _ = sock.send_to(&hide_pkt, target);
+                }
+            }
+            if self.cfg.supports_tel_cursor {
+                if let Ok(bytes) = build_cursor_visible_packet(false).encode() {
+                    let _ = self.cfg.tw.send_frame(&bytes);
+                }
+            }
+        }
+        let (ref lk, ref cv) = *self.cfg.cursor_wake;
+        if let Ok(g) = lk.lock() {
+            if !self.cfg.stop.load(Ordering::SeqCst)
+                && !self.cfg.client_cursor.load(Ordering::Acquire)
+            {
+                let _ = cv.wait_timeout(g, Duration::from_secs(10));
+            }
+        }
+    }
+
+    fn process_cursor_sample(&mut self, mut c: CursorState) -> bool {
+        let Ok(png_updated) = self.maybe_send_cursor_png(&mut c) else {
+            return false;
+        };
+        let vis_changed = self.st.prev.map(|p| p.visible != c.visible).unwrap_or(true);
+        let pos_changed =
+            png_updated || self.st.prev.map(|p| p.x != c.x || p.y != c.y).unwrap_or(true);
+        let mut pos_suppressed = false;
+        if vis_changed || (c.visible && pos_changed) {
+            self.st.last_motion = Instant::now();
+            let use_udp =
+                self.cfg.udp_sock.is_some() && self.cfg.udp_flag.load(Ordering::Acquire);
+            if use_udp {
+                if !self.send_cursor_udp(c, vis_changed) {
+                    return false;
+                }
+            } else if self.cfg.supports_tel_cursor {
+                match self.send_cursor_telemetry(c, vis_changed, pos_changed) {
+                    Ok(suppressed) => pos_suppressed = suppressed,
+                    Err(()) => return false,
+                }
+            }
+        }
+        if pos_suppressed {
+            let (last_x, last_y) = self
+                .st
+                .prev
+                .map(|p| (p.x, p.y))
+                .unwrap_or((u32::MAX, u32::MAX));
+            self.st.prev = Some(CursorState {
+                x: last_x,
+                y: last_y,
+                visible: c.visible,
+            });
+        } else {
+            self.st.prev = Some(c);
+        }
+        true
+    }
+
+    fn maybe_send_cursor_png(&mut self, c: &mut CursorState) -> std::result::Result<bool, ()> {
+        let cur_stream_size = self.cfg.size.lock().map(|g| *g).unwrap_or((0, 0));
+        let size_changed = cur_stream_size != self.st.prev_stream_size;
+        // Poll cursor PNG only when Telemetry cursor is supported, on first
+        // visibility, stream resolution/ABR change, or every ~125ms wall-clock
+        // (independent of active cursor_poll_ms so 50ms Wi-Fi fallback stays snappy).
+        if !self.cfg.supports_tel_cursor
+            || !c.visible
+            || (self.st.prev_png_hash != 0
+                && !size_changed
+                && self.st.last_png_poll.elapsed() < Duration::from_millis(125))
+        {
+            return Ok(false);
+        }
+        let Ok(g) = self.cfg.hdl.try_lock() else {
+            return Ok(false);
+        };
+        self.st.prev_stream_size = cur_stream_size;
+        self.st.last_png_poll = Instant::now();
+        let png = g.cursor_image_png_if_changed(&mut self.st.prev_png_hash);
+        drop(g);
+        let Some(img) = png else {
+            if self.st.prev_png_hash == 0 {
+                debug!(
+                    "[{}] cursor_image_png_if_changed() returned None while cursor visible",
+                    self.cfg.key
+                );
+            }
+            return Ok(false);
+        };
+        let img_len = img.len();
+        if let Ok(bytes) = build_cursor_image_packet(img).encode() {
+            if self.cfg.tw.send_frame(&bytes).is_err() {
+                return Err(());
+            }
+        }
+        debug!(
+            "[{}] Sent ChangeCursorImage ({img_len}B PNG, stream={}x{})",
+            self.cfg.key, cur_stream_size.0, cur_stream_size.1
+        );
+        // Re-query cursor position once so the hotspot offset matches the newly pushed PNG.
+        if let Some(fresh) = self.cfg.hdl.try_lock().ok().and_then(|g2| g2.query_cursor()) {
+            *c = fresh;
+        }
+        Ok(true)
+    }
+
+    fn send_cursor_udp(&mut self, c: CursorState, vis_changed: bool) -> bool {
+        if let Some((ref sock, target)) = self.cfg.udp_sock {
+            let pkt = build_udp_cursor_position_packet(c.x, c.y, c.visible);
+            match sock.send_to(&pkt, target) {
+                Ok(_) => self.st.udp_err_streak = 0,
+                Err(e) => {
+                    self.st.udp_err_streak += 1;
+                    let fatal = matches!(
+                        e.kind(),
+                        io::ErrorKind::PermissionDenied
+                            | io::ErrorKind::InvalidInput
+                            | io::ErrorKind::AddrNotAvailable
+                    );
+                    if fatal || self.st.udp_err_streak >= 5 {
+                        let reason = format!("to {target}: {e}");
+                        crate::log_events::emit(
+                            crate::log_events::LogEvent::UdpCursorFallbackTelemetry {
+                                session: crate::log_events::Sensitive(self.cfg.key.as_str()),
+                                reason: crate::log_events::Scrubbed(reason.as_str()),
+                                is_client_request: crate::log_events::Public(false),
                             },
-                            self.is_sidecar_touch(),
-                        )?;
-                        self.input_counters.injected.fetch_add(1, Ordering::Relaxed);
+                        );
+                        self.cfg.udp_flag.store(false, Ordering::Release);
                     }
                 }
             }
         }
+        if vis_changed && self.cfg.supports_tel_cursor {
+            if let Ok(bytes) = build_cursor_visible_packet(c.visible).encode() {
+                if self.cfg.tw.send_frame(&bytes).is_err() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
 
-        *self.last_gesture.lock().unwrap() = Some(super::gestures::LastGestureSnapshot::now(
-            slot,
-            &action,
-            key,
-            detail,
-            blocked_reason,
-        ));
-        Ok(disconnected)
+    fn send_cursor_telemetry(
+        &self,
+        c: CursorState,
+        vis_changed: bool,
+        pos_changed: bool,
+    ) -> std::result::Result<bool, ()> {
+        if vis_changed {
+            if let Ok(bytes) = build_cursor_visible_packet(c.visible).encode() {
+                if self.cfg.tw.send_frame(&bytes).is_err() {
+                    return Err(());
+                }
+            }
+            debug!(
+                "[{}] Sent ChangeCursorVisible({}) via telemetry (pos={},{})",
+                self.cfg.key, c.visible, c.x, c.y
+            );
+        }
+        // Telemetry TCP shares the exact runloop and socket that carries
+        // video `PictureRendered` ACKs on legacy iOS clients (`udp_port=0`).
+        // Defer intermediate position bplists while the video ACK window is
+        // saturated so cursor traffic never starves video ACKs, preserving
+        // `prev`'s last sent (x,y) so the final resting position flushes
+        // immediately once ACKs drain.
+        let flow_lim = self.cfg.flow.max_in_flight();
+        let video_ack_saturated =
+            !self.cfg.is_usb && flow_lim > 0 && self.cfg.flow.in_flight() >= flow_lim;
+        if c.visible && pos_changed {
+            if video_ack_saturated {
+                return Ok(true);
+            }
+            if let Ok(bytes) = build_cursor_position_packet(c.x, c.y).encode() {
+                if self.cfg.tw.send_frame(&bytes).is_err() {
+                    return Err(());
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn compute_poll_sleep_ms(&self) -> u64 {
+        let base_ms = self
+            .cfg
+            .polling
+            .lock()
+            .map(|p| p.cursor_poll_ms)
+            .unwrap_or(8);
+        let using_udp = self.cfg.udp_sock.is_some() && self.cfg.udp_flag.load(Ordering::Acquire);
+        // Wi-Fi Telemetry TCP fallback (`udp_port=0`) serializes ~600B bplists on the
+        // same runloop as video ACKs — cap fallback polling to <=20Hz (50ms); keep USB
+        // responsive (>=60Hz / 16ms) and native 9-byte UDP at full `base_ms` (125Hz).
+        let active_ms = if using_udp {
+            base_ms
+        } else if self.cfg.is_usb {
+            base_ms.max(16)
+        } else {
+            base_ms.max(50)
+        };
+        let idle_elapsed = self.st.last_motion.elapsed();
+        let lp_backoff = self.cfg.low_power.load(Ordering::Acquire)
+            && self
+                .cfg
+                .low_power_policy
+                .lock()
+                .map(|p| p.idle_cursor_backoff)
+                .unwrap_or(true);
+        if lp_backoff && idle_elapsed > Duration::from_secs(2) {
+            // Under low-power mode, back off stationary cursor polling to 5Hz (200ms)
+            // and snap right back to active cadence on the first pixel of movement.
+            active_ms.max(200)
+        } else if idle_elapsed > Duration::from_millis(500) {
+            active_ms.max(50)
+        } else {
+            active_ms
+        }
+    }
+}
+
+struct IpadStreamConfig {
+    key: String,
+    session_id: u64,
+    capture_gen: u64,
+    proto_ver: u32,
+    is_usb: bool,
+    all_intra: bool,
+    supports_live_abr: bool,
+    my_ipad_screen_id: String,
+    fingerprint: Option<String>,
+    hs: ClientHandshake,
+    stop: Arc<AtomicBool>,
+    dw: SharedFrameWriter,
+    flow: Arc<FlowControl>,
+    hdl: SharedCaptureHandle,
+    frame_rx: FrameReceiver,
+    paused: Arc<AtomicBool>,
+    host_lock_paused_ipad: Arc<AtomicBool>,
+    host_lock_paused_web: Arc<AtomicBool>,
+    web_lock_disconnecting: Arc<AtomicBool>,
+    web_subs: Arc<Mutex<Vec<WebSubscriberEntry>>>,
+    last_ipad_web_frame: CachedWebFrameSlot,
+    custom_web_last_frames: CustomWebLastFramesMap,
+    web_screen_mode: Arc<AtomicU8>,
+    web_follow_sid: Arc<AtomicU64>,
+    web_source_epoch: Arc<AtomicU64>,
+    sessions: Arc<Mutex<HashMap<String, ClientSession>>>,
+    actual_size: Arc<Mutex<(u32, u32)>>,
+    frame_seq: Arc<AtomicU64>,
+    auto_shot: Arc<super::auto_screenshot::AutoScreenshotManager>,
+    telemetry: Arc<StreamTelemetry>,
+    last_capture_err: Arc<Mutex<Option<CaptureErrorNotice>>>,
+    abr_status: Arc<Mutex<AbrStatusSnapshot>>,
+    video: Arc<Mutex<VideoSettings>>,
+    video_gen: Arc<AtomicU64>,
+    trust_store: Arc<TrustStore>,
+    low_power: Arc<AtomicBool>,
+    auto_mif: Arc<AtomicBool>,
+}
+
+struct IpadStreamState {
+    sent_frames: u64,
+    last_sent_frame_at: Option<Instant>,
+    last_logged_size: (u32, u32),
+    pending_cap: usize,
+    max_pending_age: Duration,
+    pending_queue: VecDeque<(Instant, Arc<EncodedFrame>)>,
+    last_sent_idr: Option<Arc<EncodedFrame>>,
+    slot_awaiting_idr: bool,
+    ipad_awaiting_idr: bool,
+    last_kf_req: Instant,
+    was_paused: bool,
+    stats_started: Instant,
+    stats_frames: u64,
+    stats_bytes: u64,
+    stats_max_bytes: usize,
+    stats_non_idr_drops: u64,
+    abr: AbrController,
+    inflight_ctrl: InFlightController,
+    last_video_gen: u64,
+    abr_win_start: Instant,
+    abr_win_sent: u64,
+    abr_win_bytes: u64,
+    abr_win_flow_blocked: u64,
+    abr_win_send_ms_sum: u64,
+    abr_win_max_send_ms: u64,
+    abr_prev_drops_total: u64,
+    pending_abr_apply: Option<(u8, u8, AbrTargets)>,
+    last_focus_check: Instant,
+    last_cursor_on_ipad: Instant,
+    desired_unfocused_halved: bool,
+    applied_unfocused_halved: bool,
+    last_applied_stream: Option<(u32, u32, u32)>,
+    web_follow_needs_idr: bool,
+    last_web_source_epoch: u64,
+}
+
+struct IpadStreamLoop {
+    cfg: IpadStreamConfig,
+    st: IpadStreamState,
+}
+
+impl IpadStreamLoop {
+    const UNFOCUSED_GRACE: Duration = Duration::from_millis(2000);
+
+    fn new(cfg: IpadStreamConfig) -> Self {
+        let now = Instant::now();
+        // Bounded consecutive-frame pacing queue for iPad:
+        // - All-intra mode keeps cap=1 (latest independent IDR only, zero lag).
+        // - IPPP mode starts at 4 consecutive P-frames / 180ms and elastically expands up to
+        //   8 frames / 300ms under fluctuating Wi-Fi RTT (`inflight_ctrl.suggested_pending_budget`)
+        //   to absorb brief jitter spikes without breaking the P-frame chain into IDR snowballs.
+        let pending_cap = if cfg.all_intra { 1 } else { 4 };
+        let last_video_gen = cfg.video_gen.load(Ordering::Acquire);
+        let abr_prev_drops_total = cfg.flow.dropped_frames();
+        let last_web_source_epoch = cfg.web_source_epoch.load(Ordering::Acquire);
+        let inflight_ctrl = InFlightController::new(cfg.is_usb, now);
+        Self {
+            cfg,
+            st: IpadStreamState {
+                sent_frames: 0,
+                last_sent_frame_at: None,
+                last_logged_size: (0, 0),
+                pending_cap,
+                max_pending_age: Duration::from_millis(180),
+                pending_queue: VecDeque::with_capacity(8),
+                last_sent_idr: None,
+                // Separate upstream slot DPB gate (affects both iPad & shared Web) from iPad-local
+                // DPB gate (StopStream / iPad lock-pause / iPad pending_queue overflow) so iPad congestion
+                // or pause NEVER starves shared-mode Web viewers!
+                slot_awaiting_idr: true,
+                ipad_awaiting_idr: true,
+                last_kf_req: now - Duration::from_secs(1),
+                was_paused: false,
+                stats_started: now,
+                stats_frames: 0,
+                stats_bytes: 0,
+                stats_max_bytes: 0,
+                stats_non_idr_drops: 0,
+                abr: AbrController::new(now),
+                inflight_ctrl,
+                last_video_gen,
+                abr_win_start: now,
+                abr_win_sent: 0,
+                abr_win_bytes: 0,
+                abr_win_flow_blocked: 0,
+                abr_win_send_ms_sum: 0,
+                abr_win_max_send_ms: 0,
+                abr_prev_drops_total,
+                pending_abr_apply: None,
+                last_focus_check: now - Duration::from_secs(1),
+                last_cursor_on_ipad: now,
+                desired_unfocused_halved: false,
+                applied_unfocused_halved: false,
+                last_applied_stream: None,
+                web_follow_needs_idr: true,
+                last_web_source_epoch,
+            },
+        }
+    }
+
+    fn run(mut self) {
+        while !self.cfg.stop.load(Ordering::SeqCst) {
+            let is_paused = self.is_ipad_paused();
+            let wait = if !is_paused && !self.st.pending_queue.is_empty() {
+                Duration::from_millis(2)
+            } else {
+                Duration::from_millis(120)
+            };
+            let Some(mut skip_send_phase) = self.poll_frame_step(wait, is_paused) else {
+                break;
+            };
+            let is_paused = self.reconcile_pause_state(&mut skip_send_phase);
+            if !skip_send_phase {
+                self.enforce_pending_age_cap();
+                if !self.drain_pending_frames() {
+                    break;
+                }
+            }
+            self.check_video_gen_bump();
+            if !is_paused {
+                self.maybe_tick_focus_fps();
+            }
+            self.maybe_tick_abr_window();
+            self.maybe_record_debug_stats(is_paused);
+        }
+        self.cfg.flow.clear_waker_if_gen(self.cfg.capture_gen);
+        debug!(
+            "[{}] video streaming loop stopped (sent={}, backpressure_drops={})",
+            self.cfg.key,
+            self.st.sent_frames,
+            self.cfg.flow.dropped_frames()
+        );
+    }
+
+    fn is_ipad_paused(&self) -> bool {
+        self.cfg.paused.load(Ordering::Acquire)
+            || self.cfg.host_lock_paused_ipad.load(Ordering::Acquire)
+    }
+
+    fn request_keyframe_throttled(&mut self, min_interval: Duration) {
+        if self.st.last_kf_req.elapsed() >= min_interval {
+            self.st.last_kf_req = Instant::now();
+            if let Ok(hdl) = self.cfg.hdl.try_lock() {
+                hdl.request_keyframe();
+            }
+        }
+    }
+
+    fn ipad_kf_interval(&self) -> Duration {
+        let lim = self.cfg.flow.max_in_flight();
+        if lim == 0 || self.cfg.flow.in_flight() < lim {
+            Duration::from_millis(120)
+        } else {
+            Duration::from_millis(250)
+        }
+    }
+
+    fn poll_frame_step(&mut self, wait: Duration, is_paused: bool) -> Option<bool> {
+        match self.cfg.frame_rx.recv_timeout_shared(wait) {
+            Ok((_seq, frame, slot_overwritten)) => {
+                Some(self.handle_received_frame(frame, slot_overwritten, is_paused))
+            }
+            Err(RecvFrameError::Timeout) => {
+                self.handle_recv_timeout(is_paused);
+                Some(false)
+            }
+            Err(RecvFrameError::Disconnected) => {
+                self.handle_recv_disconnected();
+                None
+            }
+        }
+    }
+
+    fn handle_received_frame(
+        &mut self,
+        frame: Arc<EncodedFrame>,
+        slot_overwritten: u64,
+        is_paused: bool,
+    ) -> bool {
+        if slot_overwritten > 0 {
+            self.handle_slot_overwritten(&frame, slot_overwritten, is_paused);
+        }
+        // Load `web_source_epoch` BEFORE lock flags (preserving Release-Acquire order with
+        // `lock_policy.rs`, which sets lock flags before bumping `web_source_epoch`; Iter-8 P1-B1).
+        let cur_web_epoch = self.cfg.web_source_epoch.load(Ordering::Acquire);
+        let ipad_locked_pause = self.cfg.host_lock_paused_ipad.load(Ordering::Acquire);
+        let web_locked_pause = self.cfg.host_lock_paused_web.load(Ordering::Acquire);
+        let web_locked_disc = self.cfg.web_lock_disconnecting.load(Ordering::Acquire);
+        if ipad_locked_pause && (web_locked_pause || web_locked_disc) {
+            self.st.was_paused = true;
+            self.st.pending_queue.clear();
+            self.st.last_sent_idr = None;
+            self.st.slot_awaiting_idr = true;
+            self.st.ipad_awaiting_idr = true;
+            return true;
+        }
+        if !self.validate_frame_dpb(&frame) {
+            return false;
+        }
+        self.cfg.frame_seq.fetch_add(1, Ordering::Release);
+        if frame.is_keyframe {
+            self.cfg.auto_shot.notify_frame_refresh();
+        }
+        self.record_resolution_if_changed(&frame);
+        self.fan_out_follow_ipad_web(&frame, cur_web_epoch, web_locked_pause, web_locked_disc);
+        self.fan_out_pinned_ipad_web(&frame);
+        self.enqueue_frame_for_ipad(frame, ipad_locked_pause)
+    }
+
+    fn handle_slot_overwritten(
+        &mut self,
+        frame: &EncodedFrame,
+        slot_overwritten: u64,
+        is_paused: bool,
+    ) {
+        if !is_paused {
+            self.cfg.flow.record_drops(slot_overwritten);
+        }
+        if self.cfg.all_intra {
+            return;
+        }
+        if !self.st.pending_queue.is_empty() {
+            if !is_paused {
+                self.cfg.flow.record_drops(self.st.pending_queue.len() as u64);
+            }
+            self.st.pending_queue.clear();
+        }
+        let got_fresh_idr =
+            frame.is_keyframe && crate::protocol::annexb::is_self_contained_idr(&frame.annex_b);
+        if !got_fresh_idr {
+            self.st.slot_awaiting_idr = true;
+            self.st.ipad_awaiting_idr = true;
+            self.request_keyframe_throttled(Duration::from_millis(250));
+        }
+    }
+
+    fn validate_frame_dpb(&mut self, frame: &EncodedFrame) -> bool {
+        if self.cfg.all_intra {
+            if !frame.is_keyframe
+                || !crate::protocol::annexb::is_self_contained_idr(&frame.annex_b)
+            {
+                self.st.stats_non_idr_drops += 1;
+                debug!(
+                    "[{}] Dropping non-IDR / incomplete H.264 frame ({}B) in --all-intra mode",
+                    self.cfg.key,
+                    frame.annex_b.len()
+                );
+                return false;
+            }
+            return true;
+        }
+        if frame.is_keyframe {
+            if !crate::protocol::annexb::is_self_contained_idr(&frame.annex_b) {
+                self.st.stats_non_idr_drops += 1;
+                self.st.slot_awaiting_idr = true;
+                self.st.ipad_awaiting_idr = true;
+                return false;
+            }
+            self.st.slot_awaiting_idr = false;
+            self.st.ipad_awaiting_idr = false;
+            return true;
+        }
+        if self.st.slot_awaiting_idr {
+            self.st.stats_non_idr_drops += 1;
+            self.request_keyframe_throttled(Duration::from_millis(250));
+            return false;
+        }
+        true
+    }
+
+    fn record_resolution_if_changed(&mut self, frame: &EncodedFrame) {
+        if (frame.width, frame.height) == self.st.last_logged_size {
+            return;
+        }
+        self.st.last_logged_size = (frame.width, frame.height);
+        if let Ok(mut g) = self.cfg.actual_size.lock() {
+            *g = self.st.last_logged_size;
+        }
+        info!(
+            "[{}] Active video stream pixel resolution: {}x{}",
+            self.cfg.key, frame.width, frame.height
+        );
+        crate::debug_trace::record(
+            "stream",
+            "resolution_changed",
+            serde_json::json!({
+                "key": self.cfg.key,
+                "pixel_width": frame.width,
+                "pixel_height": frame.height,
+                "frame_bytes": frame.annex_b.len(),
+                "sps_hex": extract_sps_hex(&frame.annex_b),
+            }),
+        );
+    }
+
+    fn is_web_follow_active_owner(&self, owner: u64) -> bool {
+        owner == self.cfg.session_id
+            && !self.cfg.stop.load(Ordering::Acquire)
+            && !self.cfg.host_lock_paused_web.load(Ordering::Acquire)
+            && !self.cfg.web_lock_disconnecting.load(Ordering::Acquire)
+            && WebScreenMode::from_u8(self.cfg.web_screen_mode.load(Ordering::Acquire))
+                == WebScreenMode::FollowIpad
+            && self.cfg.web_follow_sid.load(Ordering::Acquire) == self.cfg.session_id
+    }
+
+    fn fan_out_follow_ipad_web(
+        &mut self,
+        frame: &Arc<EncodedFrame>,
+        cur_web_epoch: u64,
+        web_locked_pause: bool,
+        web_locked_disc: bool,
+    ) {
+        // Fan out to shared-mode Web viewers BEFORE iPad-local pause/congestion gates!
+        // Only ONE primary iPad session fans out in FollowIpad mode so multiple
+        // concurrent iPads never interleave incompatible IPPP GOPs into one MSE decoder.
+        if cur_web_epoch != self.st.last_web_source_epoch {
+            self.st.last_web_source_epoch = cur_web_epoch;
+            self.st.web_follow_needs_idr = true;
+        }
+        let web_blocked_now = web_locked_pause
+            || web_locked_disc
+            || self.cfg.host_lock_paused_web.load(Ordering::Acquire)
+            || self.cfg.web_lock_disconnecting.load(Ordering::Acquire);
+        if web_blocked_now
+            || self.cfg.stop.load(Ordering::Acquire)
+            || WebScreenMode::from_u8(self.cfg.web_screen_mode.load(Ordering::Acquire))
+                != WebScreenMode::FollowIpad
+        {
+            // Leaving FollowIpad mode (Main/Independent) or host-locked Web pause:
+            // require a fresh IDR before resuming FollowIpad Web fan-out (P1-B1).
+            self.st.web_follow_needs_idr = true;
+            return;
+        }
+        let (owner, broadcast_epoch) = self.resolve_follow_ipad_owner(cur_web_epoch);
+        if self.is_web_follow_active_owner(owner) {
+            self.deliver_follow_ipad_frame(frame, broadcast_epoch);
+        } else {
+            // Not currently the FollowIpad owner; require a fresh IDR before
+            // fanning out if we later take over ownership.
+            self.st.web_follow_needs_idr = true;
+        }
+    }
+
+    fn resolve_follow_ipad_owner(&mut self, cur_web_epoch: u64) -> (u64, u64) {
+        let mut owner = self.cfg.web_follow_sid.load(Ordering::Acquire);
+        let mut broadcast_epoch = cur_web_epoch;
+        if owner == self.cfg.session_id {
+            return (owner, broadcast_epoch);
+        }
+        let (owner_alive, self_alive) = self
+            .cfg
+            .sessions
+            .try_lock()
+            .map(|m| {
+                let oa = owner != 0 && m.values().any(|s| s.id == owner && s.capture.is_some());
+                let sa = m
+                    .values()
+                    .any(|s| s.id == self.cfg.session_id && s.capture.is_some());
+                (oa, sa)
+            })
+            .unwrap_or((true, false));
+        if !owner_alive
+            && self_alive
+            && !self.cfg.stop.load(Ordering::Acquire)
+            && self
+                .cfg
+                .web_follow_sid
+                .compare_exchange(
+                    owner,
+                    self.cfg.session_id,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        {
+            // Re-verify mode & stop AFTER CAS so a concurrent mode leave
+            // or teardown never leaves `web_follow_ipad_session_id` stuck (Iter-8 P2-B3).
+            if self.cfg.stop.load(Ordering::Acquire)
+                || WebScreenMode::from_u8(self.cfg.web_screen_mode.load(Ordering::Acquire))
+                    != WebScreenMode::FollowIpad
+            {
+                let _ = self.cfg.web_follow_sid.compare_exchange(
+                    self.cfg.session_id,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                owner = 0;
+            } else {
+                owner = self.cfg.session_id;
+                broadcast_epoch = self.cfg.web_source_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                self.st.last_web_source_epoch = broadcast_epoch;
+                // Freshly claimed FollowIpad ownership (failover from dead iPad):
+                // clear stale cached IDR and gate Web fan-out until THIS iPad emits a live IDR!
+                self.st.web_follow_needs_idr = true;
+                if let Ok(mut lf) = self.cfg.last_ipad_web_frame.lock() {
+                    *lf = None;
+                }
+                if let Ok(hdl) = self.cfg.hdl.try_lock() {
+                    hdl.request_keyframe();
+                }
+            }
+        }
+        (owner, broadcast_epoch)
+    }
+
+    fn deliver_follow_ipad_frame(&mut self, frame: &Arc<EncodedFrame>, broadcast_epoch: u64) {
+        if frame.is_keyframe {
+            self.st.web_follow_needs_idr = false;
+            if let Ok(mut lf) = self.cfg.last_ipad_web_frame.lock() {
+                *lf = Some((broadcast_epoch, frame.clone()));
+            }
+            send_frame_to_web_subscribers_tagged(
+                &self.cfg.web_subs,
+                broadcast_epoch,
+                frame.clone(),
+            );
+        } else if !self.st.web_follow_needs_idr {
+            send_frame_to_web_subscribers_tagged(
+                &self.cfg.web_subs,
+                broadcast_epoch,
+                frame.clone(),
+            );
+        } else {
+            self.request_keyframe_throttled(Duration::from_millis(250));
+        }
+    }
+
+    fn fan_out_pinned_ipad_web(&self, frame: &Arc<EncodedFrame>) {
+        // Fan out directly to any Web viewer explicitly pinned to THIS iPad screen.
+        if self.cfg.stop.load(Ordering::Acquire)
+            || self.cfg.host_lock_paused_web.load(Ordering::Acquire)
+            || self.cfg.web_lock_disconnecting.load(Ordering::Acquire)
+        {
+            return;
+        }
+        if frame.is_keyframe {
+            if let Ok(mut cf) = self.cfg.custom_web_last_frames.lock() {
+                let cur_fps = self.cfg.video.lock().map(|v| v.fps.max(1)).unwrap_or(30);
+                let ep = self.cfg.web_source_epoch.load(Ordering::Acquire);
+                cf.insert(self.cfg.my_ipad_screen_id.clone(), (ep, cur_fps, frame.clone()));
+            }
+        }
+        send_frame_to_web_subscribers_for_target(
+            &self.cfg.web_subs,
+            &self.cfg.my_ipad_screen_id,
+            frame.clone(),
+        );
+    }
+
+    fn enqueue_frame_for_ipad(&mut self, frame: Arc<EncodedFrame>, ipad_locked_pause: bool) -> bool {
+        if ipad_locked_pause || self.cfg.paused.load(Ordering::Acquire) {
+            self.st.was_paused = true;
+            self.st.pending_queue.clear();
+            if ipad_locked_pause {
+                self.st.last_sent_idr = None;
+            }
+            self.st.ipad_awaiting_idr = true;
+            return true;
+        }
+        if !self.cfg.all_intra && !frame.is_keyframe && self.st.ipad_awaiting_idr {
+            self.st.stats_non_idr_drops += 1;
+            self.request_keyframe_throttled(self.ipad_kf_interval());
+            return false;
+        }
+        if frame.is_keyframe {
+            // Fresh self-contained IDR resets the iPad queue cleanly to latest state.
+            if !self.st.pending_queue.is_empty() {
+                self.cfg
+                    .flow
+                    .record_drops(self.st.pending_queue.len() as u64);
+                self.st.pending_queue.clear();
+            }
+            self.st.pending_queue.push_back((Instant::now(), frame));
+            return false;
+        }
+        if self.st.pending_queue.len() < self.st.pending_cap {
+            // Keep consecutive P-frame chain intact while waiting briefly for iPad ACK.
+            self.st.pending_queue.push_back((Instant::now(), frame));
+            return false;
+        }
+        // Sustained iPad stall (>4 consecutive frames): count ALL dropped
+        // frames accurately (queued + incoming) and resync on IDR.
+        let dropped_now = (self.st.pending_queue.len() as u64) + 1;
+        self.cfg.flow.record_drops(dropped_now);
+        self.st.stats_non_idr_drops += dropped_now;
+        self.st.pending_queue.clear();
+        if !self.cfg.all_intra {
+            self.st.ipad_awaiting_idr = true;
+            self.request_keyframe_throttled(self.ipad_kf_interval());
+        }
+        false
+    }
+
+    fn handle_recv_timeout(&mut self, is_paused: bool) {
+        let cur_web_epoch = self.cfg.web_source_epoch.load(Ordering::Acquire);
+        let follow_owner = self.cfg.web_follow_sid.load(Ordering::Acquire);
+        let in_follow_mode =
+            WebScreenMode::from_u8(self.cfg.web_screen_mode.load(Ordering::Acquire))
+                == WebScreenMode::FollowIpad;
+        let web_locked = self.cfg.host_lock_paused_web.load(Ordering::Acquire)
+            || self.cfg.web_lock_disconnecting.load(Ordering::Acquire);
+        if cur_web_epoch != self.st.last_web_source_epoch
+            || !in_follow_mode
+            || web_locked
+            || (follow_owner != 0 && follow_owner != self.cfg.session_id)
+        {
+            self.st.last_web_source_epoch = cur_web_epoch;
+            self.st.web_follow_needs_idr = true;
+        }
+        let owner_or_unclaimed = follow_owner == self.cfg.session_id || follow_owner == 0;
+        let web_wants_idr =
+            self.st.slot_awaiting_idr || (self.st.web_follow_needs_idr && owner_or_unclaimed);
+        let shared_web_needs_kf = web_wants_idr
+            && in_follow_mode
+            && !web_locked
+            && self.has_visible_web_subscriber();
+        let ipad_needs_kf =
+            !is_paused && (self.st.ipad_awaiting_idr || self.st.slot_awaiting_idr);
+        if !self.cfg.all_intra && (ipad_needs_kf || shared_web_needs_kf) {
+            self.request_keyframe_throttled(Duration::from_millis(500));
+        }
+    }
+
+    fn has_visible_web_subscriber(&self) -> bool {
+        self.cfg
+            .web_subs
+            .lock()
+            .ok()
+            .is_some_and(|s| s.iter().any(|e| e.visible.load(Ordering::Acquire)))
+    }
+
+    fn handle_recv_disconnected(&self) {
+        // Capture backend terminated unexpectedly — record runtime stderr & close data writer so session tears down.
+        if self.cfg.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let err_detail = self
+            .cfg
+            .hdl
+            .try_lock()
+            .ok()
+            .and_then(|h| h.last_runtime_error())
+            .unwrap_or_else(|| "采集/编码进程意外退出，视频流已中断".to_string());
+        crate::log_events::emit(crate::log_events::LogEvent::CaptureFrameChannelClosed {
+            session: crate::log_events::Sensitive(self.cfg.key.as_str()),
+            detail: crate::log_events::Scrubbed(err_detail.as_str()),
+        });
+        SessionRegistry::record_capture_error_raw(
+            &self.cfg.last_capture_err,
+            "ipad",
+            err_detail,
+            false,
+        );
+        self.cfg.dw.close();
+    }
+
+    fn reconcile_pause_state(&mut self, skip_send_phase: &mut bool) -> bool {
+        // Re-read pause state AFTER recv_timeout so a `StartStream` or host unlock wakeup
+        // resumes immediately without waiting an extra 120ms cycle.
+        let is_paused = self.is_ipad_paused();
+        if is_paused {
+            self.st.was_paused = true;
+            self.st.pending_queue.clear();
+            if self.cfg.host_lock_paused_ipad.load(Ordering::Acquire) {
+                // Clear cached pre-lock IDR even on the quiet/Timeout path (when hardware
+                // SCStream pause prevents any frames from arriving) so unlock never flashes
+                // a stale pre-lock frame before a live post-unlock IDR arrives.
+                self.st.last_sent_idr = None;
+            }
+            self.st.ipad_awaiting_idr = true;
+            *skip_send_phase = true;
+        } else if self.st.was_paused {
+            // On StartStream resume, if a fresh live IDR did not already arrive in this tick,
+            // seed pending_queue from THIS session's own last sent IDR for instant static display
+            // while keeping `ipad_awaiting_idr = true` until a live IDR arrives!
+            self.st.was_paused = false;
+            let already_got_live_idr = self
+                .st
+                .pending_queue
+                .back()
+                .is_some_and(|(_, f)| f.is_keyframe);
+            if !already_got_live_idr {
+                self.st.ipad_awaiting_idr = true;
+                if self.st.pending_queue.is_empty() {
+                    if let Some(idr) = self.st.last_sent_idr.clone() {
+                        self.st.pending_queue.push_back((Instant::now(), idr));
+                    }
+                }
+                if let Ok(hdl) = self.cfg.hdl.try_lock() {
+                    hdl.request_keyframe();
+                }
+            }
+        }
+        is_paused
+    }
+
+    fn enforce_pending_age_cap(&mut self) {
+        // Enforce wall-clock age cap on queued IPPP frames (protects low-FPS 10-15fps modes
+        // from delivering 267-400ms stale frames).
+        if self.cfg.all_intra {
+            return;
+        }
+        let is_stale = self
+            .st
+            .pending_queue
+            .front()
+            .is_some_and(|(enqueued_at, first_f)| {
+                !first_f.is_keyframe && enqueued_at.elapsed() > self.st.max_pending_age
+            });
+        if is_stale {
+            let stale_n = self.st.pending_queue.len() as u64;
+            self.cfg.flow.record_drops(stale_n);
+            self.st.stats_non_idr_drops += stale_n;
+            self.st.pending_queue.clear();
+            self.st.ipad_awaiting_idr = true;
+            self.request_keyframe_throttled(Duration::from_millis(120));
+        }
+    }
+
+    fn drain_pending_frames(&mut self) -> bool {
+        // Drain at most 2 queued frames per loop iteration so `frame_rx` is polled promptly
+        // and shared-mode Web viewers never suffer `slot_overwritten > 0` during catch-up bursts.
+        let mut drained_this_tick: usize = 0;
+        let mut prev_drained_bytes: usize = 0;
+        while drained_this_tick < 2 {
+            let Some((_, frame)) = self.st.pending_queue.front().cloned() else {
+                break;
+            };
+            if !self.cfg.flow.try_acquire_send_no_drop_count() {
+                // Hold consecutive P-frames so once an ACK wakes us, the intact chain drains smoothly!
+                self.st.abr_win_flow_blocked = self.st.abr_win_flow_blocked.saturating_add(1);
+                break;
+            }
+            // Gentle Wi-Fi burst pacing: avoid slamming two large frames back-to-back into
+            // a shallow AP TX queue right after a jitter recovery wakeup.
+            if !self.cfg.is_usb && drained_this_tick > 0 && prev_drained_bytes >= 32 * 1024 {
+                thread::sleep(Duration::from_millis(2));
+            }
+            self.st.pending_queue.pop_front();
+            drained_this_tick += 1;
+            prev_drained_bytes = frame.annex_b.len();
+            if !self.send_single_video_frame(frame) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn send_single_video_frame(&mut self, frame: Arc<EncodedFrame>) -> bool {
+        let frame_len = frame.annex_b.len();
+        let (hdr, hdr_len) = build_video_header(
+            frame.width,
+            frame.height,
+            frame.bytes_per_row,
+            COMPRESSION_H264,
+            self.cfg.proto_ver,
+        );
+        let send_t0 = Instant::now();
+        if let Err(e) = self
+            .cfg
+            .dw
+            .send_frame_parts(&[&hdr[..hdr_len], &frame.annex_b])
+        {
+            let err_msg = format!("{e:#}");
+            if self.cfg.is_usb {
+                crate::metrics::inc_usb_disconnect("write_error");
+                crate::log_events::emit(crate::log_events::LogEvent::UsbVideoSendFailed {
+                    session: crate::log_events::Sensitive(&self.cfg.key),
+                    sent_frames: crate::log_events::Public(self.st.sent_frames),
+                    err: crate::log_events::Scrubbed(&err_msg),
+                });
+            } else {
+                crate::log_events::emit(crate::log_events::LogEvent::WifiVideoSendFailed {
+                    session: crate::log_events::Sensitive(&self.cfg.key),
+                    sent_frames: crate::log_events::Public(self.st.sent_frames),
+                    err: crate::log_events::Scrubbed(&err_msg),
+                });
+            }
+            self.cfg.dw.close();
+            return false;
+        }
+        let send_elapsed = send_t0.elapsed();
+        let send_ms = send_elapsed.as_millis() as u64;
+        let now_sent = Instant::now();
+        if let Some(prev) = self.st.last_sent_frame_at {
+            crate::metrics::observe_frame_interval(
+                "ipad",
+                now_sent.saturating_duration_since(prev),
+            );
+        }
+        self.st.last_sent_frame_at = Some(now_sent);
+        crate::metrics::inc_frames_sent("ipad");
+        crate::metrics::observe_frame_bytes(frame.is_keyframe, frame_len);
+        crate::metrics::observe_frame_write_duration("ipad", send_elapsed);
+        self.st.abr_win_sent += 1;
+        self.st.abr_win_bytes += frame_len as u64;
+        self.st.abr_win_send_ms_sum += send_ms;
+        self.st.abr_win_max_send_ms = self.st.abr_win_max_send_ms.max(send_ms);
+
+        if frame.is_keyframe {
+            self.st.last_sent_idr = Some(frame);
+        }
+        self.st.sent_frames += 1;
+        self.cfg
+            .telemetry
+            .frames_sent
+            .store(self.st.sent_frames, Ordering::Relaxed);
+        self.st.stats_frames += 1;
+        self.st.stats_bytes += frame_len as u64;
+        self.st.stats_max_bytes = self.st.stats_max_bytes.max(frame_len);
+        if self.st.sent_frames == 1 || self.st.sent_frames.is_multiple_of(300) {
+            debug!(
+                "[{}] streamed frame #{} ({}x{}, {}B H.264, in_flight={}, backpressure_drops={})",
+                self.cfg.key,
+                self.st.sent_frames,
+                self.st.last_logged_size.0,
+                self.st.last_logged_size.1,
+                frame_len,
+                self.cfg.flow.in_flight(),
+                self.cfg.flow.dropped_frames()
+            );
+        }
+        true
+    }
+
+    fn check_video_gen_bump(&mut self) {
+        // Check for runtime video setting / ResolutionChange / OrientationChange generation bumps
+        // BEFORE the 200ms focus-FPS check so a stale ABR tier can never overwrite a fresh
+        // `reconfigure()` (P1-B3).
+        let cur_video_gen = self.cfg.video_gen.load(Ordering::Acquire);
+        if cur_video_gen != self.st.last_video_gen {
+            self.st.last_video_gen = cur_video_gen;
+            self.st.abr.reset(Instant::now());
+            self.st.pending_abr_apply = None;
+            self.st.last_applied_stream = None;
+            self.st.applied_unfocused_halved = false;
+            self.st.last_sent_idr = None;
+        }
+    }
+
+    fn resolve_effective_video_and_edge(&self) -> (VideoSettings, u32) {
+        let dev_prefs = self
+            .cfg
+            .fingerprint
+            .as_deref()
+            .and_then(|fp| self.cfg.trust_store.get_device(fp))
+            .map(|d| d.prefs);
+        let cur_vs = SessionRegistry::overlay_device_prefs(
+            self.cfg.video.lock().unwrap().clone(),
+            dev_prefs.as_ref(),
+            self.cfg.low_power.load(Ordering::Acquire),
+        );
+        let live_hs = self
+            .cfg
+            .sessions
+            .try_lock()
+            .ok()
+            .and_then(|m| m.get(&self.cfg.key).and_then(|s| s.handshake.clone()))
+            .unwrap_or_else(|| self.cfg.hs.clone());
+        let base_edge = SessionRegistry::effective_ipad_max_pixel_edge(&live_hs, &cur_vs);
+        (cur_vs, base_edge)
+    }
+
+    fn maybe_tick_focus_fps(&mut self) {
+        // Fast cursor-focus check (~200ms): halve iPad FPS after 1.5s unfocused and restore
+        // full FPS instantaneously (<200ms) the moment the cursor enters the iPad display.
+        // Only runs on backends that support live stream FPS/quality updates (`live_abr_quality`)
+        // so Linux/Windows FFmpeg backends never waste cursor polling or misreport halved FPS.
+        if !self.cfg.supports_live_abr
+            || self.st.last_focus_check.elapsed() < Duration::from_millis(200)
+        {
+            return;
+        }
+        self.st.last_focus_check = Instant::now();
+        let want_half_unfocused = self
+            .cfg
+            .video
+            .lock()
+            .map(|v| v.half_fps_when_unfocused)
+            .unwrap_or(false);
+        if !want_half_unfocused {
+            self.st.desired_unfocused_halved = false;
+            self.st.last_cursor_on_ipad = Instant::now();
+        } else if let Ok(hdl) = self.cfg.hdl.try_lock() {
+            if let Some(cur) = hdl.query_cursor() {
+                if cur.visible {
+                    self.st.last_cursor_on_ipad = Instant::now();
+                    self.st.desired_unfocused_halved = false;
+                } else if !self.st.desired_unfocused_halved
+                    && self.st.last_cursor_on_ipad.elapsed() >= Self::UNFOCUSED_GRACE
+                {
+                    self.st.desired_unfocused_halved = true;
+                }
+            }
+        }
+        if self.st.desired_unfocused_halved != self.st.applied_unfocused_halved
+            && !self.cfg.stop.load(Ordering::SeqCst)
+        {
+            self.apply_focus_fps_change();
+        }
+    }
+
+    fn apply_focus_fps_change(&mut self) {
+        let (cur_vs, base_edge) = self.resolve_effective_video_and_edge();
+        let targets = AbrTargets::compute(
+            self.st.abr.tier(),
+            cur_vs.fps.max(5),
+            cur_vs.bitrate_mbps.max(2),
+            base_edge,
+        );
+        let eff_fps = if self.st.desired_unfocused_halved {
+            (targets.fps / 2).max(5)
+        } else {
+            targets.fps
+        };
+        let Ok(mut hdl) = self.cfg.hdl.try_lock() else {
+            return;
+        };
+        if self.st.last_applied_stream == Some((eff_fps, targets.bitrate_mbps, targets.max_pixel_edge))
+        {
+            self.st.applied_unfocused_halved = self.st.desired_unfocused_halved;
+            return;
+        }
+        debug!(
+            "[{}] Cursor focus {}: streaming FPS -> {eff_fps}fps (base={}fps)",
+            self.cfg.key,
+            if self.st.desired_unfocused_halved {
+                "left iPad"
+            } else {
+                "entered iPad"
+            },
+            targets.fps
+        );
+        if let Err(e) =
+            hdl.update_stream_quality(eff_fps, targets.bitrate_mbps, targets.max_pixel_edge)
+        {
+            warn!(
+                "[{}] Focus FPS update failed (will retry): {e:#}",
+                self.cfg.key
+            );
+        } else {
+            self.st.last_applied_stream =
+                Some((eff_fps, targets.bitrate_mbps, targets.max_pixel_edge));
+            self.st.applied_unfocused_halved = self.st.desired_unfocused_halved;
+            if let Ok(mut st) = self.cfg.abr_status.lock() {
+                st.target_fps = eff_fps;
+                st.unfocused_fps_halved = eff_fps < targets.fps;
+            }
+        }
+    }
+
+    fn maybe_tick_abr_window(&mut self) {
+        // Evaluate network-adaptive quality (ABR) once per second.
+        if self.st.abr_win_start.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        let now = Instant::now();
+        let cur_gen = self.cfg.video_gen.load(Ordering::Acquire);
+        let (cur_vs, base_edge) = self.resolve_effective_video_and_edge();
+        let cur_drops_total = self.cfg.flow.dropped_frames();
+        let win_drops = cur_drops_total.saturating_sub(self.st.abr_prev_drops_total);
+        self.st.abr_prev_drops_total = cur_drops_total;
+
+        let avg_send_ms = if self.st.abr_win_sent > 0 {
+            self.st.abr_win_send_ms_sum as f64 / self.st.abr_win_sent as f64
+        } else {
+            0.0
+        };
+        let rtt_ms = self.cfg.flow.ewma_rtt_ms();
+        let limit = self.cfg.flow.max_in_flight();
+        let sample = AbrWindowSample {
+            sent_frames: self.st.abr_win_sent,
+            dropped_frames: win_drops,
+            avg_send_ms,
+            max_send_ms: self.st.abr_win_max_send_ms,
+            avg_ack_rtt_ms: rtt_ms,
+            in_flight_saturated: limit > 0 && self.st.abr_win_flow_blocked > 0,
+        };
+
+        let (abr_active, target_change) =
+            self.evaluate_abr_tier_step(cur_gen, &cur_vs, &sample, now);
+        let targets = AbrTargets::compute(
+            self.st.abr.tier(),
+            cur_vs.fps.max(5),
+            cur_vs.bitrate_mbps.max(2),
+            base_edge,
+        );
+        let eff_fps = if self.st.applied_unfocused_halved {
+            (targets.fps / 2).max(5)
+        } else {
+            targets.fps
+        };
+        self.update_abr_telemetry(abr_active, targets, eff_fps, rtt_ms);
+        self.tick_auto_max_in_flight(&sample, eff_fps, rtt_ms, now);
+        if !self.cfg.all_intra {
+            let (next_cap, next_age) = self.st.inflight_ctrl.suggested_pending_budget();
+            self.st.pending_cap = next_cap;
+            self.st.max_pending_age = next_age;
+        }
+        if let Some((old_t, new_t)) = target_change {
+            self.st.pending_abr_apply = Some((old_t, new_t, targets));
+        }
+        self.maybe_apply_pending_abr(&sample, rtt_ms);
+
+        self.st.abr_win_start = now;
+        self.st.abr_win_sent = 0;
+        self.st.abr_win_bytes = 0;
+        self.st.abr_win_flow_blocked = 0;
+        self.st.abr_win_send_ms_sum = 0;
+        self.st.abr_win_max_send_ms = 0;
+    }
+
+    fn evaluate_abr_tier_step(
+        &mut self,
+        cur_gen: u64,
+        cur_vs: &VideoSettings,
+        sample: &AbrWindowSample,
+        now: Instant,
+    ) -> (bool, Option<(u8, u8)>) {
+        let abr_active = self.cfg.supports_live_abr && cur_vs.adaptive_quality;
+        self.st.abr.set_sensitivity(cur_vs.abr_sensitivity);
+        let mut target_change: Option<(u8, u8)> = None;
+        if cur_gen != self.st.last_video_gen {
+            self.st.last_video_gen = cur_gen;
+            self.st.abr.reset(now);
+            self.st.pending_abr_apply = None;
+            self.st.last_applied_stream = None;
+            self.st.applied_unfocused_halved = false;
+            self.st.last_sent_idr = None;
+        } else if !abr_active {
+            let prev_t = self.st.abr.tier();
+            if self.st.abr.reset(now) {
+                target_change = Some((prev_t, 0));
+            }
+        } else {
+            let prev_t = self.st.abr.tier();
+            if let Some(new_t) = self.st.abr.evaluate(sample, now) {
+                target_change = Some((prev_t, new_t));
+            }
+        }
+        (abr_active, target_change)
+    }
+
+    fn update_abr_telemetry(
+        &self,
+        abr_active: bool,
+        targets: AbrTargets,
+        eff_fps: u32,
+        rtt_ms: Option<f64>,
+    ) {
+        if let Ok(mut st) = self.cfg.abr_status.lock() {
+            *st = AbrStatusSnapshot {
+                enabled: abr_active,
+                tier: targets.tier,
+                scale_pct: targets.scale_pct,
+                target_fps: eff_fps,
+                target_bitrate_mbps: targets.bitrate_mbps,
+                rtt_ms: rtt_ms.map(|r| r.round() as u32),
+                unfocused_fps_halved: eff_fps < targets.fps,
+            };
+        }
+        let win_secs = self.st.abr_win_start.elapsed().as_secs_f64().max(0.2);
+        let fps_x10 = ((self.st.abr_win_sent as f64 / win_secs) * 10.0).round() as u32;
+        let kbps = ((self.st.abr_win_bytes as f64 * 8.0) / (win_secs * 1000.0)).round() as u32;
+        self.cfg
+            .telemetry
+            .actual_fps_x10
+            .store(fps_x10, Ordering::Relaxed);
+        self.cfg
+            .telemetry
+            .actual_bitrate_kbps
+            .store(kbps, Ordering::Relaxed);
+        if let Ok(hdl) = self.cfg.hdl.try_lock() {
+            if let Some(lbl) = hdl.backend_label() {
+                if let Ok(mut b) = self.cfg.telemetry.backend_label.lock() {
+                    *b = Some(lbl);
+                }
+            }
+        }
+    }
+
+    fn tick_auto_max_in_flight(
+        &mut self,
+        sample: &AbrWindowSample,
+        eff_fps: u32,
+        rtt_ms: Option<f64>,
+        now: Instant,
+    ) {
+        // Adaptive in-flight window control (when auto mode is active).
+        if !self.cfg.auto_mif.load(Ordering::Acquire) {
+            self.st
+                .inflight_ctrl
+                .sync_manual(self.cfg.flow.max_in_flight(), now);
+            return;
+        }
+        // Reconcile live flow window with controller state after manual -> auto transitions (Iter-9 P2-C1).
+        if self.cfg.flow.max_in_flight() != self.st.inflight_ctrl.limit() {
+            self.cfg
+                .flow
+                .set_max_in_flight(self.st.inflight_ctrl.limit());
+        }
+        if let Some(new_limit) = self.st.inflight_ctrl.evaluate(sample, eff_fps, now) {
+            let old_limit = self.cfg.flow.max_in_flight();
+            self.cfg.flow.set_max_in_flight(new_limit);
+            info!(
+                "[{}] Auto max_in_flight {old_limit} -> {new_limit} ({}, fps={}, avg_send={:.1}ms, rtt={})",
+                self.cfg.key,
+                if self.cfg.is_usb { "USB" } else { "Wi-Fi" },
+                eff_fps,
+                sample.avg_send_ms,
+                rtt_ms
+                    .map(|r| format!("{r:.0}ms"))
+                    .unwrap_or_else(|| "n/a".to_string())
+            );
+            crate::debug_trace::record(
+                "abr",
+                "in_flight_window_change",
+                serde_json::json!({
+                    "key": self.cfg.key,
+                    "transport": if self.cfg.is_usb { "usb" } else { "wifi" },
+                    "from": old_limit,
+                    "to": new_limit,
+                    "target_fps": eff_fps,
+                    "avg_send_ms": sample.avg_send_ms,
+                    "rtt_ms": rtt_ms,
+                }),
+            );
+        }
+    }
+
+    fn maybe_apply_pending_abr(&mut self, sample: &AbrWindowSample, rtt_ms: Option<f64>) {
+        let Some((old_t, new_t, apply_t)) = self.st.pending_abr_apply else {
+            return;
+        };
+        if self.cfg.stop.load(Ordering::SeqCst) {
+            return;
+        }
+        let Ok(mut hdl) = self.cfg.hdl.try_lock() else {
+            return;
+        };
+        let spec = tier_spec(new_t);
+        info!(
+            "[{}] ABR tier {old_t} -> {new_t} ({}): {}% stream, {}fps, {}Mbps, max_edge={}px (win sent={}, drops={}, avg_send={:.1}ms, rtt={})",
+            self.cfg.key,
+            spec.label,
+            apply_t.scale_pct,
+            apply_t.fps,
+            apply_t.bitrate_mbps,
+            apply_t.max_pixel_edge,
+            sample.sent_frames,
+            sample.dropped_frames,
+            sample.avg_send_ms,
+            rtt_ms
+                .map(|r| format!("{r:.0}ms"))
+                .unwrap_or_else(|| "n/a".to_string())
+        );
+        crate::debug_trace::record(
+            "abr",
+            "tier_change",
+            serde_json::json!({
+                "key": self.cfg.key,
+                "from_tier": old_t,
+                "to_tier": new_t,
+                "scale_pct": apply_t.scale_pct,
+                "target_fps": apply_t.fps,
+                "target_bitrate_mbps": apply_t.bitrate_mbps,
+                "target_max_edge": apply_t.max_pixel_edge,
+                "win_sent": sample.sent_frames,
+                "win_drops": sample.dropped_frames,
+                "avg_send_ms": sample.avg_send_ms,
+                "max_send_ms": sample.max_send_ms,
+                "rtt_ms": rtt_ms,
+            }),
+        );
+        let apply_fps = if self.st.desired_unfocused_halved {
+            (apply_t.fps / 2).max(5)
+        } else {
+            apply_t.fps
+        };
+        if let Err(e) =
+            hdl.update_stream_quality(apply_fps, apply_t.bitrate_mbps, apply_t.max_pixel_edge)
+        {
+            let err_msg = format!("{e:#}");
+            crate::log_events::emit(crate::log_events::LogEvent::AbrQualityUpdateFailed {
+                scope: crate::log_events::Sensitive(self.cfg.key.as_str()),
+                err: crate::log_events::Scrubbed(&err_msg),
+            });
+        } else {
+            self.st.last_applied_stream =
+                Some((apply_fps, apply_t.bitrate_mbps, apply_t.max_pixel_edge));
+            self.st.applied_unfocused_halved = self.st.desired_unfocused_halved;
+            self.st.pending_abr_apply = None;
+            if let Ok(mut st) = self.cfg.abr_status.lock() {
+                st.target_fps = apply_fps;
+                st.target_bitrate_mbps = apply_t.bitrate_mbps;
+                st.unfocused_fps_halved = apply_fps < apply_t.fps;
+            }
+        }
+    }
+
+    fn maybe_record_debug_stats(&mut self, is_paused: bool) {
+        if !crate::debug_trace::is_enabled()
+            || self.st.stats_started.elapsed() < Duration::from_secs(2)
+        {
+            return;
+        }
+        let elapsed_ms = self.st.stats_started.elapsed().as_millis() as u64;
+        let avg_bytes = self
+            .st
+            .stats_bytes
+            .checked_div(self.st.stats_frames)
+            .unwrap_or(0);
+        crate::debug_trace::record(
+            "stream",
+            "stats",
+            serde_json::json!({
+                "key": self.cfg.key,
+                "window_ms": elapsed_ms,
+                "pixel_width": self.st.last_logged_size.0,
+                "pixel_height": self.st.last_logged_size.1,
+                "sent_frames_window": self.st.stats_frames,
+                "sent_frames_total": self.st.sent_frames,
+                "avg_frame_bytes": avg_bytes,
+                "max_frame_bytes": self.st.stats_max_bytes,
+                "in_flight": self.cfg.flow.in_flight(),
+                "backpressure_drops_total": self.cfg.flow.dropped_frames(),
+                "non_idr_drops_window": self.st.stats_non_idr_drops,
+                "abr_tier": self.st.abr.tier(),
+                "paused": is_paused,
+            }),
+        );
+        self.st.stats_started = Instant::now();
+        self.st.stats_frames = 0;
+        self.st.stats_bytes = 0;
+        self.st.stats_max_bytes = 0;
+        self.st.stats_non_idr_drops = 0;
     }
 }
 

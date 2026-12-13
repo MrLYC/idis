@@ -422,14 +422,75 @@ pub fn start_wifi_server(
     start_wifi_server_with_listeners(config, backend, registry, global_stop, None, None)
 }
 
-pub fn start_wifi_server_with_listeners(
-    config: AppConfig,
-    backend: Arc<dyn DisplayBackend>,
-    registry: Arc<SessionRegistry>,
-    global_stop: Arc<AtomicBool>,
+#[derive(Clone)]
+struct StopFlags {
+    local: Arc<AtomicBool>,
+    global: Arc<AtomicBool>,
+}
+
+impl StopFlags {
+    fn is_stopped(&self, order: Ordering) -> bool {
+        self.local.load(order) || self.global.load(order)
+    }
+}
+
+struct WorkerCounterGuard(Arc<AtomicUsize>);
+
+impl Drop for WorkerCounterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct SessionGuard {
+    reg: Arc<SessionRegistry>,
+    key: String,
+    id: u64,
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        self.reg.close_session_if_id(&self.key, self.id);
+    }
+}
+
+struct DataAttachmentGuard {
+    reg: Arc<SessionRegistry>,
+    key: String,
+    session_id: u64,
+    data_gen: u64,
+}
+
+impl Drop for DataAttachmentGuard {
+    fn drop(&mut self) {
+        self.reg
+            .close_data_attachment_if_match(&self.key, self.session_id, self.data_gen);
+    }
+}
+
+fn canonical_peer_key(peer: SocketAddr) -> String {
+    let canonical_ip = match peer.ip() {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(peer.ip()),
+        other => other,
+    };
+    canonical_ip.to_string()
+}
+
+fn configure_accepted_stream(stream: &TcpStream, reg: &SessionRegistry) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(reg.wifi_send_timeout_secs())));
+    enable_tcp_keepalive(stream);
+}
+
+fn bind_wifi_listeners(
+    config: &AppConfig,
     prebound_tel: Option<TcpListener>,
     prebound_data: Option<TcpListener>,
-) -> Result<WifiServerHandle> {
+) -> Result<(TcpListener, TcpListener)> {
     let resolved = if prebound_tel.is_none() || prebound_data.is_none() {
         Some(
             crate::netinfo::resolve_control_bind(&config.bind_addr, config.telemetry_port)
@@ -453,9 +514,12 @@ pub fn start_wifi_server_with_listeners(
     let data_listener = match prebound_data {
         Some(l) => l,
         None => {
-            let bind_ip = resolved
-                .map(|(ip, _)| ip)
-                .unwrap_or_else(|| tel_listener.local_addr().map(|a| a.ip()).unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)));
+            let bind_ip = resolved.map(|(ip, _)| ip).unwrap_or_else(|| {
+                tel_listener
+                    .local_addr()
+                    .map(|a| a.ip())
+                    .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+            });
             let data_bind = SocketAddr::new(bind_ip, config.data_port);
             TcpListener::bind(data_bind)
                 .with_context(|| format!("failed to bind data TCP listener on {data_bind}"))?
@@ -472,10 +536,15 @@ pub fn start_wifi_server_with_listeners(
         tel_listener.set_nonblocking(false)?;
         data_listener.set_nonblocking(false)?;
     }
+    Ok((tel_listener, data_listener))
+}
 
-    let telemetry_addr = tel_listener.local_addr()?;
-    let data_addr = data_listener.local_addr()?;
-
+fn publish_wifi_bonjour(
+    config: &AppConfig,
+    backend: &Arc<dyn DisplayBackend>,
+    telemetry_port: u16,
+    data_port: u16,
+) -> (String, Option<Box<dyn BonjourHandle>>) {
     let sys = backend.host_system_info(&config.host_name);
     // Avoid leaking OS login username in unencrypted LAN Bonjour/mDNS broadcasts.
     let service_name = sys.host_name.clone();
@@ -483,7 +552,7 @@ pub fn start_wifi_server_with_listeners(
         info!("Bonjour/mDNS broadcast disabled (--no-bonjour); connect manually via IP:port");
         None
     } else {
-        match backend.publish_bonjour(&service_name, telemetry_addr.port(), data_addr.port()) {
+        match backend.publish_bonjour(&service_name, telemetry_port, data_port) {
             Ok(b) => Some(b),
             Err(e) => {
                 let err_msg = format!("{e:#}");
@@ -496,6 +565,285 @@ pub fn start_wifi_server_with_listeners(
             }
         }
     };
+    (service_name, bonjour)
+}
+
+fn run_telemetry_read_loop(
+    reader: &mut TcpStream,
+    key: &str,
+    session_id: u64,
+    reg: &SessionRegistry,
+    preauth_guard: &mut Option<WorkerCounterGuard>,
+) {
+    // Enforce a 15s TOTAL pre-auth deadline (allows pre-auth Ping probes while
+    // defeating slowloris keepalives) and 64 KiB frame cap until authorized.
+    let preauth_deadline = Instant::now() + Duration::from_secs(15);
+    let mut auth_timeout_cleared = false;
+    loop {
+        let read_res = if !auth_timeout_cleared {
+            read_canal_block_limited_deadline(reader, MAX_PREAUTH_FRAME_SIZE, preauth_deadline)
+        } else {
+            read_canal_block_limited(reader, MAX_CONTROL_FRAME_SIZE)
+        };
+        match read_res {
+            Ok(Some(block)) => {
+                if let Err(e) =
+                    reg.handle_telemetry_bytes_for_session(key, Some(session_id), &block)
+                {
+                    warn!("[{key}] telemetry packet error: {e:#}");
+                    if !auth_timeout_cleared {
+                        // Disconnect immediately on invalid pre-auth traffic.
+                        break;
+                    }
+                }
+                if !reg.has_session_id(key, session_id) {
+                    break;
+                }
+                if !auth_timeout_cleared && reg.is_authorized_id(key, session_id) {
+                    let _ = reader.set_read_timeout(None);
+                    auth_timeout_cleared = true;
+                    preauth_guard.take();
+                }
+            }
+            Ok(None) => {
+                info!("[{key}] telemetry EOF");
+                break;
+            }
+            Err(e) => {
+                if !auth_timeout_cleared {
+                    warn!("[{key}] pre-auth telemetry read ended: {e}");
+                } else {
+                    debug!("[{key}] telemetry read ended: {e}");
+                }
+                break;
+            }
+        }
+    }
+}
+
+fn handle_telemetry_connection(
+    stream: TcpStream,
+    peer: SocketAddr,
+    key: String,
+    data_port: u16,
+    reg: Arc<SessionRegistry>,
+    workers: Arc<AtomicUsize>,
+    stops: StopFlags,
+) {
+    let mut preauth_guard = Some(WorkerCounterGuard(workers));
+    if stops.is_stopped(Ordering::Acquire) {
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    }
+    info!("Wi-Fi telemetry connection accepted from {peer}");
+    let writer_stream = match stream.try_clone() {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("failed to clone telemetry stream: {e}");
+            return;
+        }
+    };
+    let writer: SharedFrameWriter = Arc::new(TcpCanalWriter::new(writer_stream));
+    let Some(session_id) = reg.register_telemetry(key.clone(), writer, data_port, false) else {
+        warn!(
+            "[{key}] Wi-Fi telemetry connection rejected (connection limit or active session protection)"
+        );
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    };
+    let mut reader = stream;
+    // RAII guard ensures session cleanup even if a panic or early return occurs.
+    let _session_guard = SessionGuard {
+        reg: reg.clone(),
+        key: key.clone(),
+        id: session_id,
+    };
+    if stops.is_stopped(Ordering::Acquire) {
+        let _ = reader.shutdown(Shutdown::Both);
+        return;
+    }
+    run_telemetry_read_loop(&mut reader, &key, session_id, &reg, &mut preauth_guard);
+}
+
+fn run_telemetry_accept_loop(
+    tel_listener: TcpListener,
+    data_port: u16,
+    reg: Arc<SessionRegistry>,
+    stops: StopFlags,
+    wake: Arc<WakePipe>,
+) {
+    let preauth_workers = Arc::new(AtomicUsize::new(0));
+    while !stops.is_stopped(Ordering::SeqCst) {
+        match accept_interruptible(&tel_listener, &wake) {
+            Ok(Some((stream, peer))) => {
+                configure_accepted_stream(&stream, &reg);
+                let key = canonical_peer_key(peer);
+                if !reg.is_ip_allowed(&key) {
+                    warn!(
+                        "[{key}] Wi-Fi telemetry connection from {peer} rejected: IP not in --allow-ip"
+                    );
+                    let _ = stream.shutdown(Shutdown::Both);
+                    continue;
+                }
+                // Cap concurrent pre-registration worker threads and move blocking ARP/NDP
+                // lookups OFF the accept loop so bursts never stall incoming TCP accepts.
+                if preauth_workers.fetch_add(1, Ordering::AcqRel) >= 16 {
+                    preauth_workers.fetch_sub(1, Ordering::AcqRel);
+                    warn!(
+                        "[{key}] Wi-Fi telemetry connection from {peer} rejected: too many concurrent handshakes"
+                    );
+                    let _ = stream.shutdown(Shutdown::Both);
+                    continue;
+                }
+                let reg_c = reg.clone();
+                let workers_c = preauth_workers.clone();
+                let stops_w = stops.clone();
+                thread::spawn(move || {
+                    handle_telemetry_connection(
+                        stream, peer, key, data_port, reg_c, workers_c, stops_w,
+                    );
+                });
+            }
+            Ok(None) => break,
+            Err(e) => {
+                warn!("telemetry accept error: {e}");
+                if wake.wait_timeout(Duration::from_millis(100)) == PollOutcome::Woken {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn handle_data_connection(
+    stream: TcpStream,
+    key: String,
+    writer: SharedFrameWriter,
+    reg: Arc<SessionRegistry>,
+    workers: Arc<AtomicUsize>,
+    stops: StopFlags,
+) {
+    let _worker_guard = WorkerCounterGuard(workers);
+    if stops.is_stopped(Ordering::Acquire) {
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    }
+    let (session_id, data_gen) = match reg.attach_data_channel_checked(&key, None, writer) {
+        Ok(ids) => ids,
+        Err(e) => {
+            warn!("[{key}] failed to attach data channel: {e:#}");
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+    };
+    let _attach_guard = DataAttachmentGuard {
+        reg: reg.clone(),
+        key: key.clone(),
+        session_id,
+        data_gen,
+    };
+    if stops.is_stopped(Ordering::Acquire) {
+        let _ = stream.shutdown(Shutdown::Both);
+        return;
+    }
+    let mut reader = stream;
+    loop {
+        match read_canal_block_limited(&mut reader, MAX_CONTROL_FRAME_SIZE) {
+            Ok(Some(block)) => {
+                if let Err(e) = reg.handle_data_bytes_for_session(
+                    &key,
+                    Some(session_id),
+                    Some(data_gen),
+                    &block,
+                ) {
+                    debug!("[{key}] data input decode error: {e:#}");
+                }
+            }
+            Ok(None) => {
+                info!("[{key}] data channel EOF");
+                break;
+            }
+            Err(e) => {
+                debug!("[{key}] data read ended: {e}");
+                break;
+            }
+        }
+    }
+}
+
+fn run_data_accept_loop(
+    data_listener: TcpListener,
+    reg: Arc<SessionRegistry>,
+    stops: StopFlags,
+    wake: Arc<WakePipe>,
+) {
+    let data_workers = Arc::new(AtomicUsize::new(0));
+    while !stops.is_stopped(Ordering::SeqCst) {
+        match accept_interruptible(&data_listener, &wake) {
+            Ok(Some((stream, peer))) => {
+                configure_accepted_stream(&stream, &reg);
+                let key = canonical_peer_key(peer);
+                if !reg.is_ip_allowed(&key) || !reg.is_authorized(&key) {
+                    let reason = reg.unauthorized_data_reason(&key);
+                    warn!(
+                        "[{key}] Wi-Fi data connection from {peer} rejected: session not authorized ({reason})"
+                    );
+                    let _ = stream.shutdown(Shutdown::Both);
+                    continue;
+                }
+                if data_workers.fetch_add(1, Ordering::AcqRel) >= 8 {
+                    data_workers.fetch_sub(1, Ordering::AcqRel);
+                    warn!(
+                        "[{key}] Wi-Fi data connection from {peer} rejected: too many concurrent data channels"
+                    );
+                    let _ = stream.shutdown(Shutdown::Both);
+                    continue;
+                }
+                info!("Wi-Fi data connection accepted from {peer}");
+                let writer_stream = match stream.try_clone() {
+                    Ok(s) => s,
+                    Err(e) => {
+                        data_workers.fetch_sub(1, Ordering::AcqRel);
+                        warn!("failed to clone data stream: {e}");
+                        continue;
+                    }
+                };
+                let writer: SharedFrameWriter = Arc::new(TcpCanalWriter::new_with_timeout(
+                    writer_stream,
+                    reg.wifi_send_timeout_atomic(),
+                ));
+                let reg_c = reg.clone();
+                let dw_count = data_workers.clone();
+                let stops_w = stops.clone();
+                thread::spawn(move || {
+                    handle_data_connection(stream, key, writer, reg_c, dw_count, stops_w);
+                });
+            }
+            Ok(None) => break,
+            Err(e) => {
+                warn!("data accept error: {e}");
+                if wake.wait_timeout(Duration::from_millis(100)) == PollOutcome::Woken {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+pub fn start_wifi_server_with_listeners(
+    config: AppConfig,
+    backend: Arc<dyn DisplayBackend>,
+    registry: Arc<SessionRegistry>,
+    global_stop: Arc<AtomicBool>,
+    prebound_tel: Option<TcpListener>,
+    prebound_data: Option<TcpListener>,
+) -> Result<WifiServerHandle> {
+    let (tel_listener, data_listener) = bind_wifi_listeners(&config, prebound_tel, prebound_data)?;
+    let telemetry_addr = tel_listener.local_addr()?;
+    let data_addr = data_listener.local_addr()?;
+
+    let (service_name, bonjour) =
+        publish_wifi_bonjour(&config, &backend, telemetry_addr.port(), data_addr.port());
 
     info!(
         "Wi-Fi listening: telemetry={} data={} (Bonjour: _MSM_Video_Control_Service._tcp. / _MSM_Video_Service._tcp. as {:?})",
@@ -503,309 +851,31 @@ pub fn start_wifi_server_with_listeners(
     );
 
     let local_stop = Arc::new(AtomicBool::new(false));
+    let stops = StopFlags {
+        local: local_stop.clone(),
+        global: global_stop,
+    };
     let wake = Arc::new(WakePipe::new().context("failed to create Wi-Fi accept wake pipe")?);
     let mut threads = Vec::new();
 
     // Telemetry accept loop (zero-wakeup kernel wait via poll/blocking accept)
     {
-        let stop_a = local_stop.clone();
-        let stop_g = global_stop.clone();
-        let wake_t = wake.clone();
         let reg = registry.clone();
+        let stops_t = stops.clone();
+        let wake_t = wake.clone();
         let data_port = data_addr.port();
-        let preauth_workers = Arc::new(AtomicUsize::new(0));
         threads.push(thread::spawn(move || {
-            while !stop_a.load(Ordering::SeqCst) && !stop_g.load(Ordering::SeqCst) {
-                match accept_interruptible(&tel_listener, &wake_t) {
-                    Ok(Some((stream, peer))) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_nodelay(true);
-                        let _ = stream
-                            .set_write_timeout(Some(Duration::from_secs(reg.wifi_send_timeout_secs())));
-                        enable_tcp_keepalive(&stream);
-                        let canonical_ip = match peer.ip() {
-                            std::net::IpAddr::V6(v6) => {
-                                v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(peer.ip())
-                            }
-                            other => other,
-                        };
-                        let key = canonical_ip.to_string();
-                        if !reg.is_ip_allowed(&key) {
-                            warn!("[{key}] Wi-Fi telemetry connection from {peer} rejected: IP not in --allow-ip");
-                            let _ = stream.shutdown(Shutdown::Both);
-                            continue;
-                        }
-                        // Cap concurrent pre-registration worker threads and move blocking ARP/NDP
-                        // lookups OFF the accept loop so bursts never stall incoming TCP accepts.
-                        if preauth_workers.fetch_add(1, Ordering::AcqRel) >= 16 {
-                            preauth_workers.fetch_sub(1, Ordering::AcqRel);
-                            warn!("[{key}] Wi-Fi telemetry connection from {peer} rejected: too many concurrent handshakes");
-                            let _ = stream.shutdown(Shutdown::Both);
-                            continue;
-                        }
-                        let reg_c = reg.clone();
-                        let key_c = key.clone();
-                        let workers_c = preauth_workers.clone();
-                        let stop_a_w = stop_a.clone();
-                        let stop_g_w = stop_g.clone();
-                        thread::spawn(move || {
-                            struct WorkerGuard(Arc<AtomicUsize>);
-                            impl Drop for WorkerGuard {
-                                fn drop(&mut self) {
-                                    self.0.fetch_sub(1, Ordering::AcqRel);
-                                }
-                            }
-                            let _preauth_guard = Some(WorkerGuard(workers_c));
-                            if stop_a_w.load(Ordering::Acquire) || stop_g_w.load(Ordering::Acquire) {
-                                let _ = stream.shutdown(Shutdown::Both);
-                                return;
-                            }
-                            info!("Wi-Fi telemetry connection accepted from {peer}");
-                            let writer_stream = match stream.try_clone() {
-                                Ok(s) => s,
-                                Err(e) => {
-                                    warn!("failed to clone telemetry stream: {e}");
-                                    return;
-                                }
-                            };
-                            let writer: SharedFrameWriter =
-                                Arc::new(TcpCanalWriter::new(writer_stream));
-                            let Some(session_id) = reg_c.register_telemetry(
-                                key_c.clone(),
-                                writer,
-                                data_port,
-                                false,
-                            ) else {
-                                warn!(
-                                    "[{key_c}] Wi-Fi telemetry connection rejected (connection limit or active session protection)"
-                                );
-                                let _ = stream.shutdown(Shutdown::Both);
-                                return;
-                            };
-                            let mut reader = stream;
-                            // RAII guard ensures session cleanup even if a panic or early return occurs.
-                            struct SessionGuard {
-                                reg: Arc<SessionRegistry>,
-                                key: String,
-                                id: u64,
-                            }
-                            impl Drop for SessionGuard {
-                                fn drop(&mut self) {
-                                    self.reg.close_session_if_id(&self.key, self.id);
-                                }
-                            }
-                            let _session_guard = SessionGuard {
-                                reg: reg_c.clone(),
-                                key: key_c.clone(),
-                                id: session_id,
-                            };
-                            if stop_a_w.load(Ordering::Acquire) || stop_g_w.load(Ordering::Acquire) {
-                                let _ = reader.shutdown(Shutdown::Both);
-                                return;
-                            }
-                            // Enforce a 15s TOTAL pre-auth deadline (allows pre-auth Ping probes while
-                            // defeating slowloris keepalives) and 64 KiB frame cap until authorized.
-                            let preauth_deadline = Instant::now() + Duration::from_secs(15);
-                            let mut auth_timeout_cleared = false;
-                            let mut preauth_guard = _preauth_guard;
-                            loop {
-                                let read_res = if !auth_timeout_cleared {
-                                    read_canal_block_limited_deadline(
-                                        &mut reader,
-                                        MAX_PREAUTH_FRAME_SIZE,
-                                        preauth_deadline,
-                                    )
-                                } else {
-                                    read_canal_block_limited(&mut reader, MAX_CONTROL_FRAME_SIZE)
-                                };
-                                match read_res {
-                                    Ok(Some(block)) => {
-                                        if let Err(e) = reg_c.handle_telemetry_bytes_for_session(
-                                            &key_c,
-                                            Some(session_id),
-                                            &block,
-                                        ) {
-                                            warn!("[{key_c}] telemetry packet error: {e:#}");
-                                            if !auth_timeout_cleared {
-                                                // Disconnect immediately on invalid pre-auth traffic.
-                                                break;
-                                            }
-                                        }
-                                        if !reg_c.has_session_id(&key_c, session_id) {
-                                            break;
-                                        }
-                                        if !auth_timeout_cleared && reg_c.is_authorized_id(&key_c, session_id) {
-                                            let _ = reader.set_read_timeout(None);
-                                            auth_timeout_cleared = true;
-                                            preauth_guard.take();
-                                        }
-                                    }
-                                    Ok(None) => {
-                                        info!("[{key_c}] telemetry EOF");
-                                        break;
-                                    }
-                                    Err(e) => {
-                                        if !auth_timeout_cleared {
-                                            warn!("[{key_c}] pre-auth telemetry read ended: {e}");
-                                        } else {
-                                            debug!("[{key_c}] telemetry read ended: {e}");
-                                        }
-                                        break;
-                                    }
-                                }
-                            }
-                        });
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        warn!("telemetry accept error: {e}");
-                        if wake_t.wait_timeout(Duration::from_millis(100)) == PollOutcome::Woken {
-                            break;
-                        }
-                    }
-                }
-            }
+            run_telemetry_accept_loop(tel_listener, data_port, reg, stops_t, wake_t);
         }));
     }
 
     // Data accept loop (kept open permanently, zero-wakeup kernel wait while idle)
     {
-        let stop_a = local_stop.clone();
-        let stop_g = global_stop.clone();
+        let reg = registry;
+        let stops_d = stops;
         let wake_d = wake.clone();
-        let reg = registry.clone();
-        let data_workers = Arc::new(AtomicUsize::new(0));
         threads.push(thread::spawn(move || {
-            while !stop_a.load(Ordering::SeqCst) && !stop_g.load(Ordering::SeqCst) {
-                match accept_interruptible(&data_listener, &wake_d) {
-                    Ok(Some((stream, peer))) => {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_nodelay(true);
-                        let _ = stream
-                            .set_write_timeout(Some(Duration::from_secs(reg.wifi_send_timeout_secs())));
-                        enable_tcp_keepalive(&stream);
-                        let canonical_ip = match peer.ip() {
-                            std::net::IpAddr::V6(v6) => {
-                                v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(peer.ip())
-                            }
-                            other => other,
-                        };
-                        let key = canonical_ip.to_string();
-                        if !reg.is_ip_allowed(&key) || !reg.is_authorized(&key) {
-                            let reason = reg.unauthorized_data_reason(&key);
-                            warn!(
-                                "[{key}] Wi-Fi data connection from {peer} rejected: session not authorized ({reason})"
-                            );
-                            let _ = stream.shutdown(Shutdown::Both);
-                            continue;
-                        }
-                        if data_workers.fetch_add(1, Ordering::AcqRel) >= 8 {
-                            data_workers.fetch_sub(1, Ordering::AcqRel);
-                            warn!("[{key}] Wi-Fi data connection from {peer} rejected: too many concurrent data channels");
-                            let _ = stream.shutdown(Shutdown::Both);
-                            continue;
-                        }
-                        info!("Wi-Fi data connection accepted from {peer}");
-                        let writer_stream = match stream.try_clone() {
-                            Ok(s) => s,
-                            Err(e) => {
-                                data_workers.fetch_sub(1, Ordering::AcqRel);
-                                warn!("failed to clone data stream: {e}");
-                                continue;
-                            }
-                        };
-                        let writer: SharedFrameWriter = Arc::new(TcpCanalWriter::new_with_timeout(
-                            writer_stream,
-                            reg.wifi_send_timeout_atomic(),
-                        ));
-                        let reg_c = reg.clone();
-                        let key_c = key.clone();
-                        let dw_count = data_workers.clone();
-                        let stop_d_w = stop_a.clone();
-                        let stop_g_w = stop_g.clone();
-                        thread::spawn(move || {
-                            struct DataWorkerGuard(Arc<AtomicUsize>);
-                            impl Drop for DataWorkerGuard {
-                                fn drop(&mut self) {
-                                    self.0.fetch_sub(1, Ordering::AcqRel);
-                                }
-                            }
-                            let _worker_guard = DataWorkerGuard(dw_count);
-                            if stop_d_w.load(Ordering::Acquire) || stop_g_w.load(Ordering::Acquire) {
-                                let _ = stream.shutdown(Shutdown::Both);
-                                return;
-                            }
-                            let (session_id, data_gen) = match reg_c.attach_data_channel_checked(
-                                &key_c,
-                                None,
-                                writer,
-                            ) {
-                                Ok(ids) => ids,
-                                Err(e) => {
-                                    warn!("[{key_c}] failed to attach data channel: {e:#}");
-                                    let _ = stream.shutdown(Shutdown::Both);
-                                    return;
-                                }
-                            };
-                            struct DataAttachmentGuard {
-                                reg: Arc<SessionRegistry>,
-                                key: String,
-                                session_id: u64,
-                                data_gen: u64,
-                            }
-                            impl Drop for DataAttachmentGuard {
-                                fn drop(&mut self) {
-                                    self.reg.close_data_attachment_if_match(
-                                        &self.key,
-                                        self.session_id,
-                                        self.data_gen,
-                                    );
-                                }
-                            }
-                            let _attach_guard = DataAttachmentGuard {
-                                reg: reg_c.clone(),
-                                key: key_c.clone(),
-                                session_id,
-                                data_gen,
-                            };
-                            if stop_d_w.load(Ordering::Acquire) || stop_g_w.load(Ordering::Acquire) {
-                                let _ = stream.shutdown(Shutdown::Both);
-                                return;
-                            }
-                            let mut reader = stream;
-                            loop {
-                                match read_canal_block_limited(&mut reader, MAX_CONTROL_FRAME_SIZE) {
-                                    Ok(Some(block)) => {
-                                        if let Err(e) = reg_c.handle_data_bytes_for_session(
-                                            &key_c,
-                                            Some(session_id),
-                                            Some(data_gen),
-                                            &block,
-                                        ) {
-                                            debug!("[{key_c}] data input decode error: {e:#}");
-                                        }
-                                    }
-                                    Ok(None) => {
-                                        info!("[{key_c}] data channel EOF");
-                                        break;
-                                    }
-                                    Err(e) => {
-                                        debug!("[{key_c}] data read ended: {e}");
-                                        break;
-                                    }
-                                }
-                            }
-                        });
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        warn!("data accept error: {e}");
-                        if wake_d.wait_timeout(Duration::from_millis(100)) == PollOutcome::Woken {
-                            break;
-                        }
-                    }
-                }
-            }
+            run_data_accept_loop(data_listener, reg, stops_d, wake_d);
         }));
     }
 

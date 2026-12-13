@@ -163,15 +163,9 @@ pub fn sanitize_json_value(val: Value) -> Value {
     sanitize_json_with_parent(val, None, false)
 }
 
-/// Redact PII (MAC addresses, UIDs, device names, tokens, Unix & Windows home usernames)
-/// from raw tracing strings before displaying them in Web logs or exporting diagnostic bundles.
-pub fn sanitize_log_message(input: &str) -> String {
-    if input.contains("Generated random Web Admin token") {
-        return "Generated random Web Admin token: <redacted>".to_string();
-    }
-
-    // 1) Redact Unix (`/Users/<user>`, `/home/<user>`) and Windows (`\Users\<user>`) home paths
-    //    using earliest-match order and bounded username spans (never truncating past whitespace).
+fn redact_home_paths(input: &str) -> String {
+    // Redact Unix (`/Users/<user>`, `/home/<user>`) and Windows (`\Users\<user>`) home paths
+    // using earliest-match order and bounded username spans (never truncating past whitespace).
     let mut path_redacted = String::with_capacity(input.len());
     let mut rest = input;
     loop {
@@ -211,105 +205,106 @@ pub fn sanitize_log_message(input: &str) -> String {
         } else {
             after_prefix
                 .find(|c: char| {
-                    c == '/' || c == '\\' || c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ',')
+                    c == '/'
+                        || c == '\\'
+                        || c.is_whitespace()
+                        || matches!(c, '"' | '\'' | ')' | ',')
                 })
                 .unwrap_or(after_prefix.len())
         };
         rest = &after_prefix[user_end..];
     }
+    path_redacted
+}
 
-    // 2) Case-insensitive, quote-aware redaction of `uid=`, `mac=`, `name=`, `token=` fields.
+fn match_redact_kv_prefix(lower_rest: &[u8]) -> Option<(&'static str, usize)> {
+    const PREFIXES: &[&str] = &[
+        "uid=",
+        "mac=",
+        "fp=",
+        "fingerprint=",
+        "name=",
+        "view_token=",
+        "admin_token=",
+        "idis_admin=",
+        "idis_view=",
+        "idis_vid=",
+        "idis_preview=",
+        "idisplay_admin=",
+        "idisplay_view=",
+        "idisplay_vid=",
+        "cookie=",
+        "ticket=",
+        "token=",
+        "password=",
+        "secret=",
+        "authorization=",
+        "bearer ",
+    ];
+    PREFIXES
+        .iter()
+        .find(|&&p| lower_rest.starts_with(p.as_bytes()))
+        .map(|&p| (p, p.len()))
+}
+
+fn scan_quoted_kv_value(bytes: &[u8], val_start: usize) -> usize {
+    // Quoted string value: consume until matching unescaped quote
+    let mut j = val_start + 1;
+    while j < bytes.len() {
+        if bytes[j] == b'\\' && j + 1 < bytes.len() && bytes[j + 1].is_ascii() {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == b'"' {
+            j += 1;
+            break;
+        }
+        j += 1;
+    }
+    j
+}
+
+fn scan_kv_value(text: &str, key: &str, val_start: usize) -> (usize, bool) {
+    let bytes = text.as_bytes();
+    if val_start < bytes.len() && bytes[val_start] == b'"' {
+        return (scan_quoted_kv_value(bytes, val_start), false);
+    }
+
+    let mut j = val_start;
+    while j < bytes.len()
+        && !bytes[j].is_ascii_whitespace()
+        && !matches!(bytes[j], b',' | b')' | b']' | b'&' | b';')
+    {
+        j += 1;
+    }
+    let val = &text[val_start..j];
+    let benign = val.is_empty()
+        || val == "<none>"
+        || val == "<unknown>"
+        || val == "<unavailable>"
+        || (key.ends_with("token=") && matches!(val, "true" | "false" | "none"));
+    (j, benign)
+}
+
+fn redact_kv_fields(path_redacted: &str) -> String {
+    // Case-insensitive, quote-aware redaction of `uid=`, `mac=`, `name=`, `token=` fields.
     let bytes = path_redacted.as_bytes();
     let lower_bytes = path_redacted.to_ascii_lowercase();
     let lb = lower_bytes.as_bytes();
     let mut kv_redacted = String::with_capacity(path_redacted.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        let at_boundary = i == 0
-            || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+        let at_boundary =
+            i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
         let matched_key = if at_boundary {
-            if lb[i..].starts_with(b"uid=") {
-                Some(("uid=", 4usize))
-            } else if lb[i..].starts_with(b"mac=") {
-                Some(("mac=", 4usize))
-            } else if lb[i..].starts_with(b"fp=") {
-                Some(("fp=", 3usize))
-            } else if lb[i..].starts_with(b"fingerprint=") {
-                Some(("fingerprint=", 12usize))
-            } else if lb[i..].starts_with(b"name=") {
-                Some(("name=", 5usize))
-            } else if lb[i..].starts_with(b"view_token=") {
-                Some(("view_token=", 11usize))
-            } else if lb[i..].starts_with(b"admin_token=") {
-                Some(("admin_token=", 12usize))
-            } else if lb[i..].starts_with(b"idis_admin=") {
-                Some(("idis_admin=", 11usize))
-            } else if lb[i..].starts_with(b"idis_view=") {
-                Some(("idis_view=", 10usize))
-            } else if lb[i..].starts_with(b"idis_vid=") {
-                Some(("idis_vid=", 9usize))
-            } else if lb[i..].starts_with(b"idis_preview=") {
-                Some(("idis_preview=", 13usize))
-            } else if lb[i..].starts_with(b"idisplay_admin=") {
-                Some(("idisplay_admin=", 15usize))
-            } else if lb[i..].starts_with(b"idisplay_view=") {
-                Some(("idisplay_view=", 14usize))
-            } else if lb[i..].starts_with(b"idisplay_vid=") {
-                Some(("idisplay_vid=", 13usize))
-            } else if lb[i..].starts_with(b"cookie=") {
-                Some(("cookie=", 7usize))
-            } else if lb[i..].starts_with(b"ticket=") {
-                Some(("ticket=", 7usize))
-            } else if lb[i..].starts_with(b"token=") {
-                Some(("token=", 6usize))
-            } else if lb[i..].starts_with(b"password=") {
-                Some(("password=", 9usize))
-            } else if lb[i..].starts_with(b"secret=") {
-                Some(("secret=", 7usize))
-            } else if lb[i..].starts_with(b"authorization=") {
-                Some(("authorization=", 14usize))
-            } else if lb[i..].starts_with(b"bearer ") {
-                Some(("bearer ", 7usize))
-            } else {
-                None
-            }
+            match_redact_kv_prefix(&lb[i..])
         } else {
             None
         };
 
         if let Some((key, klen)) = matched_key {
             let val_start = i + klen;
-            let (val_end, keep_as_is) = if val_start < bytes.len() && bytes[val_start] == b'"' {
-                // Quoted string value: consume until matching unescaped quote
-                let mut j = val_start + 1;
-                while j < bytes.len() {
-                    if bytes[j] == b'\\' && j + 1 < bytes.len() && bytes[j + 1].is_ascii() {
-                        j += 2;
-                        continue;
-                    }
-                    if bytes[j] == b'"' {
-                        j += 1;
-                        break;
-                    }
-                    j += 1;
-                }
-                (j, false)
-            } else {
-                let mut j = val_start;
-                while j < bytes.len()
-                    && !bytes[j].is_ascii_whitespace()
-                    && !matches!(bytes[j], b',' | b')' | b']' | b'&' | b';')
-                {
-                    j += 1;
-                }
-                let val = &path_redacted[val_start..j];
-                let benign = val.is_empty()
-                    || val == "<none>"
-                    || val == "<unknown>"
-                    || val == "<unavailable>"
-                    || (key.ends_with("token=") && matches!(val, "true" | "false" | "none"));
-                (j, benign)
-            };
+            let (val_end, keep_as_is) = scan_kv_value(path_redacted, key, val_start);
             if keep_as_is {
                 kv_redacted.push_str(&path_redacted[i..val_end]);
             } else {
@@ -323,6 +318,18 @@ pub fn sanitize_log_message(input: &str) -> String {
             i += ch.len_utf8();
         }
     }
+    kv_redacted
+}
+
+/// Redact PII (MAC addresses, UIDs, device names, tokens, Unix & Windows home usernames)
+/// from raw tracing strings before displaying them in Web logs or exporting diagnostic bundles.
+pub fn sanitize_log_message(input: &str) -> String {
+    if input.contains("Generated random Web Admin token") {
+        return "Generated random Web Admin token: <redacted>".to_string();
+    }
+
+    let path_redacted = redact_home_paths(input);
+    let kv_redacted = redact_kv_fields(&path_redacted);
 
     // 3) Scan for remaining bare colon/hyphen-separated MAC addresses and `fp:<hex>` fingerprints,
     //    and strip ANSI/control chars.

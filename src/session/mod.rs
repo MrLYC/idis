@@ -503,136 +503,913 @@ pub struct SessionRegistry {
     cached_shareable_windows: Mutex<Option<(Instant, Vec<crate::platform::ShareableWindowInfo>)>>,
 }
 
+struct LoadedUserConfig {
+    yaml: Option<UserConfigFile>,
+    migrated_or_new: bool,
+    corrupt: bool,
+    parse_error: Option<String>,
+}
+
+struct ResolvedControlAndLimits {
+    low_power: bool,
+    allow_input: bool,
+    client_cursor: bool,
+    sidecar_touch: bool,
+    web_client_cursor: bool,
+    web_require_approval: bool,
+    tls_allow_http: bool,
+    low_power_policy: crate::user_config::LowPowerConfig,
+    p2p_relay_enabled: bool,
+    max_extended_screens: usize,
+    max_web_viewers: usize,
+    auto_max_in_flight: bool,
+    max_in_flight: u32,
+}
+
+struct ResolvedScreenModes {
+    ipad_mode: crate::config::IpadScreenMode,
+    web_mode: WebScreenMode,
+    ipad_mirror_screen: String,
+    web_mirror_screen: String,
+}
+
+struct ResolvedPolicySettings {
+    lock_action_ipad: LockAction,
+    lock_action_web: LockAction,
+    lock_delay_secs: u64,
+    auto_lock_on_disconnect_secs: u64,
+    port_idle_close_secs: u64,
+    wifi_send_timeout_secs: u64,
+    power_policy: crate::user_config::PowerPolicyConfig,
+    trust_ttl_hours: u64,
+    trust_cleanup_mins: u64,
+    admin_cookie_ttl_hours: u64,
+}
+
+struct ResolvedPathsAndPresets {
+    polling: PollingConfigSection,
+    active_preset: Option<String>,
+    presets: Vec<ConfigPreset>,
+    gestures: EdgeGesturesConfig,
+    ffmpeg_path: String,
+    screenshot_dir: String,
+    auto_screenshot: crate::user_config::AutoScreenshotConfig,
+    virtual_displays: Vec<crate::user_config::VirtualDisplayConfig>,
+    next_vd_id: u64,
+    allow_annotations: bool,
+    global_hotkeys: Vec<crate::user_config::GlobalHotkeyEntry>,
+}
+
+fn resolve_config_path(config: &AppConfig) -> Option<PathBuf> {
+    match config.config_file.as_deref().map(str::trim) {
+        Some(p) if p.is_empty() || p.eq_ignore_ascii_case("none") => None,
+        Some(p) => Some(PathBuf::from(p)),
+        None => default_config_path(),
+    }
+}
+
+fn load_existing_yaml_config(cp: &std::path::Path) -> LoadedUserConfig {
+    let within_cap = std::fs::metadata(cp)
+        .ok()
+        .is_some_and(|m| m.len() <= crate::user_config::MAX_YAML_CONFIG_BYTES as u64);
+    let had_legacy_mac_entries = within_cap
+        && std::fs::read_to_string(cp).ok().is_some_and(|raw| {
+            raw.lines().any(|line| {
+                line.trim_start().starts_with("- mac:") || line.trim_start().starts_with("mac:")
+            })
+        });
+    match load_yaml_file(cp) {
+        Ok(y) => {
+            info!(
+                "Loaded config from {} ({} trusted device(s))",
+                cp.display(),
+                y.trusted_devices.len()
+            );
+            LoadedUserConfig {
+                yaml: Some(y),
+                migrated_or_new: had_legacy_mac_entries,
+                corrupt: false,
+                parse_error: None,
+            }
+        }
+        Err(e) => {
+            let err_msg = format!("{e:#}");
+            let path_str = cp.display().to_string();
+            crate::log_events::emit(crate::log_events::LogEvent::ConfigReadOnlyFallback {
+                path: crate::log_events::Sensitive(&path_str),
+                err: crate::log_events::Scrubbed(&err_msg),
+            });
+            LoadedUserConfig {
+                yaml: None,
+                migrated_or_new: false,
+                corrupt: true,
+                parse_error: Some(err_msg),
+            }
+        }
+    }
+}
+
+fn apply_legacy_persisted_settings(migrated: &mut UserConfigFile, s: PersistedSettings) {
+    migrated.ipad.width = s.width;
+    migrated.ipad.height = s.height;
+    migrated.ipad.fps = s.fps;
+    migrated.ipad.bitrate_mbps = s.bitrate_mbps;
+    migrated.ipad.hidpi = s.hidpi;
+    migrated.ipad.integer_scale = s.integer_scale;
+    migrated.ipad.max_pixel_edge = s.max_pixel_edge;
+    migrated.ipad.adaptive_quality = s.adaptive_quality;
+    migrated.web.width = if s.web_width >= 320 { s.web_width } else { 1280 };
+    migrated.web.height = if s.web_height >= 240 { s.web_height } else { 720 };
+    migrated.web.fps = s.web_fps;
+    migrated.web.bitrate_mbps = s.web_bitrate_mbps;
+    migrated.web.hidpi = s.web_hidpi;
+    migrated.web.max_pixel_edge = s.web_max_pixel_edge;
+    migrated.web_independent_screen = s.web_independent_screen;
+    migrated.lock_action_ipad = s.lock_action_ipad;
+    migrated.lock_action_web = s.lock_action_web;
+    migrated.lock_delay_secs = s.lock_delay_secs;
+    migrated.auto_max_in_flight = s.auto_max_in_flight;
+    migrated.max_in_flight = s.max_in_flight;
+    migrated.max_extended_screens = s.max_extended_screens;
+    migrated.max_web_viewers = s.max_web_viewers;
+    migrated.low_power = s.low_power;
+}
+
+fn migrate_legacy_user_config(cp: &std::path::Path) -> LoadedUserConfig {
+    let mut migrated = UserConfigFile::default();
+    let mut had_legacy = false;
+    let legacy_trust_path = cp
+        .parent()
+        .map(|d| d.join("trusted_devices.txt"))
+        .filter(|p| p.exists())
+        .or_else(default_trusted_devices_path);
+    if let Some(ref ltp) = legacy_trust_path {
+        if ltp.exists() {
+            let legacy_store = TrustStore::load(Some(ltp.clone()));
+            migrated.trusted_devices = legacy_store.list();
+            had_legacy = true;
+        }
+        if let Some(legacy_settings_path) = ltp.parent().map(|d| d.join("settings.json")) {
+            if let Some(s) = load_persisted_settings(&legacy_settings_path) {
+                apply_legacy_persisted_settings(&mut migrated, s);
+                had_legacy = true;
+            }
+        }
+    }
+    let _ = migrated.validate_and_normalize();
+    if had_legacy {
+        info!(
+            "Migrated legacy settings & {} trusted device(s) into {}",
+            migrated.trusted_devices.len(),
+            cp.display()
+        );
+    }
+    LoadedUserConfig {
+        yaml: Some(migrated),
+        migrated_or_new: true,
+        corrupt: false,
+        parse_error: None,
+    }
+}
+
+fn load_or_migrate_user_config(config_path: Option<&PathBuf>) -> LoadedUserConfig {
+    // Load unified YAML config (`~/.config/idis.yaml`), migrating legacy `trusted_devices.txt`
+    // + `settings.json` automatically on first run if the YAML file does not exist yet.
+    let Some(cp) = config_path else {
+        return LoadedUserConfig {
+            yaml: None,
+            migrated_or_new: false,
+            corrupt: false,
+            parse_error: None,
+        };
+    };
+    crate::user_config::sweep_stale_tmp_files(cp);
+    if cp.exists() {
+        load_existing_yaml_config(cp)
+    } else {
+        migrate_legacy_user_config(cp)
+    }
+}
+
+fn yaml_to_persisted_settings(y: &UserConfigFile) -> PersistedSettings {
+    PersistedSettings {
+        width: y.ipad.width,
+        height: y.ipad.height,
+        web_width: y.web.width,
+        web_height: y.web.height,
+        web_fps: y.web.fps,
+        web_bitrate_mbps: y.web.bitrate_mbps,
+        web_hidpi: y.web.hidpi,
+        web_max_pixel_edge: y.web.max_pixel_edge,
+        fps: y.ipad.fps,
+        bitrate_mbps: y.ipad.bitrate_mbps,
+        hidpi: y.ipad.hidpi,
+        integer_scale: y.ipad.integer_scale,
+        max_pixel_edge: y.ipad.max_pixel_edge,
+        adaptive_quality: y.ipad.adaptive_quality,
+        web_independent_screen: y.web_independent_screen,
+        lock_action_ipad: y.lock_action_ipad,
+        lock_action_web: y.lock_action_web,
+        lock_delay_secs: y.lock_delay_secs,
+        auto_max_in_flight: y.auto_max_in_flight,
+        max_in_flight: y.max_in_flight,
+        max_extended_screens: y.max_extended_screens,
+        max_web_viewers: y.max_web_viewers,
+        low_power: y.low_power,
+    }
+}
+
+fn resolve_cli_bool(
+    no_val: bool,
+    no_flag: &str,
+    yes_val: bool,
+    yes_flag: &str,
+    yes_result: bool,
+    fallback: bool,
+) -> bool {
+    if no_val || has_cli_flag(no_flag) {
+        false
+    } else if has_cli_flag(yes_flag) || yes_val {
+        yes_result
+    } else {
+        fallback
+    }
+}
+
+fn resolve_cli_or_saved<T: PartialEq + Copy>(
+    flag: &str,
+    cli_val: T,
+    cli_default: T,
+    saved_val: Option<T>,
+    fallback: T,
+) -> T {
+    if has_cli_flag(flag) || cli_val != cli_default {
+        cli_val
+    } else {
+        saved_val.unwrap_or(fallback)
+    }
+}
+
+fn resolve_control_and_limits(
+    config: &AppConfig,
+    loaded_yaml: Option<&UserConfigFile>,
+    saved: Option<&PersistedSettings>,
+) -> ResolvedControlAndLimits {
+    let low_power = resolve_cli_bool(
+        config.no_low_power,
+        "--no-low-power",
+        config.low_power,
+        "--low-power",
+        config.low_power,
+        saved.map(|s| s.low_power).unwrap_or(false),
+    );
+    let allow_input = resolve_cli_bool(
+        config.no_allow_input,
+        "--no-allow-input",
+        config.allow_input,
+        "--allow-input",
+        config.allow_input,
+        loaded_yaml.map(|y| y.allow_input).unwrap_or(false),
+    );
+    let client_cursor = resolve_cli_bool(
+        config.no_client_cursor,
+        "--no-client-cursor",
+        config.client_cursor,
+        "--client-cursor",
+        config.client_cursor,
+        loaded_yaml.map(|y| y.client_cursor).unwrap_or(false),
+    );
+    let sidecar_touch = resolve_cli_bool(
+        config.no_sidecar_touch,
+        "--no-sidecar-touch",
+        config.sidecar_touch,
+        "--sidecar-touch",
+        true,
+        loaded_yaml.map(|y| y.sidecar_touch).unwrap_or(true),
+    );
+    let web_client_cursor = resolve_cli_bool(
+        config.no_web_client_cursor,
+        "--no-web-client-cursor",
+        config.web_client_cursor,
+        "--web-client-cursor",
+        config.web_client_cursor,
+        loaded_yaml.map(|y| y.web.client_cursor).unwrap_or(false),
+    );
+    let web_require_approval = resolve_cli_bool(
+        config.no_web_require_approval,
+        "--no-web-require-approval",
+        config.web_require_approval,
+        "--web-require-approval",
+        config.web_require_approval,
+        loaded_yaml.map(|y| y.web_require_approval).unwrap_or(false),
+    );
+    let tls_allow_http = resolve_cli_bool(
+        config.no_tls_allow_http,
+        "--no-tls-allow-http",
+        config.tls_allow_http,
+        "--tls-allow-http",
+        true,
+        loaded_yaml.map(|y| y.tls_allow_http).unwrap_or(false),
+    );
+    let mut low_power_policy = loaded_yaml
+        .map(|y| y.low_power_policy.clone())
+        .unwrap_or_default();
+    low_power_policy.normalize();
+    let p2p_relay_enabled = if low_power && low_power_policy.disable_p2p {
+        false
+    } else {
+        loaded_yaml.map(|y| y.p2p_relay_enabled).unwrap_or(true)
+    };
+    let max_extended_screens = resolve_cli_or_saved(
+        "--max-extended-screens",
+        config.max_extended_screens,
+        2,
+        saved.map(|s| s.max_extended_screens),
+        config.max_extended_screens,
+    );
+    let max_web_viewers = if low_power && low_power_policy.pause_web_sharing {
+        0
+    } else {
+        resolve_cli_or_saved(
+            "--max-web-viewers",
+            config.max_web_viewers,
+            0,
+            saved.map(|s| s.max_web_viewers),
+            config.max_web_viewers,
+        )
+    };
+    let (auto_max_in_flight, max_in_flight) =
+        if has_cli_flag("--max-in-flight") || config.max_in_flight != MaxInFlight::Auto {
+            match config.max_in_flight {
+                MaxInFlight::Auto => (true, 2),
+                MaxInFlight::Fixed(n) => (false, n.min(12)),
+            }
+        } else if let Some(s) = saved {
+            (s.auto_max_in_flight, s.max_in_flight.min(12))
+        } else {
+            (true, 2)
+        };
+    ResolvedControlAndLimits {
+        low_power,
+        allow_input,
+        client_cursor,
+        sidecar_touch,
+        web_client_cursor,
+        web_require_approval,
+        tls_allow_http,
+        low_power_policy,
+        p2p_relay_enabled,
+        max_extended_screens,
+        max_web_viewers,
+        auto_max_in_flight,
+        max_in_flight,
+    }
+}
+
+fn resolve_screen_modes(
+    config: &AppConfig,
+    loaded_yaml: Option<&UserConfigFile>,
+    saved: Option<&PersistedSettings>,
+    backend: &dyn DisplayBackend,
+) -> ResolvedScreenModes {
+    let can_web_independent =
+        backend.supports_virtual_display() && config.mode == crate::config::CaptureMode::Extend;
+    let requested_web_mode = if let Some(m) = config.web_screen_mode {
+        m
+    } else if let Some(y) = loaded_yaml {
+        if y.web_screen_mode == WebScreenMode::FollowIpad && y.web_independent_screen {
+            WebScreenMode::Independent
+        } else {
+            y.web_screen_mode
+        }
+    } else if saved.is_some_and(|s| s.web_independent_screen) {
+        WebScreenMode::Independent
+    } else {
+        WebScreenMode::FollowIpad
+    };
+    let web_mode = if requested_web_mode == WebScreenMode::Independent && !can_web_independent {
+        warn!(
+            "--web-screen-mode independent ignored: independent virtual display is only supported in macOS Extend mode"
+        );
+        WebScreenMode::FollowIpad
+    } else {
+        requested_web_mode
+    };
+    let ipad_mode = if has_cli_flag("--mode") || config.mode != crate::config::CaptureMode::Extend {
+        if config.mode == crate::config::CaptureMode::Main {
+            crate::config::IpadScreenMode::Main
+        } else {
+            crate::config::IpadScreenMode::Extend
+        }
+    } else {
+        loaded_yaml
+            .map(|y| y.ipad_screen_mode)
+            .unwrap_or(crate::config::IpadScreenMode::Extend)
+    };
+    let ipad_mirror_screen = loaded_yaml
+        .map(|y| crate::user_config::normalize_mirror_screen_id(&y.ipad.mirror_screen))
+        .unwrap_or_else(|| "main".to_string());
+    let web_mirror_screen = loaded_yaml
+        .map(|y| crate::user_config::normalize_mirror_screen_id(&y.web.mirror_screen))
+        .unwrap_or_else(|| "main".to_string());
+    ResolvedScreenModes {
+        ipad_mode,
+        web_mode,
+        ipad_mirror_screen,
+        web_mirror_screen,
+    }
+}
+
+fn normalize_opt_dims(raw_w: u32, raw_h: u32) -> (u32, u32) {
+    if raw_w >= 320 && raw_h >= 240 {
+        (raw_w.clamp(320, 3840) & !1, raw_h.clamp(240, 2160) & !1)
+    } else {
+        (0, 0)
+    }
+}
+
+fn normalize_opt_edge(raw_edge: u32) -> u32 {
+    if raw_edge >= 640 {
+        raw_edge.clamp(640, WEB_MAX_PIXEL_EDGE) & !1
+    } else {
+        0
+    }
+}
+
+fn normalize_opt_hidpi(raw: u32) -> u32 {
+    if raw >= 2 { 2 } else { 1 }
+}
+
+fn resolve_ipad_initial_fps_bitrate(
+    config: &AppConfig,
+    saved: Option<&PersistedSettings>,
+    eff_low_power: bool,
+    eff_low_power_policy: &crate::user_config::LowPowerConfig,
+) -> (u32, u32, QualityPreset) {
+    match config.quality {
+        Some(q) => {
+            let (f, b) = q.defaults();
+            (f, b, q)
+        }
+        None => {
+            let explicit_fps = has_cli_flag("--fps") || config.fps != 30;
+            let explicit_br = has_cli_flag("--bitrate-mbps") || config.bitrate_mbps != 16;
+            let eff_fps = if explicit_fps {
+                config.fps
+            } else if eff_low_power && eff_low_power_policy.override_video {
+                eff_low_power_policy.fps
+            } else {
+                saved.map(|s| s.fps).unwrap_or(config.fps)
+            };
+            let eff_br = if explicit_br {
+                config.bitrate_mbps
+            } else if eff_low_power && eff_low_power_policy.override_video {
+                eff_low_power_policy.bitrate_mbps
+            } else {
+                saved.map(|s| s.bitrate_mbps).unwrap_or(config.bitrate_mbps)
+            };
+            (
+                eff_fps.clamp(5, 120),
+                eff_br.clamp(2, 60),
+                QualityPreset::from_fps_bitrate(eff_fps, eff_br),
+            )
+        }
+    }
+}
+
+fn resolve_initial_video_settings(
+    config: &AppConfig,
+    loaded_yaml: Option<&UserConfigFile>,
+    saved: Option<&PersistedSettings>,
+    eff_low_power: bool,
+    eff_low_power_policy: &crate::user_config::LowPowerConfig,
+) -> VideoSettings {
+    let (init_fps, init_bitrate, init_quality) =
+        resolve_ipad_initial_fps_bitrate(config, saved, eff_low_power, eff_low_power_policy);
+    let raw_w = resolve_cli_or_saved("--width", config.width, 0, saved.map(|s| s.width), 0);
+    let raw_h = resolve_cli_or_saved("--height", config.height, 0, saved.map(|s| s.height), 0);
+    let (eff_w, eff_h) = normalize_opt_dims(raw_w, raw_h);
+    let raw_hidpi = if eff_low_power && eff_low_power_policy.override_video {
+        eff_low_power_policy.hidpi
+    } else {
+        resolve_cli_or_saved(
+            "--hidpi",
+            config.hidpi,
+            1,
+            saved.map(|s| s.hidpi),
+            config.hidpi,
+        )
+    };
+    let eff_int_scale = resolve_cli_or_saved(
+        "--integer-scale",
+        config.integer_scale,
+        false,
+        saved.map(|s| s.integer_scale),
+        false,
+    );
+    let raw_edge = resolve_cli_or_saved(
+        "--max-pixel-edge",
+        config.max_pixel_edge,
+        0,
+        saved.map(|s| s.max_pixel_edge),
+        0,
+    );
+    let eff_adaptive = if has_cli_flag("--no-adaptive-quality") || config.no_adaptive_quality {
+        !config.no_adaptive_quality
+    } else {
+        saved.map(|s| s.adaptive_quality).unwrap_or(true)
+    };
+    let eff_abr_sensitivity = config.abr_sensitivity.unwrap_or_else(|| {
+        loaded_yaml
+            .map(|y| y.ipad.abr_sensitivity)
+            .unwrap_or(AbrSensitivity::Balanced)
+    });
+    let eff_half_fps_unfocused = resolve_cli_bool(
+        config.no_half_fps_unfocused,
+        "--no-half-fps-unfocused",
+        config.half_fps_unfocused,
+        "--half-fps-unfocused",
+        config.half_fps_unfocused,
+        loaded_yaml
+            .map(|y| y.ipad.half_fps_when_unfocused)
+            .unwrap_or(false),
+    );
+    let raw_web_w = resolve_cli_or_saved(
+        "--web-width",
+        config.web_width,
+        1280,
+        saved.map(|s| s.web_width).filter(|&w| w == 0 || w >= 320),
+        config.web_width,
+    );
+    let raw_web_h = resolve_cli_or_saved(
+        "--web-height",
+        config.web_height,
+        720,
+        saved.map(|s| s.web_height).filter(|&h| h == 0 || h >= 240),
+        config.web_height,
+    );
+    let (eff_web_w, eff_web_h) = normalize_opt_dims(raw_web_w, raw_web_h);
+    let eff_web_fps = resolve_cli_or_saved(
+        "--web-fps",
+        config.web_fps,
+        30,
+        saved.map(|s| s.web_fps).filter(|&f| f >= 5),
+        config.web_fps,
+    )
+    .clamp(5, 120);
+    let eff_web_br = resolve_cli_or_saved(
+        "--web-bitrate-mbps",
+        config.web_bitrate_mbps,
+        16,
+        saved.map(|s| s.web_bitrate_mbps).filter(|&b| b >= 2),
+        config.web_bitrate_mbps,
+    )
+    .clamp(2, 60);
+    let eff_web_hidpi = resolve_cli_or_saved(
+        "--web-hidpi",
+        config.web_hidpi,
+        1,
+        saved.map(|s| s.web_hidpi),
+        config.web_hidpi,
+    );
+    let eff_web_edge = resolve_cli_or_saved(
+        "--web-max-pixel-edge",
+        config.web_max_pixel_edge,
+        0,
+        saved.map(|s| s.web_max_pixel_edge),
+        0,
+    );
+    let norm_edge = normalize_opt_edge(raw_edge);
+    let eff_max_pixel_edge = if eff_low_power && eff_low_power_policy.override_video {
+        eff_low_power_policy.clamp_pixel_edge(norm_edge)
+    } else {
+        norm_edge
+    };
+    VideoSettings {
+        width: eff_w,
+        height: eff_h,
+        fps: init_fps,
+        bitrate_mbps: init_bitrate,
+        hidpi: normalize_opt_hidpi(raw_hidpi),
+        integer_scale: eff_int_scale,
+        max_pixel_edge: eff_max_pixel_edge,
+        adaptive_quality: eff_adaptive,
+        abr_sensitivity: eff_abr_sensitivity,
+        half_fps_when_unfocused: eff_half_fps_unfocused,
+        quality: init_quality,
+        web_width: eff_web_w,
+        web_height: eff_web_h,
+        web_fps: eff_web_fps,
+        web_bitrate_mbps: eff_web_br,
+        web_hidpi: normalize_opt_hidpi(eff_web_hidpi),
+        web_max_pixel_edge: normalize_opt_edge(eff_web_edge),
+        web_quality: QualityPreset::from_fps_bitrate(eff_web_fps, eff_web_br),
+    }
+}
+
+fn resolve_lock_action(
+    specific: Option<LockAction>,
+    global_cli: LockAction,
+    saved_action: Option<LockAction>,
+) -> LockAction {
+    if let Some(la) = specific {
+        la
+    } else if has_cli_flag("--on-lock") || global_cli != LockAction::Pause {
+        global_cli
+    } else {
+        saved_action.unwrap_or(global_cli)
+    }
+}
+
+fn resolve_policy_settings(
+    config: &AppConfig,
+    loaded_yaml: Option<&UserConfigFile>,
+    saved: Option<&PersistedSettings>,
+) -> ResolvedPolicySettings {
+    let lock_action_ipad = resolve_lock_action(
+        config.on_lock_ipad,
+        config.on_lock,
+        saved.map(|s| s.lock_action_ipad),
+    );
+    let lock_action_web = resolve_lock_action(
+        config.on_lock_web,
+        config.on_lock,
+        saved.map(|s| s.lock_action_web),
+    );
+    let lock_delay_secs = resolve_cli_or_saved(
+        "--on-lock-delay-secs",
+        config.on_lock_delay_secs,
+        10,
+        saved.map(|s| s.lock_delay_secs),
+        config.on_lock_delay_secs,
+    )
+    .min(3600);
+    let auto_lock_on_disconnect_secs = resolve_cli_or_saved(
+        "--auto-lock-on-disconnect-secs",
+        config.auto_lock_on_disconnect_secs,
+        0,
+        loaded_yaml.map(|y| y.auto_lock_on_disconnect_secs),
+        config.auto_lock_on_disconnect_secs,
+    )
+    .min(3600);
+    let port_idle_close_secs = resolve_cli_or_saved(
+        "--port-idle-close-secs",
+        config.port_idle_close_secs,
+        300,
+        loaded_yaml.map(|y| y.port_idle_close_secs),
+        config.port_idle_close_secs,
+    )
+    .min(86_400);
+    let wifi_send_timeout_secs = resolve_cli_or_saved(
+        "--wifi-send-timeout-secs",
+        config.wifi_send_timeout_secs,
+        crate::user_config::DEFAULT_WIFI_SEND_TIMEOUT_SECS,
+        loaded_yaml.map(|y| y.wifi_send_timeout_secs),
+        config.wifi_send_timeout_secs,
+    )
+    .clamp(
+        crate::user_config::MIN_WIFI_SEND_TIMEOUT_SECS,
+        crate::user_config::MAX_WIFI_SEND_TIMEOUT_SECS,
+    );
+    let power_policy = loaded_yaml
+        .map(|y| y.power_policy.clone())
+        .unwrap_or_default();
+    let trust_ttl_hours = resolve_cli_or_saved(
+        "--trust-ttl-hours",
+        config.trust_ttl_hours,
+        crate::user_config::DEFAULT_TRUST_TTL_HOURS,
+        loaded_yaml.map(|y| y.trust_ttl_hours),
+        config.trust_ttl_hours,
+    )
+    .min(8_760);
+    let trust_cleanup_mins = resolve_cli_or_saved(
+        "--trust-cleanup-mins",
+        config.trust_cleanup_mins,
+        crate::user_config::DEFAULT_TRUST_CLEANUP_MINS,
+        loaded_yaml.map(|y| y.trust_cleanup_mins),
+        config.trust_cleanup_mins,
+    )
+    .min(10_080);
+    let admin_cookie_ttl_hours = resolve_cli_or_saved(
+        "--admin-cookie-ttl-hours",
+        config.admin_cookie_ttl_hours,
+        crate::user_config::DEFAULT_ADMIN_COOKIE_TTL_HOURS,
+        loaded_yaml.map(|y| y.admin_cookie_ttl_hours),
+        config.admin_cookie_ttl_hours,
+    )
+    .clamp(
+        crate::user_config::MIN_ADMIN_COOKIE_TTL_HOURS,
+        crate::user_config::MAX_ADMIN_COOKIE_TTL_HOURS,
+    );
+    ResolvedPolicySettings {
+        lock_action_ipad,
+        lock_action_web,
+        lock_delay_secs,
+        auto_lock_on_disconnect_secs,
+        port_idle_close_secs,
+        wifi_send_timeout_secs,
+        power_policy,
+        trust_ttl_hours,
+        trust_cleanup_mins,
+        admin_cookie_ttl_hours,
+    }
+}
+
+fn resolve_paths_and_presets(
+    config: &AppConfig,
+    loaded_yaml: Option<&UserConfigFile>,
+    eff_low_power: bool,
+    eff_low_power_policy: &crate::user_config::LowPowerConfig,
+) -> ResolvedPathsAndPresets {
+    let mut polling = loaded_yaml.map(|y| y.polling.clone()).unwrap_or_default();
+    if eff_low_power && eff_low_power_policy.apply_low_power_polling {
+        polling = eff_low_power_policy.polling.clone();
+    }
+    polling.normalize();
+    let active_preset = loaded_yaml.and_then(|y| y.active_preset.clone());
+    let presets = loaded_yaml.map(|y| y.presets.clone()).unwrap_or_default();
+    let gestures = loaded_yaml.map(|y| y.gestures.clone()).unwrap_or_default();
+    let ffmpeg_path = if has_cli_flag("--ffmpeg-path")
+        || (!config.ffmpeg_path.trim().is_empty() && config.ffmpeg_path.trim() != "ffmpeg")
+    {
+        config.ffmpeg_path.trim().to_string()
+    } else {
+        loaded_yaml
+            .map(|y| y.ffmpeg_path.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("ffmpeg")
+            .to_string()
+    };
+    let screenshot_dir = if let Some(ref cli_dir) = config.screenshot_dir {
+        match crate::user_config::normalize_screenshot_dir(cli_dir) {
+            Ok(dir) => dir,
+            Err(e) => {
+                warn!("Ignoring invalid --screenshot-dir {:?}: {e}", cli_dir);
+                String::new()
+            }
+        }
+    } else {
+        loaded_yaml
+            .map(|y| {
+                if !y.screenshot_dir.is_empty() {
+                    y.screenshot_dir.clone()
+                } else {
+                    y.gestures.screenshot_dir.clone()
+                }
+            })
+            .unwrap_or_default()
+    };
+    let auto_screenshot = loaded_yaml
+        .map(|y| y.auto_screenshot.clone())
+        .unwrap_or_default();
+    let virtual_displays = loaded_yaml
+        .map(|y| y.virtual_displays.clone())
+        .unwrap_or_default();
+    let next_vd_id = virtual_displays
+        .iter()
+        .map(|v| v.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let allow_annotations = loaded_yaml.map(|y| y.allow_annotations).unwrap_or(true);
+    let global_hotkeys = loaded_yaml
+        .map(|y| y.global_hotkeys.clone())
+        .unwrap_or_else(crate::user_config::default_global_hotkeys);
+    ResolvedPathsAndPresets {
+        polling,
+        active_preset,
+        presets,
+        gestures,
+        ffmpeg_path,
+        screenshot_dir,
+        auto_screenshot,
+        virtual_displays,
+        next_vd_id,
+        allow_annotations,
+        global_hotkeys,
+    }
+}
+
+fn install_power_source_wakeup_callback(
+    backend: &dyn DisplayBackend,
+    activity_signal: Arc<(Mutex<u64>, Condvar)>,
+) -> bool {
+    backend.install_power_source_callback(Arc::new(move || {
+        let (ref lk, ref cv) = *activity_signal;
+        if let Ok(mut g) = lk.lock() {
+            *g = g.wrapping_add(1);
+        }
+        cv.notify_all();
+    }))
+}
+
+fn install_host_annotation_callback(
+    backend: Arc<dyn DisplayBackend>,
+    annotations: Arc<Mutex<annotation::AnnotationStore>>,
+    annotation_version: Arc<AtomicU64>,
+    activity_signal: Arc<(Mutex<u64>, Condvar)>,
+    web_subscribers: Arc<Mutex<Vec<WebSubscriberEntry>>>,
+) {
+    let backend_cb = backend.clone();
+    backend.install_host_annotation_callback(Arc::new(move |display_id, kind, x, y| {
+        let now_ms = annotation::now_unix_ms();
+        let payload_opt: Option<(u32, String)> = {
+            let Ok(mut store) = annotations.lock() else {
+                return;
+            };
+            let Some(hd) = store.host_draw.clone() else {
+                return;
+            };
+            if hd.display_id != display_id {
+                return;
+            }
+            let mut changed = false;
+            match kind {
+                0 => {
+                    if let Some(sid) = store.start_stroke(
+                        &hd.screen_id,
+                        0,
+                        "本机",
+                        &hd.color,
+                        hd.width,
+                        hd.laser,
+                        x,
+                        y,
+                        now_ms,
+                    ) {
+                        if let Some(ref mut cur_hd) = store.host_draw {
+                            cur_hd.active_stroke_id = Some(sid);
+                        }
+                        changed = true;
+                    }
+                }
+                1 => {
+                    changed = store.append_points(&hd.screen_id, 0, &[[x, y]], now_ms);
+                }
+                2 => {
+                    changed = store.finish_stroke(&hd.screen_id, 0, now_ms);
+                    if let Some(ref mut cur_hd) = store.host_draw {
+                        cur_hd.active_stroke_id = None;
+                    }
+                }
+                3 => {
+                    let _ = store.finish_stroke(&hd.screen_id, 0, now_ms);
+                    store.host_draw = None;
+                    store.touch();
+                    changed = true;
+                }
+                _ => {}
+            }
+            if changed {
+                annotation_version.store(store.version(), Ordering::Release);
+                let draw_now = store
+                    .host_draw
+                    .as_ref()
+                    .filter(|h| h.screen_id == hd.screen_id);
+                let strokes = store.strokes_for_screen(&hd.screen_id, now_ms);
+                let json = serde_json::json!({
+                    "draw_mode": draw_now.is_some(),
+                    "draw_color": draw_now.map(|h| h.color.as_str()).unwrap_or(annotation::HOST_ANNOTATION_COLOR),
+                    "draw_laser": draw_now.is_some_and(|h| h.laser),
+                    "strokes": strokes,
+                })
+                .to_string();
+                Some((display_id, json))
+            } else {
+                None
+            }
+        };
+        if let Some((did, json)) = payload_opt {
+            backend_cb.update_screen_annotations(did, &json);
+            let wakers: Vec<_> = web_subscribers
+                .lock()
+                .ok()
+                .map(|subs| {
+                    subs.iter()
+                        .filter(|s| !s.is_preview_only)
+                        .map(|s| s.tx.waker())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for w in wakers {
+                w.wake();
+            }
+            let (ref lk, ref cv) = *activity_signal;
+            if let Ok(mut g) = lk.lock() {
+                *g = g.wrapping_add(1);
+            }
+            cv.notify_all();
+        }
+    }));
+}
+
 impl SessionRegistry {
     pub fn new(config: AppConfig, backend: Arc<dyn DisplayBackend>) -> Self {
-        let config_path = match config.config_file.as_deref().map(str::trim) {
-            Some(p) if p.is_empty() || p.eq_ignore_ascii_case("none") => None,
-            Some(p) => Some(PathBuf::from(p)),
-            None => default_config_path(),
-        };
+        let config_path = resolve_config_path(&config);
+        let loaded = load_or_migrate_user_config(config_path.as_ref());
+        let saved = loaded.yaml.as_ref().map(yaml_to_persisted_settings);
 
-        // Load unified YAML config (`~/.config/idis.yaml`), migrating legacy `trusted_devices.txt`
-        // + `settings.json` automatically on first run if the YAML file does not exist yet.
-        let (loaded_yaml, migrated_or_new, config_corrupt, config_parse_error) =
-            if let Some(ref cp) = config_path {
-                crate::user_config::sweep_stale_tmp_files(cp);
-                if cp.exists() {
-                    let within_cap = std::fs::metadata(cp)
-                        .ok()
-                        .is_some_and(|m| m.len() <= crate::user_config::MAX_YAML_CONFIG_BYTES as u64);
-                    let had_legacy_mac_entries = within_cap
-                        && std::fs::read_to_string(cp).ok().is_some_and(|raw| {
-                            raw.lines().any(|line| {
-                                line.trim_start().starts_with("- mac:")
-                                    || line.trim_start().starts_with("mac:")
-                            })
-                        });
-                    match load_yaml_file(cp) {
-                        Ok(y) => {
-                            info!(
-                                "Loaded config from {} ({} trusted device(s))",
-                                cp.display(),
-                                y.trusted_devices.len()
-                            );
-                            (Some(y), had_legacy_mac_entries, false, None)
-                        }
-                        Err(e) => {
-                            let err_msg = format!("{e:#}");
-                            let path_str = cp.display().to_string();
-                            crate::log_events::emit(
-                                crate::log_events::LogEvent::ConfigReadOnlyFallback {
-                                    path: crate::log_events::Sensitive(&path_str),
-                                    err: crate::log_events::Scrubbed(&err_msg),
-                                },
-                            );
-                            (None, false, true, Some(err_msg))
-                        }
-                    }
-                } else {
-                let mut migrated = UserConfigFile::default();
-                let mut had_legacy = false;
-                let legacy_trust_path = cp
-                    .parent()
-                    .map(|d| d.join("trusted_devices.txt"))
-                    .filter(|p| p.exists())
-                    .or_else(default_trusted_devices_path);
-                if let Some(ref ltp) = legacy_trust_path {
-                    if ltp.exists() {
-                        let legacy_store = TrustStore::load(Some(ltp.clone()));
-                        migrated.trusted_devices = legacy_store.list();
-                        had_legacy = true;
-                    }
-                    if let Some(legacy_settings_path) = ltp.parent().map(|d| d.join("settings.json"))
-                    {
-                        if let Some(s) = load_persisted_settings(&legacy_settings_path) {
-                            migrated.ipad.width = s.width;
-                            migrated.ipad.height = s.height;
-                            migrated.ipad.fps = s.fps;
-                            migrated.ipad.bitrate_mbps = s.bitrate_mbps;
-                            migrated.ipad.hidpi = s.hidpi;
-                            migrated.ipad.integer_scale = s.integer_scale;
-                            migrated.ipad.max_pixel_edge = s.max_pixel_edge;
-                            migrated.ipad.adaptive_quality = s.adaptive_quality;
-                            migrated.web.width = if s.web_width >= 320 { s.web_width } else { 1280 };
-                            migrated.web.height = if s.web_height >= 240 { s.web_height } else { 720 };
-                            migrated.web.fps = s.web_fps;
-                            migrated.web.bitrate_mbps = s.web_bitrate_mbps;
-                            migrated.web.hidpi = s.web_hidpi;
-                            migrated.web.max_pixel_edge = s.web_max_pixel_edge;
-                            migrated.web_independent_screen = s.web_independent_screen;
-                            migrated.lock_action_ipad = s.lock_action_ipad;
-                            migrated.lock_action_web = s.lock_action_web;
-                            migrated.lock_delay_secs = s.lock_delay_secs;
-                            migrated.auto_max_in_flight = s.auto_max_in_flight;
-                            migrated.max_in_flight = s.max_in_flight;
-                            migrated.max_extended_screens = s.max_extended_screens;
-                            migrated.max_web_viewers = s.max_web_viewers;
-                            migrated.low_power = s.low_power;
-                            had_legacy = true;
-                        }
-                    }
-                }
-                let _ = migrated.validate_and_normalize();
-                if had_legacy {
-                    info!(
-                        "Migrated legacy settings & {} trusted device(s) into {}",
-                        migrated.trusted_devices.len(),
-                        cp.display()
-                    );
-                }
-                (Some(migrated), true, false, None)
-            }
-        } else {
-            (None, false, false, None)
-        };
-
-        let saved: Option<PersistedSettings> = loaded_yaml.as_ref().map(|y| PersistedSettings {
-            width: y.ipad.width,
-            height: y.ipad.height,
-            web_width: y.web.width,
-            web_height: y.web.height,
-            web_fps: y.web.fps,
-            web_bitrate_mbps: y.web.bitrate_mbps,
-            web_hidpi: y.web.hidpi,
-            web_max_pixel_edge: y.web.max_pixel_edge,
-            fps: y.ipad.fps,
-            bitrate_mbps: y.ipad.bitrate_mbps,
-            hidpi: y.ipad.hidpi,
-            integer_scale: y.ipad.integer_scale,
-            max_pixel_edge: y.ipad.max_pixel_edge,
-            adaptive_quality: y.ipad.adaptive_quality,
-            web_independent_screen: y.web_independent_screen,
-            lock_action_ipad: y.lock_action_ipad,
-            lock_action_web: y.lock_action_web,
-            lock_delay_secs: y.lock_delay_secs,
-            auto_max_in_flight: y.auto_max_in_flight,
-            max_in_flight: y.max_in_flight,
-            max_extended_screens: y.max_extended_screens,
-            max_web_viewers: y.max_web_viewers,
-            low_power: y.low_power,
-        });
-
-        let trust_store = if let Some(ref y) = loaded_yaml {
+        let trust_store = if let Some(ref y) = loaded.yaml {
             Arc::new(TrustStore::from_devices(
                 config_path.clone(),
                 y.trusted_devices.clone(),
@@ -641,648 +1418,60 @@ impl SessionRegistry {
             Arc::new(TrustStore::from_devices(None, Vec::new()))
         };
 
-        let eff_low_power = if config.no_low_power || has_cli_flag("--no-low-power") {
-            false
-        } else if has_cli_flag("--low-power") || config.low_power {
-            config.low_power
-        } else {
-            saved.as_ref().map(|s| s.low_power).unwrap_or(false)
-        };
-        let low_power = Arc::new(AtomicBool::new(eff_low_power));
-        let eff_allow_input = if config.no_allow_input || has_cli_flag("--no-allow-input") {
-            false
-        } else if has_cli_flag("--allow-input") || config.allow_input {
-            config.allow_input
-        } else {
-            loaded_yaml.as_ref().map(|y| y.allow_input).unwrap_or(false)
-        };
-        let allow_input = AtomicBool::new(eff_allow_input);
-        let eff_client_cursor = if config.no_client_cursor || has_cli_flag("--no-client-cursor") {
-            false
-        } else if has_cli_flag("--client-cursor") || config.client_cursor {
-            config.client_cursor
-        } else {
-            loaded_yaml
-                .as_ref()
-                .map(|y| y.client_cursor)
-                .unwrap_or(false)
-        };
-        let client_cursor = Arc::new(AtomicBool::new(eff_client_cursor));
-        let eff_sidecar_touch = if config.no_sidecar_touch || has_cli_flag("--no-sidecar-touch") {
-            false
-        } else if has_cli_flag("--sidecar-touch") || config.sidecar_touch {
-            true
-        } else {
-            loaded_yaml
-                .as_ref()
-                .map(|y| y.sidecar_touch)
-                .unwrap_or(true)
-        };
-        let sidecar_touch = Arc::new(AtomicBool::new(eff_sidecar_touch));
-        backend.set_sidecar_touch_enabled(eff_sidecar_touch);
-        let eff_web_client_cursor =
-            if config.no_web_client_cursor || has_cli_flag("--no-web-client-cursor") {
-                false
-            } else if has_cli_flag("--web-client-cursor") || config.web_client_cursor {
-                config.web_client_cursor
-            } else {
-                loaded_yaml
-                    .as_ref()
-                    .map(|y| y.web.client_cursor)
-                    .unwrap_or(false)
-            };
-        let web_client_cursor = Arc::new(AtomicBool::new(eff_web_client_cursor));
-        let eff_web_require_approval =
-            if config.no_web_require_approval || has_cli_flag("--no-web-require-approval") {
-                false
-            } else if has_cli_flag("--web-require-approval") || config.web_require_approval {
-                config.web_require_approval
-            } else {
-                loaded_yaml
-                    .as_ref()
-                    .map(|y| y.web_require_approval)
-                    .unwrap_or(false)
-            };
-        let web_require_approval = AtomicBool::new(eff_web_require_approval);
-        let eff_tls_allow_http = if config.no_tls_allow_http || has_cli_flag("--no-tls-allow-http") {
-            false
-        } else if has_cli_flag("--tls-allow-http") || config.tls_allow_http {
-            true
-        } else {
-            loaded_yaml
-                .as_ref()
-                .map(|y| y.tls_allow_http)
-                .unwrap_or(false)
-        };
-        let tls_allow_http = AtomicBool::new(eff_tls_allow_http);
-        let mut eff_low_power_policy = loaded_yaml
-            .as_ref()
-            .map(|y| y.low_power_policy.clone())
-            .unwrap_or_default();
-        eff_low_power_policy.normalize();
-        let eff_p2p = if eff_low_power && eff_low_power_policy.disable_p2p {
-            false
-        } else {
-            loaded_yaml
-                .as_ref()
-                .map(|y| y.p2p_relay_enabled)
-                .unwrap_or(true)
-        };
-        let p2p_relay_enabled = AtomicBool::new(eff_p2p);
-        let eff_max_ext = if has_cli_flag("--max-extended-screens")
-            || config.max_extended_screens != 2
-        {
-            config.max_extended_screens
-        } else {
-            saved
-                .as_ref()
-                .map(|s| s.max_extended_screens)
-                .unwrap_or(config.max_extended_screens)
-        };
-        let eff_max_web_viewers = if eff_low_power && eff_low_power_policy.pause_web_sharing {
-            0
-        } else if has_cli_flag("--max-web-viewers") || config.max_web_viewers != 0 {
-            config.max_web_viewers
-        } else {
-            saved
-                .as_ref()
-                .map(|s| s.max_web_viewers)
-                .unwrap_or(config.max_web_viewers)
-        };
-        let max_extended_screens = AtomicUsize::new(eff_max_ext);
-        let max_web_viewers = AtomicUsize::new(eff_max_web_viewers);
-        let (eff_auto_mif, eff_fixed_mif) =
-            if has_cli_flag("--max-in-flight") || config.max_in_flight != MaxInFlight::Auto {
-                match config.max_in_flight {
-                    MaxInFlight::Auto => (true, 2),
-                    MaxInFlight::Fixed(n) => (false, n.min(12)),
-                }
-            } else if let Some(ref s) = saved {
-                (s.auto_max_in_flight, s.max_in_flight.min(12))
-            } else {
-                (true, 2)
-            };
-        let auto_max_in_flight = Arc::new(AtomicBool::new(eff_auto_mif));
-        let max_in_flight = AtomicU32::new(eff_fixed_mif);
-        let can_web_independent =
-            backend.supports_virtual_display() && config.mode == crate::config::CaptureMode::Extend;
-        let requested_web_mode = if let Some(m) = config.web_screen_mode {
-            m
-        } else if let Some(ref y) = loaded_yaml {
-            if y.web_screen_mode == WebScreenMode::FollowIpad && y.web_independent_screen {
-                WebScreenMode::Independent
-            } else {
-                y.web_screen_mode
-            }
-        } else if saved.as_ref().is_some_and(|s| s.web_independent_screen) {
-            WebScreenMode::Independent
-        } else {
-            WebScreenMode::FollowIpad
-        };
-        let eff_web_mode = if requested_web_mode == WebScreenMode::Independent && !can_web_independent {
-            warn!(
-                "--web-screen-mode independent ignored: independent virtual display is only supported in macOS Extend mode"
-            );
-            WebScreenMode::FollowIpad
-        } else {
-            requested_web_mode
-        };
-        let eff_ipad_mode = if has_cli_flag("--mode") || config.mode != crate::config::CaptureMode::Extend {
-            if config.mode == crate::config::CaptureMode::Main {
-                crate::config::IpadScreenMode::Main
-            } else {
-                crate::config::IpadScreenMode::Extend
-            }
-        } else {
-            loaded_yaml
-                .as_ref()
-                .map(|y| y.ipad_screen_mode)
-                .unwrap_or(crate::config::IpadScreenMode::Extend)
-        };
-        let eff_ipad_mirror_screen = loaded_yaml
-            .as_ref()
-            .map(|y| crate::user_config::normalize_mirror_screen_id(&y.ipad.mirror_screen))
-            .unwrap_or_else(|| "main".to_string());
-        let eff_web_mirror_screen = loaded_yaml
-            .as_ref()
-            .map(|y| crate::user_config::normalize_mirror_screen_id(&y.web.mirror_screen))
-            .unwrap_or_else(|| "main".to_string());
-        let ipad_screen_mode = Arc::new(AtomicU8::new(eff_ipad_mode.as_u8()));
-        let web_screen_mode = Arc::new(AtomicU8::new(eff_web_mode.as_u8()));
-        let (init_fps, init_bitrate, init_quality) = match config.quality {
-            Some(q) => {
-                let (f, b) = q.defaults();
-                (f, b, q)
-            }
-            None => {
-                let explicit_fps = has_cli_flag("--fps") || config.fps != 30;
-                let explicit_br = has_cli_flag("--bitrate-mbps") || config.bitrate_mbps != 16;
-                let eff_fps = if explicit_fps {
-                    config.fps
-                } else if eff_low_power && eff_low_power_policy.override_video {
-                    eff_low_power_policy.fps
-                } else {
-                    saved.as_ref().map(|s| s.fps).unwrap_or(config.fps)
-                };
-                let eff_br = if explicit_br {
-                    config.bitrate_mbps
-                } else if eff_low_power && eff_low_power_policy.override_video {
-                    eff_low_power_policy.bitrate_mbps
-                } else {
-                    saved
-                        .as_ref()
-                        .map(|s| s.bitrate_mbps)
-                        .unwrap_or(config.bitrate_mbps)
-                };
-                (
-                    eff_fps.clamp(5, 120),
-                    eff_br.clamp(2, 60),
-                    QualityPreset::from_fps_bitrate(eff_fps, eff_br),
-                )
-            }
-        };
-        let raw_w = if has_cli_flag("--width") || config.width != 0 {
-            config.width
-        } else {
-            saved.as_ref().map(|s| s.width).unwrap_or(0)
-        };
-        let raw_h = if has_cli_flag("--height") || config.height != 0 {
-            config.height
-        } else {
-            saved.as_ref().map(|s| s.height).unwrap_or(0)
-        };
-        let (eff_w, eff_h) = if raw_w >= 320 && raw_h >= 240 {
-            (raw_w.clamp(320, 3840) & !1, raw_h.clamp(240, 2160) & !1)
-        } else {
-            (0, 0)
-        };
-        let raw_hidpi = if eff_low_power && eff_low_power_policy.override_video {
-            eff_low_power_policy.hidpi
-        } else if has_cli_flag("--hidpi") || config.hidpi != 1 {
-            config.hidpi
-        } else {
-            saved.as_ref().map(|s| s.hidpi).unwrap_or(config.hidpi)
-        };
-        let eff_int_scale = if has_cli_flag("--integer-scale") || config.integer_scale {
-            config.integer_scale
-        } else {
-            saved.as_ref().map(|s| s.integer_scale).unwrap_or(false)
-        };
-        let raw_edge = if has_cli_flag("--max-pixel-edge") || config.max_pixel_edge != 0 {
-            config.max_pixel_edge
-        } else {
-            saved.as_ref().map(|s| s.max_pixel_edge).unwrap_or(0)
-        };
-        let eff_adaptive = if has_cli_flag("--no-adaptive-quality") || config.no_adaptive_quality {
-            !config.no_adaptive_quality
-        } else {
-            saved.as_ref().map(|s| s.adaptive_quality).unwrap_or(true)
-        };
-        let eff_abr_sensitivity = config.abr_sensitivity.unwrap_or_else(|| {
-            loaded_yaml
-                .as_ref()
-                .map(|y| y.ipad.abr_sensitivity)
-                .unwrap_or(AbrSensitivity::Balanced)
-        });
-        let eff_half_fps_unfocused =
-            if config.no_half_fps_unfocused || has_cli_flag("--no-half-fps-unfocused") {
-                false
-            } else if has_cli_flag("--half-fps-unfocused") || config.half_fps_unfocused {
-                config.half_fps_unfocused
-            } else {
-                loaded_yaml
-                    .as_ref()
-                    .map(|y| y.ipad.half_fps_when_unfocused)
-                    .unwrap_or(false)
-            };
-        let eff_lock_ipad = if let Some(la) = config.on_lock_ipad {
-            la
-        } else if has_cli_flag("--on-lock") || config.on_lock != LockAction::Pause {
-            config.on_lock
-        } else {
-            saved
-                .as_ref()
-                .map(|s| s.lock_action_ipad)
-                .unwrap_or(config.on_lock)
-        };
-        let eff_lock_web = if let Some(la) = config.on_lock_web {
-            la
-        } else if has_cli_flag("--on-lock") || config.on_lock != LockAction::Pause {
-            config.on_lock
-        } else {
-            saved
-                .as_ref()
-                .map(|s| s.lock_action_web)
-                .unwrap_or(config.on_lock)
-        };
-        let eff_lock_delay = if has_cli_flag("--on-lock-delay-secs") || config.on_lock_delay_secs != 10 {
-            config.on_lock_delay_secs
-        } else {
-            saved
-                .as_ref()
-                .map(|s| s.lock_delay_secs)
-                .unwrap_or(config.on_lock_delay_secs)
-        }
-        .min(3600);
-        let eff_auto_lock_disconnect = if has_cli_flag("--auto-lock-on-disconnect-secs")
-            || config.auto_lock_on_disconnect_secs != 0
-        {
-            config.auto_lock_on_disconnect_secs
-        } else {
-            loaded_yaml
-                .as_ref()
-                .map(|y| y.auto_lock_on_disconnect_secs)
-                .unwrap_or(config.auto_lock_on_disconnect_secs)
-        }
-        .min(3600);
-        let eff_port_idle_close =
-            if has_cli_flag("--port-idle-close-secs") || config.port_idle_close_secs != 300 {
-                config.port_idle_close_secs
-            } else {
-                loaded_yaml
-                    .as_ref()
-                    .map(|y| y.port_idle_close_secs)
-                    .unwrap_or(config.port_idle_close_secs)
-            }
-            .min(86_400);
-        let eff_wifi_send_timeout = if has_cli_flag("--wifi-send-timeout-secs")
-            || config.wifi_send_timeout_secs != crate::user_config::DEFAULT_WIFI_SEND_TIMEOUT_SECS
-        {
-            config.wifi_send_timeout_secs
-        } else {
-            loaded_yaml
-                .as_ref()
-                .map(|y| y.wifi_send_timeout_secs)
-                .unwrap_or(config.wifi_send_timeout_secs)
-        }
-        .clamp(
-            crate::user_config::MIN_WIFI_SEND_TIMEOUT_SECS,
-            crate::user_config::MAX_WIFI_SEND_TIMEOUT_SECS,
+        let ctrl = resolve_control_and_limits(&config, loaded.yaml.as_ref(), saved.as_ref());
+        backend.set_sidecar_touch_enabled(ctrl.sidecar_touch);
+
+        let modes = resolve_screen_modes(
+            &config,
+            loaded.yaml.as_ref(),
+            saved.as_ref(),
+            backend.as_ref(),
         );
-        let eff_power_policy = loaded_yaml
-            .as_ref()
-            .map(|y| y.power_policy.clone())
-            .unwrap_or_default();
+        let init_video = resolve_initial_video_settings(
+            &config,
+            loaded.yaml.as_ref(),
+            saved.as_ref(),
+            ctrl.low_power,
+            &ctrl.low_power_policy,
+        );
+        let policies = resolve_policy_settings(&config, loaded.yaml.as_ref(), saved.as_ref());
         let init_power_status = backend.power_status();
         let init_power_source = match init_power_status.source {
             crate::platform::PowerSourceKind::Unknown => None,
             s => Some(s),
         };
-        let eff_trust_ttl_hours = if has_cli_flag("--trust-ttl-hours")
-            || config.trust_ttl_hours != crate::user_config::DEFAULT_TRUST_TTL_HOURS
-        {
-            config.trust_ttl_hours
-        } else {
-            loaded_yaml
-                .as_ref()
-                .map(|y| y.trust_ttl_hours)
-                .unwrap_or(config.trust_ttl_hours)
-        }
-        .min(8_760);
-        let eff_trust_cleanup_mins = if has_cli_flag("--trust-cleanup-mins")
-            || config.trust_cleanup_mins != crate::user_config::DEFAULT_TRUST_CLEANUP_MINS
-        {
-            config.trust_cleanup_mins
-        } else {
-            loaded_yaml
-                .as_ref()
-                .map(|y| y.trust_cleanup_mins)
-                .unwrap_or(config.trust_cleanup_mins)
-        }
-        .min(10_080);
-        let eff_admin_cookie_ttl_hours = if has_cli_flag("--admin-cookie-ttl-hours")
-            || config.admin_cookie_ttl_hours != crate::user_config::DEFAULT_ADMIN_COOKIE_TTL_HOURS
-        {
-            config.admin_cookie_ttl_hours
-        } else {
-            loaded_yaml
-                .as_ref()
-                .map(|y| y.admin_cookie_ttl_hours)
-                .unwrap_or(config.admin_cookie_ttl_hours)
-        }
-        .clamp(
-            crate::user_config::MIN_ADMIN_COOKIE_TTL_HOURS,
-            crate::user_config::MAX_ADMIN_COOKIE_TTL_HOURS,
+        let extra = resolve_paths_and_presets(
+            &config,
+            loaded.yaml.as_ref(),
+            ctrl.low_power,
+            &ctrl.low_power_policy,
         );
-        let raw_web_w = if has_cli_flag("--web-width") || config.web_width != 1280 {
-            config.web_width
-        } else {
-            saved
-                .as_ref()
-                .map(|s| s.web_width)
-                .filter(|&w| w == 0 || w >= 320)
-                .unwrap_or(config.web_width)
-        };
-        let raw_web_h = if has_cli_flag("--web-height") || config.web_height != 720 {
-            config.web_height
-        } else {
-            saved
-                .as_ref()
-                .map(|s| s.web_height)
-                .filter(|&h| h == 0 || h >= 240)
-                .unwrap_or(config.web_height)
-        };
-        let (eff_web_w, eff_web_h) = if raw_web_w >= 320 && raw_web_h >= 240 {
-            (raw_web_w.clamp(320, 3840) & !1, raw_web_h.clamp(240, 2160) & !1)
-        } else {
-            (0, 0)
-        };
-        let eff_web_fps = if has_cli_flag("--web-fps") || config.web_fps != 30 {
-            config.web_fps
-        } else {
-            saved
-                .as_ref()
-                .map(|s| s.web_fps)
-                .filter(|&f| f >= 5)
-                .unwrap_or(config.web_fps)
-        }
-        .clamp(5, 120);
-        let eff_web_br = if has_cli_flag("--web-bitrate-mbps") || config.web_bitrate_mbps != 16 {
-            config.web_bitrate_mbps
-        } else {
-            saved
-                .as_ref()
-                .map(|s| s.web_bitrate_mbps)
-                .filter(|&b| b >= 2)
-                .unwrap_or(config.web_bitrate_mbps)
-        }
-        .clamp(2, 60);
-        let eff_web_hidpi = if has_cli_flag("--web-hidpi") || config.web_hidpi != 1 {
-            config.web_hidpi
-        } else {
-            saved.as_ref().map(|s| s.web_hidpi).unwrap_or(config.web_hidpi)
-        };
-        let eff_web_edge = if has_cli_flag("--web-max-pixel-edge") || config.web_max_pixel_edge != 0 {
-            config.web_max_pixel_edge
-        } else {
-            saved.as_ref().map(|s| s.web_max_pixel_edge).unwrap_or(0)
-        };
-        let init_video = VideoSettings {
-            width: eff_w,
-            height: eff_h,
-            fps: init_fps,
-            bitrate_mbps: init_bitrate,
-            hidpi: if raw_hidpi >= 2 { 2 } else { 1 },
-            integer_scale: eff_int_scale,
-            max_pixel_edge: {
-                let norm = if raw_edge >= 640 {
-                    raw_edge.clamp(640, WEB_MAX_PIXEL_EDGE) & !1
-                } else {
-                    0
-                };
-                if eff_low_power && eff_low_power_policy.override_video {
-                    eff_low_power_policy.clamp_pixel_edge(norm)
-                } else {
-                    norm
-                }
-            },
-            adaptive_quality: eff_adaptive,
-            abr_sensitivity: eff_abr_sensitivity,
-            half_fps_when_unfocused: eff_half_fps_unfocused,
-            quality: init_quality,
-            web_width: eff_web_w,
-            web_height: eff_web_h,
-            web_fps: eff_web_fps,
-            web_bitrate_mbps: eff_web_br,
-            web_hidpi: if eff_web_hidpi >= 2 { 2 } else { 1 },
-            web_max_pixel_edge: if eff_web_edge >= 640 {
-                eff_web_edge.clamp(640, WEB_MAX_PIXEL_EDGE) & !1
-            } else {
-                0
-            },
-            web_quality: QualityPreset::from_fps_bitrate(eff_web_fps, eff_web_br),
-        };
-        let mut init_polling = loaded_yaml
-            .as_ref()
-            .map(|y| y.polling.clone())
-            .unwrap_or_default();
-        if eff_low_power && eff_low_power_policy.apply_low_power_polling {
-            init_polling = eff_low_power_policy.polling.clone();
-        }
-        init_polling.normalize();
-        let init_baseline = loaded_yaml.clone().unwrap_or_default();
-        let init_active_preset = loaded_yaml.as_ref().and_then(|y| y.active_preset.clone());
-        let init_presets = loaded_yaml
-            .as_ref()
-            .map(|y| y.presets.clone())
-            .unwrap_or_default();
-        let init_gestures = loaded_yaml
-            .as_ref()
-            .map(|y| y.gestures.clone())
-            .unwrap_or_default();
-        let init_ffmpeg_path = if has_cli_flag("--ffmpeg-path")
-            || (!config.ffmpeg_path.trim().is_empty() && config.ffmpeg_path.trim() != "ffmpeg")
-        {
-            config.ffmpeg_path.trim().to_string()
-        } else {
-            loaded_yaml
-                .as_ref()
-                .map(|y| y.ffmpeg_path.as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("ffmpeg")
-                .to_string()
-        };
-        let init_screenshot_dir = if let Some(ref cli_dir) = config.screenshot_dir {
-            match crate::user_config::normalize_screenshot_dir(cli_dir) {
-                Ok(dir) => dir,
-                Err(e) => {
-                    warn!("Ignoring invalid --screenshot-dir {:?}: {e}", cli_dir);
-                    String::new()
-                }
-            }
-        } else {
-            loaded_yaml
-                .as_ref()
-                .map(|y| {
-                    if !y.screenshot_dir.is_empty() {
-                        y.screenshot_dir.clone()
-                    } else {
-                        y.gestures.screenshot_dir.clone()
-                    }
-                })
-                .unwrap_or_default()
-        };
-        let init_auto_screenshot = loaded_yaml
-            .as_ref()
-            .map(|y| y.auto_screenshot.clone())
-            .unwrap_or_default();
-        let init_virtual_displays = loaded_yaml
-            .as_ref()
-            .map(|y| y.virtual_displays.clone())
-            .unwrap_or_default();
-        let next_vd_id = init_virtual_displays
-            .iter()
-            .map(|v| v.id)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
-        let allow_annotations = Arc::new(AtomicBool::new(
-            loaded_yaml
-                .as_ref()
-                .map(|y| y.allow_annotations)
-                .unwrap_or(true),
-        ));
-        let init_global_hotkeys = loaded_yaml
-            .as_ref()
-            .map(|y| y.global_hotkeys.clone())
-            .unwrap_or_else(crate::user_config::default_global_hotkeys);
+        let init_baseline = loaded.yaml.unwrap_or_default();
+
         let annotations = Arc::new(Mutex::new(annotation::AnnotationStore::default()));
         let annotation_version = Arc::new(AtomicU64::new(1));
-        let sessions: Arc<Mutex<HashMap<String, ClientSession>>> = Arc::new(Mutex::new(HashMap::new()));
+        let sessions: Arc<Mutex<HashMap<String, ClientSession>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let standalone_virtual_displays: Arc<Mutex<Vec<StandaloneVirtualDisplayEntry>>> =
             Arc::new(Mutex::new(Vec::new()));
         let standalone_web_capture: Arc<Mutex<Option<ActiveCapture>>> = Arc::new(Mutex::new(None));
         let custom_web_captures: Arc<Mutex<HashMap<String, ActiveCapture>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let web_subscribers: Arc<Mutex<Vec<WebSubscriberEntry>>> = Arc::new(Mutex::new(Vec::new()));
+        let web_subscribers: Arc<Mutex<Vec<WebSubscriberEntry>>> =
+            Arc::new(Mutex::new(Vec::new()));
         let activity_signal = Arc::new((Mutex::new(0u64), Condvar::new()));
-        let sig_for_power = activity_signal.clone();
-        let power_events_active = backend.install_power_source_callback(Arc::new(move || {
-            let (ref lk, ref cv) = *sig_for_power;
-            if let Ok(mut g) = lk.lock() {
-                *g = g.wrapping_add(1);
-            }
-            cv.notify_all();
-        }));
-        {
-            let annot_cb = annotations.clone();
-            let annot_ver_cb = annotation_version.clone();
-            let backend_cb = backend.clone();
-            let sig_cb = activity_signal.clone();
-            let web_subs_cb = web_subscribers.clone();
-            backend.install_host_annotation_callback(Arc::new(move |display_id, kind, x, y| {
-                let now_ms = annotation::now_unix_ms();
-                let payload_opt: Option<(u32, String)> = {
-                    let Ok(mut store) = annot_cb.lock() else {
-                        return;
-                    };
-                    let Some(hd) = store.host_draw.clone() else {
-                        return;
-                    };
-                    if hd.display_id != display_id {
-                        return;
-                    }
-                    let mut changed = false;
-                    match kind {
-                        0 => {
-                            if let Some(sid) = store.start_stroke(
-                                &hd.screen_id,
-                                0,
-                                "本机",
-                                &hd.color,
-                                hd.width,
-                                hd.laser,
-                                x,
-                                y,
-                                now_ms,
-                            ) {
-                                if let Some(ref mut cur_hd) = store.host_draw {
-                                    cur_hd.active_stroke_id = Some(sid);
-                                }
-                                changed = true;
-                            }
-                        }
-                        1 => {
-                            changed = store.append_points(&hd.screen_id, 0, &[[x, y]], now_ms);
-                        }
-                        2 => {
-                            changed = store.finish_stroke(&hd.screen_id, 0, now_ms);
-                            if let Some(ref mut cur_hd) = store.host_draw {
-                                cur_hd.active_stroke_id = None;
-                            }
-                        }
-                        3 => {
-                            let _ = store.finish_stroke(&hd.screen_id, 0, now_ms);
-                            store.host_draw = None;
-                            store.touch();
-                            changed = true;
-                        }
-                        _ => {}
-                    }
-                    if changed {
-                        annot_ver_cb.store(store.version(), Ordering::Release);
-                        let draw_now = store
-                            .host_draw
-                            .as_ref()
-                            .filter(|h| h.screen_id == hd.screen_id);
-                        let strokes = store.strokes_for_screen(&hd.screen_id, now_ms);
-                        let json = serde_json::json!({
-                            "draw_mode": draw_now.is_some(),
-                            "draw_color": draw_now.map(|h| h.color.as_str()).unwrap_or(annotation::HOST_ANNOTATION_COLOR),
-                            "draw_laser": draw_now.is_some_and(|h| h.laser),
-                            "strokes": strokes,
-                        })
-                        .to_string();
-                        Some((display_id, json))
-                    } else {
-                        None
-                    }
-                };
-                if let Some((did, json)) = payload_opt {
-                    backend_cb.update_screen_annotations(did, &json);
-                    let wakers: Vec<_> = web_subs_cb
-                        .lock()
-                        .ok()
-                        .map(|subs| {
-                            subs.iter()
-                                .filter(|s| !s.is_preview_only)
-                                .map(|s| s.tx.waker())
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    for w in wakers {
-                        w.wake();
-                    }
-                    let (ref lk, ref cv) = *sig_cb;
-                    if let Ok(mut g) = lk.lock() {
-                        *g = g.wrapping_add(1);
-                    }
-                    cv.notify_all();
-                }
-            }));
-        }
+        let power_events_active =
+            install_power_source_wakeup_callback(backend.as_ref(), activity_signal.clone());
+        install_host_annotation_callback(
+            backend.clone(),
+            annotations.clone(),
+            annotation_version.clone(),
+            activity_signal.clone(),
+            web_subscribers.clone(),
+        );
         if backend.supports_global_hotkeys() {
-            let bindings = crate::user_config::resolve_global_hotkey_bindings(&init_global_hotkeys);
+            let bindings =
+                crate::user_config::resolve_global_hotkey_bindings(&extra.global_hotkeys);
             backend.set_global_hotkeys(&bindings);
         }
         let reg = Self {
@@ -1290,8 +1479,8 @@ impl SessionRegistry {
             backend,
             trust_store,
             config_path,
-            config_read_only_corrupt: AtomicBool::new(config_corrupt),
-            config_parse_error: Mutex::new(config_parse_error),
+            config_read_only_corrupt: AtomicBool::new(loaded.corrupt),
+            config_parse_error: Mutex::new(loaded.parse_error),
             persisted_baseline: Mutex::new(init_baseline),
             config_save_batch_depth: AtomicUsize::new(0),
             config_save_batch_dirty: AtomicBool::new(false),
@@ -1303,40 +1492,40 @@ impl SessionRegistry {
             close_web_sharing_handler: Mutex::new(None),
             power_wifi_toggle_handler: Mutex::new(None),
             power_web_toggle_handler: Mutex::new(None),
-            allow_input,
-            allow_annotations,
+            allow_input: AtomicBool::new(ctrl.allow_input),
+            allow_annotations: Arc::new(AtomicBool::new(extra.allow_annotations)),
             annotations,
             annotation_version,
-            global_hotkeys: Mutex::new(init_global_hotkeys),
+            global_hotkeys: Mutex::new(extra.global_hotkeys),
             last_hotkey: Mutex::new(None),
-            client_cursor,
-            sidecar_touch,
-            web_client_cursor,
-            web_require_approval,
+            client_cursor: Arc::new(AtomicBool::new(ctrl.client_cursor)),
+            sidecar_touch: Arc::new(AtomicBool::new(ctrl.sidecar_touch)),
+            web_client_cursor: Arc::new(AtomicBool::new(ctrl.web_client_cursor)),
+            web_require_approval: AtomicBool::new(ctrl.web_require_approval),
             input_counters: InputCounters::default(),
-            low_power,
-            low_power_policy: Arc::new(Mutex::new(eff_low_power_policy)),
+            low_power: Arc::new(AtomicBool::new(ctrl.low_power)),
+            low_power_policy: Arc::new(Mutex::new(ctrl.low_power_policy)),
             low_power_snapshot: Mutex::new(None),
             power_policy_activated_low_power: AtomicBool::new(false),
             power_events_active: AtomicBool::new(power_events_active),
-            p2p_relay_enabled,
-            max_extended_screens,
-            max_web_viewers,
-            auto_max_in_flight,
-            max_in_flight,
+            p2p_relay_enabled: AtomicBool::new(ctrl.p2p_relay_enabled),
+            max_extended_screens: AtomicUsize::new(ctrl.max_extended_screens),
+            max_web_viewers: AtomicUsize::new(ctrl.max_web_viewers),
+            auto_max_in_flight: Arc::new(AtomicBool::new(ctrl.auto_max_in_flight)),
+            max_in_flight: AtomicU32::new(ctrl.max_in_flight),
             video: Arc::new(Mutex::new(init_video)),
-            polling: Arc::new(Mutex::new(init_polling)),
-            active_preset: Mutex::new(init_active_preset),
-            presets: Mutex::new(init_presets),
-            gestures: Mutex::new(init_gestures),
-            screenshot_dir: Arc::new(Mutex::new(init_screenshot_dir)),
+            polling: Arc::new(Mutex::new(extra.polling)),
+            active_preset: Mutex::new(extra.active_preset),
+            presets: Mutex::new(extra.presets),
+            gestures: Mutex::new(extra.gestures),
+            screenshot_dir: Arc::new(Mutex::new(extra.screenshot_dir)),
             auto_screenshot: Arc::new(auto_screenshot::AutoScreenshotManager::new(
-                init_auto_screenshot,
+                extra.auto_screenshot,
             )),
-            ffmpeg_path: Arc::new(Mutex::new(init_ffmpeg_path)),
+            ffmpeg_path: Arc::new(Mutex::new(extra.ffmpeg_path)),
             last_gesture: Mutex::new(None),
             last_capture_error: Arc::new(Mutex::new(None)),
-            next_virtual_display_id: AtomicU64::new(next_vd_id),
+            next_virtual_display_id: AtomicU64::new(extra.next_vd_id),
             virtual_display_shutdown_epoch: AtomicU64::new(1),
             virtual_display_op_lock: Mutex::new(()),
             screen_label_epoch: AtomicU64::new(1),
@@ -1355,31 +1544,33 @@ impl SessionRegistry {
             standalone_web_resume_after: Mutex::new(None),
             web_abr_accum: Arc::new(WebAbrAccum::default()),
             client_cursor_wake: Arc::new((Mutex::new(()), Condvar::new())),
-            ipad_screen_mode,
-            ipad_mirror_screen: Mutex::new(eff_ipad_mirror_screen),
-            web_screen_mode,
-            web_mirror_screen: Mutex::new(eff_web_mirror_screen),
+            ipad_screen_mode: Arc::new(AtomicU8::new(modes.ipad_mode.as_u8())),
+            ipad_mirror_screen: Mutex::new(modes.ipad_mirror_screen),
+            web_screen_mode: Arc::new(AtomicU8::new(modes.web_mode.as_u8())),
+            web_mirror_screen: Mutex::new(modes.web_mirror_screen),
             web_follow_ipad_session_id: Arc::new(AtomicU64::new(0)),
             web_controller_id: Arc::new(AtomicU64::new(0)),
             web_controller_mouse_down: Arc::new(Mutex::new(None)),
             last_sas_sent: Mutex::new(None),
             web_source_epoch: Arc::new(AtomicU64::new(1)),
-            lock_action_ipad: Mutex::new(eff_lock_ipad),
-            lock_action_web: Mutex::new(eff_lock_web),
-            lock_delay_secs: AtomicU64::new(eff_lock_delay),
-            auto_lock_on_disconnect_secs: Arc::new(AtomicU64::new(eff_auto_lock_disconnect)),
+            lock_action_ipad: Mutex::new(policies.lock_action_ipad),
+            lock_action_web: Mutex::new(policies.lock_action_web),
+            lock_delay_secs: AtomicU64::new(policies.lock_delay_secs),
+            auto_lock_on_disconnect_secs: Arc::new(AtomicU64::new(
+                policies.auto_lock_on_disconnect_secs,
+            )),
             auto_lock_deadline: Arc::new(Mutex::new(None)),
-            port_idle_close_secs: AtomicU64::new(eff_port_idle_close),
-            wifi_send_timeout_secs: Arc::new(AtomicU64::new(eff_wifi_send_timeout)),
-            power_policy: Mutex::new(eff_power_policy),
+            port_idle_close_secs: AtomicU64::new(policies.port_idle_close_secs),
+            wifi_send_timeout_secs: Arc::new(AtomicU64::new(policies.wifi_send_timeout_secs)),
+            power_policy: Mutex::new(policies.power_policy),
             last_observed_power_source: Mutex::new(init_power_source),
             last_power_status: Mutex::new(init_power_status),
             power_policy_last_action: Mutex::new(None),
             power_policy_last_transition_unix: AtomicU64::new(0),
-            trust_ttl_hours: AtomicU64::new(eff_trust_ttl_hours),
-            trust_cleanup_mins: AtomicU64::new(eff_trust_cleanup_mins),
-            admin_cookie_ttl_hours: AtomicU64::new(eff_admin_cookie_ttl_hours),
-            tls_allow_http,
+            trust_ttl_hours: AtomicU64::new(policies.trust_ttl_hours),
+            trust_cleanup_mins: AtomicU64::new(policies.trust_cleanup_mins),
+            admin_cookie_ttl_hours: AtomicU64::new(policies.admin_cookie_ttl_hours),
+            tls_allow_http: AtomicBool::new(ctrl.tls_allow_http),
             host_lock_mutex: Mutex::new(()),
             lock_apply_mutex: Mutex::new(()),
             lock_state_epoch: AtomicU64::new(1),
@@ -1400,10 +1591,10 @@ impl SessionRegistry {
             tty_reader_started: AtomicBool::new(false),
             cached_shareable_windows: Mutex::new(None),
         };
-        if !init_virtual_displays.is_empty() {
-            reg.restore_virtual_displays_from_config(&init_virtual_displays);
+        if !extra.virtual_displays.is_empty() {
+            reg.restore_virtual_displays_from_config(&extra.virtual_displays);
         }
-        if migrated_or_new {
+        if loaded.migrated_or_new {
             reg.persist_current_settings();
         }
         if !reg.is_config_corrupt() {
@@ -1717,6 +1908,135 @@ impl SessionRegistry {
         self.power_events_active.load(Ordering::Acquire)
     }
 
+    fn invoke_power_wifi_toggle(&self, open: bool) -> bool {
+        let cb = self
+            .power_wifi_toggle_handler
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        cb.is_some_and(|f| f(open))
+    }
+
+    fn invoke_power_web_toggle(&self, open: bool) -> bool {
+        let cb = self
+            .power_web_toggle_handler
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        cb.is_some_and(|f| f(open))
+    }
+
+    fn format_power_policy_summary(
+        prefix: &str,
+        port_verb: &str,
+        ipad_changed: bool,
+        web_changed: bool,
+        mode_action: Option<&str>,
+    ) -> String {
+        let mut actions = Vec::new();
+        let mut ports = Vec::new();
+        if ipad_changed {
+            ports.push("iPad Wi-Fi");
+        }
+        if web_changed {
+            ports.push("网页分享");
+        }
+        if !ports.is_empty() {
+            actions.push(format!("{port_verb} {} 端口", ports.join("、")));
+        }
+        if let Some(action) = mode_action {
+            actions.push(action.to_string());
+        }
+        format!("{prefix}：已自动{}", actions.join("并"))
+    }
+
+    fn apply_power_unplugged_policy(
+        &self,
+        policy: &crate::user_config::PowerPolicyConfig,
+    ) -> Option<String> {
+        let ipad_closed = if policy.toggle_ipad_wifi {
+            self.invoke_power_wifi_toggle(false)
+        } else {
+            false
+        };
+        let web_closed = if policy.toggle_web_sharing {
+            self.invoke_power_web_toggle(false)
+        } else {
+            false
+        };
+        let lp_enabled = if policy.auto_low_power && !self.is_low_power() {
+            self.power_policy_activated_low_power
+                .store(true, Ordering::Release);
+            self.set_low_power_runtime(true);
+            true
+        } else {
+            false
+        };
+        if !ipad_closed && !web_closed && !lp_enabled {
+            return None;
+        }
+        if ipad_closed || web_closed {
+            crate::log_events::emit(
+                crate::log_events::LogEvent::PowerPolicyUnpluggedPortsClosed {
+                    ipad_wifi: crate::log_events::Public(ipad_closed),
+                    web_sharing: crate::log_events::Public(web_closed),
+                },
+            );
+        }
+        Some(Self::format_power_policy_summary(
+            "拔掉电源",
+            "关闭",
+            ipad_closed,
+            web_closed,
+            lp_enabled.then_some("开启省电模式"),
+        ))
+    }
+
+    fn apply_power_charging_policy(
+        &self,
+        policy: &crate::user_config::PowerPolicyConfig,
+    ) -> Option<String> {
+        let lp_restored = if policy.auto_low_power
+            && self
+                .power_policy_activated_low_power
+                .swap(false, Ordering::AcqRel)
+            && self.is_low_power()
+        {
+            self.set_low_power_runtime(false);
+            true
+        } else {
+            false
+        };
+        let ipad_opened = if policy.toggle_ipad_wifi {
+            self.invoke_power_wifi_toggle(true)
+        } else {
+            false
+        };
+        let web_opened = if policy.toggle_web_sharing {
+            self.invoke_power_web_toggle(true)
+        } else {
+            false
+        };
+        if !ipad_opened && !web_opened && !lp_restored {
+            return None;
+        }
+        if ipad_opened || web_opened {
+            crate::log_events::emit(
+                crate::log_events::LogEvent::PowerPolicyChargingPortsOpened {
+                    ipad_wifi: crate::log_events::Public(ipad_opened),
+                    web_sharing: crate::log_events::Public(web_opened),
+                },
+            );
+        }
+        Some(Self::format_power_policy_summary(
+            "开始充电",
+            "打开",
+            ipad_opened,
+            web_opened,
+            lp_restored.then_some("恢复标准模式"),
+        ))
+    }
+
     /// Poll host AC/battery power source and apply edge-triggered actions on transitions:
     /// - `AcPower -> Battery` (unplugged): close enabled iPad Wi-Fi / Web sharing ports and/or enable runtime low-power mode.
     /// - `Battery -> AcPower` (charging / plugged in): open enabled iPad Wi-Fi / Web sharing ports and/or exit auto-enabled low-power mode.
@@ -1750,118 +2070,12 @@ impl SessionRegistry {
             return None;
         }
 
-        let invoke_wifi = |open: bool| -> bool {
-            let cb = self
-                .power_wifi_toggle_handler
-                .lock()
-                .ok()
-                .and_then(|g| g.clone());
-            cb.is_some_and(|f| f(open))
-        };
-        let invoke_web = |open: bool| -> bool {
-            let cb = self
-                .power_web_toggle_handler
-                .lock()
-                .ok()
-                .and_then(|g| g.clone());
-            cb.is_some_and(|f| f(open))
-        };
-
         let summary = match (prev, next) {
             (PowerSourceKind::AcPower, PowerSourceKind::Battery) => {
-                let ipad_closed = if policy.toggle_ipad_wifi {
-                    invoke_wifi(false)
-                } else {
-                    false
-                };
-                let web_closed = if policy.toggle_web_sharing {
-                    invoke_web(false)
-                } else {
-                    false
-                };
-                let lp_enabled = if policy.auto_low_power && !self.is_low_power() {
-                    self.power_policy_activated_low_power
-                        .store(true, Ordering::Release);
-                    self.set_low_power_runtime(true);
-                    true
-                } else {
-                    false
-                };
-                if !ipad_closed && !web_closed && !lp_enabled {
-                    return None;
-                }
-                if ipad_closed || web_closed {
-                    crate::log_events::emit(
-                        crate::log_events::LogEvent::PowerPolicyUnpluggedPortsClosed {
-                            ipad_wifi: crate::log_events::Public(ipad_closed),
-                            web_sharing: crate::log_events::Public(web_closed),
-                        },
-                    );
-                }
-                let mut actions = Vec::new();
-                let mut ports = Vec::new();
-                if ipad_closed {
-                    ports.push("iPad Wi-Fi");
-                }
-                if web_closed {
-                    ports.push("网页分享");
-                }
-                if !ports.is_empty() {
-                    actions.push(format!("关闭 {} 端口", ports.join("、")));
-                }
-                if lp_enabled {
-                    actions.push("开启省电模式".to_string());
-                }
-                format!("拔掉电源：已自动{}", actions.join("并"))
+                self.apply_power_unplugged_policy(&policy)?
             }
             (PowerSourceKind::Battery, PowerSourceKind::AcPower) => {
-                let lp_restored = if policy.auto_low_power
-                    && self
-                        .power_policy_activated_low_power
-                        .swap(false, Ordering::AcqRel)
-                    && self.is_low_power()
-                {
-                    self.set_low_power_runtime(false);
-                    true
-                } else {
-                    false
-                };
-                let ipad_opened = if policy.toggle_ipad_wifi {
-                    invoke_wifi(true)
-                } else {
-                    false
-                };
-                let web_opened = if policy.toggle_web_sharing {
-                    invoke_web(true)
-                } else {
-                    false
-                };
-                if !ipad_opened && !web_opened && !lp_restored {
-                    return None;
-                }
-                if ipad_opened || web_opened {
-                    crate::log_events::emit(
-                        crate::log_events::LogEvent::PowerPolicyChargingPortsOpened {
-                            ipad_wifi: crate::log_events::Public(ipad_opened),
-                            web_sharing: crate::log_events::Public(web_opened),
-                        },
-                    );
-                }
-                let mut actions = Vec::new();
-                let mut ports = Vec::new();
-                if ipad_opened {
-                    ports.push("iPad Wi-Fi");
-                }
-                if web_opened {
-                    ports.push("网页分享");
-                }
-                if !ports.is_empty() {
-                    actions.push(format!("打开 {} 端口", ports.join("、")));
-                }
-                if lp_restored {
-                    actions.push("恢复标准模式".to_string());
-                }
-                format!("开始充电：已自动{}", actions.join("并"))
+                self.apply_power_charging_policy(&policy)?
             }
             _ => return None,
         };

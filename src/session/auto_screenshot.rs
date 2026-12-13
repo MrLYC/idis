@@ -517,253 +517,390 @@ fn set_worker_error(mgr: &AutoScreenshotManager, gen_id: u64, msg: String) {
     }
 }
 
+struct AutoScreenshotWorkerState {
+    started_at: Instant,
+    interval: Duration,
+    next_capture_at: Instant,
+    last_capture_at: Option<Instant>,
+    onchange_state: OnChangeVisualState,
+    last_stream_key: Option<(usize, u64)>,
+    stream_idle_paused: bool,
+    temp_seq: u64,
+}
+
+impl AutoScreenshotWorkerState {
+    fn new(cfg: &AutoScreenshotConfig) -> Self {
+        let started_at = Instant::now();
+        Self {
+            started_at,
+            interval: Duration::from_secs(cfg.interval_secs.max(1)),
+            next_capture_at: started_at,
+            last_capture_at: None,
+            onchange_state: OnChangeVisualState::default(),
+            last_stream_key: None,
+            stream_idle_paused: false,
+            temp_seq: 0,
+        }
+    }
+}
+
+enum PreconditionOutcome {
+    Stop,
+    RetryLater,
+    Ready(ResolvedScreenTarget),
+}
+
+enum CaptureSchedule {
+    WaitAndContinue,
+    CaptureNow { cur_stream_key: Option<(usize, u64)> },
+}
+
+struct CapturedTempPng {
+    dated_dir: std::path::PathBuf,
+    tmp_path: std::path::PathBuf,
+    parts: super::gestures::LocalDateTimeParts,
+}
+
+enum OnChangeEvalOutcome {
+    Proceed(Option<PendingOnChangeCommit>),
+    SkipAndContinue,
+}
+
+fn check_worker_preconditions(
+    ctx: &AutoScreenshotWorkerCtx,
+    gen_id: u64,
+    cfg: &AutoScreenshotConfig,
+    started_at: Instant,
+) -> PreconditionOutcome {
+    {
+        let g = ctx.manager.inner.lock().unwrap();
+        if !g.running || g.generation != gen_id {
+            return PreconditionOutcome::Stop;
+        }
+    }
+
+    if cfg.duration_secs > 0 && started_at.elapsed() >= Duration::from_secs(cfg.duration_secs) {
+        finish_worker_with_reason(ctx, gen_id, "duration_elapsed");
+        return PreconditionOutcome::Stop;
+    }
+
+    if cfg.stop_on_lock && ctx.is_host_locked() {
+        finish_worker_with_reason(ctx, gen_id, "host_screen_locked");
+        return PreconditionOutcome::Stop;
+    }
+
+    let Some(target) = ctx.resolve_target(&cfg.screen_id) else {
+        if cfg.stop_on_screen_gone {
+            finish_worker_with_reason(ctx, gen_id, "target_screen_removed");
+            return PreconditionOutcome::Stop;
+        }
+        set_worker_error(&ctx.manager, gen_id, "目标屏幕暂不可用，等待恢复".to_string());
+        wait_for_worker_budget(&ctx.manager, gen_id, Duration::from_millis(500));
+        return PreconditionOutcome::RetryLater;
+    };
+
+    if let Ok(mut g) = ctx.manager.inner.lock() {
+        if g.generation == gen_id && g.screen_label != target.label {
+            g.screen_label = target.label.clone();
+        }
+    }
+    PreconditionOutcome::Ready(target)
+}
+
+fn check_capture_schedule(
+    ctx: &AutoScreenshotWorkerCtx,
+    gen_id: u64,
+    cfg: &AutoScreenshotConfig,
+    target: &ResolvedScreenTarget,
+    state: &mut AutoScreenshotWorkerState,
+) -> CaptureSchedule {
+    let cur_stream_key = target
+        .frame_seq
+        .as_ref()
+        .map(|s| (Arc::as_ptr(s) as usize, s.load(Ordering::Acquire)));
+
+    // If we were paused on a static stream (`stream_idle_paused`) and a new frame/keyframe has
+    // arrived after at least `interval` since the last capture, capture immediately!
+    let early_resume = state.stream_idle_paused
+        && cur_stream_key.is_some()
+        && cur_stream_key != state.last_stream_key
+        && state
+            .last_capture_at
+            .is_none_or(|t| t.elapsed() >= state.interval);
+
+    let now = Instant::now();
+    if !early_resume && now < state.next_capture_at {
+        let mut wait = state.next_capture_at.saturating_duration_since(now);
+        if cfg.duration_secs > 0 {
+            let rem = Duration::from_secs(cfg.duration_secs)
+                .saturating_sub(state.started_at.elapsed());
+            wait = wait.min(rem);
+        }
+        wait = wait.min(Duration::from_millis(500));
+        wait_for_worker_budget(&ctx.manager, gen_id, wait);
+        return CaptureSchedule::WaitAndContinue;
+    }
+
+    if cfg.mode == AutoScreenshotMode::OnChange
+        && state.onchange_state.has_saved_frame()
+        && cur_stream_key.is_some()
+        && cur_stream_key == state.last_stream_key
+    {
+        state.stream_idle_paused = true;
+        if let Ok(mut g) = ctx.manager.inner.lock() {
+            if g.generation == gen_id {
+                g.waiting_for_change = true;
+                g.skipped_unchanged = g.skipped_unchanged.saturating_add(1);
+                ctx.manager
+                    .waiting_for_change_hint
+                    .store(true, Ordering::Release);
+            }
+        }
+        state.next_capture_at = Instant::now() + state.interval;
+        wait_for_worker_budget(
+            &ctx.manager,
+            gen_id,
+            state.interval.min(Duration::from_millis(500)),
+        );
+        return CaptureSchedule::WaitAndContinue;
+    }
+    state.stream_idle_paused = false;
+    CaptureSchedule::CaptureNow { cur_stream_key }
+}
+
+fn capture_temp_screenshot(
+    ctx: &AutoScreenshotWorkerCtx,
+    gen_id: u64,
+    cfg: &AutoScreenshotConfig,
+    target: &ResolvedScreenTarget,
+    state: &mut AutoScreenshotWorkerState,
+) -> Option<CapturedTempPng> {
+    let base_dir = crate::user_config::resolve_screenshot_base_dir(&ctx.screenshot_dir());
+    let parts = super::gestures::local_date_time_now();
+    let dated_dir = super::gestures::dated_screenshot_dir(&base_dir, parts);
+    if let Err(e) = super::gestures::ensure_dated_screenshot_dir(&dated_dir) {
+        warn!(
+            "Continuous screenshot failed to create directory {}: {e:#}",
+            dated_dir.display()
+        );
+        set_worker_error(&ctx.manager, gen_id, format!("创建截屏目录失败: {e}"));
+        state.next_capture_at = Instant::now() + state.interval;
+        return None;
+    }
+
+    state.temp_seq = state.temp_seq.wrapping_add(1);
+    let tmp_path = dated_dir.join(format!(
+        ".tmp-auto-{}-{}-{}.png",
+        std::process::id(),
+        gen_id,
+        state.temp_seq
+    ));
+    if std::fs::symlink_metadata(&tmp_path).is_ok() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    // On macOS (in-memory GPU frame buffer), prefer the live CaptureHandle; on Linux/Windows
+    // (where CaptureHandle::save_screenshot_png spawns blocking ffmpeg), capture directly via
+    // `backend.save_display_screenshot_png` so we never hold `SharedCaptureHandle` across a subprocess.
+    let use_live_handle = target.handle.is_some()
+        && (ctx.backend.supports_virtual_display() || target.display_id == 0);
+    let cap_res = if use_live_handle {
+        let hdl = target.handle.as_ref().unwrap();
+        match hdl.lock() {
+            Ok(g) => g.save_screenshot_png(&tmp_path),
+            Err(_) => Err(anyhow!("采集句柄不可用")),
+        }
+    } else {
+        ctx.backend
+            .save_display_screenshot_png(target.display_id, &ctx.ffmpeg_path(), &tmp_path)
+    };
+
+    if let Err(e) = cap_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        let err_msg = format!("{e:#}");
+        crate::log_events::emit(crate::log_events::LogEvent::AutoScreenshotCaptureFailed {
+            screen_id: crate::log_events::Public(cfg.screen_id.as_str()),
+            err: crate::log_events::Scrubbed(&err_msg),
+        });
+        set_worker_error(&ctx.manager, gen_id, format!("截屏失败: {e}"));
+        state.next_capture_at = Instant::now() + state.interval;
+        return None;
+    }
+
+    Some(CapturedTempPng {
+        dated_dir,
+        tmp_path,
+        parts,
+    })
+}
+
+fn evaluate_temp_screenshot_on_change(
+    ctx: &AutoScreenshotWorkerCtx,
+    gen_id: u64,
+    cfg: &AutoScreenshotConfig,
+    tmp_path: &std::path::Path,
+    cur_stream_key: Option<(usize, u64)>,
+    state: &mut AutoScreenshotWorkerState,
+) -> OnChangeEvalOutcome {
+    if cfg.mode != AutoScreenshotMode::OnChange {
+        return OnChangeEvalOutcome::Proceed(None);
+    }
+    match std::fs::read(tmp_path) {
+        Ok(bytes) => match state.onchange_state.evaluate(&bytes, cfg.min_change_percent) {
+            OnChangeDecision::Skip { diff_percent } => {
+                let _ = std::fs::remove_file(tmp_path);
+                state.last_stream_key = cur_stream_key;
+                if let Ok(mut g) = ctx.manager.inner.lock() {
+                    if g.generation == gen_id {
+                        g.waiting_for_change = true;
+                        g.skipped_unchanged = g.skipped_unchanged.saturating_add(1);
+                        if let Some(pct) = diff_percent {
+                            g.last_change_percent = Some(pct);
+                        }
+                        g.last_error = None;
+                        // Keep `waiting_for_change_hint` false for flowing identical streams
+                        // so constant-FPS encoders (Linux/Windows/--all-intra) never wake-spin.
+                        ctx.manager
+                            .waiting_for_change_hint
+                            .store(false, Ordering::Release);
+                    }
+                }
+                state.next_capture_at = Instant::now() + state.interval;
+                OnChangeEvalOutcome::SkipAndContinue
+            }
+            OnChangeDecision::Save(commit) => OnChangeEvalOutcome::Proceed(Some(commit)),
+        },
+        Err(e) => {
+            let _ = std::fs::remove_file(tmp_path);
+            set_worker_error(&ctx.manager, gen_id, format!("读取临时截屏失败: {e}"));
+            state.next_capture_at = Instant::now() + state.interval;
+            OnChangeEvalOutcome::SkipAndContinue
+        }
+    }
+}
+
+fn stop_reason_after_capture(max_count: u32, captured_count: u64) -> Option<&'static str> {
+    if max_count > 0 && captured_count >= max_count as u64 {
+        Some("max_count_reached")
+    } else if max_count == 0 && captured_count >= UNBOUNDED_SAFETY_MAX_FRAMES {
+        Some("safety_limit_reached")
+    } else {
+        None
+    }
+}
+
+fn commit_captured_screenshot(
+    ctx: &AutoScreenshotWorkerCtx,
+    gen_id: u64,
+    cfg: &AutoScreenshotConfig,
+    captured: CapturedTempPng,
+    pending_commit: Option<PendingOnChangeCommit>,
+    cur_stream_key: Option<(usize, u64)>,
+    state: &mut AutoScreenshotWorkerState,
+) -> bool {
+    // Verify we are still active and unlocked BEFORE committing `tmp_path` -> `dest_path`,
+    // so a concurrent stop/lock never leaves an uncounted stray PNG on disk.
+    if cfg.stop_on_lock && ctx.is_host_locked() {
+        let _ = std::fs::remove_file(&captured.tmp_path);
+        finish_worker_with_reason(ctx, gen_id, "host_screen_locked");
+        return false;
+    }
+    {
+        let g = ctx.manager.inner.lock().unwrap();
+        if g.generation != gen_id || !g.running {
+            let _ = std::fs::remove_file(&captured.tmp_path);
+            return false;
+        }
+    }
+
+    let tag = sanitize_screen_filename_tag(&cfg.screen_id);
+    let ts = super::gestures::format_screenshot_timestamp(captured.parts);
+    let stem = format!("auto_{tag}_{ts}");
+    let dest_path = super::gestures::next_unique_png_path(&captured.dated_dir, &stem);
+    if let Err(e) = std::fs::rename(&captured.tmp_path, &dest_path) {
+        let _ = std::fs::remove_file(&captured.tmp_path);
+        warn!("Continuous screenshot rename failed: {e:#}");
+        set_worker_error(&ctx.manager, gen_id, format!("保存截屏失败: {e}"));
+        state.next_capture_at = Instant::now() + state.interval;
+        return true;
+    }
+
+    let saved_diff_pct = pending_commit.as_ref().and_then(|c| c.diff_percent);
+    if let Some(commit) = pending_commit {
+        state.onchange_state.commit(commit);
+    }
+    state.last_stream_key = cur_stream_key;
+    state.last_capture_at = Some(Instant::now());
+    let saved_str = dest_path.to_string_lossy().into_owned();
+    let stop_reason_after = {
+        let mut g = ctx.manager.inner.lock().unwrap();
+        if g.generation != gen_id || !g.running {
+            return false;
+        }
+        g.captured_count = g.captured_count.saturating_add(1);
+        if let Some(pct) = saved_diff_pct {
+            g.last_change_percent = Some(pct);
+        }
+        g.waiting_for_change = false;
+        ctx.manager
+            .waiting_for_change_hint
+            .store(false, Ordering::Release);
+        g.last_saved_path = Some(saved_str);
+        g.last_saved_at_unix = Some(unix_now_secs());
+        g.last_error = None;
+        stop_reason_after_capture(cfg.max_count, g.captured_count)
+    };
+    if let Some(reason) = stop_reason_after {
+        finish_worker_with_reason(ctx, gen_id, reason);
+        return false;
+    }
+    state.next_capture_at = Instant::now() + state.interval;
+    true
+}
+
 fn run_auto_screenshot_worker(
     ctx: AutoScreenshotWorkerCtx,
     gen_id: u64,
     cfg: AutoScreenshotConfig,
 ) {
-    let started_at = Instant::now();
-    let interval = Duration::from_secs(cfg.interval_secs.max(1));
-    let mut next_capture_at = started_at;
-    let mut last_capture_at: Option<Instant> = None;
-    let mut onchange_state = OnChangeVisualState::default();
-    let mut last_stream_key: Option<(usize, u64)> = None;
-    let mut stream_idle_paused = false;
-    let mut temp_seq: u64 = 0;
+    let mut state = AutoScreenshotWorkerState::new(&cfg);
 
     loop {
-        {
-            let g = ctx.manager.inner.lock().unwrap();
-            if !g.running || g.generation != gen_id {
-                return;
-            }
-        }
-
-        if cfg.duration_secs > 0 && started_at.elapsed() >= Duration::from_secs(cfg.duration_secs) {
-            finish_worker_with_reason(&ctx, gen_id, "duration_elapsed");
-            return;
-        }
-
-        if cfg.stop_on_lock && ctx.is_host_locked() {
-            finish_worker_with_reason(&ctx, gen_id, "host_screen_locked");
-            return;
-        }
-
-        let Some(target) = ctx.resolve_target(&cfg.screen_id) else {
-            if cfg.stop_on_screen_gone {
-                finish_worker_with_reason(&ctx, gen_id, "target_screen_removed");
-                return;
-            }
-            set_worker_error(&ctx.manager, gen_id, "目标屏幕暂不可用，等待恢复".to_string());
-            wait_for_worker_budget(&ctx.manager, gen_id, Duration::from_millis(500));
+        let target = match check_worker_preconditions(&ctx, gen_id, &cfg, state.started_at) {
+            PreconditionOutcome::Stop => return,
+            PreconditionOutcome::RetryLater => continue,
+            PreconditionOutcome::Ready(t) => t,
+        };
+        let cur_stream_key = match check_capture_schedule(&ctx, gen_id, &cfg, &target, &mut state) {
+            CaptureSchedule::WaitAndContinue => continue,
+            CaptureSchedule::CaptureNow { cur_stream_key } => cur_stream_key,
+        };
+        let Some(captured) = capture_temp_screenshot(&ctx, gen_id, &cfg, &target, &mut state)
+        else {
             continue;
         };
-
-        if let Ok(mut g) = ctx.manager.inner.lock() {
-            if g.generation == gen_id && g.screen_label != target.label {
-                g.screen_label = target.label.clone();
-            }
-        }
-
-        let cur_stream_key = target
-            .frame_seq
-            .as_ref()
-            .map(|s| (Arc::as_ptr(s) as usize, s.load(Ordering::Acquire)));
-
-        // If we were paused on a static stream (`stream_idle_paused`) and a new frame/keyframe has
-        // arrived after at least `interval` since the last capture, capture immediately!
-        let early_resume = stream_idle_paused
-            && cur_stream_key.is_some()
-            && cur_stream_key != last_stream_key
-            && last_capture_at.is_none_or(|t| t.elapsed() >= interval);
-
-        let now = Instant::now();
-        if !early_resume && now < next_capture_at {
-            let mut wait = next_capture_at.saturating_duration_since(now);
-            if cfg.duration_secs > 0 {
-                let rem = Duration::from_secs(cfg.duration_secs)
-                    .saturating_sub(started_at.elapsed());
-                wait = wait.min(rem);
-            }
-            wait = wait.min(Duration::from_millis(500));
-            wait_for_worker_budget(&ctx.manager, gen_id, wait);
-            continue;
-        }
-
-        if cfg.mode == AutoScreenshotMode::OnChange
-            && onchange_state.has_saved_frame()
-            && cur_stream_key.is_some()
-            && cur_stream_key == last_stream_key
-        {
-            stream_idle_paused = true;
-            if let Ok(mut g) = ctx.manager.inner.lock() {
-                if g.generation == gen_id {
-                    g.waiting_for_change = true;
-                    g.skipped_unchanged = g.skipped_unchanged.saturating_add(1);
-                    ctx.manager
-                        .waiting_for_change_hint
-                        .store(true, Ordering::Release);
-                }
-            }
-            next_capture_at = Instant::now() + interval;
-            wait_for_worker_budget(&ctx.manager, gen_id, interval.min(Duration::from_millis(500)));
-            continue;
-        }
-        stream_idle_paused = false;
-
-        let base_dir = crate::user_config::resolve_screenshot_base_dir(&ctx.screenshot_dir());
-        let parts = super::gestures::local_date_time_now();
-        let dated_dir = super::gestures::dated_screenshot_dir(&base_dir, parts);
-        if let Err(e) = super::gestures::ensure_dated_screenshot_dir(&dated_dir) {
-            warn!(
-                "Continuous screenshot failed to create directory {}: {e:#}",
-                dated_dir.display()
-            );
-            set_worker_error(&ctx.manager, gen_id, format!("创建截屏目录失败: {e}"));
-            next_capture_at = Instant::now() + interval;
-            continue;
-        }
-
-        temp_seq = temp_seq.wrapping_add(1);
-        let tmp_path = dated_dir.join(format!(
-            ".tmp-auto-{}-{}-{}.png",
-            std::process::id(),
+        let pending_commit = match evaluate_temp_screenshot_on_change(
+            &ctx,
             gen_id,
-            temp_seq
-        ));
-        if std::fs::symlink_metadata(&tmp_path).is_ok() {
-            let _ = std::fs::remove_file(&tmp_path);
-        }
-
-        // On macOS (in-memory GPU frame buffer), prefer the live CaptureHandle; on Linux/Windows
-        // (where CaptureHandle::save_screenshot_png spawns blocking ffmpeg), capture directly via
-        // `backend.save_display_screenshot_png` so we never hold `SharedCaptureHandle` across a subprocess.
-        let use_live_handle = target.handle.is_some()
-            && (ctx.backend.supports_virtual_display() || target.display_id == 0);
-        let cap_res = if use_live_handle {
-            let hdl = target.handle.as_ref().unwrap();
-            match hdl.lock() {
-                Ok(g) => g.save_screenshot_png(&tmp_path),
-                Err(_) => Err(anyhow!("采集句柄不可用")),
-            }
-        } else {
-            ctx.backend
-                .save_display_screenshot_png(target.display_id, &ctx.ffmpeg_path(), &tmp_path)
+            &cfg,
+            &captured.tmp_path,
+            cur_stream_key,
+            &mut state,
+        ) {
+            OnChangeEvalOutcome::SkipAndContinue => continue,
+            OnChangeEvalOutcome::Proceed(commit) => commit,
         };
-
-        if let Err(e) = cap_res {
-            let _ = std::fs::remove_file(&tmp_path);
-            let err_msg = format!("{e:#}");
-            crate::log_events::emit(crate::log_events::LogEvent::AutoScreenshotCaptureFailed {
-                screen_id: crate::log_events::Public(cfg.screen_id.as_str()),
-                err: crate::log_events::Scrubbed(&err_msg),
-            });
-            set_worker_error(&ctx.manager, gen_id, format!("截屏失败: {e}"));
-            next_capture_at = Instant::now() + interval;
-            continue;
-        }
-
-        let mut pending_commit: Option<PendingOnChangeCommit> = None;
-        if cfg.mode == AutoScreenshotMode::OnChange {
-            match std::fs::read(&tmp_path) {
-                Ok(bytes) => match onchange_state.evaluate(&bytes, cfg.min_change_percent) {
-                    OnChangeDecision::Skip { diff_percent } => {
-                        let _ = std::fs::remove_file(&tmp_path);
-                        last_stream_key = cur_stream_key;
-                        if let Ok(mut g) = ctx.manager.inner.lock() {
-                            if g.generation == gen_id {
-                                g.waiting_for_change = true;
-                                g.skipped_unchanged = g.skipped_unchanged.saturating_add(1);
-                                if let Some(pct) = diff_percent {
-                                    g.last_change_percent = Some(pct);
-                                }
-                                g.last_error = None;
-                                // Keep `waiting_for_change_hint` false for flowing identical streams
-                                // so constant-FPS encoders (Linux/Windows/--all-intra) never wake-spin.
-                                ctx.manager
-                                    .waiting_for_change_hint
-                                    .store(false, Ordering::Release);
-                            }
-                        }
-                        next_capture_at = Instant::now() + interval;
-                        continue;
-                    }
-                    OnChangeDecision::Save(commit) => {
-                        pending_commit = Some(commit);
-                    }
-                },
-                Err(e) => {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    set_worker_error(&ctx.manager, gen_id, format!("读取临时截屏失败: {e}"));
-                    next_capture_at = Instant::now() + interval;
-                    continue;
-                }
-            }
-        }
-
-        // Verify we are still active and unlocked BEFORE committing `tmp_path` -> `dest_path`,
-        // so a concurrent stop/lock never leaves an uncounted stray PNG on disk.
-        if cfg.stop_on_lock && ctx.is_host_locked() {
-            let _ = std::fs::remove_file(&tmp_path);
-            finish_worker_with_reason(&ctx, gen_id, "host_screen_locked");
+        if !commit_captured_screenshot(
+            &ctx,
+            gen_id,
+            &cfg,
+            captured,
+            pending_commit,
+            cur_stream_key,
+            &mut state,
+        ) {
             return;
         }
-        {
-            let g = ctx.manager.inner.lock().unwrap();
-            if g.generation != gen_id || !g.running {
-                let _ = std::fs::remove_file(&tmp_path);
-                return;
-            }
-        }
-
-        let tag = sanitize_screen_filename_tag(&cfg.screen_id);
-        let ts = super::gestures::format_screenshot_timestamp(parts);
-        let stem = format!("auto_{tag}_{ts}");
-        let dest_path = super::gestures::next_unique_png_path(&dated_dir, &stem);
-        if let Err(e) = std::fs::rename(&tmp_path, &dest_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            warn!("Continuous screenshot rename failed: {e:#}");
-            set_worker_error(&ctx.manager, gen_id, format!("保存截屏失败: {e}"));
-            next_capture_at = Instant::now() + interval;
-            continue;
-        }
-
-        let saved_diff_pct = pending_commit.as_ref().and_then(|c| c.diff_percent);
-        if let Some(commit) = pending_commit.take() {
-            onchange_state.commit(commit);
-        }
-        last_stream_key = cur_stream_key;
-        last_capture_at = Some(Instant::now());
-        let saved_str = dest_path.to_string_lossy().into_owned();
-        let stop_reason_after = {
-            let mut g = ctx.manager.inner.lock().unwrap();
-            if g.generation != gen_id || !g.running {
-                return;
-            }
-            g.captured_count = g.captured_count.saturating_add(1);
-            if let Some(pct) = saved_diff_pct {
-                g.last_change_percent = Some(pct);
-            }
-            g.waiting_for_change = false;
-            ctx.manager
-                .waiting_for_change_hint
-                .store(false, Ordering::Release);
-            g.last_saved_path = Some(saved_str);
-            g.last_saved_at_unix = Some(unix_now_secs());
-            g.last_error = None;
-            if cfg.max_count > 0 && g.captured_count >= cfg.max_count as u64 {
-                Some("max_count_reached")
-            } else if cfg.max_count == 0 && g.captured_count >= UNBOUNDED_SAFETY_MAX_FRAMES {
-                Some("safety_limit_reached")
-            } else {
-                None
-            }
-        };
-        if let Some(reason) = stop_reason_after {
-            finish_worker_with_reason(&ctx, gen_id, reason);
-            return;
-        }
-        next_capture_at = Instant::now() + interval;
     }
 }
 
@@ -906,19 +1043,52 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-/// Pure-Rust 8-bit PNG decoder -> compact `<= 64x64` RGB area-averaged thumbnail for visual diff.
-/// Supports Gray (0), RGB (2), GrayA (4), and RGBA (6) non-interlaced PNGs (all 5 scanline filters).
-/// Returns `None` on malformed, oversized, or exotic PNGs so callers safely fall back to SHA-256.
-fn extract_png_thumb_64x64(png_bytes: &[u8]) -> Option<PngThumb> {
+struct ParsedPngData {
+    width: u32,
+    height: u32,
+    bpp: usize,
+    idat: Vec<u8>,
+}
+
+fn parse_png_ihdr(data: &[u8]) -> Option<(u32, u32, usize)> {
+    if data.len() != 13 {
+        return None;
+    }
+    let width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+    let height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+    let bit_depth = data[8];
+    let color_type = data[9];
+    let compression = data[10];
+    let filter = data[11];
+    let interlace = data[12];
+    if width == 0
+        || height == 0
+        || (width as usize) > MAX_PNG_DIM
+        || (height as usize) > MAX_PNG_DIM
+        || bit_depth != 8
+        || compression != 0
+        || filter != 0
+        || interlace != 0
+    {
+        return None;
+    }
+    let bpp = match color_type {
+        0 => 1, // Grayscale
+        2 => 3, // RGB
+        4 => 2, // Grayscale + Alpha
+        6 => 4, // RGBA
+        _ => return None,
+    };
+    Some((width, height, bpp))
+}
+
+fn parse_png_ihdr_and_idat(png_bytes: &[u8]) -> Option<ParsedPngData> {
     if png_bytes.len() < 33 || png_bytes[..8] != PNG_SIGNATURE {
         return None;
     }
 
     let mut pos = 8usize;
-    let mut width = 0u32;
-    let mut height = 0u32;
-    let mut color_type = 0u8;
-    let mut saw_ihdr = false;
+    let mut ihdr: Option<(u32, u32, usize)> = None;
     let mut idat = Vec::new();
 
     while pos + 12 <= png_bytes.len() {
@@ -938,31 +1108,13 @@ fn extract_png_thumb_64x64(png_bytes: &[u8]) -> Option<PngThumb> {
         let data = &png_bytes[data_start..data_end];
         match chunk_type {
             b"IHDR" => {
-                if saw_ihdr || len != 13 {
+                if ihdr.is_some() {
                     return None;
                 }
-                width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
-                height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-                let bit_depth = data[8];
-                color_type = data[9];
-                let compression = data[10];
-                let filter = data[11];
-                let interlace = data[12];
-                if width == 0
-                    || height == 0
-                    || (width as usize) > MAX_PNG_DIM
-                    || (height as usize) > MAX_PNG_DIM
-                    || bit_depth != 8
-                    || compression != 0
-                    || filter != 0
-                    || interlace != 0
-                {
-                    return None;
-                }
-                saw_ihdr = true;
+                ihdr = Some(parse_png_ihdr(data)?);
             }
             b"IDAT" => {
-                if !saw_ihdr || idat.len().saturating_add(len) > MAX_PNG_IDAT_BYTES {
+                if ihdr.is_none() || idat.len().saturating_add(len) > MAX_PNG_IDAT_BYTES {
                     return None;
                 }
                 idat.extend_from_slice(data);
@@ -973,119 +1125,176 @@ fn extract_png_thumb_64x64(png_bytes: &[u8]) -> Option<PngThumb> {
         pos = next_pos;
     }
 
-    if !saw_ihdr || idat.is_empty() {
+    let (width, height, bpp) = ihdr?;
+    if idat.is_empty() {
         return None;
     }
+    Some(ParsedPngData {
+        width,
+        height,
+        bpp,
+        idat,
+    })
+}
 
-    let bpp: usize = match color_type {
-        0 => 1, // Grayscale
-        2 => 3, // RGB
-        4 => 2, // Grayscale + Alpha
-        6 => 4, // RGBA
-        _ => return None,
-    };
+fn unfilter_png_scanline(
+    filter: u8,
+    src: &[u8],
+    prev_row: &[u8],
+    curr_row: &mut [u8],
+    bpp: usize,
+) -> bool {
+    let row_bytes = curr_row.len();
+    match filter {
+        0 => curr_row.copy_from_slice(src),
+        1 => {
+            for i in 0..row_bytes {
+                let a = if i >= bpp { curr_row[i - bpp] } else { 0 };
+                curr_row[i] = src[i].wrapping_add(a);
+            }
+        }
+        2 => {
+            for i in 0..row_bytes {
+                curr_row[i] = src[i].wrapping_add(prev_row[i]);
+            }
+        }
+        3 => {
+            for i in 0..row_bytes {
+                let a = if i >= bpp { curr_row[i - bpp] as u16 } else { 0 };
+                let b = prev_row[i] as u16;
+                curr_row[i] = src[i].wrapping_add(((a + b) / 2) as u8);
+            }
+        }
+        4 => {
+            for i in 0..row_bytes {
+                let (a, c) = if i >= bpp {
+                    (curr_row[i - bpp], prev_row[i - bpp])
+                } else {
+                    (0, 0)
+                };
+                curr_row[i] = src[i].wrapping_add(paeth_predictor(a, prev_row[i], c));
+            }
+        }
+        _ => return false,
+    }
+    true
+}
 
-    let w = width as usize;
-    let h = height as usize;
-    let row_bytes = w.checked_mul(bpp)?;
+struct ThumbGridAccum {
+    w: usize,
+    h: usize,
+    bpp: usize,
+    grid_w: usize,
+    grid_h: usize,
+    x_step: usize,
+    y_step: usize,
+    sums: Vec<[u64; 3]>,
+    counts: Vec<u32>,
+}
+
+impl ThumbGridAccum {
+    fn new(w: usize, h: usize, bpp: usize) -> Self {
+        let grid_w = w.min(THUMB_GRID_EDGE);
+        let grid_h = h.min(THUMB_GRID_EDGE);
+        Self {
+            w,
+            h,
+            bpp,
+            grid_w,
+            grid_h,
+            x_step: (w / THUMB_SAMPLE_EDGE).max(1),
+            y_step: (h / THUMB_SAMPLE_EDGE).max(1),
+            sums: vec![[0u64; 3]; grid_w * grid_h],
+            counts: vec![0u32; grid_w * grid_h],
+        }
+    }
+
+    fn accumulate_row(&mut self, y: usize, curr_row: &[u8]) {
+        if !y.is_multiple_of(self.y_step) && y + 1 != self.h {
+            return;
+        }
+        let gy = (y * self.grid_h) / self.h;
+        let row_offset = gy * self.grid_w;
+        let mut x = 0usize;
+        while x < self.w {
+            let gx = (x * self.grid_w) / self.w;
+            let px = x * self.bpp;
+            let (r, g, b) = match self.bpp {
+                1 | 2 => {
+                    let v = curr_row[px];
+                    (v, v, v)
+                }
+                _ => (curr_row[px], curr_row[px + 1], curr_row[px + 2]),
+            };
+            let idx = row_offset + gx;
+            self.sums[idx][0] += r as u64;
+            self.sums[idx][1] += g as u64;
+            self.sums[idx][2] += b as u64;
+            self.counts[idx] += 1;
+            x += self.x_step;
+        }
+    }
+
+    fn into_thumb(self, width: u32, height: u32) -> PngThumb {
+        let mut cells = Vec::with_capacity(self.grid_w * self.grid_h);
+        for i in 0..(self.grid_w * self.grid_h) {
+            let c = self.counts[i].max(1) as u64;
+            cells.push([
+                (self.sums[i][0] / c) as u8,
+                (self.sums[i][1] / c) as u8,
+                (self.sums[i][2] / c) as u8,
+            ]);
+        }
+        PngThumb {
+            width,
+            height,
+            grid_w: self.grid_w,
+            grid_h: self.grid_h,
+            cells,
+        }
+    }
+}
+
+/// Pure-Rust 8-bit PNG decoder -> compact `<= 64x64` RGB area-averaged thumbnail for visual diff.
+/// Supports Gray (0), RGB (2), GrayA (4), and RGBA (6) non-interlaced PNGs (all 5 scanline filters).
+/// Returns `None` on malformed, oversized, or exotic PNGs so callers safely fall back to SHA-256.
+fn extract_png_thumb_64x64(png_bytes: &[u8]) -> Option<PngThumb> {
+    let parsed = parse_png_ihdr_and_idat(png_bytes)?;
+    let w = parsed.width as usize;
+    let h = parsed.height as usize;
+    let row_bytes = w.checked_mul(parsed.bpp)?;
     let stride = row_bytes.checked_add(1)?;
     let expected_raw = h.checked_mul(stride)?;
     if expected_raw > MAX_PNG_RAW_BYTES {
         return None;
     }
 
-    let raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&idat, expected_raw).ok()?;
+    let raw =
+        miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&parsed.idat, expected_raw).ok()?;
     if raw.len() < expected_raw {
         return None;
     }
 
-    let grid_w = w.min(THUMB_GRID_EDGE);
-    let grid_h = h.min(THUMB_GRID_EDGE);
-    let x_step = (w / THUMB_SAMPLE_EDGE).max(1);
-    let y_step = (h / THUMB_SAMPLE_EDGE).max(1);
-
-    let mut sums = vec![[0u64; 3]; grid_w * grid_h];
-    let mut counts = vec![0u32; grid_w * grid_h];
+    let mut accum = ThumbGridAccum::new(w, h, parsed.bpp);
     let mut prev_row = vec![0u8; row_bytes];
     let mut curr_row = vec![0u8; row_bytes];
 
     for y in 0..h {
         let row_slice = &raw[y * stride..(y + 1) * stride];
-        let filter = row_slice[0];
-        let src = &row_slice[1..];
-        match filter {
-            0 => curr_row.copy_from_slice(src),
-            1 => {
-                for i in 0..row_bytes {
-                    let a = if i >= bpp { curr_row[i - bpp] } else { 0 };
-                    curr_row[i] = src[i].wrapping_add(a);
-                }
-            }
-            2 => {
-                for i in 0..row_bytes {
-                    curr_row[i] = src[i].wrapping_add(prev_row[i]);
-                }
-            }
-            3 => {
-                for i in 0..row_bytes {
-                    let a = if i >= bpp { curr_row[i - bpp] as u16 } else { 0 };
-                    let b = prev_row[i] as u16;
-                    curr_row[i] = src[i].wrapping_add(((a + b) / 2) as u8);
-                }
-            }
-            4 => {
-                for i in 0..row_bytes {
-                    let a = if i >= bpp { curr_row[i - bpp] } else { 0 };
-                    let b = prev_row[i];
-                    let c = if i >= bpp { prev_row[i - bpp] } else { 0 };
-                    curr_row[i] = src[i].wrapping_add(paeth_predictor(a, b, c));
-                }
-            }
-            _ => return None,
+        if !unfilter_png_scanline(
+            row_slice[0],
+            &row_slice[1..],
+            &prev_row,
+            &mut curr_row,
+            parsed.bpp,
+        ) {
+            return None;
         }
-
-        if y % y_step == 0 || y + 1 == h {
-            let gy = (y * grid_h) / h;
-            let row_offset = gy * grid_w;
-            let mut x = 0usize;
-            while x < w {
-                let gx = (x * grid_w) / w;
-                let px = x * bpp;
-                let (r, g, b) = match bpp {
-                    1 | 2 => {
-                        let v = curr_row[px];
-                        (v, v, v)
-                    }
-                    _ => (curr_row[px], curr_row[px + 1], curr_row[px + 2]),
-                };
-                let idx = row_offset + gx;
-                sums[idx][0] += r as u64;
-                sums[idx][1] += g as u64;
-                sums[idx][2] += b as u64;
-                counts[idx] += 1;
-                x += x_step;
-            }
-        }
+        accum.accumulate_row(y, &curr_row);
         std::mem::swap(&mut prev_row, &mut curr_row);
     }
 
-    let mut cells = Vec::with_capacity(grid_w * grid_h);
-    for i in 0..(grid_w * grid_h) {
-        let c = counts[i].max(1) as u64;
-        cells.push([
-            (sums[i][0] / c) as u8,
-            (sums[i][1] / c) as u8,
-            (sums[i][2] / c) as u8,
-        ]);
-    }
-
-    Some(PngThumb {
-        width,
-        height,
-        grid_w,
-        grid_h,
-        cells,
-    })
+    Some(accum.into_thumb(parsed.width, parsed.height))
 }
 
 fn compute_thumb_change_percent(prev: &PngThumb, curr: &PngThumb) -> f32 {

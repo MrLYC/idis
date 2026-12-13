@@ -286,6 +286,62 @@ impl SessionRegistry {
         self.sync_web_captures_show_cursor_inner(true, None);
     }
 
+    fn compute_web_capture_show_cursor(
+        subs: &[WebSubscriberEntry],
+        target_screen: Option<&str>,
+        ctrl_id: u64,
+        default_show: bool,
+    ) -> bool {
+        let mut count = 0usize;
+        let mut has_pip_or_preview = false;
+        let mut all_are_ctrl = ctrl_id != 0;
+        let mut ctrl_prefers_client = false;
+        for s in subs
+            .iter()
+            .filter(|s| s.target_screen.as_deref() == target_screen)
+        {
+            count += 1;
+            if s.is_admin_pip || s.is_preview_only || s.is_video_pip.load(Ordering::Acquire) {
+                has_pip_or_preview = true;
+            }
+            if s.id != ctrl_id {
+                all_are_ctrl = false;
+            } else if s.prefer_client_cursor.load(Ordering::Acquire) {
+                ctrl_prefers_client = true;
+            }
+        }
+        if has_pip_or_preview {
+            true
+        } else if count > 0 && all_are_ctrl && ctrl_prefers_client {
+            false
+        } else {
+            default_show
+        }
+    }
+
+    fn compute_ipad_capture_show_cursor(
+        subs: &[WebSubscriberEntry],
+        sess: &crate::session::ClientSession,
+        follow_owner_id: u64,
+        web_mode: crate::config::WebScreenMode,
+        ipad_cc: bool,
+    ) -> bool {
+        let ipad_tid = sess
+            .fingerprint
+            .as_deref()
+            .map(|fp| format!("ipad:{fp}"));
+        let is_follow_owner =
+            follow_owner_id == sess.id && web_mode == crate::config::WebScreenMode::FollowIpad;
+        let has_pip_on_ipad = subs.iter().any(|s| {
+            let is_pip = s.is_admin_pip || s.is_video_pip.load(Ordering::Acquire);
+            let watches_direct =
+                ipad_tid.is_some() && s.target_screen.as_deref() == ipad_tid.as_deref();
+            let watches_follow = is_follow_owner && s.target_screen.is_none();
+            is_pip && (watches_direct || watches_follow)
+        });
+        has_pip_on_ipad || !ipad_cc
+    }
+
     pub(super) fn sync_web_captures_show_cursor_inner(
         &self,
         wake_viewers: bool,
@@ -304,75 +360,36 @@ impl SessionRegistry {
             let subs = self.web_subscribers.lock().unwrap();
             let mut out = Vec::new();
             if let Some(ref cap) = *standalone {
-                let matching: Vec<_> = subs.iter().filter(|s| s.target_screen.is_none()).collect();
-                let has_pip_or_preview = matching
-                    .iter()
-                    .any(|s| s.is_admin_pip || s.is_preview_only || s.is_video_pip.load(Ordering::Acquire));
-                let sole_ctrl_prefers_client = ctrl_id != 0
-                    && !has_pip_or_preview
-                    && !matching.is_empty()
-                    && matching.iter().all(|s| s.id == ctrl_id)
-                    && matching
-                        .iter()
-                        .any(|s| s.id == ctrl_id && s.prefer_client_cursor.load(Ordering::Acquire));
-                let want_show = if has_pip_or_preview {
-                    true
-                } else if sole_ctrl_prefers_client {
-                    false
-                } else {
-                    !web_cc
-                };
+                let want_show =
+                    Self::compute_web_capture_show_cursor(&subs, None, ctrl_id, !web_cc);
                 out.push((cap.handle.clone(), want_show));
             }
             for (tid, cap) in custom.iter() {
                 if is_window_target_screen(Some(tid.as_str())) {
                     continue;
                 }
-                let is_standalone_vd = tid.starts_with("vd:");
-                let matching: Vec<_> = subs
-                    .iter()
-                    .filter(|s| s.target_screen.as_deref() == Some(tid.as_str()))
-                    .collect();
-                let has_pip_or_preview = matching
-                    .iter()
-                    .any(|s| s.is_admin_pip || s.is_preview_only || s.is_video_pip.load(Ordering::Acquire));
-                let sole_ctrl_prefers_client = ctrl_id != 0
-                    && !has_pip_or_preview
-                    && !matching.is_empty()
-                    && matching.iter().all(|s| s.id == ctrl_id)
-                    && matching
-                        .iter()
-                        .any(|s| s.id == ctrl_id && s.prefer_client_cursor.load(Ordering::Acquire));
                 // Standalone virtual displays always show the host cursor by default unless a sole
                 // remote controller explicitly opted into client-side cursor hiding.
-                let want_show = if has_pip_or_preview {
-                    true
-                } else if sole_ctrl_prefers_client {
-                    false
-                } else if is_standalone_vd {
-                    true
-                } else {
-                    !web_cc
-                };
+                let default_show = tid.starts_with("vd:") || !web_cc;
+                let want_show = Self::compute_web_capture_show_cursor(
+                    &subs,
+                    Some(tid.as_str()),
+                    ctrl_id,
+                    default_show,
+                );
                 out.push((cap.handle.clone(), want_show));
             }
             for sess in sessions.values() {
                 let Some(ref cap) = sess.capture else {
                     continue;
                 };
-                let ipad_tid = sess
-                    .fingerprint
-                    .as_deref()
-                    .map(|fp| format!("ipad:{fp}"));
-                let is_follow_owner = follow_owner_id == sess.id;
-                let has_pip_on_ipad = subs.iter().any(|s| {
-                    (s.is_admin_pip || s.is_video_pip.load(Ordering::Acquire))
-                        && ((ipad_tid.is_some() && s.target_screen.as_deref() == ipad_tid.as_deref())
-                            || (s.target_screen.is_none()
-                                && is_follow_owner
-                                && web_mode == crate::config::WebScreenMode::FollowIpad))
-                });
-                let want_show = if has_pip_on_ipad { true } else { !ipad_cc };
+                let want_show = Self::compute_ipad_capture_show_cursor(
+                    &subs,
+                    sess,
+                    follow_owner_id,
+                    web_mode,
+                    ipad_cc,
+                );
                 out.push((cap.handle.clone(), want_show));
             }
             let wakers = if wake_viewers {

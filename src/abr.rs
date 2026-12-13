@@ -489,6 +489,160 @@ impl InFlightController {
         self.last_change = now;
     }
 
+    fn is_severe_congestion(
+        sample: &AbrWindowSample,
+        queue_ms: f64,
+        real_drop_pressure: bool,
+    ) -> bool {
+        // Only collapse `max_in_flight` all the way to 1 when TCP socket writes themselves are
+        // blocking or sustained drop pressure coincides with extreme RTT — normal Wi-Fi airtime
+        // jitter at `avg_send_ms < 15ms` keeps >=2 frames in flight!
+        (queue_ms >= 55.0 && sample.avg_send_ms >= 50.0)
+            || sample.avg_send_ms >= 80.0
+            || sample.max_send_ms >= 180
+            || (real_drop_pressure && sample.avg_ack_rtt_ms.is_some_and(|r| r >= 200.0))
+    }
+
+    fn classify_congestion(
+        &self,
+        sample: &AbrWindowSample,
+        total: u64,
+        jitter_ms: f64,
+        queue_ms: f64,
+    ) -> (bool, bool) {
+        // Require genuine delivery pressure (real frame drops or blocking socket writes) before
+        // treating high RTT as congestion. Hitting `in_flight == limit` with 0 drops and 0ms socket
+        // writes is normal pipelining (not congestion) and must never collapse `max_in_flight` to 1
+        // on a Wi-Fi 802.11 PSM wake spike.
+        let drop_ratio = sample.dropped_frames as f64 / total as f64;
+        let real_drop_pressure = sample.dropped_frames >= 3
+            || (sample.dropped_frames > 0 && total >= 4 && drop_ratio >= 0.15);
+        let has_delivery_pressure = real_drop_pressure || sample.avg_send_ms >= 15.0;
+        // Guard against positive-feedback bufferbloat when already expanded above baseline (`limit > 2`):
+        // scale threshold with observed natural Wi-Fi RTT jitter so normal airtime spread does not
+        // cause false `3 -> 2` oscillation, while real bloat spikes still trim back toward floor=2.
+        let bloat_queue_thresh = (55.0 + jitter_ms).min(95.0);
+        let expanded_queue_bloat =
+            self.limit > 2 && sample.in_flight_saturated && queue_ms >= bloat_queue_thresh;
+        let severe_congestion = Self::is_severe_congestion(sample, queue_ms, real_drop_pressure);
+        let congested = severe_congestion
+            || expanded_queue_bloat
+            || (has_delivery_pressure && queue_ms >= (35.0 + jitter_ms * 0.5).min(65.0))
+            || sample.avg_send_ms >= 45.0
+            || sample.max_send_ms >= 120
+            || (has_delivery_pressure && sample.avg_ack_rtt_ms.is_some_and(|r| r >= 140.0));
+        (congested, severe_congestion)
+    }
+
+    fn record_clean_rtt(&mut self, rtt: f64) {
+        if self.rtt_history.len() >= Self::MIN_RTT_WINDOW {
+            self.rtt_history.pop_front();
+        }
+        self.rtt_history.push_back(rtt);
+    }
+
+    fn handle_congested(
+        &mut self,
+        severe_congestion: bool,
+        max_bound: u32,
+        now: Instant,
+    ) -> Option<u32> {
+        self.expand_streak = 0;
+        self.trim_streak = 0;
+        self.congested_streak = self.congested_streak.saturating_add(1);
+        let floor = if severe_congestion { 1 } else { 2.min(max_bound) };
+        if self.limit > floor
+            && self.congested_streak >= Self::SHRINK_STREAK_REQUIRED
+            && now.saturating_duration_since(self.last_change) >= Self::SHRINK_COOLDOWN
+        {
+            self.limit -= 1;
+            self.congested_streak = 0;
+            if self
+                .last_expand_at
+                .is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_secs(30))
+            {
+                self.failed_expand_backoff = (self.failed_expand_backoff + 1).min(2);
+            }
+            self.last_change = now;
+            return Some(self.limit);
+        }
+        None
+    }
+
+    fn is_clean_link(&self, sample: &AbrWindowSample, jitter_ms: f64, queue_ms: f64) -> bool {
+        // Adapt clean queue tolerance to observed Wi-Fi RTT jitter (20..=45ms) while keeping
+        // a tight 12ms bound on USB.
+        let clean_queue_cap = if self.is_usb {
+            12.0
+        } else {
+            (20.0 + jitter_ms).min(45.0)
+        };
+        queue_ms < clean_queue_cap
+            && sample.avg_send_ms < 18.0
+            && sample.max_send_ms < 50
+            && sample.sent_frames >= 3
+    }
+
+    fn compute_ideal_window(&self, fps: f64, jitter_ms: f64, max_bound: u32) -> u32 {
+        let base_rtt_ms = self
+            .windowed_min_rtt()
+            .unwrap_or(if self.is_usb { 10.0 } else { 20.0 });
+        let eff_rtt_ms = base_rtt_ms + if self.is_usb { 0.0 } else { jitter_ms * 0.75 };
+        // Little's law pipeline depth from clean baseline RTT + natural jitter allowance so
+        // fluctuating Wi-Fi RTT holds enough in-flight headroom instead of starving or oscillating.
+        let min_healthy = 2.min(max_bound);
+        let headroom = if !self.is_usb && fps >= 45.0 { 2 } else { 1 };
+        (((fps * (eff_rtt_ms / 1000.0)).ceil() as u32) + headroom).clamp(min_healthy, max_bound)
+    }
+
+    fn try_expand_window(
+        &mut self,
+        sample: &AbrWindowSample,
+        fps: f64,
+        ideal: u32,
+        now: Instant,
+    ) -> Option<u32> {
+        self.trim_streak = 0;
+        // Expand when pipeline is visibly needed (saturated / drops / actively streaming >=45fps)
+        // or below healthy baseline floor (2), avoiding blind expansion on idle 60fps desktops.
+        let high_fps_active = fps >= 45.0 && sample.sent_frames >= 35;
+        let needs_depth = self.limit < 2
+            || sample.in_flight_saturated
+            || sample.dropped_frames > 0
+            || high_fps_active;
+        if needs_depth {
+            self.expand_streak = self.expand_streak.saturating_add(1);
+            let req_streak =
+                Self::EXPAND_STREAK_REQUIRED.saturating_add(self.failed_expand_backoff);
+            let req_cooldown =
+                Self::EXPAND_COOLDOWN.saturating_mul(1u32 << self.failed_expand_backoff);
+            if self.expand_streak >= req_streak
+                && now.saturating_duration_since(self.last_change) >= req_cooldown
+            {
+                self.limit = (self.limit + 1).min(ideal);
+                self.expand_streak = 0;
+                self.last_change = now;
+                self.last_expand_at = Some(now);
+                return Some(self.limit);
+            }
+        }
+        None
+    }
+
+    fn try_trim_window(&mut self, ideal: u32, now: Instant) -> Option<u32> {
+        self.expand_streak = 0;
+        self.trim_streak = self.trim_streak.saturating_add(1);
+        if self.trim_streak >= Self::TRIM_STREAK_REQUIRED
+            && now.saturating_duration_since(self.last_change) >= Self::TRIM_COOLDOWN
+        {
+            self.limit = (self.limit - 1).max(ideal);
+            self.trim_streak = 0;
+            self.last_change = now;
+            return Some(self.limit);
+        }
+        None
+    }
+
     /// Evaluate a 1-second window and return `Some(new_limit)` when `max_in_flight` should change.
     pub fn evaluate(
         &mut self,
@@ -516,66 +670,19 @@ impl InFlightController {
             0.0
         };
 
-        // Require genuine delivery pressure (real frame drops or blocking socket writes) before
-        // treating high RTT as congestion. Hitting `in_flight == limit` with 0 drops and 0ms socket
-        // writes is normal pipelining (not congestion) and must never collapse `max_in_flight` to 1
-        // on a Wi-Fi 802.11 PSM wake spike.
-        let drop_ratio = sample.dropped_frames as f64 / total as f64;
-        let real_drop_pressure = sample.dropped_frames >= 3
-            || (sample.dropped_frames > 0 && total >= 4 && drop_ratio >= 0.15);
-        let has_delivery_pressure = real_drop_pressure || sample.avg_send_ms >= 15.0;
-        // Guard against positive-feedback bufferbloat when already expanded above baseline (`limit > 2`):
-        // scale threshold with observed natural Wi-Fi RTT jitter so normal airtime spread does not
-        // cause false `3 -> 2` oscillation, while real bloat spikes still trim back toward floor=2.
-        let bloat_queue_thresh = (55.0 + jitter_ms).min(95.0);
-        let expanded_queue_bloat =
-            self.limit > 2 && sample.in_flight_saturated && queue_ms >= bloat_queue_thresh;
-        // Only collapse `max_in_flight` all the way to 1 when TCP socket writes themselves are
-        // blocking or sustained drop pressure coincides with extreme RTT — normal Wi-Fi airtime
-        // jitter at `avg_send_ms < 15ms` keeps >=2 frames in flight!
-        let severe_congestion = (queue_ms >= 55.0 && sample.avg_send_ms >= 50.0)
-            || sample.avg_send_ms >= 80.0
-            || sample.max_send_ms >= 180
-            || (real_drop_pressure && sample.avg_ack_rtt_ms.is_some_and(|r| r >= 200.0));
-        let congested = severe_congestion
-            || expanded_queue_bloat
-            || (has_delivery_pressure && queue_ms >= (35.0 + jitter_ms * 0.5).min(65.0))
-            || sample.avg_send_ms >= 45.0
-            || sample.max_send_ms >= 120
-            || (has_delivery_pressure && sample.avg_ack_rtt_ms.is_some_and(|r| r >= 140.0));
+        let (congested, severe_congestion) =
+            self.classify_congestion(sample, total, jitter_ms, queue_ms);
 
         // Only feed non-congested RTT samples into `rtt_history` so sustained queuing bloat never
         // ratchets `windowed_min_rtt()` upward and triggers runaway expansion!
         if !congested {
             if let Some(rtt) = sample.avg_ack_rtt_ms {
-                if self.rtt_history.len() >= Self::MIN_RTT_WINDOW {
-                    self.rtt_history.pop_front();
-                }
-                self.rtt_history.push_back(rtt);
+                self.record_clean_rtt(rtt);
             }
         }
 
         if congested {
-            self.expand_streak = 0;
-            self.trim_streak = 0;
-            self.congested_streak = self.congested_streak.saturating_add(1);
-            let floor = if severe_congestion { 1 } else { 2.min(max_bound) };
-            if self.limit > floor
-                && self.congested_streak >= Self::SHRINK_STREAK_REQUIRED
-                && now.saturating_duration_since(self.last_change) >= Self::SHRINK_COOLDOWN
-            {
-                self.limit -= 1;
-                self.congested_streak = 0;
-                if self
-                    .last_expand_at
-                    .is_some_and(|t| now.saturating_duration_since(t) <= Duration::from_secs(30))
-                {
-                    self.failed_expand_backoff = (self.failed_expand_backoff + 1).min(2);
-                }
-                self.last_change = now;
-                return Some(self.limit);
-            }
-            return None;
+            return self.handle_congested(severe_congestion, max_bound, now);
         }
 
         if self.failed_expand_backoff > 0
@@ -585,76 +692,23 @@ impl InFlightController {
         }
 
         self.congested_streak = 0;
-        // Adapt clean queue tolerance to observed Wi-Fi RTT jitter (20..=45ms) while keeping
-        // a tight 12ms bound on USB.
-        let clean_queue_cap = if self.is_usb {
-            12.0
-        } else {
-            (20.0 + jitter_ms).min(45.0)
-        };
-        let clean_link = queue_ms < clean_queue_cap
-            && sample.avg_send_ms < 18.0
-            && sample.max_send_ms < 50
-            && sample.sent_frames >= 3;
-
-        if !clean_link {
+        if !self.is_clean_link(sample, jitter_ms, queue_ms) {
             self.expand_streak = 0;
             self.trim_streak = self.trim_streak.saturating_sub(1);
             return None;
         }
 
-        let base_rtt_ms = self
-            .windowed_min_rtt()
-            .unwrap_or(if self.is_usb { 10.0 } else { 20.0 });
-        let eff_rtt_ms = base_rtt_ms + if self.is_usb { 0.0 } else { jitter_ms * 0.75 };
         let fps = target_fps.clamp(10, 120) as f64;
-        // Little's law pipeline depth from clean baseline RTT + natural jitter allowance so
-        // fluctuating Wi-Fi RTT holds enough in-flight headroom instead of starving or oscillating.
-        let min_healthy = 2.min(max_bound);
-        let headroom = if !self.is_usb && fps >= 45.0 { 2 } else { 1 };
-        let ideal = (((fps * (eff_rtt_ms / 1000.0)).ceil() as u32) + headroom)
-            .clamp(min_healthy, max_bound);
+        let ideal = self.compute_ideal_window(fps, jitter_ms, max_bound);
 
         if self.limit < ideal {
-            self.trim_streak = 0;
-            // Expand when pipeline is visibly needed (saturated / drops / actively streaming >=45fps)
-            // or below healthy baseline floor (2), avoiding blind expansion on idle 60fps desktops.
-            let high_fps_active = fps >= 45.0 && sample.sent_frames >= 35;
-            let needs_depth = self.limit < 2
-                || sample.in_flight_saturated
-                || sample.dropped_frames > 0
-                || high_fps_active;
-            if needs_depth {
-                self.expand_streak = self.expand_streak.saturating_add(1);
-                let req_streak =
-                    Self::EXPAND_STREAK_REQUIRED.saturating_add(self.failed_expand_backoff);
-                let req_cooldown =
-                    Self::EXPAND_COOLDOWN.saturating_mul(1u32 << self.failed_expand_backoff);
-                if self.expand_streak >= req_streak
-                    && now.saturating_duration_since(self.last_change) >= req_cooldown
-                {
-                    self.limit = (self.limit + 1).min(ideal);
-                    self.expand_streak = 0;
-                    self.last_change = now;
-                    self.last_expand_at = Some(now);
-                    return Some(self.limit);
-                }
-            }
-        } else if self.limit > ideal {
-            self.expand_streak = 0;
-            self.trim_streak = self.trim_streak.saturating_add(1);
-            if self.trim_streak >= Self::TRIM_STREAK_REQUIRED
-                && now.saturating_duration_since(self.last_change) >= Self::TRIM_COOLDOWN
-            {
-                self.limit = (self.limit - 1).max(ideal);
-                self.trim_streak = 0;
-                self.last_change = now;
-                return Some(self.limit);
-            }
-        } else {
-            self.expand_streak = 0;
-            self.trim_streak = 0;
+            return self.try_expand_window(sample, fps, ideal, now);
         }
+        if self.limit > ideal {
+            return self.try_trim_window(ideal, now);
+        }
+        self.expand_streak = 0;
+        self.trim_streak = 0;
         None
     }
 }

@@ -259,59 +259,124 @@ impl ParsedHotkey {
             return Some(kc as u32);
         }
         let b = u8::try_from(self.ch?).ok()?.to_ascii_lowercase();
-        let vk: u32 = match b {
-            b'a' => 0x00,
-            b's' => 0x01,
-            b'd' => 0x02,
-            b'f' => 0x03,
-            b'h' => 0x04,
-            b'g' => 0x05,
-            b'z' => 0x06,
-            b'x' => 0x07,
-            b'c' => 0x08,
-            b'v' => 0x09,
-            b'b' => 0x0B,
-            b'q' => 0x0C,
-            b'w' => 0x0D,
-            b'e' => 0x0E,
-            b'r' => 0x0F,
-            b'y' => 0x10,
-            b't' => 0x11,
-            b'1' => 0x12,
-            b'2' => 0x13,
-            b'3' => 0x14,
-            b'4' => 0x15,
-            b'6' => 0x16,
-            b'5' => 0x17,
-            b'=' => 0x18,
-            b'9' => 0x19,
-            b'7' => 0x1A,
-            b'-' => 0x1B,
-            b'8' => 0x1C,
-            b'0' => 0x1D,
-            b']' => 0x1E,
-            b'o' => 0x1F,
-            b'u' => 0x20,
-            b'[' => 0x21,
-            b'i' => 0x22,
-            b'p' => 0x23,
-            b'l' => 0x25,
-            b'j' => 0x26,
-            b'\'' => 0x27,
-            b'k' => 0x28,
-            b';' => 0x29,
-            b'\\' => 0x2A,
-            b',' => 0x2B,
-            b'/' => 0x2C,
-            b'n' => 0x2D,
-            b'm' => 0x2E,
-            b'.' => 0x2F,
-            b' ' => 0x31,
-            b'`' => 0x32,
-            _ => return None,
-        };
-        Some(vk)
+        ANSI_VK_TABLE
+            .iter()
+            .find_map(|&(key, vk)| (key == b).then_some(vk))
     }
+}
+
+const ANSI_VK_TABLE: &[(u8, u32)] = &[
+    (b'a', 0x00),
+    (b's', 0x01),
+    (b'd', 0x02),
+    (b'f', 0x03),
+    (b'h', 0x04),
+    (b'g', 0x05),
+    (b'z', 0x06),
+    (b'x', 0x07),
+    (b'c', 0x08),
+    (b'v', 0x09),
+    (b'b', 0x0B),
+    (b'q', 0x0C),
+    (b'w', 0x0D),
+    (b'e', 0x0E),
+    (b'r', 0x0F),
+    (b'y', 0x10),
+    (b't', 0x11),
+    (b'1', 0x12),
+    (b'2', 0x13),
+    (b'3', 0x14),
+    (b'4', 0x15),
+    (b'6', 0x16),
+    (b'5', 0x17),
+    (b'=', 0x18),
+    (b'9', 0x19),
+    (b'7', 0x1A),
+    (b'-', 0x1B),
+    (b'8', 0x1C),
+    (b'0', 0x1D),
+    (b']', 0x1E),
+    (b'o', 0x1F),
+    (b'u', 0x20),
+    (b'[', 0x21),
+    (b'i', 0x22),
+    (b'p', 0x23),
+    (b'l', 0x25),
+    (b'j', 0x26),
+    (b'\'', 0x27),
+    (b'k', 0x28),
+    (b';', 0x29),
+    (b'\\', 0x2A),
+    (b',', 0x2B),
+    (b'/', 0x2C),
+    (b'n', 0x2D),
+    (b'm', 0x2E),
+    (b'.', 0x2F),
+    (b' ', 0x31),
+    (b'`', 0x32),
+];
+
+const HOTKEY_MODIFIER_ALIASES: &[(&str, u8)] = &[
+    ("ctrl", KEY_MOD_CTRL),
+    ("control", KEY_MOD_CTRL),
+    ("alt", KEY_MOD_ALT),
+    ("opt", KEY_MOD_ALT),
+    ("option", KEY_MOD_ALT),
+    ("shift", KEY_MOD_SHIFT),
+    ("cmd", KEY_MOD_META),
+    ("command", KEY_MOD_META),
+    ("meta", KEY_MOD_META),
+    ("super", KEY_MOD_META),
+    ("win", KEY_MOD_META),
+];
+
+const HOTKEY_SPECIAL_KEYS: &[(&str, Option<u16>, Option<u16>, &str)] = &[
+    ("backspace", Some(0x33), None, "backspace"),
+    ("bs", Some(0x33), None, "backspace"),
+    ("return", Some(0x24), None, "return"),
+    ("enter", Some(0x24), None, "return"),
+    ("tab", Some(0x30), None, "tab"),
+    ("esc", Some(0x35), None, "esc"),
+    ("escape", Some(0x35), None, "esc"),
+    ("delete", Some(0x75), None, "delete"),
+    ("del", Some(0x75), None, "delete"),
+    ("forwarddelete", Some(0x75), None, "delete"),
+    ("up", Some(0x7E), None, "up"),
+    ("arrowup", Some(0x7E), None, "up"),
+    ("down", Some(0x7D), None, "down"),
+    ("arrowdown", Some(0x7D), None, "down"),
+    ("left", Some(0x7B), None, "left"),
+    ("arrowleft", Some(0x7B), None, "left"),
+    ("right", Some(0x7C), None, "right"),
+    ("arrowright", Some(0x7C), None, "right"),
+    ("home", Some(0x73), None, "home"),
+    ("end", Some(0x77), None, "end"),
+    ("pageup", Some(0x74), None, "pageup"),
+    ("pgup", Some(0x74), None, "pageup"),
+    ("pagedown", Some(0x79), None, "pagedown"),
+    ("pgdn", Some(0x79), None, "pagedown"),
+    ("space", None, Some(b' ' as u16), "space"),
+];
+
+const HOTKEY_SINGLE_CHAR_PUNCTUATION: &[u8] = b"-=[];',./\\`";
+
+fn parse_hotkey_primary_key(other: &str) -> Result<(Option<u16>, Option<u16>, String)> {
+    if let Some(&(_, kc, ch_val, name)) = HOTKEY_SPECIAL_KEYS.iter().find(|e| e.0 == other) {
+        return Ok((kc, ch_val, name.to_string()));
+    }
+    if other.len() == 1 {
+        let b = other.as_bytes()[0];
+        let supported = b.is_ascii_lowercase()
+            || b.is_ascii_digit()
+            || HOTKEY_SINGLE_CHAR_PUNCTUATION.contains(&b);
+        if !supported {
+            return Err(anyhow!("不支持的快捷键字符: {other:?}"));
+        }
+        return Ok((None, Some(b as u16), (b as char).to_string()));
+    }
+    Err(anyhow!(
+        "不支持的按键名称: {other:?}（支持字母、数字、方向键 left/right/up/down、tab、space、esc、return、backspace、delete、home、end、pageup、pagedown）"
+    ))
 }
 
 /// Parse and canonicalize a hotkey string such as `"ctrl+left"`, `"cmd+shift+4"`, `"cmd+tab"`, or `"space"`.
@@ -339,65 +404,19 @@ pub fn parse_hotkey_spec(raw: &str) -> Result<ParsedHotkey> {
         if part.is_empty() {
             return Err(anyhow!("快捷键格式无效: {cleaned:?}（存在多余的 + 号）"));
         }
-        match part.as_str() {
-            "ctrl" | "control" => modifiers |= KEY_MOD_CTRL,
-            "alt" | "opt" | "option" => modifiers |= KEY_MOD_ALT,
-            "shift" => modifiers |= KEY_MOD_SHIFT,
-            "cmd" | "command" | "meta" | "super" | "win" => modifiers |= KEY_MOD_META,
-            other => {
-                if canonical_key.is_some() {
-                    return Err(anyhow!(
-                        "快捷键只能包含一个主键，发现多个非修饰键: {cleaned:?}"
-                    ));
-                }
-                let (kc, ch_val, name): (Option<u16>, Option<u16>, String) = match other {
-                    "backspace" | "bs" => (Some(0x33), None, "backspace".to_string()),
-                    "return" | "enter" => (Some(0x24), None, "return".to_string()),
-                    "tab" => (Some(0x30), None, "tab".to_string()),
-                    "esc" | "escape" => (Some(0x35), None, "esc".to_string()),
-                    "delete" | "del" | "forwarddelete" => (Some(0x75), None, "delete".to_string()),
-                    "up" | "arrowup" => (Some(0x7E), None, "up".to_string()),
-                    "down" | "arrowdown" => (Some(0x7D), None, "down".to_string()),
-                    "left" | "arrowleft" => (Some(0x7B), None, "left".to_string()),
-                    "right" | "arrowright" => (Some(0x7C), None, "right".to_string()),
-                    "home" => (Some(0x73), None, "home".to_string()),
-                    "end" => (Some(0x77), None, "end".to_string()),
-                    "pageup" | "pgup" => (Some(0x74), None, "pageup".to_string()),
-                    "pagedown" | "pgdn" => (Some(0x79), None, "pagedown".to_string()),
-                    "space" => (None, Some(b' ' as u16), "space".to_string()),
-                    s if s.len() == 1 => {
-                        let b = s.as_bytes()[0];
-                        let supported = b.is_ascii_lowercase()
-                            || b.is_ascii_digit()
-                            || matches!(
-                                b,
-                                b'-' | b'='
-                                    | b'['
-                                    | b']'
-                                    | b';'
-                                    | b'\''
-                                    | b','
-                                    | b'.'
-                                    | b'/'
-                                    | b'\\'
-                                    | b'`'
-                            );
-                        if !supported {
-                            return Err(anyhow!("不支持的快捷键字符: {other:?}"));
-                        }
-                        (None, Some(b as u16), (b as char).to_string())
-                    }
-                    _ => {
-                        return Err(anyhow!(
-                            "不支持的按键名称: {other:?}（支持字母、数字、方向键 left/right/up/down、tab、space、esc、return、backspace、delete、home、end、pageup、pagedown）"
-                        ));
-                    }
-                };
-                key_code = kc;
-                ch = ch_val;
-                canonical_key = Some(name);
-            }
+        if let Some(&(_, flag)) = HOTKEY_MODIFIER_ALIASES.iter().find(|e| e.0 == part) {
+            modifiers |= flag;
+            continue;
         }
+        if canonical_key.is_some() {
+            return Err(anyhow!(
+                "快捷键只能包含一个主键，发现多个非修饰键: {cleaned:?}"
+            ));
+        }
+        let (kc, ch_val, name) = parse_hotkey_primary_key(&part)?;
+        key_code = kc;
+        ch = ch_val;
+        canonical_key = Some(name);
     }
 
     let Some(key_name) = canonical_key else {
@@ -405,17 +424,15 @@ pub fn parse_hotkey_spec(raw: &str) -> Result<ParsedHotkey> {
     };
 
     let mut parts: Vec<&str> = Vec::with_capacity(5);
-    if (modifiers & KEY_MOD_CTRL) != 0 {
-        parts.push("ctrl");
-    }
-    if (modifiers & KEY_MOD_ALT) != 0 {
-        parts.push("alt");
-    }
-    if (modifiers & KEY_MOD_SHIFT) != 0 {
-        parts.push("shift");
-    }
-    if (modifiers & KEY_MOD_META) != 0 {
-        parts.push("cmd");
+    for &(mask, label) in &[
+        (KEY_MOD_CTRL, "ctrl"),
+        (KEY_MOD_ALT, "alt"),
+        (KEY_MOD_SHIFT, "shift"),
+        (KEY_MOD_META, "cmd"),
+    ] {
+        if (modifiers & mask) != 0 {
+            parts.push(label);
+        }
     }
     parts.push(&key_name);
 
@@ -1181,6 +1198,33 @@ impl Default for WebConfigSection {
             mirror_screen: default_mirror_screen(),
         }
     }
+}
+
+fn normalize_stream_geometry(
+    width: &mut u32,
+    height: &mut u32,
+    fps: &mut u32,
+    bitrate_mbps: &mut u32,
+    hidpi: &mut u32,
+    max_pixel_edge: &mut u32,
+    mirror_screen: &mut String,
+) {
+    *fps = (*fps).clamp(5, 120);
+    *bitrate_mbps = (*bitrate_mbps).clamp(2, 60);
+    *hidpi = if *hidpi >= 2 { 2 } else { 1 };
+    if *width >= 320 && *height >= 240 {
+        *width = (*width).clamp(320, 3840) & !1;
+        *height = (*height).clamp(240, 2160) & !1;
+    } else {
+        *width = 0;
+        *height = 0;
+    }
+    *max_pixel_edge = if *max_pixel_edge >= 640 {
+        (*max_pixel_edge).clamp(640, 3840) & !1
+    } else {
+        0
+    };
+    *mirror_screen = normalize_mirror_screen_id(mirror_screen);
 }
 
 fn is_default_ffmpeg_path(s: &str) -> bool {
@@ -2015,41 +2059,48 @@ impl UserConfigFile {
         }
         self.web_independent_screen = self.web_screen_mode == WebScreenMode::Independent;
 
-        self.ipad.fps = self.ipad.fps.clamp(5, 120);
-        self.ipad.bitrate_mbps = self.ipad.bitrate_mbps.clamp(2, 60);
-        self.ipad.hidpi = if self.ipad.hidpi >= 2 { 2 } else { 1 };
-        if self.ipad.width >= 320 && self.ipad.height >= 240 {
-            self.ipad.width = self.ipad.width.clamp(320, 3840) & !1;
-            self.ipad.height = self.ipad.height.clamp(240, 2160) & !1;
-        } else {
-            self.ipad.width = 0;
-            self.ipad.height = 0;
-        }
-        self.ipad.max_pixel_edge = if self.ipad.max_pixel_edge >= 640 {
-            self.ipad.max_pixel_edge.clamp(640, 3840) & !1
-        } else {
-            0
-        };
-        self.ipad.mirror_screen = normalize_mirror_screen_id(&self.ipad.mirror_screen);
-
-        if self.web.width >= 320 && self.web.height >= 240 {
-            self.web.width = self.web.width.clamp(320, 3840) & !1;
-            self.web.height = self.web.height.clamp(240, 2160) & !1;
-        } else {
-            self.web.width = 0;
-            self.web.height = 0;
-        }
-        self.web.fps = self.web.fps.clamp(5, 120);
-        self.web.bitrate_mbps = self.web.bitrate_mbps.clamp(2, 60);
-        self.web.hidpi = if self.web.hidpi >= 2 { 2 } else { 1 };
-        self.web.max_pixel_edge = if self.web.max_pixel_edge >= 640 {
-            self.web.max_pixel_edge.clamp(640, 3840) & !1
-        } else {
-            0
-        };
-        self.web.mirror_screen = normalize_mirror_screen_id(&self.web.mirror_screen);
+        normalize_stream_geometry(
+            &mut self.ipad.width,
+            &mut self.ipad.height,
+            &mut self.ipad.fps,
+            &mut self.ipad.bitrate_mbps,
+            &mut self.ipad.hidpi,
+            &mut self.ipad.max_pixel_edge,
+            &mut self.ipad.mirror_screen,
+        );
+        normalize_stream_geometry(
+            &mut self.web.width,
+            &mut self.web.height,
+            &mut self.web.fps,
+            &mut self.web.bitrate_mbps,
+            &mut self.web.hidpi,
+            &mut self.web.max_pixel_edge,
+            &mut self.web.mirror_screen,
+        );
         self.polling.normalize();
         self.low_power_policy.normalize();
+        self.migrate_legacy_annotation_hotkeys()?;
+        validate_global_hotkeys(&mut self.global_hotkeys)?;
+        self.active_preset = self
+            .active_preset
+            .as_deref()
+            .and_then(|s| ConfigPreset::sanitize_name(s).ok());
+        self.normalize_presets()?;
+        self.normalize_virtual_displays();
+        self.gestures.validate_and_normalize()?;
+        self.screenshot_dir = normalize_screenshot_dir(&self.screenshot_dir)?;
+        if self.screenshot_dir.is_empty() && !self.gestures.screenshot_dir.is_empty() {
+            self.screenshot_dir = self.gestures.screenshot_dir.clone();
+        }
+        // Single source of truth: top-level `screenshot_dir` owns the path after legacy migration.
+        self.gestures.screenshot_dir.clear();
+        self.auto_screenshot.validate_and_normalize();
+        self.ffmpeg_path = normalize_ffmpeg_path(&self.ffmpeg_path)?;
+        self.normalize_trusted_devices()?;
+        Ok(())
+    }
+
+    fn migrate_legacy_annotation_hotkeys(&mut self) -> Result<()> {
         if let Some(mut legacy) = self.annotation_hotkeys.take() {
             legacy.validate_and_normalize()?;
             if is_default_global_hotkeys(&self.global_hotkeys) {
@@ -2075,11 +2126,10 @@ impl UserConfigFile {
                 ];
             }
         }
-        validate_global_hotkeys(&mut self.global_hotkeys)?;
-        self.active_preset = self
-            .active_preset
-            .as_deref()
-            .and_then(|s| ConfigPreset::sanitize_name(s).ok());
+        Ok(())
+    }
+
+    fn normalize_presets(&mut self) -> Result<()> {
         let mut normalized_presets: Vec<ConfigPreset> =
             Vec::with_capacity(self.presets.len().min(MAX_CUSTOM_PRESETS));
         for (idx, mut p) in std::mem::take(&mut self.presets).into_iter().enumerate() {
@@ -2092,6 +2142,10 @@ impl UserConfigFile {
             normalized_presets.push(p);
         }
         self.presets = normalized_presets;
+        Ok(())
+    }
+
+    fn normalize_virtual_displays(&mut self) {
         let mut normalized_vds: Vec<VirtualDisplayConfig> =
             Vec::with_capacity(self.virtual_displays.len().min(MAX_VIRTUAL_DISPLAY_PROFILES));
         let mut seen_vd_ids = std::collections::HashSet::new();
@@ -2135,16 +2189,9 @@ impl UserConfigFile {
             normalized_vds.push(vd);
         }
         self.virtual_displays = normalized_vds;
-        self.gestures.validate_and_normalize()?;
-        self.screenshot_dir = normalize_screenshot_dir(&self.screenshot_dir)?;
-        if self.screenshot_dir.is_empty() && !self.gestures.screenshot_dir.is_empty() {
-            self.screenshot_dir = self.gestures.screenshot_dir.clone();
-        }
-        // Single source of truth: top-level `screenshot_dir` owns the path after legacy migration.
-        self.gestures.screenshot_dir.clear();
-        self.auto_screenshot.validate_and_normalize();
-        self.ffmpeg_path = normalize_ffmpeg_path(&self.ffmpeg_path)?;
+    }
 
+    fn normalize_trusted_devices(&mut self) -> Result<()> {
         let raw_devices = std::mem::take(&mut self.trusted_devices);
         let mut normalized: Vec<TrustedDevice> =
             Vec::with_capacity(raw_devices.len().min(MAX_TRUSTED_DEVICES));

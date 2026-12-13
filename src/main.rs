@@ -24,7 +24,28 @@ fn parse_cli_config() -> AppConfig {
     AppConfig::parse()
 }
 
-fn main() -> Result<()> {
+struct MainLoopTimers {
+    last_reap: std::time::Instant,
+    last_lock_check: std::time::Instant,
+    last_tick_mono: std::time::Instant,
+    last_tick_wall: std::time::SystemTime,
+    was_idle: bool,
+}
+
+impl MainLoopTimers {
+    fn new() -> Self {
+        let now_mono = std::time::Instant::now();
+        Self {
+            last_reap: now_mono,
+            last_lock_check: now_mono,
+            last_tick_mono: now_mono,
+            last_tick_wall: std::time::SystemTime::now(),
+            was_idle: true,
+        }
+    }
+}
+
+fn maybe_run_macos_display_mode_helper() {
     // Fast-path internal helper on macOS: select exact CGDisplayMode from a fresh process before
     // any CoreGraphics/Tokio/logging initialization so CGDisplayCopyAllDisplayModes sees virtual
     // display HiDPI modes reliably.
@@ -48,48 +69,36 @@ fn main() -> Result<()> {
             std::process::exit(rc);
         }
     }
-    platform::init_process_runtime();
-    let raw_cli_args: Vec<String> = std::env::args().skip(1).collect();
-    let config = parse_cli_config();
-    if let Some(cmd) = config.command {
-        return match cmd {
-            idis::config::CliCommand::Daemon(daemon_args) => {
-                idis::daemon::run_daemon_command(*daemon_args)
-            }
-            idis::config::CliCommand::Update(update_args) => {
-                idis::update::run_update_command(*update_args)
-            }
-            idis::config::CliCommand::Status(status_args) => {
-                idis::cli_ctl::run_status(*status_args)
-            }
-            idis::config::CliCommand::Ipad(ipad_args) => idis::cli_ctl::run_ipad(*ipad_args),
-            idis::config::CliCommand::Web(web_args) => idis::cli_ctl::run_web(*web_args),
-            idis::config::CliCommand::Qr(qr_args) => idis::cli_ctl::run_qr(*qr_args),
-        };
-    }
-    if config.windows_service {
-        #[cfg(target_os = "windows")]
-        {
-            return platform::windows_service::run_service_supervisor(raw_cli_args);
+}
+
+fn run_cli_subcommand(cmd: idis::config::CliCommand) -> Result<()> {
+    match cmd {
+        idis::config::CliCommand::Daemon(daemon_args) => {
+            idis::daemon::run_daemon_command(*daemon_args)
         }
-        #[cfg(not(target_os = "windows"))]
-        {
-            let _ = raw_cli_args;
-            anyhow::bail!("`--windows-service` 仅支持 Windows 平台");
+        idis::config::CliCommand::Update(update_args) => {
+            idis::update::run_update_command(*update_args)
         }
+        idis::config::CliCommand::Status(status_args) => idis::cli_ctl::run_status(*status_args),
+        idis::config::CliCommand::Ipad(ipad_args) => idis::cli_ctl::run_ipad(*ipad_args),
+        idis::config::CliCommand::Web(web_args) => idis::cli_ctl::run_web(*web_args),
+        idis::config::CliCommand::Qr(qr_args) => idis::cli_ctl::run_qr(*qr_args),
     }
+}
+
+fn run_windows_service_supervisor(raw_cli_args: Vec<String>) -> Result<()> {
     #[cfg(target_os = "windows")]
-    if config.windows_service_worker {
-        platform::windows_service::enable_service_worker_mode();
+    {
+        platform::windows_service::run_service_supervisor(raw_cli_args)
     }
-    // Apply proxy policy AND adopt OS-activated sockets BEFORE spawning any threads
-    // so `std::env::remove_var` (proxy & systemd LISTEN_* vars) runs strictly single-threaded.
-    let resolved_proxy =
-        proxy::resolve_and_apply_proxy_policy(config.proxy.as_deref(), config.use_system_proxy);
-    let mut activated =
-        idis::transport::socket_activation::take_activated_sockets(config.web, config.wifi);
-    let enable_web = config.web || activated.web.is_some();
-    let enable_wifi = config.wifi || activated.has_wifi();
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = raw_cli_args;
+        anyhow::bail!("`--windows-service` 仅支持 Windows 平台");
+    }
+}
+
+fn install_crash_panic_hook(config: &AppConfig) {
     let crash_path = match config.config_file.as_deref().map(str::trim) {
         Some(p) if p.is_empty() || p.eq_ignore_ascii_case("none") => None,
         Some(p) => idis::diagnostics::crash_log_path_for(Some(std::path::Path::new(p)))
@@ -99,8 +108,10 @@ fn main() -> Result<()> {
     if let Some(cp) = crash_path {
         idis::diagnostics::install_panic_hook(cp);
     }
+}
 
-    if config.debug {
+fn init_logging(debug: bool) -> LogBuffer {
+    if debug {
         debug_trace::set_debug_logging(true);
     }
 
@@ -117,13 +128,13 @@ fn main() -> Result<()> {
         .ok()
         .and_then(|spec| Targets::from_str(&spec).ok())
         .unwrap_or_else(|| {
-            if config.debug {
+            if debug {
                 parse_targets("info,idis=debug", "info")
             } else {
                 parse_targets("warn", "warn")
             }
         });
-    let web_log_filter = if config.debug {
+    let web_log_filter = if debug {
         parse_targets("info,idis=debug", "info")
     } else {
         parse_targets("info", "info")
@@ -151,25 +162,18 @@ fn main() -> Result<()> {
         .with(LogBufferLayer::new(log_buffer.clone()).with_filter(web_filter_layer));
     subscriber.init();
 
-    if config.debug {
+    if debug {
         idis::platform::enable_platform_diagnostics();
         info!("DEBUG log level enabled in terminal and Web console");
     }
+    log_buffer
+}
 
-    let backend = default_backend(config.mock);
-    if !config.mock {
-        if let Some(env_warn) = platform::startup_environment_warning() {
-            eprintln!("\n[警告] {env_warn}\n");
-            warn!("{env_warn}");
-        }
-    }
-    // Initialize macOS faceless AppKit/RunLoop state on the main thread before worker threads
-    // touch CoreGraphics / ScreenCaptureKit / NSCursor so Activity Monitor never flags "Not Responding".
-    platform::pump_main_runloop();
-    let registry = Arc::new(SessionRegistry::new(config.clone(), backend.clone()));
-    SessionRegistry::attach_global_hotkey_dispatcher(&registry);
-
-    let stop = Arc::new(AtomicBool::new(false));
+fn install_shutdown_handlers(
+    config: &AppConfig,
+    registry: &Arc<SessionRegistry>,
+    stop: &Arc<AtomicBool>,
+) -> Result<()> {
     {
         let stop_sig = stop.clone();
         let reg_sig = registry.clone();
@@ -203,234 +207,267 @@ fn main() -> Result<()> {
             Arc::new(move || reg_ev.notify_lifecycle_wakeup()),
         );
     }
+    #[cfg(not(target_os = "windows"))]
+    let _ = config;
+    Ok(())
+}
 
-    if let Some(src) = activated.source {
-        info!(
-            "OS socket activation active via {src} (web={}, wifi_telemetry={}, wifi_data={})",
-            activated.web
-                .as_ref()
-                .and_then(|l| l.local_addr().ok())
-                .map(|a| a.to_string())
-                .unwrap_or_else(|| "none".to_string()),
-            activated.wifi_telemetry
-                .as_ref()
-                .and_then(|l| l.local_addr().ok())
-                .map(|a| a.to_string())
-                .unwrap_or_else(|| "none".to_string()),
-            activated.wifi_data
-                .as_ref()
-                .and_then(|l| l.local_addr().ok())
-                .map(|a| a.to_string())
-                .unwrap_or_else(|| "none".to_string()),
-        );
-    }
-
-    if !enable_wifi && config.no_usb && !enable_web {
-        anyhow::bail!(
-            "No transport enabled: Wi-Fi and Web are disabled by default and --no-usb was passed. Pass --wifi, --web, or omit --no-usb for USB."
-        );
-    }
-
-    let mut web_handle = if enable_web {
-        let yaml_cfg = registry.export_user_config();
-        let eff_tls_cert = config
-            .tls_cert
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| (!yaml_cfg.tls_cert.trim().is_empty()).then_some(yaml_cfg.tls_cert.trim()))
-            .map(std::path::PathBuf::from);
-        let eff_tls_key = config
-            .tls_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| (!yaml_cfg.tls_key.trim().is_empty()).then_some(yaml_cfg.tls_key.trim()))
-            .map(std::path::PathBuf::from);
-        let eff_tls_tailscale = config.tls_tailscale || yaml_cfg.tls_tailscale;
-        let tls_cache_dir = registry
-            .config_path()
-            .and_then(|p| p.parent().map(|d| d.join("tls")))
-            .unwrap_or_else(|| std::env::temp_dir().join("idis-tls"));
-        let tls_opts = web::tls::TlsOptions {
-            cert_path: eff_tls_cert,
-            key_path: eff_tls_key,
-            tailscale: eff_tls_tailscale,
-            cache_dir: tls_cache_dir,
-        };
-        let tls_runtime = if tls_opts.is_requested() {
-            match web::tls::resolve_tls_runtime(&tls_opts) {
-                Ok(rt) => rt,
-                Err(e) => {
-                    let err_msg = format!("{e:#}");
-                    idis::log_events::emit(idis::log_events::LogEvent::TlsInitFallbackHttp {
-                        err: idis::log_events::Scrubbed(&err_msg),
-                    });
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        match web::start_web_server_with_options(
-            &config.web_bind,
-            config.web_admin_token.clone(),
-            config.web_view_token.clone(),
-            registry.clone(),
-            log_buffer.clone(),
-            stop.clone(),
-            activated.web.take(),
-            tls_runtime,
-        ) {
-            Ok(h) => {
-                let tls_st = h.tls_status();
-                let scheme = if tls_st.enabled { "https" } else { "http" };
-                let local_host = if h.addr.is_ipv6() { "[::1]" } else { "127.0.0.1" };
-                if let Some(ref dns) = tls_st.dns_name {
-                    info!(
-                        "Web Admin Console HTTPS ({}) listening on https://{}:{}/",
-                        tls_st.mode,
-                        dns,
-                        h.addr.port()
-                    );
-                }
-                if h.addr.ip().is_unspecified() {
-                    info!(
-                        "Web Admin Console listening on {scheme}://{}/ (Local: {scheme}://{}:{}/)",
-                        h.addr, local_host, h.addr.port()
-                    );
-                } else {
-                    info!("Web Admin Console listening on {scheme}://{}/", h.addr);
-                }
-                if let Some(vaddr) = h.viewer_addr() {
-                    info!(
-                        "Web Extended-Screen Viewer listening on {scheme}://{vaddr}/view (0.0.0.0 random port)"
-                    );
-                } else {
-                    info!("Web Extended-Screen Viewer port is closed (opens automatically on 0.0.0.0:<random> when Web viewing is enabled)");
-                }
-                match (&h.admin_token, h.admin_token_generated) {
-                    (Some(tok), true) => {
-                        // Print one-time generated token directly to stdout, bypassing tracing/LogBuffer/Sentry.
-                        println!(
-                            "Generated random Web Admin token for LAN/remote access (one-time display): {tok}"
-                        );
-                        info!(
-                            "Generated random Web Admin token for LAN/remote access (local http://{}:{}/ is passwordless by default; pass --web-admin-token to require login everywhere)",
-                            local_host, h.addr.port()
-                        );
-                    }
-                    (Some(tok), false) => {
-                        if !h.addr.ip().is_loopback()
-                            && (tok.len() < 8 || tok.bytes().all(|b| b.is_ascii_digit()))
-                        {
-                            warn!(
-                                "Web Admin token on non-loopback bind ({}) is short or digits-only (len={}); consider using a >=12-char alphanumeric token",
-                                h.addr,
-                                tok.len()
-                            );
-                        }
-                        if h.addr.ip().is_loopback() {
-                            info!("Web Admin token configured via --web-admin-token / IDIS_WEB_ADMIN_TOKEN");
-                        } else if h.addr.ip().is_unspecified() {
-                            info!(
-                                "Web Admin token configured via --web-admin-token / IDIS_WEB_ADMIN_TOKEN for LAN/remote access (local http://{}:{}/ is passwordless)",
-                                local_host, h.addr.port()
-                            );
-                        } else {
-                            info!(
-                                "Web Admin token configured via --web-admin-token / IDIS_WEB_ADMIN_TOKEN for http://{}/",
-                                h.addr
-                            );
-                        }
-                    }
-                    (None, _) => {
-                        info!(
-                            "Web Admin password is empty by default on loopback bind ({}); pass --web-admin-token to require login",
-                            h.addr
-                        );
-                    }
-                }
-                if config
-                    .web_view_token
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_some()
-                {
-                    info!("Web extended-screen viewer enabled via --web-view-token");
-                } else {
-                    info!("Web extended-screen viewer passcode is disabled by default (set via --web-view-token or in Web Admin Console)");
-                }
-                Some(h)
-            }
-            Err(e) => {
-                error!("Failed to start Web control server: {e:#}");
-                return Err(e.context("explicitly requested --web listener failed to bind"));
-            }
-        }
-    } else {
-        None
+fn log_activated_sockets(activated: &idis::transport::socket_activation::ActivatedSockets) {
+    let Some(src) = activated.source else {
+        return;
     };
-
-    let wifi_ctrl = if let Some(wh) = web_handle.as_ref() {
-        wh.wifi_controller()
-    } else {
-        let ctrl = Arc::new(wifi::WifiServerController::new(
-            config.clone(),
-            backend.clone(),
-            registry.clone(),
-            stop.clone(),
-        ));
-        let ctrl_pwr = ctrl.clone();
-        let stop_pwr = stop.clone();
-        registry.set_power_wifi_toggle_handler(Arc::new(move |open| {
-            if open {
-                if stop_pwr.load(Ordering::Acquire) || ctrl_pwr.is_running() {
-                    return false;
-                }
-                ctrl_pwr.start().is_ok()
-            } else if ctrl_pwr.is_running() {
-                ctrl_pwr.stop()
-            } else {
-                false
-            }
-        }));
-        ctrl
+    let fmt_listener = |l: &Option<std::net::TcpListener>| {
+        l.as_ref()
+            .and_then(|s| s.local_addr().ok())
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| "none".to_string())
     };
+    info!(
+        "OS socket activation active via {src} (web={}, wifi_telemetry={}, wifi_data={})",
+        fmt_listener(&activated.web),
+        fmt_listener(&activated.wifi_telemetry),
+        fmt_listener(&activated.wifi_data),
+    );
+}
 
-    if enable_wifi {
-        if let Err(e) = wifi_ctrl.start_with_prebound(
-            activated.wifi_telemetry.take(),
-            activated.wifi_data.take(),
-        ) {
+fn build_web_tls_runtime(
+    config: &AppConfig,
+    registry: &SessionRegistry,
+) -> Option<web::tls::TlsRuntime> {
+    let yaml_cfg = registry.export_user_config();
+    let eff_tls_cert = config
+        .tls_cert
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!yaml_cfg.tls_cert.trim().is_empty()).then_some(yaml_cfg.tls_cert.trim()))
+        .map(std::path::PathBuf::from);
+    let eff_tls_key = config
+        .tls_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| (!yaml_cfg.tls_key.trim().is_empty()).then_some(yaml_cfg.tls_key.trim()))
+        .map(std::path::PathBuf::from);
+    let eff_tls_tailscale = config.tls_tailscale || yaml_cfg.tls_tailscale;
+    let tls_cache_dir = registry
+        .config_path()
+        .and_then(|p| p.parent().map(|d| d.join("tls")))
+        .unwrap_or_else(|| std::env::temp_dir().join("idis-tls"));
+    let tls_opts = web::tls::TlsOptions {
+        cert_path: eff_tls_cert,
+        key_path: eff_tls_key,
+        tailscale: eff_tls_tailscale,
+        cache_dir: tls_cache_dir,
+    };
+    if !tls_opts.is_requested() {
+        return None;
+    }
+    match web::tls::resolve_tls_runtime(&tls_opts) {
+        Ok(rt) => rt,
+        Err(e) => {
             let err_msg = format!("{e:#}");
-            idis::log_events::emit(idis::log_events::LogEvent::WifiServerStartFailed {
+            idis::log_events::emit(idis::log_events::LogEvent::TlsInitFallbackHttp {
                 err: idis::log_events::Scrubbed(&err_msg),
             });
-            if let Some(mut wh) = web_handle.take() {
-                wh.stop();
-            }
-            return Err(e.context("explicitly requested --wifi listener failed to bind"));
+            None
         }
+    }
+}
+
+fn log_web_admin_token_status(h: &web::WebServerHandle, local_host: &str) {
+    match (&h.admin_token, h.admin_token_generated) {
+        (Some(tok), true) => {
+            // Print one-time generated token directly to stdout, bypassing tracing/LogBuffer/Sentry.
+            println!(
+                "Generated random Web Admin token for LAN/remote access (one-time display): {tok}"
+            );
+            info!(
+                "Generated random Web Admin token for LAN/remote access (local http://{}:{}/ is passwordless by default; pass --web-admin-token to require login everywhere)",
+                local_host, h.addr.port()
+            );
+        }
+        (Some(tok), false) => {
+            if !h.addr.ip().is_loopback()
+                && (tok.len() < 8 || tok.bytes().all(|b| b.is_ascii_digit()))
+            {
+                warn!(
+                    "Web Admin token on non-loopback bind ({}) is short or digits-only (len={}); consider using a >=12-char alphanumeric token",
+                    h.addr,
+                    tok.len()
+                );
+            }
+            if h.addr.ip().is_loopback() {
+                info!("Web Admin token configured via --web-admin-token / IDIS_WEB_ADMIN_TOKEN");
+            } else if h.addr.ip().is_unspecified() {
+                info!(
+                    "Web Admin token configured via --web-admin-token / IDIS_WEB_ADMIN_TOKEN for LAN/remote access (local http://{}:{}/ is passwordless)",
+                    local_host, h.addr.port()
+                );
+            } else {
+                info!(
+                    "Web Admin token configured via --web-admin-token / IDIS_WEB_ADMIN_TOKEN for http://{}/",
+                    h.addr
+                );
+            }
+        }
+        (None, _) => {
+            info!(
+                "Web Admin password is empty by default on loopback bind ({}); pass --web-admin-token to require login",
+                h.addr
+            );
+        }
+    }
+}
+
+fn log_web_server_started(h: &web::WebServerHandle, config: &AppConfig) {
+    let tls_st = h.tls_status();
+    let scheme = if tls_st.enabled { "https" } else { "http" };
+    let local_host = if h.addr.is_ipv6() { "[::1]" } else { "127.0.0.1" };
+    if let Some(ref dns) = tls_st.dns_name {
+        info!(
+            "Web Admin Console HTTPS ({}) listening on https://{}:{}/",
+            tls_st.mode,
+            dns,
+            h.addr.port()
+        );
+    }
+    if h.addr.ip().is_unspecified() {
+        info!(
+            "Web Admin Console listening on {scheme}://{}/ (Local: {scheme}://{}:{}/)",
+            h.addr, local_host, h.addr.port()
+        );
     } else {
+        info!("Web Admin Console listening on {scheme}://{}/", h.addr);
+    }
+    if let Some(vaddr) = h.viewer_addr() {
+        info!(
+            "Web Extended-Screen Viewer listening on {scheme}://{vaddr}/view (0.0.0.0 random port)"
+        );
+    } else {
+        info!("Web Extended-Screen Viewer port is closed (opens automatically on 0.0.0.0:<random> when Web viewing is enabled)");
+    }
+    log_web_admin_token_status(h, local_host);
+    if config
+        .web_view_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some()
+    {
+        info!("Web extended-screen viewer enabled via --web-view-token");
+    } else {
+        info!("Web extended-screen viewer passcode is disabled by default (set via --web-view-token or in Web Admin Console)");
+    }
+}
+
+fn start_web_server_if_enabled(
+    enable_web: bool,
+    config: &AppConfig,
+    registry: &Arc<SessionRegistry>,
+    log_buffer: &LogBuffer,
+    stop: &Arc<AtomicBool>,
+    activated: &mut idis::transport::socket_activation::ActivatedSockets,
+) -> Result<Option<web::WebServerHandle>> {
+    if !enable_web {
+        return Ok(None);
+    }
+    let tls_runtime = build_web_tls_runtime(config, registry);
+    match web::start_web_server_with_options(
+        &config.web_bind,
+        config.web_admin_token.clone(),
+        config.web_view_token.clone(),
+        registry.clone(),
+        log_buffer.clone(),
+        stop.clone(),
+        activated.web.take(),
+        tls_runtime,
+    ) {
+        Ok(h) => {
+            log_web_server_started(&h, config);
+            Ok(Some(h))
+        }
+        Err(e) => {
+            error!("Failed to start Web control server: {e:#}");
+            Err(e.context("explicitly requested --web listener failed to bind"))
+        }
+    }
+}
+
+fn create_wifi_controller(
+    web_handle: Option<&web::WebServerHandle>,
+    config: &AppConfig,
+    backend: &Arc<dyn platform::DisplayBackend>,
+    registry: &Arc<SessionRegistry>,
+    stop: &Arc<AtomicBool>,
+) -> Arc<wifi::WifiServerController> {
+    if let Some(wh) = web_handle {
+        return wh.wifi_controller();
+    }
+    let ctrl = Arc::new(wifi::WifiServerController::new(
+        config.clone(),
+        backend.clone(),
+        registry.clone(),
+        stop.clone(),
+    ));
+    let ctrl_pwr = ctrl.clone();
+    let stop_pwr = stop.clone();
+    registry.set_power_wifi_toggle_handler(Arc::new(move |open| {
+        if open {
+            if stop_pwr.load(Ordering::Acquire) || ctrl_pwr.is_running() {
+                return false;
+            }
+            ctrl_pwr.start().is_ok()
+        } else if ctrl_pwr.is_running() {
+            ctrl_pwr.stop()
+        } else {
+            false
+        }
+    }));
+    ctrl
+}
+
+fn start_wifi_if_enabled(
+    enable_wifi: bool,
+    wifi_ctrl: &wifi::WifiServerController,
+    activated: &mut idis::transport::socket_activation::ActivatedSockets,
+    web_handle: &mut Option<web::WebServerHandle>,
+) -> Result<()> {
+    if !enable_wifi {
         info!("Wi-Fi listener disabled by default (USB-only mode; pass --wifi or toggle in Web Admin to enable LAN Wi-Fi)");
+        return Ok(());
     }
-
-    if web_handle.is_none() && !wifi_ctrl.is_running() && config.no_usb {
-        anyhow::bail!("All requested transports failed to start; exiting.");
+    if let Err(e) = wifi_ctrl.start_with_prebound(
+        activated.wifi_telemetry.take(),
+        activated.wifi_data.take(),
+    ) {
+        let err_msg = format!("{e:#}");
+        idis::log_events::emit(idis::log_events::LogEvent::WifiServerStartFailed {
+            err: idis::log_events::Scrubbed(&err_msg),
+        });
+        if let Some(mut wh) = web_handle.take() {
+            wh.stop();
+        }
+        return Err(e.context("explicitly requested --wifi listener failed to bind"));
     }
+    Ok(())
+}
 
+fn build_host_connection_info(
+    wifi_ctrl: &wifi::WifiServerController,
+    web_handle: Option<&web::WebServerHandle>,
+    registry: &SessionRegistry,
+) -> HostConnectionInfo {
     let lan_ips = netinfo::detect_lan_ipv4s();
     let wifi_addrs_now = wifi_ctrl.addrs();
     let mut conn_info = HostConnectionInfo::build_with_viewer(
         lan_ips,
         wifi_addrs_now.map(|(tel, _)| tel.ip()),
         wifi_addrs_now.map(|(tel, data)| (tel.port(), data.port())),
-        web_handle.as_ref().map(|h| h.addr),
-        web_handle.as_ref().and_then(|h| h.viewer_addr()),
+        web_handle.map(|h| h.addr),
+        web_handle.and_then(|h| h.viewer_addr()),
     );
-    if let Some(ref wh) = web_handle {
+    if let Some(wh) = web_handle {
         let ts = wh.tls_status();
         conn_info.apply_tls(
             ts.enabled,
@@ -440,11 +477,18 @@ fn main() -> Result<()> {
             wh.viewer_addr().map(|a| a.port()),
         );
     }
+    conn_info
+}
+
+fn record_startup_debug_trace(
+    config: &AppConfig,
+    registry: &SessionRegistry,
+    resolved_proxy: &proxy::ResolvedProxy,
+    enable_wifi: bool,
+    enable_web: bool,
+    conn_info: &HostConnectionInfo,
+) {
     let eff_video = registry.video_settings();
-    let eff_allow_input = registry.is_input_allowed();
-    let eff_low_power = registry.is_low_power();
-    let eff_lock_ipad = registry.lock_action_ipad();
-    let eff_lock_web = registry.lock_action_web();
     debug_trace::record(
         "lifecycle",
         "startup",
@@ -468,10 +512,10 @@ fn main() -> Result<()> {
             "web_independent_screen": registry.is_web_independent_screen(),
             "web_screen_mode": registry.web_screen_mode(),
             "web_require_approval": registry.is_web_require_approval(),
-            "allow_input": eff_allow_input,
-            "low_power": eff_low_power,
-            "lock_action_ipad": eff_lock_ipad,
-            "lock_action_web": eff_lock_web,
+            "allow_input": registry.is_input_allowed(),
+            "low_power": registry.is_low_power(),
+            "lock_action_ipad": registry.lock_action_ipad(),
+            "lock_action_web": registry.lock_action_web(),
             "lock_delay_secs": registry.lock_delay_secs(),
             "config_path": registry.config_path().map(|p| p.display().to_string()),
             "client_cursor": registry.is_client_cursor(),
@@ -486,25 +530,18 @@ fn main() -> Result<()> {
             "connection": conn_info,
         }),
     );
-    print_connection_guide(
-        &conn_info,
-        &config,
-        &registry,
-        web_handle.as_ref().map(|h| h.addr),
-        config.web_view_token.as_deref(),
-        config.qr,
-    );
+}
 
-    let mut usb_handle = if !config.no_usb {
-        Some(usbmux::start_usbmux_watcher(
-            config.usbmuxd_addr.clone(),
-            registry.clone(),
-            stop.clone(),
-        ))
-    } else {
-        None
-    };
-
+fn log_startup_summary(
+    config: &AppConfig,
+    backend: &Arc<dyn platform::DisplayBackend>,
+    registry: &SessionRegistry,
+    resolved_proxy: &proxy::ResolvedProxy,
+    enable_wifi: bool,
+    enable_web: bool,
+) {
+    let eff_video = registry.video_settings();
+    let eff_allow_input = registry.is_input_allowed();
     info!(
         "idis running on {} (mode={:?}, wifi={}, usb={}, web={}, web_independent_screen={}, input={}, fps={}, bitrate={}Mbps, hidpi={}x, integer_scale={}, cursor={}, proxy={}, max_extended_screens={}, max_web_viewers={}, idle_exit_secs={}, trusted_store={}). Press Ctrl-C to quit.",
         std::env::consts::OS,
@@ -548,210 +585,250 @@ fn main() -> Result<()> {
             context: idis::log_events::Public("Remote input is enabled (CLI or ~/.config/idis.yaml)"),
         });
     }
+}
 
-    let mut last_reap = std::time::Instant::now();
-    let mut last_lock_check = std::time::Instant::now();
-    let mut last_tick_mono = std::time::Instant::now();
-    let mut last_tick_wall = std::time::SystemTime::now();
-    if platform::is_host_screen_locked() {
-        registry.on_host_screen_lock_changed_with_grace(true, false);
-    }
-    let mut was_idle = true;
-    while !stop.load(Ordering::SeqCst) {
-        if !registry.has_any_sessions_or_viewers() && !registry.is_host_annotation_drawing() {
-            was_idle = true;
-            platform::pump_main_runloop();
-            // Fire any due disconnect auto-lock even while idle with 0 connections!
-            registry.tick_auto_lock_on_disconnect();
-            let auto_lock_wait = registry.pending_auto_lock_remaining();
-            // Zero-wakeup idle standby on Linux/Windows; on macOS keep a lightweight 1s main-thread
-            // RunLoop/AppKit heartbeat so WindowServer never marks the process as "Not Responding".
-            // In CLI-only mode (without --web watchdog), enforce iPad Wi-Fi port idle auto-close here too.
-            let wifi_port_wait = if web_handle.is_none() {
-                let port_limit = registry.port_idle_close_secs();
-                if port_limit > 0 {
-                    wifi_ctrl.tick_idle_close(port_limit);
-                    wifi_ctrl.remaining_idle_close(port_limit)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let power_policy_wait = if web_handle.is_none() {
-                let pwr_cfg = registry.power_policy();
-                if pwr_cfg.enabled && (pwr_cfg.toggle_ipad_wifi || pwr_cfg.auto_low_power) {
-                    registry.tick_power_policy();
-                    Some(if registry.is_power_events_active() {
-                        Duration::from_secs(60)
-                    } else {
-                        Duration::from_secs(2)
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let idle_exit_wait = if config.idle_exit_secs > 0 {
-                let limit = Duration::from_secs(config.idle_exit_secs);
-                if let Some(idle) = registry.idle_duration() {
-                    if idle >= limit {
-                        info!(
-                            "No screen connection or web access for {}s (limit={}s) — auto-exiting.",
-                            idle.as_secs(),
-                            config.idle_exit_secs
-                        );
-                        stop.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                    Some(limit.saturating_sub(idle))
-                } else {
-                    Some(Duration::from_secs(1))
-                }
-            } else {
-                None
-            };
-            let macos_runloop_wait = if cfg!(target_os = "macos") {
-                if registry.has_global_hotkeys_configured() {
-                    Some(Duration::from_millis(120))
-                } else {
-                    Some(Duration::from_secs(1))
-                }
-            } else {
-                None
-            };
-            let max_wait = [
-                idle_exit_wait,
-                wifi_port_wait,
-                power_policy_wait,
-                auto_lock_wait,
-                macos_runloop_wait,
-            ]
-            .into_iter()
-            .flatten()
-            .min();
-            let pre_mono = std::time::Instant::now();
-            let pre_wall = std::time::SystemTime::now();
-            registry.wait_idle(&stop, max_wait);
-            platform::pump_main_runloop();
-            let idle_mono_dt = pre_mono.elapsed();
-            let idle_wall_dt = std::time::SystemTime::now()
-                .duration_since(pre_wall)
-                .unwrap_or_default();
-            if idle_wall_dt >= idle_mono_dt.saturating_add(Duration::from_secs(5)) {
-                info!(
-                    "System sleep/wake detected during idle standby (wall_dt={}s, mono_dt={}s) — refreshing idle window",
-                    idle_wall_dt.as_secs(),
-                    idle_mono_dt.as_secs()
-                );
-                registry.on_system_wake();
-            }
-            last_tick_mono = std::time::Instant::now();
-            last_tick_wall = std::time::SystemTime::now();
-            continue;
-        }
-
-        if was_idle {
-            was_idle = false;
-            platform::pump_main_runloop();
-            // Synchronize host screen-lock state immediately when transitioning out of idle standby.
-            // If the host is already locked while waking from idle, enforce immediately (no grace window).
-            let cur_locked = platform::is_host_screen_locked();
-            if cur_locked != registry.is_host_screen_locked() {
-                registry.on_host_screen_lock_changed_with_grace(cur_locked, false);
-            } else if cur_locked {
-                registry.refresh_host_lock_state_now(true);
-            }
-            last_lock_check = std::time::Instant::now();
-            last_reap = std::time::Instant::now();
-            last_tick_mono = std::time::Instant::now();
-            last_tick_wall = std::time::SystemTime::now();
-        }
-
-        platform::pump_main_runloop();
-        let loop_sleep = Duration::from_millis(registry.polling_config().main_loop_ms);
-        let tick_wait = if cfg!(target_os = "macos") {
-            if registry.is_host_annotation_drawing() {
-                Duration::from_millis(8)
-            } else if registry.has_global_hotkeys_configured() {
-                loop_sleep.min(Duration::from_millis(120))
-            } else {
-                loop_sleep.min(Duration::from_secs(1))
-            }
+fn compute_idle_wait_and_tick(
+    config: &AppConfig,
+    registry: &SessionRegistry,
+    wifi_ctrl: &wifi::WifiServerController,
+    cli_only_mode: bool,
+    stop: &AtomicBool,
+) -> Option<Option<Duration>> {
+    // Fire any due disconnect auto-lock even while idle with 0 connections!
+    registry.tick_auto_lock_on_disconnect();
+    let auto_lock_wait = registry.pending_auto_lock_remaining();
+    // Zero-wakeup idle standby on Linux/Windows; on macOS keep a lightweight 1s main-thread
+    // RunLoop/AppKit heartbeat so WindowServer never marks the process as "Not Responding".
+    // In CLI-only mode (without --web watchdog), enforce iPad Wi-Fi port idle auto-close here too.
+    let wifi_port_wait = if cli_only_mode {
+        let port_limit = registry.port_idle_close_secs();
+        if port_limit > 0 {
+            wifi_ctrl.tick_idle_close(port_limit);
+            wifi_ctrl.remaining_idle_close(port_limit)
         } else {
-            loop_sleep
-        };
-        registry.wait_active_tick(&stop, tick_wait);
-        platform::pump_main_runloop();
-        registry.tick_pending_standalone_web_resume();
-        registry.tick_auto_lock_on_disconnect();
-        // Detect host sleep/wake via monotonic jump (Windows/Dark Wake) or wall-vs-monotonic jump
-        // (macOS/Linux deep sleep) and grant a clean post-wake grace period before reaping/idle-exit.
-        let mono_dt = last_tick_mono.elapsed();
-        let now_wall = std::time::SystemTime::now();
-        let wall_dt = now_wall
-            .duration_since(last_tick_wall)
-            .unwrap_or_default();
-        if mono_dt >= Duration::from_secs(5)
-            || wall_dt >= mono_dt.saturating_add(Duration::from_secs(5))
-        {
-            info!(
-                "System sleep/wake transition detected (wall_dt={}s, mono_dt={}s) — refreshing session grace window",
-                wall_dt.as_secs(),
-                mono_dt.as_secs()
-            );
-            registry.on_system_wake();
-            last_reap = std::time::Instant::now();
+            None
         }
-        last_tick_mono = std::time::Instant::now();
-        last_tick_wall = now_wall;
-
-        // Poll host screen lock/unlock transitions once per second (avoids unnecessary WindowServer IPC).
-        // Compare directly against `registry.is_host_screen_locked()` so external unlock resets (e.g.
-        // fresh handshake) never desynchronize a stale local bool.
-        if last_lock_check.elapsed() >= Duration::from_secs(1) {
-            last_lock_check = std::time::Instant::now();
-            let cur_locked = platform::is_host_screen_locked();
-            if cur_locked != registry.is_host_screen_locked() {
-                registry.on_host_screen_lock_changed(cur_locked);
-            } else if cur_locked {
-                registry.tick_host_lock_policy();
-            }
+    } else {
+        None
+    };
+    let power_policy_wait = if cli_only_mode {
+        let pwr_cfg = registry.power_policy();
+        if pwr_cfg.enabled && (pwr_cfg.toggle_ipad_wifi || pwr_cfg.auto_low_power) {
+            registry.tick_power_policy();
+            Some(if registry.is_power_events_active() {
+                Duration::from_secs(60)
+            } else {
+                Duration::from_secs(2)
+            })
+        } else {
+            None
         }
+    } else {
+        None
+    };
+    let idle_exit_wait = if config.idle_exit_secs > 0 {
+        let limit = Duration::from_secs(config.idle_exit_secs);
+        if let Some(idle) = registry.idle_duration() {
+            if idle >= limit {
+                info!(
+                    "No screen connection or web access for {}s (limit={}s) — auto-exiting.",
+                    idle.as_secs(),
+                    config.idle_exit_secs
+                );
+                stop.store(true, Ordering::SeqCst);
+                return None;
+            }
+            Some(limit.saturating_sub(idle))
+        } else {
+            Some(Duration::from_secs(1))
+        }
+    } else {
+        None
+    };
+    let macos_runloop_wait = if cfg!(target_os = "macos") {
+        if registry.has_global_hotkeys_configured() {
+            Some(Duration::from_millis(120))
+        } else {
+            Some(Duration::from_secs(1))
+        }
+    } else {
+        None
+    };
+    let max_wait = [
+        idle_exit_wait,
+        wifi_port_wait,
+        power_policy_wait,
+        auto_lock_wait,
+        macos_runloop_wait,
+    ]
+    .into_iter()
+    .flatten()
+    .min();
+    Some(max_wait)
+}
 
-        if last_reap.elapsed() >= Duration::from_secs(2) {
-            registry.reap_timed_out_sessions();
-            if web_handle.is_none() {
-                let port_limit = registry.port_idle_close_secs();
-                if port_limit > 0 {
-                    wifi_ctrl.tick_idle_close(port_limit);
-                }
-                let pwr_cfg = registry.power_policy();
-                if pwr_cfg.enabled && (pwr_cfg.toggle_ipad_wifi || pwr_cfg.auto_low_power) {
-                    registry.tick_power_policy();
-                }
-            }
-            // Also enforce `--idle-exit-secs` here so an idle pre-handshake USB iPad (which
-            // keeps `has_any_sessions_or_viewers() == true` while `idle_duration()` still ticks)
-            // cannot perpetually defeat idle auto-exit.
-            if config.idle_exit_secs > 0 {
-                if let Some(idle) = registry.idle_duration() {
-                    if idle >= Duration::from_secs(config.idle_exit_secs) {
-                        info!(
-                            "No screen connection or web access for {}s (limit={}s) — auto-exiting.",
-                            idle.as_secs(),
-                            config.idle_exit_secs
-                        );
-                        stop.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                }
-            }
-            last_reap = std::time::Instant::now();
+fn handle_idle_wakeup(
+    registry: &SessionRegistry,
+    pre_mono: std::time::Instant,
+    pre_wall: std::time::SystemTime,
+    timers: &mut MainLoopTimers,
+) {
+    let idle_mono_dt = pre_mono.elapsed();
+    let idle_wall_dt = std::time::SystemTime::now()
+        .duration_since(pre_wall)
+        .unwrap_or_default();
+    if idle_wall_dt >= idle_mono_dt.saturating_add(Duration::from_secs(5)) {
+        info!(
+            "System sleep/wake detected during idle standby (wall_dt={}s, mono_dt={}s) — refreshing idle window",
+            idle_wall_dt.as_secs(),
+            idle_mono_dt.as_secs()
+        );
+        registry.on_system_wake();
+    }
+    timers.last_tick_mono = std::time::Instant::now();
+    timers.last_tick_wall = std::time::SystemTime::now();
+}
+
+fn transition_from_idle_if_needed(registry: &SessionRegistry, timers: &mut MainLoopTimers) {
+    if !timers.was_idle {
+        return;
+    }
+    timers.was_idle = false;
+    platform::pump_main_runloop();
+    // Synchronize host screen-lock state immediately when transitioning out of idle standby.
+    // If the host is already locked while waking from idle, enforce immediately (no grace window).
+    let cur_locked = platform::is_host_screen_locked();
+    if cur_locked != registry.is_host_screen_locked() {
+        registry.on_host_screen_lock_changed_with_grace(cur_locked, false);
+    } else if cur_locked {
+        registry.refresh_host_lock_state_now(true);
+    }
+    let now_mono = std::time::Instant::now();
+    timers.last_lock_check = now_mono;
+    timers.last_reap = now_mono;
+    timers.last_tick_mono = now_mono;
+    timers.last_tick_wall = std::time::SystemTime::now();
+}
+
+fn compute_active_tick_wait(registry: &SessionRegistry) -> Duration {
+    let loop_sleep = Duration::from_millis(registry.polling_config().main_loop_ms);
+    if cfg!(target_os = "macos") {
+        if registry.is_host_annotation_drawing() {
+            Duration::from_millis(8)
+        } else if registry.has_global_hotkeys_configured() {
+            loop_sleep.min(Duration::from_millis(120))
+        } else {
+            loop_sleep.min(Duration::from_secs(1))
+        }
+    } else {
+        loop_sleep
+    }
+}
+
+fn poll_host_screen_lock(registry: &SessionRegistry, timers: &mut MainLoopTimers) {
+    // Poll host screen lock/unlock transitions once per second (avoids unnecessary WindowServer IPC).
+    // Compare directly against `registry.is_host_screen_locked()` so external unlock resets (e.g.
+    // fresh handshake) never desynchronize a stale local bool.
+    if timers.last_lock_check.elapsed() < Duration::from_secs(1) {
+        return;
+    }
+    timers.last_lock_check = std::time::Instant::now();
+    let cur_locked = platform::is_host_screen_locked();
+    if cur_locked != registry.is_host_screen_locked() {
+        registry.on_host_screen_lock_changed(cur_locked);
+    } else if cur_locked {
+        registry.tick_host_lock_policy();
+    }
+}
+
+fn reap_and_check_idle_exit(
+    config: &AppConfig,
+    registry: &SessionRegistry,
+    wifi_ctrl: &wifi::WifiServerController,
+    cli_only_mode: bool,
+    stop: &AtomicBool,
+    timers: &mut MainLoopTimers,
+) {
+    if timers.last_reap.elapsed() < Duration::from_secs(2) {
+        return;
+    }
+    registry.reap_timed_out_sessions();
+    if cli_only_mode {
+        let port_limit = registry.port_idle_close_secs();
+        if port_limit > 0 {
+            wifi_ctrl.tick_idle_close(port_limit);
+        }
+        let pwr_cfg = registry.power_policy();
+        if pwr_cfg.enabled && (pwr_cfg.toggle_ipad_wifi || pwr_cfg.auto_low_power) {
+            registry.tick_power_policy();
         }
     }
+    // Also enforce `--idle-exit-secs` here so an idle pre-handshake USB iPad (which
+    // keeps `has_any_sessions_or_viewers() == true` while `idle_duration()` still ticks)
+    // cannot perpetually defeat idle auto-exit.
+    if config.idle_exit_secs > 0 {
+        if let Some(idle) = registry.idle_duration() {
+            if idle >= Duration::from_secs(config.idle_exit_secs) {
+                info!(
+                    "No screen connection or web access for {}s (limit={}s) — auto-exiting.",
+                    idle.as_secs(),
+                    config.idle_exit_secs
+                );
+                stop.store(true, Ordering::SeqCst);
+                return;
+            }
+        }
+    }
+    timers.last_reap = std::time::Instant::now();
+}
 
+fn run_active_tick(
+    config: &AppConfig,
+    registry: &SessionRegistry,
+    wifi_ctrl: &wifi::WifiServerController,
+    cli_only_mode: bool,
+    stop: &AtomicBool,
+    timers: &mut MainLoopTimers,
+) {
+    transition_from_idle_if_needed(registry, timers);
+
+    platform::pump_main_runloop();
+    let tick_wait = compute_active_tick_wait(registry);
+    registry.wait_active_tick(stop, tick_wait);
+    platform::pump_main_runloop();
+    registry.tick_pending_standalone_web_resume();
+    registry.tick_auto_lock_on_disconnect();
+    // Detect host sleep/wake via monotonic jump (Windows/Dark Wake) or wall-vs-monotonic jump
+    // (macOS/Linux deep sleep) and grant a clean post-wake grace period before reaping/idle-exit.
+    let mono_dt = timers.last_tick_mono.elapsed();
+    let now_wall = std::time::SystemTime::now();
+    let wall_dt = now_wall
+        .duration_since(timers.last_tick_wall)
+        .unwrap_or_default();
+    if mono_dt >= Duration::from_secs(5)
+        || wall_dt >= mono_dt.saturating_add(Duration::from_secs(5))
+    {
+        info!(
+            "System sleep/wake transition detected (wall_dt={}s, mono_dt={}s) — refreshing session grace window",
+            wall_dt.as_secs(),
+            mono_dt.as_secs()
+        );
+        registry.on_system_wake();
+        timers.last_reap = std::time::Instant::now();
+    }
+    timers.last_tick_mono = std::time::Instant::now();
+    timers.last_tick_wall = now_wall;
+
+    poll_host_screen_lock(registry, timers);
+    reap_and_check_idle_exit(config, registry, wifi_ctrl, cli_only_mode, stop, timers);
+}
+
+fn shutdown_services(
+    mut web_handle: Option<web::WebServerHandle>,
+    wifi_ctrl: &wifi::WifiServerController,
+    mut usb_handle: Option<usbmux::UsbmuxWatcherHandle>,
+    registry: &SessionRegistry,
+) {
     // Stop all listeners/acceptors FIRST so no new connections, sessions, virtual displays,
     // or config writes can be initiated while `registry.close_all()` tears down active state.
     if let Some(mut h) = web_handle.take() {
@@ -764,6 +841,142 @@ fn main() -> Result<()> {
     registry.close_all();
     debug_trace::record("lifecycle", "shutdown", serde_json::json!({}));
     info!("Shutdown complete.");
+}
+
+fn main() -> Result<()> {
+    maybe_run_macos_display_mode_helper();
+    platform::init_process_runtime();
+    let raw_cli_args: Vec<String> = std::env::args().skip(1).collect();
+    let config = parse_cli_config();
+    if let Some(cmd) = config.command {
+        return run_cli_subcommand(cmd);
+    }
+    if config.windows_service {
+        return run_windows_service_supervisor(raw_cli_args);
+    }
+    #[cfg(target_os = "windows")]
+    if config.windows_service_worker {
+        platform::windows_service::enable_service_worker_mode();
+    }
+    // Apply proxy policy AND adopt OS-activated sockets BEFORE spawning any threads
+    // so `std::env::remove_var` (proxy & systemd LISTEN_* vars) runs strictly single-threaded.
+    let resolved_proxy =
+        proxy::resolve_and_apply_proxy_policy(config.proxy.as_deref(), config.use_system_proxy);
+    let mut activated =
+        idis::transport::socket_activation::take_activated_sockets(config.web, config.wifi);
+    let enable_web = config.web || activated.web.is_some();
+    let enable_wifi = config.wifi || activated.has_wifi();
+    install_crash_panic_hook(&config);
+    let log_buffer = init_logging(config.debug);
+
+    let backend = default_backend(config.mock);
+    if !config.mock {
+        if let Some(env_warn) = platform::startup_environment_warning() {
+            eprintln!("\n[警告] {env_warn}\n");
+            warn!("{env_warn}");
+        }
+    }
+    // Initialize macOS faceless AppKit/RunLoop state on the main thread before worker threads
+    // touch CoreGraphics / ScreenCaptureKit / NSCursor so Activity Monitor never flags "Not Responding".
+    platform::pump_main_runloop();
+    let registry = Arc::new(SessionRegistry::new(config.clone(), backend.clone()));
+    SessionRegistry::attach_global_hotkey_dispatcher(&registry);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    install_shutdown_handlers(&config, &registry, &stop)?;
+    log_activated_sockets(&activated);
+
+    if !enable_wifi && config.no_usb && !enable_web {
+        anyhow::bail!(
+            "No transport enabled: Wi-Fi and Web are disabled by default and --no-usb was passed. Pass --wifi, --web, or omit --no-usb for USB."
+        );
+    }
+
+    let mut web_handle = start_web_server_if_enabled(
+        enable_web,
+        &config,
+        &registry,
+        &log_buffer,
+        &stop,
+        &mut activated,
+    )?;
+    let wifi_ctrl =
+        create_wifi_controller(web_handle.as_ref(), &config, &backend, &registry, &stop);
+    start_wifi_if_enabled(enable_wifi, &wifi_ctrl, &mut activated, &mut web_handle)?;
+
+    if web_handle.is_none() && !wifi_ctrl.is_running() && config.no_usb {
+        anyhow::bail!("All requested transports failed to start; exiting.");
+    }
+
+    let conn_info = build_host_connection_info(&wifi_ctrl, web_handle.as_ref(), &registry);
+    record_startup_debug_trace(
+        &config,
+        &registry,
+        &resolved_proxy,
+        enable_wifi,
+        enable_web,
+        &conn_info,
+    );
+    print_connection_guide(
+        &conn_info,
+        &config,
+        &registry,
+        web_handle.as_ref().map(|h| h.addr),
+        config.web_view_token.as_deref(),
+        config.qr,
+    );
+
+    let usb_handle = (!config.no_usb).then(|| {
+        usbmux::start_usbmux_watcher(
+            config.usbmuxd_addr.clone(),
+            registry.clone(),
+            stop.clone(),
+        )
+    });
+    log_startup_summary(
+        &config,
+        &backend,
+        &registry,
+        &resolved_proxy,
+        enable_wifi,
+        enable_web,
+    );
+
+    let mut timers = MainLoopTimers::new();
+    if platform::is_host_screen_locked() {
+        registry.on_host_screen_lock_changed_with_grace(true, false);
+    }
+    while !stop.load(Ordering::SeqCst) {
+        if !registry.has_any_sessions_or_viewers() && !registry.is_host_annotation_drawing() {
+            timers.was_idle = true;
+            platform::pump_main_runloop();
+            let Some(max_wait) = compute_idle_wait_and_tick(
+                &config,
+                &registry,
+                &wifi_ctrl,
+                web_handle.is_none(),
+                &stop,
+            ) else {
+                break;
+            };
+            let pre_mono = std::time::Instant::now();
+            let pre_wall = std::time::SystemTime::now();
+            registry.wait_idle(&stop, max_wait);
+            platform::pump_main_runloop();
+            handle_idle_wakeup(&registry, pre_mono, pre_wall, &mut timers);
+            continue;
+        }
+        run_active_tick(
+            &config,
+            &registry,
+            &wifi_ctrl,
+            web_handle.is_none(),
+            &stop,
+            &mut timers,
+        );
+    }
+
+    shutdown_services(web_handle, &wifi_ctrl, usb_handle, &registry);
     Ok(())
 }
 

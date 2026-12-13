@@ -92,21 +92,21 @@ impl ArchivedValue {
     }
 }
 
-/// Pre-validate raw `bplist00` or XML plist bytes BEFORE handing them to the `plist` crate
-/// so hostile pre-auth payloads cannot trigger unbudgeted object-table diamond DAG expansion,
-/// 2-level leaf amplification, legacy ASCII plist stack overflow (`P0-A1`), or XML attribute/comment
-/// depth-counter bypass (`P0-A2`).
-///
-/// Returns `Ok(true)` for validated `bplist00` binary plists and `Ok(false)` for validated XML plists.
-fn prevalidate_plist_bytes(bytes: &[u8]) -> Result<bool> {
-    const MAX_NODES: usize = 16_384;
-    const MAX_BYTES: usize = 2 * 1024 * 1024;
-    const MAX_DEPTH: usize = 64;
+const MAX_PLIST_NODES: usize = 16_384;
+const MAX_PLIST_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PLIST_DEPTH: usize = 64;
 
-    if bytes.len() > MAX_BYTES {
-        bail!("plist payload exceeds maximum allowed size ({} bytes)", bytes.len());
-    }
-    if bytes.starts_with(b"bplist00") {
+struct BplistTable<'a> {
+    bytes: &'a [u8],
+    offset_table_offset: usize,
+    offset_int_size: usize,
+    object_ref_size: usize,
+    num_objects: usize,
+    top_object: usize,
+}
+
+impl<'a> BplistTable<'a> {
+    fn parse(bytes: &'a [u8]) -> Result<Self> {
         if bytes.len() < 40 {
             bail!("truncated bplist00 payload ({} bytes)", bytes.len());
         }
@@ -138,323 +138,348 @@ fn prevalidate_plist_bytes(bytes: &[u8]) -> Result<bool> {
         if offset_table_offset < 8 || table_end > bytes.len() - 32 {
             bail!("bplist00 offset table out of bounds");
         }
-
-        fn read_be_uint(slice: &[u8]) -> usize {
-            let mut v: usize = 0;
-            for &b in slice {
-                v = (v << 8) | (b as usize);
-            }
-            v
-        }
-
-        fn read_bplist_len(bytes: &[u8], pos: usize, low_nibble: u8) -> Result<(usize, usize)> {
-            if low_nibble != 0x0f {
-                return Ok((low_nibble as usize, pos));
-            }
-            let marker = *bytes
-                .get(pos)
-                .ok_or_else(|| anyhow!("truncated bplist00 extended length marker"))?;
-            if (marker & 0xf0) != 0x10 {
-                bail!("invalid bplist00 extended length marker 0x{marker:02x}");
-            }
-            let exp = (marker & 0x0f) as u32;
-            if exp > 3 {
-                bail!("bplist00 extended length exponent too large ({exp})");
-            }
-            let int_len = 1usize << exp;
-            let end = pos
-                .checked_add(1 + int_len)
-                .ok_or_else(|| anyhow!("bplist00 length offset overflow"))?;
-            let slice = bytes
-                .get(pos + 1..end)
-                .ok_or_else(|| anyhow!("truncated bplist00 extended length value"))?;
-            Ok((read_be_uint(slice), end))
-        }
-
-        #[allow(clippy::too_many_arguments)]
-        fn walk_bplist(
-            bytes: &[u8],
-            offset_table_offset: usize,
-            offset_int_size: usize,
-            object_ref_size: usize,
-            num_objects: usize,
-            obj_idx: usize,
-            depth: usize,
-            budget: &mut DecodeBudget,
-            visiting: &mut std::collections::HashSet<usize>,
-        ) -> Result<()> {
-            budget.consume_node(depth)?;
-            if obj_idx >= num_objects {
-                bail!("bplist00 object ref {obj_idx} out of bounds ({num_objects})");
-            }
-            if !visiting.insert(obj_idx) {
-                bail!("bplist00 raw object cycle detected at ref {obj_idx}");
-            }
-            let off_pos = offset_table_offset + obj_idx * offset_int_size;
-            let obj_offset = read_be_uint(&bytes[off_pos..off_pos + offset_int_size]);
-            if obj_offset < 8 || obj_offset >= offset_table_offset {
-                visiting.remove(&obj_idx);
-                bail!("bplist00 object offset {obj_offset} out of bounds");
-            }
-            let marker = bytes[obj_offset];
-            let hi = marker & 0xf0;
-            let lo = marker & 0x0f;
-            let res = match hi {
-                0x00 | 0x10 | 0x20 | 0x30 | 0x80 => Ok(()), // null/bool/int/real/date/uid
-                0x40 | 0x50 => {
-                    // Data or ASCII string
-                    let (len, _) = read_bplist_len(bytes, obj_offset + 1, lo)?;
-                    budget.consume_bytes(len)
-                }
-                0x60 => {
-                    // UTF-16BE string (2 bytes per code unit)
-                    let (chars, _) = read_bplist_len(bytes, obj_offset + 1, lo)?;
-                    let byte_len = chars
-                        .checked_mul(2)
-                        .ok_or_else(|| anyhow!("bplist00 UTF-16 length overflow"))?;
-                    budget.consume_bytes(byte_len)
-                }
-                0xA0 | 0xC0 => {
-                    // Array or Set
-                    let (count, items_pos) = read_bplist_len(bytes, obj_offset + 1, lo)?;
-                    let refs_bytes = count
-                        .checked_mul(object_ref_size)
-                        .ok_or_else(|| anyhow!("bplist00 array ref size overflow"))?;
-                    let items_end = items_pos
-                        .checked_add(refs_bytes)
-                        .ok_or_else(|| anyhow!("bplist00 array end overflow"))?;
-                    if items_end > offset_table_offset {
-                        bail!("bplist00 array refs out of bounds");
-                    }
-                    for i in 0..count {
-                        let p = items_pos + i * object_ref_size;
-                        let child_ref = read_be_uint(&bytes[p..p + object_ref_size]);
-                        walk_bplist(
-                            bytes,
-                            offset_table_offset,
-                            offset_int_size,
-                            object_ref_size,
-                            num_objects,
-                            child_ref,
-                            depth + 1,
-                            budget,
-                            visiting,
-                        )?;
-                    }
-                    Ok(())
-                }
-                0xD0 => {
-                    // Dict: `count` key refs followed by `count` val refs
-                    let (count, items_pos) = read_bplist_len(bytes, obj_offset + 1, lo)?;
-                    let total_refs = count
-                        .checked_mul(2)
-                        .ok_or_else(|| anyhow!("bplist00 dict ref count overflow"))?;
-                    let refs_bytes = total_refs
-                        .checked_mul(object_ref_size)
-                        .ok_or_else(|| anyhow!("bplist00 dict ref size overflow"))?;
-                    let items_end = items_pos
-                        .checked_add(refs_bytes)
-                        .ok_or_else(|| anyhow!("bplist00 dict end overflow"))?;
-                    if items_end > offset_table_offset {
-                        bail!("bplist00 dict refs out of bounds");
-                    }
-                    for i in 0..total_refs {
-                        let p = items_pos + i * object_ref_size;
-                        let child_ref = read_be_uint(&bytes[p..p + object_ref_size]);
-                        walk_bplist(
-                            bytes,
-                            offset_table_offset,
-                            offset_int_size,
-                            object_ref_size,
-                            num_objects,
-                            child_ref,
-                            depth + 1,
-                            budget,
-                            visiting,
-                        )?;
-                    }
-                    Ok(())
-                }
-                other => bail!("unsupported bplist00 object marker 0x{other:02x}"),
-            };
-            visiting.remove(&obj_idx);
-            res
-        }
-
-        let mut budget = DecodeBudget {
-            nodes: MAX_NODES,
-            bytes: MAX_BYTES,
-        };
-        let mut visiting = std::collections::HashSet::new();
-        walk_bplist(
+        Ok(Self {
             bytes,
             offset_table_offset,
             offset_int_size,
             object_ref_size,
             num_objects,
             top_object,
-            0,
-            &mut budget,
-            &mut visiting,
-        )?;
+        })
+    }
+
+    fn walk_child_refs(
+        &self,
+        items_pos: usize,
+        total_refs: usize,
+        depth: usize,
+        kind: &str,
+        budget: &mut DecodeBudget,
+        visiting: &mut std::collections::HashSet<usize>,
+    ) -> Result<()> {
+        let refs_bytes = total_refs
+            .checked_mul(self.object_ref_size)
+            .ok_or_else(|| anyhow!("bplist00 {kind} ref size overflow"))?;
+        let items_end = items_pos
+            .checked_add(refs_bytes)
+            .ok_or_else(|| anyhow!("bplist00 {kind} end overflow"))?;
+        if items_end > self.offset_table_offset {
+            bail!("bplist00 {kind} refs out of bounds");
+        }
+        for i in 0..total_refs {
+            let p = items_pos + i * self.object_ref_size;
+            let child_ref = read_be_uint(&self.bytes[p..p + self.object_ref_size]);
+            self.walk(child_ref, depth + 1, budget, visiting)?;
+        }
+        Ok(())
+    }
+
+    fn walk(
+        &self,
+        obj_idx: usize,
+        depth: usize,
+        budget: &mut DecodeBudget,
+        visiting: &mut std::collections::HashSet<usize>,
+    ) -> Result<()> {
+        budget.consume_node(depth)?;
+        if obj_idx >= self.num_objects {
+            bail!(
+                "bplist00 object ref {obj_idx} out of bounds ({})",
+                self.num_objects
+            );
+        }
+        if !visiting.insert(obj_idx) {
+            bail!("bplist00 raw object cycle detected at ref {obj_idx}");
+        }
+        let off_pos = self.offset_table_offset + obj_idx * self.offset_int_size;
+        let obj_offset = read_be_uint(&self.bytes[off_pos..off_pos + self.offset_int_size]);
+        if obj_offset < 8 || obj_offset >= self.offset_table_offset {
+            visiting.remove(&obj_idx);
+            bail!("bplist00 object offset {obj_offset} out of bounds");
+        }
+        let marker = self.bytes[obj_offset];
+        let hi = marker & 0xf0;
+        let lo = marker & 0x0f;
+        let res = match hi {
+            0x00 | 0x10 | 0x20 | 0x30 | 0x80 => Ok(()), // null/bool/int/real/date/uid
+            0x40 | 0x50 => {
+                // Data or ASCII string
+                let (len, _) = read_bplist_len(self.bytes, obj_offset + 1, lo)?;
+                budget.consume_bytes(len)
+            }
+            0x60 => {
+                // UTF-16BE string (2 bytes per code unit)
+                let (chars, _) = read_bplist_len(self.bytes, obj_offset + 1, lo)?;
+                let byte_len = chars
+                    .checked_mul(2)
+                    .ok_or_else(|| anyhow!("bplist00 UTF-16 length overflow"))?;
+                budget.consume_bytes(byte_len)
+            }
+            0xA0 | 0xC0 => {
+                // Array or Set
+                let (count, items_pos) = read_bplist_len(self.bytes, obj_offset + 1, lo)?;
+                self.walk_child_refs(items_pos, count, depth, "array", budget, visiting)
+            }
+            0xD0 => {
+                // Dict: `count` key refs followed by `count` val refs
+                let (count, items_pos) = read_bplist_len(self.bytes, obj_offset + 1, lo)?;
+                let total_refs = count
+                    .checked_mul(2)
+                    .ok_or_else(|| anyhow!("bplist00 dict ref count overflow"))?;
+                self.walk_child_refs(items_pos, total_refs, depth, "dict", budget, visiting)
+            }
+            other => bail!("unsupported bplist00 object marker 0x{other:02x}"),
+        };
+        visiting.remove(&obj_idx);
+        res
+    }
+}
+
+fn read_be_uint(slice: &[u8]) -> usize {
+    let mut v: usize = 0;
+    for &b in slice {
+        v = (v << 8) | (b as usize);
+    }
+    v
+}
+
+fn read_bplist_len(bytes: &[u8], pos: usize, low_nibble: u8) -> Result<(usize, usize)> {
+    if low_nibble != 0x0f {
+        return Ok((low_nibble as usize, pos));
+    }
+    let marker = *bytes
+        .get(pos)
+        .ok_or_else(|| anyhow!("truncated bplist00 extended length marker"))?;
+    if (marker & 0xf0) != 0x10 {
+        bail!("invalid bplist00 extended length marker 0x{marker:02x}");
+    }
+    let exp = (marker & 0x0f) as u32;
+    if exp > 3 {
+        bail!("bplist00 extended length exponent too large ({exp})");
+    }
+    let int_len = 1usize << exp;
+    let end = pos
+        .checked_add(1 + int_len)
+        .ok_or_else(|| anyhow!("bplist00 length offset overflow"))?;
+    let slice = bytes
+        .get(pos + 1..end)
+        .ok_or_else(|| anyhow!("truncated bplist00 extended length value"))?;
+    Ok((read_be_uint(slice), end))
+}
+
+fn prevalidate_bplist00(bytes: &[u8]) -> Result<()> {
+    let table = BplistTable::parse(bytes)?;
+    let mut budget = DecodeBudget {
+        nodes: MAX_PLIST_NODES,
+        bytes: MAX_PLIST_BYTES,
+    };
+    let mut visiting = std::collections::HashSet::new();
+    table.walk(table.top_object, 0, &mut budget, &mut visiting)
+}
+
+fn skip_xml_delimited(rest: &[u8], prefix_len: usize, delim: &[u8], err_msg: &str) -> Result<usize> {
+    let end = rest[prefix_len..]
+        .windows(delim.len())
+        .position(|w| w == delim)
+        .ok_or_else(|| anyhow!("{err_msg}"))?;
+    Ok(prefix_len + end + delim.len())
+}
+
+fn skip_xml_doctype(xml: &[u8], start: usize) -> Result<usize> {
+    // Standard Apple XML plists never use internal DTD subsets (`[...]`). Rejecting `[`
+    // outright eliminates quote-desync bypasses via `<!DOCTYPE plist [<!-- " -->]>`
+    // (`quick-xml` DtdParser::InComment/InPi/InElementDecl) so our prevalidator is a
+    // 1:1 bijection with `quick-xml`'s `DtdParser::BeforeInternalSubset` (Iter-7 P0-A1).
+    let mut j = start;
+    let mut quote: Option<u8> = None;
+    let mut closed = false;
+    while j < xml.len() {
+        let b = xml[j];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'[' => bail!("XML DOCTYPE internal subset is disallowed"),
+                b'<' => bail!("unexpected '<' inside XML DOCTYPE"),
+                b'>' => {
+                    closed = true;
+                    j += 1;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        j += 1;
+    }
+    if !closed {
+        bail!("unterminated XML DOCTYPE");
+    }
+    Ok(j)
+}
+
+fn skip_xml_closing_tag(rest: &[u8]) -> Result<usize> {
+    // Reject quotes and `<` inside closing tags (illegal in XML 1.0 `ETag ::= '</' Name S? '>'`),
+    // eliminating `quick-xml 0.41.0` ElementParser quote-desync bypasses like `</a="><!--":array>`
+    // (Iter-8 P0-A1).
+    let mut end_rel = None;
+    for (off, &b) in rest[2..].iter().enumerate() {
+        match b {
+            b'"' | b'\'' | b'<' => {
+                bail!("invalid character inside XML closing tag");
+            }
+            b'>' => {
+                end_rel = Some(off);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let end = end_rel.ok_or_else(|| anyhow!("unterminated XML closing tag"))?;
+    Ok(2 + end + 1)
+}
+
+fn skip_xml_start_tag(xml: &[u8], start: usize) -> Result<(usize, bool)> {
+    let mut j = start;
+    let mut quote: Option<u8> = None;
+    // Strictly track whether the immediately preceding byte before `>` was an unquoted `/`
+    // (1:1 bijection with `quick-xml`'s `strip_suffix(b"/>")`, blocking `<array / >`
+    // whitespace-separated self-closing spoofing; Iter-7 P1-A2).
+    let mut prev_was_unquoted_slash = false;
+    let mut closed = false;
+    while j < xml.len() {
+        let b = xml[j];
+        if let Some(q) = quote {
+            if b == b'<' {
+                bail!("unexpected '<' inside XML attribute value");
+            }
+            if b == q {
+                quote = None;
+            }
+            prev_was_unquoted_slash = false;
+        } else {
+            match b {
+                b'"' | b'\'' => {
+                    quote = Some(b);
+                    prev_was_unquoted_slash = false;
+                }
+                b'<' => bail!("unexpected '<' inside XML start tag"),
+                b'>' => {
+                    closed = true;
+                    j += 1;
+                    break;
+                }
+                b'/' => prev_was_unquoted_slash = true,
+                _ => prev_was_unquoted_slash = false,
+            }
+        }
+        j += 1;
+    }
+    if !closed {
+        bail!("unterminated XML start tag");
+    }
+    Ok((j, prev_was_unquoted_slash))
+}
+
+fn advance_xml_tag(
+    xml: &[u8],
+    i: usize,
+    depth: &mut usize,
+    elements: &mut usize,
+) -> Result<usize> {
+    let rest = &xml[i..];
+    if rest.starts_with(b"<!--") {
+        return Ok(i + skip_xml_delimited(rest, 4, b"-->", "unterminated XML comment")?);
+    }
+    if rest.starts_with(b"<![CDATA[") {
+        return Ok(i + skip_xml_delimited(rest, 9, b"]]>", "unterminated XML CDATA")?);
+    }
+    if rest.starts_with(b"<?") {
+        return Ok(
+            i + skip_xml_delimited(rest, 2, b"?>", "unterminated XML processing instruction")?,
+        );
+    }
+    if rest.len() >= 9 && rest[..9].eq_ignore_ascii_case(b"<!doctype") {
+        return skip_xml_doctype(xml, i + 9);
+    }
+    if rest.starts_with(b"<!") {
+        bail!("unsupported XML declaration");
+    }
+    if rest.starts_with(b"</") {
+        let step = skip_xml_closing_tag(rest)?;
+        if *depth == 0 {
+            bail!("unbalanced XML closing tag");
+        }
+        *depth -= 1;
+        return Ok(i + step);
+    }
+    let (next_i, self_closing) = skip_xml_start_tag(xml, i + 1)?;
+    *elements += 1;
+    if *elements > MAX_PLIST_NODES {
+        bail!("XML plist element budget exceeded");
+    }
+    if !self_closing {
+        *depth += 1;
+        if *depth > MAX_PLIST_DEPTH {
+            bail!("XML plist nesting depth exceeded");
+        }
+    }
+    Ok(next_i)
+}
+
+fn prevalidate_xml_plist(bytes: &[u8]) -> Result<()> {
+    // Strictly reject legacy OpenStep ASCII plists (`(`, `{`, etc.) so `plist::stream::AsciiReader`
+    // can NEVER be reached by untrusted pre-auth frames (Iter-6 P0-A1).
+    let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let start = trimmed
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .ok_or_else(|| anyhow!("empty plist payload"))?;
+    let xml = &trimmed[start..];
+    if !(xml.starts_with(b"<?xml") || xml.starts_with(b"<!DOCTYPE") || xml.starts_with(b"<plist")) {
+        bail!("unsupported plist format (expected bplist00 or XML plist)");
+    }
+
+    // Stateful XML tokenizer: properly skips comments (`<!-- ... -->`), CDATA (`<![CDATA[...]]>`),
+    // processing instructions (`<?...?>`), DOCTYPE declarations (rejecting internal `<!ENTITY`),
+    // and quoted attribute values (`"..."` / `'...'`) so neither `<array a="/>">` nor
+    // `<!-- > </></>... -->` can spoof nesting depth (Iter-6 P0-A2).
+    let mut depth: usize = 0;
+    let mut elements: usize = 0;
+    let mut i = 0usize;
+    while i < xml.len() {
+        if xml[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        i = advance_xml_tag(xml, i, &mut depth, &mut elements)?;
+    }
+    if depth != 0 {
+        bail!("unclosed XML element");
+    }
+    Ok(())
+}
+
+/// Pre-validate raw `bplist00` or XML plist bytes BEFORE handing them to the `plist` crate
+/// so hostile pre-auth payloads cannot trigger unbudgeted object-table diamond DAG expansion,
+/// 2-level leaf amplification, legacy ASCII plist stack overflow (`P0-A1`), or XML attribute/comment
+/// depth-counter bypass (`P0-A2`).
+///
+/// Returns `Ok(true)` for validated `bplist00` binary plists and `Ok(false)` for validated XML plists.
+fn prevalidate_plist_bytes(bytes: &[u8]) -> Result<bool> {
+    if bytes.len() > MAX_PLIST_BYTES {
+        bail!(
+            "plist payload exceeds maximum allowed size ({} bytes)",
+            bytes.len()
+        );
+    }
+    if bytes.starts_with(b"bplist00") {
+        prevalidate_bplist00(bytes)?;
         Ok(true)
     } else {
-        // Strictly reject legacy OpenStep ASCII plists (`(`, `{`, etc.) so `plist::stream::AsciiReader`
-        // can NEVER be reached by untrusted pre-auth frames (Iter-6 P0-A1).
-        let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-        let start = trimmed
-            .iter()
-            .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-            .ok_or_else(|| anyhow!("empty plist payload"))?;
-        let xml = &trimmed[start..];
-        if !(xml.starts_with(b"<?xml") || xml.starts_with(b"<!DOCTYPE") || xml.starts_with(b"<plist")) {
-            bail!("unsupported plist format (expected bplist00 or XML plist)");
-        }
-
-        // Stateful XML tokenizer: properly skips comments (`<!-- ... -->`), CDATA (`<![CDATA[...]]>`),
-        // processing instructions (`<?...?>`), DOCTYPE declarations (rejecting internal `<!ENTITY`),
-        // and quoted attribute values (`"..."` / `'...'`) so neither `<array a="/>">` nor
-        // `<!-- > </></>... -->` can spoof nesting depth (Iter-6 P0-A2).
-        let mut depth: usize = 0;
-        let mut elements: usize = 0;
-        let mut i = 0usize;
-        while i < xml.len() {
-            if xml[i] != b'<' {
-                i += 1;
-                continue;
-            }
-            let rest = &xml[i..];
-            if rest.starts_with(b"<!--") {
-                let end = rest[4..]
-                    .windows(3)
-                    .position(|w| w == b"-->")
-                    .ok_or_else(|| anyhow!("unterminated XML comment"))?;
-                i += 4 + end + 3;
-            } else if rest.starts_with(b"<![CDATA[") {
-                let end = rest[9..]
-                    .windows(3)
-                    .position(|w| w == b"]]>")
-                    .ok_or_else(|| anyhow!("unterminated XML CDATA"))?;
-                i += 9 + end + 3;
-            } else if rest.starts_with(b"<?") {
-                let end = rest[2..]
-                    .windows(2)
-                    .position(|w| w == b"?>")
-                    .ok_or_else(|| anyhow!("unterminated XML processing instruction"))?;
-                i += 2 + end + 2;
-            } else if rest.len() >= 9 && rest[..9].eq_ignore_ascii_case(b"<!doctype") {
-                // Standard Apple XML plists never use internal DTD subsets (`[...]`). Rejecting `[`
-                // outright eliminates quote-desync bypasses via `<!DOCTYPE plist [<!-- " -->]>`
-                // (`quick-xml` DtdParser::InComment/InPi/InElementDecl) so our prevalidator is a
-                // 1:1 bijection with `quick-xml`'s `DtdParser::BeforeInternalSubset` (Iter-7 P0-A1).
-                let mut j = i + 9;
-                let mut quote: Option<u8> = None;
-                let mut closed = false;
-                while j < xml.len() {
-                    let b = xml[j];
-                    if let Some(q) = quote {
-                        if b == q {
-                            quote = None;
-                        }
-                    } else {
-                        match b {
-                            b'"' | b'\'' => quote = Some(b),
-                            b'[' => bail!("XML DOCTYPE internal subset is disallowed"),
-                            b'<' => bail!("unexpected '<' inside XML DOCTYPE"),
-                            b'>' => {
-                                closed = true;
-                                j += 1;
-                                break;
-                            }
-                            _ => {}
-                        }
-                    }
-                    j += 1;
-                }
-                if !closed {
-                    bail!("unterminated XML DOCTYPE");
-                }
-                i = j;
-            } else if rest.starts_with(b"<!") {
-                bail!("unsupported XML declaration");
-            } else if rest.starts_with(b"</") {
-                // Reject quotes and `<` inside closing tags (illegal in XML 1.0 `ETag ::= '</' Name S? '>'`),
-                // eliminating `quick-xml 0.41.0` ElementParser quote-desync bypasses like `</a="><!--":array>`
-                // (Iter-8 P0-A1).
-                let mut end_rel = None;
-                for (off, &b) in rest[2..].iter().enumerate() {
-                    match b {
-                        b'"' | b'\'' | b'<' => {
-                            bail!("invalid character inside XML closing tag");
-                        }
-                        b'>' => {
-                            end_rel = Some(off);
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                let end = end_rel.ok_or_else(|| anyhow!("unterminated XML closing tag"))?;
-                if depth == 0 {
-                    bail!("unbalanced XML closing tag");
-                }
-                depth -= 1;
-                i += 2 + end + 1;
-            } else {
-                let mut j = i + 1;
-                let mut quote: Option<u8> = None;
-                // Strictly track whether the immediately preceding byte before `>` was an unquoted `/`
-                // (1:1 bijection with `quick-xml`'s `strip_suffix(b"/>")`, blocking `<array / >`
-                // whitespace-separated self-closing spoofing; Iter-7 P1-A2).
-                let mut prev_was_unquoted_slash = false;
-                let mut closed = false;
-                while j < xml.len() {
-                    let b = xml[j];
-                    if let Some(q) = quote {
-                        if b == b'<' {
-                            bail!("unexpected '<' inside XML attribute value");
-                        }
-                        if b == q {
-                            quote = None;
-                        }
-                        prev_was_unquoted_slash = false;
-                    } else {
-                        match b {
-                            b'"' | b'\'' => {
-                                quote = Some(b);
-                                prev_was_unquoted_slash = false;
-                            }
-                            b'<' => bail!("unexpected '<' inside XML start tag"),
-                            b'>' => {
-                                closed = true;
-                                j += 1;
-                                break;
-                            }
-                            b'/' => prev_was_unquoted_slash = true,
-                            _ => prev_was_unquoted_slash = false,
-                        }
-                    }
-                    j += 1;
-                }
-                if !closed {
-                    bail!("unterminated XML start tag");
-                }
-                elements += 1;
-                if elements > MAX_NODES {
-                    bail!("XML plist element budget exceeded");
-                }
-                if !prev_was_unquoted_slash {
-                    depth += 1;
-                    if depth > MAX_DEPTH {
-                        bail!("XML plist nesting depth exceeded");
-                    }
-                }
-                i = j;
-            }
-        }
-        if depth != 0 {
-            bail!("unclosed XML element");
-        }
+        prevalidate_xml_plist(bytes)?;
         Ok(false)
     }
 }
@@ -625,6 +650,64 @@ fn read_class_info(
     Ok((name.to_string(), classes))
 }
 
+fn format_ns_dictionary_key(k_dec: ArchivedValue, budget: &mut DecodeBudget) -> Result<String> {
+    Ok(match k_dec {
+        ArchivedValue::String(s) => s,
+        ArchivedValue::Int(i) => i.to_string(),
+        ArchivedValue::Uint(u) => u.to_string(),
+        ArchivedValue::Bool(b) => b.to_string(),
+        ArchivedValue::Real(f) => format!("{f}"),
+        ArchivedValue::Data(d) => {
+            let s = format!("<data:{}>", d.len());
+            budget.consume_bytes(s.len())?;
+            s
+        }
+        _ => {
+            let s = "<non-string-key>".to_string();
+            budget.consume_bytes(s.len())?;
+            s
+        }
+    })
+}
+
+fn decode_ns_dictionary(
+    objects: &[Value],
+    dict: &Dictionary,
+    depth: usize,
+    budget: &mut DecodeBudget,
+    visiting: &mut std::collections::HashSet<usize>,
+) -> Result<ArchivedValue> {
+    let mut map = BTreeMap::new();
+    if let (Some(keys), Some(vals)) = (
+        dict.get("NS.keys").and_then(|v| v.as_array()),
+        dict.get("NS.objects").and_then(|v| v.as_array()),
+    ) {
+        for (k_raw, v_raw) in keys.iter().zip(vals.iter()) {
+            let k_dec = decode_value(objects, k_raw, depth + 1, budget, visiting)?;
+            let v_dec = decode_value(objects, v_raw, depth + 1, budget, visiting)?;
+            let key_str = format_ns_dictionary_key(k_dec, budget)?;
+            map.insert(key_str, v_dec);
+        }
+    }
+    Ok(ArchivedValue::Dict(map))
+}
+
+fn decode_ns_sequence(
+    objects: &[Value],
+    dict: &Dictionary,
+    depth: usize,
+    budget: &mut DecodeBudget,
+    visiting: &mut std::collections::HashSet<usize>,
+) -> Result<Vec<ArchivedValue>> {
+    let mut out = Vec::new();
+    if let Some(objs) = dict.get("NS.objects").and_then(|v| v.as_array()) {
+        for item in objs {
+            out.push(decode_value(objects, item, depth + 1, budget, visiting)?);
+        }
+    }
+    Ok(out)
+}
+
 fn decode_object_dict(
     objects: &[Value],
     dict: &Dictionary,
@@ -662,55 +745,19 @@ fn decode_object_dict(
     }
 
     if has_class("NSDictionary") || has_class("NSMutableDictionary") {
-        let mut map = BTreeMap::new();
-        if let (Some(keys), Some(vals)) = (
-            dict.get("NS.keys").and_then(|v| v.as_array()),
-            dict.get("NS.objects").and_then(|v| v.as_array()),
-        ) {
-            for (k_raw, v_raw) in keys.iter().zip(vals.iter()) {
-                let k_dec = decode_value(objects, k_raw, depth + 1, budget, visiting)?;
-                let v_dec = decode_value(objects, v_raw, depth + 1, budget, visiting)?;
-                let key_str = match k_dec {
-                    ArchivedValue::String(s) => s,
-                    ArchivedValue::Int(i) => i.to_string(),
-                    ArchivedValue::Uint(u) => u.to_string(),
-                    ArchivedValue::Bool(b) => b.to_string(),
-                    ArchivedValue::Real(f) => format!("{f}"),
-                    ArchivedValue::Data(d) => {
-                        let s = format!("<data:{}>", d.len());
-                        budget.consume_bytes(s.len())?;
-                        s
-                    }
-                    _ => {
-                        let s = "<non-string-key>".to_string();
-                        budget.consume_bytes(s.len())?;
-                        s
-                    }
-                };
-                map.insert(key_str, v_dec);
-            }
-        }
-        return Ok(ArchivedValue::Dict(map));
+        return decode_ns_dictionary(objects, dict, depth, budget, visiting);
     }
 
     if has_class("NSSet") || has_class("NSMutableSet") {
-        let mut out = Vec::new();
-        if let Some(objs) = dict.get("NS.objects").and_then(|v| v.as_array()) {
-            for item in objs {
-                out.push(decode_value(objects, item, depth + 1, budget, visiting)?);
-            }
-        }
-        return Ok(ArchivedValue::Set(out));
+        return Ok(ArchivedValue::Set(decode_ns_sequence(
+            objects, dict, depth, budget, visiting,
+        )?));
     }
 
     if has_class("NSArray") || has_class("NSMutableArray") {
-        let mut out = Vec::new();
-        if let Some(objs) = dict.get("NS.objects").and_then(|v| v.as_array()) {
-            for item in objs {
-                out.push(decode_value(objects, item, depth + 1, budget, visiting)?);
-            }
-        }
-        return Ok(ArchivedValue::Array(out));
+        return Ok(ArchivedValue::Array(decode_ns_sequence(
+            objects, dict, depth, budget, visiting,
+        )?));
     }
 
     if has_class("NSNull") {

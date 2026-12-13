@@ -331,10 +331,11 @@ pub fn run_ipad(args: IpadArgs) -> Result<()> {
 pub fn run_web(args: WebArgs) -> Result<()> {
     let mut client = AdminClient::connect(&args.conn)?;
     let action = args.action.unwrap_or(WebAction::Status);
+    let as_json = args.conn.json;
     match action {
         WebAction::Status => {
             let state = client.get_state()?;
-            if args.conn.json {
+            if as_json {
                 println!("{}", serde_json::to_string_pretty(&extract_web_json(&state))?);
             } else {
                 print_web_status(&state);
@@ -346,49 +347,21 @@ pub fn run_web(args: WebArgs) -> Result<()> {
             rotate,
             qr,
             no_token,
-        } => {
-            let cur_state = client.get_state()?;
-            let mut body = serde_json::Map::new();
-            if let Some(n) = max_viewers {
-                body.insert("max_web_viewers".to_string(), json!(n.clamp(1, 128)));
-            } else {
-                body.insert("auto_open_web_viewers".to_string(), json!(true));
-            }
-            if let Some(tok) = view_token {
-                let t = tok.trim();
-                if t.len() < 4 {
-                    anyhow::bail!("观看口令长度至少 4 位");
-                }
-                body.insert("view_token".to_string(), json!(t));
-            } else if rotate || cur_state["settings"]["view_token"].as_str().is_none() {
-                body.insert("rotate_view_token".to_string(), json!(true));
-            }
-            let resp = client.post_json("/api/admin/settings", &Value::Object(body))?;
-            let state = client.get_state()?;
-            if args.conn.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "ok": true,
-                        "settings_response": resp,
-                        "web": extract_web_json(&state),
-                    }))?
-                );
-            } else {
-                println!("已开启网页分享端口");
-                print_web_status(&state);
-                if qr {
-                    println!();
-                    print_web_qr(&state, !no_token)?;
-                }
-            }
-        }
+        } => run_web_on(
+            &mut client,
+            as_json,
+            max_viewers,
+            view_token,
+            rotate,
+            qr,
+            no_token,
+        )?,
         WebAction::Off => {
             let resp = client.post_json(
                 "/api/admin/settings",
                 &json!({ "pause_web_viewers": true }),
             )?;
-            if args.conn.json {
+            if as_json {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
             } else {
                 println!("已关闭网页分享端口（已断开在线观众，观看口令与人数配置已保留）");
@@ -397,130 +370,199 @@ pub fn run_web(args: WebArgs) -> Result<()> {
         WebAction::Qr {
             no_token,
             auto_open,
-        } => {
-            let mut state = client.get_state()?;
-            let listening = state["connection"]["web_viewer_listening"]
-                .as_bool()
-                .unwrap_or(false);
-            if !listening && auto_open {
-                let mut body = serde_json::Map::new();
-                body.insert("auto_open_web_viewers".to_string(), json!(true));
-                if state["settings"]["view_token"].as_str().is_none() {
-                    body.insert("rotate_view_token".to_string(), json!(true));
-                }
-                let _ = client.post_json("/api/admin/settings", &Value::Object(body))?;
-                state = client.get_state()?;
-            }
-            if args.conn.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "web_viewer_listening": state["connection"]["web_viewer_listening"],
-                        "view_token": state["settings"]["view_token"],
-                        "web_viewer_urls": state["connection"]["web_viewer_urls"],
-                        "web_viewer_token_urls": state["connection"]["web_viewer_token_urls"],
-                    }))?
-                );
-            } else {
-                print_web_qr(&state, !no_token)?;
-            }
-        }
+        } => run_web_qr(&mut client, as_json, no_token, auto_open)?,
         WebAction::Token {
             value,
             rotate,
             disable,
-        } => {
-            if disable {
-                let resp = client.post_json(
-                    "/api/admin/settings",
-                    &json!({ "disable_view_token": true }),
-                )?;
-                if args.conn.json {
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
-                } else {
-                    println!("已清空并禁用网页观看口令（网页分享端口已关闭）");
-                }
-            } else if rotate {
-                let resp = client.post_json(
-                    "/api/admin/settings",
-                    &json!({ "rotate_view_token": true }),
-                )?;
-                if args.conn.json {
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
-                } else {
-                    let tok = resp["view_token"].as_str().unwrap_or("<unknown>");
-                    println!("已重置网页观看口令：{tok}");
-                }
-            } else if let Some(val) = value {
-                let t = val.trim();
-                if t.len() < 4 {
-                    anyhow::bail!("观看口令长度至少 4 位");
-                }
-                let resp =
-                    client.post_json("/api/admin/settings", &json!({ "view_token": t }))?;
-                if args.conn.json {
-                    println!("{}", serde_json::to_string_pretty(&resp)?);
-                } else {
-                    println!("已更新网页观看口令：{t}");
-                }
-            } else {
-                let state = client.get_state()?;
-                let tok = state["settings"]["view_token"].as_str();
-                if args.conn.json {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&json!({
-                            "view_token_enabled": tok.is_some(),
-                            "view_token": tok,
-                        }))?
-                    );
-                } else if let Some(t) = tok {
-                    println!("当前网页观看口令：{t}");
-                } else {
-                    println!("当前未设置网页观看口令（可运行 `idis web token --rotate` 生成）");
-                }
-            }
+        } => run_web_token(&mut client, as_json, value, rotate, disable)?,
+        WebAction::Mode { mode } => run_web_mode(&mut client, as_json, mode)?,
+        WebAction::Kick { id } => run_web_kick(&mut client, as_json, id)?,
+    }
+    Ok(())
+}
+
+fn run_web_on(
+    client: &mut AdminClient,
+    as_json: bool,
+    max_viewers: Option<usize>,
+    view_token: Option<String>,
+    rotate: bool,
+    qr: bool,
+    no_token: bool,
+) -> Result<()> {
+    let cur_state = client.get_state()?;
+    let mut body = serde_json::Map::new();
+    if let Some(n) = max_viewers {
+        body.insert("max_web_viewers".to_string(), json!(n.clamp(1, 128)));
+    } else {
+        body.insert("auto_open_web_viewers".to_string(), json!(true));
+    }
+    if let Some(tok) = view_token {
+        let t = tok.trim();
+        if t.len() < 4 {
+            anyhow::bail!("观看口令长度至少 4 位");
         }
-        WebAction::Mode { mode } => {
-            let mode_str = match mode {
-                WebModeArg::Follow => "follow_ipad",
-                WebModeArg::Independent => "independent",
-                WebModeArg::Main => "main",
-            };
-            let resp = client.post_json(
-                "/api/admin/settings",
-                &json!({ "web_screen_mode": mode_str }),
-            )?;
-            if args.conn.json {
-                println!("{}", serde_json::to_string_pretty(&resp)?);
-            } else {
-                let label = match mode {
-                    WebModeArg::Follow => "跟随 iPad 画面 (follow_ipad)",
-                    WebModeArg::Independent => "独立扩展屏 (independent)",
-                    WebModeArg::Main => "镜像主屏 (main)",
-                };
-                println!("已切换网页副屏模式：{label}");
-            }
+        body.insert("view_token".to_string(), json!(t));
+    } else if rotate || cur_state["settings"]["view_token"].as_str().is_none() {
+        body.insert("rotate_view_token".to_string(), json!(true));
+    }
+    let resp = client.post_json("/api/admin/settings", &Value::Object(body))?;
+    let state = client.get_state()?;
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "settings_response": resp,
+                "web": extract_web_json(&state),
+            }))?
+        );
+    } else {
+        println!("已开启网页分享端口");
+        print_web_status(&state);
+        if qr {
+            println!();
+            print_web_qr(&state, !no_token)?;
         }
-        WebAction::Kick { id } => {
-            let body = match id.as_deref().map(str::trim) {
-                None | Some("") | Some("all") | Some("*") => json!({}),
-                Some(raw) => {
-                    let parsed: u64 = raw
-                        .parse()
-                        .with_context(|| format!("无效的网页观众 ID: {raw:?}（请输入数字 ID 或 all）"))?;
-                    json!({ "id": parsed })
-                }
-            };
-            let resp = client.post_json("/api/admin/viewers/disconnect", &body)?;
-            if args.conn.json {
-                println!("{}", serde_json::to_string_pretty(&resp)?);
-            } else if body.get("id").is_some() {
-                println!("已断开网页观众 #{}", body["id"]);
-            } else {
-                println!("已断开全部在线网页观众");
-            }
+    }
+    Ok(())
+}
+
+fn run_web_qr(
+    client: &mut AdminClient,
+    as_json: bool,
+    no_token: bool,
+    auto_open: bool,
+) -> Result<()> {
+    let mut state = client.get_state()?;
+    let listening = state["connection"]["web_viewer_listening"]
+        .as_bool()
+        .unwrap_or(false);
+    if !listening && auto_open {
+        let mut body = serde_json::Map::new();
+        body.insert("auto_open_web_viewers".to_string(), json!(true));
+        if state["settings"]["view_token"].as_str().is_none() {
+            body.insert("rotate_view_token".to_string(), json!(true));
         }
+        let _ = client.post_json("/api/admin/settings", &Value::Object(body))?;
+        state = client.get_state()?;
+    }
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "web_viewer_listening": state["connection"]["web_viewer_listening"],
+                "view_token": state["settings"]["view_token"],
+                "web_viewer_urls": state["connection"]["web_viewer_urls"],
+                "web_viewer_token_urls": state["connection"]["web_viewer_token_urls"],
+            }))?
+        );
+    } else {
+        print_web_qr(&state, !no_token)?;
+    }
+    Ok(())
+}
+
+fn run_web_token(
+    client: &mut AdminClient,
+    as_json: bool,
+    value: Option<String>,
+    rotate: bool,
+    disable: bool,
+) -> Result<()> {
+    if disable {
+        let resp = client.post_json(
+            "/api/admin/settings",
+            &json!({ "disable_view_token": true }),
+        )?;
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        } else {
+            println!("已清空并禁用网页观看口令（网页分享端口已关闭）");
+        }
+    } else if rotate {
+        let resp = client.post_json(
+            "/api/admin/settings",
+            &json!({ "rotate_view_token": true }),
+        )?;
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        } else {
+            let tok = resp["view_token"].as_str().unwrap_or("<unknown>");
+            println!("已重置网页观看口令：{tok}");
+        }
+    } else if let Some(val) = value {
+        let t = val.trim();
+        if t.len() < 4 {
+            anyhow::bail!("观看口令长度至少 4 位");
+        }
+        let resp = client.post_json("/api/admin/settings", &json!({ "view_token": t }))?;
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        } else {
+            println!("已更新网页观看口令：{t}");
+        }
+    } else {
+        let state = client.get_state()?;
+        let tok = state["settings"]["view_token"].as_str();
+        if as_json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "view_token_enabled": tok.is_some(),
+                    "view_token": tok,
+                }))?
+            );
+        } else if let Some(t) = tok {
+            println!("当前网页观看口令：{t}");
+        } else {
+            println!("当前未设置网页观看口令（可运行 `idis web token --rotate` 生成）");
+        }
+    }
+    Ok(())
+}
+
+fn run_web_mode(client: &mut AdminClient, as_json: bool, mode: WebModeArg) -> Result<()> {
+    let mode_str = match mode {
+        WebModeArg::Follow => "follow_ipad",
+        WebModeArg::Independent => "independent",
+        WebModeArg::Main => "main",
+    };
+    let resp = client.post_json(
+        "/api/admin/settings",
+        &json!({ "web_screen_mode": mode_str }),
+    )?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+    } else {
+        let label = match mode {
+            WebModeArg::Follow => "跟随 iPad 画面 (follow_ipad)",
+            WebModeArg::Independent => "独立扩展屏 (independent)",
+            WebModeArg::Main => "镜像主屏 (main)",
+        };
+        println!("已切换网页副屏模式：{label}");
+    }
+    Ok(())
+}
+
+fn run_web_kick(client: &mut AdminClient, as_json: bool, id: Option<String>) -> Result<()> {
+    let body = match id.as_deref().map(str::trim) {
+        None | Some("") | Some("all") | Some("*") => json!({}),
+        Some(raw) => {
+            let parsed: u64 = raw
+                .parse()
+                .with_context(|| format!("无效的网页观众 ID: {raw:?}（请输入数字 ID 或 all）"))?;
+            json!({ "id": parsed })
+        }
+    };
+    let resp = client.post_json("/api/admin/viewers/disconnect", &body)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+    } else if body.get("id").is_some() {
+        println!("已断开网页观众 #{}", body["id"]);
+    } else {
+        println!("已断开全部在线网页观众");
     }
     Ok(())
 }

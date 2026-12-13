@@ -612,21 +612,51 @@ impl SessionRegistry {
         }
     }
 
-    fn apply_host_lock_state(&self, locked: bool, epoch: u64) {
-        let _apply_guard = self.lock_apply_mutex.lock().unwrap();
-        if self.lock_state_epoch.load(Ordering::Acquire) != epoch {
-            return;
+    fn clear_cached_web_frames_and_bump_epoch(&self) {
+        self.bump_web_source_epoch();
+        if let Ok(mut lf) = self.last_ipad_web_frame.lock() {
+            *lf = None;
         }
-        let act_ipad = self.lock_action_ipad();
-        let act_web = self.lock_action_web();
+        if let Ok(mut lf) = self.last_standalone_web_frame.lock() {
+            *lf = None;
+        }
+        if let Ok(mut clf) = self.custom_web_last_frames.lock() {
+            clf.clear();
+        }
+    }
 
-        // 1) Web lock enforcement FIRST (so if both disconnect, closing iPad doesn't spuriously spin up standalone Web).
+    fn resume_web_after_lock(&self, act_web: LockAction) {
+        let was_web_disconnecting = self
+            .web_lock_disconnecting
+            .swap(false, Ordering::AcqRel);
+        let was = self.host_lock_paused_web.swap(false, Ordering::SeqCst);
+        if was || was_web_disconnecting {
+            info!("Resuming Web viewer transmission after host unlock or policy change");
+            // Bump source epoch & clear any residual cached IDRs when exiting lock-disconnect
+            // or lock-pause so reconnecting viewers always wait for a fresh post-unlock IDR (Iter-8 P1-B1).
+            self.clear_cached_web_frames_and_bump_epoch();
+            self.request_active_keyframes();
+        }
+        // Always check if standalone Web capture needs to resume (covers grace-period mode/iPad transitions),
+        // EXCEPT while the host screen is actively locked under a non-Keep policy (or on non-service Windows
+        // where Winlogon secure desktop revokes capture access and would immediately crash FFmpeg with error 5).
+        let can_capture_while_locked =
+            !cfg!(target_os = "windows") || self.backend.capabilities().secure_desktop_capture;
+        if !self.is_host_screen_locked()
+            || (act_web == LockAction::Keep && can_capture_while_locked)
+        {
+            self.resume_standalone_web_capture_if_needed();
+            self.resume_custom_web_captures_if_needed();
+        }
+    }
+
+    fn apply_web_lock_state(&self, locked: bool, act_web: LockAction, epoch: u64) -> bool {
         let web_blocking = locked && act_web == LockAction::Disconnect;
+        if self.lock_state_epoch.load(Ordering::Acquire) != epoch {
+            return false;
+        }
         match (locked, act_web) {
             (true, LockAction::Pause) => {
-                if self.lock_state_epoch.load(Ordering::Acquire) != epoch {
-                    return;
-                }
                 self.web_lock_disconnecting.store(false, Ordering::Release);
                 if let Ok(mut g) = self.standalone_web_resume_after.lock() {
                     *g = None;
@@ -638,83 +668,46 @@ impl SessionRegistry {
                 self.revoke_web_controller("host_locked");
                 // Clear cached pre-lock IDRs and bump source epoch so unlock waits for a live
                 // post-unlock IDR instead of flashing a stale pre-lock preview (P2-B2).
-                self.bump_web_source_epoch();
-                if let Ok(mut lf) = self.last_ipad_web_frame.lock() {
-                    *lf = None;
-                }
-                if let Ok(mut lf) = self.last_standalone_web_frame.lock() {
-                    *lf = None;
-                }
-                if let Ok(mut clf) = self.custom_web_last_frames.lock() {
-                    clf.clear();
-                }
+                self.clear_cached_web_frames_and_bump_epoch();
             }
             (true, LockAction::Disconnect) => {
-                if self.lock_state_epoch.load(Ordering::Acquire) != epoch {
-                    return;
-                }
                 self.web_lock_disconnecting
                     .store(web_blocking, Ordering::Release);
                 if let Ok(mut g) = self.standalone_web_resume_after.lock() {
                     *g = None;
                 }
                 self.host_lock_paused_web.store(false, Ordering::SeqCst);
-                self.bump_web_source_epoch();
-                if let Ok(mut lf) = self.last_ipad_web_frame.lock() {
-                    *lf = None;
-                }
-                if let Ok(mut lf) = self.last_standalone_web_frame.lock() {
-                    *lf = None;
-                }
-                if let Ok(mut clf) = self.custom_web_last_frames.lock() {
-                    clf.clear();
-                }
+                self.clear_cached_web_frames_and_bump_epoch();
                 info!("Host locked (web=disconnect): disconnecting all Web viewers and releasing standalone Web virtual display");
                 self.revoke_web_controller("host_locked");
                 self.kick_all_web_viewers();
             }
             (true, LockAction::Keep) | (false, _) => {
-                if self.lock_state_epoch.load(Ordering::Acquire) != epoch {
-                    return;
-                }
-                let was_web_disconnecting = self
-                    .web_lock_disconnecting
-                    .swap(false, Ordering::AcqRel);
-                let was = self.host_lock_paused_web.swap(false, Ordering::SeqCst);
-                if was || was_web_disconnecting {
-                    info!("Resuming Web viewer transmission after host unlock or policy change");
-                    // Bump source epoch & clear any residual cached IDRs when exiting lock-disconnect
-                    // or lock-pause so reconnecting viewers always wait for a fresh post-unlock IDR (Iter-8 P1-B1).
-                    self.bump_web_source_epoch();
-                    if let Ok(mut lf) = self.last_ipad_web_frame.lock() {
-                        *lf = None;
-                    }
-                    if let Ok(mut lf) = self.last_standalone_web_frame.lock() {
-                        *lf = None;
-                    }
-                    if let Ok(mut clf) = self.custom_web_last_frames.lock() {
-                        clf.clear();
-                    }
-                    self.request_active_keyframes();
-                }
-                // Always check if standalone Web capture needs to resume (covers grace-period mode/iPad transitions),
-                // EXCEPT while the host screen is actively locked under a non-Keep policy (or on non-service Windows
-                // where Winlogon secure desktop revokes capture access and would immediately crash FFmpeg with error 5).
-                let can_capture_while_locked =
-                    !cfg!(target_os = "windows") || self.backend.capabilities().secure_desktop_capture;
-                if !self.is_host_screen_locked()
-                    || (act_web == LockAction::Keep && can_capture_while_locked)
-                {
-                    self.resume_standalone_web_capture_if_needed();
-                    self.resume_custom_web_captures_if_needed();
-                }
+                self.resume_web_after_lock(act_web);
             }
         }
+        true
+    }
 
-        // 2) iPad lock enforcement
-        if self.lock_state_epoch.load(Ordering::Acquire) != epoch {
-            return;
+    fn resume_ipad_sessions_after_lock(&self) {
+        let now = Instant::now();
+        if let Ok(mut map) = self.sessions.lock() {
+            for sess in map.values_mut() {
+                if sess.authorized {
+                    sess.last_activity = now;
+                    if sess.data_detached_at.is_some() {
+                        sess.data_detached_at = Some(now);
+                    }
+                    if sess.capture.is_none() && sess.authorized_at.is_some() {
+                        sess.authorized_at = Some(now);
+                    }
+                }
+                sess.flow.wake_streamer();
+            }
         }
+    }
+
+    fn apply_ipad_lock_state(&self, locked: bool, act_ipad: LockAction) {
         match (locked, act_ipad) {
             (true, LockAction::Pause) => {
                 let was = self.host_lock_paused_ipad.swap(true, Ordering::SeqCst);
@@ -732,24 +725,30 @@ impl SessionRegistry {
                 let was = self.host_lock_paused_ipad.swap(false, Ordering::SeqCst);
                 if was {
                     info!("Resuming iPad video/cursor/input transmission after host unlock or policy change");
-                    let now = Instant::now();
-                    if let Ok(mut map) = self.sessions.lock() {
-                        for sess in map.values_mut() {
-                            if sess.authorized {
-                                sess.last_activity = now;
-                                if sess.data_detached_at.is_some() {
-                                    sess.data_detached_at = Some(now);
-                                }
-                                if sess.capture.is_none() && sess.authorized_at.is_some() {
-                                    sess.authorized_at = Some(now);
-                                }
-                            }
-                            sess.flow.wake_streamer();
-                        }
-                    }
+                    self.resume_ipad_sessions_after_lock();
                 }
             }
         }
+    }
+
+    fn apply_host_lock_state(&self, locked: bool, epoch: u64) {
+        let _apply_guard = self.lock_apply_mutex.lock().unwrap();
+        if self.lock_state_epoch.load(Ordering::Acquire) != epoch {
+            return;
+        }
+        let act_ipad = self.lock_action_ipad();
+        let act_web = self.lock_action_web();
+
+        // 1) Web lock enforcement FIRST (so if both disconnect, closing iPad doesn't spuriously spin up standalone Web).
+        if !self.apply_web_lock_state(locked, act_web, epoch) {
+            return;
+        }
+
+        // 2) iPad lock enforcement
+        if self.lock_state_epoch.load(Ordering::Acquire) != epoch {
+            return;
+        }
+        self.apply_ipad_lock_state(locked, act_ipad);
         self.sync_capture_pause_states();
     }
 

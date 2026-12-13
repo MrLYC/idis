@@ -1148,6 +1148,192 @@ pub fn perform_self_update_structured_with_version<F: FnMut(&str)>(
     perform_self_update_structured_with_options(target_version, force, false, on_stage)
 }
 
+fn run_mise_use_global(mise_info: &MiseManagedInfo, resolved_ver: &str) -> Result<()> {
+    let _ = purge_mise_idis_cache(&mise_info.mise_bin);
+    let mut use_cmd = Command::new(&mise_info.mise_bin);
+    apply_mise_fresh_env(&mut use_cmd);
+    let use_out = use_cmd
+        .args(["use", "-g", &format!("{}@{resolved_ver}", mise_info.tool_spec)])
+        .output()
+        .with_context(|| format!("执行 `{}` 失败", mise_info.mise_bin.display()))?;
+    if !use_out.status.success() {
+        let stderr = String::from_utf8_lossy(&use_out.stderr);
+        let stdout = String::from_utf8_lossy(&use_out.stdout);
+        let detail = [stderr.trim(), stdout.trim()]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or("");
+        let suffix = if detail.is_empty() {
+            String::new()
+        } else {
+            format!(": {detail}")
+        };
+        anyhow::bail!(
+            "mise use -g {}@{resolved_ver} 失败（退出码 {:?}）{suffix}",
+            mise_info.tool_spec,
+            use_out.status.code(),
+        );
+    }
+    Ok(())
+}
+
+fn perform_mise_self_update<F: FnMut(&str)>(
+    mise_info: &MiseManagedInfo,
+    target_version: Option<&str>,
+    force: bool,
+    current_ver: &str,
+    exe_canon: &Path,
+    on_stage: &mut F,
+) -> Result<UpdateApplyResult> {
+    // Resolve the exact target version via GitHub Releases RSS first so we can pass
+    // `<tool>@<exact_ver>` directly to `mise use -g`, completely bypassing mise's
+    // 24-hour cached `/releases` list (`cache/github/*.msgpack.z`).
+    let resolved_ver = match target_version {
+        Some(v) => normalize_release_tag(v)?
+            .trim_start_matches(['v', 'V'])
+            .to_string(),
+        None => {
+            on_stage("正在获取最新版本号...");
+            let chk = check_latest_release_info()?;
+            chk.latest_version
+        }
+    };
+
+    if target_version.is_none() && !force && !version_is_newer(&resolved_ver, current_ver) {
+        return Ok(UpdateApplyResult {
+            updated: false,
+            from_version: current_ver.to_string(),
+            to_version: resolved_ver,
+            method: "mise",
+            next_exe: exe_canon.to_path_buf(),
+            message: format!("当前已是最新版本：v{current_ver}"),
+        });
+    }
+
+    on_stage(&format!(
+        "检测到由 mise 管理（{}），正在清理缓存并执行 mise use -g {}@{resolved_ver}...",
+        mise_info.tool_spec, mise_info.tool_spec
+    ));
+    run_mise_use_global(mise_info, &resolved_ver)?;
+    let next_exe = resolve_mise_idis_exe(&mise_info.mise_bin, Some(&resolved_ver), exe_canon);
+    let probed_ver = probe_binary_version(&next_exe).unwrap_or_else(|| resolved_ver.clone());
+    if probed_ver != resolved_ver {
+        anyhow::bail!(
+            "mise 执行完成但当前激活二进制仍为 v{probed_ver}（目标 v{resolved_ver}，路径：{}），请检查当前目录是否存在锁定版本的 mise.toml",
+            next_exe.display()
+        );
+    }
+    let changed = force || probed_ver != current_ver || next_exe != exe_canon;
+    if changed && crate::macos_codesign::is_persistent_codesign_configured() {
+        on_stage("正在同步新版本至持久签名应用包并无感重签（保留 macOS 权限）...");
+        crate::macos_codesign::ensure_macos_stable_bundle_if_configured(&next_exe, &probed_ver)?;
+    }
+    let msg = if changed {
+        format!("已通过 mise 更新：v{current_ver} -> v{probed_ver}")
+    } else {
+        format!("mise 已是目标版本：v{probed_ver}")
+    };
+    Ok(UpdateApplyResult {
+        updated: changed,
+        from_version: current_ver.to_string(),
+        to_version: probed_ver,
+        method: "mise",
+        next_exe,
+        message: msg,
+    })
+}
+
+fn extract_release_archive(
+    archive_path: &Path,
+    extract_dir: &Path,
+    asset: &PlatformAsset,
+) -> Result<()> {
+    if asset.is_zip {
+        let tar_ok = Command::new("tar")
+            .args([
+                "-xf",
+                &archive_path.display().to_string(),
+                "-C",
+                &extract_dir.display().to_string(),
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !tar_ok {
+            let archive_ps = archive_path.display().to_string().replace('\'', "''");
+            let extract_ps = extract_dir.display().to_string().replace('\'', "''");
+            let ps = Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    &format!(
+                        "Expand-Archive -LiteralPath '{archive_ps}' -DestinationPath '{extract_ps}' -Force"
+                    ),
+                ])
+                .output()
+                .context("解压 zip 失败")?;
+            if !ps.status.success() {
+                anyhow::bail!("解压 {} 失败", asset.archive_name);
+            }
+        }
+        return Ok(());
+    }
+    let tar_out = Command::new("tar")
+        .args([
+            "-xzf",
+            &archive_path.display().to_string(),
+            "-C",
+            &extract_dir.display().to_string(),
+        ])
+        .output()
+        .context("调用 tar 解压安装包失败")?;
+    if !tar_out.status.success() {
+        anyhow::bail!("解压 {} 失败", asset.archive_name);
+    }
+    Ok(())
+}
+
+fn download_verify_and_replace_binary<F: FnMut(&str)>(
+    asset: &PlatformAsset,
+    tag_name: &str,
+    archive_url: &str,
+    sums_url: &str,
+    exe_canon: &Path,
+    on_stage: &mut F,
+) -> Result<()> {
+    let tmp_dir = crate::util::create_private_temp_dir("idis-update")
+        .context("创建安全更新临时目录失败")?;
+    let result = (|| -> Result<()> {
+        let archive_path = tmp_dir.join(asset.archive_name);
+        on_stage(&format!("正在下载 {} ({tag_name})...", asset.archive_name));
+        http_download_file(archive_url, &archive_path)?;
+
+        on_stage("正在校验安装包 SHA-256 签名...");
+        let sums_text = http_get_text(sums_url)?;
+        let expected_sha = lookup_sha256_in_sums(&sums_text, asset.archive_name).ok_or_else(|| {
+            anyhow!(
+                "SHA256SUMS.txt 中未找到 {} 的校验记录",
+                asset.archive_name
+            )
+        })?;
+        let archive_bytes = std::fs::read(&archive_path).context("读取下载的压缩包失败")?;
+        let actual_sha = crate::util::hex_lower(&crate::util::sha256(&archive_bytes));
+        if actual_sha != expected_sha {
+            anyhow::bail!("SHA-256 校验失败，已中止替换");
+        }
+
+        on_stage("正在解压并原子替换程序文件...");
+        let extract_dir = tmp_dir.join("extract");
+        std::fs::create_dir(&extract_dir)?;
+        extract_release_archive(&archive_path, &extract_dir, asset)?;
+        let extracted_bin = extract_dir.join(asset.artifact_dir).join(asset.bin_name);
+        replace_binary_in_place(exe_canon, &extracted_bin)?;
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    result
+}
+
 fn perform_self_update_structured_with_options<F: FnMut(&str)>(
     target_version: Option<&str>,
     force: bool,
@@ -1160,90 +1346,14 @@ fn perform_self_update_structured_with_options<F: FnMut(&str)>(
 
     if !no_mise {
         if let Some(mise_info) = detect_mise_management_cached() {
-            // Resolve the exact target version via GitHub Releases RSS first so we can pass
-            // `<tool>@<exact_ver>` directly to `mise use -g`, completely bypassing mise's
-            // 24-hour cached `/releases` list (`cache/github/*.msgpack.z`).
-            let resolved_ver = match target_version {
-                Some(v) => normalize_release_tag(v)?
-                    .trim_start_matches(['v', 'V'])
-                    .to_string(),
-                None => {
-                    on_stage("正在获取最新版本号...");
-                    let chk = check_latest_release_info()?;
-                    chk.latest_version
-                }
-            };
-
-            if target_version.is_none() && !force && !version_is_newer(&resolved_ver, &current_ver) {
-                return Ok(UpdateApplyResult {
-                    updated: false,
-                    from_version: current_ver.clone(),
-                    to_version: resolved_ver,
-                    method: "mise",
-                    next_exe: exe_canon,
-                    message: format!("当前已是最新版本：v{current_ver}"),
-                });
-            }
-
-            on_stage(&format!(
-                "检测到由 mise 管理（{}），正在清理缓存并执行 mise use -g {}@{resolved_ver}...",
-                mise_info.tool_spec, mise_info.tool_spec
-            ));
-            let _ = purge_mise_idis_cache(&mise_info.mise_bin);
-            let mut use_cmd = Command::new(&mise_info.mise_bin);
-            apply_mise_fresh_env(&mut use_cmd);
-            let use_out = use_cmd
-                .args(["use", "-g", &format!("{}@{resolved_ver}", mise_info.tool_spec)])
-                .output()
-                .with_context(|| format!("执行 `{}` 失败", mise_info.mise_bin.display()))?;
-            if !use_out.status.success() {
-                let stderr = String::from_utf8_lossy(&use_out.stderr);
-                let stdout = String::from_utf8_lossy(&use_out.stdout);
-                let detail = if !stderr.trim().is_empty() {
-                    stderr.trim().to_string()
-                } else {
-                    stdout.trim().to_string()
-                };
-                anyhow::bail!(
-                    "mise use -g {}@{resolved_ver} 失败（退出码 {:?}）{}",
-                    mise_info.tool_spec,
-                    use_out.status.code(),
-                    if detail.is_empty() {
-                        String::new()
-                    } else {
-                        format!(": {detail}")
-                    }
-                );
-            }
-            let next_exe = resolve_mise_idis_exe(&mise_info.mise_bin, Some(&resolved_ver), &exe_canon);
-            let probed_ver = probe_binary_version(&next_exe).unwrap_or_else(|| resolved_ver.clone());
-            if probed_ver != resolved_ver {
-                anyhow::bail!(
-                    "mise 执行完成但当前激活二进制仍为 v{probed_ver}（目标 v{resolved_ver}，路径：{}），请检查当前目录是否存在锁定版本的 mise.toml",
-                    next_exe.display()
-                );
-            }
-            let changed = force || probed_ver != current_ver || next_exe != exe_canon;
-            if changed && crate::macos_codesign::is_persistent_codesign_configured() {
-                on_stage("正在同步新版本至持久签名应用包并无感重签（保留 macOS 权限）...");
-                crate::macos_codesign::ensure_macos_stable_bundle_if_configured(
-                    &next_exe,
-                    &probed_ver,
-                )?;
-            }
-            let msg = if changed {
-                format!("已通过 mise 更新：v{current_ver} -> v{probed_ver}")
-            } else {
-                format!("mise 已是目标版本：v{probed_ver}")
-            };
-            return Ok(UpdateApplyResult {
-                updated: changed,
-                from_version: current_ver,
-                to_version: probed_ver,
-                method: "mise",
-                next_exe,
-                message: msg,
-            });
+            return perform_mise_self_update(
+                &mise_info,
+                target_version,
+                force,
+                &current_ver,
+                &exe_canon,
+                &mut on_stage,
+            );
         }
     }
 
@@ -1300,78 +1410,14 @@ fn perform_self_update_structured_with_options<F: FnMut(&str)>(
         .and_then(|a| a.get("browser_download_url").and_then(|u| u.as_str()))
         .ok_or_else(|| anyhow!("Release {tag_name} 缺少 SHA256SUMS.txt 校验文件，拒绝跳过校验"))?;
 
-    let tmp_dir = crate::util::create_private_temp_dir("idis-update")
-        .context("创建安全更新临时目录失败")?;
-    let result = (|| -> Result<()> {
-        let archive_path = tmp_dir.join(asset.archive_name);
-        on_stage(&format!("正在下载 {} ({tag_name})...", asset.archive_name));
-        http_download_file(archive_url, &archive_path)?;
-
-        on_stage("正在校验安装包 SHA-256 签名...");
-        let sums_text = http_get_text(sums_url)?;
-        let expected_sha = lookup_sha256_in_sums(&sums_text, asset.archive_name).ok_or_else(|| {
-            anyhow!(
-                "SHA256SUMS.txt 中未找到 {} 的校验记录",
-                asset.archive_name
-            )
-        })?;
-        let archive_bytes = std::fs::read(&archive_path).context("读取下载的压缩包失败")?;
-        let actual_sha = crate::util::hex_lower(&crate::util::sha256(&archive_bytes));
-        if actual_sha != expected_sha {
-            anyhow::bail!("SHA-256 校验失败，已中止替换");
-        }
-
-        on_stage("正在解压并原子替换程序文件...");
-        let extract_dir = tmp_dir.join("extract");
-        std::fs::create_dir(&extract_dir)?;
-        if asset.is_zip {
-            let tar_ok = Command::new("tar")
-                .args([
-                    "-xf",
-                    &archive_path.display().to_string(),
-                    "-C",
-                    &extract_dir.display().to_string(),
-                ])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            if !tar_ok {
-                let archive_ps = archive_path.display().to_string().replace('\'', "''");
-                let extract_ps = extract_dir.display().to_string().replace('\'', "''");
-                let ps = Command::new("powershell")
-                    .args([
-                        "-NoProfile",
-                        "-Command",
-                        &format!(
-                            "Expand-Archive -LiteralPath '{archive_ps}' -DestinationPath '{extract_ps}' -Force"
-                        ),
-                    ])
-                    .output()
-                    .context("解压 zip 失败")?;
-                if !ps.status.success() {
-                    anyhow::bail!("解压 {} 失败", asset.archive_name);
-                }
-            }
-        } else {
-            let tar_out = Command::new("tar")
-                .args([
-                    "-xzf",
-                    &archive_path.display().to_string(),
-                    "-C",
-                    &extract_dir.display().to_string(),
-                ])
-                .output()
-                .context("调用 tar 解压安装包失败")?;
-            if !tar_out.status.success() {
-                anyhow::bail!("解压 {} 失败", asset.archive_name);
-            }
-        }
-        let extracted_bin = extract_dir.join(asset.artifact_dir).join(asset.bin_name);
-        replace_binary_in_place(&exe_canon, &extracted_bin)?;
-        Ok(())
-    })();
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    result?;
+    download_verify_and_replace_binary(
+        &asset,
+        tag_name,
+        archive_url,
+        sums_url,
+        &exe_canon,
+        &mut on_stage,
+    )?;
 
     if crate::macos_codesign::is_persistent_codesign_configured() {
         on_stage("正在复用持久签名身份重签应用包（保留 macOS 权限）...");

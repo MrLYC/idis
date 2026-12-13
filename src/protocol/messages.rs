@@ -503,6 +503,227 @@ pub fn decode_input_value(val: &ArchivedValue) -> Option<InputEvent> {
     decode_input_value_inner(val, true)
 }
 
+fn decode_touch_event(fields: &BTreeMap<String, ArchivedValue>) -> Option<InputEvent> {
+    let subtype = fields
+        .get("_subtype")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let touches = match fields.get("_allTouches") {
+        Some(ArchivedValue::Set(v)) | Some(ArchivedValue::Array(v)) => v,
+        _ => return None,
+    };
+    let Some(ArchivedValue::Object {
+        fields: t_fields, ..
+    }) = touches.first()
+    else {
+        return None;
+    };
+    let phase = t_fields
+        .get("_phase")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(-1);
+    let tap_count = t_fields
+        .get("_tapCount")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(1);
+    let fallback_pt = t_fields
+        .get("_location")
+        .or_else(|| t_fields.get("location"))
+        .and_then(|v| v.as_str())
+        .and_then(parse_cgpoint_str);
+    let x = t_fields
+        .get("_location.x")
+        .and_then(|v| v.as_f64())
+        .or_else(|| fallback_pt.map(|p| p.0))
+        .unwrap_or(0.0);
+    let y = t_fields
+        .get("_location.y")
+        .and_then(|v| v.as_f64())
+        .or_else(|| fallback_pt.map(|p| p.1))
+        .unwrap_or(0.0);
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+
+    // Touch phase mapping:
+    // phase 0 = UITouchPhaseBegan (subtype != 0 => right click 0x3e9, else left mouse down 1)
+    // phase 1 = UITouchPhaseMoved (left mouse dragged 6)
+    // phase 3 = UITouchPhaseEnded (tapCount == 2 => double click 0x3e8, else left mouse up 2)
+    // phase 4 = UITouchPhaseCancelled (e.g. app switch / incoming notification during drag ->
+    //           release left mouse button so the host cursor never gets stuck pressed)
+    match phase {
+        0 => Some(InputEvent::MouseDown {
+            x,
+            y,
+            right_click: subtype != 0,
+            tap_count: tap_count.clamp(1, 3) as u8,
+        }),
+        1 => Some(InputEvent::MouseDragged { x, y }),
+        3 => Some(InputEvent::MouseUp {
+            x,
+            y,
+            double_click: tap_count >= 2,
+        }),
+        4 => Some(InputEvent::MouseUp {
+            x,
+            y,
+            double_click: false,
+        }),
+        _ => None,
+    }
+}
+
+fn decode_apple_modifiers(raw_mods: u64) -> u8 {
+    // Decode Apple `UIKeyModifierFlags` / `NSEventModifierFlags` (bits 17..=20).
+    let mut modifiers = 0u8;
+    if (raw_mods & (1 << 17)) != 0 {
+        modifiers |= KEY_MOD_SHIFT;
+    }
+    if (raw_mods & (1 << 18)) != 0 {
+        modifiers |= KEY_MOD_CTRL;
+    }
+    if (raw_mods & (1 << 19)) != 0 {
+        modifiers |= KEY_MOD_ALT;
+    }
+    if (raw_mods & (1 << 20)) != 0 {
+        modifiers |= KEY_MOD_META;
+    }
+    modifiers
+}
+
+fn map_special_key_value(special: i64) -> Option<u16> {
+    match special {
+        1 => Some(0x33u16), // Backspace
+        2 => Some(0x24),    // Return
+        3 => Some(0x30),    // Tab
+        4 => Some(0x35),    // Escape
+        5 => Some(0x75),    // Forward Delete
+        _ => None,
+    }
+}
+
+fn map_unicode_special_key(value: u16) -> Option<u16> {
+    match value {
+        0x08 => Some(0x33u16),       // BS
+        0x09 => Some(0x30),          // TAB
+        0x0A | 0x0D => Some(0x24),   // LF/CR
+        0x1B => Some(0x35),          // ESC
+        0x7F | 0xF728 => Some(0x75), // DEL / NSDeleteFunctionKey
+        0xF700 => Some(0x7E),        // NSUpArrowFunctionKey
+        0xF701 => Some(0x7D),        // NSDownArrowFunctionKey
+        0xF702 => Some(0x7B),        // NSLeftArrowFunctionKey
+        0xF703 => Some(0x7C),        // NSRightArrowFunctionKey
+        0xF729 => Some(0x73),        // NSHomeFunctionKey
+        0xF72B => Some(0x77),        // NSEndFunctionKey
+        0xF72C => Some(0x74),        // NSPageUpFunctionKey
+        0xF72D => Some(0x79),        // NSPageDownFunctionKey
+        _ => None,
+    }
+}
+
+fn make_special_key_event(key_code: u16, modifiers: u8) -> InputEvent {
+    if modifiers != 0 {
+        InputEvent::KeyModified {
+            key_code: Some(key_code),
+            ch: None,
+            modifiers,
+        }
+    } else {
+        InputEvent::KeySpecial { key_code }
+    }
+}
+
+fn decode_keyboard_event(fields: &BTreeMap<String, ArchivedValue>) -> Option<InputEvent> {
+    let special = fields
+        .get("specialValue")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let raw_mods = fields
+        .get("modifiers")
+        .or_else(|| fields.get("modifierFlags"))
+        .or_else(|| fields.get("flags"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0) as u64;
+    let modifiers = decode_apple_modifiers(raw_mods);
+
+    if let Some(key_code) = map_special_key_value(special) {
+        return Some(make_special_key_event(key_code, modifiers));
+    }
+
+    // Preserve multi-char QuickType / CJK / surrogate-pair emoji strings (capped at 64 UTF-16 units).
+    if let Some(ArchivedValue::String(s)) = fields.get("value") {
+        let utf16_len = s.encode_utf16().count();
+        if utf16_len > 1 {
+            let bounded: String = s.chars().take(64).collect();
+            if !bounded.is_empty() {
+                return Some(InputEvent::KeyText { text: bounded });
+            }
+        }
+    }
+
+    let value = fields
+        .get("value")
+        .and_then(|v| match v {
+            // String values like "0".."9" MUST decode as UTF-16 characters ('0'=0x30..'9'=0x39),
+            // never via `as_i64()` which would turn "0" into 0 (dropped), "8" into BS, "9" into TAB!
+            ArchivedValue::String(s) => s.encode_utf16().next().map(|u| u as i64),
+            other => other.as_i64(),
+        })
+        .unwrap_or(0) as u16;
+
+    if let Some(key_code) = map_unicode_special_key(value) {
+        return Some(make_special_key_event(key_code, modifiers));
+    }
+    if value == 0 {
+        return None;
+    }
+    // Printable chars with only Shift already carry uppercase/shifted glyphs; use KeyModified
+    // only when Cmd/Ctrl/Alt shortcut modifiers are active.
+    let shortcut_mods = modifiers & (KEY_MOD_CTRL | KEY_MOD_ALT | KEY_MOD_META);
+    if shortcut_mods != 0 {
+        Some(InputEvent::KeyModified {
+            key_code: None,
+            ch: Some(value),
+            modifiers,
+        })
+    } else {
+        Some(InputEvent::KeyUnicode { ch: value })
+    }
+}
+
+fn decode_wheel_xy_event(fields: &BTreeMap<String, ArchivedValue>) -> Option<InputEvent> {
+    let dx = fields
+        .get("valueX")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    let dy = fields
+        .get("valueY")
+        .and_then(|v| v.as_f64())
+        .or_else(|| fields.get("value").and_then(|v| v.as_f64()))
+        .unwrap_or(0.0);
+    if !dx.is_finite() || !dy.is_finite() {
+        return None;
+    }
+    Some(InputEvent::Scroll {
+        dx: dx.clamp(-1000.0, 1000.0),
+        dy: dy.clamp(-1000.0, 1000.0),
+    })
+}
+
+fn decode_wheel_event(fields: &BTreeMap<String, ArchivedValue>) -> Option<InputEvent> {
+    let dy = fields
+        .get("value")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    if !dy.is_finite() {
+        return None;
+    }
+    Some(InputEvent::Scroll {
+        dx: 0.0,
+        dy: dy.clamp(-1000.0, 1000.0),
+    })
+}
+
 fn decode_input_value_inner(val: &ArchivedValue, allow_unwrap: bool) -> Option<InputEvent> {
     let ArchivedValue::Object {
         class_name,
@@ -536,217 +757,19 @@ fn decode_input_value_inner(val: &ArchivedValue, allow_unwrap: bool) -> Option<I
     }
 
     if is_cls("MSMTouchEvent") {
-        let subtype = fields
-            .get("_subtype")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let touches = match fields.get("_allTouches") {
-            Some(ArchivedValue::Set(v)) | Some(ArchivedValue::Array(v)) => v,
-            _ => return None,
-        };
-        let Some(ArchivedValue::Object {
-            fields: t_fields, ..
-        }) = touches.first()
-        else {
-            return None;
-        };
-        let phase = t_fields
-            .get("_phase")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(-1);
-        let tap_count = t_fields
-            .get("_tapCount")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(1);
-        let fallback_pt = t_fields
-            .get("_location")
-            .or_else(|| t_fields.get("location"))
-            .and_then(|v| v.as_str())
-            .and_then(parse_cgpoint_str);
-        let x = t_fields
-            .get("_location.x")
-            .and_then(|v| v.as_f64())
-            .or_else(|| fallback_pt.map(|p| p.0))
-            .unwrap_or(0.0);
-        let y = t_fields
-            .get("_location.y")
-            .and_then(|v| v.as_f64())
-            .or_else(|| fallback_pt.map(|p| p.1))
-            .unwrap_or(0.0);
-        if !x.is_finite() || !y.is_finite() {
-            return None;
-        }
-
-        // Touch phase mapping:
-        // phase 0 = UITouchPhaseBegan (subtype != 0 => right click 0x3e9, else left mouse down 1)
-        // phase 1 = UITouchPhaseMoved (left mouse dragged 6)
-        // phase 3 = UITouchPhaseEnded (tapCount == 2 => double click 0x3e8, else left mouse up 2)
-        // phase 4 = UITouchPhaseCancelled (e.g. app switch / incoming notification during drag ->
-        //           release left mouse button so the host cursor never gets stuck pressed)
-        return match phase {
-            0 => Some(InputEvent::MouseDown {
-                x,
-                y,
-                right_click: subtype != 0,
-                tap_count: tap_count.clamp(1, 3) as u8,
-            }),
-            1 => Some(InputEvent::MouseDragged { x, y }),
-            3 => Some(InputEvent::MouseUp {
-                x,
-                y,
-                double_click: tap_count >= 2,
-            }),
-            4 => Some(InputEvent::MouseUp {
-                x,
-                y,
-                double_click: false,
-            }),
-            _ => None,
-        };
+        return decode_touch_event(fields);
     }
 
     if is_cls("MSMKeyboardEvent") {
-        let special = fields
-            .get("specialValue")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let raw_mods = fields
-            .get("modifiers")
-            .or_else(|| fields.get("modifierFlags"))
-            .or_else(|| fields.get("flags"))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0) as u64;
-        // Decode Apple `UIKeyModifierFlags` / `NSEventModifierFlags` (bits 17..=20).
-        let mut modifiers = 0u8;
-        if (raw_mods & (1 << 17)) != 0 {
-            modifiers |= KEY_MOD_SHIFT;
-        }
-        if (raw_mods & (1 << 18)) != 0 {
-            modifiers |= KEY_MOD_CTRL;
-        }
-        if (raw_mods & (1 << 19)) != 0 {
-            modifiers |= KEY_MOD_ALT;
-        }
-        if (raw_mods & (1 << 20)) != 0 {
-            modifiers |= KEY_MOD_META;
-        }
-
-        let special_code = match special {
-            1 => Some(0x33u16), // Backspace
-            2 => Some(0x24),    // Return
-            3 => Some(0x30),    // Tab
-            4 => Some(0x35),    // Escape
-            5 => Some(0x75),    // Forward Delete
-            _ => None,
-        };
-        if let Some(key_code) = special_code {
-            return if modifiers != 0 {
-                Some(InputEvent::KeyModified {
-                    key_code: Some(key_code),
-                    ch: None,
-                    modifiers,
-                })
-            } else {
-                Some(InputEvent::KeySpecial { key_code })
-            };
-        }
-
-        // Preserve multi-char QuickType / CJK / surrogate-pair emoji strings (capped at 64 UTF-16 units).
-        if let Some(ArchivedValue::String(s)) = fields.get("value") {
-            let utf16_len = s.encode_utf16().count();
-            if utf16_len > 1 {
-                let bounded: String = s.chars().take(64).collect();
-                if !bounded.is_empty() {
-                    return Some(InputEvent::KeyText { text: bounded });
-                }
-            }
-        }
-
-        let value = fields
-            .get("value")
-            .and_then(|v| match v {
-                // String values like "0".."9" MUST decode as UTF-16 characters ('0'=0x30..'9'=0x39),
-                // never via `as_i64()` which would turn "0" into 0 (dropped), "8" into BS, "9" into TAB!
-                ArchivedValue::String(s) => s.encode_utf16().next().map(|u| u as i64),
-                other => other.as_i64(),
-            })
-            .unwrap_or(0) as u16;
-
-        let mapped_special = match value {
-            0x08 => Some(0x33u16), // BS
-            0x09 => Some(0x30),    // TAB
-            0x0A | 0x0D => Some(0x24), // LF/CR
-            0x1B => Some(0x35),    // ESC
-            0x7F | 0xF728 => Some(0x75), // DEL / NSDeleteFunctionKey
-            0xF700 => Some(0x7E),  // NSUpArrowFunctionKey
-            0xF701 => Some(0x7D),  // NSDownArrowFunctionKey
-            0xF702 => Some(0x7B),  // NSLeftArrowFunctionKey
-            0xF703 => Some(0x7C),  // NSRightArrowFunctionKey
-            0xF729 => Some(0x73),  // NSHomeFunctionKey
-            0xF72B => Some(0x77),  // NSEndFunctionKey
-            0xF72C => Some(0x74),  // NSPageUpFunctionKey
-            0xF72D => Some(0x79),  // NSPageDownFunctionKey
-            _ => None,
-        };
-        if let Some(key_code) = mapped_special {
-            return if modifiers != 0 {
-                Some(InputEvent::KeyModified {
-                    key_code: Some(key_code),
-                    ch: None,
-                    modifiers,
-                })
-            } else {
-                Some(InputEvent::KeySpecial { key_code })
-            };
-        }
-        if value == 0 {
-            return None;
-        }
-        // Printable chars with only Shift already carry uppercase/shifted glyphs; use KeyModified
-        // only when Cmd/Ctrl/Alt shortcut modifiers are active.
-        let shortcut_mods = modifiers & (KEY_MOD_CTRL | KEY_MOD_ALT | KEY_MOD_META);
-        return if shortcut_mods != 0 {
-            Some(InputEvent::KeyModified {
-                key_code: None,
-                ch: Some(value),
-                modifiers,
-            })
-        } else {
-            Some(InputEvent::KeyUnicode { ch: value })
-        };
+        return decode_keyboard_event(fields);
     }
 
     if is_cls("MSMWheelXYEvent") {
-        let dx = fields
-            .get("valueX")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        let dy = fields
-            .get("valueY")
-            .and_then(|v| v.as_f64())
-            .or_else(|| fields.get("value").and_then(|v| v.as_f64()))
-            .unwrap_or(0.0);
-        if !dx.is_finite() || !dy.is_finite() {
-            return None;
-        }
-        return Some(InputEvent::Scroll {
-            dx: dx.clamp(-1000.0, 1000.0),
-            dy: dy.clamp(-1000.0, 1000.0),
-        });
+        return decode_wheel_xy_event(fields);
     }
 
     if is_cls("MSMWheelEvent") {
-        let dy = fields
-            .get("value")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0);
-        if !dy.is_finite() {
-            return None;
-        }
-        return Some(InputEvent::Scroll {
-            dx: 0.0,
-            dy: dy.clamp(-1000.0, 1000.0),
-        });
+        return decode_wheel_event(fields);
     }
 
     None

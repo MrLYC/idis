@@ -16,6 +16,48 @@ struct HotkeyIpadTarget {
     size: (u32, u32),
 }
 
+struct SessionListContext<'a> {
+    base_vs: &'a crate::session::VideoSettings,
+    trusted_prefs: &'a std::collections::HashMap<String, crate::trust::DevicePreferences>,
+    low_power: bool,
+    supports_hidpi: bool,
+}
+
+struct RawSessionEntry {
+    snap: SessionSnapshot,
+    display_id: Option<u32>,
+    handle_bounds: Option<(i32, i32, u32, u32)>,
+    owns_vd: Option<bool>,
+}
+
+struct HotkeyActionOutcome {
+    detail: Option<String>,
+    blocked_reason: Option<String>,
+}
+
+impl HotkeyActionOutcome {
+    fn done(msg: impl Into<String>) -> Self {
+        Self {
+            detail: Some(msg.into()),
+            blocked_reason: None,
+        }
+    }
+
+    fn blocked(reason: impl Into<String>) -> Self {
+        Self {
+            detail: None,
+            blocked_reason: Some(reason.into()),
+        }
+    }
+
+    fn none() -> Self {
+        Self {
+            detail: None,
+            blocked_reason: None,
+        }
+    }
+}
+
 /// Canonical typed representation of a target screen identifier (`main`, `independent`,
 /// `vd:<id>`, `display:<id>`, `window:<wid>`, `ipad:<key>`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -584,6 +626,162 @@ impl SessionRegistry {
         Ok(mode)
     }
 
+    fn is_panel_pixel_exact(phys_w: u32, phys_h: u32, w: u32, h: u32) -> bool {
+        if phys_w == 0 || phys_h == 0 || w == 0 || h == 0 {
+            return true;
+        }
+        (phys_w.is_multiple_of(w) || w.is_multiple_of(phys_w))
+            && (phys_h.is_multiple_of(h) || h.is_multiple_of(phys_h))
+    }
+
+    fn build_session_snapshot_entry(
+        &self,
+        key: &str,
+        s: &crate::session::ClientSession,
+        ctx: &SessionListContext<'_>,
+    ) -> RawSessionEntry {
+        let dev_prefs = s
+            .fingerprint
+            .as_deref()
+            .and_then(|fp| ctx.trusted_prefs.get(&fp.to_ascii_lowercase()));
+        let vs = Self::overlay_device_prefs(ctx.base_vs.clone(), dev_prefs, ctx.low_power);
+        let eff_hidpi = if ctx.supports_hidpi {
+            vs.hidpi.max(1)
+        } else {
+            1
+        };
+        let (phys_w, phys_h) = s
+            .handshake
+            .as_ref()
+            .map(|hs| hs.effective_resolution())
+            .unwrap_or((0, 0));
+        let (lw, lh) = s
+            .handshake
+            .as_ref()
+            .map(|hs| Self::resolve_dimensions_for_settings(hs, &vs, ctx.supports_hidpi))
+            .unwrap_or((0, 0));
+        let (w, h) = s
+            .capture
+            .as_ref()
+            .and_then(|c| c.actual_size.lock().ok().map(|g| *g))
+            .filter(|&(aw, ah)| aw > 0 && ah > 0)
+            .unwrap_or((lw, lh));
+        let (display_id, handle_bounds) = s
+            .capture
+            .as_ref()
+            .and_then(|c| {
+                c.handle
+                    .try_lock()
+                    .ok()
+                    .map(|h| (h.display_id(), h.display_bounds()))
+            })
+            .unwrap_or((None, None));
+        let backing_exact = lw > 0 && lh > 0 && w == lw * eff_hidpi && h == lh * eff_hidpi;
+        let is_pixel_exact = backing_exact && Self::is_panel_pixel_exact(phys_w, phys_h, w, h);
+        let host_lock_paused = self.host_lock_paused_ipad.load(Ordering::Acquire);
+        let (frames_sent, actual_fps, actual_bitrate_kbps, capture_backend) = s
+            .capture
+            .as_ref()
+            .map(|c| {
+                let fs = c.telemetry.frames_sent.load(Ordering::Relaxed);
+                let fps = c.telemetry.actual_fps_x10.load(Ordering::Relaxed) as f32 / 10.0;
+                let kbps = c.telemetry.actual_bitrate_kbps.load(Ordering::Relaxed);
+                let backend = c
+                    .telemetry
+                    .backend_label
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
+                (fs, fps, kbps, backend)
+            })
+            .unwrap_or((0, 0.0, 0, None));
+        RawSessionEntry {
+            snap: SessionSnapshot {
+                id: s.id,
+                key: key.to_string(),
+                transport: if s.is_usb { "usb" } else { "wifi" }.to_string(),
+                fingerprint: s.fingerprint.clone(),
+                uid: s.handshake.as_ref().map(|hs| hs.uid.clone()),
+                name: s.handshake.as_ref().map(|hs| hs.name.clone()),
+                model: s.handshake.as_ref().map(|hs| hs.model.clone()),
+                authorized: s.authorized,
+                awaiting_confirm: s.awaiting_confirm,
+                streaming: s.capture.is_some(),
+                stream_paused: s.stream_paused.load(Ordering::Acquire) || host_lock_paused,
+                width: w,
+                height: h,
+                native_width: phys_w,
+                native_height: phys_h,
+                logical_width: lw,
+                logical_height: lh,
+                hidpi: eff_hidpi,
+                integer_scale: vs.integer_scale,
+                is_pixel_exact,
+                connected_secs: s.connected_at.elapsed().as_secs(),
+                connected_at_unix: s.connected_at_unix,
+                idle_secs: s.last_activity.elapsed().as_secs(),
+                in_flight: s.flow.in_flight(),
+                max_in_flight: s.flow.max_in_flight(),
+                auto_max_in_flight: self.is_auto_max_in_flight(),
+                dropped_frames: s.flow.dropped_frames(),
+                frames_sent,
+                actual_fps,
+                actual_bitrate_kbps,
+                capture_backend,
+                udp_cursor: !s.is_usb
+                    && s.handshake.as_ref().is_some_and(|hs| hs.udp_port > 0)
+                    && s.udp_cursor_enabled.load(Ordering::Acquire),
+                abr: s
+                    .capture
+                    .as_ref()
+                    .and_then(|c| c.abr_status.lock().ok().map(|g| *g)),
+                target_screen: s.target_screen.clone(),
+                screen_label: String::new(),
+                annotation_color: s.annotation_color.clone(),
+                annotation_draw_mode: s.annotation_draw_mode.load(Ordering::Acquire),
+            },
+            display_id,
+            handle_bounds,
+            owns_vd: s.capture.as_ref().map(|c| c.owns_virtual_display),
+        }
+    }
+
+    fn reconcile_session_snapshot_entry(
+        &self,
+        entry: &mut RawSessionEntry,
+        default_ipad_label: &str,
+    ) {
+        let snap = &mut entry.snap;
+        snap.screen_label = match snap.target_screen.as_deref() {
+            Some(t) if t.eq_ignore_ascii_case("extend") => "独立扩展屏".to_string(),
+            Some(t) => self.describe_target_screen(Some(t)),
+            None => match entry.owns_vd {
+                Some(true) => "独立扩展屏".to_string(),
+                Some(false) => "电脑主屏幕".to_string(),
+                None => default_ipad_label.to_string(),
+            },
+        };
+        let bounds_opt = entry
+            .display_id
+            .and_then(|did| self.backend.display_bounds(did))
+            .or(entry.handle_bounds);
+        if let Some((_, _, bw, bh)) = bounds_opt {
+            if bw >= 320 && bh >= 240 {
+                snap.logical_width = bw;
+                snap.logical_height = bh;
+                let backing_exact =
+                    snap.width == bw * snap.hidpi && snap.height == bh * snap.hidpi;
+                let panel_exact = Self::is_panel_pixel_exact(
+                    snap.native_width,
+                    snap.native_height,
+                    snap.width,
+                    snap.height,
+                );
+                snap.is_pixel_exact = backing_exact && panel_exact;
+            }
+        }
+    }
+
     pub fn list_sessions(&self) -> Vec<SessionSnapshot> {
         let base_vs = self.video_settings();
         let low_power = self.is_low_power_video_overridden();
@@ -593,120 +791,16 @@ impl SessionRegistry {
             .into_iter()
             .map(|d| (d.fingerprint, d.prefs))
             .collect();
-        let supports_hidpi = self.backend.supports_hidpi();
-        let mut entries: Vec<_> = {
+        let ctx = SessionListContext {
+            base_vs: &base_vs,
+            trusted_prefs: &trusted_prefs,
+            low_power,
+            supports_hidpi: self.backend.supports_hidpi(),
+        };
+        let mut entries: Vec<RawSessionEntry> = {
             let map = self.sessions.lock().unwrap();
             map.iter()
-                .map(|(key, s)| {
-                    let dev_prefs = s
-                        .fingerprint
-                        .as_deref()
-                        .and_then(|fp| trusted_prefs.get(&fp.to_ascii_lowercase()));
-                    let vs = Self::overlay_device_prefs(base_vs.clone(), dev_prefs, low_power);
-                    let eff_hidpi = if supports_hidpi { vs.hidpi.max(1) } else { 1 };
-                    let (phys_w, phys_h) = s
-                        .handshake
-                        .as_ref()
-                        .map(|hs| hs.effective_resolution())
-                        .unwrap_or((0, 0));
-                    let (lw, lh) = s
-                        .handshake
-                        .as_ref()
-                        .map(|hs| Self::resolve_dimensions_for_settings(hs, &vs, supports_hidpi))
-                        .unwrap_or((0, 0));
-                    let (w, h) = s
-                        .capture
-                        .as_ref()
-                        .and_then(|c| c.actual_size.lock().ok().map(|g| *g))
-                        .filter(|&(aw, ah)| aw > 0 && ah > 0)
-                        .unwrap_or((lw, lh));
-                    let (display_id, handle_bounds) = s
-                        .capture
-                        .as_ref()
-                        .and_then(|c| {
-                            c.handle
-                                .try_lock()
-                                .ok()
-                                .map(|h| (h.display_id(), h.display_bounds()))
-                        })
-                        .unwrap_or((None, None));
-                    let backing_exact =
-                        lw > 0 && lh > 0 && w == lw * eff_hidpi && h == lh * eff_hidpi;
-                    let panel_exact = if phys_w > 0 && phys_h > 0 && w > 0 && h > 0 {
-                        (phys_w % w == 0 || w % phys_w == 0)
-                            && (phys_h % h == 0 || h % phys_h == 0)
-                    } else {
-                        true
-                    };
-                    let is_pixel_exact = backing_exact && panel_exact;
-                    let host_lock_paused = self.host_lock_paused_ipad.load(Ordering::Acquire);
-                    let (frames_sent, actual_fps, actual_bitrate_kbps, capture_backend) = s
-                        .capture
-                        .as_ref()
-                        .map(|c| {
-                            let fs = c.telemetry.frames_sent.load(Ordering::Relaxed);
-                            let fps = c.telemetry.actual_fps_x10.load(Ordering::Relaxed) as f32 / 10.0;
-                            let kbps = c.telemetry.actual_bitrate_kbps.load(Ordering::Relaxed);
-                            let backend = c
-                                .telemetry
-                                .backend_label
-                                .lock()
-                                .ok()
-                                .and_then(|g| g.clone());
-                            (fs, fps, kbps, backend)
-                        })
-                        .unwrap_or((0, 0.0, 0, None));
-                    (
-                        SessionSnapshot {
-                            id: s.id,
-                            key: key.clone(),
-                            transport: if s.is_usb { "usb" } else { "wifi" }.to_string(),
-                            fingerprint: s.fingerprint.clone(),
-                            uid: s.handshake.as_ref().map(|hs| hs.uid.clone()),
-                            name: s.handshake.as_ref().map(|hs| hs.name.clone()),
-                            model: s.handshake.as_ref().map(|hs| hs.model.clone()),
-                            authorized: s.authorized,
-                            awaiting_confirm: s.awaiting_confirm,
-                            streaming: s.capture.is_some(),
-                            stream_paused: s.stream_paused.load(Ordering::Acquire)
-                                || host_lock_paused,
-                            width: w,
-                            height: h,
-                            native_width: phys_w,
-                            native_height: phys_h,
-                            logical_width: lw,
-                            logical_height: lh,
-                            hidpi: eff_hidpi,
-                            integer_scale: vs.integer_scale,
-                            is_pixel_exact,
-                            connected_secs: s.connected_at.elapsed().as_secs(),
-                            connected_at_unix: s.connected_at_unix,
-                            idle_secs: s.last_activity.elapsed().as_secs(),
-                            in_flight: s.flow.in_flight(),
-                            max_in_flight: s.flow.max_in_flight(),
-                            auto_max_in_flight: self.is_auto_max_in_flight(),
-                            dropped_frames: s.flow.dropped_frames(),
-                            frames_sent,
-                            actual_fps,
-                            actual_bitrate_kbps,
-                            capture_backend,
-                            udp_cursor: !s.is_usb
-                                && s.handshake.as_ref().is_some_and(|hs| hs.udp_port > 0)
-                                && s.udp_cursor_enabled.load(Ordering::Acquire),
-                            abr: s
-                                .capture
-                                .as_ref()
-                                .and_then(|c| c.abr_status.lock().ok().map(|g| *g)),
-                            target_screen: s.target_screen.clone(),
-                            screen_label: String::new(),
-                            annotation_color: s.annotation_color.clone(),
-                            annotation_draw_mode: s.annotation_draw_mode.load(Ordering::Acquire),
-                        },
-                        display_id,
-                        handle_bounds,
-                        s.capture.as_ref().map(|c| c.owns_virtual_display),
-                    )
-                })
+                .map(|(key, s)| self.build_session_snapshot_entry(key, s, &ctx))
                 .collect()
         };
         let default_ipad_label = if self.backend.supports_virtual_display()
@@ -719,42 +813,10 @@ impl SessionRegistry {
         // Reconcile reported logical dimensions and screen labels OUTSIDE `self.sessions` lock
         // so `describe_target_screen` (which may inspect `sessions` / `standalone_virtual_displays`)
         // can NEVER self-deadlock when iPad A mirrors iPad B.
-        for (snap, did_opt, handle_bounds, owns_vd) in &mut entries {
-            snap.screen_label = match snap.target_screen.as_deref() {
-                Some(t) if t.eq_ignore_ascii_case("extend") => "独立扩展屏".to_string(),
-                Some(t) => self.describe_target_screen(Some(t)),
-                None => match *owns_vd {
-                    Some(true) => "独立扩展屏".to_string(),
-                    Some(false) => "电脑主屏幕".to_string(),
-                    None => default_ipad_label.to_string(),
-                },
-            };
-            let bounds_opt = did_opt
-                .and_then(|did| self.backend.display_bounds(did))
-                .or(*handle_bounds);
-            if let Some((_, _, bw, bh)) = bounds_opt {
-                if bw >= 320 && bh >= 240 {
-                    snap.logical_width = bw;
-                    snap.logical_height = bh;
-                    let backing_exact = snap.width == bw * snap.hidpi
-                        && snap.height == bh * snap.hidpi;
-                    let panel_exact = if snap.native_width > 0
-                        && snap.native_height > 0
-                        && snap.width > 0
-                        && snap.height > 0
-                    {
-                        (snap.native_width % snap.width == 0
-                            || snap.width % snap.native_width == 0)
-                            && (snap.native_height % snap.height == 0
-                                || snap.height % snap.native_height == 0)
-                    } else {
-                        true
-                    };
-                    snap.is_pixel_exact = backing_exact && panel_exact;
-                }
-            }
+        for entry in &mut entries {
+            self.reconcile_session_snapshot_entry(entry, default_ipad_label);
         }
-        let mut out: Vec<SessionSnapshot> = entries.into_iter().map(|(s, _, _, _)| s).collect();
+        let mut out: Vec<SessionSnapshot> = entries.into_iter().map(|e| e.snap).collect();
         out.sort_by_key(|s| s.id);
         out
     }
@@ -1243,15 +1305,412 @@ impl SessionRegistry {
         best.map(|(_, t)| t)
     }
 
+    fn resolve_screen_id_for_cursor(&self, cursor_display_id: u32) -> (String, u32) {
+        resolve_screen_id_for_display_id_from_parts(
+            cursor_display_id,
+            &self.backend,
+            &self.sessions,
+            &self.standalone_virtual_displays,
+            &self.standalone_web_capture,
+            &self.custom_web_captures,
+        )
+    }
+
+    fn hotkey_start_host_draw(
+        &self,
+        cursor_display_id: u32,
+        success_prefix: &str,
+    ) -> HotkeyActionOutcome {
+        let (sid, _did) = self.resolve_screen_id_for_cursor(cursor_display_id);
+        match self.admin_set_host_draw(
+            &sid,
+            true,
+            Some(crate::session::annotation::HOST_ANNOTATION_COLOR),
+            Some(4.5),
+            Some(false),
+        ) {
+            Ok(_) => HotkeyActionOutcome::done(format!("{success_prefix} ({sid})")),
+            Err(e) => HotkeyActionOutcome::blocked(format!("{e:#}")),
+        }
+    }
+
+    fn exec_hotkey_annotation(
+        &self,
+        action: &crate::user_config::GlobalHotkeyAction,
+        cursor_display_id: u32,
+    ) -> HotkeyActionOutcome {
+        use crate::user_config::GlobalHotkeyAction;
+        match action {
+            GlobalHotkeyAction::ToggleHostDraw => {
+                if self.is_host_annotation_drawing() {
+                    let _ = self.admin_set_host_draw("main", false, None, None, None);
+                    HotkeyActionOutcome::done("已暂停本机屏幕涂鸦")
+                } else if !self.is_annotations_allowed() {
+                    HotkeyActionOutcome::blocked("全局涂鸦当前已暂停")
+                } else {
+                    self.hotkey_start_host_draw(cursor_display_id, "已开启本机涂鸦")
+                }
+            }
+            GlobalHotkeyAction::ToggleAnnotationsEnabled => {
+                let next = !self.is_annotations_allowed();
+                self.set_allow_annotations(next);
+                HotkeyActionOutcome::done(if next {
+                    "已启用全局涂鸦功能"
+                } else {
+                    "已暂停全局涂鸦功能"
+                })
+            }
+            GlobalHotkeyAction::ClearAllAnnotations => {
+                self.admin_clear_annotations(None);
+                HotkeyActionOutcome::done("已清理全部屏幕涂鸦")
+            }
+            GlobalHotkeyAction::ToggleAnnotation => {
+                if let Some(target) = self.pick_target_ipad_for_hotkey(cursor_display_id) {
+                    let key = target.key;
+                    match self.toggle_ipad_annotation_draw(&key) {
+                        Ok(active) => HotkeyActionOutcome::done(if active {
+                            format!("已开启 iPad 涂鸦模式 ({key})")
+                        } else {
+                            format!("已退出 iPad 涂鸦模式 ({key})")
+                        }),
+                        Err(e) => HotkeyActionOutcome::blocked(format!("{e:#}")),
+                    }
+                } else if self.is_host_annotation_drawing() {
+                    let _ = self.admin_set_host_draw("main", false, None, None, None);
+                    HotkeyActionOutcome::done("已暂停本机屏幕涂鸦")
+                } else {
+                    self.hotkey_start_host_draw(cursor_display_id, "当前无在线 iPad，已开启本机涂鸦")
+                }
+            }
+            GlobalHotkeyAction::ClearAnnotations => {
+                let (sid, _) = self.resolve_screen_id_for_cursor(cursor_display_id);
+                self.admin_clear_annotations(Some(&sid));
+                HotkeyActionOutcome::done(format!("已清空屏幕 {sid} 的涂鸦"))
+            }
+            _ => HotkeyActionOutcome::none(),
+        }
+    }
+
+    fn hotkey_toggle_pause(&self, cursor_display_id: u32) -> HotkeyActionOutcome {
+        let Some(target) = self.pick_target_ipad_for_hotkey(cursor_display_id) else {
+            return HotkeyActionOutcome::blocked("当前无在线 iPad 会话");
+        };
+        let key = target.key;
+        let sid = target.session_id;
+        let toggled = {
+            let map = self.sessions.lock().unwrap();
+            if let Some(sess) = map.get(&key).filter(|s| s.id == sid) {
+                let next = !sess.stream_paused.load(Ordering::Acquire);
+                sess.stream_paused.store(next, Ordering::Release);
+                if !next {
+                    sess.flow.reset_in_flight();
+                }
+                Some(next)
+            } else {
+                None
+            }
+        };
+        if let Some(paused) = toggled {
+            self.sync_capture_pause_states();
+            return HotkeyActionOutcome::done(if paused {
+                format!("已暂停 iPad 投屏 ({key})")
+            } else {
+                format!("已恢复 iPad 投屏 ({key})")
+            });
+        }
+        HotkeyActionOutcome::none()
+    }
+
+    fn hotkey_cycle_preset(&self) -> HotkeyActionOutcome {
+        let (active, custom_presets) = self.list_presets();
+        let mut merged: Vec<String> = crate::user_config::ConfigPreset::builtin_presets()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        for p in custom_presets {
+            if !merged.iter().any(|n| n == &p.name) {
+                merged.push(p.name);
+            }
+        }
+        if merged.is_empty() {
+            return HotkeyActionOutcome::none();
+        }
+        let next_idx = active
+            .as_deref()
+            .and_then(|cur| merged.iter().position(|n| n == cur))
+            .map(|i| (i + 1) % merged.len())
+            .unwrap_or(0);
+        let next_name = &merged[next_idx];
+        match self.apply_preset(next_name) {
+            Ok(_) => HotkeyActionOutcome::done(format!("已切换预设：{next_name}")),
+            Err(e) => HotkeyActionOutcome::blocked(format!("切换预设失败: {e}")),
+        }
+    }
+
+    fn hotkey_request_keyframe(&self, cursor_display_id: u32) -> HotkeyActionOutcome {
+        let mut count = 0usize;
+        if let Some(hdl) = self
+            .pick_target_ipad_for_hotkey(cursor_display_id)
+            .and_then(|t| t.handle)
+        {
+            if let Ok(g) = hdl.lock() {
+                g.request_keyframe();
+                count += 1;
+            }
+        }
+        self.request_keyframe_for_target(None);
+        HotkeyActionOutcome::done(if count > 0 {
+            "已刷新 iPad 与网页关键帧"
+        } else {
+            "已刷新活跃画面关键帧"
+        })
+    }
+
+    fn exec_hotkey_session_or_preset(
+        &self,
+        action: &crate::user_config::GlobalHotkeyAction,
+        cursor_display_id: u32,
+    ) -> HotkeyActionOutcome {
+        use crate::user_config::GlobalHotkeyAction;
+        match action {
+            GlobalHotkeyAction::TogglePause => self.hotkey_toggle_pause(cursor_display_id),
+            GlobalHotkeyAction::Disconnect => {
+                if let Some(target) = self.pick_target_ipad_for_hotkey(cursor_display_id) {
+                    let key = target.key;
+                    self.close_session_if_id(&key, target.session_id);
+                    HotkeyActionOutcome::done(format!("已断开 iPad 投屏 ({key})"))
+                } else {
+                    HotkeyActionOutcome::blocked("当前无在线 iPad 会话")
+                }
+            }
+            GlobalHotkeyAction::ToggleInput => {
+                let next = !self.is_input_allowed();
+                self.set_input_allowed(next);
+                HotkeyActionOutcome::done(if next {
+                    "已开启远程控屏"
+                } else {
+                    "已切换为仅观看模式"
+                })
+            }
+            GlobalHotkeyAction::ToggleLowPower => {
+                let next = !self.is_low_power();
+                self.set_low_power(next);
+                HotkeyActionOutcome::done(if next {
+                    "已开启极简省电模式"
+                } else {
+                    "已关闭省电模式"
+                })
+            }
+            GlobalHotkeyAction::CyclePreset => self.hotkey_cycle_preset(),
+            GlobalHotkeyAction::ApplyPreset { preset } => match self.apply_preset(preset) {
+                Ok(_) => HotkeyActionOutcome::done(format!("已应用预设：{preset}")),
+                Err(e) => HotkeyActionOutcome::blocked(format!("应用预设失败: {e}")),
+            },
+            GlobalHotkeyAction::RequestKeyframe => self.hotkey_request_keyframe(cursor_display_id),
+            _ => HotkeyActionOutcome::none(),
+        }
+    }
+
+    fn hotkey_save_screenshot(&self, cursor_display_id: u32) -> HotkeyActionOutcome {
+        let (sid, _) = self.resolve_screen_id_for_cursor(cursor_display_id);
+        let target_hdl = resolve_screen_target_from_parts(
+            &sid,
+            &self.backend,
+            &self.sessions,
+            &self.standalone_virtual_displays,
+            &self.standalone_web_capture,
+            &self.custom_web_captures,
+        )
+        .and_then(|r| r.handle)
+        .or_else(|| {
+            self.pick_target_ipad_for_hotkey(cursor_display_id)
+                .and_then(|t| t.handle)
+        });
+        let Some(hdl) = target_hdl else {
+            return HotkeyActionOutcome::blocked(
+                "当前无活跃画面采集（请先连接 iPad 或开启网页预览）",
+            );
+        };
+        let dir_raw = self.screenshot_dir();
+        let base_dir = crate::user_config::resolve_screenshot_base_dir(&dir_raw);
+        let parts = crate::session::gestures::local_date_time_now();
+        let dated_dir = crate::session::gestures::dated_screenshot_dir(&base_dir, parts);
+        let stem = format!(
+            "idis-{}",
+            crate::session::gestures::format_screenshot_timestamp(parts)
+        );
+        let dest_path = crate::session::gestures::next_unique_png_path(&dated_dir, &stem);
+        if let Err(e) = crate::session::gestures::ensure_dated_screenshot_dir(&dated_dir) {
+            return HotkeyActionOutcome::blocked(format!("创建截屏目录失败: {e}"));
+        }
+        let Ok(g) = hdl.lock() else {
+            return HotkeyActionOutcome::blocked("采集句柄不可用");
+        };
+        match g.save_screenshot_png(&dest_path) {
+            Ok(()) => HotkeyActionOutcome::done(dest_path.to_string_lossy().into_owned()),
+            Err(e) => HotkeyActionOutcome::blocked(format!("截屏保存失败: {e}")),
+        }
+    }
+
+    fn exec_hotkey_host_or_web(
+        &self,
+        action: &crate::user_config::GlobalHotkeyAction,
+        cursor_display_id: u32,
+    ) -> HotkeyActionOutcome {
+        use crate::user_config::GlobalHotkeyAction;
+        match action {
+            GlobalHotkeyAction::Screenshot => self.hotkey_save_screenshot(cursor_display_id),
+            GlobalHotkeyAction::ToggleAutoScreenshot { use_ipad_screen } => {
+                let ipad_opt = self
+                    .pick_target_ipad_for_hotkey(cursor_display_id)
+                    .map(|t| self.ipad_effective_annotation_screen(&t.key));
+                let prefer_ipad = *use_ipad_screen && ipad_opt.is_some();
+                let screen_hint = ipad_opt.unwrap_or_else(|| "main".to_string());
+                match self.toggle_auto_screenshot(&screen_hint, prefer_ipad) {
+                    Ok((running, label)) => HotkeyActionOutcome::done(if running {
+                        format!("已开启持续截屏 ({label})")
+                    } else {
+                        "已停止持续截屏".to_string()
+                    }),
+                    Err(e) => HotkeyActionOutcome::blocked(format!("{e:#}")),
+                }
+            }
+            GlobalHotkeyAction::LockHost => {
+                if let Err(e) = self.backend.lock_host_screen() {
+                    HotkeyActionOutcome::blocked(format!("锁屏失败: {e:#}"))
+                } else {
+                    self.stop_auto_screenshot_if_stop_on_lock();
+                    self.admin_clear_annotations(None);
+                    HotkeyActionOutcome::done("已锁定电脑屏幕")
+                }
+            }
+            GlobalHotkeyAction::CloseWebSharing => {
+                let prev_viewers = self.active_web_viewers();
+                let was_open = self.trigger_close_web_sharing();
+                self.kick_external_web_viewers();
+                HotkeyActionOutcome::done(if prev_viewers > 0 {
+                    format!("已暂停网页分享并断开 {prev_viewers} 个观众")
+                } else if was_open {
+                    "已暂停网页分享入口".to_string()
+                } else {
+                    "网页分享当前未开启".to_string()
+                })
+            }
+            _ => HotkeyActionOutcome::none(),
+        }
+    }
+
+    fn hotkey_send_keys(
+        &self,
+        keys: &str,
+        move_cursor_to_ipad: Option<bool>,
+        cursor_display_id: u32,
+    ) -> HotkeyActionOutcome {
+        let Some(hdl) = self
+            .pick_target_ipad_for_hotkey(cursor_display_id)
+            .and_then(|t| t.handle)
+        else {
+            return HotkeyActionOutcome::blocked("当前无活跃 iPad 画面可接收按键转发");
+        };
+        let parsed = match crate::user_config::parse_hotkey_spec(keys) {
+            Ok(p) => p,
+            Err(e) => return HotkeyActionOutcome::blocked(format!("{e:#}")),
+        };
+        let move_cursor =
+            move_cursor_to_ipad.unwrap_or_else(|| self.gestures_config().move_cursor_on_hotkey);
+        let Ok(g) = hdl.lock() else {
+            return HotkeyActionOutcome::none();
+        };
+        let need_restore = if move_cursor {
+            g.move_cursor_to_display_with_sidecar_touch(self.is_sidecar_touch())
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        let outcome = match g.inject_input(&parsed.to_input_event()) {
+            Ok(()) => HotkeyActionOutcome::done(format!("已发送快捷键 {keys}")),
+            Err(e) => HotkeyActionOutcome::blocked(format!("发送快捷键失败: {e:#}")),
+        };
+        if need_restore {
+            self.backend.restore_sidecar_cursor();
+        }
+        outcome
+    }
+
+    fn exec_hotkey_input_forward(
+        &self,
+        action: &crate::user_config::GlobalHotkeyAction,
+        cursor_display_id: u32,
+        has_accessibility: bool,
+    ) -> HotkeyActionOutcome {
+        use crate::user_config::GlobalHotkeyAction;
+        if !self.is_input_allowed() {
+            return HotkeyActionOutcome::blocked("已关闭远程控屏");
+        }
+        if !has_accessibility {
+            return HotkeyActionOutcome::blocked("缺少系统辅助功能权限");
+        }
+        match action {
+            GlobalHotkeyAction::Hotkey {
+                keys,
+                move_cursor_to_ipad,
+            } => self.hotkey_send_keys(keys, *move_cursor_to_ipad, cursor_display_id),
+            GlobalHotkeyAction::RightClick => {
+                let Some((hdl, size)) = self
+                    .pick_target_ipad_for_hotkey(cursor_display_id)
+                    .and_then(|t| t.handle.map(|h| (h, t.size)))
+                else {
+                    return HotkeyActionOutcome::blocked("当前无活跃 iPad 画面");
+                };
+                let (cx, cy) = ((size.0 as f64) * 0.5, (size.1 as f64) * 0.5);
+                let Ok(g) = hdl.lock() else {
+                    return HotkeyActionOutcome::none();
+                };
+                match g.inject_input_with_sidecar_touch(
+                    &crate::protocol::messages::InputEvent::MouseDown {
+                        x: cx,
+                        y: cy,
+                        right_click: true,
+                        tap_count: 1,
+                    },
+                    self.is_sidecar_touch(),
+                ) {
+                    Ok(()) => HotkeyActionOutcome::done("已触发模拟鼠标右键"),
+                    Err(e) => HotkeyActionOutcome::blocked(format!("模拟右键失败: {e:#}")),
+                }
+            }
+            GlobalHotkeyAction::Scroll { delta } => {
+                let Some(hdl) = self
+                    .pick_target_ipad_for_hotkey(cursor_display_id)
+                    .and_then(|t| t.handle)
+                else {
+                    return HotkeyActionOutcome::blocked("当前无活跃 iPad 画面");
+                };
+                let Ok(g) = hdl.lock() else {
+                    return HotkeyActionOutcome::none();
+                };
+                match g.inject_input_with_sidecar_touch(
+                    &crate::protocol::messages::InputEvent::Scroll {
+                        dx: 0.0,
+                        dy: *delta as f64,
+                    },
+                    self.is_sidecar_touch(),
+                ) {
+                    Ok(()) => HotkeyActionOutcome::done(format!("已触发滚动 ({delta})")),
+                    Err(e) => HotkeyActionOutcome::blocked(format!("滚动失败: {e:#}")),
+                }
+            }
+            _ => HotkeyActionOutcome::none(),
+        }
+    }
+
     pub fn execute_global_hotkey_entry(
         &self,
         entry: &crate::user_config::GlobalHotkeyEntry,
         cursor_display_id: u32,
     ) -> crate::session::annotation::LastHotkeySnapshot {
-        use crate::user_config::{parse_hotkey_spec, GlobalHotkeyAction};
+        use crate::user_config::GlobalHotkeyAction;
 
-        let mut detail: Option<String> = None;
-        let mut blocked_reason: Option<String> = None;
         let caps = self.backend.capabilities();
         let has_accessibility =
             !caps.accessibility_permission_required || caps.accessibility_granted;
@@ -1272,391 +1731,43 @@ impl SessionRegistry {
             }),
         );
 
-        match &entry.action {
-            GlobalHotkeyAction::ToggleHostDraw => {
-                if self.is_host_annotation_drawing() {
-                    let _ = self.admin_set_host_draw("main", false, None, None, None);
-                    detail = Some("已暂停本机屏幕涂鸦".to_string());
-                } else if !self.is_annotations_allowed() {
-                    blocked_reason = Some("全局涂鸦当前已暂停".to_string());
-                } else {
-                    let (sid, _did) = resolve_screen_id_for_display_id_from_parts(
-                        cursor_display_id,
-                        &self.backend,
-                        &self.sessions,
-                        &self.standalone_virtual_displays,
-                        &self.standalone_web_capture,
-                        &self.custom_web_captures,
-                    );
-                    match self.admin_set_host_draw(
-                        &sid,
-                        true,
-                        Some(crate::session::annotation::HOST_ANNOTATION_COLOR),
-                        Some(4.5),
-                        Some(false),
-                    ) {
-                        Ok(_) => detail = Some(format!("已开启本机涂鸦 ({sid})")),
-                        Err(e) => blocked_reason = Some(format!("{e:#}")),
-                    }
-                }
+        let outcome = match &entry.action {
+            GlobalHotkeyAction::ToggleHostDraw
+            | GlobalHotkeyAction::ToggleAnnotationsEnabled
+            | GlobalHotkeyAction::ClearAllAnnotations
+            | GlobalHotkeyAction::ToggleAnnotation
+            | GlobalHotkeyAction::ClearAnnotations => {
+                self.exec_hotkey_annotation(&entry.action, cursor_display_id)
             }
-            GlobalHotkeyAction::ToggleAnnotationsEnabled => {
-                let next = !self.is_annotations_allowed();
-                self.set_allow_annotations(next);
-                detail = Some(if next {
-                    "已启用全局涂鸦功能".to_string()
-                } else {
-                    "已暂停全局涂鸦功能".to_string()
-                });
+            GlobalHotkeyAction::TogglePause
+            | GlobalHotkeyAction::Disconnect
+            | GlobalHotkeyAction::ToggleInput
+            | GlobalHotkeyAction::ToggleLowPower
+            | GlobalHotkeyAction::CyclePreset
+            | GlobalHotkeyAction::ApplyPreset { .. }
+            | GlobalHotkeyAction::RequestKeyframe => {
+                self.exec_hotkey_session_or_preset(&entry.action, cursor_display_id)
             }
-            GlobalHotkeyAction::ClearAllAnnotations => {
-                self.admin_clear_annotations(None);
-                detail = Some("已清理全部屏幕涂鸦".to_string());
+            GlobalHotkeyAction::Screenshot
+            | GlobalHotkeyAction::ToggleAutoScreenshot { .. }
+            | GlobalHotkeyAction::LockHost
+            | GlobalHotkeyAction::CloseWebSharing => {
+                self.exec_hotkey_host_or_web(&entry.action, cursor_display_id)
             }
-            GlobalHotkeyAction::TogglePause => {
-                if let Some(target) = self.pick_target_ipad_for_hotkey(cursor_display_id) {
-                    let key = target.key;
-                    let sid = target.session_id;
-                    let toggled = {
-                        let map = self.sessions.lock().unwrap();
-                        if let Some(sess) = map.get(&key).filter(|s| s.id == sid) {
-                            let next = !sess.stream_paused.load(Ordering::Acquire);
-                            sess.stream_paused.store(next, Ordering::Release);
-                            if !next {
-                                sess.flow.reset_in_flight();
-                            }
-                            Some(next)
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(paused) = toggled {
-                        self.sync_capture_pause_states();
-                        detail = Some(if paused {
-                            format!("已暂停 iPad 投屏 ({key})")
-                        } else {
-                            format!("已恢复 iPad 投屏 ({key})")
-                        });
-                    }
-                } else {
-                    blocked_reason = Some("当前无在线 iPad 会话".to_string());
-                }
+            GlobalHotkeyAction::Hotkey { .. }
+            | GlobalHotkeyAction::RightClick
+            | GlobalHotkeyAction::Scroll { .. } => {
+                self.exec_hotkey_input_forward(&entry.action, cursor_display_id, has_accessibility)
             }
-            GlobalHotkeyAction::Disconnect => {
-                if let Some(target) = self.pick_target_ipad_for_hotkey(cursor_display_id) {
-                    let key = target.key;
-                    let sid = target.session_id;
-                    self.close_session_if_id(&key, sid);
-                    detail = Some(format!("已断开 iPad 投屏 ({key})"));
-                } else {
-                    blocked_reason = Some("当前无在线 iPad 会话".to_string());
-                }
-            }
-            GlobalHotkeyAction::ToggleInput => {
-                let next = !self.is_input_allowed();
-                self.set_input_allowed(next);
-                detail = Some(if next {
-                    "已开启远程控屏".to_string()
-                } else {
-                    "已切换为仅观看模式".to_string()
-                });
-            }
-            GlobalHotkeyAction::ToggleLowPower => {
-                let next = !self.is_low_power();
-                self.set_low_power(next);
-                detail = Some(if next {
-                    "已开启极简省电模式".to_string()
-                } else {
-                    "已关闭省电模式".to_string()
-                });
-            }
-            GlobalHotkeyAction::CyclePreset => {
-                let (active, custom_presets) = self.list_presets();
-                let mut merged: Vec<String> = crate::user_config::ConfigPreset::builtin_presets()
-                    .into_iter()
-                    .map(|p| p.name)
-                    .collect();
-                for p in custom_presets {
-                    if !merged.iter().any(|n| n == &p.name) {
-                        merged.push(p.name);
-                    }
-                }
-                if let Some(next_name) = if merged.is_empty() {
-                    None
-                } else {
-                    let next_idx = active
-                        .as_deref()
-                        .and_then(|cur| merged.iter().position(|n| n == cur))
-                        .map(|i| (i + 1) % merged.len())
-                        .unwrap_or(0);
-                    Some(merged[next_idx].clone())
-                } {
-                    match self.apply_preset(&next_name) {
-                        Ok(_) => detail = Some(format!("已切换预设：{next_name}")),
-                        Err(e) => blocked_reason = Some(format!("切换预设失败: {e}")),
-                    }
-                }
-            }
-            GlobalHotkeyAction::ApplyPreset { preset } => match self.apply_preset(preset) {
-                Ok(_) => detail = Some(format!("已应用预设：{preset}")),
-                Err(e) => blocked_reason = Some(format!("应用预设失败: {e}")),
-            },
-            GlobalHotkeyAction::RequestKeyframe => {
-                let mut count = 0usize;
-                if let Some(hdl) = self
-                    .pick_target_ipad_for_hotkey(cursor_display_id)
-                    .and_then(|t| t.handle)
-                {
-                    if let Ok(g) = hdl.lock() {
-                        g.request_keyframe();
-                        count += 1;
-                    }
-                }
-                self.request_keyframe_for_target(None);
-                detail = Some(if count > 0 {
-                    "已刷新 iPad 与网页关键帧".to_string()
-                } else {
-                    "已刷新活跃画面关键帧".to_string()
-                });
-            }
-            GlobalHotkeyAction::Screenshot => {
-                let (sid, _) = resolve_screen_id_for_display_id_from_parts(
-                    cursor_display_id,
-                    &self.backend,
-                    &self.sessions,
-                    &self.standalone_virtual_displays,
-                    &self.standalone_web_capture,
-                    &self.custom_web_captures,
-                );
-                let target_hdl = resolve_screen_target_from_parts(
-                    &sid,
-                    &self.backend,
-                    &self.sessions,
-                    &self.standalone_virtual_displays,
-                    &self.standalone_web_capture,
-                    &self.custom_web_captures,
-                )
-                .and_then(|r| r.handle)
-                .or_else(|| {
-                    self.pick_target_ipad_for_hotkey(cursor_display_id)
-                        .and_then(|t| t.handle)
-                });
-                if let Some(hdl) = target_hdl {
-                    let dir_raw = self.screenshot_dir();
-                    let base_dir = crate::user_config::resolve_screenshot_base_dir(&dir_raw);
-                    let parts = crate::session::gestures::local_date_time_now();
-                    let dated_dir = crate::session::gestures::dated_screenshot_dir(&base_dir, parts);
-                    let stem = format!(
-                        "idis-{}",
-                        crate::session::gestures::format_screenshot_timestamp(parts)
-                    );
-                    let dest_path = crate::session::gestures::next_unique_png_path(&dated_dir, &stem);
-                    match crate::session::gestures::ensure_dated_screenshot_dir(&dated_dir) {
-                        Ok(()) => match hdl.lock() {
-                            Ok(g) => match g.save_screenshot_png(&dest_path) {
-                                Ok(()) => {
-                                    detail = Some(dest_path.to_string_lossy().into_owned());
-                                }
-                                Err(e) => blocked_reason = Some(format!("截屏保存失败: {e}")),
-                            },
-                            Err(_) => blocked_reason = Some("采集句柄不可用".to_string()),
-                        },
-                        Err(e) => blocked_reason = Some(format!("创建截屏目录失败: {e}")),
-                    }
-                } else {
-                    blocked_reason = Some("当前无活跃画面采集（请先连接 iPad 或开启网页预览）".to_string());
-                }
-            }
-            GlobalHotkeyAction::ToggleAutoScreenshot { use_ipad_screen } => {
-                let ipad_opt = self
-                    .pick_target_ipad_for_hotkey(cursor_display_id)
-                    .map(|t| self.ipad_effective_annotation_screen(&t.key));
-                let prefer_ipad = *use_ipad_screen && ipad_opt.is_some();
-                let screen_hint = ipad_opt.unwrap_or_else(|| "main".to_string());
-                match self.toggle_auto_screenshot(&screen_hint, prefer_ipad) {
-                    Ok((running, label)) => {
-                        detail = Some(if running {
-                            format!("已开启持续截屏 ({label})")
-                        } else {
-                            "已停止持续截屏".to_string()
-                        });
-                    }
-                    Err(e) => blocked_reason = Some(format!("{e:#}")),
-                }
-            }
-            GlobalHotkeyAction::LockHost => {
-                if let Err(e) = self.backend.lock_host_screen() {
-                    blocked_reason = Some(format!("锁屏失败: {e:#}"));
-                } else {
-                    self.stop_auto_screenshot_if_stop_on_lock();
-                    self.admin_clear_annotations(None);
-                    detail = Some("已锁定电脑屏幕".to_string());
-                }
-            }
-            GlobalHotkeyAction::CloseWebSharing => {
-                let prev_viewers = self.active_web_viewers();
-                let was_open = self.trigger_close_web_sharing();
-                self.kick_external_web_viewers();
-                detail = Some(if prev_viewers > 0 {
-                    format!("已暂停网页分享并断开 {prev_viewers} 个观众")
-                } else if was_open {
-                    "已暂停网页分享入口".to_string()
-                } else {
-                    "网页分享当前未开启".to_string()
-                });
-            }
-            GlobalHotkeyAction::ToggleAnnotation => {
-                if let Some(target) = self.pick_target_ipad_for_hotkey(cursor_display_id) {
-                    let key = target.key;
-                    match self.toggle_ipad_annotation_draw(&key) {
-                        Ok(active) => {
-                            detail = Some(if active {
-                                format!("已开启 iPad 涂鸦模式 ({key})")
-                            } else {
-                                format!("已退出 iPad 涂鸦模式 ({key})")
-                            });
-                        }
-                        Err(e) => blocked_reason = Some(format!("{e:#}")),
-                    }
-                } else if self.is_host_annotation_drawing() {
-                    let _ = self.admin_set_host_draw("main", false, None, None, None);
-                    detail = Some("已暂停本机屏幕涂鸦".to_string());
-                } else {
-                    let (sid, _) = resolve_screen_id_for_display_id_from_parts(
-                        cursor_display_id,
-                        &self.backend,
-                        &self.sessions,
-                        &self.standalone_virtual_displays,
-                        &self.standalone_web_capture,
-                        &self.custom_web_captures,
-                    );
-                    match self.admin_set_host_draw(
-                        &sid,
-                        true,
-                        Some(crate::session::annotation::HOST_ANNOTATION_COLOR),
-                        Some(4.5),
-                        Some(false),
-                    ) {
-                        Ok(_) => detail = Some(format!("当前无在线 iPad，已开启本机涂鸦 ({sid})")),
-                        Err(e) => blocked_reason = Some(format!("{e:#}")),
-                    }
-                }
-            }
-            GlobalHotkeyAction::ClearAnnotations => {
-                let (sid, _) = resolve_screen_id_for_display_id_from_parts(
-                    cursor_display_id,
-                    &self.backend,
-                    &self.sessions,
-                    &self.standalone_virtual_displays,
-                    &self.standalone_web_capture,
-                    &self.custom_web_captures,
-                );
-                self.admin_clear_annotations(Some(&sid));
-                detail = Some(format!("已清空屏幕 {sid} 的涂鸦"));
-            }
-            GlobalHotkeyAction::Hotkey {
-                keys,
-                move_cursor_to_ipad,
-            } => {
-                if !self.is_input_allowed() {
-                    blocked_reason = Some("已关闭远程控屏".to_string());
-                } else if !has_accessibility {
-                    blocked_reason = Some("缺少系统辅助功能权限".to_string());
-                } else if let Some(hdl) = self
-                    .pick_target_ipad_for_hotkey(cursor_display_id)
-                    .and_then(|t| t.handle)
-                {
-                    match parse_hotkey_spec(keys) {
-                        Ok(parsed) => {
-                            let move_cursor = move_cursor_to_ipad
-                                .unwrap_or_else(|| self.gestures_config().move_cursor_on_hotkey);
-                            if let Ok(g) = hdl.lock() {
-                                let need_restore = if move_cursor {
-                                    g.move_cursor_to_display_with_sidecar_touch(
-                                        self.is_sidecar_touch(),
-                                    )
-                                    .unwrap_or(false)
-                                } else {
-                                    false
-                                };
-                                match g.inject_input(&parsed.to_input_event()) {
-                                    Ok(()) => detail = Some(format!("已发送快捷键 {keys}")),
-                                    Err(e) => blocked_reason = Some(format!("发送快捷键失败: {e:#}")),
-                                }
-                                if need_restore {
-                                    self.backend.restore_sidecar_cursor();
-                                }
-                            }
-                        }
-                        Err(e) => blocked_reason = Some(format!("{e:#}")),
-                    }
-                } else {
-                    blocked_reason = Some("当前无活跃 iPad 画面可接收按键转发".to_string());
-                }
-            }
-            GlobalHotkeyAction::RightClick => {
-                if !self.is_input_allowed() {
-                    blocked_reason = Some("已关闭远程控屏".to_string());
-                } else if !has_accessibility {
-                    blocked_reason = Some("缺少系统辅助功能权限".to_string());
-                } else if let Some(target) = self.pick_target_ipad_for_hotkey(cursor_display_id) {
-                    if let Some(hdl) = target.handle {
-                        let (cx, cy) = ((target.size.0 as f64) * 0.5, (target.size.1 as f64) * 0.5);
-                        if let Ok(g) = hdl.lock() {
-                            match g.inject_input_with_sidecar_touch(
-                                &crate::protocol::messages::InputEvent::MouseDown {
-                                    x: cx,
-                                    y: cy,
-                                    right_click: true,
-                                    tap_count: 1,
-                                },
-                                self.is_sidecar_touch(),
-                            ) {
-                                Ok(()) => detail = Some("已触发模拟鼠标右键".to_string()),
-                                Err(e) => blocked_reason = Some(format!("模拟右键失败: {e:#}")),
-                            }
-                        }
-                    } else {
-                        blocked_reason = Some("当前无活跃 iPad 画面".to_string());
-                    }
-                } else {
-                    blocked_reason = Some("当前无活跃 iPad 画面".to_string());
-                }
-            }
-            GlobalHotkeyAction::Scroll { delta } => {
-                if !self.is_input_allowed() {
-                    blocked_reason = Some("已关闭远程控屏".to_string());
-                } else if !has_accessibility {
-                    blocked_reason = Some("缺少系统辅助功能权限".to_string());
-                } else if let Some(hdl) = self
-                    .pick_target_ipad_for_hotkey(cursor_display_id)
-                    .and_then(|t| t.handle)
-                {
-                    if let Ok(g) = hdl.lock() {
-                        match g.inject_input_with_sidecar_touch(
-                            &crate::protocol::messages::InputEvent::Scroll {
-                                dx: 0.0,
-                                dy: *delta as f64,
-                            },
-                            self.is_sidecar_touch(),
-                        ) {
-                            Ok(()) => detail = Some(format!("已触发滚动 ({delta})")),
-                            Err(e) => blocked_reason = Some(format!("滚动失败: {e:#}")),
-                        }
-                    }
-                } else {
-                    blocked_reason = Some("当前无活跃 iPad 画面".to_string());
-                }
-            }
-        }
+        };
 
         let snap = crate::session::annotation::LastHotkeySnapshot {
             id: entry.id.clone(),
             keys: entry.keys.clone(),
             action: entry.action.describe(),
-            detail,
-            ok: blocked_reason.is_none(),
-            blocked_reason,
+            detail: outcome.detail,
+            ok: outcome.blocked_reason.is_none(),
+            blocked_reason: outcome.blocked_reason,
             triggered_at_unix_ms: crate::session::annotation::now_unix_ms(),
         };
         if let Ok(mut g) = self.last_hotkey.lock() {

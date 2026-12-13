@@ -537,6 +537,177 @@ impl WebStreamSubscription {
     }
 }
 
+struct FollowIpadOwnerCtx<'a> {
+    sess_map: &'a HashMap<String, ClientSession>,
+    dedicated_web: bool,
+    web_wants_frames: bool,
+    web_screen_mode: &'a Arc<AtomicU8>,
+    web_follow_ipad_session_id: &'a Arc<AtomicU64>,
+    web_source_epoch: &'a Arc<AtomicU64>,
+    last_ipad_web_frame: &'a super::CachedWebFrameSlot,
+}
+
+struct IpadPauseContext {
+    dedicated_web: bool,
+    first_active_sid: u64,
+    web_wants_frames: bool,
+    web_allowed: bool,
+    ipad_lock_paused: bool,
+}
+
+fn has_active_capture(sess_map: &HashMap<String, ClientSession>, session_id: u64) -> bool {
+    session_id != 0
+        && sess_map
+            .values()
+            .any(|s| s.id == session_id && s.capture.is_some())
+}
+
+fn collect_web_capture_pause_updates(
+    standalone: &Option<ActiveCapture>,
+    custom: &HashMap<String, ActiveCapture>,
+    subs: &[WebSubscriberEntry],
+    web_allowed: bool,
+    web_wants_frames: bool,
+    updates: &mut Vec<(SharedCaptureHandle, bool)>,
+) {
+    if let Some(ref cap) = *standalone {
+        updates.push((cap.handle.clone(), !web_wants_frames));
+    }
+    for (screen_id, cap) in custom.iter() {
+        let has_visible = web_allowed
+            && subs.iter().any(|s| {
+                s.target_screen.as_deref() == Some(screen_id.as_str())
+                    && s.visible.load(Ordering::Acquire)
+            });
+        updates.push((cap.handle.clone(), !has_visible));
+    }
+}
+
+fn commit_follow_ipad_owner(
+    ctx: &FollowIpadOwnerCtx<'_>,
+    follow_owner: u64,
+    candidate: u64,
+) -> u64 {
+    match ctx.web_follow_ipad_session_id.compare_exchange(
+        follow_owner,
+        candidate,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => {
+            // Re-verify mode AFTER CAS (Iter-9 P2-B1) and bump `web_source_epoch` +
+            // clear `last_ipad_web_frame` on ownership handover so dead iPad #1's
+            // cached IDR can NEVER be served under iPad #2's stream (Iter-9 P1-B1).
+            if WebScreenMode::from_u8(ctx.web_screen_mode.load(Ordering::Acquire))
+                != WebScreenMode::FollowIpad
+            {
+                let _ = ctx.web_follow_ipad_session_id.compare_exchange(
+                    candidate,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+                0
+            } else {
+                ctx.web_source_epoch.fetch_add(1, Ordering::AcqRel);
+                if let Ok(mut lf) = ctx.last_ipad_web_frame.lock() {
+                    *lf = None;
+                }
+                candidate
+            }
+        }
+        Err(actual) if has_active_capture(ctx.sess_map, actual) => actual,
+        Err(_) => candidate,
+    }
+}
+
+fn resolve_follow_ipad_owner(ctx: &FollowIpadOwnerCtx<'_>) -> u64 {
+    let follow_owner = ctx.web_follow_ipad_session_id.load(Ordering::Acquire);
+    if has_active_capture(ctx.sess_map, follow_owner) {
+        return follow_owner;
+    }
+    let candidate = ctx
+        .sess_map
+        .values()
+        .filter(|s| s.capture.is_some())
+        .map(|s| s.id)
+        .min()
+        .unwrap_or(0);
+    if !ctx.dedicated_web && ctx.web_wants_frames && candidate != 0 {
+        // Deterministically commit the chosen FollowIpad owner so `flow_control` and
+        // `data_channel` never disagree on which iPad stays unpaused for Web viewers.
+        commit_follow_ipad_owner(ctx, follow_owner, candidate)
+    } else {
+        if follow_owner != 0 {
+            let _ = ctx.web_follow_ipad_session_id.compare_exchange(
+                follow_owner,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+        candidate
+    }
+}
+
+fn ipad_screen_id_for_session(sess: &ClientSession) -> String {
+    format!(
+        "ipad:{}",
+        sess.fingerprint
+            .as_deref()
+            .map(|fp| fp.to_ascii_lowercase())
+            .unwrap_or_else(|| {
+                sess.handshake
+                    .as_ref()
+                    .map(|h| h.name.trim().to_string())
+                    .unwrap_or_default()
+            })
+    )
+}
+
+fn collect_ipad_capture_pause_updates(
+    sess_map: &HashMap<String, ClientSession>,
+    subs: &[WebSubscriberEntry],
+    ctx: &IpadPauseContext,
+    updates: &mut Vec<(SharedCaptureHandle, bool)>,
+) {
+    for sess in sess_map.values() {
+        let Some(ref cap) = sess.capture else {
+            continue;
+        };
+        let ipad_paused = sess.stream_paused.load(Ordering::Acquire) || ctx.ipad_lock_paused;
+        let my_screen_id = ipad_screen_id_for_session(sess);
+        let has_pinned_web = ctx.web_allowed
+            && subs.iter().any(|s| {
+                s.target_screen.as_deref() == Some(my_screen_id.as_str())
+                    && s.visible.load(Ordering::Acquire)
+            });
+        // Only the single FollowIpad owner iPad (or an iPad explicitly pinned by a viewer)
+        // needs to stay unpaused for visible Web viewers; non-owner paused iPads can cleanly
+        // pause & release their IOPMAssertion (PWR-1).
+        let is_web_owner = !ctx.dedicated_web && sess.id == ctx.first_active_sid;
+        let should_pause = if (is_web_owner && ctx.web_wants_frames) || has_pinned_web {
+            false
+        } else {
+            ipad_paused
+        };
+        updates.push((cap.handle.clone(), should_pause));
+    }
+}
+
+fn apply_capture_pause_updates(updates: Vec<(SharedCaptureHandle, bool)>) {
+    for (hdl, paused) in updates {
+        if let Ok(mut g) = hdl.lock() {
+            if let Err(e) = g.set_paused(paused) {
+                warn!("Capture set_paused({paused}) failed: {e:#}");
+            }
+            if !paused {
+                g.request_keyframe();
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sync_capture_pause_states_inner(
     standalone_capture: &Arc<Mutex<Option<ActiveCapture>>>,
@@ -565,131 +736,36 @@ pub(super) fn sync_capture_pause_states_inner(
             .filter(|s| s.target_screen.is_none() && s.visible.load(Ordering::Acquire))
             .count();
         let web_wants_frames = visible_default_viewers > 0 && web_allowed;
-        if let Some(ref cap) = *standalone {
-            updates.push((cap.handle.clone(), !web_wants_frames));
-        }
-        for (screen_id, cap) in custom.iter() {
-            let has_visible = web_allowed
-                && subs.iter().any(|s| {
-                    s.target_screen.as_deref() == Some(screen_id.as_str())
-                        && s.visible.load(Ordering::Acquire)
-                });
-            updates.push((cap.handle.clone(), !has_visible));
-        }
-        let dedicated_web =
-            WebScreenMode::from_u8(web_screen_mode.load(Ordering::Acquire)) != WebScreenMode::FollowIpad;
-        let follow_owner = web_follow_ipad_session_id.load(Ordering::Acquire);
-        let owner_alive = follow_owner != 0
-            && sess_map
-                .values()
-                .any(|s| s.id == follow_owner && s.capture.is_some());
-        let first_active_sid = if owner_alive {
-            follow_owner
-        } else {
-            let candidate = sess_map
-                .values()
-                .filter(|s| s.capture.is_some())
-                .map(|s| s.id)
-                .min()
-                .unwrap_or(0);
-            if !dedicated_web && web_wants_frames && candidate != 0 {
-                // Deterministically commit the chosen FollowIpad owner so `flow_control` and
-                // `data_channel` never disagree on which iPad stays unpaused for Web viewers.
-                match web_follow_ipad_session_id.compare_exchange(
-                    follow_owner,
-                    candidate,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => {
-                        // Re-verify mode AFTER CAS (Iter-9 P2-B1) and bump `web_source_epoch` +
-                        // clear `last_ipad_web_frame` on ownership handover so dead iPad #1's
-                        // cached IDR can NEVER be served under iPad #2's stream (Iter-9 P1-B1).
-                        if WebScreenMode::from_u8(web_screen_mode.load(Ordering::Acquire))
-                            != WebScreenMode::FollowIpad
-                        {
-                            let _ = web_follow_ipad_session_id.compare_exchange(
-                                candidate,
-                                0,
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                            );
-                            0
-                        } else {
-                            web_source_epoch.fetch_add(1, Ordering::AcqRel);
-                            if let Ok(mut lf) = last_ipad_web_frame.lock() {
-                                *lf = None;
-                            }
-                            candidate
-                        }
-                    }
-                    Err(actual)
-                        if actual != 0
-                            && sess_map
-                                .values()
-                                .any(|s| s.id == actual && s.capture.is_some()) =>
-                    {
-                        actual
-                    }
-                    Err(_) => candidate,
-                }
-            } else {
-                if follow_owner != 0 {
-                    let _ = web_follow_ipad_session_id.compare_exchange(
-                        follow_owner,
-                        0,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
-                }
-                candidate
-            }
+        collect_web_capture_pause_updates(
+            &standalone,
+            &custom,
+            &subs,
+            web_allowed,
+            web_wants_frames,
+            &mut updates,
+        );
+        let dedicated_web = WebScreenMode::from_u8(web_screen_mode.load(Ordering::Acquire))
+            != WebScreenMode::FollowIpad;
+        let owner_ctx = FollowIpadOwnerCtx {
+            sess_map: &sess_map,
+            dedicated_web,
+            web_wants_frames,
+            web_screen_mode,
+            web_follow_ipad_session_id,
+            web_source_epoch,
+            last_ipad_web_frame,
         };
-        let ipad_lock_paused = host_lock_paused_ipad.load(Ordering::Acquire);
-        for sess in sess_map.values() {
-            if let Some(ref cap) = sess.capture {
-                let ipad_paused =
-                    sess.stream_paused.load(Ordering::Acquire) || ipad_lock_paused;
-                let my_screen_id = format!(
-                    "ipad:{}",
-                    sess.fingerprint
-                        .as_deref()
-                        .map(|fp| fp.to_ascii_lowercase())
-                        .unwrap_or_else(|| {
-                            sess.handshake
-                                .as_ref()
-                                .map(|h| h.name.trim().to_string())
-                                .unwrap_or_default()
-                        })
-                );
-                let has_pinned_web = web_allowed
-                    && subs.iter().any(|s| {
-                        s.target_screen.as_deref() == Some(my_screen_id.as_str())
-                            && s.visible.load(Ordering::Acquire)
-                    });
-                // Only the single FollowIpad owner iPad (or an iPad explicitly pinned by a viewer)
-                // needs to stay unpaused for visible Web viewers; non-owner paused iPads can cleanly
-                // pause & release their IOPMAssertion (PWR-1).
-                let is_web_owner = !dedicated_web && sess.id == first_active_sid;
-                let should_pause = if (is_web_owner && web_wants_frames) || has_pinned_web {
-                    false
-                } else {
-                    ipad_paused
-                };
-                updates.push((cap.handle.clone(), should_pause));
-            }
-        }
+        let first_active_sid = resolve_follow_ipad_owner(&owner_ctx);
+        let ipad_ctx = IpadPauseContext {
+            dedicated_web,
+            first_active_sid,
+            web_wants_frames,
+            web_allowed,
+            ipad_lock_paused: host_lock_paused_ipad.load(Ordering::Acquire),
+        };
+        collect_ipad_capture_pause_updates(&sess_map, &subs, &ipad_ctx, &mut updates);
     }
-    for (hdl, paused) in updates {
-        if let Ok(mut g) = hdl.lock() {
-            if let Err(e) = g.set_paused(paused) {
-                warn!("Capture set_paused({paused}) failed: {e:#}");
-            }
-            if !paused {
-                g.request_keyframe();
-            }
-        }
-    }
+    apply_capture_pause_updates(updates);
 }
 
 impl WebStreamSubscription {

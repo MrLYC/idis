@@ -1328,7 +1328,16 @@ pub enum LogEvent<'a> {
 
 impl LogEvent<'_> {
     pub fn code(&self) -> LogCode {
-        match self {
+        self.code_sys_auth()
+            .or_else(|| self.code_capture())
+            .or_else(|| self.code_usb())
+            .or_else(|| self.code_wifi())
+            .or_else(|| self.code_web_p2p_input_audit())
+            .expect("all LogEvent variants must map to a LogCode")
+    }
+
+    fn code_sys_auth(&self) -> Option<LogCode> {
+        Some(match self {
             Self::ScreenRecordingDenied => LogCode::ScreenRecordingDenied,
             Self::AccessibilityNotGranted { .. } => LogCode::AccessibilityNotGranted,
             Self::ConfigReadOnlyFallback { .. } => LogCode::ConfigReadOnlyFallback,
@@ -1343,6 +1352,12 @@ impl LogEvent<'_> {
             Self::HandshakeRejectedHostLocked { .. } => LogCode::HandshakeRejectedHostLocked,
             Self::HostScreenLocked { .. } => LogCode::HostScreenLocked,
             Self::AuthRateLimited { .. } => LogCode::AuthRateLimited,
+            _ => return None,
+        })
+    }
+
+    fn code_capture(&self) -> Option<LogCode> {
+        Some(match self {
             Self::LiveVideoReconfigureFailed { .. } => LogCode::LiveVideoReconfigureFailed,
             Self::CustomWebCaptureResumeFailed { .. } => LogCode::CustomWebCaptureResumeFailed,
             Self::WindowOffscreenOrMinimized { .. } => LogCode::WindowOffscreenOrMinimized,
@@ -1353,12 +1368,24 @@ impl LogEvent<'_> {
             Self::WinDdagrabFallbackGdigrab { .. } => LogCode::WinDdagrabFallbackGdigrab,
             Self::LinuxX11Unavailable => LogCode::LinuxX11Unavailable,
             Self::AutoScreenshotCaptureFailed { .. } => LogCode::AutoScreenshotCaptureFailed,
+            _ => return None,
+        })
+    }
+
+    fn code_usb(&self) -> Option<LogCode> {
+        Some(match self {
             Self::UsbPreAuthDeadlineExceeded { .. } => LogCode::UsbPreAuthDeadlineExceeded,
             Self::UsbTelemetryPacketError { .. } => LogCode::UsbTelemetryPacketError,
             Self::UsbMaxConnectionsReached { .. } => LogCode::UsbMaxConnectionsReached,
             Self::UsbVideoSendFailed { .. } => LogCode::UsbVideoSendFailed,
             Self::UsbUsbmuxdUnavailable { .. } => LogCode::UsbUsbmuxdUnavailable,
             Self::UsbPeerTalkReadError { .. } => LogCode::UsbPeerTalkReadError,
+            _ => return None,
+        })
+    }
+
+    fn code_wifi(&self) -> Option<LogCode> {
+        Some(match self {
             Self::WifiServerStartFailed { .. } => LogCode::WifiServerStartFailed,
             Self::WifiDataPortTimeout { .. } => LogCode::WifiDataPortTimeout,
             Self::ClientActivityTimeout { .. } => LogCode::ClientActivityTimeout,
@@ -1366,6 +1393,12 @@ impl LogEvent<'_> {
             Self::BonjourAdvertisementUnavailable { .. } => LogCode::BonjourAdvertisementUnavailable,
             Self::AbrQualityUpdateFailed { .. } => LogCode::AbrQualityUpdateFailed,
             Self::WifiVideoSendFailed { .. } => LogCode::WifiVideoSendFailed,
+            _ => return None,
+        })
+    }
+
+    fn code_web_p2p_input_audit(&self) -> Option<LogCode> {
+        Some(match self {
             Self::WebViewerListenerBindFailed { .. } => LogCode::WebViewerListenerBindFailed,
             Self::WebWsPongTimeout { .. } => LogCode::WebWsPongTimeout,
             Self::StandaloneCaptureTerminated { .. } => LogCode::StandaloneCaptureTerminated,
@@ -1377,7 +1410,8 @@ impl LogEvent<'_> {
             Self::RemoteInputDroppedNoPermission { .. } => LogCode::RemoteInputDroppedNoPermission,
             Self::RemoteInputDecodeFailed { .. } => LogCode::RemoteInputDecodeFailed,
             Self::HandshakeReceived { .. } => LogCode::HandshakeReceived,
-        }
+            _ => return None,
+        })
     }
 
     pub fn level(&self) -> LogLevel {
@@ -1403,7 +1437,18 @@ impl LogEvent<'_> {
     /// Render the message template for the given [`RenderMode`] with canonical `[IDIS-XXXX]` prefix.
     pub fn render(&self, mode: RenderMode) -> String {
         let code = self.code().as_str();
-        let body = match self {
+        let body = self
+            .render_sys_auth(mode)
+            .or_else(|| self.render_capture(mode))
+            .or_else(|| self.render_usb(mode))
+            .or_else(|| self.render_wifi(mode))
+            .or_else(|| self.render_web_p2p_input_audit(mode))
+            .expect("all LogEvent variants must render a message body");
+        format!("[{code}] {body}")
+    }
+
+    fn render_sys_auth(&self, mode: RenderMode) -> Option<String> {
+        Some(match self {
             Self::ScreenRecordingDenied => {
                 "macOS Screen Recording permission is NOT granted — open System Settings -> Privacy & Security -> Screen Recording, enable your Terminal app or `idis` (after upgrading, toggle off & on), then restart `idis`.".to_string()
             }
@@ -1485,6 +1530,12 @@ impl LogEvent<'_> {
                 scope.render_arg(mode),
                 entry.render_arg(mode)
             ),
+            _ => return None,
+        })
+    }
+
+    fn render_capture(&self, mode: RenderMode) -> Option<String> {
+        Some(match self {
             Self::LiveVideoReconfigureFailed { session, err } => format!(
                 "[{}] Live video reconfigure failed: {}",
                 session.render_arg(mode),
@@ -1528,6 +1579,12 @@ impl LogEvent<'_> {
                 screen_id.render_arg(mode),
                 err.render_arg(mode)
             ),
+            _ => return None,
+        })
+    }
+
+    fn render_usb(&self, mode: RenderMode) -> Option<String> {
+        Some(match self {
             Self::UsbPreAuthDeadlineExceeded { session } => format!(
                 "[{}] USB PeerTalk pre-auth deadline exceeded; closing",
                 session.render_arg(mode)
@@ -1561,6 +1618,12 @@ impl LogEvent<'_> {
                 session.render_arg(mode),
                 err.render_arg(mode)
             ),
+            _ => return None,
+        })
+    }
+
+    fn render_wifi(&self, mode: RenderMode) -> Option<String> {
+        Some(match self {
             Self::WifiServerStartFailed { err } => format!(
                 "Failed to start Wi-Fi server: {}",
                 err.render_arg(mode)
@@ -1615,6 +1678,12 @@ impl LogEvent<'_> {
                 sent_frames.render_arg(mode),
                 err.render_arg(mode)
             ),
+            _ => return None,
+        })
+    }
+
+    fn render_web_p2p_input_audit(&self, mode: RenderMode) -> Option<String> {
+        Some(match self {
             Self::WebViewerListenerBindFailed { bind_addr, err } => format!(
                 "Failed to bind dynamic Web Viewer listener on {}: {}",
                 bind_addr.render_arg(mode),
@@ -1703,8 +1772,8 @@ impl LogEvent<'_> {
                 eff_height.render_arg(mode),
                 telemetry_cursor.render_arg(mode),
             ),
-        };
-        format!("[{code}] {body}")
+            _ => return None,
+        })
     }
 }
 

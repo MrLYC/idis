@@ -390,6 +390,231 @@ impl FfmpegPipelineSpec {
     }
 }
 
+type SpawnedFfmpegPipes = (
+    SpawnedFfmpegChild,
+    Box<dyn Read + Send>,
+    Option<Box<dyn Read + Send>>,
+);
+
+struct FfmpegReaderCtx {
+    stdout: Box<dyn Read + Send>,
+    stderr_thread: Option<thread::JoinHandle<()>>,
+    tx: FrameSender,
+    width: u32,
+    height: u32,
+    stop: Arc<AtomicBool>,
+    exited: Arc<AtomicBool>,
+    last_stderr: Arc<Mutex<Option<String>>>,
+    ffmpeg_path: String,
+    suppress_close_on_exit: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+fn spawn_std_ffmpeg_child(
+    spec: &FfmpegPipelineSpec,
+    args: &[String],
+    w: u32,
+    h: u32,
+) -> Result<SpawnedFfmpegPipes> {
+    let mut cmd = Command::new(&spec.ffmpeg_path);
+    crate::proxy::strip_proxy_env_on_command(&mut cmd);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    info!(
+        "Spawning FFmpeg capture ({} -> {}x{} @ {}fps, encoder={})",
+        spec.ffmpeg_path, w, h, spec.fps, spec.encoder
+    );
+    let mut std_child = cmd.spawn().with_context(|| {
+        format!(
+            "failed to launch {:?} — please install FFmpeg (Linux: `sudo apt install ffmpeg`, Windows: `winget install Gyan.FFmpeg`)",
+            spec.ffmpeg_path
+        )
+    })?;
+    let out = std_child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("failed to capture ffmpeg stdout"))?;
+    let err = std_child
+        .stderr
+        .take()
+        .map(|f| Box::new(f) as Box<dyn Read + Send>);
+    Ok((
+        SpawnedFfmpegChild::Std(std_child),
+        Box::new(out) as Box<dyn Read + Send>,
+        err,
+    ))
+}
+
+fn spawn_ffmpeg_child(
+    spec: &FfmpegPipelineSpec,
+    args: &[String],
+    w: u32,
+    h: u32,
+    win_desktop: Option<&str>,
+) -> Result<SpawnedFfmpegPipes> {
+    #[cfg(target_os = "windows")]
+    if let Some(desk) = win_desktop.map(str::trim).filter(|s| !s.is_empty()) {
+        info!(
+            "Spawning FFmpeg capture on desktop {:?} ({} -> {}x{} @ {}fps, encoder={})",
+            desk, spec.ffmpeg_path, w, h, spec.fps, spec.encoder
+        );
+        let mut win_child = crate::platform::windows_service::spawn_process_on_desktop(
+            &spec.ffmpeg_path,
+            args,
+            desk,
+        )
+        .with_context(|| {
+            format!(
+                "failed to launch {:?} on Windows desktop {:?}",
+                spec.ffmpeg_path, desk
+            )
+        })?;
+        let out = win_child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("failed to capture ffmpeg stdout on desktop {desk}"))?;
+        let err = win_child
+            .stderr
+            .take()
+            .map(|f| Box::new(f) as Box<dyn Read + Send>);
+        return Ok((
+            SpawnedFfmpegChild::WinDesktop(win_child),
+            Box::new(out) as Box<dyn Read + Send>,
+            err,
+        ));
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = win_desktop;
+
+    spawn_std_ffmpeg_child(spec, args, w, h)
+}
+
+fn spawn_stderr_drain_thread(
+    mut err_pipe: Box<dyn Read + Send>,
+    last_stderr_bg: Arc<Mutex<Option<String>>>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        // Bound retained stderr to 8 KiB while draining the pipe so noisy FFmpeg stderr
+        // can never OOM `idis` or backpressure/SIGPIPE the encoder subprocess.
+        const MAX_STDERR_BYTES: usize = 8192;
+        let mut kept = Vec::new();
+        let mut total = 0usize;
+        let mut scratch = [0u8; 4096];
+        loop {
+            match err_pipe.read(&mut scratch) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total = total.saturating_add(n);
+                    if kept.len() < MAX_STDERR_BYTES {
+                        let take = n.min(MAX_STDERR_BYTES - kept.len());
+                        kept.extend_from_slice(&scratch[..take]);
+                        let snapshot = String::from_utf8_lossy(&kept).trim().to_string();
+                        if !snapshot.is_empty() {
+                            if let Ok(mut g) = last_stderr_bg.lock() {
+                                *g = Some(snapshot);
+                            }
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let msg = String::from_utf8_lossy(&kept);
+        let trimmed = msg.trim();
+        if !trimmed.is_empty() {
+            if let Ok(mut g) = last_stderr_bg.lock() {
+                *g = Some(trimmed.to_string());
+            }
+            if total > MAX_STDERR_BYTES {
+                warn!("ffmpeg stderr (truncated to {MAX_STDERR_BYTES}B of {total}B): {trimmed}");
+            } else {
+                warn!("ffmpeg stderr: {trimmed}");
+            }
+        }
+    })
+}
+
+fn handle_unexpected_ffmpeg_exit(
+    suppress_close_on_exit: &Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    last_stderr_reader: &Arc<Mutex<Option<String>>>,
+    ffmpeg_path_log: &str,
+    tx: &FrameSender,
+) {
+    if suppress_close_on_exit.as_ref().is_some_and(|f| f()) {
+        info!("FFmpeg capture exited while host screen is locked — keeping frame stream alive until unlock");
+        return;
+    }
+    if let Ok(mut g) = last_stderr_reader.lock() {
+        match g.as_deref() {
+            Some(err) if err.contains("Failed to capture image (error 5)") => {
+                *g = Some(format!(
+                    "Windows 拒绝抓屏访问 (error 5)：请确认主机未锁屏、远程桌面未断开，且 idis 运行在当前登录用户的交互式桌面中（非 Session 0 后台服务）。原始输出：{err}"
+                ));
+            }
+            None => {
+                *g = Some(format!(
+                    "FFmpeg ({ffmpeg_path_log}) 无报错输出即退出：请检查 FFmpeg 路径是否为可直接运行的完整可执行文件（避免缺失 DLL 或 shim 失败），并确认运行在交互式桌面会话中"
+                ));
+            }
+            _ => {}
+        }
+    }
+    crate::log_events::emit(crate::log_events::LogEvent::FfmpegProcessExited);
+    tx.close();
+}
+
+fn run_ffmpeg_reader_loop(mut ctx: FfmpegReaderCtx) {
+    let mut splitter = AnnexBSplitter::new();
+    let mut buf = [0u8; 65536];
+    while !ctx.stop.load(Ordering::SeqCst) {
+        match ctx.stdout.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                for (au, is_kf) in splitter.push_tagged(&buf[..n]) {
+                    if !ctx.tx.send_latest(EncodedFrame {
+                        width: ctx.width,
+                        height: ctx.height,
+                        bytes_per_row: ctx.width * 4,
+                        annex_b: au,
+                        is_keyframe: is_kf,
+                    }) {
+                        ctx.exited.store(true, Ordering::Release);
+                        return;
+                    }
+                }
+            }
+            Err(e) => {
+                debug!("ffmpeg stdout read ended: {e}");
+                break;
+            }
+        }
+    }
+    // Wait for `stderr_thread` to flush the final error lines BEFORE closing `tx` so
+    // `last_runtime_error()` never races with stdout EOF on fast startup failures.
+    if let Some(st_h) = ctx.stderr_thread {
+        let _ = st_h.join();
+    }
+    ctx.exited.store(true, Ordering::Release);
+    // Live FFmpeg screen capture never reaches a clean natural EOF unless stopped or
+    // externally killed/crashed — do NOT flush `splitter.finish()`, which would emit a
+    // truncated mid-write partial NAL (e.g. half an IDR slice) into `tx`.
+    if !ctx.stop.load(Ordering::SeqCst) {
+        handle_unexpected_ffmpeg_exit(
+            &ctx.suppress_close_on_exit,
+            &ctx.last_stderr,
+            &ctx.ffmpeg_path,
+            &ctx.tx,
+        );
+    }
+}
+
 impl FfmpegProcess {
     pub fn spawn(spec: &FfmpegPipelineSpec, tx: FrameSender) -> Result<Self> {
         Self::spawn_with_exit_guard(spec, tx, None)
@@ -415,225 +640,26 @@ impl FfmpegProcess {
         win_desktop: Option<&str>,
     ) -> Result<Self> {
         let (args, w, h) = spec.build_args();
-        #[cfg(not(target_os = "windows"))]
-        let _ = win_desktop;
-
-        let (child, mut stdout, stderr): (
-            SpawnedFfmpegChild,
-            Box<dyn Read + Send>,
-            Option<Box<dyn Read + Send>>,
-        ) = {
-            #[cfg(target_os = "windows")]
-            if let Some(desk) = win_desktop.map(str::trim).filter(|s| !s.is_empty()) {
-                info!(
-                    "Spawning FFmpeg capture on desktop {:?} ({} -> {}x{} @ {}fps, encoder={})",
-                    desk, spec.ffmpeg_path, w, h, spec.fps, spec.encoder
-                );
-                let mut win_child = crate::platform::windows_service::spawn_process_on_desktop(
-                    &spec.ffmpeg_path,
-                    &args,
-                    desk,
-                )
-                .with_context(|| {
-                    format!(
-                        "failed to launch {:?} on Windows desktop {:?}",
-                        spec.ffmpeg_path, desk
-                    )
-                })?;
-                let out = win_child
-                    .stdout
-                    .take()
-                    .ok_or_else(|| anyhow!("failed to capture ffmpeg stdout on desktop {desk}"))?;
-                let err = win_child
-                    .stderr
-                    .take()
-                    .map(|f| Box::new(f) as Box<dyn Read + Send>);
-                (
-                    SpawnedFfmpegChild::WinDesktop(win_child),
-                    Box::new(out) as Box<dyn Read + Send>,
-                    err,
-                )
-            } else {
-                let mut cmd = Command::new(&spec.ffmpeg_path);
-                crate::proxy::strip_proxy_env_on_command(&mut cmd);
-                {
-                    use std::os::windows::process::CommandExt;
-                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                    cmd.creation_flags(CREATE_NO_WINDOW);
-                }
-                cmd.args(&args)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                info!(
-                    "Spawning FFmpeg capture ({} -> {}x{} @ {}fps, encoder={})",
-                    spec.ffmpeg_path, w, h, spec.fps, spec.encoder
-                );
-                let mut std_child = cmd.spawn().with_context(|| {
-                    format!(
-                        "failed to launch {:?} — please install FFmpeg (Linux: `sudo apt install ffmpeg`, Windows: `winget install Gyan.FFmpeg`)",
-                        spec.ffmpeg_path
-                    )
-                })?;
-                let out = std_child
-                    .stdout
-                    .take()
-                    .ok_or_else(|| anyhow!("failed to capture ffmpeg stdout"))?;
-                let err = std_child
-                    .stderr
-                    .take()
-                    .map(|f| Box::new(f) as Box<dyn Read + Send>);
-                (
-                    SpawnedFfmpegChild::Std(std_child),
-                    Box::new(out) as Box<dyn Read + Send>,
-                    err,
-                )
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                let mut cmd = Command::new(&spec.ffmpeg_path);
-                crate::proxy::strip_proxy_env_on_command(&mut cmd);
-                cmd.args(&args)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped());
-                info!(
-                    "Spawning FFmpeg capture ({} -> {}x{} @ {}fps, encoder={})",
-                    spec.ffmpeg_path, w, h, spec.fps, spec.encoder
-                );
-                let mut std_child = cmd.spawn().with_context(|| {
-                    format!(
-                        "failed to launch {:?} — please install FFmpeg (Linux: `sudo apt install ffmpeg`, Windows: `winget install Gyan.FFmpeg`)",
-                        spec.ffmpeg_path
-                    )
-                })?;
-                let out = std_child
-                    .stdout
-                    .take()
-                    .ok_or_else(|| anyhow!("failed to capture ffmpeg stdout"))?;
-                let err = std_child
-                    .stderr
-                    .take()
-                    .map(|f| Box::new(f) as Box<dyn Read + Send>);
-                (
-                    SpawnedFfmpegChild::Std(std_child),
-                    Box::new(out) as Box<dyn Read + Send>,
-                    err,
-                )
-            }
-        };
+        let (child, stdout, stderr) = spawn_ffmpeg_child(spec, &args, w, h, win_desktop)?;
         let last_stderr = Arc::new(Mutex::new(None));
-        let last_stderr_bg = last_stderr.clone();
-
-        let stderr_thread = stderr.map(|mut err_pipe| {
-            thread::spawn(move || {
-                // Bound retained stderr to 8 KiB while draining the pipe so noisy FFmpeg stderr
-                // can never OOM `idis` or backpressure/SIGPIPE the encoder subprocess.
-                const MAX_STDERR_BYTES: usize = 8192;
-                let mut kept = Vec::new();
-                let mut total = 0usize;
-                let mut scratch = [0u8; 4096];
-                loop {
-                    match err_pipe.read(&mut scratch) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            total = total.saturating_add(n);
-                            if kept.len() < MAX_STDERR_BYTES {
-                                let take = n.min(MAX_STDERR_BYTES - kept.len());
-                                kept.extend_from_slice(&scratch[..take]);
-                                let snapshot = String::from_utf8_lossy(&kept).trim().to_string();
-                                if !snapshot.is_empty() {
-                                    if let Ok(mut g) = last_stderr_bg.lock() {
-                                        *g = Some(snapshot);
-                                    }
-                                }
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                let msg = String::from_utf8_lossy(&kept);
-                let trimmed = msg.trim();
-                if !trimmed.is_empty() {
-                    if let Ok(mut g) = last_stderr_bg.lock() {
-                        *g = Some(trimmed.to_string());
-                    }
-                    if total > MAX_STDERR_BYTES {
-                        warn!(
-                            "ffmpeg stderr (truncated to {MAX_STDERR_BYTES}B of {total}B): {trimmed}"
-                        );
-                    } else {
-                        warn!("ffmpeg stderr: {trimmed}");
-                    }
-                }
-            })
-        });
+        let stderr_thread =
+            stderr.map(|err_pipe| spawn_stderr_drain_thread(err_pipe, last_stderr.clone()));
 
         let stop = Arc::new(AtomicBool::new(false));
         let exited = Arc::new(AtomicBool::new(false));
-        let stop_bg = stop.clone();
-        let exited_bg = exited.clone();
-        let last_stderr_reader = last_stderr.clone();
-        let ffmpeg_path_log = spec.ffmpeg_path.clone();
-        let reader_thread = thread::spawn(move || {
-            let mut splitter = AnnexBSplitter::new();
-            let mut buf = [0u8; 65536];
-            while !stop_bg.load(Ordering::SeqCst) {
-                match stdout.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        for (au, is_kf) in splitter.push_tagged(&buf[..n]) {
-                            if !tx.send_latest(EncodedFrame {
-                                width: w,
-                                height: h,
-                                bytes_per_row: w * 4,
-                                annex_b: au,
-                                is_keyframe: is_kf,
-                            }) {
-                                exited_bg.store(true, Ordering::Release);
-                                return;
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        debug!("ffmpeg stdout read ended: {e}");
-                        break;
-                    }
-                }
-            }
-            // Wait for `stderr_thread` to flush the final error lines BEFORE closing `tx` so
-            // `last_runtime_error()` never races with stdout EOF on fast startup failures.
-            if let Some(st_h) = stderr_thread {
-                let _ = st_h.join();
-            }
-            exited_bg.store(true, Ordering::Release);
-            // Live FFmpeg screen capture never reaches a clean natural EOF unless stopped or
-            // externally killed/crashed — do NOT flush `splitter.finish()`, which would emit a
-            // truncated mid-write partial NAL (e.g. half an IDR slice) into `tx`.
-            if !stop_bg.load(Ordering::SeqCst) {
-                if suppress_close_on_exit.as_ref().is_some_and(|f| f()) {
-                    info!("FFmpeg capture exited while host screen is locked — keeping frame stream alive until unlock");
-                } else {
-                    if let Ok(mut g) = last_stderr_reader.lock() {
-                        match g.as_deref() {
-                            Some(err) if err.contains("Failed to capture image (error 5)") => {
-                                *g = Some(format!(
-                                    "Windows 拒绝抓屏访问 (error 5)：请确认主机未锁屏、远程桌面未断开，且 idis 运行在当前登录用户的交互式桌面中（非 Session 0 后台服务）。原始输出：{err}"
-                                ));
-                            }
-                            None => {
-                                *g = Some(format!(
-                                    "FFmpeg ({ffmpeg_path_log}) 无报错输出即退出：请检查 FFmpeg 路径是否为可直接运行的完整可执行文件（避免缺失 DLL 或 shim 失败），并确认运行在交互式桌面会话中"
-                                ));
-                            }
-                            _ => {}
-                        }
-                    }
-                    crate::log_events::emit(crate::log_events::LogEvent::FfmpegProcessExited);
-                    tx.close();
-                }
-            }
-        });
+        let reader_ctx = FfmpegReaderCtx {
+            stdout,
+            stderr_thread,
+            tx,
+            width: w,
+            height: h,
+            stop: stop.clone(),
+            exited: exited.clone(),
+            last_stderr: last_stderr.clone(),
+            ffmpeg_path: spec.ffmpeg_path.clone(),
+            suppress_close_on_exit,
+        };
+        let reader_thread = thread::spawn(move || run_ffmpeg_reader_loop(reader_ctx));
 
         Ok(Self {
             child,

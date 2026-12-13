@@ -18,6 +18,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
+type AuthorizedHandshakeCommit = (SharedFrameWriter, u16, Vec<(String, ClientSession)>);
+
 impl SessionRegistry {
     pub fn is_authorized(&self, key: &str) -> bool {
         self.sessions
@@ -427,13 +429,7 @@ impl SessionRegistry {
         bytes: &[u8],
     ) -> Result<()> {
         if let Some(eid) = expected_session_id {
-            let matches = self
-                .sessions
-                .lock()
-                .ok()
-                .and_then(|map| map.get(key).map(|s| s.id == eid))
-                .unwrap_or(false);
-            if !matches {
+            if !self.has_session_id(key, eid) {
                 debug!("[{key}] Ignoring telemetry packet from displaced session id={eid}");
                 return Ok(());
             }
@@ -484,11 +480,22 @@ impl SessionRegistry {
             );
         }
 
+        self.dispatch_telemetry_packet(key, expected_session_id, authorized, &pkt, bytes)
+    }
+
+    fn dispatch_telemetry_packet(
+        &self,
+        key: &str,
+        expected_session_id: Option<u64>,
+        authorized: bool,
+        pkt: &MessagePacket,
+        raw_bytes: &[u8],
+    ) -> Result<()> {
         match (pkt.msg_type, pkt.name_method.as_str()) {
             (MessageType::Send, "Handshake") => {
                 self.on_handshake(key, expected_session_id, &pkt.param)
             }
-            (MessageType::Request, "Ping") => self.on_ping(key, expected_session_id, &pkt),
+            (MessageType::Request, "Ping") => self.on_ping(key, expected_session_id, pkt),
             (MessageType::Send, "OrientationChange") => {
                 self.on_orientation_change(key, expected_session_id, &pkt.param)
             }
@@ -496,94 +503,27 @@ impl SessionRegistry {
                 self.on_resolution_change(key, expected_session_id, &pkt.param)
             }
             (MessageType::Send, "DisconnectMonitor") => {
-                info!("[{key}] Client requested DisconnectMonitor");
-                if let Some(eid) = expected_session_id {
-                    self.close_session_if_id(key, eid);
-                } else {
-                    self.close_session(key);
-                }
+                self.on_disconnect_monitor(key, expected_session_id);
                 Ok(())
             }
             (MessageType::Send, "FrameReceived") => {
-                let flow_opt = {
-                    let map = self.sessions.lock().unwrap();
-                    map.get(key)
-                        .filter(|s| expected_session_id.is_none_or(|eid| s.id == eid))
-                        .map(|s| s.flow.clone())
-                };
-                if let Some(flow) = flow_opt {
-                    flow.on_frame_received();
-                }
+                self.on_flow_ack(key, expected_session_id, false);
                 Ok(())
             }
             (MessageType::Send, "PictureRendered") => {
-                let flow_opt = {
-                    let map = self.sessions.lock().unwrap();
-                    map.get(key)
-                        .filter(|s| expected_session_id.is_none_or(|eid| s.id == eid))
-                        .map(|s| s.flow.clone())
-                };
-                if let Some(flow) = flow_opt {
-                    flow.on_picture_rendered();
-                }
+                self.on_flow_ack(key, expected_session_id, true);
                 Ok(())
             }
             (MessageType::Send, "StopStream") => {
-                let matched = if let Ok(map) = self.sessions.lock() {
-                    if let Some(sess) = map
-                        .get(key)
-                        .filter(|s| expected_session_id.is_none_or(|eid| s.id == eid))
-                    {
-                        sess.stream_paused.store(true, Ordering::Release);
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if matched {
-                    info!("[{key}] Client requested StopStream — pausing video transmission");
-                    self.sync_capture_pause_states();
-                }
+                self.on_set_stream_paused(key, expected_session_id, true);
                 Ok(())
             }
             (MessageType::Send, "StartStream") => {
-                let matched = if let Ok(map) = self.sessions.lock() {
-                    if let Some(sess) = map
-                        .get(key)
-                        .filter(|s| expected_session_id.is_none_or(|eid| s.id == eid))
-                    {
-                        // Clear pause BEFORE waking streamer so it never observes stale paused=true!
-                        sess.stream_paused.store(false, Ordering::Release);
-                        sess.flow.reset_in_flight();
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if matched {
-                    info!("[{key}] Client requested StartStream — resuming video transmission");
-                    self.sync_capture_pause_states();
-                }
+                self.on_set_stream_paused(key, expected_session_id, false);
                 Ok(())
             }
             (MessageType::Send, "DisableUDPCursor") => {
-                if let Ok(map) = self.sessions.lock() {
-                    if let Some(sess) = map
-                        .get(key)
-                        .filter(|s| expected_session_id.is_none_or(|eid| s.id == eid))
-                    {
-                        sess.udp_cursor_enabled.store(false, Ordering::Release);
-                    }
-                }
-                crate::log_events::emit(crate::log_events::LogEvent::UdpCursorFallbackTelemetry {
-                    session: crate::log_events::Sensitive(key),
-                    reason: crate::log_events::Scrubbed("DisableUDPCursor"),
-                    is_client_request: crate::log_events::Public(true),
-                });
+                self.on_disable_udp_cursor(key, expected_session_id);
                 Ok(())
             }
             (MessageType::Request, other) => {
@@ -596,7 +536,12 @@ impl SessionRegistry {
                 if authorized
                     && crate::protocol::messages::decode_input_value(&pkt.param).is_some()
                 {
-                    return self.handle_data_bytes_for_session(key, expected_session_id, None, bytes);
+                    return self.handle_data_bytes_for_session(
+                        key,
+                        expected_session_id,
+                        None,
+                        raw_bytes,
+                    );
                 }
                 debug!("[{key}] Ignoring telemetry method: {}", pkt.name_method);
                 Ok(())
@@ -604,14 +549,82 @@ impl SessionRegistry {
         }
     }
 
-    fn authorize_client(
+    fn on_disconnect_monitor(&self, key: &str, expected_session_id: Option<u64>) {
+        info!("[{key}] Client requested DisconnectMonitor");
+        if let Some(eid) = expected_session_id {
+            self.close_session_if_id(key, eid);
+        } else {
+            self.close_session(key);
+        }
+    }
+
+    fn on_flow_ack(&self, key: &str, expected_session_id: Option<u64>, rendered: bool) {
+        let flow_opt = {
+            let map = self.sessions.lock().unwrap();
+            map.get(key)
+                .filter(|s| expected_session_id.is_none_or(|eid| s.id == eid))
+                .map(|s| s.flow.clone())
+        };
+        if let Some(flow) = flow_opt {
+            if rendered {
+                flow.on_picture_rendered();
+            } else {
+                flow.on_frame_received();
+            }
+        }
+    }
+
+    fn on_set_stream_paused(&self, key: &str, expected_session_id: Option<u64>, paused: bool) {
+        let matched = if let Ok(map) = self.sessions.lock() {
+            if let Some(sess) = map
+                .get(key)
+                .filter(|s| expected_session_id.is_none_or(|eid| s.id == eid))
+            {
+                // Clear pause BEFORE waking streamer so it never observes stale paused=true!
+                sess.stream_paused.store(paused, Ordering::Release);
+                if !paused {
+                    sess.flow.reset_in_flight();
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if matched {
+            if paused {
+                info!("[{key}] Client requested StopStream — pausing video transmission");
+            } else {
+                info!("[{key}] Client requested StartStream — resuming video transmission");
+            }
+            self.sync_capture_pause_states();
+        }
+    }
+
+    fn on_disable_udp_cursor(&self, key: &str, expected_session_id: Option<u64>) {
+        if let Ok(map) = self.sessions.lock() {
+            if let Some(sess) = map
+                .get(key)
+                .filter(|s| expected_session_id.is_none_or(|eid| s.id == eid))
+            {
+                sess.udp_cursor_enabled.store(false, Ordering::Release);
+            }
+        }
+        crate::log_events::emit(crate::log_events::LogEvent::UdpCursorFallbackTelemetry {
+            session: crate::log_events::Sensitive(key),
+            reason: crate::log_events::Scrubbed("DisableUDPCursor"),
+            is_client_request: crate::log_events::Public(true),
+        });
+    }
+
+    fn evaluate_fast_auth_policy(
         &self,
-        session_id: u64,
         key: &str,
         fingerprint: &str,
         is_usb: bool,
         hs: &ClientHandshake,
-    ) -> bool {
+    ) -> Option<bool> {
         let (is_trusted_valid, _) = self.refresh_trusted_devices(Some(fingerprint));
         if self.config.auto_accept {
             crate::debug_trace::record(
@@ -619,7 +632,7 @@ impl SessionRegistry {
                 "decision",
                 serde_json::json!({ "allowed": true, "reason": "auto_accept", "is_usb": is_usb }),
             );
-            return true;
+            return Some(true);
         }
         if is_usb && self.config.is_usb_auto_trusted() {
             info!(
@@ -631,7 +644,7 @@ impl SessionRegistry {
                 "decision",
                 serde_json::json!({ "allowed": true, "reason": "trust_usb", "is_usb": true }),
             );
-            return true;
+            return Some(true);
         }
         if self
             .config
@@ -649,7 +662,7 @@ impl SessionRegistry {
                 "decision",
                 serde_json::json!({ "allowed": true, "reason": "allow_fingerprint", "is_usb": is_usb }),
             );
-            return true;
+            return Some(true);
         }
         if is_trusted_valid {
             info!(
@@ -661,7 +674,7 @@ impl SessionRegistry {
                 "decision",
                 serde_json::json!({ "allowed": true, "reason": "trust_store", "is_usb": is_usb }),
             );
-            return true;
+            return Some(true);
         }
         if self.config.no_confirm || self.is_low_power_trusted_only() {
             crate::debug_trace::record(
@@ -669,7 +682,148 @@ impl SessionRegistry {
                 "decision",
                 serde_json::json!({ "allowed": false, "reason": if self.is_low_power_trusted_only() { "low_power_trusted_only" } else { "no_confirm" }, "is_usb": is_usb }),
             );
-            return false;
+            return Some(false);
+        }
+        None
+    }
+
+    fn ensure_tty_reader_started(&self) {
+        // Spawn at most one reusable background stdin reader thread so disconnected clients
+        // or 60s timeouts can immediately release `confirm_lock` instead of hanging forever.
+        if !self.tty_reader_started.swap(true, Ordering::AcqRel) {
+            let prompt_slot = self.tty_prompt_tx.clone();
+            let _ = thread::Builder::new()
+                .name("tty-confirm-stdin".to_string())
+                .spawn(move || {
+                    let stdin = io::stdin();
+                    let mut line = String::new();
+                    loop {
+                        line.clear();
+                        match stdin.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                let tx_opt = prompt_slot.lock().ok().and_then(|g| g.clone());
+                                if let Some(tx) = tx_opt {
+                                    let _ = tx.send(line.clone());
+                                }
+                            }
+                        }
+                    }
+                });
+        }
+    }
+
+    fn prompt_tty_confirmation(
+        &self,
+        session_id: u64,
+        key: &str,
+        pending: &PendingDevice,
+    ) -> ConfirmDecision {
+        let _guard = self.confirm_lock.lock().unwrap();
+        if !io::stdin().is_terminal() {
+            warn!(
+                "[{key}] Untrusted device (name={:?}, fp={}) denied because stdin is not interactive. Run interactively once to trust by fingerprint, or pass `--allow-fingerprint` / `--auto-accept`.",
+                pending.name,
+                pending.fingerprint
+            );
+            return ConfirmDecision::Deny;
+        }
+        self.ensure_tty_reader_started();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        *self.tty_prompt_tx.lock().unwrap() = Some(tx);
+        print!(
+            "\n[TRUST] Untrusted device wants to connect (60s timeout):\n  Name:        {:?} ({})\n  Addr:        {}\n  Fingerprint: {}\nAllow connection? [y = allow & trust / o = once / N = deny]: ",
+            pending.name,
+            pending.model,
+            pending.addr,
+            pending.fingerprint
+        );
+        let _ = io::stdout().flush();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut decided = ConfirmDecision::Deny;
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                println!("\n[TRUST] Approval timed out (60s) — denied.");
+                break;
+            }
+            // Abort immediately if the session was replaced/removed or the peer closed its socket.
+            let peer_alive = self
+                .sessions
+                .lock()
+                .ok()
+                .and_then(|m| {
+                    m.get(key)
+                        .filter(|s| s.id == session_id)
+                        .map(|s| !s.telemetry_writer.is_peer_closed())
+                })
+                .unwrap_or(false);
+            if !peer_alive {
+                println!("\n[TRUST] Client disconnected — approval cancelled.");
+                break;
+            }
+            match rx.recv_timeout(rem.min(Duration::from_millis(250))) {
+                Ok(line) => {
+                    decided = match line.trim().to_ascii_lowercase().as_str() {
+                        "y" | "yes" => ConfirmDecision::AllowAndTrust,
+                        "o" | "once" => ConfirmDecision::AllowOnce,
+                        _ => ConfirmDecision::Deny,
+                    };
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        *self.tty_prompt_tx.lock().unwrap() = None;
+        decided
+    }
+
+    fn apply_confirm_decision(
+        &self,
+        session_id: u64,
+        key: &str,
+        fingerprint: &str,
+        hs: &ClientHandshake,
+        decision: ConfirmDecision,
+    ) -> bool {
+        match decision {
+            ConfirmDecision::AllowAndTrust => {
+                // Guard against ghost trust if the iPad disconnected (FIN/RST) or was replaced
+                // while waiting for Web Admin approval (matches TTY & Web viewer liveness checks).
+                if self.is_session_peer_closed(key, session_id) {
+                    info!("[{key}] Client disconnected before AllowAndTrust completed; skipping trust persistence");
+                    return false;
+                }
+                if let Err(e) =
+                    self.trust_device_and_save(fingerprint, &hs.uid, &hs.name, &hs.model)
+                {
+                    warn!("[{key}] Failed to persist trusted device: {e:#}");
+                }
+                true
+            }
+            ConfirmDecision::AllowOnce => {
+                if self.is_session_peer_closed(key, session_id) {
+                    info!("[{key}] Client disconnected before AllowOnce completed; aborting session");
+                    return false;
+                }
+                info!("[{key}] Allowed once (not persisted to trusted store)");
+                true
+            }
+            ConfirmDecision::Deny => false,
+        }
+    }
+
+    fn authorize_client(
+        &self,
+        session_id: u64,
+        key: &str,
+        fingerprint: &str,
+        is_usb: bool,
+        hs: &ClientHandshake,
+    ) -> bool {
+        if let Some(fast) = self.evaluate_fast_auth_policy(key, fingerprint, is_usb, hs) {
+            return fast;
         }
 
         let pending = PendingDevice {
@@ -689,150 +843,23 @@ impl SessionRegistry {
             // so one unauthenticated peer cannot stall other connections for 60s on `confirm_lock`.
             cb(&pending)
         } else {
-            let _guard = self.confirm_lock.lock().unwrap();
-            if io::stdin().is_terminal() {
-                // Spawn at most one reusable background stdin reader thread so disconnected clients
-                // or 60s timeouts can immediately release `confirm_lock` instead of hanging forever.
-                if !self.tty_reader_started.swap(true, Ordering::AcqRel) {
-                    let prompt_slot = self.tty_prompt_tx.clone();
-                    let _ = thread::Builder::new()
-                        .name("tty-confirm-stdin".to_string())
-                        .spawn(move || {
-                            let stdin = io::stdin();
-                            let mut line = String::new();
-                            loop {
-                                line.clear();
-                                match stdin.read_line(&mut line) {
-                                    Ok(0) | Err(_) => break,
-                                    Ok(_) => {
-                                        let tx_opt = prompt_slot.lock().ok().and_then(|g| g.clone());
-                                        if let Some(tx) = tx_opt {
-                                            let _ = tx.send(line.clone());
-                                        }
-                                    }
-                                }
-                            }
-                        });
-                }
-                let (tx, rx) = std::sync::mpsc::channel::<String>();
-                *self.tty_prompt_tx.lock().unwrap() = Some(tx);
-                print!(
-                    "\n[TRUST] Untrusted device wants to connect (60s timeout):\n  Name:        {:?} ({})\n  Addr:        {}\n  Fingerprint: {}\nAllow connection? [y = allow & trust / o = once / N = deny]: ",
-                    pending.name,
-                    pending.model,
-                    pending.addr,
-                    pending.fingerprint
-                );
-                let _ = io::stdout().flush();
-                let deadline = Instant::now() + Duration::from_secs(60);
-                let mut decided = ConfirmDecision::Deny;
-                loop {
-                    let rem = deadline.saturating_duration_since(Instant::now());
-                    if rem.is_zero() {
-                        println!("\n[TRUST] Approval timed out (60s) — denied.");
-                        break;
-                    }
-                    // Abort immediately if the session was replaced/removed or the peer closed its socket.
-                    let peer_alive = self
-                        .sessions
-                        .lock()
-                        .ok()
-                        .and_then(|m| {
-                            m.get(key)
-                                .filter(|s| s.id == session_id)
-                                .map(|s| !s.telemetry_writer.is_peer_closed())
-                        })
-                        .unwrap_or(false);
-                    if !peer_alive {
-                        println!("\n[TRUST] Client disconnected — approval cancelled.");
-                        break;
-                    }
-                    match rx.recv_timeout(rem.min(Duration::from_millis(250))) {
-                        Ok(line) => {
-                            decided = match line.trim().to_ascii_lowercase().as_str() {
-                                "y" | "yes" => ConfirmDecision::AllowAndTrust,
-                                "o" | "once" => ConfirmDecision::AllowOnce,
-                                _ => ConfirmDecision::Deny,
-                            };
-                            break;
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                }
-                *self.tty_prompt_tx.lock().unwrap() = None;
-                decided
-            } else {
-                warn!(
-                    "[{key}] Untrusted device (name={:?}, fp={}) denied because stdin is not interactive. Run interactively once to trust by fingerprint, or pass `--allow-fingerprint` / `--auto-accept`.",
-                    pending.name,
-                    pending.fingerprint
-                );
-                ConfirmDecision::Deny
-            }
+            self.prompt_tty_confirmation(session_id, key, &pending)
         };
 
-        match decision {
-            ConfirmDecision::AllowAndTrust => {
-                // Guard against ghost trust if the iPad disconnected (FIN/RST) or was replaced
-                // while waiting for Web Admin approval (matches TTY & Web viewer liveness checks).
-                let peer_still_alive = {
-                    let map = self.sessions.lock().unwrap();
-                    map.get(key)
-                        .is_some_and(|s| s.id == session_id && !s.telemetry_writer.is_peer_closed())
-                };
-                if !peer_still_alive {
-                    info!("[{key}] Client disconnected before AllowAndTrust completed; skipping trust persistence");
-                    return false;
-                }
-                if let Err(e) =
-                    self.trust_device_and_save(fingerprint, &hs.uid, &hs.name, &hs.model)
-                {
-                    warn!("[{key}] Failed to persist trusted device: {e:#}");
-                }
-                true
-            }
-            ConfirmDecision::AllowOnce => {
-                let peer_still_alive = {
-                    let map = self.sessions.lock().unwrap();
-                    map.get(key)
-                        .is_some_and(|s| s.id == session_id && !s.telemetry_writer.is_peer_closed())
-                };
-                if !peer_still_alive {
-                    info!("[{key}] Client disconnected before AllowOnce completed; aborting session");
-                    return false;
-                }
-                info!("[{key}] Allowed once (not persisted to trusted store)");
-                true
-            }
-            ConfirmDecision::Deny => false,
-        }
+        self.apply_confirm_decision(session_id, key, fingerprint, hs, decision)
     }
 
-    fn on_handshake(
-        &self,
+    fn log_handshake_received(
         key: &str,
-        expected_session_id: Option<u64>,
-        param: &ArchivedValue,
-    ) -> Result<()> {
-        let hs = ClientHandshake::from_archived(param)?;
-        let fingerprint = compute_device_fingerprint(&hs);
+        is_usb: bool,
+        fingerprint: &str,
+        hs: &ClientHandshake,
+    ) {
         let (eff_w, eff_h) = hs.effective_resolution();
-        let (sess_id, is_usb) = {
-            let mut map = self.sessions.lock().unwrap();
-            let sess = map
-                .get_mut(key)
-                .filter(|s| expected_session_id.is_none_or(|eid| s.id == eid))
-                .ok_or_else(|| anyhow!("unknown or displaced session {key}"))?;
-            sess.fingerprint = Some(fingerprint.clone());
-            sess.awaiting_confirm = true;
-            sess.last_activity = Instant::now();
-            (sess.id, sess.is_usb)
-        };
         crate::log_events::emit(crate::log_events::LogEvent::HandshakeReceived {
             session: crate::log_events::Sensitive(key),
             device_name: crate::log_events::Sensitive(hs.name.as_str()),
-            fingerprint: crate::log_events::Sensitive(fingerprint.as_str()),
+            fingerprint: crate::log_events::Sensitive(fingerprint),
             uid: crate::log_events::Sensitive(hs.uid.as_str()),
             model: crate::log_events::Public(hs.model.as_str()),
             os_version: crate::log_events::Public(hs.system_version.as_str()),
@@ -867,16 +894,193 @@ impl SessionRegistry {
                 "preferred_fps": hs.preferred_fps,
             }),
         );
+    }
+
+    fn is_handshake_blocked_by_host_lock(&self) -> bool {
+        self.refresh_host_lock_state_now(true);
+        self.is_ipad_lock_disconnect_blocking()
+            || (self.is_host_screen_locked()
+                && self.lock_action_ipad() == crate::config::LockAction::Disconnect)
+    }
+
+    fn decline_handshake_if_quota_exceeded(
+        &self,
+        key: &str,
+        sess_id: u64,
+        fingerprint: &str,
+    ) -> Result<bool> {
+        // Hold `standalone_web_capture` lock across `sessions` lock (canonical lock order)
+        // so concurrent Independent Web start_capture and iPad handshake cannot both bypass `max_extended_screens`.
+        let standalone_guard = self.standalone_web_capture.lock().unwrap();
+        let standalone_web_n = usize::from(
+            self.is_web_independent_screen() && standalone_guard.is_some(),
+        );
+        let map = self.sessions.lock().unwrap();
+        let max_ext = self.max_extended_screens();
+        let auth_others = map
+            .iter()
+            .filter(|(k, s)| {
+                *k != key
+                    && s.authorized
+                    && s.fingerprint.as_deref() != Some(fingerprint)
+            })
+            .count();
+        if max_ext > 0 && (auth_others + standalone_web_n + 1) > max_ext {
+            warn!(
+                "[{key}] Handshake declined: max_extended_screens={max_ext} reached (authorized={auth_others}, standalone_web={standalone_web_n})"
+            );
+            let tw = map
+                .get(key)
+                .filter(|s| s.id == sess_id)
+                .map(|s| s.telemetry_writer.clone());
+            drop(map);
+            if let Some(tw) = tw {
+                let _ = tw.send_frame(&build_access_declined_packet(4).encode()?);
+            }
+            self.close_session_if_id(key, sess_id);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn clear_awaiting_confirm(&self, key: &str, sess_id: u64) {
+        if let Ok(mut map) = self.sessions.lock() {
+            if let Some(sess) = map.get_mut(key) {
+                if sess.id == sess_id {
+                    sess.awaiting_confirm = false;
+                    sess.last_activity = Instant::now();
+                }
+            }
+        }
+    }
+
+    fn decline_unauthorized_handshake(
+        &self,
+        key: &str,
+        sess_id: u64,
+        fingerprint: &str,
+        hs: &ClientHandshake,
+    ) -> Result<()> {
+        warn!(
+            "[{key}] Connection declined by access policy (name={:?}, fp={}, uid={}).",
+            hs.name,
+            fingerprint,
+            hs.uid
+        );
+        let tel_writer = {
+            let map = self.sessions.lock().unwrap();
+            map.get(key)
+                .filter(|s| s.id == sess_id)
+                .map(|s| s.telemetry_writer.clone())
+        };
+        if let Some(tw) = tel_writer {
+            // reason = 4 matches legacy securityRule rejection
+            let _ = tw.send_frame(&build_access_declined_packet(4).encode()?);
+        }
+        self.close_session_if_id(key, sess_id);
+        Ok(())
+    }
+
+    fn commit_authorized_handshake(
+        &self,
+        key: &str,
+        sess_id: u64,
+        fingerprint: &str,
+        hs: &ClientHandshake,
+    ) -> Result<Option<AuthorizedHandshakeCommit>> {
+        // Consistent lock order: `standalone_web_capture` -> `sessions` (held together to prevent quota lock-gap).
+        let standalone_guard = self.standalone_web_capture.lock().unwrap();
+        let standalone_web_n = usize::from(
+            self.is_web_independent_screen() && standalone_guard.is_some(),
+        );
+        let mut map = self.sessions.lock().unwrap();
+        let max_ext = self.max_extended_screens();
+        // Match same device across Wi-Fi <-> Wi-Fi, USB <-> Wi-Fi, and USB <-> USB via
+        // deterministic SHA-256 handshake fingerprint (orientation- and transport-invariant).
+        let same_device_keys: Vec<String> = map
+            .iter()
+            .filter(|(k, s)| {
+                *k != key
+                    && s.authorized
+                    && s.fingerprint.as_deref() == Some(fingerprint)
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        // Check quota BEFORE removing any existing session so a declined connection NEVER kills
+        // an unrelated or existing authorized session.
+        let auth_others = map
+            .iter()
+            .filter(|(k, s)| *k != key && s.authorized && !same_device_keys.contains(k))
+            .count();
+        if max_ext > 0 && (auth_others + standalone_web_n + 1) > max_ext {
+            warn!(
+                "[{key}] Handshake declined: max_extended_screens={max_ext} reached (authorized={auth_others}, standalone_web={standalone_web_n})"
+            );
+            let tw = map
+                .get(key)
+                .filter(|s| s.id == sess_id)
+                .map(|s| s.telemetry_writer.clone());
+            drop(map);
+            if let Some(tw) = tw {
+                let _ = tw.send_frame(&build_access_declined_packet(4).encode()?);
+            }
+            self.close_session_if_id(key, sess_id);
+            return Ok(None);
+        }
+        // Verify the incoming session itself is still alive BEFORE superseding any existing session
+        // so a stale/replaced handshake thread can never evict an active session and then error out.
+        if map.get(key).map(|s| s.id) != Some(sess_id) {
+            return Err(anyhow!(
+                "session {key} (id={sess_id}) replaced during handshake"
+            ));
+        }
+        let mut superseded_list: Vec<(String, ClientSession)> = Vec::new();
+        for old_k in same_device_keys {
+            if let Some(old_sess) = map.remove(&old_k) {
+                superseded_list.push((old_k, old_sess));
+            }
+        }
+        let sess = map
+            .get_mut(key)
+            .filter(|s| s.id == sess_id)
+            .ok_or_else(|| anyhow!("session {key} (id={sess_id}) replaced during handshake"))?;
+        let dp = sess.data_port;
+        let tw = sess.telemetry_writer.clone();
+        let now = Instant::now();
+        sess.handshake = Some(hs.clone());
+        sess.authorized = true;
+        sess.authorized_at = Some(now);
+        sess.data_detached_at = None;
+        sess.last_activity = now;
+        Ok(Some((tw, dp, superseded_list)))
+    }
+
+    fn on_handshake(
+        &self,
+        key: &str,
+        expected_session_id: Option<u64>,
+        param: &ArchivedValue,
+    ) -> Result<()> {
+        let hs = ClientHandshake::from_archived(param)?;
+        let fingerprint = compute_device_fingerprint(&hs);
+        let (sess_id, is_usb) = {
+            let mut map = self.sessions.lock().unwrap();
+            let sess = map
+                .get_mut(key)
+                .filter(|s| expected_session_id.is_none_or(|eid| s.id == eid))
+                .ok_or_else(|| anyhow!("unknown or displaced session {key}"))?;
+            sess.fingerprint = Some(fingerprint.clone());
+            sess.awaiting_confirm = true;
+            sess.last_activity = Instant::now();
+            (sess.id, sess.is_usb)
+        };
+        Self::log_handshake_received(key, is_usb, &fingerprint, &hs);
 
         // Refresh live OS lock state before admission so unlock clears prior lockouts immediately
         // and an already-locked idle host never leaks a fresh grace-delay window, while rejecting
         // new incoming handshakes while locked with `ipad=disconnect` without prematurely aborting
         // an active authorized session's grace countdown.
-        self.refresh_host_lock_state_now(true);
-        if self.is_ipad_lock_disconnect_blocking()
-            || (self.is_host_screen_locked()
-                && self.lock_action_ipad() == crate::config::LockAction::Disconnect)
-        {
+        if self.is_handshake_blocked_by_host_lock() {
             crate::log_events::emit(crate::log_events::LogEvent::HandshakeRejectedHostLocked {
                 session: crate::log_events::Sensitive(key),
             });
@@ -891,77 +1095,19 @@ impl SessionRegistry {
         // hitting the screen cap never triggers a futile approval prompt or gets persisted only to
         // be declined immediately after. Same-fingerprint reconnects still proceed so they can
         // supersede their own stale session once authorized.
-        {
-            // Hold `standalone_web_capture` lock across `sessions` lock (canonical lock order)
-            // so concurrent Independent Web start_capture and iPad handshake cannot both bypass `max_extended_screens`.
-            let standalone_guard = self.standalone_web_capture.lock().unwrap();
-            let standalone_web_n = usize::from(
-                self.is_web_independent_screen() && standalone_guard.is_some(),
-            );
-            let map = self.sessions.lock().unwrap();
-            let max_ext = self.max_extended_screens();
-            let auth_others = map
-                .iter()
-                .filter(|(k, s)| {
-                    *k != key
-                        && s.authorized
-                        && s.fingerprint.as_deref() != Some(fingerprint.as_str())
-                })
-                .count();
-            if max_ext > 0 && (auth_others + standalone_web_n + 1) > max_ext {
-                warn!(
-                    "[{key}] Handshake declined: max_extended_screens={max_ext} reached (authorized={auth_others}, standalone_web={standalone_web_n})"
-                );
-                let tw = map
-                    .get(key)
-                    .filter(|s| s.id == sess_id)
-                    .map(|s| s.telemetry_writer.clone());
-                drop(map);
-                if let Some(tw) = tw {
-                    let _ = tw.send_frame(&build_access_declined_packet(4).encode()?);
-                }
-                self.close_session_if_id(key, sess_id);
-                return Ok(());
-            }
+        if self.decline_handshake_if_quota_exceeded(key, sess_id, &fingerprint)? {
+            return Ok(());
         }
 
         let allowed = self.authorize_client(sess_id, key, &fingerprint, is_usb, &hs);
-        if let Ok(mut map) = self.sessions.lock() {
-            if let Some(sess) = map.get_mut(key) {
-                if sess.id == sess_id {
-                    sess.awaiting_confirm = false;
-                    sess.last_activity = Instant::now();
-                }
-            }
-        }
+        self.clear_awaiting_confirm(key, sess_id);
         if !allowed {
-            warn!(
-                "[{key}] Connection declined by access policy (name={:?}, fp={}, uid={}).",
-                hs.name,
-                fingerprint,
-                hs.uid
-            );
-            let tel_writer = {
-                let map = self.sessions.lock().unwrap();
-                map.get(key)
-                    .filter(|s| s.id == sess_id)
-                    .map(|s| s.telemetry_writer.clone())
-            };
-            if let Some(tw) = tel_writer {
-                // reason = 4 matches legacy securityRule rejection
-                let _ = tw.send_frame(&build_access_declined_packet(4).encode()?);
-            }
-            self.close_session_if_id(key, sess_id);
-            return Ok(());
+            return self.decline_unauthorized_handshake(key, sess_id, &fingerprint, &hs);
         }
 
         // Re-check live OS lock state AFTER blocking `authorize_client` (up to 60s) so an approval
         // clicked after the host locked never admits a new iPad under `on_lock_ipad=disconnect` (P1-A2).
-        self.refresh_host_lock_state_now(true);
-        if self.is_ipad_lock_disconnect_blocking()
-            || (self.is_host_screen_locked()
-                && self.lock_action_ipad() == crate::config::LockAction::Disconnect)
-        {
+        if self.is_handshake_blocked_by_host_lock() {
             warn!(
                 "[{key}] Aborting post-approval admission: host screen locked during approval (on_lock_ipad=disconnect)"
             );
@@ -973,72 +1119,10 @@ impl SessionRegistry {
         let sys = self.backend.host_system_info(&self.config.host_name);
         // Enforce `max_extended_screens` on authorized sessions (allowing the same device to
         // supersede its own previous session across Wi-Fi/USB or DHCP IP changes).
-        let (tel_writer, data_port, superseded) = {
-            // Consistent lock order: `standalone_web_capture` -> `sessions` (held together to prevent quota lock-gap).
-            let standalone_guard = self.standalone_web_capture.lock().unwrap();
-            let standalone_web_n = usize::from(
-                self.is_web_independent_screen() && standalone_guard.is_some(),
-            );
-            let mut map = self.sessions.lock().unwrap();
-            let max_ext = self.max_extended_screens();
-            // Match same device across Wi-Fi <-> Wi-Fi, USB <-> Wi-Fi, and USB <-> USB via
-            // deterministic SHA-256 handshake fingerprint (orientation- and transport-invariant).
-            let same_device_keys: Vec<String> = map
-                .iter()
-                .filter(|(k, s)| {
-                    *k != key
-                        && s.authorized
-                        && s.fingerprint.as_deref() == Some(fingerprint.as_str())
-                })
-                .map(|(k, _)| k.clone())
-                .collect();
-            // Check quota BEFORE removing any existing session so a declined connection NEVER kills
-            // an unrelated or existing authorized session.
-            let auth_others = map
-                .iter()
-                .filter(|(k, s)| *k != key && s.authorized && !same_device_keys.contains(k))
-                .count();
-            if max_ext > 0 && (auth_others + standalone_web_n + 1) > max_ext {
-                warn!(
-                    "[{key}] Handshake declined: max_extended_screens={max_ext} reached (authorized={auth_others}, standalone_web={standalone_web_n})"
-                );
-                let tw = map
-                    .get(key)
-                    .filter(|s| s.id == sess_id)
-                    .map(|s| s.telemetry_writer.clone());
-                drop(map);
-                if let Some(tw) = tw {
-                    let _ = tw.send_frame(&build_access_declined_packet(4).encode()?);
-                }
-                self.close_session_if_id(key, sess_id);
-                return Ok(());
-            }
-            // Verify the incoming session itself is still alive BEFORE superseding any existing session
-            // so a stale/replaced handshake thread can never evict an active session and then error out.
-            if map.get(key).map(|s| s.id) != Some(sess_id) {
-                return Err(anyhow!(
-                    "session {key} (id={sess_id}) replaced during handshake"
-                ));
-            }
-            let mut superseded_list: Vec<(String, ClientSession)> = Vec::new();
-            for old_k in same_device_keys {
-                if let Some(old_sess) = map.remove(&old_k) {
-                    superseded_list.push((old_k, old_sess));
-                }
-            }
-            let sess = map
-                .get_mut(key)
-                .filter(|s| s.id == sess_id)
-                .ok_or_else(|| anyhow!("session {key} (id={sess_id}) replaced during handshake"))?;
-            let dp = sess.data_port;
-            let tw = sess.telemetry_writer.clone();
-            let now = Instant::now();
-            sess.handshake = Some(hs.clone());
-            sess.authorized = true;
-            sess.authorized_at = Some(now);
-            sess.data_detached_at = None;
-            sess.last_activity = now;
-            (tw, dp, superseded_list)
+        let Some((tel_writer, data_port, superseded)) =
+            self.commit_authorized_handshake(key, sess_id, &fingerprint, &hs)?
+        else {
+            return Ok(());
         };
         for (old_k, old_sess) in superseded {
             self.teardown_session(&old_k, Some(old_sess));

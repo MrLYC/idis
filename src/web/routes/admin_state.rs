@@ -424,39 +424,67 @@ pub(super) fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Re
     )
 }
 
-pub(super) fn handle_admin_settings(
-    stream: &mut WebStream,
-    peer: SocketAddr,
-    state: &Arc<WebState>,
-    body: &[u8],
-    admin_cookie: Option<&str>,
-    secure_attr: &str,
-) -> Result<()> {
-    let Ok(payload) = serde_json::from_slice::<UpdateSettingsReq>(body) else {
-        return send_json(
-            stream,
-            "400 Bad Request",
-            &[],
-            &serde_json::json!({ "error": "invalid json" }),
-        );
-    };
+struct SettingsError {
+    status: &'static str,
+    message: String,
+}
+
+impl SettingsError {
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: "400 Bad Request",
+            message: message.into(),
+        }
+    }
+}
+
+fn send_settings_error(stream: &mut WebStream, err: SettingsError) -> Result<()> {
+    send_json(
+        stream,
+        err.status,
+        &[],
+        &serde_json::json!({ "error": err.message }),
+    )
+}
+
+fn validate_fallible_paths_and_gestures(
+    payload: &UpdateSettingsReq,
+) -> std::result::Result<(), SettingsError> {
+    // Pre-validate all fallible settings (`gestures`, `ffmpeg_path`, `screenshot_dir`) BEFORE
+    // mutating any runtime state so invalid payloads never leave partial settings applied.
+    if let Some(ref g) = payload.gestures {
+        let mut probe = g.clone();
+        if let Err(e) = probe.validate_and_normalize() {
+            return Err(SettingsError::bad_request(format!("{e:#}")));
+        }
+    }
+    if let Some(ref raw_ffmpeg) = payload.ffmpeg_path {
+        if let Err(e) = crate::user_config::normalize_ffmpeg_path(raw_ffmpeg) {
+            return Err(SettingsError::bad_request(format!("{e:#}")));
+        }
+    }
+    if let Some(ref raw_dir) = payload.screenshot_dir {
+        if let Err(e) = crate::user_config::normalize_screenshot_dir(raw_dir) {
+            return Err(SettingsError::bad_request(format!("{e:#}")));
+        }
+    }
+    Ok(())
+}
+
+fn validate_settings_request(
+    state: &WebState,
+    payload: &UpdateSettingsReq,
+) -> std::result::Result<(), SettingsError> {
     if let Some(hours) = payload.admin_cookie_ttl_hours {
         if !(crate::user_config::MIN_ADMIN_COOKIE_TTL_HOURS
             ..=crate::user_config::MAX_ADMIN_COOKIE_TTL_HOURS)
             .contains(&hours)
         {
-            return send_json(
-                stream,
-                "400 Bad Request",
-                &[],
-                &serde_json::json!({
-                    "error": format!(
-                        "管理员登录 Cookie 有效期需在 {} ~ {} 小时之间",
-                        crate::user_config::MIN_ADMIN_COOKIE_TTL_HOURS,
-                        crate::user_config::MAX_ADMIN_COOKIE_TTL_HOURS
-                    )
-                }),
-            );
+            return Err(SettingsError::bad_request(format!(
+                "管理员登录 Cookie 有效期需在 {} ~ {} 小时之间",
+                crate::user_config::MIN_ADMIN_COOKIE_TTL_HOURS,
+                crate::user_config::MAX_ADMIN_COOKIE_TTL_HOURS
+            )));
         }
     }
     // Pre-validate `view_token` length and `web_screen_mode` support/quota BEFORE mutating any
@@ -464,12 +492,7 @@ pub(super) fn handle_admin_settings(
     if payload.disable_view_token != Some(true) && payload.rotate_view_token != Some(true) {
         if let Some(ref tok) = payload.view_token {
             if tok.trim().len() < 4 {
-                return send_json(
-                    stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": "观看口令长度至少 4 位" }),
-                );
+                return Err(SettingsError::bad_request("观看口令长度至少 4 位"));
             }
         }
     }
@@ -488,95 +511,41 @@ pub(super) fn handle_admin_settings(
             payload.max_extended_screens,
             payload.max_web_viewers,
         ) {
-            return send_json(
-                stream,
-                "400 Bad Request",
-                &[],
-                &serde_json::json!({ "error": format!("{e:#}") }),
-            );
+            return Err(SettingsError::bad_request(format!("{e:#}")));
         }
     }
     if payload.reset_video == Some(true) && state.registry.is_config_corrupt() {
-        return send_json(
-            stream,
-            "409 Conflict",
-            &[],
-            &serde_json::json!({
-                "error": "配置文件存在语法错误，当前处于只读保护模式；请先在「配置文件」修复并保存有效 YAML 后再重置视频设置"
-            }),
-        );
+        return Err(SettingsError {
+            status: "409 Conflict",
+            message: "配置文件存在语法错误，当前处于只读保护模式；请先在「配置文件」修复并保存有效 YAML 后再重置视频设置".to_string(),
+        });
     }
-    // Pre-validate all fallible settings (`gestures`, `ffmpeg_path`, `screenshot_dir`) BEFORE
-    // mutating any runtime state so invalid payloads never leave partial settings applied.
-    if let Some(ref g) = payload.gestures {
-        let mut probe = g.clone();
-        if let Err(e) = probe.validate_and_normalize() {
-            return send_json(
-                stream,
-                "400 Bad Request",
-                &[],
-                &serde_json::json!({ "error": format!("{e:#}") }),
-            );
-        }
-    }
-    if let Some(ref raw_ffmpeg) = payload.ffmpeg_path {
-        if let Err(e) = crate::user_config::normalize_ffmpeg_path(raw_ffmpeg) {
-            return send_json(
-                stream,
-                "400 Bad Request",
-                &[],
-                &serde_json::json!({ "error": format!("{e:#}") }),
-            );
-        }
-    }
-    if let Some(ref raw_dir) = payload.screenshot_dir {
-        if let Err(e) = crate::user_config::normalize_screenshot_dir(raw_dir) {
-            return send_json(
-                stream,
-                "400 Bad Request",
-                &[],
-                &serde_json::json!({ "error": format!("{e:#}") }),
-            );
-        }
-    }
+    validate_fallible_paths_and_gestures(payload)
+}
 
-    // Batch all YAML persistence writes inside this request into ONE single atomic fsync on drop.
-    let _save_batch = state.registry.begin_config_save_batch();
-
+fn apply_core_and_input_settings(
+    state: &WebState,
+    payload: &mut UpdateSettingsReq,
+) -> std::result::Result<(), SettingsError> {
     if let Some(allow) = payload.allow_input {
         state.registry.set_input_allowed(allow);
     }
     if let Some(allow_annot) = payload.allow_annotations {
         state.registry.set_allow_annotations(allow_annot);
     }
-    if let Some(hotkeys) = payload.global_hotkeys {
+    if let Some(hotkeys) = payload.global_hotkeys.take() {
         if let Err(e) = state.registry.set_global_hotkeys(hotkeys) {
-            return send_json(
-                stream,
-                "400 Bad Request",
-                &[],
-                &serde_json::json!({ "error": format!("{e:#}") }),
-            );
+            return Err(SettingsError::bad_request(format!("{e:#}")));
         }
     }
-    if let Some(gestures) = payload.gestures {
+    if let Some(gestures) = payload.gestures.take() {
         if let Err(e) = state.registry.set_gestures_config(gestures) {
-            return send_json(
-                stream,
-                "400 Bad Request",
-                &[],
-                &serde_json::json!({ "error": format!("{e:#}") }),
-            );
+            return Err(SettingsError::bad_request(format!("{e:#}")));
         }
     }
     if let Some(ref raw_ffmpeg) = payload.ffmpeg_path {
         if let Err(e) = state.registry.set_ffmpeg_path(raw_ffmpeg) {
-            return send_json(
-                stream,
-                "400 Bad Request",
-                &[],
-                &serde_json::json!({ "error": format!("{e:#}") }),
-            );
+            return Err(SettingsError::bad_request(format!("{e:#}")));
         }
     }
     if let Some(imode) = payload.ipad_screen_mode {
@@ -594,6 +563,10 @@ pub(super) fn handle_admin_settings(
     if let Some(wcc) = payload.web_client_cursor {
         state.registry.set_web_client_cursor(wcc);
     }
+    Ok(())
+}
+
+fn apply_viewer_limit_and_approval_settings(state: &WebState, payload: &UpdateSettingsReq) {
     if let Some(wra) = payload.web_require_approval {
         let prev_wra = state.registry.is_web_require_approval();
         state.registry.set_web_require_approval(wra);
@@ -625,6 +598,9 @@ pub(super) fn handle_admin_settings(
     } else if let Some(mif) = payload.max_in_flight {
         state.registry.set_max_in_flight(mif);
     }
+}
+
+fn apply_lock_power_and_polling_settings(state: &WebState, payload: &mut UpdateSettingsReq) {
     if let Some(la) = payload.lock_action {
         state.registry.set_lock_action(la);
     }
@@ -640,7 +616,7 @@ pub(super) fn handle_admin_settings(
     if let Some(auto_lock) = payload.auto_lock_on_disconnect_secs {
         state.registry.set_auto_lock_on_disconnect_secs(auto_lock);
     }
-    if let Some(lpp) = payload.low_power_policy {
+    if let Some(lpp) = payload.low_power_policy.take() {
         state.registry.set_low_power_policy(lpp);
         state.p2p.set_enabled(state.registry.is_p2p_relay_enabled());
     }
@@ -666,13 +642,20 @@ pub(super) fn handle_admin_settings(
         state.registry.set_p2p_relay_enabled(p2p_en);
         state.p2p.set_enabled(state.registry.is_p2p_relay_enabled());
     }
+}
+
+fn apply_security_and_wifi_settings(
+    peer: SocketAddr,
+    state: &WebState,
+    payload: &mut UpdateSettingsReq,
+) -> std::result::Result<bool, SettingsError> {
     if let Some(secs) = payload.port_idle_close_secs {
         state.registry.set_port_idle_close_secs(secs);
     }
     if let Some(secs) = payload.wifi_send_timeout_secs {
         state.registry.set_wifi_send_timeout_secs(secs);
     }
-    if let Some(pp) = payload.power_policy {
+    if let Some(pp) = payload.power_policy.take() {
         state.registry.set_power_policy(pp);
     }
     if let Some(hours) = payload.trust_ttl_hours {
@@ -700,20 +683,15 @@ pub(super) fn handle_admin_settings(
             if state.stopping.load(Ordering::Acquire)
                 || state.global_stop.load(Ordering::Acquire)
             {
-                return send_json(
-                    stream,
-                    "503 Service Unavailable",
-                    &[],
-                    &serde_json::json!({ "error": "server is shutting down" }),
-                );
+                return Err(SettingsError {
+                    status: "503 Service Unavailable",
+                    message: "server is shutting down".to_string(),
+                });
             }
             if let Err(e) = state.wifi_controller.start() {
-                return send_json(
-                    stream,
-                    "400 Bad Request",
-                    &[],
-                    &serde_json::json!({ "error": format!("开启 iPad Wi-Fi 端口失败: {e:#}") }),
-                );
+                return Err(SettingsError::bad_request(format!(
+                    "开启 iPad Wi-Fi 端口失败: {e:#}"
+                )));
             }
             info!("[web {peer}] Admin enabled iPad Wi-Fi listener");
         } else {
@@ -721,38 +699,37 @@ pub(super) fn handle_admin_settings(
             info!("[web {peer}] Admin disabled iPad Wi-Fi listener");
         }
     }
+    Ok(refresh_admin_cookie)
+}
+
+fn apply_web_screen_and_screenshot_settings(
+    state: &WebState,
+    payload: &UpdateSettingsReq,
+) -> std::result::Result<(), SettingsError> {
     if let Some(ref wmirror) = payload.web_mirror_screen {
         let _ = state.registry.set_web_mirror_screen(wmirror);
     }
     if let Some(mode) = payload.web_screen_mode {
         if let Err(e) = state.registry.set_web_screen_mode(mode) {
-            return send_json(
-                stream,
-                "400 Bad Request",
-                &[],
-                &serde_json::json!({ "error": format!("{e:#}") }),
-            );
+            return Err(SettingsError::bad_request(format!("{e:#}")));
         }
     } else if let Some(indep) = payload.web_independent_screen {
         if let Err(e) = state.registry.set_web_independent_screen(indep) {
-            return send_json(
-                stream,
-                "400 Bad Request",
-                &[],
-                &serde_json::json!({ "error": format!("{e:#}") }),
-            );
+            return Err(SettingsError::bad_request(format!("{e:#}")));
         }
     }
     if let Some(ref raw_dir) = payload.screenshot_dir {
         if let Err(e) = state.registry.set_screenshot_dir(raw_dir) {
-            return send_json(
-                stream,
-                "400 Bad Request",
-                &[],
-                &serde_json::json!({ "error": format!("{e:#}") }),
-            );
+            return Err(SettingsError::bad_request(format!("{e:#}")));
         }
     }
+    Ok(())
+}
+
+fn apply_video_settings(
+    state: &WebState,
+    payload: &UpdateSettingsReq,
+) -> std::result::Result<(), SettingsError> {
     if payload.reset_video == Some(true) {
         if let Err(e) = state.registry.reset_video_settings() {
             let status = if state.registry.is_config_corrupt() {
@@ -760,12 +737,10 @@ pub(super) fn handle_admin_settings(
             } else {
                 "500 Internal Server Error"
             };
-            return send_json(
-                stream,
+            return Err(SettingsError {
                 status,
-                &[],
-                &serde_json::json!({ "error": format!("{e:#}") }),
-            );
+                message: format!("{e:#}"),
+            });
         }
         state.registry.set_client_cursor(false);
         state.registry.set_sidecar_touch(true);
@@ -779,26 +754,28 @@ pub(super) fn handle_admin_settings(
         state.p2p.set_enabled(state.registry.is_p2p_relay_enabled());
         let _ = state.registry.set_web_screen_mode(WebScreenMode::FollowIpad);
     }
-    if payload.reset_video != Some(true)
-        && payload.reset_web_video != Some(true)
-        && (payload.quality.is_some()
-            || payload.width.is_some()
-            || payload.height.is_some()
-            || payload.fps.is_some()
-            || payload.bitrate_mbps.is_some()
-            || payload.hidpi.is_some()
-            || payload.integer_scale.is_some()
-            || payload.max_pixel_edge.is_some()
-            || payload.adaptive_quality.is_some()
-            || payload.abr_sensitivity.is_some()
-            || payload.half_fps_when_unfocused.is_some()
-            || payload.web_quality.is_some()
-            || payload.web_width.is_some()
-            || payload.web_height.is_some()
-            || payload.web_fps.is_some()
-            || payload.web_bitrate_mbps.is_some()
-            || payload.web_hidpi.is_some()
-            || payload.web_max_pixel_edge.is_some())
+    let has_video_patch = [
+        payload.quality.is_some(),
+        payload.width.is_some(),
+        payload.height.is_some(),
+        payload.fps.is_some(),
+        payload.bitrate_mbps.is_some(),
+        payload.hidpi.is_some(),
+        payload.integer_scale.is_some(),
+        payload.max_pixel_edge.is_some(),
+        payload.adaptive_quality.is_some(),
+        payload.abr_sensitivity.is_some(),
+        payload.half_fps_when_unfocused.is_some(),
+        payload.web_quality.is_some(),
+        payload.web_width.is_some(),
+        payload.web_height.is_some(),
+        payload.web_fps.is_some(),
+        payload.web_bitrate_mbps.is_some(),
+        payload.web_hidpi.is_some(),
+        payload.web_max_pixel_edge.is_some(),
+    ]
+    .contains(&true);
+    if payload.reset_video != Some(true) && payload.reset_web_video != Some(true) && has_video_patch
     {
         let _ = state.registry.update_video_settings(VideoSettingsPatch {
             quality: payload.quality,
@@ -821,6 +798,14 @@ pub(super) fn handle_admin_settings(
             web_max_pixel_edge: payload.web_max_pixel_edge,
         });
     }
+    Ok(())
+}
+
+fn apply_view_token_and_tuning_settings(
+    peer: SocketAddr,
+    state: &Arc<WebState>,
+    payload: &mut UpdateSettingsReq,
+) -> std::result::Result<Option<String>, SettingsError> {
     let mut generated_token: Option<String> = None;
     if payload.disable_view_token == Some(true) {
         state.set_view_token(None);
@@ -830,15 +815,10 @@ pub(super) fn handle_admin_settings(
         state.set_view_token(Some(tok.clone()));
         generated_token = Some(tok);
         info!("[web {peer}] Admin generated a new web extended-screen viewer passcode");
-    } else if let Some(tok) = payload.view_token {
+    } else if let Some(tok) = payload.view_token.take() {
         let trimmed = tok.trim().to_string();
         if trimmed.len() < 4 {
-            return send_json(
-                stream,
-                "400 Bad Request",
-                &[],
-                &serde_json::json!({ "error": "观看口令长度至少 4 位" }),
-            );
+            return Err(SettingsError::bad_request("观看口令长度至少 4 位"));
         }
         state.set_view_token(Some(trimmed));
         info!("[web {peer}] Admin updated web extended-screen viewer passcode");
@@ -847,6 +827,31 @@ pub(super) fn handle_admin_settings(
         let cat = payload.tuning_category.as_deref().unwrap_or("other");
         crate::metrics::inc_diagnostics_tuning_action(cat, action);
     }
+    Ok(generated_token)
+}
+
+fn apply_all_admin_settings(
+    peer: SocketAddr,
+    state: &Arc<WebState>,
+    payload: &mut UpdateSettingsReq,
+) -> std::result::Result<(bool, Option<String>), SettingsError> {
+    apply_core_and_input_settings(state, payload)?;
+    apply_viewer_limit_and_approval_settings(state, payload);
+    apply_lock_power_and_polling_settings(state, payload);
+    let refresh_admin_cookie = apply_security_and_wifi_settings(peer, state, payload)?;
+    apply_web_screen_and_screenshot_settings(state, payload)?;
+    apply_video_settings(state, payload)?;
+    let generated_token = apply_view_token_and_tuning_settings(peer, state, payload)?;
+    Ok((refresh_admin_cookie, generated_token))
+}
+
+fn build_settings_response(
+    state: &WebState,
+    generated_token: Option<String>,
+    refresh_admin_cookie: bool,
+    admin_cookie: Option<&str>,
+    secure_attr: &str,
+) -> (Vec<String>, serde_json::Value) {
     let active_view_token = state.view_token.lock().unwrap().clone();
     let viewer_addr = state.viewer_addr();
     let mut extra_headers: Vec<String> = Vec::new();
@@ -911,6 +916,44 @@ pub(super) fn handle_admin_settings(
             serde_json::json!(state.registry.global_hotkeys()),
         );
     }
+    (extra_headers, resp)
+}
+
+pub(super) fn handle_admin_settings(
+    stream: &mut WebStream,
+    peer: SocketAddr,
+    state: &Arc<WebState>,
+    body: &[u8],
+    admin_cookie: Option<&str>,
+    secure_attr: &str,
+) -> Result<()> {
+    let Ok(mut payload) = serde_json::from_slice::<UpdateSettingsReq>(body) else {
+        return send_json(
+            stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": "invalid json" }),
+        );
+    };
+    if let Err(err) = validate_settings_request(state, &payload) {
+        return send_settings_error(stream, err);
+    }
+
+    // Batch all YAML persistence writes inside this request into ONE single atomic fsync on drop.
+    let _save_batch = state.registry.begin_config_save_batch();
+
+    let (refresh_admin_cookie, generated_token) =
+        match apply_all_admin_settings(peer, state, &mut payload) {
+            Ok(outcome) => outcome,
+            Err(err) => return send_settings_error(stream, err),
+        };
+    let (extra_headers, resp) = build_settings_response(
+        state,
+        generated_token,
+        refresh_admin_cookie,
+        admin_cookie,
+        secure_attr,
+    );
     send_json(stream, "200 OK", &extra_headers, &resp)
 }
 

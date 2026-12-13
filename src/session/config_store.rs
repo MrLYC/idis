@@ -410,17 +410,7 @@ impl SessionRegistry {
         self.apply_user_config_locked(tx, cfg, persist)
     }
 
-    fn apply_user_config_locked(
-        &self,
-        _tx: std::sync::MutexGuard<'_, ()>,
-        mut cfg: UserConfigFile,
-        persist: bool,
-    ) -> Result<UserConfigFile> {
-        cfg.validate_and_normalize()?;
-        if !self.supports_independent_web_screen() && cfg.web_screen_mode == WebScreenMode::Independent {
-            cfg.web_screen_mode = WebScreenMode::FollowIpad;
-            cfg.web_independent_screen = false;
-        }
+    fn validate_independent_web_quota(&self, cfg: &UserConfigFile) -> Result<()> {
         // Pre-validate Independent virtual-display quota BEFORE writing disk (P2-C6 / CFG-3).
         if cfg.web_screen_mode == WebScreenMode::Independent
             && !cfg.low_power
@@ -445,12 +435,10 @@ impl SessionRegistry {
                 }
             }
         }
-        // Keep `baseline_cfg` with the user's pre-low-power settings intact on disk & in
-        // `persisted_baseline` (CFG-4: reloading/saving YAML with `low_power: true` must remain
-        // reversible when turning low-power OFF!), while deriving `eff_cfg` with low-power runtime
-        // invariants enforced for active execution.
-        let baseline_cfg = cfg.clone();
-        let mut eff_cfg = cfg;
+        Ok(())
+    }
+
+    fn derive_effective_user_config(mut eff_cfg: UserConfigFile) -> UserConfigFile {
         eff_cfg.low_power_policy.normalize();
         if eff_cfg.low_power {
             let lpp = eff_cfg.low_power_policy.clone();
@@ -470,31 +458,39 @@ impl SessionRegistry {
                 eff_cfg.polling = lpp.polling;
             }
         }
+        eff_cfg
+    }
+
+    fn commit_user_config_persistence(
+        &self,
+        baseline_cfg: UserConfigFile,
+        trusted_devices: Vec<TrustedDevice>,
+        persist: bool,
+    ) -> Result<Vec<String>> {
         // Write to disk AND atomically update `persisted_baseline` + `trust_store` + corrupt flag
         // inside ONE `settings_save_lock` critical section BEFORE slow capture reconfigures so
         // concurrent `persist_config_patch` calls can never snapshot stale pre-revoke `trusted_devices`
         // back onto disk (Iter-6 P1-C2 / CFG-3).
-        let prev_fps: Vec<String> = {
-            let _guard = self.settings_save_lock.lock().unwrap();
-            if persist {
-                if let Some(ref path) = self.config_path {
-                    save_yaml_file(path, &baseline_cfg)?;
-                }
+        let _guard = self.settings_save_lock.lock().unwrap();
+        if persist {
+            if let Some(ref path) = self.config_path {
+                save_yaml_file(path, &baseline_cfg)?;
             }
-            self.config_read_only_corrupt.store(false, Ordering::Release);
-            *self.config_parse_error.lock().unwrap() = None;
-            *self.persisted_baseline.lock().unwrap() = baseline_cfg;
-            let prev: Vec<String> = self
-                .trust_store
-                .list()
-                .into_iter()
-                .map(|d| d.fingerprint)
-                .collect();
-            self.trust_store
-                .replace_all_in_memory(eff_cfg.trusted_devices.clone());
-            prev
-        };
+        }
+        self.config_read_only_corrupt.store(false, Ordering::Release);
+        *self.config_parse_error.lock().unwrap() = None;
+        *self.persisted_baseline.lock().unwrap() = baseline_cfg;
+        let prev: Vec<String> = self
+            .trust_store
+            .list()
+            .into_iter()
+            .map(|d| d.fingerprint)
+            .collect();
+        self.trust_store.replace_all_in_memory(trusted_devices);
+        Ok(prev)
+    }
 
+    fn apply_input_and_low_power_fields(&self, eff_cfg: &UserConfigFile) {
         let prev_allow = self.allow_input.swap(eff_cfg.allow_input, Ordering::AcqRel);
         self.allow_annotations
             .store(eff_cfg.allow_annotations, Ordering::Release);
@@ -503,7 +499,8 @@ impl SessionRegistry {
             *hk = eff_cfg.global_hotkeys.clone();
         }
         if self.backend.supports_global_hotkeys() {
-            let bindings = crate::user_config::resolve_global_hotkey_bindings(&eff_cfg.global_hotkeys);
+            let bindings =
+                crate::user_config::resolve_global_hotkey_bindings(&eff_cfg.global_hotkeys);
             self.backend.set_global_hotkeys(&bindings);
         }
         if prev_allow && !eff_cfg.allow_input {
@@ -532,6 +529,9 @@ impl SessionRegistry {
         }
         self.p2p_relay_enabled
             .store(eff_cfg.p2p_relay_enabled, Ordering::Release);
+    }
+
+    fn apply_misc_and_policy_fields(&self, eff_cfg: &UserConfigFile) {
         *self.polling.lock().unwrap() = eff_cfg.polling.clone();
         *self.active_preset.lock().unwrap() = eff_cfg.active_preset.clone();
         *self.presets.lock().unwrap() = eff_cfg.presets.clone();
@@ -602,29 +602,63 @@ impl SessionRegistry {
         self.notify_lifecycle_wakeup();
         self.refresh_lock_policy_if_locked();
         let _ = self.set_web_screen_mode_inner(eff_cfg.web_screen_mode, false);
+    }
+
+    fn user_config_to_video_patch(eff_cfg: &UserConfigFile) -> VideoSettingsPatch {
+        VideoSettingsPatch {
+            width: Some(eff_cfg.ipad.width),
+            height: Some(eff_cfg.ipad.height),
+            fps: Some(eff_cfg.ipad.fps),
+            bitrate_mbps: Some(eff_cfg.ipad.bitrate_mbps),
+            hidpi: Some(eff_cfg.ipad.hidpi),
+            integer_scale: Some(eff_cfg.ipad.integer_scale),
+            max_pixel_edge: Some(eff_cfg.ipad.max_pixel_edge),
+            adaptive_quality: Some(eff_cfg.ipad.adaptive_quality),
+            abr_sensitivity: Some(eff_cfg.ipad.abr_sensitivity),
+            half_fps_when_unfocused: Some(eff_cfg.ipad.half_fps_when_unfocused),
+            web_width: Some(eff_cfg.web.width),
+            web_height: Some(eff_cfg.web.height),
+            web_fps: Some(eff_cfg.web.fps),
+            web_bitrate_mbps: Some(eff_cfg.web.bitrate_mbps),
+            web_hidpi: Some(eff_cfg.web.hidpi),
+            web_max_pixel_edge: Some(eff_cfg.web.max_pixel_edge),
+            ..Default::default()
+        }
+    }
+
+    fn apply_user_config_locked(
+        &self,
+        _tx: std::sync::MutexGuard<'_, ()>,
+        mut cfg: UserConfigFile,
+        persist: bool,
+    ) -> Result<UserConfigFile> {
+        cfg.validate_and_normalize()?;
+        if !self.supports_independent_web_screen()
+            && cfg.web_screen_mode == WebScreenMode::Independent
+        {
+            cfg.web_screen_mode = WebScreenMode::FollowIpad;
+            cfg.web_independent_screen = false;
+        }
+        self.validate_independent_web_quota(&cfg)?;
+        // Keep `baseline_cfg` with the user's pre-low-power settings intact on disk & in
+        // `persisted_baseline` (CFG-4: reloading/saving YAML with `low_power: true` must remain
+        // reversible when turning low-power OFF!), while deriving `eff_cfg` with low-power runtime
+        // invariants enforced for active execution.
+        let baseline_cfg = cfg.clone();
+        let eff_cfg = Self::derive_effective_user_config(cfg);
+        let prev_fps = self.commit_user_config_persistence(
+            baseline_cfg,
+            eff_cfg.trusted_devices.clone(),
+            persist,
+        )?;
+
+        self.apply_input_and_low_power_fields(&eff_cfg);
+        self.apply_misc_and_policy_fields(&eff_cfg);
 
         // Do NOT overwrite per-device preferences when loading/applying the full YAML file, and do
         // NOT perform redundant disk writes here (already persisted cleanly above when `persist == true`).
         let _ = self.update_video_settings_inner(
-            VideoSettingsPatch {
-                width: Some(eff_cfg.ipad.width),
-                height: Some(eff_cfg.ipad.height),
-                fps: Some(eff_cfg.ipad.fps),
-                bitrate_mbps: Some(eff_cfg.ipad.bitrate_mbps),
-                hidpi: Some(eff_cfg.ipad.hidpi),
-                integer_scale: Some(eff_cfg.ipad.integer_scale),
-                max_pixel_edge: Some(eff_cfg.ipad.max_pixel_edge),
-                adaptive_quality: Some(eff_cfg.ipad.adaptive_quality),
-                abr_sensitivity: Some(eff_cfg.ipad.abr_sensitivity),
-                half_fps_when_unfocused: Some(eff_cfg.ipad.half_fps_when_unfocused),
-                web_width: Some(eff_cfg.web.width),
-                web_height: Some(eff_cfg.web.height),
-                web_fps: Some(eff_cfg.web.fps),
-                web_bitrate_mbps: Some(eff_cfg.web.bitrate_mbps),
-                web_hidpi: Some(eff_cfg.web.hidpi),
-                web_max_pixel_edge: Some(eff_cfg.web.max_pixel_edge),
-                ..Default::default()
-            },
+            Self::user_config_to_video_patch(&eff_cfg),
             false,
             false,
         );
@@ -837,198 +871,208 @@ impl SessionRegistry {
         self.update_video_settings_inner(patch, true, true)
     }
 
-    fn update_video_settings_inner(
-        &self,
-        patch: VideoSettingsPatch,
-        persist: bool,
-        record_device_prefs: bool,
-    ) -> Result<VideoSettings> {
-        let affects_ipad = patch.quality.is_some()
+    fn patch_affects_ipad(patch: &VideoSettingsPatch) -> bool {
+        patch.quality.is_some()
             || patch.width.is_some()
             || patch.height.is_some()
             || patch.fps.is_some()
             || patch.bitrate_mbps.is_some()
             || patch.hidpi.is_some()
             || patch.integer_scale.is_some()
-            || patch.max_pixel_edge.is_some();
-        let affects_web = patch.web_quality.is_some()
+            || patch.max_pixel_edge.is_some()
+    }
+
+    fn patch_affects_web(patch: &VideoSettingsPatch) -> bool {
+        patch.web_quality.is_some()
             || patch.web_width.is_some()
             || patch.web_height.is_some()
             || patch.web_fps.is_some()
             || patch.web_bitrate_mbps.is_some()
             || patch.web_hidpi.is_some()
-            || patch.web_max_pixel_edge.is_some();
-        let low_power_enforce = persist && self.is_low_power_video_overridden();
-        let lpp_video = if low_power_enforce {
-            Some(self.low_power_policy())
+            || patch.web_max_pixel_edge.is_some()
+    }
+
+    fn normalize_hidpi(h: u32) -> u32 {
+        if h >= 2 { 2 } else { 1 }
+    }
+
+    fn normalize_pixel_edge(edge: u32) -> u32 {
+        if edge == 0 {
+            0
         } else {
-            None
-        };
-        let (updated, persist_ipad_fps, persist_ipad_br, persist_ipad_hidpi, persist_ipad_edge) = {
-            let mut v = self.video.lock().unwrap();
-            let mut want_fps = v.fps;
-            let mut want_br = v.bitrate_mbps;
-            let mut want_hidpi = v.hidpi;
-            let mut want_edge = v.max_pixel_edge;
-            if let Some(q) = patch.quality {
-                let (f, b) = q.defaults();
-                want_fps = f;
-                want_br = b;
-                if !low_power_enforce {
-                    v.fps = f;
-                    v.bitrate_mbps = b;
-                    v.quality = q;
-                }
-            }
-            if let Some(fps) = patch.fps {
-                let clamped = fps.clamp(5, 120);
-                want_fps = clamped;
-                if !low_power_enforce {
-                    v.fps = clamped;
-                }
-            }
-            if let Some(br) = patch.bitrate_mbps {
-                let clamped = br.clamp(2, 60);
-                want_br = clamped;
-                if !low_power_enforce {
-                    v.bitrate_mbps = clamped;
-                }
-            }
-            if let Some(h) = patch.hidpi {
-                let clamped = if h >= 2 { 2 } else { 1 };
-                want_hidpi = clamped;
-                if !low_power_enforce {
-                    v.hidpi = clamped;
-                }
-            }
-            if let Some(ref lpp) = lpp_video {
-                // Keep configured low-power video caps enforced while low_power + override_video
-                // is active; user's requested values are saved into persisted_baseline + snapshot.
-                v.fps = lpp.fps;
-                v.bitrate_mbps = lpp.bitrate_mbps;
-                v.hidpi = lpp.hidpi;
-                v.quality = QualityPreset::from_fps_bitrate(lpp.fps, lpp.bitrate_mbps);
-            }
-            if let Some(int_scale) = patch.integer_scale {
-                v.integer_scale = int_scale;
-            }
-            if let Some(edge) = patch.max_pixel_edge {
-                let norm = if edge == 0 {
-                    0
-                } else {
-                    edge.clamp(640, WEB_MAX_PIXEL_EDGE) & !1
-                };
-                want_edge = norm;
-                if let Some(ref lpp) = lpp_video {
-                    v.max_pixel_edge = lpp.clamp_pixel_edge(norm);
-                } else {
-                    v.max_pixel_edge = norm;
-                }
-            } else if let Some(ref lpp) = lpp_video {
-                v.max_pixel_edge = lpp.clamp_pixel_edge(v.max_pixel_edge);
-            }
-            if let Some(adaptive) = patch.adaptive_quality {
-                v.adaptive_quality = adaptive;
-            }
-            if let Some(sens) = patch.abr_sensitivity {
-                v.abr_sensitivity = sens;
-            }
-            if let Some(half_fps) = patch.half_fps_when_unfocused {
-                v.half_fps_when_unfocused = half_fps;
-            }
-            if let Some(w) = patch.width {
-                v.width = if w == 0 { 0 } else { w.clamp(320, 3840) & !1 };
-            }
-            if let Some(h) = patch.height {
-                v.height = if h == 0 { 0 } else { h.clamp(240, 2160) & !1 };
-            }
-            // If only one of width/height is zero, treat both as auto (0x0)
-            if v.width == 0 || v.height == 0 {
-                v.width = 0;
-                v.height = 0;
-            }
-            if !low_power_enforce
-                && patch.quality.is_none()
-                && (patch.fps.is_some() || patch.bitrate_mbps.is_some())
-            {
-                v.quality = QualityPreset::from_fps_bitrate(v.fps, v.bitrate_mbps);
-            }
+            edge.clamp(640, WEB_MAX_PIXEL_EDGE) & !1
+        }
+    }
 
-            // Independent standalone Web extended-screen video settings
-            if let Some(wq) = patch.web_quality {
-                let (f, b) = wq.defaults();
-                v.web_fps = f;
-                v.web_bitrate_mbps = b;
-                v.web_quality = wq;
+    fn normalize_dim_pair(w: &mut u32, h: &mut u32) {
+        if *w == 0 || *h == 0 {
+            *w = 0;
+            *h = 0;
+        }
+    }
+
+    fn apply_ipad_rate_and_hidpi_patch(
+        v: &mut VideoSettings,
+        patch: &VideoSettingsPatch,
+        low_power_enforce: bool,
+        lpp_video: Option<&crate::user_config::LowPowerConfig>,
+    ) -> (u32, u32, u32, u32) {
+        let mut want_fps = v.fps;
+        let mut want_br = v.bitrate_mbps;
+        let mut want_hidpi = v.hidpi;
+        let mut want_edge = v.max_pixel_edge;
+        if let Some(q) = patch.quality {
+            let (f, b) = q.defaults();
+            want_fps = f;
+            want_br = b;
+            if !low_power_enforce {
+                v.fps = f;
+                v.bitrate_mbps = b;
+                v.quality = q;
             }
-            if let Some(ww) = patch.web_width {
-                v.web_width = if ww >= 320 {
-                    ww.clamp(320, 3840) & !1
-                } else {
-                    0
-                };
+        }
+        if let Some(fps) = patch.fps {
+            let clamped = fps.clamp(5, 120);
+            want_fps = clamped;
+            if !low_power_enforce {
+                v.fps = clamped;
             }
-            if let Some(wh) = patch.web_height {
-                v.web_height = if wh >= 240 {
-                    wh.clamp(240, 2160) & !1
-                } else {
-                    0
-                };
+        }
+        if let Some(br) = patch.bitrate_mbps {
+            let clamped = br.clamp(2, 60);
+            want_br = clamped;
+            if !low_power_enforce {
+                v.bitrate_mbps = clamped;
             }
-            if v.web_width == 0 || v.web_height == 0 {
-                v.web_width = 0;
-                v.web_height = 0;
+        }
+        if let Some(h) = patch.hidpi {
+            let clamped = Self::normalize_hidpi(h);
+            want_hidpi = clamped;
+            if !low_power_enforce {
+                v.hidpi = clamped;
             }
-            if let Some(wfps) = patch.web_fps {
-                v.web_fps = wfps.clamp(5, 120);
-            }
-            if let Some(wbr) = patch.web_bitrate_mbps {
-                v.web_bitrate_mbps = wbr.clamp(2, 60);
-            }
-            if let Some(whidpi) = patch.web_hidpi {
-                v.web_hidpi = if whidpi >= 2 { 2 } else { 1 };
-            }
-            if let Some(wedge) = patch.web_max_pixel_edge {
-                v.web_max_pixel_edge = if wedge == 0 {
-                    0
-                } else {
-                    wedge.clamp(640, WEB_MAX_PIXEL_EDGE) & !1
-                };
-            }
-            if patch.web_quality.is_none()
-                && (patch.web_fps.is_some() || patch.web_bitrate_mbps.is_some())
-            {
-                v.web_quality = QualityPreset::from_fps_bitrate(v.web_fps, v.web_bitrate_mbps);
-            }
-            (v.clone(), want_fps, want_br, want_hidpi, want_edge)
-        };
-        if low_power_enforce {
-            if let Ok(mut snap) = self.low_power_snapshot.lock() {
-                if let Some(ref mut s) = *snap {
-                    if patch.quality.is_some() || patch.fps.is_some() {
-                        s.fps = persist_ipad_fps;
-                    }
-                    if patch.quality.is_some() || patch.bitrate_mbps.is_some() {
-                        s.bitrate_mbps = persist_ipad_br;
-                    }
-                    if patch.hidpi.is_some() {
-                        s.hidpi = persist_ipad_hidpi;
-                    }
-                    if patch.max_pixel_edge.is_some() {
-                        s.max_pixel_edge = persist_ipad_edge;
-                    }
+        }
+        if let Some(lpp) = lpp_video {
+            // Keep configured low-power video caps enforced while low_power + override_video
+            // is active; user's requested values are saved into persisted_baseline + snapshot.
+            v.fps = lpp.fps;
+            v.bitrate_mbps = lpp.bitrate_mbps;
+            v.hidpi = lpp.hidpi;
+            v.quality = QualityPreset::from_fps_bitrate(lpp.fps, lpp.bitrate_mbps);
+        }
+        if let Some(edge) = patch.max_pixel_edge {
+            let norm = Self::normalize_pixel_edge(edge);
+            want_edge = norm;
+            v.max_pixel_edge = match lpp_video {
+                Some(lpp) => lpp.clamp_pixel_edge(norm),
+                None => norm,
+            };
+        } else if let Some(lpp) = lpp_video {
+            v.max_pixel_edge = lpp.clamp_pixel_edge(v.max_pixel_edge);
+        }
+        (want_fps, want_br, want_hidpi, want_edge)
+    }
+
+    fn apply_ipad_layout_and_flags_patch(
+        v: &mut VideoSettings,
+        patch: &VideoSettingsPatch,
+        low_power_enforce: bool,
+    ) {
+        if let Some(int_scale) = patch.integer_scale {
+            v.integer_scale = int_scale;
+        }
+        if let Some(adaptive) = patch.adaptive_quality {
+            v.adaptive_quality = adaptive;
+        }
+        if let Some(sens) = patch.abr_sensitivity {
+            v.abr_sensitivity = sens;
+        }
+        if let Some(half_fps) = patch.half_fps_when_unfocused {
+            v.half_fps_when_unfocused = half_fps;
+        }
+        if let Some(w) = patch.width {
+            v.width = if w == 0 { 0 } else { w.clamp(320, 3840) & !1 };
+        }
+        if let Some(h) = patch.height {
+            v.height = if h == 0 { 0 } else { h.clamp(240, 2160) & !1 };
+        }
+        // If only one of width/height is zero, treat both as auto (0x0)
+        Self::normalize_dim_pair(&mut v.width, &mut v.height);
+        if !low_power_enforce
+            && patch.quality.is_none()
+            && (patch.fps.is_some() || patch.bitrate_mbps.is_some())
+        {
+            v.quality = QualityPreset::from_fps_bitrate(v.fps, v.bitrate_mbps);
+        }
+    }
+
+    fn apply_web_video_patch(v: &mut VideoSettings, patch: &VideoSettingsPatch) {
+        // Independent standalone Web extended-screen video settings
+        if let Some(wq) = patch.web_quality {
+            let (f, b) = wq.defaults();
+            v.web_fps = f;
+            v.web_bitrate_mbps = b;
+            v.web_quality = wq;
+        }
+        if let Some(ww) = patch.web_width {
+            v.web_width = if ww >= 320 {
+                ww.clamp(320, 3840) & !1
+            } else {
+                0
+            };
+        }
+        if let Some(wh) = patch.web_height {
+            v.web_height = if wh >= 240 {
+                wh.clamp(240, 2160) & !1
+            } else {
+                0
+            };
+        }
+        Self::normalize_dim_pair(&mut v.web_width, &mut v.web_height);
+        if let Some(wfps) = patch.web_fps {
+            v.web_fps = wfps.clamp(5, 120);
+        }
+        if let Some(wbr) = patch.web_bitrate_mbps {
+            v.web_bitrate_mbps = wbr.clamp(2, 60);
+        }
+        if let Some(whidpi) = patch.web_hidpi {
+            v.web_hidpi = Self::normalize_hidpi(whidpi);
+        }
+        if let Some(wedge) = patch.web_max_pixel_edge {
+            v.web_max_pixel_edge = Self::normalize_pixel_edge(wedge);
+        }
+        if patch.web_quality.is_none()
+            && (patch.web_fps.is_some() || patch.web_bitrate_mbps.is_some())
+        {
+            v.web_quality = QualityPreset::from_fps_bitrate(v.web_fps, v.web_bitrate_mbps);
+        }
+    }
+
+    fn update_low_power_snapshot_from_patch(
+        &self,
+        patch: &VideoSettingsPatch,
+        desired: (u32, u32, u32, u32),
+    ) {
+        let (persist_ipad_fps, persist_ipad_br, persist_ipad_hidpi, persist_ipad_edge) = desired;
+        if let Ok(mut snap) = self.low_power_snapshot.lock() {
+            if let Some(ref mut s) = *snap {
+                if patch.quality.is_some() || patch.fps.is_some() {
+                    s.fps = persist_ipad_fps;
+                }
+                if patch.quality.is_some() || patch.bitrate_mbps.is_some() {
+                    s.bitrate_mbps = persist_ipad_br;
+                }
+                if patch.hidpi.is_some() {
+                    s.hidpi = persist_ipad_hidpi;
+                }
+                if patch.max_pixel_edge.is_some() {
+                    s.max_pixel_edge = persist_ipad_edge;
                 }
             }
         }
-        if affects_ipad {
-            // Bump iPad generation so iPad ABR controllers reset cleanly to Tier 0 for the new target.
-            self.ipad_video_settings_gen.fetch_add(1, Ordering::AcqRel);
-        }
-        if affects_web {
-            // Bump Web generation independently so standalone Web ABR resets cleanly without cross-talk.
-            self.web_video_settings_gen.fetch_add(1, Ordering::AcqRel);
-        }
+    }
 
+    fn log_video_settings_updated(updated: &VideoSettings) {
         info!(
             "Runtime video settings updated: ipad={}x{} {}fps {}Mbps {}x max_edge={} abr={}; web={}x{} {}fps {}Mbps {}x max_edge={}",
             updated.width,
@@ -1068,279 +1112,347 @@ impl SessionRegistry {
                 "web_quality": updated.web_quality,
             }),
         );
+    }
+
+    fn record_connected_device_video_prefs(
+        &self,
+        patch: &VideoSettingsPatch,
+        updated: &VideoSettings,
+        desired: (u32, u32, u32, u32),
+    ) {
+        let (persist_ipad_fps, persist_ipad_br, persist_ipad_hidpi, persist_ipad_edge) = desired;
+        let connected_fps: Vec<String> = {
+            let map = self.sessions.lock().unwrap();
+            map.values()
+                .filter(|s| s.authorized)
+                .filter_map(|s| s.fingerprint.clone())
+                .collect()
+        };
+        let has_dims = patch.width.is_some() || patch.height.is_some();
+        let prefs = DevicePreferences {
+            width: has_dims.then_some(updated.width),
+            height: has_dims.then_some(updated.height),
+            fps: if patch.quality.is_some() || patch.fps.is_some() {
+                Some(persist_ipad_fps)
+            } else {
+                None
+            },
+            bitrate_mbps: if patch.quality.is_some() || patch.bitrate_mbps.is_some() {
+                Some(persist_ipad_br)
+            } else {
+                None
+            },
+            hidpi: patch.hidpi.map(|_| persist_ipad_hidpi),
+            max_pixel_edge: patch.max_pixel_edge.map(|_| persist_ipad_edge),
+            adaptive_quality: patch.adaptive_quality.map(|_| updated.adaptive_quality),
+        };
+        if !prefs.is_empty() {
+            for fp in connected_fps {
+                if let Err(e) = self.trust_store.update_device_prefs(&fp, prefs.clone()) {
+                    warn!("Failed to persist device preferences for {fp}: {e:#}");
+                }
+            }
+        }
+    }
+
+    fn reconfigure_active_ipad_captures(&self, updated: &VideoSettings, supports_hidpi: bool) {
+        if let Ok(mut lf) = self.last_ipad_web_frame.lock() {
+            *lf = None;
+        }
+        let lp_video = self.is_low_power_video_overridden();
+        type SharedCapture = Arc<Mutex<Box<dyn CaptureHandle>>>;
+        struct IpadReconfigureTarget {
+            key: String,
+            w: u32,
+            h: u32,
+            fps: u32,
+            br: u32,
+            eff_hidpi: u32,
+            eff_edge: u32,
+            hdl: SharedCapture,
+        }
+        let session_targets: Vec<IpadReconfigureTarget> = {
+            let map = self.sessions.lock().unwrap();
+            map.iter()
+                .filter_map(|(k, s)| {
+                    let hdl = s.capture.as_ref()?.handle.clone();
+                    let dev_prefs = s
+                        .fingerprint
+                        .as_deref()
+                        .and_then(|fp| self.trust_store.get_device(fp))
+                        .map(|d| d.prefs);
+                    let eff_vs =
+                        Self::overlay_device_prefs(updated.clone(), dev_prefs.as_ref(), lp_video);
+                    let eff_hidpi = if supports_hidpi { eff_vs.hidpi } else { 1 };
+                    let fallback_edge = if eff_vs.max_pixel_edge >= 640 {
+                        eff_vs.max_pixel_edge
+                    } else {
+                        IPAD_MAX_PIXEL_EDGE
+                    };
+                    let (w, h, eff_edge) = if let Some(ref hs) = s.handshake {
+                        let (rw, rh) =
+                            Self::resolve_dimensions_for_settings(hs, &eff_vs, supports_hidpi);
+                        (rw, rh, Self::effective_ipad_max_pixel_edge(hs, &eff_vs))
+                    } else if eff_vs.width >= 320 && eff_vs.height >= 240 {
+                        (eff_vs.width, eff_vs.height, fallback_edge)
+                    } else {
+                        (1024, 768, fallback_edge)
+                    };
+                    Some(IpadReconfigureTarget {
+                        key: k.clone(),
+                        w,
+                        h,
+                        fps: eff_vs.fps,
+                        br: eff_vs.bitrate_mbps,
+                        eff_hidpi,
+                        eff_edge,
+                        hdl,
+                    })
+                })
+                .collect()
+        };
+        for t in session_targets {
+            self.notify_lifecycle_wakeup();
+            if let Ok(mut g) = t.hdl.lock() {
+                if let Err(e) = g.reconfigure(t.w, t.h, t.fps, t.br, t.eff_hidpi, t.eff_edge) {
+                    let err_msg = format!("{e:#}");
+                    crate::log_events::emit(
+                        crate::log_events::LogEvent::LiveVideoReconfigureFailed {
+                            session: crate::log_events::Sensitive(t.key.as_str()),
+                            err: crate::log_events::Scrubbed(&err_msg),
+                        },
+                    );
+                }
+            }
+            self.notify_lifecycle_wakeup();
+        }
+    }
+
+    fn reconfigure_standalone_web_capture(&self, updated: &VideoSettings, supports_hidpi: bool) {
+        let standalone_hdl = {
+            let guard = self.standalone_web_capture.lock().unwrap();
+            guard.as_ref().map(|c| c.handle.clone())
+        };
+        if let Some(hdl) = standalone_hdl {
+            if let Ok(mut lf) = self.last_standalone_web_frame.lock() {
+                *lf = None;
+            }
+            let (w, h) = self.resolve_web_dimensions(updated);
+            let web_hidpi = if supports_hidpi { updated.web_hidpi } else { 1 };
+            let web_edge = Self::effective_web_max_pixel_edge(updated);
+            self.notify_lifecycle_wakeup();
+            if let Ok(mut g) = hdl.lock() {
+                if let Err(e) = g.reconfigure(
+                    w,
+                    h,
+                    updated.web_fps,
+                    updated.web_bitrate_mbps,
+                    web_hidpi,
+                    web_edge,
+                ) {
+                    warn!("Live standalone Web capture reconfigure failed: {e:#}");
+                }
+            }
+            self.notify_lifecycle_wakeup();
+        }
+    }
+
+    fn reconfigure_custom_web_captures(&self, updated: &VideoSettings, supports_hidpi: bool) {
+        let custom_hdls: Vec<(String, super::flow_control::SharedCaptureHandle, (u32, u32))> = {
+            let guard = self.custom_web_captures.lock().unwrap();
+            guard
+                .iter()
+                .map(|(tid, c)| {
+                    let sz = c
+                        .actual_size
+                        .lock()
+                        .map(|g| *g)
+                        .unwrap_or((updated.web_width, updated.web_height));
+                    (tid.clone(), c.handle.clone(), sz)
+                })
+                .collect()
+        };
+        if custom_hdls.is_empty() {
+            return;
+        }
+        let web_hidpi = if supports_hidpi { updated.web_hidpi } else { 1 };
+        let web_edge = Self::effective_web_max_pixel_edge(updated);
+        for (tid, hdl, (cur_w, cur_h)) in custom_hdls {
+            let (rw, rh) = if tid == "independent" || tid == "main" {
+                self.resolve_web_dimensions(updated)
+            } else if cur_w >= 320 && cur_h >= 240 {
+                (cur_w, cur_h)
+            } else {
+                self.resolve_web_dimensions(updated)
+            };
+            if let Ok(mut g) = hdl.lock() {
+                if let Err(e) = g.reconfigure(
+                    rw,
+                    rh,
+                    updated.web_fps,
+                    updated.web_bitrate_mbps,
+                    web_hidpi,
+                    web_edge,
+                ) {
+                    warn!("Live custom Web capture ({tid}) reconfigure failed: {e:#}");
+                }
+            }
+        }
+        self.notify_lifecycle_wakeup();
+    }
+
+    fn reconfigure_active_web_captures(&self, updated: &VideoSettings, supports_hidpi: bool) {
+        self.bump_web_source_epoch();
+        if let Ok(mut clf) = self.custom_web_last_frames.lock() {
+            clf.clear();
+        }
+        self.reconfigure_standalone_web_capture(updated, supports_hidpi);
+        self.reconfigure_custom_web_captures(updated, supports_hidpi);
+    }
+
+    fn patch_persisted_ipad_video(
+        c: &mut UserConfigFile,
+        patch: &VideoSettingsPatch,
+        updated: &VideoSettings,
+        desired: (u32, u32, u32, u32),
+    ) {
+        let (persist_ipad_fps, persist_ipad_br, persist_ipad_hidpi, persist_ipad_edge) = desired;
+        if patch.width.is_some() || patch.height.is_some() {
+            c.ipad.width = updated.width;
+            c.ipad.height = updated.height;
+        }
+        if patch.quality.is_some() || patch.fps.is_some() {
+            c.ipad.fps = persist_ipad_fps;
+        }
+        if patch.quality.is_some() || patch.bitrate_mbps.is_some() {
+            c.ipad.bitrate_mbps = persist_ipad_br;
+        }
+        if patch.hidpi.is_some() {
+            c.ipad.hidpi = persist_ipad_hidpi;
+        }
+        if patch.integer_scale.is_some() {
+            c.ipad.integer_scale = updated.integer_scale;
+        }
+        if patch.max_pixel_edge.is_some() {
+            c.ipad.max_pixel_edge = persist_ipad_edge;
+        }
+        if patch.adaptive_quality.is_some() {
+            c.ipad.adaptive_quality = updated.adaptive_quality;
+        }
+        if patch.abr_sensitivity.is_some() {
+            c.ipad.abr_sensitivity = updated.abr_sensitivity;
+        }
+        if patch.half_fps_when_unfocused.is_some() {
+            c.ipad.half_fps_when_unfocused = updated.half_fps_when_unfocused;
+        }
+    }
+
+    fn patch_persisted_web_video(
+        c: &mut UserConfigFile,
+        patch: &VideoSettingsPatch,
+        updated: &VideoSettings,
+    ) {
+        if patch.web_width.is_some() {
+            c.web.width = updated.web_width;
+        }
+        if patch.web_height.is_some() {
+            c.web.height = updated.web_height;
+        }
+        if patch.web_quality.is_some() || patch.web_fps.is_some() {
+            c.web.fps = updated.web_fps;
+        }
+        if patch.web_quality.is_some() || patch.web_bitrate_mbps.is_some() {
+            c.web.bitrate_mbps = updated.web_bitrate_mbps;
+        }
+        if patch.web_hidpi.is_some() {
+            c.web.hidpi = updated.web_hidpi;
+        }
+        if patch.web_max_pixel_edge.is_some() {
+            c.web.max_pixel_edge = updated.web_max_pixel_edge;
+        }
+    }
+
+    fn persist_video_settings_patch(
+        &self,
+        patch: &VideoSettingsPatch,
+        updated: &VideoSettings,
+        desired: (u32, u32, u32, u32),
+        affects_ipad: bool,
+        affects_web: bool,
+    ) {
+        let clears_preset = affects_ipad
+            || affects_web
+            || patch.adaptive_quality.is_some()
+            || patch.abr_sensitivity.is_some()
+            || patch.half_fps_when_unfocused.is_some();
+        if clears_preset {
+            *self.active_preset.lock().unwrap() = None;
+        }
+        // Only patch fields explicitly included in `patch` so temporary CLI overrides
+        // (e.g. `--fps 60` or `--bitrate-mbps 24`) never leak into `~/.config/idis.yaml`
+        // when the user updates an unrelated field.
+        self.persist_config_patch(|c| {
+            if clears_preset {
+                c.active_preset = None;
+            }
+            Self::patch_persisted_ipad_video(c, patch, updated, desired);
+            Self::patch_persisted_web_video(c, patch, updated);
+        });
+    }
+
+    fn update_video_settings_inner(
+        &self,
+        patch: VideoSettingsPatch,
+        persist: bool,
+        record_device_prefs: bool,
+    ) -> Result<VideoSettings> {
+        let affects_ipad = Self::patch_affects_ipad(&patch);
+        let affects_web = Self::patch_affects_web(&patch);
+        let low_power_enforce = persist && self.is_low_power_video_overridden();
+        let lpp_video = low_power_enforce.then(|| self.low_power_policy());
+        let (updated, desired) = {
+            let mut v = self.video.lock().unwrap();
+            let desired = Self::apply_ipad_rate_and_hidpi_patch(
+                &mut v,
+                &patch,
+                low_power_enforce,
+                lpp_video.as_ref(),
+            );
+            Self::apply_ipad_layout_and_flags_patch(&mut v, &patch, low_power_enforce);
+            Self::apply_web_video_patch(&mut v, &patch);
+            (v.clone(), desired)
+        };
+        if low_power_enforce {
+            self.update_low_power_snapshot_from_patch(&patch, desired);
+        }
+        if affects_ipad {
+            // Bump iPad generation so iPad ABR controllers reset cleanly to Tier 0 for the new target.
+            self.ipad_video_settings_gen.fetch_add(1, Ordering::AcqRel);
+        }
+        if affects_web {
+            // Bump Web generation independently so standalone Web ABR resets cleanly without cross-talk.
+            self.web_video_settings_gen.fetch_add(1, Ordering::AcqRel);
+        }
+
+        Self::log_video_settings_updated(&updated);
 
         let supports_hidpi = self.backend.supports_hidpi();
         // Record updated iPad preferences onto currently connected trusted devices so each device
         // reconnects with its saved preferences automatically in `~/.config/idis.yaml`.
         if (affects_ipad || patch.adaptive_quality.is_some()) && record_device_prefs {
-            let connected_fps: Vec<String> = {
-                let map = self.sessions.lock().unwrap();
-                map.values()
-                    .filter(|s| s.authorized)
-                    .filter_map(|s| s.fingerprint.clone())
-                    .collect()
-            };
-            let prefs = DevicePreferences {
-                width: if patch.width.is_some() || patch.height.is_some() {
-                    Some(updated.width)
-                } else {
-                    None
-                },
-                height: if patch.width.is_some() || patch.height.is_some() {
-                    Some(updated.height)
-                } else {
-                    None
-                },
-                fps: if patch.quality.is_some() || patch.fps.is_some() {
-                    Some(persist_ipad_fps)
-                } else {
-                    None
-                },
-                bitrate_mbps: if patch.quality.is_some() || patch.bitrate_mbps.is_some() {
-                    Some(persist_ipad_br)
-                } else {
-                    None
-                },
-                hidpi: patch.hidpi.map(|_| persist_ipad_hidpi),
-                max_pixel_edge: patch.max_pixel_edge.map(|_| persist_ipad_edge),
-                adaptive_quality: patch.adaptive_quality.map(|_| updated.adaptive_quality),
-            };
-            if !prefs.is_empty() {
-                for fp in connected_fps {
-                    if let Err(e) = self.trust_store.update_device_prefs(&fp, prefs.clone()) {
-                        warn!("Failed to persist device preferences for {fp}: {e:#}");
-                    }
-                }
-            }
+            self.record_connected_device_video_prefs(&patch, &updated, desired);
         }
         // Hot-reconfigure active iPad captures only when iPad-affecting parameters changed,
         // respecting each trusted device's persisted `DevicePreferences` overlay (P2-B2).
         if affects_ipad {
-            if let Ok(mut lf) = self.last_ipad_web_frame.lock() {
-                *lf = None;
-            }
-            let lp_video = self.is_low_power_video_overridden();
-            type SharedCapture = Arc<Mutex<Box<dyn CaptureHandle>>>;
-            struct IpadReconfigureTarget {
-                key: String,
-                w: u32,
-                h: u32,
-                fps: u32,
-                br: u32,
-                eff_hidpi: u32,
-                eff_edge: u32,
-                hdl: SharedCapture,
-            }
-            let session_targets: Vec<IpadReconfigureTarget> = {
-                let map = self.sessions.lock().unwrap();
-                map.iter()
-                    .filter_map(|(k, s)| {
-                        let hdl = s.capture.as_ref()?.handle.clone();
-                        let dev_prefs = s
-                            .fingerprint
-                            .as_deref()
-                            .and_then(|fp| self.trust_store.get_device(fp))
-                            .map(|d| d.prefs);
-                        let eff_vs =
-                            Self::overlay_device_prefs(updated.clone(), dev_prefs.as_ref(), lp_video);
-                        let eff_hidpi = if supports_hidpi { eff_vs.hidpi } else { 1 };
-                        let (w, h, eff_edge) = if let Some(ref hs) = s.handshake {
-                            let (rw, rh) =
-                                Self::resolve_dimensions_for_settings(hs, &eff_vs, supports_hidpi);
-                            (rw, rh, Self::effective_ipad_max_pixel_edge(hs, &eff_vs))
-                        } else if eff_vs.width >= 320 && eff_vs.height >= 240 {
-                            (
-                                eff_vs.width,
-                                eff_vs.height,
-                                if eff_vs.max_pixel_edge >= 640 {
-                                    eff_vs.max_pixel_edge
-                                } else {
-                                    IPAD_MAX_PIXEL_EDGE
-                                },
-                            )
-                        } else {
-                            (
-                                1024,
-                                768,
-                                if eff_vs.max_pixel_edge >= 640 {
-                                    eff_vs.max_pixel_edge
-                                } else {
-                                    IPAD_MAX_PIXEL_EDGE
-                                },
-                            )
-                        };
-                        Some(IpadReconfigureTarget {
-                            key: k.clone(),
-                            w,
-                            h,
-                            fps: eff_vs.fps,
-                            br: eff_vs.bitrate_mbps,
-                            eff_hidpi,
-                            eff_edge,
-                            hdl,
-                        })
-                    })
-                    .collect()
-            };
-            for t in session_targets {
-                self.notify_lifecycle_wakeup();
-                if let Ok(mut g) = t.hdl.lock() {
-                    if let Err(e) = g.reconfigure(t.w, t.h, t.fps, t.br, t.eff_hidpi, t.eff_edge) {
-                        let err_msg = format!("{e:#}");
-                        crate::log_events::emit(
-                            crate::log_events::LogEvent::LiveVideoReconfigureFailed {
-                                session: crate::log_events::Sensitive(t.key.as_str()),
-                                err: crate::log_events::Scrubbed(&err_msg),
-                            },
-                        );
-                    }
-                }
-                self.notify_lifecycle_wakeup();
-            }
+            self.reconfigure_active_ipad_captures(&updated, supports_hidpi);
         }
-
         // Hot-reconfigure standalone Web capture only when Web-affecting parameters changed.
         if affects_web {
-            self.bump_web_source_epoch();
-            if let Ok(mut clf) = self.custom_web_last_frames.lock() {
-                clf.clear();
-            }
-            let standalone_hdl = {
-                let guard = self.standalone_web_capture.lock().unwrap();
-                guard.as_ref().map(|c| c.handle.clone())
-            };
-            if let Some(hdl) = standalone_hdl {
-                if let Ok(mut lf) = self.last_standalone_web_frame.lock() {
-                    *lf = None;
-                }
-                let (w, h) = self.resolve_web_dimensions(&updated);
-                let web_hidpi = if supports_hidpi { updated.web_hidpi } else { 1 };
-                let web_edge = Self::effective_web_max_pixel_edge(&updated);
-                self.notify_lifecycle_wakeup();
-                if let Ok(mut g) = hdl.lock() {
-                    if let Err(e) = g.reconfigure(
-                        w,
-                        h,
-                        updated.web_fps,
-                        updated.web_bitrate_mbps,
-                        web_hidpi,
-                        web_edge,
-                    ) {
-                        warn!("Live standalone Web capture reconfigure failed: {e:#}");
-                    }
-                }
-                self.notify_lifecycle_wakeup();
-            }
-            let custom_hdls: Vec<(String, super::flow_control::SharedCaptureHandle, (u32, u32))> = {
-                let guard = self.custom_web_captures.lock().unwrap();
-                guard
-                    .iter()
-                    .map(|(tid, c)| {
-                        let sz = c
-                            .actual_size
-                            .lock()
-                            .map(|g| *g)
-                            .unwrap_or((updated.web_width, updated.web_height));
-                        (tid.clone(), c.handle.clone(), sz)
-                    })
-                    .collect()
-            };
-            if !custom_hdls.is_empty() {
-                let web_hidpi = if supports_hidpi { updated.web_hidpi } else { 1 };
-                let web_edge = Self::effective_web_max_pixel_edge(&updated);
-                for (tid, hdl, (cur_w, cur_h)) in custom_hdls {
-                    let (rw, rh) = if tid == "independent" || tid == "main" {
-                        self.resolve_web_dimensions(&updated)
-                    } else if cur_w >= 320 && cur_h >= 240 {
-                        (cur_w, cur_h)
-                    } else {
-                        self.resolve_web_dimensions(&updated)
-                    };
-                    if let Ok(mut g) = hdl.lock() {
-                        if let Err(e) = g.reconfigure(
-                            rw,
-                            rh,
-                            updated.web_fps,
-                            updated.web_bitrate_mbps,
-                            web_hidpi,
-                            web_edge,
-                        ) {
-                            warn!("Live custom Web capture ({tid}) reconfigure failed: {e:#}");
-                        }
-                    }
-                }
-                self.notify_lifecycle_wakeup();
-            }
+            self.reconfigure_active_web_captures(&updated, supports_hidpi);
         }
-
         if persist {
-            if affects_ipad
-                || affects_web
-                || patch.adaptive_quality.is_some()
-                || patch.abr_sensitivity.is_some()
-                || patch.half_fps_when_unfocused.is_some()
-            {
-                *self.active_preset.lock().unwrap() = None;
-            }
-            // Only patch fields explicitly included in `patch` so temporary CLI overrides
-            // (e.g. `--fps 60` or `--bitrate-mbps 24`) never leak into `~/.config/idis.yaml`
-            // when the user updates an unrelated field.
-            self.persist_config_patch(|c| {
-                if affects_ipad
-                    || affects_web
-                    || patch.adaptive_quality.is_some()
-                    || patch.abr_sensitivity.is_some()
-                    || patch.half_fps_when_unfocused.is_some()
-                {
-                    c.active_preset = None;
-                }
-                if patch.width.is_some() || patch.height.is_some() {
-                    c.ipad.width = updated.width;
-                    c.ipad.height = updated.height;
-                }
-                if patch.quality.is_some() || patch.fps.is_some() {
-                    c.ipad.fps = persist_ipad_fps;
-                }
-                if patch.quality.is_some() || patch.bitrate_mbps.is_some() {
-                    c.ipad.bitrate_mbps = persist_ipad_br;
-                }
-                if patch.hidpi.is_some() {
-                    c.ipad.hidpi = persist_ipad_hidpi;
-                }
-                if patch.integer_scale.is_some() {
-                    c.ipad.integer_scale = updated.integer_scale;
-                }
-                if patch.max_pixel_edge.is_some() {
-                    c.ipad.max_pixel_edge = persist_ipad_edge;
-                }
-                if patch.adaptive_quality.is_some() {
-                    c.ipad.adaptive_quality = updated.adaptive_quality;
-                }
-                if patch.abr_sensitivity.is_some() {
-                    c.ipad.abr_sensitivity = updated.abr_sensitivity;
-                }
-                if patch.half_fps_when_unfocused.is_some() {
-                    c.ipad.half_fps_when_unfocused = updated.half_fps_when_unfocused;
-                }
-                if patch.web_width.is_some() {
-                    c.web.width = updated.web_width;
-                }
-                if patch.web_height.is_some() {
-                    c.web.height = updated.web_height;
-                }
-                if patch.web_quality.is_some() || patch.web_fps.is_some() {
-                    c.web.fps = updated.web_fps;
-                }
-                if patch.web_quality.is_some() || patch.web_bitrate_mbps.is_some() {
-                    c.web.bitrate_mbps = updated.web_bitrate_mbps;
-                }
-                if patch.web_hidpi.is_some() {
-                    c.web.hidpi = updated.web_hidpi;
-                }
-                if patch.web_max_pixel_edge.is_some() {
-                    c.web.max_pixel_edge = updated.web_max_pixel_edge;
-                }
-            });
+            self.persist_video_settings_patch(&patch, &updated, desired, affects_ipad, affects_web);
         }
         Ok(updated)
     }

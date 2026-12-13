@@ -1496,18 +1496,10 @@ pub fn start_web_server_with_listener(
     )
 }
 
-/// Start the Web Admin Console & Extended-Screen Viewer server with optional TLS (`rustls` / Tailscale cert).
-#[allow(clippy::too_many_arguments)]
-pub fn start_web_server_with_options(
+fn bind_web_admin_listener(
     bind_addr: &str,
-    admin_token_opt: Option<String>,
-    view_token_opt: Option<String>,
-    registry: Arc<SessionRegistry>,
-    logs: LogBuffer,
-    global_stop: Arc<AtomicBool>,
     prebound_listener: Option<TcpListener>,
-    tls_runtime: Option<tls::TlsRuntime>,
-) -> Result<WebServerHandle> {
+) -> Result<(TcpListener, SocketAddr)> {
     let listener = match prebound_listener {
         Some(l) => l,
         None => {
@@ -1525,7 +1517,14 @@ pub fn start_web_server_with_options(
     #[cfg(not(unix))]
     listener.set_nonblocking(false)?;
     let addr = listener.local_addr()?;
+    Ok((listener, addr))
+}
 
+fn resolve_startup_tokens(
+    addr: SocketAddr,
+    admin_token_opt: Option<String>,
+    view_token_opt: Option<String>,
+) -> (Option<String>, bool, Option<String>) {
     let (admin_token, admin_token_generated) = match admin_token_opt
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -1537,6 +1536,301 @@ pub fn start_web_server_with_options(
     let view_token = view_token_opt
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    (admin_token, admin_token_generated, view_token)
+}
+
+fn handle_power_wifi_toggle(st: &WebState, open: bool) -> bool {
+    if open {
+        if st.stopping.load(Ordering::Acquire) || st.global_stop.load(Ordering::Acquire) {
+            return false;
+        }
+        if st.wifi_controller.is_running() {
+            return false;
+        }
+        match st.wifi_controller.start() {
+            Ok(_) => true,
+            Err(e) => {
+                warn!("Power policy failed to reopen iPad Wi-Fi listener: {e:#}");
+                false
+            }
+        }
+    } else if st.wifi_controller.is_running() {
+        st.wifi_controller.stop()
+    } else {
+        false
+    }
+}
+
+fn handle_power_web_toggle(st: &Arc<WebState>, open: bool) -> bool {
+    if open {
+        if st.stopping.load(Ordering::Acquire)
+            || st.global_stop.load(Ordering::Acquire)
+            || st.registry.is_low_power()
+        {
+            return false;
+        }
+        if st.viewer_addr().is_some() && st.registry.max_web_viewers() > 0 {
+            return false;
+        }
+        if st.view_token.lock().unwrap().is_none() {
+            st.set_view_token(Some(generate_random_hex(8)));
+        }
+        st.registry.auto_open_web_viewers_runtime();
+        st.sync_viewer_listener();
+        st.viewer_addr().is_some()
+    } else {
+        let was_open = st.viewer_addr().is_some() || st.registry.max_web_viewers() > 0;
+        if !was_open {
+            return false;
+        }
+        st.registry.set_max_web_viewers_runtime(0);
+        st.sync_viewer_listener();
+        true
+    }
+}
+
+/// Wire Web Admin approval queue, cancellation hook & dynamic Viewer listener lifecycle hooks into
+/// `SessionRegistry` using `Weak` references so `SessionRegistry <-> WebState` never forms an Arc cycle.
+fn wire_registry_callbacks(registry: &Arc<SessionRegistry>, state: &Arc<WebState>) {
+    let st_weak = Arc::downgrade(state);
+    registry.set_confirm_handler(Arc::new(move |dev| {
+        st_weak
+            .upgrade()
+            .map(|st| st.enqueue_pending_approval(dev))
+            .unwrap_or(ConfirmDecision::Deny)
+    }));
+    let st_cancel_weak = Arc::downgrade(state);
+    registry.set_cancel_pending_handler(Arc::new(move |sid, addr| {
+        if let Some(st) = st_cancel_weak.upgrade() {
+            st.cancel_pending_approvals(sid, addr);
+        }
+    }));
+    let st_viewer_weak = Arc::downgrade(state);
+    registry.set_web_viewer_limit_handler(Arc::new(move |max_viewers| {
+        if let Some(st) = st_viewer_weak.upgrade() {
+            if max_viewers == 0 {
+                st.clear_preview_access();
+            }
+            st.sync_viewer_listener();
+        }
+    }));
+    let st_close_web_weak = Arc::downgrade(state);
+    registry.set_close_web_sharing_handler(Arc::new(move || {
+        if let Some(st) = st_close_web_weak.upgrade() {
+            let was_open = st.view_token.lock().unwrap().is_some() || st.viewer_addr().is_some();
+            st.set_view_token(None);
+            was_open
+        } else {
+            false
+        }
+    }));
+    let st_pwr_wifi_weak = Arc::downgrade(state);
+    registry.set_power_wifi_toggle_handler(Arc::new(move |open| {
+        st_pwr_wifi_weak
+            .upgrade()
+            .is_some_and(|st| handle_power_wifi_toggle(&st, open))
+    }));
+    let st_pwr_web_weak = Arc::downgrade(state);
+    registry.set_power_web_toggle_handler(Arc::new(move |open| {
+        st_pwr_web_weak
+            .upgrade()
+            .is_some_and(|st| handle_power_web_toggle(&st, open))
+    }));
+}
+
+/// Allow interactive terminal input (y/o/n + Enter) to resolve pending Web approvals
+/// simultaneously so users watching the terminal can approve without switching to the browser.
+fn spawn_tty_approval_thread(state: &Arc<WebState>, global_stop: &Arc<AtomicBool>) {
+    if !std::io::stdin().is_terminal() {
+        return;
+    }
+    let st_tty = state.clone();
+    let stop_tty = global_stop.clone();
+    let _ = thread::Builder::new()
+        .name("web-tty-approval".to_string())
+        .spawn(move || {
+            let stdin = std::io::stdin();
+            let mut line = String::new();
+            while !stop_tty.load(Ordering::SeqCst) {
+                line.clear();
+                match stdin.read_line(&mut line) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        let decision = match line.trim().to_ascii_lowercase().as_str() {
+                            "y" | "yes" => Some(ConfirmDecision::AllowAndTrust),
+                            "o" | "once" => Some(ConfirmDecision::AllowOnce),
+                            "n" | "no" | "d" | "deny" => Some(ConfirmDecision::Deny),
+                            _ => None,
+                        };
+                        let Some(dec) = decision else {
+                            continue;
+                        };
+                        let latest_id = {
+                            let list = st_tty.pending_approvals.lock().unwrap();
+                            list.last().map(|s| s.id)
+                        };
+                        if let Some(id) = latest_id {
+                            match st_tty.resolve_pending_approval(id, dec, false) {
+                                Ok(true) => {
+                                    info!(
+                                        "[TRUST] Terminal resolved pending approval #{id} => {dec:?}"
+                                    );
+                                }
+                                Err(msg) => {
+                                    println!("[TRUST] {msg}");
+                                    let _ = std::io::stdout().flush();
+                                    warn!("[TRUST] {msg}");
+                                }
+                                Ok(false) => {}
+                            }
+                        } else {
+                            println!("[TRUST] 当前没有待审批的连接（可能已在网页端处理）。");
+                            let _ = std::io::stdout().flush();
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+}
+
+fn spawn_admin_accept_thread(
+    listener: TcpListener,
+    state: &Arc<WebState>,
+    local_stop: &Arc<AtomicBool>,
+    global_stop: &Arc<AtomicBool>,
+) -> Result<(Arc<crate::transport::WakePipe>, thread::JoinHandle<()>)> {
+    let wake = Arc::new(
+        crate::transport::WakePipe::new().context("failed to create Web accept wake pipe")?,
+    );
+    let stop_a = local_stop.clone();
+    let stop_g = global_stop.clone();
+    let wake_loop = wake.clone();
+    let st_loop = state.clone();
+    let thread = thread::spawn(move || {
+        run_web_accept_loop(
+            listener,
+            wake_loop,
+            st_loop,
+            stop_a,
+            stop_g,
+            ListenerScope::Admin,
+        );
+    });
+    Ok((wake, thread))
+}
+
+fn merge_min_wait(next_wait: &mut Option<Duration>, candidate: Duration) {
+    *next_wait = Some(next_wait.map_or(candidate, |cur| cur.min(candidate)));
+}
+
+fn run_watchdog_maintenance_tick(
+    st_watch: &Arc<WebState>,
+    last_trust_refresh: &mut Instant,
+) -> Option<Duration> {
+    let mut next_wait: Option<Duration> = None;
+    let cleanup_mins = st_watch.registry.trust_cleanup_mins();
+    if cleanup_mins > 0 && st_watch.registry.trust_ttl_hours() > 0 {
+        let cleanup_interval = Duration::from_secs(cleanup_mins.saturating_mul(60));
+        let elapsed = last_trust_refresh.elapsed();
+        if elapsed >= cleanup_interval {
+            let _ = st_watch.registry.refresh_trusted_devices(None);
+            *last_trust_refresh = Instant::now();
+            merge_min_wait(&mut next_wait, cleanup_interval);
+        } else {
+            merge_min_wait(&mut next_wait, cleanup_interval.saturating_sub(elapsed));
+        }
+    }
+    let (_has_preview, preview_reap_wait) = st_watch.prune_and_next_preview_reap();
+    if let Some(rem) = preview_reap_wait {
+        merge_min_wait(&mut next_wait, rem.max(Duration::from_millis(250)));
+    }
+    // Always reconcile the ephemeral Viewer listener after pruning expired tickets /
+    // detached preview sessions, even when `port_idle_close_secs == 0` (`SEC-4`).
+    st_watch.sync_viewer_listener();
+    // Evaluate AC / Battery power-source automation (edge-triggered on plug/unplug).
+    let pwr_cfg = st_watch.registry.power_policy();
+    if pwr_cfg.enabled && pwr_cfg.has_any_action() {
+        st_watch.registry.tick_power_policy();
+        let pwr_wait = if st_watch.registry.is_power_events_active() {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_secs(2)
+        };
+        merge_min_wait(&mut next_wait, pwr_wait);
+    }
+    next_wait
+}
+
+fn check_idle_port_closures(st_watch: &WebState, limit: u64, next_wait: &mut Option<Duration>) {
+    let limit_dur = Duration::from_secs(limit);
+    if let Some(v_idle) = st_watch.viewer_idle_duration() {
+        if v_idle >= limit_dur {
+            info!(
+                "Web extended-screen viewer port idle for {}s (limit={}s) — auto-closing.",
+                v_idle.as_secs(),
+                limit
+            );
+            st_watch.registry.set_max_web_viewers_runtime(0);
+        } else {
+            merge_min_wait(next_wait, limit_dur.saturating_sub(v_idle));
+        }
+    }
+    if !st_watch.has_pending_wifi_approval() {
+        if let Some(w_idle) = st_watch.wifi_controller.idle_duration() {
+            if w_idle >= limit_dur {
+                info!(
+                    "iPad Wi-Fi port idle for {}s (limit={}s) — auto-closing.",
+                    w_idle.as_secs(),
+                    limit
+                );
+                st_watch.wifi_controller.stop();
+            } else {
+                merge_min_wait(next_wait, limit_dur.saturating_sub(w_idle));
+            }
+        }
+    }
+}
+
+fn spawn_port_idle_watchdog(
+    st_watch: Arc<WebState>,
+    stop_wa: Arc<AtomicBool>,
+    stop_wg: Arc<AtomicBool>,
+) -> Option<thread::JoinHandle<()>> {
+    thread::Builder::new()
+        .name("web-port-idle-watchdog".to_string())
+        .spawn(move || {
+            let mut last_trust_refresh = Instant::now();
+            while !stop_wa.load(Ordering::SeqCst) && !stop_wg.load(Ordering::SeqCst) {
+                let seq = st_watch.registry.lifecycle_seq();
+                let limit = st_watch.registry.port_idle_close_secs();
+                let mut next_wait = run_watchdog_maintenance_tick(&st_watch, &mut last_trust_refresh);
+                if limit > 0 {
+                    check_idle_port_closures(&st_watch, limit, &mut next_wait);
+                }
+                st_watch
+                    .registry
+                    .wait_lifecycle_since(seq, &stop_wa, &stop_wg, next_wait);
+            }
+        })
+        .ok()
+}
+
+/// Start the Web Admin Console & Extended-Screen Viewer server with optional TLS (`rustls` / Tailscale cert).
+#[allow(clippy::too_many_arguments)]
+pub fn start_web_server_with_options(
+    bind_addr: &str,
+    admin_token_opt: Option<String>,
+    view_token_opt: Option<String>,
+    registry: Arc<SessionRegistry>,
+    logs: LogBuffer,
+    global_stop: Arc<AtomicBool>,
+    prebound_listener: Option<TcpListener>,
+    tls_runtime: Option<tls::TlsRuntime>,
+) -> Result<WebServerHandle> {
+    let (listener, addr) = bind_web_admin_listener(bind_addr, prebound_listener)?;
+    let (admin_token, admin_token_generated, view_token) =
+        resolve_startup_tokens(addr, admin_token_opt, view_token_opt);
 
     let local_stop = Arc::new(AtomicBool::new(false));
     let wifi_controller = Arc::new(crate::transport::wifi::WifiServerController::new(
@@ -1585,252 +1879,14 @@ pub fn start_web_server_with_options(
         active_admin_sse: AtomicUsize::new(0),
     });
 
-    // Wire Web Admin approval queue, cancellation hook & dynamic Viewer listener lifecycle hook into SessionRegistry
-    // using Weak references so `SessionRegistry <-> WebState` never forms a permanent Arc cycle.
-    {
-        let st_weak = Arc::downgrade(&state);
-        registry.set_confirm_handler(Arc::new(move |dev| {
-            st_weak
-                .upgrade()
-                .map(|st| st.enqueue_pending_approval(dev))
-                .unwrap_or(ConfirmDecision::Deny)
-        }));
-        let st_cancel_weak = Arc::downgrade(&state);
-        registry.set_cancel_pending_handler(Arc::new(move |sid, addr| {
-            if let Some(st) = st_cancel_weak.upgrade() {
-                st.cancel_pending_approvals(sid, addr);
-            }
-        }));
-        let st_viewer_weak = Arc::downgrade(&state);
-        registry.set_web_viewer_limit_handler(Arc::new(move |max_viewers| {
-            if let Some(st) = st_viewer_weak.upgrade() {
-                if max_viewers == 0 {
-                    st.clear_preview_access();
-                }
-                st.sync_viewer_listener();
-            }
-        }));
-        let st_close_web_weak = Arc::downgrade(&state);
-        registry.set_close_web_sharing_handler(Arc::new(move || {
-            if let Some(st) = st_close_web_weak.upgrade() {
-                let was_open =
-                    st.view_token.lock().unwrap().is_some() || st.viewer_addr().is_some();
-                st.set_view_token(None);
-                was_open
-            } else {
-                false
-            }
-        }));
-        let st_pwr_wifi_weak = Arc::downgrade(&state);
-        registry.set_power_wifi_toggle_handler(Arc::new(move |open| {
-            let Some(st) = st_pwr_wifi_weak.upgrade() else {
-                return false;
-            };
-            if open {
-                if st.stopping.load(Ordering::Acquire) || st.global_stop.load(Ordering::Acquire) {
-                    return false;
-                }
-                if st.wifi_controller.is_running() {
-                    return false;
-                }
-                match st.wifi_controller.start() {
-                    Ok(_) => true,
-                    Err(e) => {
-                        warn!("Power policy failed to reopen iPad Wi-Fi listener: {e:#}");
-                        false
-                    }
-                }
-            } else if st.wifi_controller.is_running() {
-                st.wifi_controller.stop()
-            } else {
-                false
-            }
-        }));
-        let st_pwr_web_weak = Arc::downgrade(&state);
-        registry.set_power_web_toggle_handler(Arc::new(move |open| {
-            let Some(st) = st_pwr_web_weak.upgrade() else {
-                return false;
-            };
-            if open {
-                if st.stopping.load(Ordering::Acquire)
-                    || st.global_stop.load(Ordering::Acquire)
-                    || st.registry.is_low_power()
-                {
-                    return false;
-                }
-                if st.viewer_addr().is_some() && st.registry.max_web_viewers() > 0 {
-                    return false;
-                }
-                if st.view_token.lock().unwrap().is_none() {
-                    st.set_view_token(Some(generate_random_hex(8)));
-                }
-                st.registry.auto_open_web_viewers_runtime();
-                st.sync_viewer_listener();
-                st.viewer_addr().is_some()
-            } else {
-                let was_open = st.viewer_addr().is_some() || st.registry.max_web_viewers() > 0;
-                if !was_open {
-                    return false;
-                }
-                st.registry.set_max_web_viewers_runtime(0);
-                st.sync_viewer_listener();
-                true
-            }
-        }));
-    }
+    wire_registry_callbacks(&registry, &state);
     // Open the dedicated 0.0.0.0 random-port Web Viewer listener immediately if startup already
     // enables Web viewing (`max_web_viewers > 0` and a view passcode is configured).
     state.sync_viewer_listener();
-    // Also allow interactive terminal input (y/o/n + Enter) to resolve pending Web approvals
-    // simultaneously so users watching the terminal can approve without switching to the browser.
-    if std::io::stdin().is_terminal() {
-        let st_tty = state.clone();
-        let stop_tty = global_stop.clone();
-        let _ = thread::Builder::new()
-            .name("web-tty-approval".to_string())
-            .spawn(move || {
-                let stdin = std::io::stdin();
-                let mut line = String::new();
-                while !stop_tty.load(Ordering::SeqCst) {
-                    line.clear();
-                    match stdin.read_line(&mut line) {
-                        Ok(0) => break,
-                        Ok(_) => {
-                            let decision = match line.trim().to_ascii_lowercase().as_str() {
-                                "y" | "yes" => Some(ConfirmDecision::AllowAndTrust),
-                                "o" | "once" => Some(ConfirmDecision::AllowOnce),
-                                "n" | "no" | "d" | "deny" => Some(ConfirmDecision::Deny),
-                                _ => None,
-                            };
-                            let Some(dec) = decision else {
-                                continue;
-                            };
-                            let latest_id = {
-                                let list = st_tty.pending_approvals.lock().unwrap();
-                                list.last().map(|s| s.id)
-                            };
-                            if let Some(id) = latest_id {
-                                match st_tty.resolve_pending_approval(id, dec, false) {
-                                    Ok(true) => {
-                                        info!("[TRUST] Terminal resolved pending approval #{id} => {dec:?}");
-                                    }
-                                    Err(msg) => {
-                                        println!("[TRUST] {msg}");
-                                        let _ = std::io::stdout().flush();
-                                        warn!("[TRUST] {msg}");
-                                    }
-                                    Ok(false) => {}
-                                }
-                            } else {
-                                println!("[TRUST] 当前没有待审批的连接（可能已在网页端处理）。");
-                                let _ = std::io::stdout().flush();
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-            });
-    }
-
-    let wake = Arc::new(
-        crate::transport::WakePipe::new().context("failed to create Web accept wake pipe")?,
-    );
-    let stop_a = local_stop.clone();
-    let stop_g = global_stop.clone();
-    let wake_loop = wake.clone();
-    let st_loop = state.clone();
-
-    let thread = thread::spawn(move || {
-        run_web_accept_loop(
-            listener,
-            wake_loop,
-            st_loop,
-            stop_a,
-            stop_g,
-            ListenerScope::Admin,
-        );
-    });
-
-    let st_watch = state.clone();
-    let stop_wa = local_stop.clone();
-    let stop_wg = global_stop.clone();
-    let idle_thread = thread::Builder::new()
-        .name("web-port-idle-watchdog".to_string())
-        .spawn(move || {
-            let mut last_trust_refresh = Instant::now();
-            while !stop_wa.load(Ordering::SeqCst) && !stop_wg.load(Ordering::SeqCst) {
-                let seq = st_watch.registry.lifecycle_seq();
-                let limit = st_watch.registry.port_idle_close_secs();
-                let mut next_wait: Option<Duration> = None;
-                let cleanup_mins = st_watch.registry.trust_cleanup_mins();
-                if cleanup_mins > 0 && st_watch.registry.trust_ttl_hours() > 0 {
-                    let cleanup_interval = Duration::from_secs(cleanup_mins.saturating_mul(60));
-                    let elapsed = last_trust_refresh.elapsed();
-                    if elapsed >= cleanup_interval {
-                        let _ = st_watch.registry.refresh_trusted_devices(None);
-                        last_trust_refresh = Instant::now();
-                        next_wait = Some(next_wait.map_or(cleanup_interval, |cur| cur.min(cleanup_interval)));
-                    } else {
-                        let rem = cleanup_interval.saturating_sub(elapsed);
-                        next_wait = Some(next_wait.map_or(rem, |cur| cur.min(rem)));
-                    }
-                }
-                let (_has_preview, preview_reap_wait) = st_watch.prune_and_next_preview_reap();
-                if let Some(rem) = preview_reap_wait {
-                    let rem_clamped = rem.max(Duration::from_millis(250));
-                    next_wait = Some(next_wait.map_or(rem_clamped, |cur| cur.min(rem_clamped)));
-                }
-                // Always reconcile the ephemeral Viewer listener after pruning expired tickets /
-                // detached preview sessions, even when `port_idle_close_secs == 0` (`SEC-4`).
-                st_watch.sync_viewer_listener();
-                // Evaluate AC / Battery power-source automation (edge-triggered on plug/unplug).
-                let pwr_cfg = st_watch.registry.power_policy();
-                if pwr_cfg.enabled && pwr_cfg.has_any_action() {
-                    st_watch.registry.tick_power_policy();
-                    let pwr_wait = if st_watch.registry.is_power_events_active() {
-                        Duration::from_secs(60)
-                    } else {
-                        Duration::from_secs(2)
-                    };
-                    next_wait = Some(next_wait.map_or(pwr_wait, |cur| cur.min(pwr_wait)));
-                }
-                if limit > 0 {
-                    let limit_dur = Duration::from_secs(limit);
-                    if let Some(v_idle) = st_watch.viewer_idle_duration() {
-                        if v_idle >= limit_dur {
-                            info!(
-                                "Web extended-screen viewer port idle for {}s (limit={}s) — auto-closing.",
-                                v_idle.as_secs(),
-                                limit
-                            );
-                            st_watch.registry.set_max_web_viewers_runtime(0);
-                        } else {
-                            let rem = limit_dur.saturating_sub(v_idle);
-                            next_wait = Some(next_wait.map_or(rem, |cur| cur.min(rem)));
-                        }
-                    }
-                    if !st_watch.has_pending_wifi_approval() {
-                        if let Some(w_idle) = st_watch.wifi_controller.idle_duration() {
-                            if w_idle >= limit_dur {
-                                info!(
-                                    "iPad Wi-Fi port idle for {}s (limit={}s) — auto-closing.",
-                                    w_idle.as_secs(),
-                                    limit
-                                );
-                                st_watch.wifi_controller.stop();
-                            } else {
-                                let rem = limit_dur.saturating_sub(w_idle);
-                                next_wait = Some(next_wait.map_or(rem, |cur| cur.min(rem)));
-                            }
-                        }
-                    }
-                }
-                st_watch
-                    .registry
-                    .wait_lifecycle_since(seq, &stop_wa, &stop_wg, next_wait);
-            }
-        })
-        .ok();
+    spawn_tty_approval_thread(&state, &global_stop);
+    let (wake, thread) = spawn_admin_accept_thread(listener, &state, &local_stop, &global_stop)?;
+    let idle_thread =
+        spawn_port_idle_watchdog(state.clone(), local_stop.clone(), global_stop.clone());
 
     Ok(WebServerHandle {
         addr,

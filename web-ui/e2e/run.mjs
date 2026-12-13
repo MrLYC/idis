@@ -433,9 +433,9 @@ async function main() {
       const gestText = await page.locator('#gesturesCard').innerText();
       assert.ok(!gestText.includes('左上角'), 'gesture slots must NOT say 左上角');
       // Verify compact 90-degree bend ("边缘折滑") panel expands cleanly and HotkeysCard exposes builtin hotkeys
-      const bendToggle = page.locator('#gesturesCard .gesture-bend-toggle').first();
+      const bendToggle = page.locator('#gesturesCard .gesture-bent-toggle').first();
       await bendToggle.click();
-      assert.ok(await page.locator('#gesturesCard .gesture-bend-row').count() >= 2, 'expanding bend toggle must reveal up/down bend rows');
+      assert.ok(await page.locator('#gesturesCard .gesture-bent-panel [data-gesture-slot]').count() >= 2, 'expanding bend toggle must reveal up/down bend rows');
       assert.equal(await page.locator('#builtinHotkeysSection').isVisible(), true, 'HotkeysCard must render builtin interaction hotkeys section');
     }
     console.log('PASS [E2E 6/11]: Edge gestures layout invariant, toggle_auto_screenshot & clean preview copy');

@@ -66,6 +66,9 @@ function handleStreamInitMeta(meta, rawJson, fromP2p) {
   if (meta.source || meta.screen_label) {
     setStreamSourceBadge(meta.source, meta.independent, meta.screen_label);
   }
+  if (typeof meta.control_toggle_hotkey === 'string') {
+    applyServerControlToggleHotkey(meta.control_toggle_hotkey);
+  }
   applyStreamInitTargetScreen(meta);
   if (!p2pHostLocked) setStreamStatus('实时画面中', 'ok');
   lastStreamMetaJson = rawJson;
@@ -271,26 +274,32 @@ function handleStreamControlStateMeta(meta) {
   if (typeof meta.can_send_sas === 'boolean') {
     hostCanSendSas = meta.can_send_sas;
   }
+  if (typeof meta.control_toggle_hotkey === 'string') {
+    applyServerControlToggleHotkey(meta.control_toggle_hotkey);
+  }
   if (remoteControlGranted) {
+    if (typeof annotActive !== 'undefined' && annotActive) {
+      closeAnnotateMode();
+    }
     remoteControlActive = true;
     sendViewerCursorModePref();
     if (!prevGranted) {
       resetViewZoom();
       showToast(
         canSelfToggleControl
-          ? '已开启主控权（固定主控设备，可随时在工具栏开关）'
-          : '管理员已授予临时主控权：现在可直接操作鼠标与键盘',
+          ? '已进入键鼠模式（固定键鼠设备，可随时在工具栏切换）'
+          : '管理员已授予临时键鼠权限：已进入键鼠模式',
         'ok'
       );
     }
   } else {
     remoteControlActive = false;
     ctrlPointerDown = false;
-    if (prevGranted) {
+    if (prevGranted && !(typeof isAnnotateModeActive === 'function' && isAnnotateModeActive())) {
       showToast(
         canSelfToggleControl
-          ? '已关闭控制权，切回只读观看（可随时重新开启）'
-          : '主控权已收回，已切回只读观看模式',
+          ? '已退出键鼠模式，切回观看模式（可随时重新进入）'
+          : '键鼠权限已收回，已切回观看模式',
         'warn'
       );
     }
@@ -348,6 +357,9 @@ function handleStreamHostLockMeta(meta) {
 }
 
 function handleStreamOtherControlMeta(meta) {
+  if (typeof meta.control_toggle_hotkey === 'string') {
+    applyServerControlToggleHotkey(meta.control_toggle_hotkey);
+  }
   switch (meta.type) {
     case 'control_state':
       handleStreamControlStateMeta(meta);
@@ -493,6 +505,7 @@ async function onStreamWsClose(streamSession, ev) {
   ctrlPointerDown = false;
   teardownP2p();
   resetRemoteCursorState();
+  if (typeof resetAnnotSessionState === 'function') resetAnnotSessionState();
   updateControlUi();
   clearStreamWsTimers();
   if (ev && ev.code === 4002) {
@@ -553,6 +566,7 @@ function stopStream(preserveMseCounter = false) {
   canSelfToggleControl = false;
   hostCanSendSas = false;
   ctrlPointerDown = false;
+  if (typeof resetAnnotSessionState === 'function') resetAnnotSessionState();
   updateControlUi();
   setStreamSourceBadge('', null);
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }

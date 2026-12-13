@@ -6509,6 +6509,7 @@ fn edge_gesture_lock_host_and_close_web_sharing_e2e() {
         left_bottom_swipe_right: GestureAction::LockHost,
         right_top_swipe_left: GestureAction::None,
         right_bottom_swipe_left: GestureAction::None,
+        ..Default::default()
     })
     .unwrap();
 
@@ -13400,6 +13401,126 @@ fn multi_viewer_bidirectional_screen_annotations_and_unique_colors_e2e() {
     );
     assert_eq!(cc, 200);
     assert_eq!(reg.annotation_admin_snapshot().total_strokes, 0);
+
+    // 7) Phase 1 closed-loop: annotation approval, non-controller clear-self isolation,
+    //    unified interaction hotkeys persistence + WS push, and host-draw vs remote-control exclusion.
+    let (cap_code, _, cap_body) = http_json(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(r#"{"allow_annotations":true,"annotation_require_approval":true,"web_control_toggle_hotkey":"ctrl+shift+q","exit_annotation_hotkey":"ctrl+esc"}"#),
+    );
+    assert_eq!(cap_code, 200, "save Phase 1 annotation/hotkey settings failed: {cap_body}");
+    assert!(reg.is_annotation_approval_required());
+    assert_eq!(reg.web_control_toggle_hotkey(), "ctrl+shift+q");
+    assert_eq!(reg.exit_annotation_hotkey(), "ctrl+esc");
+    let yaml_saved = std::fs::read_to_string(&cfg_path).unwrap();
+    let parsed_cfg = idis::user_config::UserConfigFile::from_yaml_str(&yaml_saved).unwrap();
+    assert!(parsed_cfg.annotation_require_approval);
+    assert_eq!(parsed_cfg.web_control_toggle_hotkey, "ctrl+shift+q");
+    assert_eq!(parsed_cfg.exit_annotation_hotkey, "ctrl+esc");
+
+    // Viewer 1 (unapproved non-controller) cannot draw before approval, receives updated hotkeys
+    let st_req = wait_annot_state(&mut ws1, |v| {
+        v.get("require_approval").and_then(|b| b.as_bool()) == Some(true)
+            && v.get("control_toggle_hotkey").and_then(|s| s.as_str()) == Some("ctrl+shift+q")
+            && v.get("exit_annotation_hotkey").and_then(|s| s.as_str()) == Some("ctrl+esc")
+    });
+    assert_eq!(st_req.get("can_annotate").and_then(|b| b.as_bool()), Some(false));
+    assert_eq!(st_req.get("can_clear_all").and_then(|b| b.as_bool()), Some(false));
+    ws_send_text(&mut ws1, r#"{"type":"annotate_start","x":0.2,"y":0.2,"width":4,"laser":false}"#);
+    ws_send_text(&mut ws1, r#"{"type":"annotate_end"}"#);
+    thread::sleep(Duration::from_millis(80));
+    assert_eq!(
+        reg.annotation_admin_snapshot().total_strokes,
+        0,
+        "unapproved viewer must be blocked when annotation_require_approval=true"
+    );
+
+    // Viewer 1 sends annotate_request -> Admin sees annotation_requested=true and grants via /api/admin/viewers/annotate
+    ws_send_text(&mut ws1, r#"{"type":"annotate_request"}"#);
+    let _ = wait_annot_state(&mut ws1, |v| {
+        v.get("annotation_requested").and_then(|b| b.as_bool()) == Some(true)
+    });
+    let v1_id = reg.list_web_viewers().into_iter().find(|v| v.annotation_requested).map(|v| v.id).expect("viewer 1 requested annotation");
+    let v2_id = reg.list_web_viewers().into_iter().find(|v| v.id != v1_id).map(|v| v.id).expect("viewer 2 exists");
+    let (cg1, _, gb1) = http_json(
+        admin_addr,
+        "POST",
+        "/api/admin/viewers/annotate",
+        Some(&admin_cookie),
+        Some(&serde_json::json!({ "id": v1_id, "action": "grant" }).to_string()),
+    );
+    assert_eq!(cg1, 200, "grant viewer 1 annotate failed: {gb1}");
+    let (cg2, _, gb2) = http_json(
+        admin_addr,
+        "POST",
+        "/api/admin/viewers/annotate",
+        Some(&admin_cookie),
+        Some(&serde_json::json!({ "id": v2_id, "action": "grant" }).to_string()),
+    );
+    assert_eq!(cg2, 200, "grant viewer 2 annotate failed: {gb2}");
+    let _ = wait_annot_state(&mut ws1, |v| v.get("can_annotate").and_then(|b| b.as_bool()) == Some(true));
+
+    // Both viewers draw; non-controller viewer 1 sending scope="all" MUST ONLY clear own stroke!
+    ws_send_text(&mut ws1, r#"{"type":"annotate_start","x":0.15,"y":0.15,"width":4,"laser":false}"#);
+    ws_send_text(&mut ws1, r#"{"type":"annotate_end"}"#);
+    ws_send_text(&mut ws2, r#"{"type":"annotate_start","x":0.65,"y":0.65,"width":4,"laser":false}"#);
+    ws_send_text(&mut ws2, r#"{"type":"annotate_end"}"#);
+    let _ = wait_annot_state(&mut ws1, |v| {
+        v.get("strokes").and_then(|s| s.as_array()).map(|a| a.len()).unwrap_or(0) == 2
+    });
+    ws_send_text(&mut ws1, r#"{"type":"annotate_clear","scope":"all"}"#);
+    let after_non_ctrl_clear = wait_annot_state(&mut ws1, |v| {
+        v.get("strokes").and_then(|s| s.as_array()).map(|a| a.len()).unwrap_or(0) == 1
+    });
+    let remaining_author = after_non_ctrl_clear["strokes"][0]["author_id"].as_u64().unwrap();
+    assert_eq!(remaining_author, v2_id, "non-controller scope=all MUST preserve other viewer's stroke");
+
+    // Host draw mode freezes remote keyboard/mouse input until exited, and pushes dynamic exit_hotkey_label
+    reg.set_input_allowed(true);
+    assert!(reg.set_web_viewer_control(v1_id, true).unwrap());
+    let (chd, _, hdb) = http_json(
+        admin_addr,
+        "POST",
+        "/api/admin/annotations/host-draw",
+        Some(&admin_cookie),
+        Some(r##"{"screen_id":"main","enabled":true,"color":"#C85C5C","laser":false}"##),
+    );
+    assert_eq!(chd, 200, "enable host draw failed: {hdb}");
+    assert!(reg.is_host_draw_active());
+    let inputs_before_freeze = mock.recorded_inputs.lock().unwrap().len();
+    let injected_while_host_draw = reg
+        .inject_web_viewer_normalized_input(
+            v1_id,
+            "mouse_down",
+            Some(0.1),
+            Some(0.1),
+            false,
+            0.0,
+            0.0,
+            None,
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+    assert!(!injected_while_host_draw, "remote mouse_down MUST return false while host draw is active");
+    assert_eq!(
+        mock.recorded_inputs.lock().unwrap().len(),
+        inputs_before_freeze,
+        "remote keyboard/mouse input MUST be frozen while host draw mode is active"
+    );
+    let (chd_off, _, _) = http_json(
+        admin_addr,
+        "POST",
+        "/api/admin/annotations/host-draw",
+        Some(&admin_cookie),
+        Some(r#"{"screen_id":"main","enabled":false}"#),
+    );
+    assert_eq!(chd_off, 200);
+    assert!(!reg.is_host_draw_active());
 
     drop(data_ch);
     drop(tel);

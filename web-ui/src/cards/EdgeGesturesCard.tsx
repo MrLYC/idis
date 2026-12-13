@@ -19,9 +19,17 @@ const DEFAULT_GESTURES: GesturesConfig = {
   min_swipe_pct: 6,
   move_cursor_on_hotkey: false,
   left_top_swipe_right: { kind: 'hotkey', keys: 'ctrl+left' },
+  left_top_swipe_right_up: { kind: 'none' },
+  left_top_swipe_right_down: { kind: 'none' },
   left_bottom_swipe_right: { kind: 'hotkey', keys: 'cmd+tab' },
+  left_bottom_swipe_right_up: { kind: 'none' },
+  left_bottom_swipe_right_down: { kind: 'none' },
   right_top_swipe_left: { kind: 'toggle_pause' },
+  right_top_swipe_left_up: { kind: 'none' },
+  right_top_swipe_left_down: { kind: 'none' },
   right_bottom_swipe_left: { kind: 'toggle_input' },
+  right_bottom_swipe_left_up: { kind: 'none' },
+  right_bottom_swipe_left_down: { kind: 'none' },
 };
 
 const EDGE_ZONE_PRESETS = [
@@ -38,14 +46,28 @@ const MIN_SWIPE_PRESETS = [
   { value: 15, label: '15% 长滑' },
 ];
 
-type SlotKey =
+type StraightSlotKey =
   | 'left_top_swipe_right'
   | 'left_bottom_swipe_right'
   | 'right_top_swipe_left'
   | 'right_bottom_swipe_left';
 
+type BentSlotKey =
+  | 'left_top_swipe_right_up'
+  | 'left_top_swipe_right_down'
+  | 'left_bottom_swipe_right_up'
+  | 'left_bottom_swipe_right_down'
+  | 'right_top_swipe_left_up'
+  | 'right_top_swipe_left_down'
+  | 'right_bottom_swipe_left_up'
+  | 'right_bottom_swipe_left_down';
+
+type AnySlotKey = StraightSlotKey | BentSlotKey;
+
 interface SlotMeta {
-  key: SlotKey;
+  key: StraightSlotKey;
+  upKey: BentSlotKey;
+  downKey: BentSlotKey;
   edge: 'left' | 'right';
   label: string;
 }
@@ -56,11 +78,41 @@ interface QuickHotkeyOption {
 }
 
 const SLOTS: SlotMeta[] = [
-  { key: 'left_top_swipe_right', edge: 'left', label: '左上' },
-  { key: 'right_top_swipe_left', edge: 'right', label: '右上' },
-  { key: 'left_bottom_swipe_right', edge: 'left', label: '左下' },
-  { key: 'right_bottom_swipe_left', edge: 'right', label: '右下' },
+  {
+    key: 'left_top_swipe_right',
+    upKey: 'left_top_swipe_right_up',
+    downKey: 'left_top_swipe_right_down',
+    edge: 'left',
+    label: '左上',
+  },
+  {
+    key: 'right_top_swipe_left',
+    upKey: 'right_top_swipe_left_up',
+    downKey: 'right_top_swipe_left_down',
+    edge: 'right',
+    label: '右上',
+  },
+  {
+    key: 'left_bottom_swipe_right',
+    upKey: 'left_bottom_swipe_right_up',
+    downKey: 'left_bottom_swipe_right_down',
+    edge: 'left',
+    label: '左下',
+  },
+  {
+    key: 'right_bottom_swipe_left',
+    upKey: 'right_bottom_swipe_left_up',
+    downKey: 'right_bottom_swipe_left_down',
+    edge: 'right',
+    label: '右下',
+  },
 ];
+
+const ALL_SLOT_ENTRIES: { key: AnySlotKey; label: string }[] = SLOTS.flatMap((s) => [
+  { key: s.key, label: s.label },
+  { key: s.upKey, label: `${s.label}上折` },
+  { key: s.downKey, label: `${s.label}下折` },
+]);
 
 const QUICK_HOTKEYS_MAC: QuickHotkeyOption[] = [
   { keys: 'ctrl+left', label: '左桌面' },
@@ -119,11 +171,22 @@ function sanitizeSlotAction(cfg: GestureSlotConfig | undefined): GestureSlotConf
 
 function sanitizeGesturesConfig(cfg: GesturesConfig): GesturesConfig {
   return {
-    ...cfg,
+    enabled: !!cfg.enabled,
+    edge_zone_pct: cfg.edge_zone_pct ?? DEFAULT_GESTURES.edge_zone_pct,
+    min_swipe_pct: cfg.min_swipe_pct ?? DEFAULT_GESTURES.min_swipe_pct,
+    move_cursor_on_hotkey: !!cfg.move_cursor_on_hotkey,
     left_top_swipe_right: sanitizeSlotAction(cfg.left_top_swipe_right),
+    left_top_swipe_right_up: sanitizeSlotAction(cfg.left_top_swipe_right_up),
+    left_top_swipe_right_down: sanitizeSlotAction(cfg.left_top_swipe_right_down),
     left_bottom_swipe_right: sanitizeSlotAction(cfg.left_bottom_swipe_right),
+    left_bottom_swipe_right_up: sanitizeSlotAction(cfg.left_bottom_swipe_right_up),
+    left_bottom_swipe_right_down: sanitizeSlotAction(cfg.left_bottom_swipe_right_down),
     right_top_swipe_left: sanitizeSlotAction(cfg.right_top_swipe_left),
+    right_top_swipe_left_up: sanitizeSlotAction(cfg.right_top_swipe_left_up),
+    right_top_swipe_left_down: sanitizeSlotAction(cfg.right_top_swipe_left_down),
     right_bottom_swipe_left: sanitizeSlotAction(cfg.right_bottom_swipe_left),
+    right_bottom_swipe_left_up: sanitizeSlotAction(cfg.right_bottom_swipe_left_up),
+    right_bottom_swipe_left_down: sanitizeSlotAction(cfg.right_bottom_swipe_left_down),
   };
 }
 
@@ -159,17 +222,18 @@ type ResolveGesturesResult =
 
 function resolveGesturesForApply(
   draft: GesturesConfig,
-  deltaInputs: Partial<Record<SlotKey, string>>,
+  deltaInputs: Partial<Record<AnySlotKey, string>>,
 ): ResolveGesturesResult {
   const resolved: GesturesConfig = { ...draft };
-  for (const s of SLOTS) {
+  for (const s of ALL_SLOT_ENTRIES) {
     const rawStr = deltaInputs[s.key];
-    if (resolved[s.key]?.kind === 'scroll' && rawStr !== undefined) {
+    const slotCfg = resolved[s.key];
+    if (slotCfg?.kind === 'scroll' && rawStr !== undefined) {
       const parsed = Number(rawStr);
       if (!Number.isFinite(parsed) || parsed === 0 || parsed < -1000 || parsed > 1000) {
         return { ok: false, error: `${s.label} 滚轮幅度需为 -1000 ~ 1000 之间的非零整数` };
       }
-      resolved[s.key] = { ...resolved[s.key], delta: Math.round(parsed) };
+      resolved[s.key] = { ...slotCfg, delta: Math.round(parsed) };
     }
   }
   return { ok: true, payload: sanitizeGesturesConfig(resolved) };
@@ -181,6 +245,30 @@ function formatLastGestureText(lastG: LastGestureInfo | null | undefined): strin
     ? `（已拦截：${lastG.blocked_reason}）`
     : (lastG.detail ? ` (${lastG.detail})` : '');
   return `最近触发：${lastG.slot_label || lastG.slot} → ${lastG.action}${suffix}`;
+}
+
+function GestureActionOptions() {
+  return (
+    <>
+      <option value="none">无动作</option>
+      <option value="toggle_pause">暂停或恢复投屏</option>
+      <option value="disconnect">彻底断开投屏</option>
+      <option value="toggle_input">开关键鼠模式</option>
+      <option value="toggle_low_power">开关省电模式</option>
+      <option value="cycle_preset">循环切换预设</option>
+      <option value="apply_preset">应用指定预设</option>
+      <option value="request_keyframe">立即刷新画面</option>
+      <option value="screenshot">截屏并保存</option>
+      <option value="toggle_auto_screenshot">开关持续截屏</option>
+      <option value="lock_host">锁定电脑屏幕</option>
+      <option value="close_web_sharing">暂停网页观看</option>
+      <option value="toggle_annotation">切换屏幕涂鸦</option>
+      <option value="clear_annotations">清空屏幕涂鸦</option>
+      <option value="hotkey">触发自定义快捷键</option>
+      <option value="right_click">模拟鼠标右键</option>
+      <option value="scroll">垂直滚轮滚动</option>
+    </>
+  );
 }
 
 function GestureGeneralRows({
@@ -388,8 +476,87 @@ function GestureScrollEditor({
   );
 }
 
-function GestureSlotCard({
-  slot,
+function GestureSlotParamControls({
+  cfg,
+  globalMoveCursor,
+  presetNames,
+  quickHotkeys,
+  rawDeltaInput,
+  onUpdate,
+  onDeltaInputChange,
+}: {
+  cfg: GestureSlotConfig;
+  globalMoveCursor: boolean;
+  presetNames: string[];
+  quickHotkeys: QuickHotkeyOption[];
+  rawDeltaInput: string | undefined;
+  onUpdate: (patch: Partial<GestureSlotConfig>) => void;
+  onDeltaInputChange: (val: string) => void;
+}) {
+  if (cfg.kind === 'hotkey') {
+    const effMove = typeof cfg.move_cursor_to_ipad === 'boolean'
+      ? cfg.move_cursor_to_ipad
+      : globalMoveCursor;
+    return (
+      <GestureHotkeyEditor
+        cfg={cfg}
+        effMove={effMove}
+        quickHotkeys={quickHotkeys}
+        onUpdate={onUpdate}
+      />
+    );
+  }
+  if (cfg.kind === 'apply_preset') {
+    const slotPresetOpts = cfg.preset && !presetNames.includes(cfg.preset)
+      ? [cfg.preset, ...presetNames]
+      : (presetNames.length ? presetNames : ['日常均衡']);
+    return (
+      <div class="gesture-extra">
+        <select
+          style={{ flex: 1, padding: '6px 10px', fontSize: '12px' }}
+          value={cfg.preset || slotPresetOpts[0]}
+          onChange={(e) => onUpdate({ preset: (e.currentTarget as HTMLSelectElement).value })}
+        >
+          {slotPresetOpts.map((name) => (
+            <option key={name} value={name}>{name}</option>
+          ))}
+        </select>
+      </div>
+    );
+  }
+  if (cfg.kind === 'scroll') {
+    return (
+      <GestureScrollEditor
+        cfg={cfg}
+        rawDeltaInput={rawDeltaInput}
+        onDeltaInputChange={onDeltaInputChange}
+        onUpdateDelta={(delta) => onUpdate({ delta })}
+      />
+    );
+  }
+  if (cfg.kind === 'toggle_auto_screenshot') {
+    return (
+      <div class="gesture-extra" style={{ alignItems: 'center', gap: '6px', marginTop: '2px' }}>
+        <label
+          style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px', cursor: 'pointer', color: 'var(--text)' }}
+          title="勾选后直接截取当前 iPad 屏幕；取消则使用「持续截屏」卡片中配置的目标屏幕"
+        >
+          <input
+            type="checkbox"
+            checked={cfg.use_ipad_screen !== false}
+            onChange={(e) => onUpdate({ use_ipad_screen: (e.currentTarget as HTMLInputElement).checked })}
+          />
+          <span>截取当前 iPad 屏</span>
+        </label>
+      </div>
+    );
+  }
+  return null;
+}
+
+function BentGestureRow({
+  slotKey,
+  badgeLabel,
   cfg,
   globalMoveCursor,
   presetNames,
@@ -399,7 +566,8 @@ function GestureSlotCard({
   onUpdate,
   onDeltaInputChange,
 }: {
-  slot: SlotMeta;
+  slotKey: BentSlotKey;
+  badgeLabel: string;
   cfg: GestureSlotConfig;
   globalMoveCursor: boolean;
   presetNames: string[];
@@ -409,12 +577,72 @@ function GestureSlotCard({
   onUpdate: (patch: Partial<GestureSlotConfig>) => void;
   onDeltaInputChange: (val: string) => void;
 }) {
-  const effMove = typeof cfg.move_cursor_to_ipad === 'boolean'
-    ? cfg.move_cursor_to_ipad
-    : globalMoveCursor;
-  const slotPresetOpts = cfg.preset && !presetNames.includes(cfg.preset)
-    ? [cfg.preset, ...presetNames]
-    : (presetNames.length ? presetNames : ['日常均衡']);
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '5px' }} data-gesture-slot={slotKey}>
+      <div class="row" style={{ gap: '6px', flexWrap: 'nowrap', alignItems: 'center' }}>
+        <span
+          style={{
+            fontSize: '11px',
+            fontWeight: 600,
+            color: cfg.kind !== 'none' ? 'var(--text)' : 'var(--muted)',
+            whiteSpace: 'nowrap',
+            minWidth: '42px',
+          }}
+        >
+          {badgeLabel}
+        </span>
+        <select
+          aria-label={`${badgeLabel}动作`}
+          style={{ flex: 1, minWidth: 0, padding: '4px 8px', fontSize: '12px' }}
+          value={cfg.kind}
+          onChange={(e) => onKindChange((e.currentTarget as HTMLSelectElement).value as GestureActionKind)}
+        >
+          <GestureActionOptions />
+        </select>
+      </div>
+      <GestureSlotParamControls
+        cfg={cfg}
+        globalMoveCursor={globalMoveCursor}
+        presetNames={presetNames}
+        quickHotkeys={quickHotkeys}
+        rawDeltaInput={rawDeltaInput}
+        onUpdate={onUpdate}
+        onDeltaInputChange={onDeltaInputChange}
+      />
+    </div>
+  );
+}
+
+function GestureSlotCard({
+  slot,
+  cfg,
+  upCfg,
+  downCfg,
+  globalMoveCursor,
+  presetNames,
+  quickHotkeys,
+  deltaInputs,
+  onKindChange,
+  onUpdate,
+  onDeltaInputChange,
+}: {
+  slot: SlotMeta;
+  cfg: GestureSlotConfig;
+  upCfg: GestureSlotConfig;
+  downCfg: GestureSlotConfig;
+  globalMoveCursor: boolean;
+  presetNames: string[];
+  quickHotkeys: QuickHotkeyOption[];
+  deltaInputs: Partial<Record<AnySlotKey, string>>;
+  onKindChange: (key: AnySlotKey, nextKind: GestureActionKind) => void;
+  onUpdate: (key: AnySlotKey, patch: Partial<GestureSlotConfig>) => void;
+  onDeltaInputChange: (key: AnySlotKey, val: string) => void;
+}) {
+  const [bentExpanded, setBentExpanded] = useState(false);
+  const hasBent = upCfg.kind !== 'none' || downCfg.kind !== 'none';
+  const showBent = hasBent || bentExpanded;
+  const upLabel = slot.edge === 'left' ? '↱ 上折' : '↰ 上折';
+  const downLabel = slot.edge === 'left' ? '↴ 下折' : '↲ 下折';
 
   return (
     <div class={`gesture-slot edge-${slot.edge}`}>
@@ -428,68 +656,86 @@ function GestureSlotCard({
           fontSize: '13px',
         }}
         value={cfg.kind}
-        onChange={(e) => onKindChange((e.currentTarget as HTMLSelectElement).value as GestureActionKind)}
+        onChange={(e) => onKindChange(slot.key, (e.currentTarget as HTMLSelectElement).value as GestureActionKind)}
       >
-        <option value="none">无动作</option>
-        <option value="toggle_pause">暂停或恢复投屏</option>
-        <option value="disconnect">彻底断开投屏</option>
-        <option value="toggle_input">开关远程控屏</option>
-        <option value="toggle_low_power">开关省电模式</option>
-        <option value="cycle_preset">循环切换预设</option>
-        <option value="apply_preset">应用指定预设</option>
-        <option value="request_keyframe">立即刷新画面</option>
-        <option value="screenshot">截屏并保存</option>
-        <option value="toggle_auto_screenshot">开关持续截屏</option>
-        <option value="lock_host">锁定电脑屏幕</option>
-        <option value="close_web_sharing">暂停网页观看</option>
-        <option value="toggle_annotation">切换本屏涂鸦</option>
-        <option value="clear_annotations">清空本屏涂鸦</option>
-        <option value="hotkey">触发自定义快捷键</option>
-        <option value="right_click">模拟鼠标右键</option>
-        <option value="scroll">垂直滚轮滚动</option>
+        <GestureActionOptions />
       </select>
-      {cfg.kind === 'hotkey' && (
-        <GestureHotkeyEditor
-          cfg={cfg}
-          effMove={effMove}
-          quickHotkeys={quickHotkeys}
-          onUpdate={onUpdate}
-        />
-      )}
-      {cfg.kind === 'apply_preset' && (
-        <div class="gesture-extra">
-          <select
-            style={{ flex: 1, padding: '6px 10px', fontSize: '12px' }}
-            value={cfg.preset || slotPresetOpts[0]}
-            onChange={(e) => onUpdate({ preset: (e.currentTarget as HTMLSelectElement).value })}
-          >
-            {slotPresetOpts.map((name) => (
-              <option key={name} value={name}>{name}</option>
-            ))}
-          </select>
-        </div>
-      )}
-      {cfg.kind === 'scroll' && (
-        <GestureScrollEditor
-          cfg={cfg}
-          rawDeltaInput={rawDeltaInput}
-          onDeltaInputChange={onDeltaInputChange}
-          onUpdateDelta={(delta) => onUpdate({ delta })}
-        />
-      )}
-      {cfg.kind === 'toggle_auto_screenshot' && (
-        <div class="gesture-extra" style={{ alignItems: 'center', gap: '6px', marginTop: '2px' }}>
-          <label
-            style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px', cursor: 'pointer', color: 'var(--text)' }}
-            title="勾选后直接截取当前 iPad 屏幕；取消则使用「持续截屏」卡片中配置的目标屏幕"
-          >
-            <input
-              type="checkbox"
-              checked={cfg.use_ipad_screen !== false}
-              onChange={(e) => onUpdate({ use_ipad_screen: (e.currentTarget as HTMLInputElement).checked })}
-            />
-            <span>截取当前 iPad 屏</span>
-          </label>
+      <GestureSlotParamControls
+        cfg={cfg}
+        globalMoveCursor={globalMoveCursor}
+        presetNames={presetNames}
+        quickHotkeys={quickHotkeys}
+        rawDeltaInput={deltaInputs[slot.key]}
+        onUpdate={(patch) => onUpdate(slot.key, patch)}
+        onDeltaInputChange={(val) => onDeltaInputChange(slot.key, val)}
+      />
+
+      {!showBent ? (
+        <button
+          type="button"
+          class="gesture-bent-toggle"
+          style={{
+            width: '100%',
+            textAlign: 'left',
+            padding: '4px 8px',
+            fontSize: '11px',
+            color: 'var(--muted)',
+            background: 'rgba(148,163,184,0.06)',
+            border: '1px dashed var(--border)',
+            borderRadius: '6px',
+            cursor: 'pointer',
+          }}
+          onClick={() => setBentExpanded(true)}
+        >
+          ▸ 折滑（未配置 · 点击展开）
+        </button>
+      ) : (
+        <div
+          class="gesture-bent-panel"
+          style={{
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '6px',
+            paddingTop: '6px',
+            borderTop: '1px dashed var(--border)',
+          }}
+        >
+          <div class="row" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+            <span style={{ fontSize: '11px', color: 'var(--muted)' }}>▾ 边缘折滑</span>
+            {!hasBent && (
+              <button
+                type="button"
+                style={{ padding: '1px 6px', fontSize: '11px', color: 'var(--muted)' }}
+                onClick={() => setBentExpanded(false)}
+              >
+                收起
+              </button>
+            )}
+          </div>
+          <BentGestureRow
+            slotKey={slot.upKey}
+            badgeLabel={upLabel}
+            cfg={upCfg}
+            globalMoveCursor={globalMoveCursor}
+            presetNames={presetNames}
+            quickHotkeys={quickHotkeys}
+            rawDeltaInput={deltaInputs[slot.upKey]}
+            onKindChange={(nextKind) => onKindChange(slot.upKey, nextKind)}
+            onUpdate={(patch) => onUpdate(slot.upKey, patch)}
+            onDeltaInputChange={(val) => onDeltaInputChange(slot.upKey, val)}
+          />
+          <BentGestureRow
+            slotKey={slot.downKey}
+            badgeLabel={downLabel}
+            cfg={downCfg}
+            globalMoveCursor={globalMoveCursor}
+            presetNames={presetNames}
+            quickHotkeys={quickHotkeys}
+            rawDeltaInput={deltaInputs[slot.downKey]}
+            onKindChange={(nextKind) => onKindChange(slot.downKey, nextKind)}
+            onUpdate={(patch) => onUpdate(slot.downKey, patch)}
+            onDeltaInputChange={(val) => onDeltaInputChange(slot.downKey, val)}
+          />
         </div>
       )}
     </div>
@@ -539,9 +785,10 @@ function EdgeGesturesActionsBar({
 
 export function EdgeGesturesCard({ state, syncGen = 0, onRefresh }: EdgeGesturesCardProps) {
   const showToast = useToast();
-  const serverGestures: GesturesConfig = state.settings.gestures || state.gestures || DEFAULT_GESTURES;
+  const rawServerGestures: GesturesConfig = state.settings.gestures || state.gestures || DEFAULT_GESTURES;
+  const serverGestures = sanitizeGesturesConfig(rawServerGestures);
   const { draft, dirty, setDraft, patchDraft, reset, markSaved } = useServerDraft<GesturesConfig>(serverGestures, syncGen);
-  const [deltaInputs, setDeltaInputs] = useState<Partial<Record<SlotKey, string>>>({});
+  const [deltaInputs, setDeltaInputs] = useState<Partial<Record<AnySlotKey, string>>>({});
   const [msg, setMsg] = useState<{ text: string; kind: '' | 'ok' | 'err' }>({ text: '', kind: '' });
 
   const presetNames = Array.from(
@@ -551,14 +798,14 @@ export function EdgeGesturesCard({ state, syncGen = 0, onRefresh }: EdgeGestures
     ]),
   );
 
-  const updateSlot = (key: SlotKey, patch: Partial<GestureSlotConfig>) => {
+  const updateSlot = (key: AnySlotKey, patch: Partial<GestureSlotConfig>) => {
     setDraft((prev) => ({
       ...prev,
-      [key]: { ...prev[key], ...patch },
+      [key]: { ...(prev[key] || { kind: 'none' }), ...patch },
     }));
   };
 
-  const changeSlotKind = (key: SlotKey, nextKind: GestureActionKind) => {
+  const changeSlotKind = (key: AnySlotKey, nextKind: GestureActionKind) => {
     setDraft((prev) => ({
       ...prev,
       [key]: buildNextSlotConfig(prev[key] || { kind: 'none' }, nextKind, presetNames[0] || '日常均衡'),
@@ -645,7 +892,7 @@ export function EdgeGesturesCard({ state, syncGen = 0, onRefresh }: EdgeGestures
         <div class="gesture-screen-frame" style={draft.enabled ? undefined : { opacity: 0.78 }}>
           <div class="gesture-screen-bar">
             <span style={{ color: '#79c0ff' }}>▌ 左侧边缘（向右短滑 →）</span>
-            <span class="bar-center">iPad 屏幕四区（上 / 下半屏）</span>
+            <span class="bar-center">iPad 屏幕四区（上 / 下半屏 · 支持边缘折滑）</span>
             <span style={{ color: '#7ee787' }}>（← 向左短滑）右侧边缘 ▐</span>
           </div>
           <div class="gesture-grid" id="gestureSlotsGrid">
@@ -654,13 +901,15 @@ export function EdgeGesturesCard({ state, syncGen = 0, onRefresh }: EdgeGestures
                 key={slot.key}
                 slot={slot}
                 cfg={draft[slot.key] || { kind: 'none' }}
+                upCfg={draft[slot.upKey] || { kind: 'none' }}
+                downCfg={draft[slot.downKey] || { kind: 'none' }}
                 globalMoveCursor={!!draft.move_cursor_on_hotkey}
                 presetNames={presetNames}
                 quickHotkeys={quickHotkeys}
-                rawDeltaInput={deltaInputs[slot.key]}
-                onKindChange={(nextKind) => changeSlotKind(slot.key, nextKind)}
-                onUpdate={(patch) => updateSlot(slot.key, patch)}
-                onDeltaInputChange={(val) => setDeltaInputs((prev) => ({ ...prev, [slot.key]: val }))}
+                deltaInputs={deltaInputs}
+                onKindChange={changeSlotKind}
+                onUpdate={updateSlot}
+                onDeltaInputChange={(key, val) => setDeltaInputs((prev) => ({ ...prev, [key]: val }))}
               />
             ))}
           </div>

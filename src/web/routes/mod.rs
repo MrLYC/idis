@@ -126,6 +126,12 @@ pub(super) struct SetViewerControlReq {
 }
 
 #[derive(Deserialize)]
+struct SetViewerAnnotateReq {
+    id: u64,
+    action: String,
+}
+
+#[derive(Deserialize)]
 struct DecidePendingReq {
     id: u64,
     decision: String,
@@ -231,6 +237,9 @@ pub(super) fn default_true_opt() -> bool {
 pub(super) struct UpdateSettingsReq {
     allow_input: Option<bool>,
     allow_annotations: Option<bool>,
+    annotation_require_approval: Option<bool>,
+    web_control_toggle_hotkey: Option<String>,
+    exit_annotation_hotkey: Option<String>,
     #[serde(default)]
     global_hotkeys: Option<Vec<crate::user_config::GlobalHotkeyEntry>>,
     client_cursor: Option<bool>,
@@ -367,6 +376,7 @@ fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
         | ("POST", "/api/admin/viewers/disconnect")
         | ("POST", "/api/admin/viewers/screen")
         | ("POST", "/api/admin/viewers/control")
+        | ("POST", "/api/admin/viewers/annotate")
         | ("POST", "/api/admin/pending/decide")
         | ("POST", "/api/admin/trusted/add")
         | ("POST", "/api/admin/trusted/revoke")
@@ -2495,6 +2505,48 @@ fn dispatch_admin_get_route(mut ctx: RouteCtx) -> Result<()> {
     }
 }
 
+fn handle_admin_viewer_annotate(ctx: &mut RouteCtx) -> Result<()> {
+    let Ok(payload) = serde_json::from_slice::<SetViewerAnnotateReq>(&ctx.req.body) else {
+        return send_invalid_json(&mut ctx.stream);
+    };
+    match ctx
+        .state
+        .registry
+        .admin_set_viewer_annotation(payload.id, &payload.action)
+    {
+        Ok(can_annotate) => {
+            info!(
+                "[web {}] Admin set viewer #{} annotation ({}) -> {}",
+                ctx.peer, payload.id, payload.action, can_annotate
+            );
+            let filtered_viewers: Vec<_> = ctx
+                .state
+                .registry
+                .list_web_viewers()
+                .into_iter()
+                .filter(|v| !v.is_admin_pip)
+                .collect();
+            send_json(
+                &mut ctx.stream,
+                "200 OK",
+                &[],
+                &serde_json::json!({
+                    "ok": true,
+                    "can_annotate": can_annotate,
+                    "web_viewers": filtered_viewers,
+                    "annotations": ctx.state.registry.annotation_admin_snapshot(),
+                }),
+            )
+        }
+        Err(e) => send_json(
+            &mut ctx.stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": format!("{e:#}") }),
+        ),
+    }
+}
+
 fn dispatch_admin_post_session_route(ctx: &mut RouteCtx) -> Result<()> {
     match ctx.req.path.as_str() {
         "/api/admin/sessions/disconnect" => handle_admin_sessions_disconnect(ctx),
@@ -2508,6 +2560,7 @@ fn dispatch_admin_post_session_route(ctx: &mut RouteCtx) -> Result<()> {
         "/api/admin/viewers/control" => {
             handle_admin_viewer_set_control(&mut ctx.stream, ctx.peer, &ctx.state, &ctx.req.body)
         }
+        "/api/admin/viewers/annotate" => handle_admin_viewer_annotate(ctx),
         "/api/admin/pending/decide" => handle_admin_pending_decide(ctx),
         "/api/admin/trusted/add" => handle_admin_trusted_add(ctx),
         "/api/admin/trusted/revoke" => handle_admin_trusted_revoke(ctx),

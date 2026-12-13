@@ -23,8 +23,8 @@ let fsHudCustomPos: { side: 'left' | 'right'; ry: number } | null = null; // sna
 let fsHudDragState = null;
 const CTRL_TOGGLE_HOTKEY_STORAGE_KEY = 'idis_ctrl_toggle_hotkey_v1';
 const CTRL_SHOW_LOCAL_CURSOR_STORAGE_KEY = 'idis_ctrl_show_local_cursor_v1';
-const DEFAULT_CTRL_TOGGLE_HOTKEY = { ctrl: true, shift: true, alt: false, meta: false, code: 'KeyM', key: 'M' };
-let controlToggleHotkey = { ...DEFAULT_CTRL_TOGGLE_HOTKEY };
+const DEFAULT_CTRL_TOGGLE_HOTKEY = { ctrl: true, shift: false, alt: false, meta: false, code: 'Escape', key: 'Escape' };
+let controlToggleHotkey: { ctrl: boolean; shift: boolean; alt: boolean; meta: boolean; code: string; key: string } | null = { ...DEFAULT_CTRL_TOGGLE_HOTKEY };
 let controlHotkeyRecording = false;
 let showLocalCursorInControl = false;
 let pointerInsideVideoContent = true;
@@ -93,24 +93,69 @@ function isRemoteControlActive() {
   return !!(remoteControlGranted && remoteControlActive && ws && ws.readyState === WebSocket.OPEN);
 }
 
-function syncControlHotkeyCfgButtons(canToggleCtrl, hkLabel) {
-  const title = hkLabel
-    ? `当前主控/观看切换快捷键：${hkLabel}（点击修改）`
-    : '点击配置主控/观看快速切换快捷键';
-  const btnHotkeyCfg = document.getElementById('btnControlHotkeyCfg');
-  if (btnHotkeyCfg) {
-    btnHotkeyCfg.classList.toggle('hidden', !canToggleCtrl);
-    btnHotkeyCfg.textContent = '切控快捷键';
-    btnHotkeyCfg.title = title;
+function syncControlHotkeyBadges(canToggleCtrl, hkLabel) {
+  const show = !!(canToggleCtrl && hkLabel);
+  const title = show
+    ? `键鼠模式切换快捷键：${hkLabel}（可在管理后台「操控手势 → 快捷键管理」中修改）`
+    : '可在管理后台「操控手势 → 快捷键管理」中修改';
+  const badge = document.getElementById('controlHotkeyBadge');
+  if (badge) {
+    badge.classList.toggle('hidden', !show);
+    if (show) {
+      badge.textContent = `${hkLabel} 切换键鼠`;
+      badge.title = title;
+    }
   }
-  const fsBtnHotkeyCfg = document.getElementById('fsBtnControlHotkeyCfg');
-  if (fsBtnHotkeyCfg) {
-    fsBtnHotkeyCfg.classList.toggle('hidden', !canToggleCtrl);
-    fsBtnHotkeyCfg.textContent = '⌘';
-    fsBtnHotkeyCfg.title = title;
-    fsBtnHotkeyCfg.setAttribute('aria-label', '切控快捷键');
+  const fsBadge = document.getElementById('fsControlHotkeyBadge');
+  if (fsBadge) {
+    fsBadge.classList.toggle('hidden', !show);
+    if (show) {
+      fsBadge.textContent = hkLabel;
+      fsBadge.title = title;
+    }
   }
-  if (!canToggleCtrl) closeControlHotkeyPopover();
+}
+
+function syncHostDrawNoticeUi(activeCtrl) {
+  const notice = document.getElementById('hostDrawNotice');
+  if (!notice) return;
+  const pausedByHostDraw = !!(activeCtrl && typeof annotHostDrawActive !== 'undefined' && annotHostDrawActive);
+  notice.classList.toggle('hidden', !pausedByHostDraw);
+}
+
+function syncControlModeBadge(badge, activeCtrl) {
+  if (!badge) return;
+  if (activeCtrl) {
+    const pausedByHostDraw = typeof annotHostDrawActive !== 'undefined' && annotHostDrawActive;
+    badge.className = pausedByHostDraw ? 'badge warn' : 'badge ok';
+    badge.textContent = pausedByHostDraw
+      ? '主机本机涂鸦中，键鼠输入已暂挂'
+      : '键鼠模式中（缩放已锁定）';
+    badge.title = pausedByHostDraw
+      ? '主机正在本机涂鸦，远程键鼠输入已临时暂挂；主机退出涂鸦后自动恢复'
+      : '单指点击/拖动操作主机，长按右键，双指滑动翻页；退出键鼠模式后可缩放画面';
+    return;
+  }
+  if (typeof isAnnotateModeActive === 'function' && isAnnotateModeActive()) {
+    badge.className = 'badge info';
+    badge.textContent = '涂鸦模式中（双指缩放 · 双击撤销 · 右键清自己）';
+    badge.title = '单指/左键绘制涂鸦，双指捏合缩放与移动，双击快速撤销上一笔，右键清空自己涂鸦';
+    return;
+  }
+  if (remoteControlGranted) {
+    badge.className = 'badge warn';
+    badge.textContent = '观看模式（可放大/拖拽 · 可切回键鼠）';
+    badge.title = '支持滚轮或双指缩放与拖拽；点击「进入键鼠模式」可恢复操作主机';
+    return;
+  }
+  const isSingleWin = String(currentTargetScreen || '').startsWith('window:');
+  badge.className = 'badge info';
+  badge.textContent = isSingleWin
+    ? '观看模式 · 单窗口共享（支持缩放/拖拽）'
+    : (canSelfToggleControl
+      ? '观看模式 · 可随时进入键鼠模式'
+      : '观看模式 · 滚轮/双指缩放 · 拖拽');
+  badge.title = '当前为观看模式；支持滚轮或双指缩放与拖拽';
 }
 
 function syncControlStageAndZoomVisibility(stage, activeCtrl) {
@@ -134,14 +179,14 @@ function applyGrantedControlToggleButtons(activeCtrl, hkTitleSuffix) {
     btnPause.classList.remove('hidden');
     if (canSelfToggleControl) {
       btnPause.className = 'warn';
-      btnPause.textContent = '👁 切回缩放浏览';
-      btnPause.title = `关闭远程控屏并解锁页面缩放与拖拽${hkTitleSuffix}`;
+      btnPause.textContent = '👁 退出键鼠模式';
+      btnPause.title = `退出键鼠模式并切回观看模式（解锁页面缩放与拖拽）${hkTitleSuffix}`;
     } else {
       btnPause.className = activeCtrl ? 'warn' : 'ok';
-      btnPause.textContent = activeCtrl ? '👁 切回缩放浏览' : '🖱 切至远程控屏';
+      btnPause.textContent = activeCtrl ? '👁 退出键鼠模式' : '🖱 进入键鼠模式';
       btnPause.title = activeCtrl
-        ? `暂停远程控屏以使用双指/滚轮缩放${hkTitleSuffix}`
-        : `进入远程控屏（将自动还原 100% 缩放）${hkTitleSuffix}`;
+        ? `退出键鼠模式以切回观看模式（解锁双指/滚轮缩放）${hkTitleSuffix}`
+        : `进入键鼠模式（自动退出涂鸦并还原 100% 缩放）${hkTitleSuffix}`;
     }
   }
   const fsBtnCtrl = document.getElementById('fsBtnToggleControl');
@@ -149,8 +194,8 @@ function applyGrantedControlToggleButtons(activeCtrl, hkTitleSuffix) {
     fsBtnCtrl.classList.remove('hidden');
     fsBtnCtrl.className = `fs-icon-btn ${activeCtrl ? 'warn' : 'ok'}`;
     fsBtnCtrl.textContent = activeCtrl ? '👁' : '🖱';
-    fsBtnCtrl.title = `${activeCtrl ? '切回缩放浏览模式' : '切至远程控屏模式'}${hkTitleSuffix}`;
-    fsBtnCtrl.setAttribute('aria-label', activeCtrl ? '切回缩放浏览模式' : '切至远程控屏模式');
+    fsBtnCtrl.title = `${activeCtrl ? '退出键鼠模式（切回观看模式）' : '进入键鼠模式'}${hkTitleSuffix}`;
+    fsBtnCtrl.setAttribute('aria-label', activeCtrl ? '退出键鼠模式' : '进入键鼠模式');
   }
 }
 
@@ -167,15 +212,7 @@ function applyGrantedControlUi(stage, badge, activeCtrl, hkTitleSuffix) {
   }
   if (!activeCtrl && mobileKeyboardOpen) closeMobileKeyboard();
   if (!activeCtrl) closeClipboardDock();
-  if (badge) {
-    badge.className = activeCtrl ? 'badge ok' : 'badge warn';
-    badge.textContent = activeCtrl
-      ? '远程控屏中（缩放已锁定）'
-      : '缩放浏览中（可放大/拖拽）';
-    badge.title = activeCtrl
-      ? '单指点击/拖动操作主机，长按右键，双指滑动翻页；点击「切回缩放浏览」可放大画面'
-      : '支持滚轮或双指缩放与拖拽；点击「切至远程控屏」可恢复操作主机';
-  }
+  syncControlModeBadge(badge, activeCtrl);
   if (stage) stage.style.cursor = activeCtrl ? 'default' : '';
 }
 
@@ -185,8 +222,8 @@ function applyRevokedControlUi(stage, badge, hkTitleSuffix) {
     if (canSelfToggleControl) {
       btnPause.classList.remove('hidden');
       btnPause.className = 'ok';
-      btnPause.textContent = '🖱 切至远程控屏';
-      btnPause.title = `开启固定主控权限并进入远程控屏${hkTitleSuffix}`;
+      btnPause.textContent = '🖱 进入键鼠模式';
+      btnPause.title = `开启固定键鼠权限并进入键鼠模式${hkTitleSuffix}`;
     } else {
       btnPause.classList.add('hidden');
       btnPause.className = 'hidden';
@@ -198,8 +235,8 @@ function applyRevokedControlUi(stage, badge, hkTitleSuffix) {
       fsBtnCtrl.classList.remove('hidden');
       fsBtnCtrl.className = 'fs-icon-btn ok';
       fsBtnCtrl.textContent = '🖱';
-      fsBtnCtrl.title = `开启固定主控权限并进入远程控屏${hkTitleSuffix}`;
-      fsBtnCtrl.setAttribute('aria-label', '切至远程控屏模式');
+      fsBtnCtrl.title = `开启固定键鼠权限并进入键鼠模式${hkTitleSuffix}`;
+      fsBtnCtrl.setAttribute('aria-label', '进入键鼠模式');
     } else {
       fsBtnCtrl.classList.add('hidden');
       fsBtnCtrl.className = 'hidden';
@@ -211,15 +248,7 @@ function applyRevokedControlUi(stage, badge, hkTitleSuffix) {
   }
   if (mobileKeyboardOpen) closeMobileKeyboard();
   closeClipboardDock();
-  if (badge) {
-    const isSingleWin = String(currentTargetScreen || '').startsWith('window:');
-    badge.className = 'badge info';
-    badge.textContent = isSingleWin
-      ? '单窗口共享 · 仅观看（支持缩放/拖拽）'
-      : (canSelfToggleControl
-        ? '缩放浏览中 · 可随时开启控屏'
-        : '仅观看 · 支持缩放/拖拽');
-  }
+  syncControlModeBadge(badge, false);
   if (stage) stage.style.cursor = '';
 }
 
@@ -231,7 +260,8 @@ function updateControlUi() {
   const hkLabel = formatControlHotkey(controlToggleHotkey);
   const hkTitleSuffix = hkLabel ? `（快捷键 ${hkLabel}）` : '';
   document.body.classList.toggle('remote-control-active', activeCtrl);
-  syncControlHotkeyCfgButtons(canToggleCtrl, hkLabel);
+  syncControlHotkeyBadges(canToggleCtrl, hkLabel);
+  syncHostDrawNoticeUi(activeCtrl);
   syncFsHudCustomPosition();
   syncControlStageAndZoomVisibility(stage, activeCtrl);
   if (remoteControlGranted) {
@@ -581,16 +611,23 @@ if (typeof window !== 'undefined' && window.addEventListener) {
 
 function toggleRemoteControlActive() {
   if (canSelfToggleControl) {
+    const nextEnabled = !remoteControlGranted;
+    if (nextEnabled && typeof annotActive !== 'undefined' && annotActive) {
+      closeAnnotateMode();
+    }
     if (remoteControlGranted && ctrlPointerDown) {
       ctrlPointerDown = false;
       sendWsJson({ type: 'input', kind: 'up', x: ctrlLastPtX, y: ctrlLastPtY });
     }
-    sendWsJson({ type: 'set_control', enabled: !remoteControlGranted });
+    sendWsJson({ type: 'set_control', enabled: nextEnabled });
     return;
   }
   if (!remoteControlGranted) return;
   remoteControlActive = !remoteControlActive;
   if (remoteControlActive) {
+    if (typeof annotActive !== 'undefined' && annotActive) {
+      closeAnnotateMode();
+    }
     resetViewZoom();
   } else if (ctrlPointerDown) {
     ctrlPointerDown = false;
@@ -662,6 +699,7 @@ function submitRemoteTextInputDedup(inputId, keepFocus) {
 }
 
 function onRemoteTextKeydown(e, inputId) {
+  if (matchesControlToggleHotkey(e)) return;
   if (!isRemoteControlActive()) return;
   const el = document.getElementById(inputId) as HTMLInputElement | null;
   if (e.isComposing || e.keyCode === 229) return;

@@ -200,6 +200,9 @@ impl SessionRegistry {
             low_power_policy: self.low_power_policy(),
             allow_input: self.is_input_allowed(),
             allow_annotations: self.is_annotations_allowed(),
+            annotation_require_approval: self.is_annotation_approval_required(),
+            web_control_toggle_hotkey: self.web_control_toggle_hotkey(),
+            exit_annotation_hotkey: self.exit_annotation_hotkey(),
             global_hotkeys: self.global_hotkeys(),
             annotation_hotkeys: None,
             client_cursor: self.is_client_cursor(),
@@ -494,6 +497,12 @@ impl SessionRegistry {
         let prev_allow = self.allow_input.swap(eff_cfg.allow_input, Ordering::AcqRel);
         self.allow_annotations
             .store(eff_cfg.allow_annotations, Ordering::Release);
+        self.annotation_require_approval
+            .store(eff_cfg.annotation_require_approval, Ordering::Release);
+        *self.web_control_toggle_hotkey.lock().unwrap() =
+            eff_cfg.web_control_toggle_hotkey.clone();
+        *self.exit_annotation_hotkey.lock().unwrap() = eff_cfg.exit_annotation_hotkey.clone();
+        self.bump_and_notify_annotation_config_change();
         {
             let mut hk = self.global_hotkeys.lock().unwrap();
             *hk = eff_cfg.global_hotkeys.clone();

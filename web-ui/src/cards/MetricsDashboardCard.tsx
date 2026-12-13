@@ -4,7 +4,6 @@ import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
 import type { AdminState } from '../types';
 import { copyText, fmtUptime } from '../utils/format';
-import { SystemLifecyclePanel } from './HostStatusCard';
 import {
   computeCounterRates,
   computeHistogramStats,
@@ -20,7 +19,6 @@ import {
 interface MetricsDashboardCardProps {
   state: AdminState;
   active: boolean;
-  onRefresh: () => Promise<void>;
 }
 
 interface ScrapeSnapshot {
@@ -759,7 +757,7 @@ function RawMetricsDrawer({ rawText, onCopy }: { rawText: string; onCopy: () => 
   );
 }
 
-export function MetricsDashboardCard({ state, active, onRefresh }: MetricsDashboardCardProps) {
+export function MetricsDashboardCard({ state, active }: MetricsDashboardCardProps) {
   const showToast = useToast();
   const [pollMs, setPollMs] = useState<string>('30000');
   const [snapshot, setSnapshot] = useState<ScrapeSnapshot | null>(null);
@@ -840,9 +838,6 @@ export function MetricsDashboardCard({ state, active, onRefresh }: MetricsDashbo
         </>
       }
     >
-
-      {/* Integrated Host Identity, Version Upgrade & Daemon Service Controls */}
-      <SystemLifecyclePanel state={state} onRefresh={onRefresh} />
 
       {errMsg && <div class="msg err" id="metricsErrMsg">{errMsg}</div>}
 

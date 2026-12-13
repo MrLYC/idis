@@ -51,6 +51,17 @@ static void id_annotation_emit_host_event(uint32_t displayID, int32_t kind, CGPo
     }
 }
 
+static uint8_t id_annotation_event_mod_mask(NSEventModifierFlags flags) {
+    // Matches Rust KEY_MOD_* bitmask: 1=Shift, 2=Ctrl, 4=Opt/Alt, 8=Cmd.
+    // Ignores CapsLock, Fn, NumPad, etc.
+    uint8_t mask = 0;
+    if (flags & NSEventModifierFlagShift) mask |= 1u;
+    if (flags & NSEventModifierFlagControl) mask |= 2u;
+    if (flags & NSEventModifierFlagOption) mask |= 4u;
+    if (flags & NSEventModifierFlagCommand) mask |= 8u;
+    return mask;
+}
+
 @interface IDAnnotationOverlayView : NSView
 @property (nonatomic, assign) uint32_t displayID;
 @property (nonatomic, copy) NSArray<NSDictionary *> *strokes;
@@ -59,11 +70,26 @@ static void id_annotation_emit_host_event(uint32_t displayID, int32_t kind, CGPo
 @property (nonatomic, assign) BOOL drawLaser;
 @property (nonatomic, assign) BOOL ipadDrawMode;
 @property (nonatomic, copy) NSString *ipadDrawColor;
+@property (nonatomic, assign) uint32_t exitHotkeyVK;
+@property (nonatomic, assign) uint8_t exitHotkeyMods;
+@property (nonatomic, copy) NSString *exitHotkeyLabel;
+@property (nonatomic, assign) BOOL suppressDoubleClickStroke;
 @property (nonatomic, strong) NSTimer *laserTimer;
 - (void)refreshLaserTimer;
 @end
 
 @implementation IDAnnotationOverlayView
+
+- (instancetype)initWithFrame:(NSRect)frameRect {
+    self = [super initWithFrame:frameRect];
+    if (self) {
+        _exitHotkeyVK = 53u;
+        _exitHotkeyMods = 0u;
+        _exitHotkeyLabel = @"Esc";
+        _suppressDoubleClickStroke = NO;
+    }
+    return self;
+}
 
 - (BOOL)isFlipped {
     return YES;
@@ -89,24 +115,45 @@ static void id_annotation_emit_host_event(uint32_t displayID, int32_t kind, CGPo
 
 - (void)mouseDown:(NSEvent *)event {
     if (!self.drawMode) return;
+    if (event.clickCount == 2) {
+        self.suppressDoubleClickStroke = YES;
+        // Double-click: undo host's last stroke without starting a new stroke.
+        id_annotation_emit_host_event(self.displayID, 4, CGPointZero);
+        return;
+    }
+    self.suppressDoubleClickStroke = NO;
     id_annotation_emit_host_event(self.displayID, 0, [self normalizedPointForEvent:event]);
 }
 
 - (void)mouseDragged:(NSEvent *)event {
-    if (!self.drawMode) return;
+    if (!self.drawMode || self.suppressDoubleClickStroke) return;
     id_annotation_emit_host_event(self.displayID, 1, [self normalizedPointForEvent:event]);
 }
 
 - (void)mouseUp:(NSEvent *)event {
     if (!self.drawMode) return;
+    if (self.suppressDoubleClickStroke) {
+        self.suppressDoubleClickStroke = NO;
+        return;
+    }
     id_annotation_emit_host_event(self.displayID, 2, [self normalizedPointForEvent:event]);
 }
 
+- (void)rightMouseDown:(NSEvent *)event {
+    (void)event;
+    if (!self.drawMode) return;
+    // Right-click: clear host's own strokes on this screen.
+    id_annotation_emit_host_event(self.displayID, 5, CGPointZero);
+}
+
 - (void)keyDown:(NSEvent *)event {
-    if (self.drawMode && event.keyCode == 53) {
-        // Esc exits Host drawing mode immediately back to click-through.
-        id_annotation_emit_host_event(self.displayID, 3, CGPointZero);
-        return;
+    if (self.drawMode) {
+        uint8_t mods = id_annotation_event_mod_mask(event.modifierFlags);
+        if ((uint32_t)event.keyCode == self.exitHotkeyVK && mods == (self.exitHotkeyMods & 0x0Fu)) {
+            // Configured exit hotkey exits Host drawing mode immediately back to click-through.
+            id_annotation_emit_host_event(self.displayID, 3, CGPointZero);
+            return;
+        }
     }
     [super keyDown:event];
 }
@@ -223,16 +270,16 @@ static void id_annotation_emit_host_event(uint32_t displayID, int32_t kind, CGPo
     }
 
     if (self.drawMode || self.ipadDrawMode) {
-        // Subtle border & compact top-center status pill when Host or iPad direct drawing is active.
+        // Compact top-center status pill only (no screen border highlight) when direct drawing is active.
         CGFloat r = 0.784, g = 0.361, b = 0.361;
         id_annotation_parse_hex(self.drawMode ? self.drawColor : self.ipadDrawColor, &r, &g, &b);
         CGContextSaveGState(ctx);
-        CGContextSetLineWidth(ctx, self.drawMode ? 4.0 : 3.0);
-        CGContextSetRGBStrokeColor(ctx, r, g, b, self.drawMode ? 0.72 : 0.58);
-        CGContextStrokeRect(ctx, CGRectInset(self.bounds, 2.0, 2.0));
 
+        NSString *hkLabel = (self.exitHotkeyLabel.length > 0) ? self.exitHotkeyLabel : @"Esc";
         NSString *badgeText = self.drawMode
-            ? (self.drawLaser ? @"✦ 本机激光笔涂鸦中 · Esc 退出" : @"✏ 本机涂鸦中 · Esc 退出")
+            ? (self.drawLaser
+                ? [NSString stringWithFormat:@"✦ 本机激光笔涂鸦中 · %@ 退出", hkLabel]
+                : [NSString stringWithFormat:@"✏ 本机涂鸦中 · %@ 退出", hkLabel])
             : @"✏ iPad 涂鸦中（边缘短滑退出）";
         NSDictionary *attrs = @{
             NSFontAttributeName: [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold],
@@ -280,6 +327,19 @@ static NSRect id_annotation_cocoa_frame_for_display(uint32_t displayID) {
     if (mainH < 64.0) mainH = cgBounds.size.height;
     CGFloat cocoaY = mainH - (cgBounds.origin.y + cgBounds.size.height);
     return NSMakeRect(cgBounds.origin.x, cocoaY, cgBounds.size.width, cgBounds.size.height);
+}
+
+static void id_annotation_apply_exit_hotkey(IDAnnotationOverlayView *view, NSDictionary *obj) {
+    id rawVK = obj[@"exit_hotkey_vk"];
+    id rawMods = obj[@"exit_hotkey_mods"];
+    id rawLabel = obj[@"exit_hotkey_label"];
+    view.exitHotkeyVK = [rawVK isKindOfClass:[NSNumber class]] ? [rawVK unsignedIntValue] : 53u;
+    view.exitHotkeyMods = [rawMods isKindOfClass:[NSNumber class]]
+        ? (uint8_t)([rawMods unsignedIntValue] & 0x0Fu)
+        : 0u;
+    view.exitHotkeyLabel = ([rawLabel isKindOfClass:[NSString class]] && [rawLabel length] > 0)
+        ? rawLabel
+        : @"Esc";
 }
 
 static void id_annotation_apply_on_main(uint32_t displayID, NSString *jsonStr) {
@@ -365,6 +425,7 @@ static void id_annotation_apply_on_main(uint32_t displayID, NSString *jsonStr) {
     panel.overlayView.drawLaser = drawLaser;
     panel.overlayView.ipadDrawMode = ipadDrawMode;
     panel.overlayView.ipadDrawColor = ipadDrawColor;
+    id_annotation_apply_exit_hotkey(panel.overlayView, obj);
     panel.ignoresMouseEvents = !drawMode;
     [panel.overlayView refreshLaserTimer];
     [panel.overlayView setNeedsDisplay:YES];

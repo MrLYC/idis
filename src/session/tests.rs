@@ -726,6 +726,7 @@ use std::time::Duration;
             left_bottom_swipe_right: GestureAction::RightClick,
             right_top_swipe_left: GestureAction::TogglePause,
             right_bottom_swipe_left: GestureAction::ToggleInput,
+            ..Default::default()
         })
         .unwrap();
 
@@ -934,6 +935,252 @@ use std::time::Duration;
             sh as f64 * 0.21,
         );
         assert!(reg.list_sessions().is_empty());
+    }
+
+    #[test]
+    fn edge_gestures_including_90_bend_work_in_ipad_annotation_mode_without_leaking_strokes() {
+        use crate::protocol::keyed_archive::{archive, ArchivedValue};
+        use crate::user_config::{EdgeGestureSlot, EdgeGesturesConfig, GestureAction};
+        use clap::Parser;
+        use std::collections::BTreeMap;
+
+        let mut cfg =
+            AppConfig::try_parse_from(["idis", "--auto-accept", "--allow-input", "--config", "none"])
+                .unwrap();
+        cfg.allow_input = true;
+        let backend = Arc::new(crate::platform::mock::MockBackend::new());
+        let reg = SessionRegistry::new(cfg, backend.clone());
+
+        struct DummyWriter;
+        impl crate::transport::FrameWriter for DummyWriter {
+            fn send_frame(&self, _payload: &[u8]) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn close(&self) {}
+        }
+
+        let encode_touch = |phase: i64, x: f64, y: f64| -> Vec<u8> {
+            let mut touch_fields = BTreeMap::new();
+            touch_fields.insert("_phase".to_string(), ArchivedValue::Int(phase));
+            touch_fields.insert("_tapCount".to_string(), ArchivedValue::Int(1));
+            touch_fields.insert("_location.x".to_string(), ArchivedValue::Real(x));
+            touch_fields.insert("_location.y".to_string(), ArchivedValue::Real(y));
+            let touch = ArchivedValue::Object {
+                class_name: "MSMTouch".to_string(),
+                classes: vec!["MSMTouch".to_string(), "NSObject".to_string()],
+                fields: touch_fields,
+            };
+            let mut ev_fields = BTreeMap::new();
+            ev_fields.insert("_subtype".to_string(), ArchivedValue::Int(0));
+            ev_fields.insert("_allTouches".to_string(), ArchivedValue::Set(vec![touch]));
+            let ev = ArchivedValue::Object {
+                class_name: "MSMTouchEvent".to_string(),
+                classes: vec![
+                    "MSMTouchEvent".to_string(),
+                    "MSMEvent".to_string(),
+                    "NSObject".to_string(),
+                ],
+                fields: ev_fields,
+            };
+            archive(&ev).unwrap()
+        };
+
+        let key = "127.0.0.1";
+        let sid = reg
+            .register_telemetry(key.to_string(), Arc::new(DummyWriter), 56846, false)
+            .unwrap();
+        let mut hdict = BTreeMap::new();
+        hdict.insert(
+            "uniqueIdentifier".to_string(),
+            ArchivedValue::String("ipad-annot-bend-1".to_string()),
+        );
+        hdict.insert("name".to_string(), ArchivedValue::String("iPad".to_string()));
+        hdict.insert("width".to_string(), ArchivedValue::Int(1024));
+        hdict.insert("height".to_string(), ArchivedValue::Int(768));
+        let hs = crate::protocol::messages::MessagePacket::new_send(
+            "Handshake",
+            ArchivedValue::Dict(hdict),
+        );
+        reg.handle_telemetry_bytes_for_session(key, Some(sid), &hs.encode().unwrap())
+            .unwrap();
+        let (_sid, dgen) = reg
+            .attach_data_channel_checked(key, Some(sid), Arc::new(DummyWriter))
+            .unwrap();
+
+        let (sw, sh) = {
+            let map = reg.sessions.lock().unwrap();
+            let sz = *map
+                .get(key)
+                .unwrap()
+                .capture
+                .as_ref()
+                .unwrap()
+                .actual_size
+                .lock()
+                .unwrap();
+            sz
+        };
+        let swf = sw as f64;
+        let shf = sh as f64;
+
+        // Enable annotations + iPad direct-draw mode, and configure both straight & 90°-bend gestures.
+        reg.set_allow_annotations(true);
+        assert!(reg.set_ipad_annotation_draw(key, true).unwrap());
+        assert!(reg.is_ipad_annotation_drawing(key));
+
+        reg.set_gestures_config(EdgeGesturesConfig {
+            enabled: true,
+            edge_zone_pct: 10,
+            min_swipe_pct: 8,
+            left_top_swipe_right: GestureAction::None,
+            left_top_swipe_right_up: GestureAction::ClearAnnotations,
+            left_top_swipe_right_down: GestureAction::ToggleAnnotation,
+            right_top_swipe_left: GestureAction::TogglePause,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let screen_id = reg.ipad_effective_annotation_screen(key);
+        let stroke_count = || {
+            reg.annotations
+                .lock()
+                .unwrap()
+                .strokes_for_screen(&screen_id, crate::session::annotation::now_unix_ms())
+                .len()
+        };
+
+        // 1) Non-edge touch in center draws a stroke on the annotation canvas!
+        reg.handle_data_bytes_for_session(
+            key,
+            Some(sid),
+            Some(dgen),
+            &encode_touch(0, swf * 0.5, shf * 0.5),
+        )
+        .unwrap();
+        reg.handle_data_bytes_for_session(
+            key,
+            Some(sid),
+            Some(dgen),
+            &encode_touch(1, swf * 0.55, shf * 0.55),
+        )
+        .unwrap();
+        reg.handle_data_bytes_for_session(
+            key,
+            Some(sid),
+            Some(dgen),
+            &encode_touch(3, swf * 0.55, shf * 0.55),
+        )
+        .unwrap();
+        assert_eq!(stroke_count(), 1, "center touch must draw annotation stroke");
+
+        // 2) Straight edge gesture (RightTopSwipeLeft -> TogglePause) STILL triggers in draw mode
+        //    and does NOT leak a stroke onto the canvas!
+        reg.handle_data_bytes_for_session(
+            key,
+            Some(sid),
+            Some(dgen),
+            &encode_touch(0, swf - 12.0, shf * 0.2),
+        )
+        .unwrap();
+        reg.handle_data_bytes_for_session(
+            key,
+            Some(sid),
+            Some(dgen),
+            &encode_touch(1, swf * 0.75, shf * 0.21),
+        )
+        .unwrap();
+        reg.handle_data_bytes_for_session(
+            key,
+            Some(sid),
+            Some(dgen),
+            &encode_touch(3, swf * 0.75, shf * 0.21),
+        )
+        .unwrap();
+        assert!(reg.list_sessions()[0].stream_paused);
+        assert_eq!(
+            stroke_count(),
+            1,
+            "straight edge gesture must not leak any stroke onto annotation canvas"
+        );
+
+        // 3) 90°-bend gesture (LeftTopSwipeRightUp -> ClearAnnotations) STILL triggers in draw mode
+        //    and clears the canvas without leaking a new stroke!
+        reg.handle_data_bytes_for_session(
+            key,
+            Some(sid),
+            Some(dgen),
+            &encode_touch(0, 12.0, shf * 0.3),
+        )
+        .unwrap();
+        reg.handle_data_bytes_for_session(
+            key,
+            Some(sid),
+            Some(dgen),
+            &encode_touch(1, swf * 0.22, shf * 0.3),
+        )
+        .unwrap();
+        reg.handle_data_bytes_for_session(
+            key,
+            Some(sid),
+            Some(dgen),
+            &encode_touch(1, swf * 0.22 + 4.0, shf * 0.3 - 80.0),
+        )
+        .unwrap();
+        reg.handle_data_bytes_for_session(
+            key,
+            Some(sid),
+            Some(dgen),
+            &encode_touch(3, swf * 0.22 + 4.0, shf * 0.3 - 80.0),
+        )
+        .unwrap();
+        assert_eq!(
+            reg.last_gesture().unwrap().slot,
+            EdgeGestureSlot::LeftTopSwipeRightUp
+        );
+        assert_eq!(
+            stroke_count(),
+            0,
+            "90°-bend ClearAnnotations must clear canvas and never leak tail strokes"
+        );
+
+        // 4) 90°-bend gesture (LeftTopSwipeRightDown -> ToggleAnnotation) cleanly exits draw mode!
+        reg.handle_data_bytes_for_session(
+            key,
+            Some(sid),
+            Some(dgen),
+            &encode_touch(0, 12.0, shf * 0.3),
+        )
+        .unwrap();
+        reg.handle_data_bytes_for_session(
+            key,
+            Some(sid),
+            Some(dgen),
+            &encode_touch(1, swf * 0.22, shf * 0.3),
+        )
+        .unwrap();
+        reg.handle_data_bytes_for_session(
+            key,
+            Some(sid),
+            Some(dgen),
+            &encode_touch(1, swf * 0.22 + 4.0, shf * 0.3 + 80.0),
+        )
+        .unwrap();
+        reg.handle_data_bytes_for_session(
+            key,
+            Some(sid),
+            Some(dgen),
+            &encode_touch(3, swf * 0.22 + 4.0, shf * 0.3 + 80.0),
+        )
+        .unwrap();
+        assert_eq!(
+            reg.last_gesture().unwrap().slot,
+            EdgeGestureSlot::LeftTopSwipeRightDown
+        );
+        assert!(
+            !reg.is_ipad_annotation_drawing(key),
+            "90°-bend ToggleAnnotation must toggle draw mode off cleanly"
+        );
+        assert_eq!(stroke_count(), 0);
     }
 
     #[test]

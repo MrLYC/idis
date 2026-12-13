@@ -50,9 +50,17 @@ export interface GesturesConfig {
   min_swipe_pct: number;
   move_cursor_on_hotkey: boolean;
   left_top_swipe_right: GestureSlotConfig;
+  left_top_swipe_right_up?: GestureSlotConfig;
+  left_top_swipe_right_down?: GestureSlotConfig;
   left_bottom_swipe_right: GestureSlotConfig;
+  left_bottom_swipe_right_up?: GestureSlotConfig;
+  left_bottom_swipe_right_down?: GestureSlotConfig;
   right_top_swipe_left: GestureSlotConfig;
+  right_top_swipe_left_up?: GestureSlotConfig;
+  right_top_swipe_left_down?: GestureSlotConfig;
   right_bottom_swipe_left: GestureSlotConfig;
+  right_bottom_swipe_left_up?: GestureSlotConfig;
+  right_bottom_swipe_left_down?: GestureSlotConfig;
 }
 
 export interface LastGestureInfo {
@@ -228,6 +236,9 @@ export interface InputStats {
 export interface AdminSettings {
   allow_input: boolean;
   allow_annotations?: boolean;
+  annotation_require_approval?: boolean;
+  web_control_toggle_hotkey?: string;
+  exit_annotation_hotkey?: string;
   global_hotkeys?: GlobalHotkeyEntry[];
   global_hotkeys_supported?: boolean;
   last_hotkey?: LastHotkeyInfo | null;
@@ -391,6 +402,8 @@ export interface WebViewerInfo {
   target_screen?: string | null;
   screen_label?: string | null;
   can_control?: boolean;
+  can_annotate?: boolean;
+  annotation_requested?: boolean;
   is_preview_only?: boolean;
   p2p_active?: boolean;
   p2p_parent_id?: number | null;
@@ -452,6 +465,9 @@ export interface ConfigPreset {
   low_power: boolean;
   allow_input: boolean;
   allow_annotations?: boolean;
+  annotation_require_approval?: boolean;
+  web_control_toggle_hotkey?: string;
+  exit_annotation_hotkey?: string;
   global_hotkeys?: GlobalHotkeyEntry[];
   global_hotkeys_supported?: boolean;
   last_hotkey?: LastHotkeyInfo | null;
@@ -600,6 +616,8 @@ export interface LastHotkeyInfo {
 
 export interface AnnotationAdminSnapshot {
   enabled: boolean;
+  require_approval?: boolean;
+  exit_hotkey?: string;
   native_overlay_supported: boolean;
   host_hotkeys_supported?: boolean;
   host_draw?: AnnotationHostDrawState | null;

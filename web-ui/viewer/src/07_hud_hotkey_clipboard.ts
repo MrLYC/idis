@@ -375,6 +375,119 @@ function bindFsHudTouchFallbackEvents(hud, handle) {
   }
 })();
 
+const SERVER_HOTKEY_SPECIAL_MAP: Record<string, { code: string; key: string }> = {
+  esc: { code: 'Escape', key: 'Escape' },
+  escape: { code: 'Escape', key: 'Escape' },
+  return: { code: 'Enter', key: 'Enter' },
+  enter: { code: 'Enter', key: 'Enter' },
+  tab: { code: 'Tab', key: 'Tab' },
+  space: { code: 'Space', key: ' ' },
+  backspace: { code: 'Backspace', key: 'Backspace' },
+  bs: { code: 'Backspace', key: 'Backspace' },
+  delete: { code: 'Delete', key: 'Delete' },
+  del: { code: 'Delete', key: 'Delete' },
+  forwarddelete: { code: 'Delete', key: 'Delete' },
+  up: { code: 'ArrowUp', key: 'ArrowUp' },
+  arrowup: { code: 'ArrowUp', key: 'ArrowUp' },
+  down: { code: 'ArrowDown', key: 'ArrowDown' },
+  arrowdown: { code: 'ArrowDown', key: 'ArrowDown' },
+  left: { code: 'ArrowLeft', key: 'ArrowLeft' },
+  arrowleft: { code: 'ArrowLeft', key: 'ArrowLeft' },
+  right: { code: 'ArrowRight', key: 'ArrowRight' },
+  arrowright: { code: 'ArrowRight', key: 'ArrowRight' },
+  home: { code: 'Home', key: 'Home' },
+  end: { code: 'End', key: 'End' },
+  pageup: { code: 'PageUp', key: 'PageUp' },
+  pgup: { code: 'PageUp', key: 'PageUp' },
+  pagedown: { code: 'PageDown', key: 'PageDown' },
+  pgdn: { code: 'PageDown', key: 'PageDown' },
+};
+
+const SERVER_HOTKEY_PUNCT_MAP: Record<string, string> = {
+  '`': 'Backquote',
+  '-': 'Minus',
+  '=': 'Equal',
+  '[': 'BracketLeft',
+  ']': 'BracketRight',
+  ';': 'Semicolon',
+  '\'': 'Quote',
+  ',': 'Comma',
+  '.': 'Period',
+  '/': 'Slash',
+  '\\': 'Backslash',
+};
+
+let lastAppliedServerControlHotkey: string | null = null;
+
+function parseServerHotkeyPrimaryKey(token: string): { code: string; key: string } | null {
+  if (SERVER_HOTKEY_SPECIAL_MAP[token]) {
+    return SERVER_HOTKEY_SPECIAL_MAP[token];
+  }
+  const fnMatch = /^f([1-9]|1[0-2])$/.exec(token);
+  if (fnMatch) {
+    const fn = `F${fnMatch[1]}`;
+    return { code: fn, key: fn };
+  }
+  if (/^[a-z]$/.test(token)) {
+    const up = token.toUpperCase();
+    return { code: `Key${up}`, key: up };
+  }
+  if (/^[0-9]$/.test(token)) {
+    return { code: `Digit${token}`, key: token };
+  }
+  if (SERVER_HOTKEY_PUNCT_MAP[token]) {
+    return { code: SERVER_HOTKEY_PUNCT_MAP[token], key: token };
+  }
+  return null;
+}
+
+const SERVER_HOTKEY_MODIFIER_MAP: Record<string, 'ctrl' | 'alt' | 'shift' | 'meta'> = {
+  ctrl: 'ctrl',
+  control: 'ctrl',
+  alt: 'alt',
+  opt: 'alt',
+  option: 'alt',
+  shift: 'shift',
+  cmd: 'meta',
+  command: 'meta',
+  meta: 'meta',
+  super: 'meta',
+  win: 'meta',
+};
+
+function parseServerHotkeySpec(spec: string) {
+  const trimmed = spec.trim();
+  if (!trimmed || /^(none|off|disabled)$/i.test(trimmed)) return null;
+  const mods = { ctrl: false, shift: false, alt: false, meta: false };
+  let primary: { code: string; key: string } | null = null;
+  for (const rawPart of trimmed.split('+')) {
+    const p = rawPart.trim().toLowerCase();
+    if (!p) continue;
+    const modKey = SERVER_HOTKEY_MODIFIER_MAP[p];
+    if (modKey) {
+      mods[modKey] = true;
+      continue;
+    }
+    primary = parseServerHotkeyPrimaryKey(p);
+  }
+  if (!primary) return null;
+  return normalizeControlHotkey({ ...mods, code: primary.code, key: primary.key });
+}
+
+function applyServerControlToggleHotkey(spec: unknown) {
+  if (typeof spec !== 'string') return;
+  const trimmed = spec.trim();
+  if (lastAppliedServerControlHotkey === trimmed) return;
+  lastAppliedServerControlHotkey = trimmed;
+  if (!trimmed || /^(none|off|disabled)$/i.test(trimmed)) {
+    controlToggleHotkey = null;
+  } else {
+    const parsed = parseServerHotkeySpec(trimmed);
+    if (parsed) controlToggleHotkey = parsed;
+  }
+  updateControlUi();
+}
+
 function normalizeControlHotkey(raw) {
   if (raw === null) return null;
   if (!raw || typeof raw !== 'object') return { ...DEFAULT_CTRL_TOGGLE_HOTKEY };
@@ -390,21 +503,16 @@ function normalizeControlHotkey(raw) {
   return { ctrl, shift, alt, meta, code, key: key || code };
 }
 
-function loadControlToggleHotkey() {
-  try {
-    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(CTRL_TOGGLE_HOTKEY_STORAGE_KEY) : null;
-    if (raw === null) return;
-    const parsed = JSON.parse(raw);
-    controlToggleHotkey = normalizeControlHotkey(parsed);
-  } catch (_) {}
-}
-
-function saveControlToggleHotkey() {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(CTRL_TOGGLE_HOTKEY_STORAGE_KEY, JSON.stringify(controlToggleHotkey));
-    }
-  } catch (_) {}
+function formatControlHotkeyMainKey(hk) {
+  const code = hk.code || '';
+  const key = hk.key || code;
+  if (code === 'Escape' || /^esc(ape)?$/i.test(key)) return 'Esc';
+  if (/^Key([A-Z])$/.test(code)) return code.slice(3);
+  if (/^Digit([0-9])$/.test(code)) return code.slice(5);
+  if (code === 'Backquote') return '`';
+  if (code === 'Space') return 'Space';
+  if (/^Arrow(Up|Down|Left|Right)$/.test(code)) return code.slice(5);
+  return key.length === 1 ? key.toUpperCase() : key;
 }
 
 function formatControlHotkey(hk) {
@@ -414,90 +522,42 @@ function formatControlHotkey(hk) {
   if (hk.alt) parts.push('Alt');
   if (hk.shift) parts.push('Shift');
   if (hk.meta) parts.push('Cmd');
-  let mainKey = hk.key || hk.code || '';
-  if (/^Key([A-Z])$/.test(hk.code || '')) mainKey = hk.code.slice(3);
-  else if (/^Digit([0-9])$/.test(hk.code || '')) mainKey = hk.code.slice(5);
-  else if (hk.code === 'Backquote') mainKey = '`';
-  else if (hk.code === 'Space') mainKey = 'Space';
-  else if (mainKey.length === 1) mainKey = mainKey.toUpperCase();
-  parts.push(mainKey);
+  parts.push(formatControlHotkeyMainKey(hk));
   return parts.join('+');
 }
 
+function matchesControlHotkeyKey(e, hk) {
+  if (hk.code && e.code && e.code === hk.code) return true;
+  const evKey = String(e.key || '');
+  const hkKey = String(hk.key || '');
+  if (hkKey === 'Escape' && (evKey === 'Escape' || evKey === 'Esc')) return true;
+  return !!(hkKey && evKey && evKey.toUpperCase() === hkKey.toUpperCase());
+}
+
 function matchesControlToggleHotkey(e) {
-  if (!controlToggleHotkey) return false;
-  if (e.isComposing || e.keyCode === 229) return false;
+  if (!controlToggleHotkey || e.isComposing || e.keyCode === 229) return false;
   if (!!e.ctrlKey !== !!controlToggleHotkey.ctrl) return false;
   if (!!e.shiftKey !== !!controlToggleHotkey.shift) return false;
   if (!!e.altKey !== !!controlToggleHotkey.alt) return false;
   if (!!e.metaKey !== !!controlToggleHotkey.meta) return false;
-  if (controlToggleHotkey.code && e.code && e.code === controlToggleHotkey.code) return true;
-  if (controlToggleHotkey.key && e.key && String(e.key).toUpperCase() === String(controlToggleHotkey.key).toUpperCase()) return true;
-  return false;
+  return matchesControlHotkeyKey(e, controlToggleHotkey);
 }
 
-function updateControlHotkeyPopoverUi() {
-  const disp = document.getElementById('controlHotkeyDisplay');
-  const recBtn = document.getElementById('btnRecordControlHotkey');
-  const hint = document.getElementById('controlHotkeyHint');
-  const label = formatControlHotkey(controlToggleHotkey);
-  if (disp) disp.textContent = label || '已关闭';
-  if (recBtn) {
-    recBtn.className = controlHotkeyRecording ? 'warn' : 'primary';
-    recBtn.textContent = controlHotkeyRecording ? '请按下新的快捷键组合…（Esc 取消）' : '点击录入新快捷键';
-  }
-  if (hint && !controlHotkeyRecording) {
-    hint.textContent = '支持 Ctrl/Alt/Cmd 组合键或 F1–F12，全屏与主控模式下均会优先本地拦截生效。';
-  }
-}
-
-function toggleControlHotkeyPopover() {
-  const pop = document.getElementById('controlHotkeyPopover');
-  if (!pop) return;
-  const opening = pop.classList.contains('hidden');
-  if (opening) closeClipboardDock();
-  pop.classList.toggle('hidden', !opening);
-  controlHotkeyRecording = false;
-  updateControlHotkeyPopoverUi();
-  if (opening) wakeFsHud(true);
-}
+// Compatibility stubs for host-managed read-only hotkey badge (08_pip_fullscreen_lifecycle.ts references)
+function updateControlHotkeyPopoverUi() {}
 
 function closeControlHotkeyPopover() {
   controlHotkeyRecording = false;
-  const pop = document.getElementById('controlHotkeyPopover');
-  if (pop) pop.classList.add('hidden');
-  updateControlHotkeyPopoverUi();
-}
-
-function toggleControlHotkeyRecording() {
-  controlHotkeyRecording = !controlHotkeyRecording;
-  updateControlHotkeyPopoverUi();
 }
 
 function setControlToggleHotkey(nextHk, msgText) {
   controlToggleHotkey = normalizeControlHotkey(nextHk);
   controlHotkeyRecording = false;
-  saveControlToggleHotkey();
-  updateControlHotkeyPopoverUi();
   updateControlUi();
   if (msgText) showToast(msgText, 'ok');
 }
 
-function applyControlHotkeyPreset(preset) {
-  if (preset === 'ctrl_shift_m') {
-    setControlToggleHotkey({ ctrl: true, shift: true, alt: false, meta: false, code: 'KeyM', key: 'M' }, '切控快捷键已设为 Ctrl+Shift+M');
-  } else if (preset === 'alt_shift_c') {
-    setControlToggleHotkey({ ctrl: false, shift: true, alt: true, meta: false, code: 'KeyC', key: 'C' }, '切控快捷键已设为 Alt+Shift+C');
-  } else if (preset === 'f8') {
-    setControlToggleHotkey({ ctrl: false, shift: false, alt: false, meta: false, code: 'F8', key: 'F8' }, '切控快捷键已设为 F8');
-  } else if (preset === 'none') {
-    setControlToggleHotkey(null, '已关闭主控/观看切换快捷键');
-  }
-}
-
-loadControlToggleHotkey();
 loadControlLocalCursorPref();
-updateControlHotkeyPopoverUi();
 syncLocalCursorToggleUi();
 
 function isWakeFsHudBlockedByPull(evOrForce) {
@@ -566,13 +626,12 @@ function updateFullscreenButton() {
 
 function toggleClipboardDock() {
   if (!isRemoteControlActive()) {
-    showToast('剪贴板同步仅限当前主控观众使用', 'warn');
+    showToast('剪贴板同步仅限键鼠模式下使用', 'warn');
     return;
   }
   const dock = document.getElementById('clipboardDock');
   if (!dock) return;
   const opening = dock.classList.contains('hidden');
-  if (opening) closeControlHotkeyPopover();
   dock.classList.toggle('hidden', !opening);
   if (opening) {
     const area = document.getElementById('clipboardTextArea');
@@ -587,7 +646,7 @@ function closeClipboardDock() {
 
 function pullHostClipboard() {
   if (!isRemoteControlActive()) {
-    showToast('剪贴板同步仅限当前主控观众使用', 'warn');
+    showToast('剪贴板同步仅限键鼠模式下使用', 'warn');
     return;
   }
   sendWsJson({ type: 'clipboard_read' });
@@ -595,7 +654,7 @@ function pullHostClipboard() {
 
 async function pushHostClipboard() {
   if (!isRemoteControlActive()) {
-    showToast('剪贴板同步仅限当前主控观众使用', 'warn');
+    showToast('剪贴板同步仅限键鼠模式下使用', 'warn');
     return;
   }
   const area = document.getElementById('clipboardTextArea') as HTMLTextAreaElement | null;

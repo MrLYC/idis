@@ -81,6 +81,8 @@ pub(super) fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Re
                 "target_screen": v.target_screen,
                 "screen_label": v.screen_label,
                 "can_control": v.can_control,
+                "can_annotate": v.can_annotate,
+                "annotation_requested": v.annotation_requested,
                 "is_preview_only": v.is_preview_only,
                 "p2p_role": p2p_snap.p2p_role,
                 "p2p_parent_id": p2p_snap.p2p_parent_id,
@@ -240,6 +242,18 @@ pub(super) fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Re
         obj.insert(
             "allow_annotations".to_string(),
             serde_json::json!(state.registry.is_annotations_allowed()),
+        );
+        obj.insert(
+            "annotation_require_approval".to_string(),
+            serde_json::json!(state.registry.is_annotation_approval_required()),
+        );
+        obj.insert(
+            "web_control_toggle_hotkey".to_string(),
+            serde_json::json!(state.registry.web_control_toggle_hotkey()),
+        );
+        obj.insert(
+            "exit_annotation_hotkey".to_string(),
+            serde_json::json!(state.registry.exit_annotation_hotkey()),
         );
         obj.insert(
             "global_hotkeys".to_string(),
@@ -447,9 +461,26 @@ fn send_settings_error(stream: &mut WebStream, err: SettingsError) -> Result<()>
     )
 }
 
+fn validate_fallible_hotkeys(
+    payload: &UpdateSettingsReq,
+) -> std::result::Result<(), SettingsError> {
+    if let Some(ref raw_hk) = payload.web_control_toggle_hotkey {
+        if let Err(e) = crate::user_config::normalize_web_control_toggle_hotkey(raw_hk) {
+            return Err(SettingsError::bad_request(format!("{e:#}")));
+        }
+    }
+    if let Some(ref raw_hk) = payload.exit_annotation_hotkey {
+        if let Err(e) = crate::user_config::normalize_exit_annotation_hotkey(raw_hk) {
+            return Err(SettingsError::bad_request(format!("{e:#}")));
+        }
+    }
+    Ok(())
+}
+
 fn validate_fallible_paths_and_gestures(
     payload: &UpdateSettingsReq,
 ) -> std::result::Result<(), SettingsError> {
+    validate_fallible_hotkeys(payload)?;
     // Pre-validate all fallible settings (`gestures`, `ffmpeg_path`, `screenshot_dir`) BEFORE
     // mutating any runtime state so invalid payloads never leave partial settings applied.
     if let Some(ref g) = payload.gestures {
@@ -523,6 +554,29 @@ fn validate_settings_request(
     validate_fallible_paths_and_gestures(payload)
 }
 
+fn apply_annotation_and_interaction_hotkey_settings(
+    state: &WebState,
+    payload: &UpdateSettingsReq,
+) -> std::result::Result<(), SettingsError> {
+    if let Some(allow_annot) = payload.allow_annotations {
+        state.registry.set_allow_annotations(allow_annot);
+    }
+    if let Some(req_appr) = payload.annotation_require_approval {
+        state.registry.set_annotation_require_approval(req_appr);
+    }
+    if let Some(ref raw_hk) = payload.web_control_toggle_hotkey {
+        if let Err(e) = state.registry.set_web_control_toggle_hotkey(raw_hk) {
+            return Err(SettingsError::bad_request(format!("{e:#}")));
+        }
+    }
+    if let Some(ref raw_hk) = payload.exit_annotation_hotkey {
+        if let Err(e) = state.registry.set_exit_annotation_hotkey(raw_hk) {
+            return Err(SettingsError::bad_request(format!("{e:#}")));
+        }
+    }
+    Ok(())
+}
+
 fn apply_core_and_input_settings(
     state: &WebState,
     payload: &mut UpdateSettingsReq,
@@ -530,9 +584,7 @@ fn apply_core_and_input_settings(
     if let Some(allow) = payload.allow_input {
         state.registry.set_input_allowed(allow);
     }
-    if let Some(allow_annot) = payload.allow_annotations {
-        state.registry.set_allow_annotations(allow_annot);
-    }
+    apply_annotation_and_interaction_hotkey_settings(state, payload)?;
     if let Some(hotkeys) = payload.global_hotkeys.take() {
         if let Err(e) = state.registry.set_global_hotkeys(hotkeys) {
             return Err(SettingsError::bad_request(format!("{e:#}")));
@@ -910,6 +962,18 @@ fn build_settings_response(
         obj.insert(
             "allow_annotations".to_string(),
             serde_json::json!(state.registry.is_annotations_allowed()),
+        );
+        obj.insert(
+            "annotation_require_approval".to_string(),
+            serde_json::json!(state.registry.is_annotation_approval_required()),
+        );
+        obj.insert(
+            "web_control_toggle_hotkey".to_string(),
+            serde_json::json!(state.registry.web_control_toggle_hotkey()),
+        );
+        obj.insert(
+            "exit_annotation_hotkey".to_string(),
+            serde_json::json!(state.registry.exit_annotation_hotkey()),
         );
         obj.insert(
             "global_hotkeys".to_string(),

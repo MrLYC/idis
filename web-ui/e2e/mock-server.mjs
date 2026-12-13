@@ -108,6 +108,10 @@ export function createInitialMockState() {
     },
     settings: {
       allow_input: true,
+      allow_annotations: true,
+      annotation_require_approval: false,
+      web_control_toggle_hotkey: 'ctrl+esc',
+      exit_annotation_hotkey: 'esc',
       low_power: false,
       ipad_screen_mode: 'extend',
       ipad_mirror_screen: 'main',
@@ -960,6 +964,19 @@ export async function startMockAdminServer() {
         }
       }
       return sendJson(res, 200, { ok: true, max_web_viewers: state.settings.max_web_viewers, settings: state.settings, video: state.video });
+    }
+    if (p === '/api/admin/viewers/annotate') {
+      const v = state.web_viewers.find((x) => x.id === body.id);
+      if (!v) return sendJson(res, 404, { error: 'viewer not found' });
+      const act = String(body.action || '');
+      if (act === 'grant') {
+        v.can_annotate = true;
+        v.annotation_requested = false;
+      } else {
+        v.can_annotate = false;
+        v.annotation_requested = false;
+      }
+      return sendJson(res, 200, { ok: true, id: v.id, action: act });
     }
     if (p === '/api/admin/presets/rename') {
       const target = state.presets.find((x) => x.name === body.old_name);

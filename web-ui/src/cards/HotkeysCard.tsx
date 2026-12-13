@@ -2,8 +2,10 @@ import { useEffect, useState } from 'preact/hooks';
 import { apiPost } from '../api';
 import { CollapsibleCard } from '../components/CollapsibleCard';
 import { useToast } from '../components/Toast';
+import { useServerDraft } from '../hooks/useServerDraft';
 import type {
   AdminState,
+  ConfigPreset,
   GlobalHotkeyAction,
   GlobalHotkeyActionKind,
   GlobalHotkeyEntry,
@@ -16,6 +18,9 @@ interface HotkeysCardProps {
   onRefresh: () => Promise<void>;
 }
 
+const DEFAULT_WEB_CONTROL_HOTKEY = 'ctrl+esc';
+const DEFAULT_EXIT_ANNOTATION_HOTKEY = 'esc';
+
 const DEFAULT_HOTKEYS: GlobalHotkeyEntry[] = [
   { id: 'annot-draw', enabled: true, keys: 'ctrl+alt+a', action: { kind: 'toggle_host_draw' } },
   { id: 'annot-toggle', enabled: true, keys: 'ctrl+alt+p', action: { kind: 'toggle_annotations_enabled' } },
@@ -23,6 +28,7 @@ const DEFAULT_HOTKEYS: GlobalHotkeyEntry[] = [
 ];
 
 const SPECIAL_KEY_MAP: Record<string, string> = {
+  Escape: 'esc',
   ArrowLeft: 'left',
   ArrowRight: 'right',
   ArrowUp: 'up',
@@ -38,26 +44,58 @@ const SPECIAL_KEY_MAP: Record<string, string> = {
   PageDown: 'pagedown',
 };
 
-function keyEventToCanonicalCombo(e: KeyboardEvent): string | null {
+const MODIFIER_KEYS = new Set(['Control', 'Alt', 'Shift', 'Meta']);
+
+type BuiltinHotkeyField = 'webControlToggle' | 'exitAnnotation';
+
+interface BuiltinHotkeysDraft {
+  webControlToggle: string;
+  exitAnnotation: string;
+}
+
+type RecordingTarget =
+  | { kind: 'builtin'; field: BuiltinHotkeyField }
+  | { kind: 'global'; idx: number }
+  | null;
+
+interface KeyComboOptions {
+  allowSingleKey?: boolean;
+  allowFnWithoutMod?: boolean;
+}
+
+function resolveMainKey(e: KeyboardEvent): string {
+  const k = e.key;
+  if (SPECIAL_KEY_MAP[k]) return SPECIAL_KEY_MAP[k];
+  if (/^F([1-9]|1[0-2])$/i.test(k)) return k.toLowerCase();
+  if (e.code.startsWith('Key') && e.code.length === 4) {
+    return e.code.slice(3).toLowerCase();
+  }
+  if (e.code.startsWith('Digit') && e.code.length === 6) {
+    return e.code.slice(5);
+  }
+  if (k.length === 1 && /^[a-z0-9\-=[\];',./\\`]$/i.test(k)) {
+    return k.toLowerCase();
+  }
+  return '';
+}
+
+function keyEventToCanonicalCombo(e: KeyboardEvent, opts: KeyComboOptions = {}): string | null {
+  if (MODIFIER_KEYS.has(e.key)) return null;
+
   const mods: string[] = [];
   if (e.ctrlKey) mods.push('ctrl');
   if (e.altKey) mods.push('alt');
   if (e.shiftKey) mods.push('shift');
   if (e.metaKey) mods.push('cmd');
-  if (mods.length === 0) return null;
 
-  const k = e.key;
-  if (k === 'Control' || k === 'Alt' || k === 'Shift' || k === 'Meta') return null;
-
-  let main = SPECIAL_KEY_MAP[k] || '';
-  if (!main && e.code.startsWith('Key') && e.code.length === 4) {
-    main = e.code.slice(3).toLowerCase();
-  } else if (!main && e.code.startsWith('Digit') && e.code.length === 6) {
-    main = e.code.slice(5);
-  } else if (!main && k.length === 1 && /^[a-z0-9\-=[\];',./\\`]$/i.test(k)) {
-    main = k.toLowerCase();
-  }
+  const main = resolveMainKey(e);
   if (!main) return null;
+
+  if (mods.length === 0) {
+    if (opts.allowSingleKey) return main;
+    if (opts.allowFnWithoutMod && /^f([1-9]|1[0-2])$/.test(main)) return main;
+    return null;
+  }
   return `${mods.join('+')}+${main}`;
 }
 
@@ -76,6 +114,435 @@ function cloneHotkeys(list: GlobalHotkeyEntry[]): GlobalHotkeyEntry[] {
   }));
 }
 
+interface BuiltinHotkeysSectionProps {
+  draft: BuiltinHotkeysDraft;
+  dirty: boolean;
+  saving: boolean;
+  recordingField: BuiltinHotkeyField | null;
+  onPatch: (partial: Partial<BuiltinHotkeysDraft>) => void;
+  onToggleRecord: (field: BuiltinHotkeyField) => void;
+  onSave: () => Promise<void>;
+}
+
+function BuiltinHotkeysSection({
+  draft,
+  dirty,
+  saving,
+  recordingField,
+  onPatch,
+  onToggleRecord,
+  onSave,
+}: BuiltinHotkeysSectionProps) {
+  const isRecWeb = recordingField === 'webControlToggle';
+  const isRecAnnot = recordingField === 'exitAnnotation';
+
+  return (
+    <div
+      id="builtinHotkeysSection"
+      class="sub-panel"
+      style={{ marginTop: 0, marginBottom: '12px' }}
+    >
+      <div class="row" style={{ justifyContent: 'space-between', gap: '8px', marginBottom: '8px', flexWrap: 'wrap' }}>
+        <div class="row" style={{ gap: '8px' }}>
+          <strong style={{ fontSize: '13px' }}>交互快捷键（内置）</strong>
+          {dirty && <span class="badge warn">未保存</span>}
+        </div>
+        <button
+          type="button"
+          id="btnSaveBuiltinHotkeys"
+          class={dirty ? 'primary' : undefined}
+          style={{ padding: '4px 10px', fontSize: '12px' }}
+          disabled={saving || !dirty}
+          onClick={() => void onSave()}
+        >
+          {saving ? '保存中…' : '保存内置快捷键'}
+        </button>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th style={{ width: '210px' }}>内置交互</th>
+              <th style={{ width: '260px' }}>快捷键组合</th>
+              <th>说明</th>
+              <th style={{ textAlign: 'right', width: '120px' }}>快捷操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>
+                <strong>退出 / 切换网页键鼠模式</strong>
+              </td>
+              <td>
+                <div class="row" style={{ gap: '4px', flexWrap: 'nowrap' }}>
+                  <input
+                    id="webControlHotkeyInput"
+                    type="text"
+                    value={isRecWeb ? '' : draft.webControlToggle}
+                    placeholder={isRecWeb ? '请按组合键或 F1–F12…' : '留空禁用（默认 ctrl+esc）'}
+                    readOnly={isRecWeb}
+                    style={{
+                      width: '156px',
+                      padding: '4px 7px',
+                      fontSize: '12px',
+                      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                      borderColor: isRecWeb ? 'var(--accent)' : undefined,
+                    }}
+                    onInput={(e) => onPatch({ webControlToggle: (e.currentTarget as HTMLInputElement).value })}
+                  />
+                  <button
+                    type="button"
+                    id="btnRecordWebControlHotkey"
+                    class={isRecWeb ? 'primary' : undefined}
+                    style={{ padding: '4px 8px', fontSize: '12px', whiteSpace: 'nowrap' }}
+                    onClick={() => onToggleRecord('webControlToggle')}
+                  >
+                    {isRecWeb ? '取消录入' : '录制'}
+                  </button>
+                </div>
+              </td>
+              <td style={{ color: 'var(--muted)', fontSize: '12px' }}>
+                网页观看端进入或退出键鼠模式，须含修饰键（如 <code>ctrl+esc</code>）或 <code>F1–F12</code>，留空禁用
+              </td>
+              <td style={{ textAlign: 'right' }}>
+                <div class="row-actions">
+                  <button
+                    type="button"
+                    id="btnClearWebControlHotkey"
+                    style={{ padding: '3px 7px', fontSize: '12px' }}
+                    onClick={() => onPatch({ webControlToggle: '' })}
+                  >
+                    清空
+                  </button>
+                  <button
+                    type="button"
+                    id="btnResetWebControlHotkey"
+                    style={{ padding: '3px 7px', fontSize: '12px' }}
+                    onClick={() => onPatch({ webControlToggle: DEFAULT_WEB_CONTROL_HOTKEY })}
+                  >
+                    默认
+                  </button>
+                </div>
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <strong>退出本机屏幕涂鸦</strong>
+              </td>
+              <td>
+                <div class="row" style={{ gap: '4px', flexWrap: 'nowrap' }}>
+                  <input
+                    id="exitAnnotationHotkeyInput"
+                    type="text"
+                    value={isRecAnnot ? '' : draft.exitAnnotation}
+                    placeholder={isRecAnnot ? '请按单键或组合键…' : '默认 esc'}
+                    readOnly={isRecAnnot}
+                    style={{
+                      width: '156px',
+                      padding: '4px 7px',
+                      fontSize: '12px',
+                      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                      borderColor: isRecAnnot ? 'var(--accent)' : undefined,
+                    }}
+                    onInput={(e) => onPatch({ exitAnnotation: (e.currentTarget as HTMLInputElement).value })}
+                  />
+                  <button
+                    type="button"
+                    id="btnRecordExitAnnotationHotkey"
+                    class={isRecAnnot ? 'primary' : undefined}
+                    style={{ padding: '4px 8px', fontSize: '12px', whiteSpace: 'nowrap' }}
+                    onClick={() => onToggleRecord('exitAnnotation')}
+                  >
+                    {isRecAnnot ? '取消录入' : '录制'}
+                  </button>
+                </div>
+              </td>
+              <td style={{ color: 'var(--muted)', fontSize: '12px' }}>
+                本机直画涂鸦时快速退出，支持单键（如 <code>esc</code>）或组合键（默认 <code>esc</code>）
+              </td>
+              <td style={{ textAlign: 'right' }}>
+                <div class="row-actions">
+                  <button
+                    type="button"
+                    id="btnResetExitAnnotationHotkey"
+                    style={{ padding: '3px 7px', fontSize: '12px' }}
+                    onClick={() => onPatch({ exitAnnotation: DEFAULT_EXIT_ANNOTATION_HOTKEY })}
+                  >
+                    默认
+                  </button>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function HotkeyActionParams({
+  act,
+  presets,
+  firstPreset,
+  onUpdateAction,
+}: {
+  act: GlobalHotkeyAction;
+  presets: ConfigPreset[];
+  firstPreset: string;
+  onUpdateAction: (patch: Partial<GlobalHotkeyAction>) => void;
+}) {
+  if (act.kind === 'apply_preset') {
+    return (
+      <select
+        style={{ padding: '4px 8px', fontSize: '12px' }}
+        value={act.preset || firstPreset}
+        onChange={(e) => onUpdateAction({ preset: (e.currentTarget as HTMLSelectElement).value })}
+      >
+        {presets.length === 0 ? (
+          <option value="日常均衡">日常均衡</option>
+        ) : (
+          presets.map((p) => (
+            <option key={p.name} value={p.name}>
+              {p.name}
+            </option>
+          ))
+        )}
+      </select>
+    );
+  }
+  if (act.kind === 'toggle_auto_screenshot') {
+    return (
+      <label class="row" style={{ gap: '4px', fontSize: '12px', cursor: 'pointer' }}>
+        <input
+          type="checkbox"
+          checked={act.use_ipad_screen ?? true}
+          onChange={(e) =>
+            onUpdateAction({ use_ipad_screen: (e.currentTarget as HTMLInputElement).checked })
+          }
+        />
+        <span>优先截 iPad 屏</span>
+      </label>
+    );
+  }
+  if (act.kind === 'hotkey') {
+    return (
+      <>
+        <input
+          type="text"
+          placeholder="目标按键，如 ctrl+left"
+          style={{ width: '120px', padding: '4px 7px', fontSize: '12px' }}
+          value={act.keys || ''}
+          onInput={(e) => onUpdateAction({ keys: (e.currentTarget as HTMLInputElement).value })}
+        />
+        <label class="row" style={{ gap: '4px', fontSize: '12px', cursor: 'pointer' }}>
+          <input
+            type="checkbox"
+            checked={!!act.move_cursor_to_ipad}
+            onChange={(e) =>
+              onUpdateAction({ move_cursor_to_ipad: (e.currentTarget as HTMLInputElement).checked })
+            }
+          />
+          <span>移鼠标到 iPad</span>
+        </label>
+      </>
+    );
+  }
+  if (act.kind === 'scroll') {
+    return (
+      <label class="row" style={{ gap: '4px', fontSize: '12px' }}>
+        <span>滚动量</span>
+        <input
+          type="number"
+          min={-1000}
+          max={1000}
+          step={60}
+          style={{ width: '76px', padding: '4px 6px', fontSize: '12px' }}
+          value={act.delta ?? -120}
+          onInput={(e) =>
+            onUpdateAction({ delta: Number((e.currentTarget as HTMLInputElement).value) || -120 })
+          }
+        />
+      </label>
+    );
+  }
+  return null;
+}
+
+interface GlobalHotkeyRowProps {
+  item: GlobalHotkeyEntry;
+  idx: number;
+  isRec: boolean;
+  isTesting: boolean;
+  presets: ConfigPreset[];
+  firstPreset: string;
+  onToggleRecord: () => void;
+  onUpdateRow: (patch: Partial<GlobalHotkeyEntry>) => void;
+  onUpdateAction: (patch: Partial<GlobalHotkeyAction>) => void;
+  onChangeKind: (kind: GlobalHotkeyActionKind) => void;
+  onTest: () => void;
+  onRemove: () => void;
+}
+
+function GlobalHotkeyRow({
+  item,
+  idx,
+  isRec,
+  isTesting,
+  presets,
+  firstPreset,
+  onToggleRecord,
+  onUpdateRow,
+  onUpdateAction,
+  onChangeKind,
+  onTest,
+  onRemove,
+}: GlobalHotkeyRowProps) {
+  return (
+    <tr>
+      <td>
+        <input
+          type="checkbox"
+          aria-label={`启用快捷键 ${item.keys || idx + 1}`}
+          checked={item.enabled}
+          onChange={(e) => onUpdateRow({ enabled: (e.currentTarget as HTMLInputElement).checked })}
+        />
+      </td>
+      <td>
+        <div class="row" style={{ gap: '4px', flexWrap: 'nowrap' }}>
+          <input
+            type="text"
+            value={isRec ? '' : item.keys}
+            placeholder={isRec ? '请按下组合键…(Esc取消)' : '如 ctrl+alt+a'}
+            readOnly={isRec}
+            style={{
+              width: '136px',
+              padding: '4px 7px',
+              fontSize: '12px',
+              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+              borderColor: isRec ? 'var(--accent)' : undefined,
+            }}
+            onInput={(e) => onUpdateRow({ keys: (e.currentTarget as HTMLInputElement).value })}
+          />
+          <button
+            type="button"
+            class={isRec ? 'primary' : undefined}
+            style={{ padding: '4px 8px', fontSize: '12px' }}
+            onClick={onToggleRecord}
+          >
+            {isRec ? '取消' : '录制'}
+          </button>
+        </div>
+      </td>
+      <td>
+        <div class="row" style={{ gap: '6px', flexWrap: 'wrap', alignItems: 'center' }}>
+          <select
+            aria-label={`选择第 ${idx + 1} 条快捷键动作`}
+            style={{ padding: '4px 8px', fontSize: '12px', maxWidth: '210px' }}
+            value={item.action.kind}
+            onChange={(e) => onChangeKind((e.currentTarget as HTMLSelectElement).value as GlobalHotkeyActionKind)}
+          >
+            <optgroup label="屏幕涂鸦">
+              <option value="toggle_host_draw">启用/暂停本机屏幕涂鸦</option>
+              <option value="toggle_annotations_enabled">全局启用/暂停屏幕涂鸦</option>
+              <option value="clear_all_annotations">清理全部屏幕涂鸦</option>
+              <option value="toggle_annotation">切换 iPad 涂鸦模式</option>
+              <option value="clear_annotations">清空当前屏涂鸦</option>
+            </optgroup>
+            <optgroup label="投屏与设备控制（边缘手势动作）">
+              <option value="toggle_pause">暂停或恢复 iPad 投屏</option>
+              <option value="disconnect">彻底断开 iPad 投屏</option>
+              <option value="toggle_input">开关键鼠模式</option>
+              <option value="toggle_low_power">开关省电模式</option>
+              <option value="cycle_preset">循环切换预设</option>
+              <option value="apply_preset">应用指定预设</option>
+              <option value="request_keyframe">立即刷新画面</option>
+              <option value="screenshot">截屏并保存</option>
+              <option value="toggle_auto_screenshot">开关持续截屏</option>
+              <option value="lock_host">锁定电脑屏幕</option>
+              <option value="close_web_sharing">暂停网页观看</option>
+            </optgroup>
+            <optgroup label="键鼠转发（需开启键鼠模式）">
+              <option value="hotkey">转发自定义快捷键</option>
+              <option value="right_click">模拟鼠标右键</option>
+              <option value="scroll">垂直滚轮滚动</option>
+            </optgroup>
+          </select>
+
+          <HotkeyActionParams
+            act={item.action}
+            presets={presets}
+            firstPreset={firstPreset}
+            onUpdateAction={onUpdateAction}
+          />
+        </div>
+      </td>
+      <td style={{ textAlign: 'right' }}>
+        <div class="row-actions">
+          <button
+            type="button"
+            disabled={isTesting}
+            style={{ padding: '4px 8px', fontSize: '12px' }}
+            onClick={onTest}
+          >
+            {isTesting ? '触发中' : '测试'}
+          </button>
+          <button
+            type="button"
+            class="danger"
+            style={{ padding: '4px 8px', fontSize: '12px' }}
+            onClick={onRemove}
+          >
+            删除
+          </button>
+        </div>
+      </td>
+    </tr>
+  );
+}
+
+function useHotkeyRecorder(
+  recordingTarget: RecordingTarget,
+  onBuiltinRecorded: (field: BuiltinHotkeyField, combo: string) => void,
+  onGlobalRecorded: (idx: number, combo: string) => void,
+  onCancel: () => void,
+  onWarn: (msg: string) => void,
+) {
+  useEffect(() => {
+    if (!recordingTarget) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+
+      if (recordingTarget.kind === 'global') {
+        if (e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+          onCancel();
+          return;
+        }
+        const combo = keyEventToCanonicalCombo(e);
+        if (!combo) return;
+        onGlobalRecorded(recordingTarget.idx, combo);
+        return;
+      }
+
+      const opts: KeyComboOptions =
+        recordingTarget.field === 'exitAnnotation'
+          ? { allowSingleKey: true }
+          : { allowFnWithoutMod: true };
+      const combo = keyEventToCanonicalCombo(e, opts);
+      if (!combo) {
+        if (recordingTarget.field === 'webControlToggle' && !MODIFIER_KEYS.has(e.key)) {
+          onWarn('退出网页键鼠模式须包含修饰键（如 ctrl+esc）或使用 F1–F12；点击「取消录入」退出录制');
+        }
+        return;
+      }
+      onBuiltinRecorded(recordingTarget.field, combo);
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [recordingTarget, onBuiltinRecorded, onGlobalRecorded, onCancel, onWarn]);
+}
+
 export function HotkeysCard({ state, syncGen = 0, onRefresh }: HotkeysCardProps) {
   const showToast = useToast();
   const s = state.settings;
@@ -85,10 +552,22 @@ export function HotkeysCard({ state, syncGen = 0, onRefresh }: HotkeysCardProps)
   const presets = state.presets || [];
   const firstPreset = presets[0]?.name || '日常均衡';
 
+  const serverBuiltin: BuiltinHotkeysDraft = {
+    webControlToggle: s.web_control_toggle_hotkey ?? DEFAULT_WEB_CONTROL_HOTKEY,
+    exitAnnotation: s.exit_annotation_hotkey || state.annotations?.exit_hotkey || DEFAULT_EXIT_ANNOTATION_HOTKEY,
+  };
+  const {
+    draft: builtinDraft,
+    dirty: builtinDirty,
+    patchDraft: patchBuiltinDraft,
+    markSaved: markBuiltinSaved,
+  } = useServerDraft(serverBuiltin, syncGen);
+
   const [draft, setDraft] = useState<GlobalHotkeyEntry[]>(() => cloneHotkeys(serverHotkeys));
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [recordingIdx, setRecordingIdx] = useState<number | null>(null);
+  const [savingBuiltin, setSavingBuiltin] = useState(false);
+  const [recordingTarget, setRecordingTarget] = useState<RecordingTarget>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
 
   const serverSig = JSON.stringify(serverHotkeys);
@@ -98,26 +577,20 @@ export function HotkeysCard({ state, syncGen = 0, onRefresh }: HotkeysCardProps)
     }
   }, [serverSig, syncGen, dirty]);
 
-  useEffect(() => {
-    if (recordingIdx === null) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
-        setRecordingIdx(null);
-        return;
-      }
-      const combo = keyEventToCanonicalCombo(e);
-      if (!combo) return;
-      setDraft((prev) =>
-        prev.map((item, idx) => (idx === recordingIdx ? { ...item, keys: combo } : item)),
-      );
+  useHotkeyRecorder(
+    recordingTarget,
+    (field, combo) => {
+      patchBuiltinDraft({ [field]: combo });
+      setRecordingTarget(null);
+    },
+    (idx, combo) => {
+      setDraft((prev) => prev.map((item, i) => (i === idx ? { ...item, keys: combo } : item)));
       setDirty(true);
-      setRecordingIdx(null);
-    };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [recordingIdx]);
+      setRecordingTarget(null);
+    },
+    () => setRecordingTarget(null),
+    (msg) => showToast(msg, 'warn'),
+  );
 
   const updateRow = (idx: number, patch: Partial<GlobalHotkeyEntry>) => {
     setDraft((prev) => prev.map((item, i) => (i === idx ? { ...item, ...patch } : item)));
@@ -131,10 +604,6 @@ export function HotkeysCard({ state, syncGen = 0, onRefresh }: HotkeysCardProps)
       ),
     );
     setDirty(true);
-  };
-
-  const changeKind = (idx: number, kind: GlobalHotkeyActionKind) => {
-    updateRow(idx, { action: defaultActionForKind(kind, firstPreset) });
   };
 
   const addRow = () => {
@@ -151,15 +620,40 @@ export function HotkeysCard({ state, syncGen = 0, onRefresh }: HotkeysCardProps)
   };
 
   const removeRow = (idx: number) => {
-    if (recordingIdx === idx) setRecordingIdx(null);
+    if (recordingTarget?.kind === 'global' && recordingTarget.idx === idx) {
+      setRecordingTarget(null);
+    }
     setDraft((prev) => prev.filter((_, i) => i !== idx));
     setDirty(true);
   };
 
   const resetDefaults = () => {
-    setRecordingIdx(null);
+    setRecordingTarget(null);
     setDraft(cloneHotkeys(DEFAULT_HOTKEYS));
     setDirty(true);
+  };
+
+  const saveBuiltinHotkeys = async () => {
+    if (savingBuiltin) return;
+    setSavingBuiltin(true);
+    try {
+      const nextWeb = builtinDraft.webControlToggle.trim();
+      const nextAnnot = builtinDraft.exitAnnotation.trim() || DEFAULT_EXIT_ANNOTATION_HOTKEY;
+      const r = await apiPost('/api/admin/settings', {
+        web_control_toggle_hotkey: nextWeb,
+        exit_annotation_hotkey: nextAnnot,
+      });
+      if (!r.ok) {
+        showToast(r.data?.error || '保存内置快捷键失败', 'err');
+        return;
+      }
+      markBuiltinSaved({ webControlToggle: nextWeb, exitAnnotation: nextAnnot });
+      setRecordingTarget(null);
+      showToast('已保存内置交互快捷键', 'ok');
+      await onRefresh();
+    } finally {
+      setSavingBuiltin(false);
+    }
   };
 
   const saveHotkeys = async () => {
@@ -172,7 +666,7 @@ export function HotkeysCard({ state, syncGen = 0, onRefresh }: HotkeysCardProps)
         return;
       }
       setDirty(false);
-      setRecordingIdx(null);
+      setRecordingTarget(null);
       showToast('已保存并生效全部全局快捷键', 'ok');
       await onRefresh();
     } finally {
@@ -206,6 +700,7 @@ export function HotkeysCard({ state, syncGen = 0, onRefresh }: HotkeysCardProps)
   };
 
   const enabledCount = draft.filter((h) => h.enabled && h.keys.trim()).length;
+  const recordingBuiltinField = recordingTarget?.kind === 'builtin' ? recordingTarget.field : null;
 
   return (
     <CollapsibleCard
@@ -219,12 +714,26 @@ export function HotkeysCard({ state, syncGen = 0, onRefresh }: HotkeysCardProps)
           <span class={`badge ${supported ? 'ok' : 'warn'}`}>
             {supported ? '系统全局热键可用' : '当前平台仅支持页内测试'}
           </span>
-          {dirty && <span class="badge warn">未保存</span>}
+          {(dirty || builtinDirty) && <span class="badge warn">未保存</span>}
         </>
       }
     >
+      <BuiltinHotkeysSection
+        draft={builtinDraft}
+        dirty={builtinDirty}
+        saving={savingBuiltin}
+        recordingField={recordingBuiltinField}
+        onPatch={patchBuiltinDraft}
+        onToggleRecord={(field) =>
+          setRecordingTarget(
+            recordingBuiltinField === field ? null : { kind: 'builtin', field },
+          )
+        }
+        onSave={saveBuiltinHotkeys}
+      />
+
       <p style={{ color: 'var(--muted)', fontSize: '12px', marginTop: 0, marginBottom: '10px' }}>
-        统一管理所有电脑端全局快捷键，支持一键触发屏幕涂鸦与 iPad 边缘手势的全部动作（涂鸦控制、投屏启停、预设切换、截屏、持续截屏、锁屏、暂停网页观看、远程控屏开关等）。快捷键须包含修饰键（如 <code>ctrl+alt+a</code>、<code>cmd+shift+s</code>），点击「录制」可直接按键盘录入。
+        统一管理电脑端全局快捷键，支持一键触发屏幕涂鸦与 iPad 边缘手势的全部动作（涂鸦控制、投屏启停、预设切换、截屏、持续截屏、锁屏、暂停网页观看、键鼠模式开关等）。快捷键须包含修饰键（如 <code>ctrl+alt+a</code>、<code>cmd+shift+s</code>），点击「录制」可直接按键盘录入。
       </p>
 
       <div class="table-wrap">
@@ -246,181 +755,27 @@ export function HotkeysCard({ state, syncGen = 0, onRefresh }: HotkeysCardProps)
               </tr>
             ) : (
               draft.map((item, idx) => {
-                const isRec = recordingIdx === idx;
-                const act = item.action;
+                const isRec = recordingTarget?.kind === 'global' && recordingTarget.idx === idx;
                 return (
-                  <tr key={item.id}>
-                    <td>
-                      <input
-                        type="checkbox"
-                        aria-label={`启用快捷键 ${item.keys || idx + 1}`}
-                        checked={item.enabled}
-                        onChange={(e) => updateRow(idx, { enabled: (e.currentTarget as HTMLInputElement).checked })}
-                      />
-                    </td>
-                    <td>
-                      <div class="row" style={{ gap: '4px', flexWrap: 'nowrap' }}>
-                        <input
-                          type="text"
-                          value={isRec ? '' : item.keys}
-                          placeholder={isRec ? '请按下组合键…(Esc取消)' : '如 ctrl+alt+a'}
-                          readOnly={isRec}
-                          style={{
-                            width: '136px',
-                            padding: '4px 7px',
-                            fontSize: '12px',
-                            fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-                            borderColor: isRec ? 'var(--accent)' : undefined,
-                          }}
-                          onInput={(e) => updateRow(idx, { keys: (e.currentTarget as HTMLInputElement).value })}
-                        />
-                        <button
-                          type="button"
-                          class={isRec ? 'primary' : undefined}
-                          style={{ padding: '4px 8px', fontSize: '12px' }}
-                          onClick={() => setRecordingIdx(isRec ? null : idx)}
-                        >
-                          {isRec ? '取消' : '录制'}
-                        </button>
-                      </div>
-                    </td>
-                    <td>
-                      <div class="row" style={{ gap: '6px', flexWrap: 'wrap', alignItems: 'center' }}>
-                        <select
-                          aria-label={`选择第 ${idx + 1} 条快捷键动作`}
-                          style={{ padding: '4px 8px', fontSize: '12px', maxWidth: '210px' }}
-                          value={act.kind}
-                          onChange={(e) =>
-                            changeKind(idx, (e.currentTarget as HTMLSelectElement).value as GlobalHotkeyActionKind)
-                          }
-                        >
-                          <optgroup label="屏幕涂鸦标记">
-                            <option value="toggle_host_draw">启用/暂停本机屏幕涂鸦</option>
-                            <option value="toggle_annotations_enabled">全局启用/暂停涂鸦功能</option>
-                            <option value="clear_all_annotations">清理全部屏幕涂鸦</option>
-                            <option value="toggle_annotation">切换 iPad 涂鸦模式</option>
-                            <option value="clear_annotations">清空当前屏涂鸦</option>
-                          </optgroup>
-                          <optgroup label="投屏与设备控制（边缘手势动作）">
-                            <option value="toggle_pause">暂停或恢复 iPad 投屏</option>
-                            <option value="disconnect">彻底断开 iPad 投屏</option>
-                            <option value="toggle_input">开关远程控屏</option>
-                            <option value="toggle_low_power">开关省电模式</option>
-                            <option value="cycle_preset">循环切换预设</option>
-                            <option value="apply_preset">应用指定预设</option>
-                            <option value="request_keyframe">立即刷新画面</option>
-                            <option value="screenshot">截屏并保存</option>
-                            <option value="toggle_auto_screenshot">开关持续截屏</option>
-                            <option value="lock_host">锁定电脑屏幕</option>
-                            <option value="close_web_sharing">暂停网页观看</option>
-                          </optgroup>
-                          <optgroup label="键鼠转发（需开启远程控屏）">
-                            <option value="hotkey">转发自定义快捷键</option>
-                            <option value="right_click">模拟鼠标右键</option>
-                            <option value="scroll">垂直滚轮滚动</option>
-                          </optgroup>
-                        </select>
-
-                        {act.kind === 'apply_preset' && (
-                          <select
-                            style={{ padding: '4px 8px', fontSize: '12px' }}
-                            value={act.preset || firstPreset}
-                            onChange={(e) => updateAction(idx, { preset: (e.currentTarget as HTMLSelectElement).value })}
-                          >
-                            {presets.length === 0 ? (
-                              <option value="日常均衡">日常均衡</option>
-                            ) : (
-                              presets.map((p) => (
-                                <option key={p.name} value={p.name}>
-                                  {p.name}
-                                </option>
-                              ))
-                            )}
-                          </select>
-                        )}
-
-                        {act.kind === 'toggle_auto_screenshot' && (
-                          <label class="row" style={{ gap: '4px', fontSize: '12px', cursor: 'pointer' }}>
-                            <input
-                              type="checkbox"
-                              checked={act.use_ipad_screen ?? true}
-                              onChange={(e) =>
-                                updateAction(idx, {
-                                  use_ipad_screen: (e.currentTarget as HTMLInputElement).checked,
-                                })
-                              }
-                            />
-                            <span>优先截 iPad 屏</span>
-                          </label>
-                        )}
-
-                        {act.kind === 'hotkey' && (
-                          <>
-                            <input
-                              type="text"
-                              placeholder="目标按键，如 ctrl+left"
-                              style={{ width: '120px', padding: '4px 7px', fontSize: '12px' }}
-                              value={act.keys || ''}
-                              onInput={(e) =>
-                                updateAction(idx, { keys: (e.currentTarget as HTMLInputElement).value })
-                              }
-                            />
-                            <label class="row" style={{ gap: '4px', fontSize: '12px', cursor: 'pointer' }}>
-                              <input
-                                type="checkbox"
-                                checked={!!act.move_cursor_to_ipad}
-                                onChange={(e) =>
-                                  updateAction(idx, {
-                                    move_cursor_to_ipad: (e.currentTarget as HTMLInputElement).checked,
-                                  })
-                                }
-                              />
-                              <span>移鼠标到 iPad</span>
-                            </label>
-                          </>
-                        )}
-
-                        {act.kind === 'scroll' && (
-                          <label class="row" style={{ gap: '4px', fontSize: '12px' }}>
-                            <span>滚动量</span>
-                            <input
-                              type="number"
-                              min={-1000}
-                              max={1000}
-                              step={60}
-                              style={{ width: '76px', padding: '4px 6px', fontSize: '12px' }}
-                              value={act.delta ?? -120}
-                              onInput={(e) =>
-                                updateAction(idx, {
-                                  delta: Number((e.currentTarget as HTMLInputElement).value) || -120,
-                                })
-                              }
-                            />
-                          </label>
-                        )}
-                      </div>
-                    </td>
-                    <td style={{ textAlign: 'right' }}>
-                      <div class="row-actions">
-                        <button
-                          type="button"
-                          disabled={testingId === item.id}
-                          style={{ padding: '4px 8px', fontSize: '12px' }}
-                          onClick={() => void testRow(item)}
-                        >
-                          {testingId === item.id ? '触发中' : '测试'}
-                        </button>
-                        <button
-                          type="button"
-                          class="danger"
-                          style={{ padding: '4px 8px', fontSize: '12px' }}
-                          onClick={() => removeRow(idx)}
-                        >
-                          删除
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
+                  <GlobalHotkeyRow
+                    key={item.id}
+                    item={item}
+                    idx={idx}
+                    isRec={isRec}
+                    isTesting={testingId === item.id}
+                    presets={presets}
+                    firstPreset={firstPreset}
+                    onToggleRecord={() =>
+                      setRecordingTarget(isRec ? null : { kind: 'global', idx })
+                    }
+                    onUpdateRow={(patch) => updateRow(idx, patch)}
+                    onUpdateAction={(patch) => updateAction(idx, patch)}
+                    onChangeKind={(kind) =>
+                      updateRow(idx, { action: defaultActionForKind(kind, firstPreset) })
+                    }
+                    onTest={() => void testRow(item)}
+                    onRemove={() => removeRow(idx)}
+                  />
                 );
               })
             )}

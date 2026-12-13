@@ -14,9 +14,7 @@ const RESOLVED_VIRTUAL_ENTRY_ID = path.join(viewerSrcDir, '__idis_viewer_entry.t
 // Viewer module state stays strictly scoped inside the ES module bundle.
 const VIEWER_WINDOW_EXPORTS = [
   // DOM inline-handler callbacks
-  'applyControlHotkeyPreset',
   'closeClipboardDock',
-  'closeControlHotkeyPopover',
   'closeMobileKeyboard',
   'copyClipboardBoxToLocal',
   'onRemoteTextBeforeInput',
@@ -35,8 +33,6 @@ const VIEWER_WINDOW_EXPORTS = [
   'stepViewZoom',
   'submitRemoteTextInputDedup',
   'toggleClipboardDock',
-  'toggleControlHotkeyPopover',
-  'toggleControlHotkeyRecording',
   'toggleControlLocalCursor',
   'toggleFit',
   'toggleAnnotateMode',

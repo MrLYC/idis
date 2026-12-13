@@ -1348,7 +1348,7 @@ console.log('PASS [1/6]: Static DOM ID, Preact single-file integrity & zero-CDN 
   });
   assert.equal(
     envQ.elements.get('controlModeBadge').textContent,
-    '单窗口共享 · 仅观看（支持缩放/拖拽）',
+    '观看模式 · 单窗口共享（支持缩放/拖拽）',
     'viewer.html must display single-window view-only badge when target_screen is window:<id>'
   );
   // UX-F3 regression: explicit Escape keydown allows exiting page-fullscreen even while mobileKbdDock was open;
@@ -1769,8 +1769,8 @@ console.log('PASS [4/6]: Trust policy draft/confirm, copy discipline & gesture b
   assert.ok(
     viewerHtml.includes('id="fsHudDragHandle"')
       && viewerHtml.includes('idis_fs_hud_pos_v1')
-      && viewerHtml.includes('id="controlHotkeyPopover"')
-      && viewerHtml.includes('idis_ctrl_toggle_hotkey_v1')
+      && viewerHtml.includes('id="controlHotkeyBadge"')
+      && viewerHtml.includes('applyServerControlToggleHotkey')
       && viewerHtml.includes('matchesControlToggleHotkey')
       && viewerHtml.includes('id="btnToggleLocalCursor"')
       && viewerHtml.includes('id="fsBtnToggleLocalCursor"')

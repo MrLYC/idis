@@ -495,8 +495,8 @@ function ReleaseNotesPanel({
 }
 
 /**
- * Compact host identity + version upgrade & daemon lifecycle panel embedded inside
- * MetricsDashboardCard on the System Status tab.
+ * Compact host identity + version upgrade & daemon lifecycle panel displayed
+ * inside the Global Config tab.
  */
 export function SystemLifecyclePanel({ state, onRefresh }: SystemLifecyclePanelProps) {
   const showToast = useToast();
@@ -597,7 +597,7 @@ export function SystemLifecyclePanel({ state, onRefresh }: SystemLifecyclePanelP
   const { bannerText, bannerKind } = resolveBanner(localBanner, sysStatus);
 
   return (
-    <div class="sub-panel" id="systemLifecycleBox" style={{ marginTop: 0, marginBottom: '12px' }}>
+    <div class="sub-panel" id="systemLifecycleBox" style={{ marginTop: 0, marginBottom: 0 }}>
       <div class="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
         <HostIdentityBadges
           h={h}

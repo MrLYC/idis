@@ -9,6 +9,20 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tracing::info;
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AnnotationAdminView {
+    pub enabled: bool,
+    pub require_approval: bool,
+    pub exit_hotkey: String,
+    pub native_overlay_supported: bool,
+    pub host_hotkeys_supported: bool,
+    pub host_draw: Option<crate::session::annotation::HostDrawState>,
+    pub screens: Vec<crate::session::annotation::AnnotationScreenSummary>,
+    pub total_strokes: usize,
+    pub palette: &'static [&'static str],
+    pub palette_names: &'static [&'static str],
+}
+
 struct HotkeyIpadTarget {
     key: String,
     session_id: u64,
@@ -251,7 +265,7 @@ impl SessionRegistry {
             anyhow::bail!("单窗口共享为严格只读模式，禁止剪贴板同步");
         }
         if !self.is_web_viewer_controller(viewer_id) {
-            anyhow::bail!("剪贴板同步仅限当前主控观众使用");
+            anyhow::bail!("剪贴板同步仅限当前控制观众使用");
         }
         Ok(())
     }
@@ -527,6 +541,7 @@ impl SessionRegistry {
         // Revoke any active Web controller following the global default screen so switching
         // global screen mode (e.g. virtual -> main) can never escalate control to a different screen.
         self.revoke_web_controller("web_screen_mode_changed");
+        self.finish_default_viewers_annotations();
         crate::debug_trace::record(
             "web_screen",
             "mode_changed",
@@ -832,6 +847,7 @@ impl SessionRegistry {
             return;
         }
         self.revoke_web_controller("web_mirror_screen_changed");
+        self.finish_default_viewers_annotations();
         let old = {
             let mut standalone = self.standalone_web_capture.lock().unwrap();
             standalone.take()
@@ -1049,6 +1065,8 @@ impl SessionRegistry {
         windows: Option<&[crate::platform::ShareableWindowInfo]>,
     ) -> Vec<WebViewerSnapshot> {
         let ctrl_id = self.web_controller_id.load(Ordering::Acquire);
+        let annot_grants = self.viewer_annotation_grants.lock().unwrap().clone();
+        let annot_requests = self.viewer_annotation_requests.lock().unwrap().clone();
         let raw: Vec<_> = {
             let subs = self.web_subscribers.lock().unwrap();
             subs.iter()
@@ -1095,6 +1113,8 @@ impl SessionRegistry {
                         target_screen,
                         screen_label,
                         can_control: ctrl_id != 0 && ctrl_id == id && !is_preview_only,
+                        can_annotate: !is_preview_only && annot_grants.contains(&id),
+                        annotation_requested: !is_preview_only && annot_requests.contains(&id),
                         is_preview_only,
                         is_admin_pip,
                     }
@@ -1103,10 +1123,230 @@ impl SessionRegistry {
             .collect()
     }
 
-    // ==================== Bidirectional Multi-Viewer Screen Annotations ====================
+    // ==================== Screen Annotations ====================
 
     pub fn is_annotations_allowed(&self) -> bool {
         self.allow_annotations.load(Ordering::Acquire)
+    }
+
+    pub fn is_annotation_approval_required(&self) -> bool {
+        self.annotation_require_approval.load(Ordering::Acquire)
+    }
+
+    pub fn web_control_toggle_hotkey(&self) -> String {
+        self.web_control_toggle_hotkey.lock().unwrap().clone()
+    }
+
+    pub fn exit_annotation_hotkey(&self) -> String {
+        self.exit_annotation_hotkey.lock().unwrap().clone()
+    }
+
+    pub(in crate::session) fn bump_and_notify_annotation_config_change(&self) {
+        let (ver, active_host_draw) = {
+            let mut store = self.annotations.lock().unwrap();
+            let hd = store
+                .host_draw
+                .as_ref()
+                .map(|h| (h.screen_id.clone(), h.display_id));
+            (store.touch(), hd)
+        };
+        self.annotation_version.store(ver, Ordering::Release);
+        if let Some((sid, did)) = active_host_draw {
+            self.push_native_overlay_for_screen(&sid, Some(did));
+        }
+        self.wake_web_annotation_subscribers();
+        self.notify_lifecycle_wakeup();
+    }
+
+    pub fn set_annotation_require_approval(&self, required: bool) {
+        let prev = self
+            .annotation_require_approval
+            .swap(required, Ordering::AcqRel);
+        if prev != required {
+            info!("Runtime setting updated: annotation_require_approval={required}");
+            self.persist_config_patch(|c| c.annotation_require_approval = required);
+            self.bump_and_notify_annotation_config_change();
+        }
+    }
+
+    pub fn set_web_control_toggle_hotkey(&self, raw: &str) -> Result<String> {
+        let normalized = crate::user_config::normalize_web_control_toggle_hotkey(raw)?;
+        let changed = {
+            let mut g = self.web_control_toggle_hotkey.lock().unwrap();
+            if *g == normalized {
+                false
+            } else {
+                *g = normalized.clone();
+                true
+            }
+        };
+        if changed {
+            info!("Runtime setting updated: web_control_toggle_hotkey={normalized:?}");
+            self.persist_config_patch(|c| c.web_control_toggle_hotkey = normalized.clone());
+            self.bump_and_notify_annotation_config_change();
+        }
+        Ok(normalized)
+    }
+
+    pub fn set_exit_annotation_hotkey(&self, raw: &str) -> Result<String> {
+        let normalized = crate::user_config::normalize_exit_annotation_hotkey(raw)?;
+        let changed = {
+            let mut g = self.exit_annotation_hotkey.lock().unwrap();
+            if *g == normalized {
+                false
+            } else {
+                *g = normalized.clone();
+                true
+            }
+        };
+        if changed {
+            info!("Runtime setting updated: exit_annotation_hotkey={normalized:?}");
+            self.persist_config_patch(|c| c.exit_annotation_hotkey = normalized.clone());
+            self.bump_and_notify_annotation_config_change();
+        }
+        Ok(normalized)
+    }
+
+    pub fn is_viewer_annotation_granted(&self, viewer_id: u64) -> bool {
+        viewer_id != 0
+            && self
+                .viewer_annotation_grants
+                .lock()
+                .ok()
+                .is_some_and(|g| g.contains(&viewer_id))
+    }
+
+    pub fn is_viewer_annotation_requested(&self, viewer_id: u64) -> bool {
+        viewer_id != 0
+            && self
+                .viewer_annotation_requests
+                .lock()
+                .ok()
+                .is_some_and(|r| r.contains(&viewer_id))
+    }
+
+    pub fn viewer_can_annotate(&self, viewer_id: u64) -> bool {
+        self.is_annotations_allowed()
+            && (!self.is_annotation_approval_required()
+                || self.is_viewer_annotation_granted(viewer_id)
+                || self.is_web_viewer_controller(viewer_id))
+    }
+
+    pub fn cleanup_viewer_annotation_state(&self, viewer_id: u64) {
+        if let Ok(mut g) = self.viewer_annotation_grants.lock() {
+            g.remove(&viewer_id);
+        }
+        if let Ok(mut r) = self.viewer_annotation_requests.lock() {
+            r.remove(&viewer_id);
+        }
+    }
+
+    pub fn viewer_request_annotation(&self, viewer_id: u64) -> bool {
+        if !self.is_annotations_allowed() || self.viewer_can_annotate(viewer_id) {
+            return false;
+        }
+        let is_active_viewer = self.web_subscribers.lock().ok().is_some_and(|subs| {
+            subs.iter()
+                .any(|s| s.id == viewer_id && !s.is_preview_only && !s.is_admin_pip)
+        });
+        if !is_active_viewer {
+            return false;
+        }
+        let inserted = self
+            .viewer_annotation_requests
+            .lock()
+            .unwrap()
+            .insert(viewer_id);
+        if inserted {
+            let ver = {
+                let mut store = self.annotations.lock().unwrap();
+                store.touch()
+            };
+            self.annotation_version.store(ver, Ordering::Release);
+            self.wake_web_annotation_subscribers();
+            self.notify_lifecycle_wakeup();
+            info!("Web viewer #{viewer_id} requested screen annotation permission");
+        }
+        inserted
+    }
+
+    pub fn admin_set_viewer_annotation(&self, viewer_id: u64, action: &str) -> Result<bool> {
+        let is_active_viewer = self.web_subscribers.lock().unwrap().iter().any(|s| {
+            s.id == viewer_id && !s.is_preview_only && !s.is_admin_pip
+        });
+        if !is_active_viewer {
+            anyhow::bail!("网页观众 #{viewer_id} 不存在或已断开");
+        }
+        let granted = match action.trim().to_ascii_lowercase().as_str() {
+            "grant" => {
+                self.viewer_annotation_grants.lock().unwrap().insert(viewer_id);
+                self.viewer_annotation_requests
+                    .lock()
+                    .unwrap()
+                    .remove(&viewer_id);
+                true
+            }
+            "deny" | "revoke" => {
+                self.viewer_annotation_grants
+                    .lock()
+                    .unwrap()
+                    .remove(&viewer_id);
+                self.viewer_annotation_requests
+                    .lock()
+                    .unwrap()
+                    .remove(&viewer_id);
+                let sid = self.viewer_effective_annotation_screen(viewer_id);
+                let _ = self.finish_viewer_annotation_on_screen(viewer_id, &sid);
+                false
+            }
+            other => anyhow::bail!("不支持的屏幕涂鸦权限操作: {other}"),
+        };
+        let ver = {
+            let mut store = self.annotations.lock().unwrap();
+            store.touch()
+        };
+        self.annotation_version.store(ver, Ordering::Release);
+        self.wake_web_annotation_subscribers();
+        self.notify_lifecycle_wakeup();
+        Ok(granted)
+    }
+
+    pub(in crate::session) fn finish_viewer_annotation_on_screen(
+        &self,
+        viewer_id: u64,
+        screen_id: &str,
+    ) -> bool {
+        let now_ms = crate::session::annotation::now_unix_ms();
+        let changed = {
+            let mut store = self.annotations.lock().unwrap();
+            let ok = store.finish_stroke(screen_id, viewer_id, now_ms);
+            if ok {
+                self.annotation_version
+                    .store(store.version(), Ordering::Release);
+            }
+            ok
+        };
+        if changed {
+            self.push_native_overlay_for_screen(screen_id, None);
+            self.wake_web_annotation_subscribers();
+            self.notify_lifecycle_wakeup();
+        }
+        changed
+    }
+
+    pub(in crate::session) fn finish_default_viewers_annotations(&self) {
+        let viewer_ids: Vec<u64> = self
+            .web_subscribers
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| !s.is_preview_only && s.target_screen.is_none())
+            .map(|s| s.id)
+            .collect();
+        for vid in viewer_ids {
+            let sid = self.viewer_effective_annotation_screen(vid);
+            let _ = self.finish_viewer_annotation_on_screen(vid, &sid);
+        }
     }
 
     fn wake_web_annotation_subscribers(&self) {
@@ -1784,6 +2024,10 @@ impl SessionRegistry {
             .unwrap_or(false)
     }
 
+    pub fn is_host_draw_active(&self) -> bool {
+        self.is_host_annotation_drawing()
+    }
+
     pub fn annotation_version(&self) -> u64 {
         self.annotation_version.load(Ordering::Acquire)
     }
@@ -1880,7 +2124,7 @@ impl SessionRegistry {
 
     pub fn set_ipad_annotation_draw(&self, key: &str, enabled: bool) -> Result<bool> {
         if enabled && !self.is_annotations_allowed() {
-            anyhow::bail!("全局涂鸦标注当前已暂停");
+            anyhow::bail!("全局屏幕涂鸦当前已暂停");
         }
         let (sid, did) = {
             let map = self.sessions.lock().unwrap();
@@ -2134,6 +2378,8 @@ impl SessionRegistry {
         }
         let now_ms = crate::session::annotation::now_unix_ms();
         let ipad_draw_color = self.active_ipad_draw_for_screen(screen_id);
+        let exit_hk = self.exit_annotation_hotkey();
+        let (exit_vk, exit_mods, exit_label) = resolve_exit_hotkey_overlay_fields(&exit_hk);
         let (display_id, payload) = {
             let store = self.annotations.lock().unwrap();
             let draw_now = store
@@ -2155,6 +2401,9 @@ impl SessionRegistry {
                 "draw_laser": draw_now.is_some_and(|h| h.laser),
                 "ipad_draw_mode": ipad_draw_color.is_some(),
                 "ipad_draw_color": ipad_draw_color.as_deref().unwrap_or(crate::session::annotation::ANNOTATION_PALETTE[1]),
+                "exit_hotkey_vk": exit_vk,
+                "exit_hotkey_mods": exit_mods,
+                "exit_hotkey_label": exit_label,
                 "strokes": strokes,
             })
             .to_string();
@@ -2174,7 +2423,10 @@ impl SessionRegistry {
         y: f32,
     ) -> Result<()> {
         if !self.is_annotations_allowed() {
-            anyhow::bail!("主机已关闭观众涂鸦标注功能");
+            anyhow::bail!("主机已关闭观众屏幕涂鸦功能");
+        }
+        if !self.viewer_can_annotate(viewer_id) {
+            anyhow::bail!("当前需管理员批准后才可使用屏幕涂鸦");
         }
         if self.is_host_screen_locked() {
             anyhow::bail!("主机已锁屏，暂不可涂鸦");
@@ -2212,7 +2464,7 @@ impl SessionRegistry {
     }
 
     pub fn viewer_annotation_append(&self, viewer_id: u64, pts: &[[f32; 2]]) -> bool {
-        if !self.is_annotations_allowed() || self.is_host_screen_locked() || pts.is_empty() {
+        if !self.viewer_can_annotate(viewer_id) || self.is_host_screen_locked() || pts.is_empty() {
             return false;
         }
         let screen_id = self.viewer_effective_annotation_screen(viewer_id);
@@ -2255,7 +2507,7 @@ impl SessionRegistry {
     }
 
     pub fn viewer_annotation_undo(&self, viewer_id: u64) -> bool {
-        if !self.is_annotations_allowed() {
+        if !self.viewer_can_annotate(viewer_id) {
             return false;
         }
         let screen_id = self.viewer_effective_annotation_screen(viewer_id);
@@ -2278,11 +2530,12 @@ impl SessionRegistry {
     }
 
     pub fn viewer_annotation_clear(&self, viewer_id: u64, clear_all_authors: bool) -> bool {
-        if !self.is_annotations_allowed() {
+        if !self.viewer_can_annotate(viewer_id) {
             return false;
         }
         let screen_id = self.viewer_effective_annotation_screen(viewer_id);
-        let author = if clear_all_authors {
+        let eff_clear_all = clear_all_authors && self.is_web_viewer_controller(viewer_id);
+        let author = if eff_clear_all {
             None
         } else {
             Some(viewer_id)
@@ -2315,7 +2568,7 @@ impl SessionRegistry {
         color: Option<&str>,
         width: Option<f32>,
         laser: Option<bool>,
-    ) -> Result<crate::session::annotation::AnnotationAdminSnapshot> {
+    ) -> Result<AnnotationAdminView> {
         let sid = normalize_target_screen_id(Some(screen_id)).unwrap_or_else(|| "main".to_string());
         if enabled {
             if !self.backend.supports_native_annotation_overlay() {
@@ -2327,6 +2580,8 @@ impl SessionRegistry {
             let display_id = self
                 .resolve_annotation_display_id(&sid)
                 .ok_or_else(|| anyhow!("目标屏幕当前未在线或未激活: {sid}"))?;
+            // Release any held remote mouse drag when host enters local drawing mode.
+            self.release_web_controller_stuck_mouse();
             let eff_color = crate::session::annotation::sanitize_hex_color(
                 color,
                 crate::session::annotation::HOST_ANNOTATION_COLOR,
@@ -2438,20 +2693,28 @@ impl SessionRegistry {
         let now_ms = crate::session::annotation::now_unix_ms();
         let native_overlay = self.backend.supports_native_annotation_overlay()
             && self.resolve_annotation_display_id(&screen_id).is_some();
-        let (strokes, host_drawing) = {
+        let (strokes, host_drawing, host_draw_active) = {
             let mut store = self.annotations.lock().unwrap();
             store.prune_expired_lasers(now_ms);
+            let hd_active = store.host_draw.is_some();
             let hd = store
                 .host_draw
                 .as_ref()
                 .is_some_and(|h| h.screen_id == screen_id);
             let st = store.strokes_for_screen(&screen_id, now_ms);
-            (st, hd)
+            (st, hd, hd_active)
         };
         let ipad_drawing = self.active_ipad_draw_for_screen(&screen_id).is_some();
         serde_json::json!({
             "type": "annotation_state",
             "enabled": self.is_annotations_allowed(),
+            "require_approval": self.is_annotation_approval_required(),
+            "can_annotate": self.viewer_can_annotate(viewer_id),
+            "annotation_requested": self.is_viewer_annotation_requested(viewer_id),
+            "can_clear_all": self.is_web_viewer_controller(viewer_id),
+            "host_draw_active": host_draw_active,
+            "control_toggle_hotkey": self.web_control_toggle_hotkey(),
+            "exit_annotation_hotkey": self.exit_annotation_hotkey(),
             "native_overlay": native_overlay,
             "my_color": my_color,
             "my_color_name": crate::session::annotation::annotation_color_name(&my_color),
@@ -2465,22 +2728,83 @@ impl SessionRegistry {
         })
     }
 
-    pub fn annotation_admin_snapshot(&self) -> crate::session::annotation::AnnotationAdminSnapshot {
+    pub fn annotation_admin_snapshot(&self) -> AnnotationAdminView {
         let now_ms = crate::session::annotation::now_unix_ms();
         let mut store = self.annotations.lock().unwrap();
         store.prune_expired_lasers(now_ms);
         let (screens, total_strokes) = store.screen_summaries(now_ms);
-        crate::session::annotation::AnnotationAdminSnapshot {
+        let host_draw = store.host_draw.clone();
+        drop(store);
+        AnnotationAdminView {
             enabled: self.is_annotations_allowed(),
+            require_approval: self.is_annotation_approval_required(),
+            exit_hotkey: self.exit_annotation_hotkey(),
             native_overlay_supported: self.backend.supports_native_annotation_overlay(),
             host_hotkeys_supported: self.backend.supports_global_hotkeys(),
-            host_draw: store.host_draw.clone(),
+            host_draw,
             screens,
             total_strokes,
             palette: crate::session::annotation::ANNOTATION_PALETTE,
             palette_names: crate::session::annotation::ANNOTATION_PALETTE_NAMES,
         }
     }
+}
+
+fn format_hotkey_token_pretty(token: &str) -> String {
+    const TABLE: &[(&str, &str)] = &[
+        ("shift", "Shift"),
+        ("ctrl", "Ctrl"),
+        ("alt", "Opt"),
+        ("opt", "Opt"),
+        ("option", "Opt"),
+        ("cmd", "Cmd"),
+        ("meta", "Cmd"),
+        ("esc", "Esc"),
+        ("escape", "Esc"),
+        ("space", "Space"),
+        ("tab", "Tab"),
+        ("enter", "Enter"),
+        ("return", "Enter"),
+        ("backspace", "Backspace"),
+        ("delete", "Delete"),
+    ];
+    let lower = token.trim().to_ascii_lowercase();
+    if let Some((_, pretty)) = TABLE.iter().find(|&&(k, _)| k == lower) {
+        return (*pretty).to_string();
+    }
+    if lower.starts_with('f') && lower[1..].parse::<u8>().is_ok() {
+        return lower.to_ascii_uppercase();
+    }
+    let mut chars = lower.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+pub(in crate::session) fn resolve_exit_hotkey_overlay_fields(spec: &str) -> (u32, u8, String) {
+    let parsed = crate::user_config::parse_hotkey_spec(spec).ok();
+    let vk = parsed
+        .as_ref()
+        .and_then(|p| p.macos_virtual_keycode())
+        .unwrap_or(53);
+    let mods = parsed.as_ref().map(|p| p.modifiers).unwrap_or(0);
+    let canonical = parsed
+        .as_ref()
+        .map(|p| p.canonical.as_str())
+        .unwrap_or("esc");
+    let label = canonical
+        .split('+')
+        .filter(|s| !s.is_empty())
+        .map(format_hotkey_token_pretty)
+        .collect::<Vec<_>>()
+        .join("+");
+    let label = if label.is_empty() {
+        "Esc".to_string()
+    } else {
+        label
+    };
+    (vk, mods, label)
 }
 
 /// Map a macOS `CGDirectDisplayID` (e.g. the display under the Host mouse cursor) back to

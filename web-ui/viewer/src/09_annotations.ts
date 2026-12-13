@@ -44,6 +44,11 @@ const ANNOT_DEFAULT_PALETTE_NAMES = [
 ];
 
 let annotEnabled = true;
+let annotRequireApproval = false;
+let annotCanAnnotate = true;
+let annotRequested = false;
+let annotCanClearAll = false;
+let annotHostDrawActive = false;
 let annotNativeOverlay = false;
 let annotActive = false;
 let annotLaser = false;
@@ -68,9 +73,21 @@ let annotPendingMovePts: [number, number][] = [];
 let annotMoveRaf = 0;
 let annotRenderRaf = 0;
 let annotHandlersBound = false;
+let annotPendingDown: {
+  pointerId: number;
+  pointerType: string;
+  clientX: number;
+  clientY: number;
+  normPt: [number, number];
+  downAt: number;
+} | null = null;
+let annotStrokeStartedAt = 0;
+let annotLastTap: { time: number; clientX: number; clientY: number } | null = null;
+const annotActiveTouchIds = new Set<number>();
+let annotPinching = false;
 
 function isAnnotateModeActive() {
-  return !!(annotActive && annotEnabled && ws && ws.readyState === WebSocket.OPEN);
+  return !!(annotActive && annotEnabled && annotCanAnnotate && ws && ws.readyState === WebSocket.OPEN);
 }
 
 function getVideoScreenBox(): { left: number; top: number; width: number; height: number } | null {
@@ -110,8 +127,12 @@ function syncAnnotCanvasLayout() {
   canvas.style.width = `${box.width.toFixed(1)}px`;
   canvas.style.height = `${box.height.toFixed(1)}px`;
   const dpr = Math.min(2, window.devicePixelRatio || 1);
-  const targetW = Math.max(1, Math.round(box.width * dpr));
-  const targetH = Math.max(1, Math.round(box.height * dpr));
+  const maxDim = 4096;
+  const rawW = Math.max(1, Math.round(box.width * dpr));
+  const rawH = Math.max(1, Math.round(box.height * dpr));
+  const downScale = Math.min(1, maxDim / Math.max(rawW, rawH));
+  const targetW = Math.max(1, Math.round(rawW * downScale));
+  const targetH = Math.max(1, Math.round(rawH * downScale));
   if (canvas.width !== targetW || canvas.height !== targetH) {
     canvas.width = targetW;
     canvas.height = targetH;
@@ -119,13 +140,46 @@ function syncAnnotCanvasLayout() {
   scheduleAnnotRender();
 }
 
+function syncAnnotTriggerButtons(active: boolean) {
+  const btn = document.getElementById('btnAnnotate');
+  const labelEl = document.getElementById('annotBtnLabel');
+  const fsBtn = document.getElementById('fsBtnAnnotate');
+  const needsApproval = annotRequireApproval && !annotCanAnnotate;
+  const pendingApproval = needsApproval && annotRequested;
+  const labelText = pendingApproval
+    ? '已申请涂鸦…'
+    : (needsApproval ? '申请涂鸦' : (active ? '退出涂鸦' : '涂鸦'));
+  const titleText = pendingApproval
+    ? '已发送涂鸦申请，等待主机管理员批准'
+    : (needsApproval
+      ? '主机已开启涂鸦审批，点击向管理员申请涂鸦权限'
+      : (active ? '点击退出涂鸦模式（切回观看模式）' : '进入涂鸦模式（支持双指缩放、双击撤销、右键清自己）'));
+  if (btn) {
+    btn.classList.toggle('hidden', !annotEnabled);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    btn.classList.toggle('primary', active);
+    btn.classList.toggle('warn', pendingApproval);
+    btn.title = titleText;
+  }
+  if (labelEl) {
+    labelEl.textContent = labelText;
+  }
+  if (fsBtn) {
+    fsBtn.classList.toggle('hidden', !annotEnabled);
+    fsBtn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    fsBtn.classList.toggle('primary', active);
+    fsBtn.classList.toggle('warn', pendingApproval);
+    fsBtn.title = titleText;
+    fsBtn.setAttribute('aria-label', labelText);
+  }
+}
+
 function updateAnnotUi() {
   const active = isAnnotateModeActive();
   const canvas = document.getElementById('annotCanvas') as HTMLCanvasElement | null;
   const bar = document.getElementById('annotBar');
-  const btn = document.getElementById('btnAnnotate');
-  const fsBtn = document.getElementById('fsBtnAnnotate');
   const laserBtn = document.getElementById('btnAnnotLaser');
+  const clearAllBtn = document.getElementById('btnAnnotClearAll');
   const dot = document.getElementById('annotMyColorDot');
   const fsDot = document.getElementById('fsAnnotMyColorDot');
 
@@ -136,11 +190,9 @@ function updateAnnotUi() {
   if (bar) {
     bar.classList.toggle('hidden', !active);
   }
-  for (const el of [btn, fsBtn]) {
-    if (!el) continue;
-    el.classList.toggle('hidden', !annotEnabled);
-    el.setAttribute('aria-pressed', active ? 'true' : 'false');
-    el.classList.toggle('primary', active);
+  syncAnnotTriggerButtons(active);
+  if (clearAllBtn) {
+    clearAllBtn.classList.toggle('hidden', !annotCanClearAll);
   }
   for (const d of [dot, fsDot]) {
     if (d) (d as HTMLElement).style.background = annotMyColor;
@@ -179,9 +231,40 @@ function renderAnnotSwatches() {
   }
 }
 
-function handleAnnotationState(meta: Record<string, any>) {
+function syncAnnotStatePermissions(meta: Record<string, any>) {
+  const prevCanAnnotate = annotCanAnnotate;
+  const wasRequested = annotRequested;
   annotEnabled = meta.enabled !== false;
+  annotRequireApproval = !!meta.require_approval;
+  annotCanAnnotate = typeof meta.can_annotate === 'boolean' ? meta.can_annotate : !annotRequireApproval;
+  if (typeof meta.annotate_requested === 'boolean') {
+    annotRequested = meta.annotate_requested;
+  } else if (typeof meta.requested === 'boolean') {
+    annotRequested = meta.requested;
+  } else if (annotCanAnnotate) {
+    annotRequested = false;
+  }
+  annotCanClearAll = typeof meta.can_clear_all === 'boolean' ? meta.can_clear_all : false;
+  if (!annotEnabled && annotActive) {
+    closeAnnotateMode();
+    showToast('主机已关闭观众涂鸦标注', 'info');
+  } else if (annotRequireApproval && !annotCanAnnotate && annotActive) {
+    closeAnnotateMode();
+    showToast('涂鸦权限已被收回，已切回观看模式', 'warn');
+  } else if (annotRequireApproval && !prevCanAnnotate && annotCanAnnotate && wasRequested) {
+    annotRequested = false;
+    showToast('主机已批准你的涂鸦申请，点击「涂鸦」即可开始标注', 'ok');
+  }
+}
+
+function handleAnnotationState(meta: Record<string, any>) {
+  const prevHostDraw = annotHostDrawActive;
   annotNativeOverlay = !!meta.native_overlay;
+  annotHostDrawActive = !!(meta.host_draw_active ?? meta.host_drawing);
+  if (typeof meta.control_toggle_hotkey === 'string') {
+    applyServerControlToggleHotkey(meta.control_toggle_hotkey);
+  }
+  syncAnnotStatePermissions(meta);
   if (typeof meta.my_color === 'string' && /^#[0-9a-fA-F]{6}$/.test(meta.my_color)) {
     annotAssignedColor = meta.my_color.toUpperCase();
     if (!annotColorUserPicked) {
@@ -195,14 +278,27 @@ function handleAnnotationState(meta: Record<string, any>) {
     annotPaletteNames = meta.palette_names.filter((c: unknown) => typeof c === 'string') as string[];
   }
   annotServerStrokes = Array.isArray(meta.strokes) ? meta.strokes : [];
-  if (!annotEnabled && annotActive) {
-    annotActive = false;
-    annotDrawing = false;
-    annotLocalStroke = null;
-    showToast('主机已关闭观众涂鸦标注', 'info');
-  }
   bindAnnotCanvasEvents();
   syncAnnotCanvasLayout();
+  updateAnnotUi();
+  if (prevHostDraw !== annotHostDrawActive) {
+    updateControlUi();
+  }
+  scheduleAnnotRender();
+}
+
+function resetAnnotSessionState() {
+  annotActive = false;
+  annotDrawing = false;
+  annotActivePointerId = null;
+  annotPendingDown = null;
+  annotLocalStroke = null;
+  annotPendingMovePts = [];
+  annotLastTap = null;
+  annotActiveTouchIds.clear();
+  annotPinching = false;
+  annotRequested = false;
+  annotHostDrawActive = false;
   updateAnnotUi();
   scheduleAnnotRender();
 }
@@ -216,21 +312,33 @@ function toggleAnnotateMode() {
     showToast('画面尚未连接，连接后即可涂鸦', 'warn');
     return;
   }
+  if (annotRequireApproval && !annotCanAnnotate) {
+    if (annotRequested) {
+      showToast('已申请涂鸦，正在等待主机管理员批准…', 'info');
+      return;
+    }
+    annotRequested = true;
+    sendAnnotWs({ type: 'annotate_request' });
+    updateAnnotUi();
+    showToast('已向主机发送涂鸦申请，等待管理员批准…', 'info');
+    return;
+  }
   if (!annotActive) {
-    // Mutually exclusive with remote mouse control so single finger draws cleanly.
+    // Strictly mutually exclusive with 键鼠模式: exit/pause remote control first.
     if (isRemoteControlActive()) {
+      toggleRemoteControlActive();
       remoteControlActive = false;
-      updateControlUi();
     }
     annotActive = true;
     bindAnnotCanvasEvents();
     syncAnnotCanvasLayout();
-    showToast(`已开启屏幕涂鸦（专属色：${getAnnotColorName(annotMyColor)}）`, 'ok');
+    showToast(`已进入涂鸦模式（专属色：${getAnnotColorName(annotMyColor)} · 双击撤销 · 右键清自己）`, 'ok');
   } else {
     closeAnnotateMode();
     return;
   }
   updateAnnotUi();
+  updateControlUi();
   scheduleAnnotRender();
 }
 
@@ -241,7 +349,12 @@ function closeAnnotateMode() {
   annotActive = false;
   annotDrawing = false;
   annotActivePointerId = null;
+  annotPendingDown = null;
+  annotLastTap = null;
+  annotActiveTouchIds.clear();
+  annotPinching = false;
   updateAnnotUi();
+  updateControlUi();
   scheduleAnnotRender();
 }
 
@@ -265,16 +378,22 @@ function sendAnnotWs(payload: Record<string, unknown>) {
   } catch {}
 }
 
-function undoMyAnnotation() {
+function undoMyAnnotation(showHint = false) {
   annotLocalStroke = null;
   sendAnnotWs({ type: 'annotate_undo' });
+  if (showHint) showToast('已撤销上一笔涂鸦', 'info');
   scheduleAnnotRender();
 }
 
-function clearAnnotations(scope: 'mine' | 'all' = 'mine') {
+function clearAnnotations(scope: 'self' | 'mine' | 'all' = 'self') {
+  const isAll = scope === 'all';
+  if (isAll && !annotCanClearAll) {
+    showToast('仅主控或管理员可清空全部涂鸦', 'warn');
+    return;
+  }
   annotLocalStroke = null;
-  sendAnnotWs({ type: 'annotate_clear', scope });
-  showToast(scope === 'all' ? '已清空当前屏幕全部涂鸦' : '已清空我的涂鸦', 'ok');
+  sendAnnotWs({ type: 'annotate_clear', scope: isAll ? 'all' : 'self' });
+  showToast(isAll ? '已清空当前屏幕全部涂鸦' : '已清空我的涂鸦', 'ok');
   scheduleAnnotRender();
 }
 
@@ -313,80 +432,202 @@ function finishLocalAnnotStroke() {
   scheduleAnnotRender();
 }
 
+function startLocalAnnotStroke(
+  canvas: HTMLCanvasElement,
+  down: { pointerId: number; normPt: [number, number] },
+  firstMovePt: [number, number],
+) {
+  annotDrawing = true;
+  annotActivePointerId = down.pointerId;
+  annotStrokeStartedAt = Date.now();
+  annotPendingMovePts = [];
+  annotLocalStroke = {
+    color: annotMyColor,
+    width: annotWidth,
+    laser: annotLaser,
+    points: [down.normPt, firstMovePt],
+    finishedAt: 0,
+  };
+  try { canvas.setPointerCapture(down.pointerId); } catch {}
+  sendAnnotWs({
+    type: 'annotate_start',
+    color: annotMyColor,
+    width: annotWidth,
+    laser: annotLaser,
+    x: down.normPt[0],
+    y: down.normPt[1],
+  });
+  annotPendingMovePts.push(firstMovePt);
+  if (!annotMoveRaf) {
+    annotMoveRaf = requestAnimationFrame(flushPendingAnnotMove);
+  }
+  scheduleAnnotRender();
+}
+
+function cancelAnnotForPinch(canvas: HTMLCanvasElement) {
+  annotPendingDown = null;
+  annotLastTap = null;
+  if (!annotDrawing) return;
+  if (annotActivePointerId !== null) {
+    try { canvas.releasePointerCapture(annotActivePointerId); } catch {}
+  }
+  const strokeAge = Date.now() - annotStrokeStartedAt;
+  finishLocalAnnotStroke();
+  if (strokeAge < 200) {
+    annotLocalStroke = null;
+    sendAnnotWs({ type: 'annotate_undo' });
+    scheduleAnnotRender();
+  }
+}
+
+function handleAnnotTapRelease(e: PointerEvent, pending: { clientX: number; clientY: number; downAt: number }) {
+  if (e.type !== 'pointerup') return;
+  const now = Date.now();
+  const duration = now - pending.downAt;
+  const moveDist = Math.hypot(e.clientX - pending.clientX, e.clientY - pending.clientY);
+  if (duration >= 280 || moveDist >= 10) {
+    annotLastTap = null;
+    return;
+  }
+  if (
+    annotLastTap
+    && (now - annotLastTap.time) <= 320
+    && Math.hypot(e.clientX - annotLastTap.clientX, e.clientY - annotLastTap.clientY) <= 18
+  ) {
+    annotLastTap = null;
+    e.preventDefault();
+    e.stopPropagation();
+    undoMyAnnotation(true);
+    return;
+  }
+  annotLastTap = { time: now, clientX: e.clientX, clientY: e.clientY };
+}
+
+function onAnnotCanvasPointerDown(canvas: HTMLCanvasElement, e: PointerEvent) {
+  if (!isAnnotateModeActive()) return;
+  if (e.pointerType === 'mouse' && e.button === 2) {
+    e.preventDefault();
+    e.stopPropagation();
+    return;
+  }
+  if (e.pointerType === 'touch') {
+    annotActiveTouchIds.add(e.pointerId);
+    if (annotActiveTouchIds.size >= 2) {
+      annotPinching = true;
+      cancelAnnotForPinch(canvas);
+      return;
+    }
+    if (annotPinching) return;
+  }
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  const pt = canvasClientToNorm(e.clientX, e.clientY);
+  if (!pt) return;
+  e.preventDefault();
+  e.stopPropagation();
+  annotPendingDown = {
+    pointerId: e.pointerId,
+    pointerType: e.pointerType,
+    clientX: e.clientX,
+    clientY: e.clientY,
+    normPt: pt,
+    downAt: Date.now(),
+  };
+}
+
+function maybePromotePendingAnnotStroke(canvas: HTMLCanvasElement, e: PointerEvent): boolean {
+  if (!annotPendingDown || annotPendingDown.pointerId !== e.pointerId || annotDrawing) return false;
+  const threshold = annotPendingDown.pointerType === 'touch' ? 5 : 3;
+  const dist = Math.hypot(e.clientX - annotPendingDown.clientX, e.clientY - annotPendingDown.clientY);
+  if (dist < threshold) return true;
+  const pt = canvasClientToNorm(e.clientX, e.clientY);
+  if (!pt) return true;
+  e.preventDefault();
+  e.stopPropagation();
+  const down = annotPendingDown;
+  annotPendingDown = null;
+  annotLastTap = null;
+  startLocalAnnotStroke(canvas, down, pt);
+  return true;
+}
+
+function onAnnotCanvasPointerMove(canvas: HTMLCanvasElement, e: PointerEvent) {
+  if (!isAnnotateModeActive() || annotPinching) return;
+  if (maybePromotePendingAnnotStroke(canvas, e)) return;
+  if (!annotDrawing) return;
+  if (annotActivePointerId !== null && e.pointerId !== annotActivePointerId) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const pt = canvasClientToNorm(e.clientX, e.clientY);
+  if (!pt || !annotLocalStroke) return;
+  const prev = annotLocalStroke.points[annotLocalStroke.points.length - 1];
+  if (prev && Math.abs(prev[0] - pt[0]) < 0.001 && Math.abs(prev[1] - pt[1]) < 0.001) return;
+  if (annotLocalStroke.points.length < 512) {
+    annotLocalStroke.points.push(pt);
+  }
+  annotPendingMovePts.push(pt);
+  if (!annotMoveRaf) {
+    annotMoveRaf = requestAnimationFrame(flushPendingAnnotMove);
+  }
+  scheduleAnnotRender();
+}
+
+function onAnnotCanvasPointerEnd(canvas: HTMLCanvasElement, e: PointerEvent) {
+  if (e.pointerType === 'touch') {
+    annotActiveTouchIds.delete(e.pointerId);
+  }
+  if (annotPinching) {
+    if (annotActiveTouchIds.size === 0) annotPinching = false;
+    annotPendingDown = null;
+    return;
+  }
+  if (annotPendingDown && annotPendingDown.pointerId === e.pointerId && !annotDrawing) {
+    const pending = annotPendingDown;
+    annotPendingDown = null;
+    handleAnnotTapRelease(e, pending);
+    return;
+  }
+  if (!annotDrawing) return;
+  if (annotActivePointerId !== null && e.pointerId !== annotActivePointerId) return;
+  e.preventDefault();
+  e.stopPropagation();
+  try { canvas.releasePointerCapture(e.pointerId); } catch {}
+  annotLastTap = null;
+  finishLocalAnnotStroke();
+}
+
 function bindAnnotCanvasEvents() {
   if (annotHandlersBound) return;
   const canvas = document.getElementById('annotCanvas') as HTMLCanvasElement | null;
   if (!canvas) return;
   annotHandlersBound = true;
 
-  canvas.addEventListener('pointerdown', (e: PointerEvent) => {
-    if (!isAnnotateModeActive()) return;
-    if (e.button !== 0 && e.pointerType === 'mouse') return;
-    e.preventDefault();
-    e.stopPropagation();
-    const pt = canvasClientToNorm(e.clientX, e.clientY);
-    if (!pt) return;
-    annotDrawing = true;
-    annotActivePointerId = e.pointerId;
-    annotPendingMovePts = [];
-    annotLocalStroke = {
-      color: annotMyColor,
-      width: annotWidth,
-      laser: annotLaser,
-      points: [pt],
-      finishedAt: 0,
-    };
-    try { canvas.setPointerCapture(e.pointerId); } catch {}
-    sendAnnotWs({
-      type: 'annotate_start',
-      color: annotMyColor,
-      width: annotWidth,
-      laser: annotLaser,
-      x: pt[0],
-      y: pt[1],
-    });
-    scheduleAnnotRender();
-  });
-
-  canvas.addEventListener('pointermove', (e: PointerEvent) => {
-    if (!annotDrawing || !isAnnotateModeActive()) return;
-    if (annotActivePointerId !== null && e.pointerId !== annotActivePointerId) return;
-    e.preventDefault();
-    e.stopPropagation();
-    const pt = canvasClientToNorm(e.clientX, e.clientY);
-    if (!pt || !annotLocalStroke) return;
-    const prev = annotLocalStroke.points[annotLocalStroke.points.length - 1];
-    if (prev && Math.abs(prev[0] - pt[0]) < 0.001 && Math.abs(prev[1] - pt[1]) < 0.001) return;
-    if (annotLocalStroke.points.length < 512) {
-      annotLocalStroke.points.push(pt);
-    }
-    annotPendingMovePts.push(pt);
-    if (!annotMoveRaf) {
-      annotMoveRaf = requestAnimationFrame(flushPendingAnnotMove);
-    }
-    scheduleAnnotRender();
-  });
-
-  const onEnd = (e: PointerEvent) => {
-    if (!annotDrawing) return;
-    if (annotActivePointerId !== null && e.pointerId !== annotActivePointerId) return;
-    e.preventDefault();
-    e.stopPropagation();
-    try { canvas.releasePointerCapture(e.pointerId); } catch {}
-    finishLocalAnnotStroke();
-  };
+  canvas.addEventListener('pointerdown', (e: PointerEvent) => onAnnotCanvasPointerDown(canvas, e));
+  canvas.addEventListener('pointermove', (e: PointerEvent) => onAnnotCanvasPointerMove(canvas, e));
+  const onEnd = (e: PointerEvent) => onAnnotCanvasPointerEnd(canvas, e);
   canvas.addEventListener('pointerup', onEnd);
   canvas.addEventListener('pointercancel', onEnd);
-  // Stop touch events from leaking to #viewerStage pan/zoom handlers while annotating
-  const stopTouchIfAnnot = (e: TouchEvent) => {
-    if (isAnnotateModeActive()) {
-      e.preventDefault();
-      e.stopPropagation();
+  canvas.addEventListener('contextmenu', (e: MouseEvent) => {
+    if (!isAnnotateModeActive()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    clearAnnotations('self');
+  });
+  // Allow 2-finger pinch/pan touch events to bubble cleanly to #viewerStage while keeping
+  // multi-touch state synchronized (even if one finger lands outside the canvas).
+  canvas.addEventListener('touchstart', (e: TouchEvent) => {
+    if (isAnnotateModeActive() && e.touches.length >= 2) {
+      annotPinching = true;
+      cancelAnnotForPinch(canvas);
+    }
+  }, { passive: true });
+  const syncTouchPinchCleanup = (e: TouchEvent) => {
+    if (e.touches.length === 0) {
+      annotActiveTouchIds.clear();
+      annotPinching = false;
     }
   };
-  canvas.addEventListener('touchstart', stopTouchIfAnnot, { passive: false });
-  canvas.addEventListener('touchmove', stopTouchIfAnnot, { passive: false });
-  canvas.addEventListener('touchend', stopTouchIfAnnot, { passive: false });
+  canvas.addEventListener('touchend', syncTouchPinchCleanup);
+  canvas.addEventListener('touchcancel', syncTouchPinchCleanup);
 
   window.addEventListener('resize', () => syncAnnotCanvasLayout());
 }

@@ -185,44 +185,106 @@ fn default_right_bottom_action() -> GestureAction {
     GestureAction::ToggleInput
 }
 
-/// The 4 supported iPad screen edge-swipe gesture slots.
+/// The 12 supported iPad screen edge-swipe & 90°-bend ("边缘折滑") gesture slots
+/// (4 straight swipes + 8 up/down bent swipes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EdgeGestureSlot {
     LeftTopSwipeRight,
+    LeftTopSwipeRightUp,
+    LeftTopSwipeRightDown,
     LeftBottomSwipeRight,
+    LeftBottomSwipeRightUp,
+    LeftBottomSwipeRightDown,
     RightTopSwipeLeft,
+    RightTopSwipeLeftUp,
+    RightTopSwipeLeftDown,
     RightBottomSwipeLeft,
+    RightBottomSwipeLeftUp,
+    RightBottomSwipeLeftDown,
 }
 
 impl EdgeGestureSlot {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 12] = [
         Self::LeftTopSwipeRight,
+        Self::LeftTopSwipeRightUp,
+        Self::LeftTopSwipeRightDown,
         Self::LeftBottomSwipeRight,
+        Self::LeftBottomSwipeRightUp,
+        Self::LeftBottomSwipeRightDown,
         Self::RightTopSwipeLeft,
+        Self::RightTopSwipeLeftUp,
+        Self::RightTopSwipeLeftDown,
         Self::RightBottomSwipeLeft,
+        Self::RightBottomSwipeLeftUp,
+        Self::RightBottomSwipeLeftDown,
     ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::LeftTopSwipeRight => "left_top_swipe_right",
+            Self::LeftTopSwipeRightUp => "left_top_swipe_right_up",
+            Self::LeftTopSwipeRightDown => "left_top_swipe_right_down",
             Self::LeftBottomSwipeRight => "left_bottom_swipe_right",
+            Self::LeftBottomSwipeRightUp => "left_bottom_swipe_right_up",
+            Self::LeftBottomSwipeRightDown => "left_bottom_swipe_right_down",
             Self::RightTopSwipeLeft => "right_top_swipe_left",
+            Self::RightTopSwipeLeftUp => "right_top_swipe_left_up",
+            Self::RightTopSwipeLeftDown => "right_top_swipe_left_down",
             Self::RightBottomSwipeLeft => "right_bottom_swipe_left",
+            Self::RightBottomSwipeLeftUp => "right_bottom_swipe_left_up",
+            Self::RightBottomSwipeLeftDown => "right_bottom_swipe_left_down",
         }
     }
 
     pub fn label_zh(self) -> &'static str {
         match self {
-            Self::LeftTopSwipeRight => "左边缘上半向右短滑",
-            Self::LeftBottomSwipeRight => "左边缘下半向右短滑",
-            Self::RightTopSwipeLeft => "右边缘上半向左短滑",
-            Self::RightBottomSwipeLeft => "右边缘下半向左短滑",
+            Self::LeftTopSwipeRight => "左上右滑",
+            Self::LeftTopSwipeRightUp => "左上右滑上折",
+            Self::LeftTopSwipeRightDown => "左上右滑下折",
+            Self::LeftBottomSwipeRight => "左下右滑",
+            Self::LeftBottomSwipeRightUp => "左下右滑上折",
+            Self::LeftBottomSwipeRightDown => "左下右滑下折",
+            Self::RightTopSwipeLeft => "右上左滑",
+            Self::RightTopSwipeLeftUp => "右上左滑上折",
+            Self::RightTopSwipeLeftDown => "右上左滑下折",
+            Self::RightBottomSwipeLeft => "右下左滑",
+            Self::RightBottomSwipeLeftUp => "右下左滑上折",
+            Self::RightBottomSwipeLeftDown => "右下左滑下折",
         }
     }
 
     pub fn is_left_edge(self) -> bool {
-        matches!(self, Self::LeftTopSwipeRight | Self::LeftBottomSwipeRight)
+        matches!(
+            self,
+            Self::LeftTopSwipeRight
+                | Self::LeftTopSwipeRightUp
+                | Self::LeftTopSwipeRightDown
+                | Self::LeftBottomSwipeRight
+                | Self::LeftBottomSwipeRightUp
+                | Self::LeftBottomSwipeRightDown
+        )
+    }
+
+    /// Return `(up_bend_slot, down_bend_slot)` corresponding to one of the 4 straight base slots.
+    pub fn bend_slots(self) -> Option<(Self, Self)> {
+        match self {
+            Self::LeftTopSwipeRight => {
+                Some((Self::LeftTopSwipeRightUp, Self::LeftTopSwipeRightDown))
+            }
+            Self::LeftBottomSwipeRight => Some((
+                Self::LeftBottomSwipeRightUp,
+                Self::LeftBottomSwipeRightDown,
+            )),
+            Self::RightTopSwipeLeft => {
+                Some((Self::RightTopSwipeLeftUp, Self::RightTopSwipeLeftDown))
+            }
+            Self::RightBottomSwipeLeft => Some((
+                Self::RightBottomSwipeLeftUp,
+                Self::RightBottomSwipeLeftDown,
+            )),
+            _ => None,
+        }
     }
 }
 
@@ -758,15 +820,39 @@ pub struct EdgeGesturesConfig {
     /// Left edge upper half -> swipe right.
     #[serde(default = "default_left_top_action")]
     pub left_top_swipe_right: GestureAction,
+    /// Left edge upper half -> swipe right then bend up 90°.
+    #[serde(default, skip_serializing_if = "GestureAction::is_none")]
+    pub left_top_swipe_right_up: GestureAction,
+    /// Left edge upper half -> swipe right then bend down 90°.
+    #[serde(default, skip_serializing_if = "GestureAction::is_none")]
+    pub left_top_swipe_right_down: GestureAction,
     /// Left edge lower half -> swipe right.
     #[serde(default = "default_left_bottom_action")]
     pub left_bottom_swipe_right: GestureAction,
+    /// Left edge lower half -> swipe right then bend up 90°.
+    #[serde(default, skip_serializing_if = "GestureAction::is_none")]
+    pub left_bottom_swipe_right_up: GestureAction,
+    /// Left edge lower half -> swipe right then bend down 90°.
+    #[serde(default, skip_serializing_if = "GestureAction::is_none")]
+    pub left_bottom_swipe_right_down: GestureAction,
     /// Right edge upper half -> swipe left.
     #[serde(default = "default_right_top_action")]
     pub right_top_swipe_left: GestureAction,
+    /// Right edge upper half -> swipe left then bend up 90°.
+    #[serde(default, skip_serializing_if = "GestureAction::is_none")]
+    pub right_top_swipe_left_up: GestureAction,
+    /// Right edge upper half -> swipe left then bend down 90°.
+    #[serde(default, skip_serializing_if = "GestureAction::is_none")]
+    pub right_top_swipe_left_down: GestureAction,
     /// Right edge lower half -> swipe left.
     #[serde(default = "default_right_bottom_action")]
     pub right_bottom_swipe_left: GestureAction,
+    /// Right edge lower half -> swipe left then bend up 90°.
+    #[serde(default, skip_serializing_if = "GestureAction::is_none")]
+    pub right_bottom_swipe_left_up: GestureAction,
+    /// Right edge lower half -> swipe left then bend down 90°.
+    #[serde(default, skip_serializing_if = "GestureAction::is_none")]
+    pub right_bottom_swipe_left_down: GestureAction,
 }
 
 impl Default for EdgeGesturesConfig {
@@ -778,9 +864,17 @@ impl Default for EdgeGesturesConfig {
             screenshot_dir: String::new(),
             move_cursor_on_hotkey: false,
             left_top_swipe_right: default_left_top_action(),
+            left_top_swipe_right_up: GestureAction::None,
+            left_top_swipe_right_down: GestureAction::None,
             left_bottom_swipe_right: default_left_bottom_action(),
+            left_bottom_swipe_right_up: GestureAction::None,
+            left_bottom_swipe_right_down: GestureAction::None,
             right_top_swipe_left: default_right_top_action(),
+            right_top_swipe_left_up: GestureAction::None,
+            right_top_swipe_left_down: GestureAction::None,
             right_bottom_swipe_left: default_right_bottom_action(),
+            right_bottom_swipe_left_up: GestureAction::None,
+            right_bottom_swipe_left_down: GestureAction::None,
         }
     }
 }
@@ -793,10 +887,45 @@ impl EdgeGesturesConfig {
     pub fn action_for(&self, slot: EdgeGestureSlot) -> &GestureAction {
         match slot {
             EdgeGestureSlot::LeftTopSwipeRight => &self.left_top_swipe_right,
+            EdgeGestureSlot::LeftTopSwipeRightUp => &self.left_top_swipe_right_up,
+            EdgeGestureSlot::LeftTopSwipeRightDown => &self.left_top_swipe_right_down,
             EdgeGestureSlot::LeftBottomSwipeRight => &self.left_bottom_swipe_right,
+            EdgeGestureSlot::LeftBottomSwipeRightUp => &self.left_bottom_swipe_right_up,
+            EdgeGestureSlot::LeftBottomSwipeRightDown => &self.left_bottom_swipe_right_down,
             EdgeGestureSlot::RightTopSwipeLeft => &self.right_top_swipe_left,
+            EdgeGestureSlot::RightTopSwipeLeftUp => &self.right_top_swipe_left_up,
+            EdgeGestureSlot::RightTopSwipeLeftDown => &self.right_top_swipe_left_down,
             EdgeGestureSlot::RightBottomSwipeLeft => &self.right_bottom_swipe_left,
+            EdgeGestureSlot::RightBottomSwipeLeftUp => &self.right_bottom_swipe_left_up,
+            EdgeGestureSlot::RightBottomSwipeLeftDown => &self.right_bottom_swipe_left_down,
         }
+    }
+
+    pub fn action_for_mut(&mut self, slot: EdgeGestureSlot) -> &mut GestureAction {
+        match slot {
+            EdgeGestureSlot::LeftTopSwipeRight => &mut self.left_top_swipe_right,
+            EdgeGestureSlot::LeftTopSwipeRightUp => &mut self.left_top_swipe_right_up,
+            EdgeGestureSlot::LeftTopSwipeRightDown => &mut self.left_top_swipe_right_down,
+            EdgeGestureSlot::LeftBottomSwipeRight => &mut self.left_bottom_swipe_right,
+            EdgeGestureSlot::LeftBottomSwipeRightUp => &mut self.left_bottom_swipe_right_up,
+            EdgeGestureSlot::LeftBottomSwipeRightDown => &mut self.left_bottom_swipe_right_down,
+            EdgeGestureSlot::RightTopSwipeLeft => &mut self.right_top_swipe_left,
+            EdgeGestureSlot::RightTopSwipeLeftUp => &mut self.right_top_swipe_left_up,
+            EdgeGestureSlot::RightTopSwipeLeftDown => &mut self.right_top_swipe_left_down,
+            EdgeGestureSlot::RightBottomSwipeLeft => &mut self.right_bottom_swipe_left,
+            EdgeGestureSlot::RightBottomSwipeLeftUp => &mut self.right_bottom_swipe_left_up,
+            EdgeGestureSlot::RightBottomSwipeLeftDown => &mut self.right_bottom_swipe_left_down,
+        }
+    }
+
+    pub fn has_bend_actions(&self, base_slot: EdgeGestureSlot) -> bool {
+        base_slot.bend_slots().is_some_and(|(up, down)| {
+            !self.action_for(up).is_none() || !self.action_for(down).is_none()
+        })
+    }
+
+    pub fn corner_has_any_action(&self, base_slot: EdgeGestureSlot) -> bool {
+        !self.action_for(base_slot).is_none() || self.has_bend_actions(base_slot)
     }
 
     pub fn has_any_active_action(&self) -> bool {
@@ -818,18 +947,11 @@ impl EdgeGesturesConfig {
         self.edge_zone_pct = self.edge_zone_pct.clamp(3, 25);
         self.min_swipe_pct = self.min_swipe_pct.clamp(3, 30);
         self.screenshot_dir = normalize_screenshot_dir(&self.screenshot_dir)?;
-        self.left_top_swipe_right
-            .validate_and_normalize()
-            .context("gestures.left_top_swipe_right 配置无效")?;
-        self.left_bottom_swipe_right
-            .validate_and_normalize()
-            .context("gestures.left_bottom_swipe_right 配置无效")?;
-        self.right_top_swipe_left
-            .validate_and_normalize()
-            .context("gestures.right_top_swipe_left 配置无效")?;
-        self.right_bottom_swipe_left
-            .validate_and_normalize()
-            .context("gestures.right_bottom_swipe_left 配置无效")?;
+        for slot in EdgeGestureSlot::ALL {
+            self.action_for_mut(slot)
+                .validate_and_normalize()
+                .with_context(|| format!("gestures.{} 配置无效", slot.as_str()))?;
+        }
         Ok(())
     }
 }
@@ -1803,6 +1925,63 @@ pub fn resolve_global_hotkey_bindings(entries: &[GlobalHotkeyEntry]) -> Vec<(usi
         .collect()
 }
 
+pub const DEFAULT_WEB_CONTROL_TOGGLE_HOTKEY: &str = "ctrl+esc";
+pub const DEFAULT_EXIT_ANNOTATION_HOTKEY: &str = "esc";
+
+pub fn default_web_control_toggle_hotkey() -> String {
+    DEFAULT_WEB_CONTROL_TOGGLE_HOTKEY.to_string()
+}
+
+fn is_default_web_control_toggle_hotkey(v: &str) -> bool {
+    v.eq_ignore_ascii_case(DEFAULT_WEB_CONTROL_TOGGLE_HOTKEY)
+}
+
+pub fn default_exit_annotation_hotkey() -> String {
+    DEFAULT_EXIT_ANNOTATION_HOTKEY.to_string()
+}
+
+fn is_default_exit_annotation_hotkey(v: &str) -> bool {
+    v.eq_ignore_ascii_case(DEFAULT_EXIT_ANNOTATION_HOTKEY)
+}
+
+/// Validate and canonicalize the viewer control-mode toggle/exit shortcut.
+/// Empty string disables the shortcut; non-empty requires a modifier or F1-F12 key.
+pub fn normalize_web_control_toggle_hotkey(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let parsed = parse_hotkey_spec(trimmed).context("退出网页键鼠模式快捷键无效")?;
+    let is_fn_key = parsed
+        .canonical
+        .rsplit('+')
+        .next()
+        .is_some_and(|k| k.starts_with('f') && k[1..].parse::<u8>().is_ok_and(|n| (1..=12).contains(&n)));
+    if parsed.modifiers == 0 && !is_fn_key {
+        return Err(anyhow!(
+            "退出网页键鼠模式快捷键必须包含修饰键（如 ctrl+esc）或使用 F1–F12"
+        ));
+    }
+    Ok(parsed.canonical)
+}
+
+/// Validate and canonicalize the local host screen-annotation exit shortcut.
+/// Empty falls back to `"esc"`. Single keys (e.g. `esc`) and modifier combos are both supported.
+pub fn normalize_exit_annotation_hotkey(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(default_exit_annotation_hotkey());
+    }
+    let parsed = parse_hotkey_spec(trimmed).context("退出本机屏幕涂鸦快捷键无效")?;
+    if parsed.macos_virtual_keycode().is_none() {
+        return Err(anyhow!(
+            "退出本机屏幕涂鸦快捷键暂不支持此主键: {:?}",
+            trimmed
+        ));
+    }
+    Ok(parsed.canonical)
+}
+
 /// Unified YAML configuration model saved at `~/.config/idis.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserConfigFile {
@@ -1814,6 +1993,18 @@ pub struct UserConfigFile {
     pub allow_input: bool,
     #[serde(default = "default_true")]
     pub allow_annotations: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub annotation_require_approval: bool,
+    #[serde(
+        default = "default_web_control_toggle_hotkey",
+        skip_serializing_if = "is_default_web_control_toggle_hotkey"
+    )]
+    pub web_control_toggle_hotkey: String,
+    #[serde(
+        default = "default_exit_annotation_hotkey",
+        skip_serializing_if = "is_default_exit_annotation_hotkey"
+    )]
+    pub exit_annotation_hotkey: String,
     #[serde(default = "default_global_hotkeys", skip_serializing_if = "is_default_global_hotkeys")]
     pub global_hotkeys: Vec<GlobalHotkeyEntry>,
     /// Legacy alias migrated into `global_hotkeys` during load (never re-serialized).
@@ -1913,6 +2104,9 @@ impl Default for UserConfigFile {
             low_power_policy: LowPowerConfig::default(),
             allow_input: false,
             allow_annotations: true,
+            annotation_require_approval: false,
+            web_control_toggle_hotkey: default_web_control_toggle_hotkey(),
+            exit_annotation_hotkey: default_exit_annotation_hotkey(),
             global_hotkeys: default_global_hotkeys(),
             annotation_hotkeys: None,
             client_cursor: false,
@@ -2080,6 +2274,10 @@ impl UserConfigFile {
         self.polling.normalize();
         self.low_power_policy.normalize();
         self.migrate_legacy_annotation_hotkeys()?;
+        self.web_control_toggle_hotkey =
+            normalize_web_control_toggle_hotkey(&self.web_control_toggle_hotkey)?;
+        self.exit_annotation_hotkey =
+            normalize_exit_annotation_hotkey(&self.exit_annotation_hotkey)?;
         validate_global_hotkeys(&mut self.global_hotkeys)?;
         self.active_preset = self
             .active_preset

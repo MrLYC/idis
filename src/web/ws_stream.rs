@@ -655,7 +655,8 @@ impl WsReaderContext {
                 | "annotate_move"
                 | "annotate_end"
                 | "annotate_undo"
-                | "annotate_clear"),
+                | "annotate_clear"
+                | "annotate_request"),
             ) => {
                 self.handle_annotation_cmd(t, val);
                 true
@@ -926,6 +927,12 @@ impl WsReaderContext {
                     .state
                     .registry
                     .viewer_annotation_clear(self.viewer_id, clear_all);
+            }
+            "annotate_request" => {
+                let _ = self
+                    .state
+                    .registry
+                    .viewer_request_annotation(self.viewer_id);
             }
             _ => {}
         }
@@ -2050,6 +2057,7 @@ fn cleanup_ws_session(
             .unregister_and_maybe_reset(viewer_id, || state.mux_cache.reset());
     }
     drop(sub);
+    state.registry.cleanup_viewer_annotation_state(viewer_id);
     if !exit.write_failed && !transport.write_failed.load(Ordering::Acquire) {
         if let Ok(mut w) = transport.shared_writer.try_lock() {
             if !transport.close_sent.swap(true, Ordering::AcqRel) {

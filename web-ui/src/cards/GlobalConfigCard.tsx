@@ -1056,7 +1056,7 @@ function LockAndIdlePolicyColumn({
           min={0}
           max={3600}
           style={{ width: '68px', minWidth: '68px' }}
-          title="网页主控和 iPad 全部退出后延迟多少秒自动锁屏，0 为关闭"
+          title="网页键鼠模式和 iPad 全部退出后延迟多少秒自动锁屏，0 为关闭"
           value={draft.autoLock}
           onInput={(e) => patchDraft({ autoLock: (e.currentTarget as HTMLInputElement).value })}
           onKeyDown={(e) => { if (e.key === 'Enter') onSave(); }}

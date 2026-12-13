@@ -4,6 +4,7 @@ import { CollapsibleCard } from '../components/CollapsibleCard';
 import { ConfirmButton } from '../components/ConfirmButton';
 import { PipToggleButton } from '../components/PipToggleButton';
 import { ScreenSelect } from '../components/ScreenSelect';
+import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
 import type {
   AdminSettings,
@@ -23,7 +24,44 @@ import { buildGroupedScreenOptions, resolveScreenDims, type ScreenOptionGroup } 
 interface ActiveConnectionsCardProps {
   state: AdminState;
   onRefresh: () => Promise<void>;
-  onOpenHotkeys?: () => void;
+}
+
+type AnnotPermissionMode = 'off' | 'approval' | 'free';
+type ViewerAnnotateAction = 'grant' | 'deny' | 'revoke';
+
+const ANNOT_MODE_OPTIONS: { value: AnnotPermissionMode; label: string; okStyle?: boolean }[] = [
+  { value: 'off', label: '关闭' },
+  { value: 'approval', label: '需申请' },
+  { value: 'free', label: '自由涂鸦', okStyle: true },
+];
+
+const HOTKEY_DISPLAY_MAP: Record<string, string> = {
+  esc: 'Esc',
+  escape: 'Esc',
+  ctrl: 'Ctrl',
+  control: 'Ctrl',
+  alt: 'Alt',
+  option: 'Alt',
+  shift: 'Shift',
+  cmd: 'Cmd',
+  meta: 'Cmd',
+  super: 'Cmd',
+};
+
+function formatExitHotkeyLabel(raw: string | undefined): string {
+  const spec = (raw || 'esc').trim();
+  if (!spec) return 'Esc';
+  return spec
+    .split('+')
+    .map((part) => {
+      const p = part.trim().toLowerCase();
+      if (!p) return '';
+      if (HOTKEY_DISPLAY_MAP[p]) return HOTKEY_DISPLAY_MAP[p];
+      if (/^f([1-9]|1[0-2])$/.test(p)) return p.toUpperCase();
+      return p.length === 1 ? p.toUpperCase() : p[0].toUpperCase() + p.slice(1);
+    })
+    .filter(Boolean)
+    .join('+');
 }
 
 const DEFAULT_ANNOT_PALETTE = [
@@ -146,7 +184,7 @@ function SessionStatusBadge({ sess }: { sess: SessionInfo }) {
 }
 
 function ViewerStatusBadge({ v, isSingleWin }: { v: WebViewerInfo; isSingleWin: boolean }) {
-  if (v.can_control) return <span class="badge ok">控屏中</span>;
+  if (v.can_control) return <span class="badge ok">键鼠模式</span>;
   if (v.is_preview_only) return <span class="badge info">本机预览</span>;
   if (isSingleWin) return <span class="badge info">单窗仅观看</span>;
   return <span class="badge">仅观看</span>;
@@ -450,14 +488,72 @@ function buildViewerControlToast(
     && hostCaps?.accessibility_permission_required
     && !hostCaps?.accessibility_granted;
   if (!grant) {
-    return { text: `已收回观众 #${id} 控屏权限`, kind: 'ok' };
+    return { text: `已收回观众 #${id} 键鼠模式权限`, kind: 'ok' };
   }
   return {
     text: missingA11y
-      ? `已授予观众 #${id} 控屏权限（⚠ 请先授予 macOS 辅助功能权限否则点击无效）`
-      : `已授予观众 #${id} 远程控屏权限`,
+      ? `已授予观众 #${id} 键鼠模式权限（⚠ 请先授予 macOS 辅助功能权限否则点击无效）`
+      : `已授予观众 #${id} 键鼠模式权限`,
     kind: missingA11y ? 'warn' : 'ok',
   };
+}
+
+function WebViewerAnnotateButtons({
+  v,
+  allowAnnotations,
+  annotationRequireApproval,
+  onViewerAnnotate,
+}: {
+  v: WebViewerInfo;
+  allowAnnotations: boolean;
+  annotationRequireApproval: boolean;
+  onViewerAnnotate: (id: number, action: ViewerAnnotateAction) => void;
+}) {
+  if (v.is_preview_only) return null;
+  if (v.annotation_requested) {
+    return (
+      <>
+        <button
+          type="button"
+          class="primary btn-approve-annotate"
+          title="批准该观众在屏幕上涂鸦"
+          onClick={() => onViewerAnnotate(v.id, 'grant')}
+        >
+          批准涂鸦
+        </button>
+        <button
+          type="button"
+          class="warn btn-deny-annotate"
+          title="拒绝该观众的涂鸦申请"
+          onClick={() => onViewerAnnotate(v.id, 'deny')}
+        >
+          拒绝
+        </button>
+      </>
+    );
+  }
+  if (allowAnnotations && annotationRequireApproval && !v.can_control) {
+    return v.can_annotate ? (
+      <button
+        type="button"
+        class="warn btn-revoke-annotate"
+        title="收回该观众的涂鸦权限"
+        onClick={() => onViewerAnnotate(v.id, 'revoke')}
+      >
+        收回涂鸦
+      </button>
+    ) : (
+      <button
+        type="button"
+        class="btn-grant-annotate"
+        title="允许该观众在屏幕上涂鸦"
+        onClick={() => onViewerAnnotate(v.id, 'grant')}
+      >
+        允许涂鸦
+      </button>
+    );
+  }
+  return null;
 }
 
 interface WebViewerRowActionsProps {
@@ -467,8 +563,11 @@ interface WebViewerRowActionsProps {
   previewLabel: string;
   lowPower: boolean;
   inputInjectionDisabled: boolean;
+  allowAnnotations: boolean;
+  annotationRequireApproval: boolean;
   onBrowseViewer: (v: WebViewerInfo) => void;
   onToggleControl: (id: number, grant: boolean) => void;
+  onViewerAnnotate: (id: number, action: ViewerAnnotateAction) => void;
   onKickViewer: (id: number) => void;
   onToast: (text: string, kind: 'ok' | 'err' | 'warn' | 'info') => void;
 }
@@ -480,13 +579,16 @@ function WebViewerRowActions({
   previewLabel,
   lowPower,
   inputInjectionDisabled,
+  allowAnnotations,
+  annotationRequireApproval,
   onBrowseViewer,
   onToggleControl,
+  onViewerAnnotate,
   onKickViewer,
   onToast,
 }: WebViewerRowActionsProps) {
   const controlTitle = lowPower
-    ? '省电模式下禁止授予远程控屏'
+    ? '省电模式下禁止授予键鼠模式'
     : inputInjectionDisabled
       ? '当前主机平台暂不支持远程键鼠输入注入'
       : undefined;
@@ -522,9 +624,15 @@ function WebViewerRowActions({
           title={controlTitle}
           onClick={() => onToggleControl(v.id, !v.can_control)}
         >
-          {v.can_control ? '收回控屏' : '允许控屏'}
+          {v.can_control ? '收回键鼠' : '授予键鼠'}
         </button>
       )}
+      <WebViewerAnnotateButtons
+        v={v}
+        allowAnnotations={allowAnnotations}
+        annotationRequireApproval={annotationRequireApproval}
+        onViewerAnnotate={onViewerAnnotate}
+      />
       <button
         type="button"
         class="danger btn-kick-viewer"
@@ -544,11 +652,14 @@ interface WebViewerRowProps {
   viewerScreenGroups: ScreenOptionGroup[];
   lowPower: boolean;
   inputInjectionDisabled: boolean;
+  allowAnnotations: boolean;
+  annotationRequireApproval: boolean;
   annotPalette: string[];
   annotPaletteNames: string[];
   onAssignScreen: (id: number, val: string, el: HTMLSelectElement, prevVal: string) => void;
   onBrowseViewer: (v: WebViewerInfo) => void;
   onToggleControl: (id: number, grant: boolean) => void;
+  onViewerAnnotate: (id: number, action: ViewerAnnotateAction) => void;
   onKickViewer: (id: number) => void;
   onToast: (text: string, kind: 'ok' | 'err' | 'warn' | 'info') => void;
 }
@@ -561,11 +672,14 @@ function WebViewerRow({
   viewerScreenGroups,
   lowPower,
   inputInjectionDisabled,
+  allowAnnotations,
+  annotationRequireApproval,
   annotPalette,
   annotPaletteNames,
   onAssignScreen,
   onBrowseViewer,
   onToggleControl,
+  onViewerAnnotate,
   onKickViewer,
   onToast,
 }: WebViewerRowProps) {
@@ -620,6 +734,10 @@ function WebViewerRow({
       <td>
         <div class="row" style={{ gap: '4px' }}>
           <ViewerStatusBadge v={v} isSingleWin={isSingleWin} />
+          {v.annotation_requested && <span class="badge warn">请求涂鸦</span>}
+          {!v.annotation_requested && allowAnnotations && annotationRequireApproval && v.can_annotate && (
+            <span class="badge ok">可涂鸦</span>
+          )}
           {v.p2p_active && <span class="badge ok">P2P</span>}
         </div>
         <details class="tech-disclosure" style={{ marginTop: '2px' }}>
@@ -638,8 +756,11 @@ function WebViewerRow({
           previewLabel={viewerPreview.label}
           lowPower={lowPower}
           inputInjectionDisabled={inputInjectionDisabled}
+          allowAnnotations={allowAnnotations}
+          annotationRequireApproval={annotationRequireApproval}
           onBrowseViewer={onBrowseViewer}
           onToggleControl={onToggleControl}
+          onViewerAnnotate={onViewerAnnotate}
           onKickViewer={onKickViewer}
           onToast={onToast}
         />
@@ -656,6 +777,8 @@ interface WebViewersSectionProps {
   viewerScreenGroups: ScreenOptionGroup[];
   lowPower: boolean;
   hostCaps: AdminState['host']['capabilities'];
+  allowAnnotations: boolean;
+  annotationRequireApproval: boolean;
   annotPalette: string[];
   annotPaletteNames: string[];
   onRefresh: () => Promise<void>;
@@ -669,6 +792,8 @@ function WebViewersSection({
   viewerScreenGroups,
   lowPower,
   hostCaps,
+  allowAnnotations,
+  annotationRequireApproval,
   annotPalette,
   annotPaletteNames,
   onRefresh,
@@ -699,11 +824,27 @@ function WebViewersSection({
   const toggleViewerControl = async (id: number, grant: boolean) => {
     const r = await apiPost('/api/admin/viewers/control', { id, grant });
     if (!r.ok) {
-      showToast(r.data?.error || '切换主控权失败', 'err');
+      showToast(r.data?.error || '切换键鼠模式失败', 'err');
       return;
     }
     const toast = buildViewerControlToast(id, grant, hostCaps);
     showToast(toast.text, toast.kind);
+    await onRefresh();
+  };
+
+  const updateViewerAnnotate = async (id: number, action: ViewerAnnotateAction) => {
+    const r = await apiPost('/api/admin/viewers/annotate', { id, action });
+    if (!r.ok) {
+      showToast(r.data?.error || '更新观众涂鸦权限失败', 'err');
+      return;
+    }
+    const msg =
+      action === 'grant'
+        ? `已允许观众 #${id} 在屏幕上涂鸦`
+        : action === 'deny'
+          ? `已拒绝观众 #${id} 的涂鸦申请`
+          : `已收回观众 #${id} 的涂鸦权限`;
+    showToast(msg, 'ok');
     await onRefresh();
   };
 
@@ -750,11 +891,14 @@ function WebViewersSection({
                   viewerScreenGroups={viewerScreenGroups}
                   lowPower={lowPower}
                   inputInjectionDisabled={hostCaps?.input_injection === false}
+                  allowAnnotations={allowAnnotations}
+                  annotationRequireApproval={annotationRequireApproval}
                   annotPalette={annotPalette}
                   annotPaletteNames={annotPaletteNames}
                   onAssignScreen={(id, val, el, prevVal) => void assignViewerScreen(id, val, el, prevVal)}
                   onBrowseViewer={(item) => void browseRemoteViewer(item)}
                   onToggleControl={(id, grant) => void toggleViewerControl(id, grant)}
+                  onViewerAnnotate={(id, action) => void updateViewerAnnotate(id, action)}
                   onKickViewer={(id) => void kickViewer(id)}
                   onToast={(t, k) => showToast(t, k)}
                 />
@@ -805,62 +949,68 @@ function AnnotationColorSwatches({ palette, paletteNames, selectedColor, onSelec
 }
 
 function AnnotationsControlHeader({
-  allowAnnotations,
+  annotMode,
   totalStrokes,
   activeHostDrawScreenId,
-  onToggleAllow,
+  exitHotkeyLabel,
+  onSelectMode,
 }: {
-  allowAnnotations: boolean;
+  annotMode: AnnotPermissionMode;
   totalStrokes: number;
   activeHostDrawScreenId: string | null;
-  onToggleAllow: () => void;
+  exitHotkeyLabel: string;
+  onSelectMode: (mode: AnnotPermissionMode) => void;
 }) {
+  const statusCls = annotMode === 'free' ? 'ok' : annotMode === 'approval' ? 'warn' : 'info';
+  const statusText =
+    annotMode === 'free' ? '自由涂鸦' : annotMode === 'approval' ? '需申请批准' : '已关闭';
+
   return (
-    <div class="row" style={{ justifyContent: 'space-between', gap: '8px', marginBottom: '8px' }}>
+    <div class="row" style={{ justifyContent: 'space-between', gap: '8px', marginBottom: '8px', flexWrap: 'wrap' }}>
       <div class="row" style={{ gap: '8px' }}>
-        <span class="subcard-title" style={{ margin: 0 }}>屏幕双向涂鸦标记</span>
-        <span class={`badge ${allowAnnotations ? 'ok' : 'info'}`}>
-          {allowAnnotations ? '允许观众涂鸦' : '已禁止观众涂鸦'}
-        </span>
+        <span class="subcard-title" style={{ margin: 0 }}>屏幕涂鸦</span>
+        <span class={`badge ${statusCls}`}>{statusText}</span>
         {totalStrokes > 0 && (
           <span class="badge info">当前笔迹 {totalStrokes} 条</span>
         )}
         {activeHostDrawScreenId && (
-          <span class="badge warn">本机涂鸦中 ({activeHostDrawScreenId}) · Esc 退出</span>
+          <span class="badge warn">
+            本机涂鸦中 ({activeHostDrawScreenId}) · {exitHotkeyLabel} 退出
+          </span>
         )}
       </div>
-      <button
-        type="button"
-        id="btnToggleAllowAnnotations"
-        style={{ padding: '4px 10px', fontSize: '12px' }}
-        onClick={onToggleAllow}
-      >
-        {allowAnnotations ? '禁止观众涂鸦' : '允许观众涂鸦'}
-      </button>
+      <SkuChips
+        id="annotModeChips"
+        options={ANNOT_MODE_OPTIONS}
+        selected={annotMode}
+        onSelect={onSelectMode}
+      />
     </div>
   );
 }
 
 interface AnnotationsControlSectionProps {
   allowAnnotations: boolean;
+  annotationRequireApproval: boolean;
+  exitHotkeyLabel: string;
   annotations: AnnotationAdminSnapshot | undefined;
   screens: ScreenOption[];
   annotPalette: string[];
   annotPaletteNames: string[];
   activeAnnotHotkeys: GlobalHotkeyEntry[];
   onRefresh: () => Promise<void>;
-  onOpenHotkeys?: () => void;
 }
 
 function AnnotationsControlSection({
   allowAnnotations,
+  annotationRequireApproval,
+  exitHotkeyLabel,
   annotations,
   screens,
   annotPalette,
   annotPaletteNames,
   activeAnnotHotkeys,
   onRefresh,
-  onOpenHotkeys,
 }: AnnotationsControlSectionProps) {
   const showToast = useToast();
   const [annotScreen, setAnnotScreen] = useState('main');
@@ -868,11 +1018,29 @@ function AnnotationsControlSection({
   const [annotLaser, setAnnotLaser] = useState(false);
   const [annotBusy, setAnnotBusy] = useState(false);
 
-  const toggleAllowAnnotations = async () => {
-    const next = !allowAnnotations;
-    const r = await apiPost('/api/admin/settings', { allow_annotations: next });
-    if (!r.ok) { showToast(r.data?.error || '切换观众涂鸦权限失败', 'err'); return; }
-    showToast(next ? '已允许在线观众在屏幕上涂鸦标记' : '已关闭观众涂鸦标记', 'ok');
+  const annotMode: AnnotPermissionMode = !allowAnnotations
+    ? 'off'
+    : annotationRequireApproval
+      ? 'approval'
+      : 'free';
+
+  const selectAnnotMode = async (mode: AnnotPermissionMode) => {
+    const payload = {
+      allow_annotations: mode !== 'off',
+      annotation_require_approval: mode === 'approval',
+    };
+    const r = await apiPost('/api/admin/settings', payload);
+    if (!r.ok) {
+      showToast(r.data?.error || '切换屏幕涂鸦权限失败', 'err');
+      return;
+    }
+    const msg =
+      mode === 'off'
+        ? '已关闭屏幕涂鸦'
+        : mode === 'approval'
+          ? '已设为需申请批准后涂鸦'
+          : '已设为观众可自由涂鸦';
+    showToast(msg, 'ok');
     await onRefresh();
   };
 
@@ -893,7 +1061,7 @@ function AnnotationsControlSection({
         return;
       }
       showToast(
-        nextEnabled ? '已开启本机屏幕涂鸦（按 Esc 可随时退出）' : '已退出本机屏幕涂鸦',
+        nextEnabled ? `已开启本机屏幕涂鸦（按 ${exitHotkeyLabel} 可随时退出）` : '已退出本机屏幕涂鸦',
         'ok',
       );
       await onRefresh();
@@ -928,10 +1096,11 @@ function AnnotationsControlSection({
       }}
     >
       <AnnotationsControlHeader
-        allowAnnotations={allowAnnotations}
+        annotMode={annotMode}
         totalStrokes={annotations?.total_strokes ?? 0}
         activeHostDrawScreenId={activeHostDraw?.screen_id ?? null}
-        onToggleAllow={() => void toggleAllowAnnotations()}
+        exitHotkeyLabel={exitHotkeyLabel}
+        onSelectMode={(mode) => void selectAnnotMode(mode)}
       />
       <div class="row" style={{ gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
         <select
@@ -975,7 +1144,7 @@ function AnnotationsControlSection({
             disabled={annotBusy}
             onClick={() => void toggleHostDraw()}
           >
-            {activeHostDraw?.screen_id === annotScreen ? '退出本机涂鸦 (Esc)' : '在本机屏幕涂鸦'}
+            {activeHostDraw?.screen_id === annotScreen ? `退出本机涂鸦 (${exitHotkeyLabel})` : '在本机屏幕涂鸦'}
           </button>
         )}
         <button
@@ -1002,16 +1171,6 @@ function AnnotationsControlSection({
         >
           清全部
         </button>
-        {onOpenHotkeys && (
-          <button
-            type="button"
-            id="btnGotoHotkeysManager"
-            style={{ padding: '4px 10px', fontSize: '12px' }}
-            onClick={onOpenHotkeys}
-          >
-            快捷键管理 →
-          </button>
-        )}
       </div>
       {activeAnnotHotkeys.length > 0 && (
         <div style={{ color: 'var(--muted)', fontSize: '11px', marginTop: '6px' }}>
@@ -1025,13 +1184,13 @@ function AnnotationsControlSection({
         </div>
       )}
       <div style={{ color: 'var(--muted)', fontSize: '11px', marginTop: '4px' }}>
-        每位网页观众与 iPad 连接后自动分配专属中国传统色（茜红、霁蓝、竹青等），多人可同时涂鸦；iPad 原生扩展屏可通过边缘手势或上方「iPad涂鸦」直画且不移动电脑光标，所有快捷键均可在「画质与手势 → 快捷键管理」统一配置。
+        每位网页观众与 iPad 连接后自动分配专属中国传统色（茜红、霁蓝、竹青等），多人可同时涂鸦；iPad 原生扩展屏可通过边缘手势或上方「iPad涂鸦」直画且不移动电脑光标，所有快捷键均可在「操控手势 → 快捷键管理」统一配置。
       </div>
     </div>
   );
 }
 
-export function ActiveConnectionsCard({ state, onRefresh, onOpenHotkeys }: ActiveConnectionsCardProps) {
+export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCardProps) {
   const s = state.settings;
   const sessions = state.sessions || [];
   const viewers = state.web_viewers || [];
@@ -1049,7 +1208,9 @@ export function ActiveConnectionsCard({ state, onRefresh, onOpenHotkeys }: Activ
   const lowPower = !!(s.low_power && (s.low_power_policy?.pause_web_sharing ?? true));
   const supportsIndep = !!state.host.supports_independent_web_screen;
   const supportsVd = state.host.supports_virtual_display !== false && state.host.capabilities?.virtual_display !== false;
-  const allowAnnotations = s.allow_annotations ?? true;
+  const allowAnnotations = s.allow_annotations ?? annotations?.enabled ?? true;
+  const annotationRequireApproval = !!(s.annotation_require_approval ?? annotations?.require_approval);
+  const exitHotkeyLabel = formatExitHotkeyLabel(annotations?.exit_hotkey || s.exit_annotation_hotkey);
 
   const viewerScreenGroups = buildGroupedScreenOptions({
     mode: 'web_viewer',
@@ -1102,21 +1263,24 @@ export function ActiveConnectionsCard({ state, onRefresh, onOpenHotkeys }: Activ
         viewerScreenGroups={viewerScreenGroups}
         lowPower={lowPower}
         hostCaps={state.host.capabilities}
+        allowAnnotations={allowAnnotations}
+        annotationRequireApproval={annotationRequireApproval}
         annotPalette={annotPalette}
         annotPaletteNames={annotPaletteNames}
         onRefresh={onRefresh}
       />
 
-      {/* Bidirectional Multi-Viewer Screen Annotations Control Bar */}
+      {/* Screen Annotations Control Bar */}
       <AnnotationsControlSection
         allowAnnotations={allowAnnotations}
+        annotationRequireApproval={annotationRequireApproval}
+        exitHotkeyLabel={exitHotkeyLabel}
         annotations={annotations}
         screens={screens}
         annotPalette={annotPalette}
         annotPaletteNames={annotPaletteNames}
         activeAnnotHotkeys={activeAnnotHotkeys}
         onRefresh={onRefresh}
-        onOpenHotkeys={onOpenHotkeys}
       />
     </CollapsibleCard>
   );

@@ -186,7 +186,7 @@ const panZoomCtrlTouchState = {
 };
 
 function isStageOverlayTarget(target) {
-  return !!(target && target.closest && target.closest('#fsHud, #fsHudPull, #mobileKbdDock, #clipboardDock, #controlHotkeyPopover, #stageOverlay'));
+  return !!(target && target.closest && target.closest('#fsHud, #fsHudPull, #mobileKbdDock, #clipboardDock, #annotBar, #stageOverlay'));
 }
 
 function sendRemoteWheelFromEvent(e) {
@@ -255,6 +255,9 @@ function onStageMouseDownPanZoom(stage, e) {
   if (Date.now() - lastTouchControlAt < 650) return;
   if (isRemoteControlActive()) {
     handleStageMouseDownRemoteControl(e);
+    return;
+  }
+  if (typeof isAnnotateModeActive === 'function' && isAnnotateModeActive()) {
     return;
   }
   if (e.button !== 0 || viewScale <= 1.001) return;
@@ -347,7 +350,7 @@ function onStageClickPanZoom(e) {
 
 function onStageDblClickPanZoom(e) {
   if (isStageOverlayTarget(e.target)) return;
-  if (isRemoteControlActive()) {
+  if (isRemoteControlActive() || (typeof isAnnotateModeActive === 'function' && isAnnotateModeActive())) {
     e.preventDefault();
     return;
   }
@@ -487,7 +490,8 @@ function onStageTouchStartPanZoom(e) {
     pinchPrevMidY = (t0.clientY + t1.clientY) / 2;
     return;
   }
-  if (e.touches.length === 1 && viewScale > 1.001) {
+  const annotating = typeof isAnnotateModeActive === 'function' && isAnnotateModeActive();
+  if (e.touches.length === 1 && viewScale > 1.001 && !annotating) {
     e.preventDefault();
     touchMode = 'pan';
     touchPrevX = e.touches[0].clientX;
@@ -521,7 +525,7 @@ function handleStageTouchMoveCtrlScroll(e) {
     const now = Date.now();
     if (now - panZoomCtrlTouchState.lastZoomLockHintAt > 4000) {
       panZoomCtrlTouchState.lastZoomLockHintAt = now;
-      showToast('控屏中双指滑动用于翻页；如需放大画面，请先切回「缩放浏览」', 'info');
+      showToast('键鼠模式中双指滑动用于翻页；如需放大画面，请先切回「观看模式」', 'info');
     }
     return;
   }
@@ -615,7 +619,12 @@ function handleStageTouchMoveView(e) {
     pinchPrevDist = dist;
     pinchPrevMidX = midX;
     pinchPrevMidY = midY;
-  } else if (e.touches.length === 1 && touchMode === 'pan' && viewScale > 1.001) {
+  } else if (
+    e.touches.length === 1
+    && touchMode === 'pan'
+    && viewScale > 1.001
+    && !(typeof isAnnotateModeActive === 'function' && isAnnotateModeActive())
+  ) {
     e.preventDefault();
     const x = e.touches[0].clientX;
     const y = e.touches[0].clientY;
@@ -661,18 +670,19 @@ function handleStageTouchEndCtrl(e) {
 }
 
 function handleStageTouchEndView(e) {
+  const annotating = typeof isAnnotateModeActive === 'function' && isAnnotateModeActive();
   if (e.touches.length === 2) {
     const t0 = e.touches[0], t1 = e.touches[1];
     touchMode = 'pinch';
     pinchPrevDist = Math.max(1, Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY));
     pinchPrevMidX = (t0.clientX + t1.clientX) / 2;
     pinchPrevMidY = (t0.clientY + t1.clientY) / 2;
-  } else if (e.touches.length === 1 && viewScale > 1.001) {
+  } else if (e.touches.length === 1 && viewScale > 1.001 && !annotating) {
     // Smooth handoff from 2-finger pinch to 1-finger drag without jump
     touchMode = 'pan';
     touchPrevX = e.touches[0].clientX;
     touchPrevY = e.touches[0].clientY;
-  } else if (e.touches.length === 0) {
+  } else if (e.touches.length === 0 || annotating) {
     touchMode = 'none';
   }
 }
@@ -710,7 +720,8 @@ function initViewerPanZoom() {
 
   // Mouse wheel & trackpad pinch zoom (centered on cursor)
   stage.addEventListener('contextmenu', (e) => {
-    if (!isStageOverlayTarget(e.target) && isRemoteControlActive()) {
+    const annotating = typeof isAnnotateModeActive === 'function' && isAnnotateModeActive();
+    if (!isStageOverlayTarget(e.target) && (isRemoteControlActive() || annotating)) {
       e.preventDefault();
     }
   });

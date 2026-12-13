@@ -937,6 +937,9 @@ impl SessionRegistry {
                     continue;
                 }
             };
+            // Edge gestures (all 12 straight & 90°-bend slots) always run BEFORE iPad
+            // direct-draw annotation interception so `Swallow` / `Trigger` never leak
+            // stray strokes onto the annotation canvas while non-edge touches draw freely.
             let decision =
                 self.evaluate_edge_gesture_decision(&dispatch_ctx, &event, &gestures_cfg);
             let events_to_inject = match decision {

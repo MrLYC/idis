@@ -290,7 +290,7 @@ function onNativeFullscreenChange() {
 document.addEventListener('fullscreenchange', onNativeFullscreenChange);
 document.addEventListener('webkitfullscreenchange', onNativeFullscreenChange);
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') {
+  if (e.key === 'Escape' && !matchesControlToggleHotkey(e)) {
     lastEscapeKeyAt = Date.now();
   }
   if (currentTab !== 'view' || !authStatus.viewer_logged_in) return;
@@ -298,41 +298,6 @@ document.addEventListener('keydown', (e) => {
   if (stageEl && stageEl.classList.contains('hidden')) return;
   const tgt = e.target as HTMLElement | null;
   const tag = (tgt && tgt.tagName || '').toLowerCase();
-  if (controlHotkeyRecording) {
-    e.preventDefault();
-    e.stopPropagation();
-    if (e.key === 'Shift' || e.key === 'Control' || e.key === 'Alt' || e.key === 'Meta' || e.key === 'CapsLock') return;
-    if (e.key === 'Escape') {
-      controlHotkeyRecording = false;
-      updateControlHotkeyPopoverUi();
-      return;
-    }
-    const isFn = /^F([1-9]|1[0-2])$/i.test(e.code || e.key || '');
-    const hasNonShiftMod = !!(e.ctrlKey || e.altKey || e.metaKey);
-    if (!isFn && !hasNonShiftMod) {
-      const hint = document.getElementById('controlHotkeyHint');
-      if (hint) hint.textContent = '请搭配 Ctrl / Alt / Cmd 修饰键，或直接按 F1–F12，避免与远程打字冲突。';
-      return;
-    }
-    const nextHk = {
-      ctrl: !!e.ctrlKey,
-      shift: !!e.shiftKey,
-      alt: !!e.altKey,
-      meta: !!e.metaKey,
-      code: e.code || '',
-      key: e.key || e.code || '',
-    };
-    setControlToggleHotkey(nextHk, `切控快捷键已更新为 ${formatControlHotkey(nextHk)}`);
-    return;
-  }
-  if (e.key === 'Escape') {
-    const pop = document.getElementById('controlHotkeyPopover');
-    if (pop && !pop.classList.contains('hidden')) {
-      e.preventDefault();
-      closeControlHotkeyPopover();
-      return;
-    }
-  }
   if ((remoteControlGranted || canSelfToggleControl) && matchesControlToggleHotkey(e)) {
     e.preventDefault();
     e.stopPropagation();
@@ -342,8 +307,8 @@ document.addEventListener('keydown', (e) => {
       const label = formatControlHotkey(controlToggleHotkey);
       showToast(
         wasActive
-          ? `已切回缩放浏览模式（按 ${label} 切回远程控屏）`
-          : `已切换至远程控屏模式（按 ${label} 切回缩放浏览）`,
+          ? `已切回观看模式（按 ${label} 切回键鼠模式）`
+          : `已切换至键鼠模式（按 ${label} 切回观看模式）`,
         'info'
       );
     }

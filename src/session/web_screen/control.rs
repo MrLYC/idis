@@ -54,6 +54,7 @@ impl SessionRegistry {
             w.wake();
         }
         self.sync_web_captures_show_cursor_inner(false, None);
+        self.bump_and_notify_annotation_config_change();
         info!("Web viewer #{prev} remote control revoked ({reason})");
         Some(prev)
     }
@@ -77,16 +78,17 @@ impl SessionRegistry {
                     w.wake();
                 }
                 self.sync_web_captures_show_cursor_inner(false, None);
+                self.bump_and_notify_annotation_config_change();
                 info!("Web viewer #{viewer_id} remote control revoked by Admin");
             }
             return Ok(false);
         }
 
         if self.is_low_power_web_paused() {
-            return Err(anyhow!("当前处于低电量省电模式，无法授予网页主控权"));
+            return Err(anyhow!("当前处于低电量省电模式，无法授予网页键鼠控制权"));
         }
         if self.is_host_lock_paused_web() || self.is_web_lock_disconnect_blocking() {
-            return Err(anyhow!("主机已锁屏，无法授予网页主控权"));
+            return Err(anyhow!("主机已锁屏，无法授予网页键鼠控制权"));
         }
         let (prev, target_waker, prev_waker) = {
             let subs = self.web_subscribers.lock().unwrap();
@@ -94,13 +96,13 @@ impl SessionRegistry {
                 return Err(anyhow!("网页观众 #{viewer_id} 不存在或已断开"));
             };
             if entry.is_admin_pip {
-                return Err(anyhow!("管理端画中画不支持授予主控权"));
+                return Err(anyhow!("管理端画中画不支持授予键鼠控制权"));
             }
             if entry.is_preview_only {
-                return Err(anyhow!("预览窗口不支持授予主控权"));
+                return Err(anyhow!("预览窗口不支持授予键鼠控制权"));
             }
             if is_window_target_screen(entry.target_screen.as_deref()) {
-                return Err(anyhow!("单窗口共享仅支持观看，不支持授予主控权"));
+                return Err(anyhow!("单窗口共享仅支持观看，不支持授予键鼠控制权"));
             }
             // Swap controller lease while holding `web_subscribers` lock so this cannot race
             // with `set_web_viewer_target_screen` switching the viewer to a view-only `window:` target.
@@ -131,6 +133,7 @@ impl SessionRegistry {
         }
         self.cancel_auto_lock_on_disconnect("web_controller_granted");
         self.sync_web_captures_show_cursor_inner(false, None);
+        self.bump_and_notify_annotation_config_change();
         target_waker.wake();
         Ok(true)
     }
@@ -219,6 +222,7 @@ impl SessionRegistry {
                 if let Some(w) = waker {
                     w.wake();
                 }
+                self.bump_and_notify_annotation_config_change();
                 info!("Web viewer #{viewer_id} turned OFF remote control from viewer page");
             }
             return Ok(false);
@@ -261,6 +265,7 @@ impl SessionRegistry {
         info!("Web viewer #{viewer_id} turned ON remote control from viewer page (pinned trusted device)");
         self.cancel_auto_lock_on_disconnect("web_controller_granted");
         self.sync_web_captures_show_cursor_inner(false, None);
+        self.bump_and_notify_annotation_config_change();
         target_waker.wake();
         Ok(true)
     }
@@ -573,6 +578,24 @@ impl SessionRegistry {
         }
     }
 
+    fn can_viewer_inject_remote_input(&self, viewer_id: u64) -> bool {
+        let watching_single_window = self
+            .web_subscribers
+            .lock()
+            .ok()
+            .is_some_and(|subs| {
+                subs.iter()
+                    .find(|s| s.id == viewer_id)
+                    .is_some_and(|s| is_window_target_screen(s.target_screen.as_deref()))
+            });
+        !watching_single_window
+            && self.is_web_viewer_controller(viewer_id)
+            && !self.is_host_draw_active()
+            && !self.is_low_power_web_paused()
+            && !self.is_host_lock_paused_web()
+            && !self.is_web_lock_disconnect_blocking()
+    }
+
     /// Inject a normalized mouse/keyboard input event from an authorized Web controller viewer.
     /// Coordinates `(nx, ny)` are normalized `[0.0, 1.0]` relative to the active stream pixel frame.
     #[allow(clippy::too_many_arguments)]
@@ -590,21 +613,7 @@ impl SessionRegistry {
         text: Option<&str>,
         modifiers: u8,
     ) -> Result<bool> {
-        let watching_single_window = self
-            .web_subscribers
-            .lock()
-            .ok()
-            .is_some_and(|subs| {
-                subs.iter()
-                    .find(|s| s.id == viewer_id)
-                    .is_some_and(|s| is_window_target_screen(s.target_screen.as_deref()))
-            });
-        if watching_single_window
-            || !self.is_web_viewer_controller(viewer_id)
-            || self.is_low_power_web_paused()
-            || self.is_host_lock_paused_web()
-            || self.is_web_lock_disconnect_blocking()
-        {
+        if !self.can_viewer_inject_remote_input(viewer_id) {
             self.input_counters
                 .dropped_view_only
                 .fetch_add(1, Ordering::Relaxed);
@@ -731,21 +740,7 @@ impl SessionRegistry {
     /// Trigger the host OS Secure Attention Sequence (`Ctrl+Alt+Del`) from the active remote controller
     /// (used on Windows `LocalSystem` service hosts to wake the Winlogon lock-screen password prompt).
     pub fn send_host_sas(&self, viewer_id: u64) -> Result<bool> {
-        let watching_single_window = self
-            .web_subscribers
-            .lock()
-            .ok()
-            .is_some_and(|subs| {
-                subs.iter()
-                    .find(|s| s.id == viewer_id)
-                    .is_some_and(|s| is_window_target_screen(s.target_screen.as_deref()))
-            });
-        if watching_single_window
-            || !self.is_web_viewer_controller(viewer_id)
-            || self.is_low_power_web_paused()
-            || self.is_host_lock_paused_web()
-            || self.is_web_lock_disconnect_blocking()
-        {
+        if !self.can_viewer_inject_remote_input(viewer_id) {
             self.input_counters
                 .dropped_view_only
                 .fetch_add(1, Ordering::Relaxed);
@@ -785,6 +780,7 @@ impl SessionRegistry {
         if let Some(ref tid) = target {
             let _ = self.resolve_browse_screen(tid)?;
         }
+        let prev_annot_screen = self.viewer_effective_annotation_screen(viewer_id);
         let (found, prev_target, waker, revoked_ctrl) = {
             let mut subs = self.web_subscribers.lock().unwrap();
             if let Some(entry) = subs.iter_mut().find(|s| s.id == viewer_id) {
@@ -813,8 +809,10 @@ impl SessionRegistry {
         if !found {
             return Err(anyhow!("网页观众 #{viewer_id} 不存在或已断开"));
         }
+        let _ = self.finish_viewer_annotation_on_screen(viewer_id, &prev_annot_screen);
         if revoked_ctrl {
             self.release_web_controller_stuck_mouse();
+            self.bump_and_notify_annotation_config_change();
             info!("Web viewer #{viewer_id} remote control revoked (target_screen_changed)");
         }
         let start_res = if let Some(ref tid) = target {
@@ -882,12 +880,14 @@ impl SessionRegistry {
         }
         let mut need_default_standalone = false;
         let mut wakers = Vec::new();
+        let mut affected_viewer_ids = Vec::new();
         let mut revoke_ctrl = false;
         let active_ctrl = self.web_controller_id.load(Ordering::Acquire);
         {
             let mut subs = self.web_subscribers.lock().unwrap();
             subs.retain_mut(|s| {
                 if s.target_screen.as_deref() == Some(key.as_str()) {
+                    affected_viewer_ids.push(s.id);
                     if s.id == active_ctrl {
                         revoke_ctrl = true;
                     }
@@ -903,6 +903,9 @@ impl SessionRegistry {
                 }
                 true
             });
+        }
+        for vid in affected_viewer_ids {
+            let _ = self.finish_viewer_annotation_on_screen(vid, &key);
         }
         if revoke_ctrl {
             self.revoke_web_controller("virtual_display_removed");

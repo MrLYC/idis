@@ -35,7 +35,7 @@ use config_store::{has_cli_flag, load_persisted_settings, PersistedSettings};
 use flow_control::{ActiveCapture, LowPowerSnapshot, WebAbrAccum, WebSubscriberEntry};
 use gestures::EdgeGestureTracker;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use window_routing::StandaloneVirtualDisplayEntry;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -151,6 +151,8 @@ pub struct WebViewerSnapshot {
     pub target_screen: Option<String>,
     pub screen_label: String,
     pub can_control: bool,
+    pub can_annotate: bool,
+    pub annotation_requested: bool,
     pub is_preview_only: bool,
     /// Admin console's own one-click Video PiP stream (never a push target).
     pub is_admin_pip: bool,
@@ -399,6 +401,11 @@ pub struct SessionRegistry {
     power_web_toggle_handler: Mutex<Option<PowerPortToggleHandler>>,
     allow_input: AtomicBool,
     allow_annotations: Arc<AtomicBool>,
+    annotation_require_approval: AtomicBool,
+    web_control_toggle_hotkey: Mutex<String>,
+    exit_annotation_hotkey: Arc<Mutex<String>>,
+    viewer_annotation_grants: Mutex<HashSet<u64>>,
+    viewer_annotation_requests: Mutex<HashSet<u64>>,
     annotations: Arc<Mutex<annotation::AnnotationStore>>,
     annotation_version: Arc<AtomicU64>,
     global_hotkeys: Mutex<Vec<crate::user_config::GlobalHotkeyEntry>>,
@@ -557,6 +564,9 @@ struct ResolvedPathsAndPresets {
     virtual_displays: Vec<crate::user_config::VirtualDisplayConfig>,
     next_vd_id: u64,
     allow_annotations: bool,
+    annotation_require_approval: bool,
+    web_control_toggle_hotkey: String,
+    exit_annotation_hotkey: String,
     global_hotkeys: Vec<crate::user_config::GlobalHotkeyEntry>,
 }
 
@@ -1272,6 +1282,15 @@ fn resolve_paths_and_presets(
         .unwrap_or(0)
         .saturating_add(1);
     let allow_annotations = loaded_yaml.map(|y| y.allow_annotations).unwrap_or(true);
+    let annotation_require_approval = loaded_yaml
+        .map(|y| y.annotation_require_approval)
+        .unwrap_or(false);
+    let web_control_toggle_hotkey = loaded_yaml
+        .map(|y| y.web_control_toggle_hotkey.clone())
+        .unwrap_or_else(crate::user_config::default_web_control_toggle_hotkey);
+    let exit_annotation_hotkey = loaded_yaml
+        .map(|y| y.exit_annotation_hotkey.clone())
+        .unwrap_or_else(crate::user_config::default_exit_annotation_hotkey);
     let global_hotkeys = loaded_yaml
         .map(|y| y.global_hotkeys.clone())
         .unwrap_or_else(crate::user_config::default_global_hotkeys);
@@ -1286,6 +1305,9 @@ fn resolve_paths_and_presets(
         virtual_displays,
         next_vd_id,
         allow_annotations,
+        annotation_require_approval,
+        web_control_toggle_hotkey,
+        exit_annotation_hotkey,
         global_hotkeys,
     }
 }
@@ -1303,16 +1325,78 @@ fn install_power_source_wakeup_callback(
     }))
 }
 
+fn apply_host_annotation_kind(
+    store: &mut annotation::AnnotationStore,
+    hd: &annotation::HostDrawState,
+    kind: i32,
+    x: f32,
+    y: f32,
+    now_ms: u64,
+) -> bool {
+    match kind {
+        0 => {
+            if let Some(sid) = store.start_stroke(
+                &hd.screen_id,
+                0,
+                "本机",
+                &hd.color,
+                hd.width,
+                hd.laser,
+                x,
+                y,
+                now_ms,
+            ) {
+                if let Some(ref mut cur_hd) = store.host_draw {
+                    cur_hd.active_stroke_id = Some(sid);
+                }
+                true
+            } else {
+                false
+            }
+        }
+        1 => store.append_points(&hd.screen_id, 0, &[[x, y]], now_ms),
+        2 => {
+            let changed = store.finish_stroke(&hd.screen_id, 0, now_ms);
+            if let Some(ref mut cur_hd) = store.host_draw {
+                cur_hd.active_stroke_id = None;
+            }
+            changed
+        }
+        3 => {
+            let _ = store.finish_stroke(&hd.screen_id, 0, now_ms);
+            store.host_draw = None;
+            store.touch();
+            true
+        }
+        4 => {
+            let _ = store.finish_stroke(&hd.screen_id, 0, now_ms);
+            store.undo_last(&hd.screen_id, Some(0), now_ms)
+        }
+        5 => {
+            let _ = store.finish_stroke(&hd.screen_id, 0, now_ms);
+            !store.clear(Some(&hd.screen_id), Some(0)).is_empty()
+        }
+        _ => false,
+    }
+}
+
 fn install_host_annotation_callback(
     backend: Arc<dyn DisplayBackend>,
     annotations: Arc<Mutex<annotation::AnnotationStore>>,
     annotation_version: Arc<AtomicU64>,
+    exit_annotation_hotkey: Arc<Mutex<String>>,
     activity_signal: Arc<(Mutex<u64>, Condvar)>,
     web_subscribers: Arc<Mutex<Vec<WebSubscriberEntry>>>,
 ) {
     let backend_cb = backend.clone();
     backend.install_host_annotation_callback(Arc::new(move |display_id, kind, x, y| {
         let now_ms = annotation::now_unix_ms();
+        let exit_hk = exit_annotation_hotkey
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| crate::user_config::default_exit_annotation_hotkey());
+        let (exit_vk, exit_mods, exit_label) =
+            web_screen::resolve_exit_hotkey_overlay_fields(&exit_hk);
         let payload_opt: Option<(u32, String)> = {
             let Ok(mut store) = annotations.lock() else {
                 return;
@@ -1323,43 +1407,7 @@ fn install_host_annotation_callback(
             if hd.display_id != display_id {
                 return;
             }
-            let mut changed = false;
-            match kind {
-                0 => {
-                    if let Some(sid) = store.start_stroke(
-                        &hd.screen_id,
-                        0,
-                        "本机",
-                        &hd.color,
-                        hd.width,
-                        hd.laser,
-                        x,
-                        y,
-                        now_ms,
-                    ) {
-                        if let Some(ref mut cur_hd) = store.host_draw {
-                            cur_hd.active_stroke_id = Some(sid);
-                        }
-                        changed = true;
-                    }
-                }
-                1 => {
-                    changed = store.append_points(&hd.screen_id, 0, &[[x, y]], now_ms);
-                }
-                2 => {
-                    changed = store.finish_stroke(&hd.screen_id, 0, now_ms);
-                    if let Some(ref mut cur_hd) = store.host_draw {
-                        cur_hd.active_stroke_id = None;
-                    }
-                }
-                3 => {
-                    let _ = store.finish_stroke(&hd.screen_id, 0, now_ms);
-                    store.host_draw = None;
-                    store.touch();
-                    changed = true;
-                }
-                _ => {}
-            }
+            let changed = apply_host_annotation_kind(&mut store, &hd, kind, x, y, now_ms);
             if changed {
                 annotation_version.store(store.version(), Ordering::Release);
                 let draw_now = store
@@ -1371,6 +1419,9 @@ fn install_host_annotation_callback(
                     "draw_mode": draw_now.is_some(),
                     "draw_color": draw_now.map(|h| h.color.as_str()).unwrap_or(annotation::HOST_ANNOTATION_COLOR),
                     "draw_laser": draw_now.is_some_and(|h| h.laser),
+                    "exit_hotkey_vk": exit_vk,
+                    "exit_hotkey_mods": exit_mods,
+                    "exit_hotkey_label": exit_label,
                     "strokes": strokes,
                 })
                 .to_string();
@@ -1450,6 +1501,7 @@ impl SessionRegistry {
 
         let annotations = Arc::new(Mutex::new(annotation::AnnotationStore::default()));
         let annotation_version = Arc::new(AtomicU64::new(1));
+        let exit_annotation_hotkey = Arc::new(Mutex::new(extra.exit_annotation_hotkey));
         let sessions: Arc<Mutex<HashMap<String, ClientSession>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let standalone_virtual_displays: Arc<Mutex<Vec<StandaloneVirtualDisplayEntry>>> =
@@ -1466,6 +1518,7 @@ impl SessionRegistry {
             backend.clone(),
             annotations.clone(),
             annotation_version.clone(),
+            exit_annotation_hotkey.clone(),
             activity_signal.clone(),
             web_subscribers.clone(),
         );
@@ -1494,6 +1547,11 @@ impl SessionRegistry {
             power_web_toggle_handler: Mutex::new(None),
             allow_input: AtomicBool::new(ctrl.allow_input),
             allow_annotations: Arc::new(AtomicBool::new(extra.allow_annotations)),
+            annotation_require_approval: AtomicBool::new(extra.annotation_require_approval),
+            web_control_toggle_hotkey: Mutex::new(extra.web_control_toggle_hotkey),
+            exit_annotation_hotkey,
+            viewer_annotation_grants: Mutex::new(HashSet::new()),
+            viewer_annotation_requests: Mutex::new(HashSet::new()),
             annotations,
             annotation_version,
             global_hotkeys: Mutex::new(extra.global_hotkeys),

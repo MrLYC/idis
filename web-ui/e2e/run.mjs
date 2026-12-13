@@ -96,7 +96,13 @@ async function main() {
       await switchTab(page, t);
       allTabText += '\n' + (await page.locator('body').innerText());
     }
-    assert.ok(allTabText.includes('系统状态'), 'must include 系统状态 tab');
+    assert.ok(allTabText.includes('连接概览'), 'must include 4-char 连接概览 tab');
+    assert.ok(allTabText.includes('屏幕管理'), 'must include 4-char 屏幕管理 tab');
+    assert.ok(allTabText.includes('操控手势'), 'must include 4-char 操控手势 tab');
+    assert.ok(allTabText.includes('系统状态'), 'must include 4-char 系统状态 tab');
+    assert.ok(allTabText.includes('屏幕涂鸦'), 'overview tab must render 屏幕涂鸦');
+    assert.ok(!allTabText.includes('屏幕双向涂鸦标记'), 'must use concise 屏幕涂鸦 title');
+    assert.equal(await page.locator('#btnGotoHotkeysManager').count(), 0, 'must not render standalone hotkey jump inside 屏幕涂鸦');
     assert.ok(allTabText.includes('系统概览'), 'status tab must render 系统概览');
     assert.ok(!allTabText.includes('系统概览与实时仪表盘'), 'status tab must use concise 系统概览 title');
     assert.ok(!allTabText.includes('实时直方图解析'), 'histogram heading must omit parenthetical note');
@@ -139,6 +145,7 @@ async function main() {
     // =========================================================================
     // [2] Preset card single-row button geometry & double-click inline rename
     // =========================================================================
+    await switchTab(page, 'screens');
     const presetRowRects = await page.evaluate(() => {
       const btns = Array.from(document.querySelectorAll('#presetsGrid [data-preset-card="我的自定义预设"] .preset-actions button'));
       return btns.map((b) => {
@@ -179,9 +186,11 @@ async function main() {
     console.log('PASS [E2E 2/11]: Preset single-row geometry (0 wrap), inline rename & WebScreenCard browse/PiP');
 
     // =========================================================================
-    // [3] Screens & Sharing tab: Virtual display rename + 2-step destroy
+    // [3] Screens tab: Virtual display rename + 2-step destroy
     // =========================================================================
     await switchTab(page, 'screens');
+    const webPrevText = await page.locator('#webDraftPreview').innerText();
+    assert.ok(!webPrevText.includes('follow_ipad'), `webDraftPreview must not leak raw enum: ${webPrevText}`);
     await page.locator('#vdListBox .vd-name-slot.editable-name').dblclick();
     const vdInput = page.locator('#vdListBox [data-vd-rename-input="1"]');
     await vdInput.waitFor({ state: 'visible' });
@@ -423,8 +432,11 @@ async function main() {
       );
       const gestText = await page.locator('#gesturesCard').innerText();
       assert.ok(!gestText.includes('左上角'), 'gesture slots must NOT say 左上角');
-      const webPrevText = await page.locator('#webDraftPreview').innerText();
-      assert.ok(!webPrevText.includes('follow_ipad'), `webDraftPreview must not leak raw enum: ${webPrevText}`);
+      // Verify compact 90-degree bend ("边缘折滑") panel expands cleanly and HotkeysCard exposes builtin hotkeys
+      const bendToggle = page.locator('#gesturesCard .gesture-bend-toggle').first();
+      await bendToggle.click();
+      assert.ok(await page.locator('#gesturesCard .gesture-bend-row').count() >= 2, 'expanding bend toggle must reveal up/down bend rows');
+      assert.equal(await page.locator('#builtinHotkeysSection').isVisible(), true, 'HotkeysCard must render builtin interaction hotkeys section');
     }
     console.log('PASS [E2E 6/11]: Edge gestures layout invariant, toggle_auto_screenshot & clean preview copy');
 
@@ -992,8 +1004,8 @@ async function main() {
     await page.waitForSelector('#btnClearCrashRecord', { state: 'detached', timeout: 4000 });
     assert.equal(srv.state.hasCrashRecord, false, 'clicking #btnClearCrashRecord must clear server crash record');
 
-    // Verify AutoScreenshot visual change threshold chips & API contract
-    await switchTab(page, 'screens');
+    // Verify AutoScreenshot visual change threshold chips & API contract (now on 操控手势 display tab)
+    await switchTab(page, 'display');
     await page.locator('#autoShotThresholdChips').waitFor({ state: 'visible', timeout: 3000 });
     await page.locator('#autoShotModeChips .sku-chip:has-text("固定定时保存")').click();
     assert.equal(await page.locator('#autoShotThresholdChips').count(), 0, 'threshold chips should hide in fixed interval mode');
@@ -1011,10 +1023,9 @@ async function main() {
 
     console.log('PASS [E2E 11/12]: Fault-injection self-check loop + TLS badge + AutoScreenshot threshold');
 
-    // 12. System lifecycle UI (now integrated into 系统状态 tab): Check update, two-step upgrade,
+    // 12. System status checks + System lifecycle UI (now inside 全局配置 tab): Check update, two-step upgrade,
     //     daemon restart, diagnostic JSON export inside DiagnosticsCard & debug toggle inside LogsCard
     await switchTab(page, 'status');
-    await page.locator('#metricsDashboardCard #systemLifecycleBox').waitFor({ state: 'visible', timeout: 3000 });
     assert.equal(
       await page.locator('#metricsPollChips .sku-chip.selected').innerText(),
       '30 秒',
@@ -1022,6 +1033,8 @@ async function main() {
     );
     await page.locator('#diagnosticsCard #btnDownloadDebugBundle').waitFor({ state: 'visible', timeout: 3000 });
     await page.locator('#logsCard #btnToggleDebug').waitFor({ state: 'visible', timeout: 3000 });
+    await switchTab(page, 'system');
+    await page.locator('#systemLifecycleCard #systemLifecycleBox').waitFor({ state: 'visible', timeout: 3000 });
     srv.requests.length = 0;
     await page.locator('#btnCheckUpdate').click();
     await page.waitForFunction(() => {

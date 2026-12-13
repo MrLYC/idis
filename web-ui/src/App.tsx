@@ -8,6 +8,7 @@ import { DiagnosticsCard } from './cards/DiagnosticsCard';
 import { EdgeGesturesCard } from './cards/EdgeGesturesCard';
 import { HotkeysCard } from './cards/HotkeysCard';
 import { GlobalConfigCard } from './cards/GlobalConfigCard';
+import { SystemLifecyclePanel } from './cards/HostStatusCard';
 import { IpadScreenCard } from './cards/IpadScreenCard';
 import { LoginCard } from './cards/LoginCard';
 import { LogsCard } from './cards/LogsCard';
@@ -18,6 +19,7 @@ import { TrustedDevicesCard } from './cards/TrustedDevicesCard';
 import { VirtualDisplaysCard } from './cards/VirtualDisplaysCard';
 import { WebScreenCard } from './cards/WebScreenCard';
 import { WindowShareCard } from './cards/WindowShareCard';
+import { CollapsibleCard } from './components/CollapsibleCard';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ToastProvider, useToast } from './components/Toast';
 import type { AdminState, AuthStatus } from './types';
@@ -27,9 +29,9 @@ import { fmtUptime, openScreenPreviewPopup } from './utils/format';
 type WorkspaceTab = 'overview' | 'screens' | 'display' | 'status' | 'system';
 
 const WORKSPACE_TABS: { id: WorkspaceTab; label: string }[] = [
-  { id: 'overview', label: '连接与总览' },
-  { id: 'screens', label: '画面与共享' },
-  { id: 'display', label: '显示与手势' },
+  { id: 'overview', label: '连接概览' },
+  { id: 'screens', label: '屏幕管理' },
+  { id: 'display', label: '操控手势' },
   { id: 'status', label: '系统状态' },
   { id: 'system', label: '全局配置' },
 ];
@@ -307,7 +309,7 @@ function SlimStatusBar({
           onClick={() => void onToggleInput()}
         >
           <span class="switch-dot" />
-          远程控屏：{state.settings.allow_input ? '开' : '关'}
+          键鼠控制：{state.settings.allow_input ? '开' : '关'}
         </button>
         <button
           type="button"
@@ -399,7 +401,6 @@ function WorkspacePanels({
   onConfigCardToggle,
   onRefresh,
   onRefreshAndSync,
-  onOpenHotkeys,
 }: {
   activeTab: WorkspaceTab;
   state: AdminState;
@@ -409,42 +410,44 @@ function WorkspacePanels({
   onConfigCardToggle: (open: boolean) => void;
   onRefresh: () => Promise<void>;
   onRefreshAndSync: () => Promise<void>;
-  onOpenHotkeys: () => void;
 }) {
   return (
     <>
-      {/* Tab 1: Connections & Overview */}
+      {/* Tab 1: Connections Overview */}
       <div role="tabpanel" id="panel-overview" hidden={activeTab !== 'overview'}>
         <PortsAndQrCard state={state} onRefresh={onRefresh} />
-        <ActiveConnectionsCard state={state} onRefresh={onRefresh} onOpenHotkeys={onOpenHotkeys} />
+        <ActiveConnectionsCard state={state} onRefresh={onRefresh} />
       </div>
 
-      {/* Tab 2: Screens & Sharing (Window Share + Virtual Displays + Auto Screenshot) */}
+      {/* Tab 2: Screen Management */}
       <div role="tabpanel" id="panel-screens" hidden={activeTab !== 'screens'}>
-        <WindowShareCard state={state} onRefresh={onRefresh} />
-        <VirtualDisplaysCard state={state} onRefresh={onRefresh} />
-        <AutoScreenshotCard state={state} syncGen={syncGen} onRefresh={onRefresh} />
-      </div>
-
-      {/* Tab 3: Display & Gestures (Presets + iPad + Web Screen + Edge Gestures) */}
-      <div role="tabpanel" id="panel-display" hidden={activeTab !== 'display'}>
         <PresetsCard state={state} onRefresh={onRefreshAndSync} />
         <IpadScreenCard state={state} syncGen={syncGen} onRefresh={onRefresh} />
         <WebScreenCard state={state} syncGen={syncGen} onRefresh={onRefresh} />
-        <EdgeGesturesCard state={state} syncGen={syncGen} onRefresh={onRefresh} />
-        <HotkeysCard state={state} syncGen={syncGen} onRefresh={onRefresh} />
+        <VirtualDisplaysCard state={state} onRefresh={onRefresh} />
+        <WindowShareCard state={state} onRefresh={onRefresh} />
       </div>
 
-      {/* Tab 4: System Status (Host Overview & Lifecycle + Live Metrics + Self-Check + Live Logs) */}
+      {/* Tab 3: Control & Gestures */}
+      <div role="tabpanel" id="panel-display" hidden={activeTab !== 'display'}>
+        <EdgeGesturesCard state={state} syncGen={syncGen} onRefresh={onRefresh} />
+        <HotkeysCard state={state} syncGen={syncGen} onRefresh={onRefresh} />
+        <AutoScreenshotCard state={state} syncGen={syncGen} onRefresh={onRefresh} />
+      </div>
+
+      {/* Tab 4: System Status (Live Metrics + Self-Check + Live Logs) */}
       <div role="tabpanel" id="panel-status" hidden={activeTab !== 'status'}>
-        <MetricsDashboardCard state={state} active={activeTab === 'status'} onRefresh={onRefresh} />
+        <MetricsDashboardCard state={state} active={activeTab === 'status'} />
         <DiagnosticsCard state={state} autoRunTrigger={diagRunTrigger} onSettingsApplied={onRefreshAndSync} />
         <LogsCard state={state} onRefresh={onRefresh} />
       </div>
 
-      {/* Tab 5: Global Config & Trust Policy */}
+      {/* Tab 5: Global Config, Version/Daemon Lifecycle & Trust Policy */}
       <div role="tabpanel" id="panel-system" hidden={activeTab !== 'system'}>
         <GlobalConfigCard state={state} syncGen={syncGen} onRefresh={onRefresh} />
+        <CollapsibleCard id="systemLifecycleCard" title="版本与后台服务">
+          <SystemLifecyclePanel state={state} onRefresh={onRefresh} />
+        </CollapsibleCard>
         <TrustedDevicesCard state={state} syncGen={syncGen} onRefresh={onRefresh} />
         <CliYamlLogsCards
           state={state}
@@ -594,8 +597,8 @@ function AdminAppInner() {
     const next = !state.settings.allow_input;
     await toggleAdminSetting(
       { allow_input: next },
-      next ? '已允许远程键鼠控屏' : '已切换为仅观看模式',
-      '切换远程控屏失败',
+      next ? '已允许远程键鼠控制' : '已切换为仅观看模式',
+      '切换键鼠控制失败',
       showToast,
       refreshAdmin,
     );
@@ -626,13 +629,6 @@ function AdminAppInner() {
     setDiagRunTrigger((n) => n + 1);
     requestAnimationFrame(() => {
       document.getElementById('diagnosticsCard')?.scrollIntoView({ behavior: 'smooth' });
-    });
-  };
-
-  const openHotkeysManager = () => {
-    selectTab('display');
-    requestAnimationFrame(() => {
-      document.getElementById('hotkeysCard')?.scrollIntoView({ behavior: 'smooth' });
     });
   };
 
@@ -730,7 +726,6 @@ function AdminAppInner() {
               onConfigCardToggle={setConfigCardOpen}
               onRefresh={refreshAdmin}
               onRefreshAndSync={refreshAndSync}
-              onOpenHotkeys={openHotkeysManager}
             />
           </section>
         )}

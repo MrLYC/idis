@@ -1,13 +1,17 @@
 //! Edge-swipe gesture state machine and action router for iPad touch input.
 //!
-//! Recognizes 4 screen-edge horizontal short swipes relative to the active capture stream size:
-//! - Left edge upper half -> swipe right (`left_top_swipe_right`)
-//! - Left edge lower half -> swipe right (`left_bottom_swipe_right`)
-//! - Right edge upper half -> swipe left (`right_top_swipe_left`)
-//! - Right edge lower half -> swipe left (`right_bottom_swipe_left`)
+//! Recognizes 4 screen-edge horizontal short swipes plus 8 90°-bend ("边缘折滑") gestures
+//! relative to the active capture stream size:
+//! - Left edge upper half -> swipe right (`left_top_swipe_right`), plus 90° up/down bends
+//! - Left edge lower half -> swipe right (`left_bottom_swipe_right`), plus 90° up/down bends
+//! - Right edge upper half -> swipe left (`right_top_swipe_left`), plus 90° up/down bends
+//! - Right edge lower half -> swipe left (`right_bottom_swipe_left`), plus 90° up/down bends
 //!
 //! Design invariants:
 //! - Touches outside configured active edge zones pass through with zero buffering / zero latency.
+//! - Straight swipes with no bend actions configured trigger with zero extra latency on horizontal completion.
+//! - When an up/down bend action is configured on that corner, horizontal completion enters `BentWait`
+//!   (up to 320ms) to detect a 90° vertical turn, falling back to the straight action on lift or timeout.
 //! - Edge taps or vertical/slow drags inside an edge zone gracefully replay the buffered `MouseDown`
 //!   so sidebar buttons, window close controls, and scrollbars near screen edges continue to work.
 //! - Once a swipe triggers, remaining `MouseDragged` / `MouseUp` events until finger lift are swallowed
@@ -21,6 +25,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Maximum duration for a short edge swipe before falling back to an ordinary drag.
 pub const EDGE_SWIPE_MAX_DURATION: Duration = Duration::from_millis(650);
+
+/// Maximum wait duration after the horizontal inward leg before a 90° bend
+/// falls back to the straight edge gesture (if configured).
+pub const EDGE_BEND_WAIT_TIMEOUT: Duration = Duration::from_millis(320);
 
 /// Local wall-clock date/time components used for screenshot directory (`idis-YYYY-MM-DD`) and filename.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,16 +289,31 @@ pub enum GestureDecision {
     },
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PendingData {
+    slot: EdgeGestureSlot,
+    start_x: f64,
+    start_y: f64,
+    started_at: Instant,
+    stream_w: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BentWaitData {
+    base_slot: EdgeGestureSlot,
+    start_x: f64,
+    start_y: f64,
+    bend_origin_x: f64,
+    bend_origin_y: f64,
+    entered_at: Instant,
+    stream_w: f64,
+}
+
 #[derive(Debug, Clone)]
 enum TrackerState {
     Idle,
-    Pending {
-        slot: EdgeGestureSlot,
-        start_x: f64,
-        start_y: f64,
-        started_at: Instant,
-        stream_w: f64,
-    },
+    Pending(PendingData),
+    BentWait(BentWaitData),
     Consumed,
 }
 
@@ -343,6 +366,42 @@ impl EdgeGestureTracker {
         }
     }
 
+    fn bend_threshold_px(stream_w: f64) -> f64 {
+        (stream_w * 0.035).clamp(24.0, 56.0)
+    }
+
+    fn detect_bend_slot(
+        base_slot: EdgeGestureSlot,
+        dx: f64,
+        dy: f64,
+        bend_px: f64,
+    ) -> Option<EdgeGestureSlot> {
+        if dy.abs() >= bend_px && dy.abs() >= dx.abs() * 1.15 {
+            let (up_slot, down_slot) = base_slot.bend_slots()?;
+            Some(if dy < 0.0 { up_slot } else { down_slot })
+        } else {
+            None
+        }
+    }
+
+    fn trigger_or_swallow(
+        slot: EdgeGestureSlot,
+        action: GestureAction,
+        start_x: f64,
+        start_y: f64,
+    ) -> GestureDecision {
+        if action.is_none() {
+            GestureDecision::Swallow
+        } else {
+            GestureDecision::Trigger {
+                slot,
+                action,
+                start_x,
+                start_y,
+            }
+        }
+    }
+
     /// Process an incoming decoded touch/input event with explicit timestamp `now` (deterministic for tests).
     pub fn on_event(
         &mut self,
@@ -365,146 +424,266 @@ impl EdgeGestureTracker {
                 y,
                 right_click,
                 tap_count,
-            } => {
-                // Always reset stale state if a prior MouseUp was dropped over the network.
+            } => self.on_mouse_down(
+                (x, y),
+                right_click,
+                tap_count,
+                (stream_w, stream_h),
+                cfg,
+                now,
+            ),
+            InputEvent::MouseDragged { x, y } => self.on_mouse_dragged(x, y, cfg, now),
+            InputEvent::MouseMoved { x, y }
+                if matches!(self.state, TrackerState::BentWait(_)) =>
+            {
+                self.on_mouse_dragged(x, y, cfg, now)
+            }
+            InputEvent::MouseUp {
+                x,
+                y,
+                double_click,
+            } => self.on_mouse_up(x, y, double_click, cfg, now),
+            _ if matches!(self.state, TrackerState::BentWait(_)) => GestureDecision::Swallow,
+            // Keyboard / scroll events are never buffered by the single-finger edge-swipe tracker.
+            _ => GestureDecision::Passthrough,
+        }
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        pos: (f64, f64),
+        right_click: bool,
+        tap_count: u8,
+        stream_dims: (f64, f64),
+        cfg: &EdgeGesturesConfig,
+        now: Instant,
+    ) -> GestureDecision {
+        let (x, y) = pos;
+        let (stream_w, stream_h) = stream_dims;
+        // Always reset stale state if a prior MouseUp was dropped over the network.
+        self.state = TrackerState::Idle;
+        if right_click || tap_count >= 2 {
+            return GestureDecision::Passthrough;
+        }
+        let Some(slot) = Self::classify_edge_slot(x, y, stream_w, stream_h, cfg.edge_zone_pct)
+        else {
+            return GestureDecision::Passthrough;
+        };
+        if !cfg.corner_has_any_action(slot) {
+            return GestureDecision::Passthrough;
+        }
+        self.state = TrackerState::Pending(PendingData {
+            slot,
+            start_x: x,
+            start_y: y,
+            started_at: now,
+            stream_w,
+        });
+        GestureDecision::Swallow
+    }
+
+    fn on_mouse_dragged(
+        &mut self,
+        x: f64,
+        y: f64,
+        cfg: &EdgeGesturesConfig,
+        now: Instant,
+    ) -> GestureDecision {
+        match self.state {
+            TrackerState::Idle => GestureDecision::Passthrough,
+            TrackerState::Consumed => GestureDecision::Swallow,
+            TrackerState::Pending(p) => self.on_pending_drag(p, x, y, cfg, now),
+            TrackerState::BentWait(b) => self.on_bent_wait_drag(b, x, y, cfg, now),
+        }
+    }
+
+    fn on_pending_drag(
+        &mut self,
+        p: PendingData,
+        x: f64,
+        y: f64,
+        cfg: &EdgeGesturesConfig,
+        now: Instant,
+    ) -> GestureDecision {
+        let dx = x - p.start_x;
+        let dy = y - p.start_y;
+        let inward_dx = if p.slot.is_left_edge() { dx } else { -dx };
+        let min_swipe_px =
+            (p.stream_w * (cfg.min_swipe_pct.clamp(3, 30) as f64 / 100.0)).max(24.0);
+        let elapsed = now.saturating_duration_since(p.started_at);
+
+        if elapsed <= EDGE_SWIPE_MAX_DURATION
+            && inward_dx >= min_swipe_px
+            && dy.abs() <= inward_dx * 0.85
+        {
+            if cfg.has_bend_actions(p.slot) {
+                self.state = TrackerState::BentWait(BentWaitData {
+                    base_slot: p.slot,
+                    start_x: p.start_x,
+                    start_y: p.start_y,
+                    bend_origin_x: x,
+                    bend_origin_y: y,
+                    entered_at: now,
+                    stream_w: p.stream_w,
+                });
+                return GestureDecision::Swallow;
+            }
+            let action = cfg.action_for(p.slot).clone();
+            self.state = TrackerState::Consumed;
+            return Self::trigger_or_swallow(p.slot, action, p.start_x, p.start_y);
+        }
+
+        // Fall back to a normal drag if the user moves mostly vertically (scrollbar),
+        // moves outward toward the bezel, or holds beyond the short-swipe window.
+        if elapsed > EDGE_SWIPE_MAX_DURATION || dy.abs() > min_swipe_px * 1.25 || inward_dx < -16.0
+        {
+            self.state = TrackerState::Idle;
+            return GestureDecision::Replay(vec![
+                InputEvent::MouseDown {
+                    x: p.start_x,
+                    y: p.start_y,
+                    right_click: false,
+                    tap_count: 1,
+                },
+                InputEvent::MouseDragged { x, y },
+            ]);
+        }
+
+        GestureDecision::Swallow
+    }
+
+    fn on_bent_wait_drag(
+        &mut self,
+        b: BentWaitData,
+        x: f64,
+        y: f64,
+        cfg: &EdgeGesturesConfig,
+        now: Instant,
+    ) -> GestureDecision {
+        let dx = x - b.bend_origin_x;
+        let dy = y - b.bend_origin_y;
+        let bend_px = Self::bend_threshold_px(b.stream_w);
+
+        if let Some(bent_slot) = Self::detect_bend_slot(b.base_slot, dx, dy, bend_px) {
+            let bent_action = cfg.action_for(bent_slot).clone();
+            if !bent_action.is_none() {
+                self.state = TrackerState::Consumed;
+                return GestureDecision::Trigger {
+                    slot: bent_slot,
+                    action: bent_action,
+                    start_x: b.start_x,
+                    start_y: b.start_y,
+                };
+            }
+            if cfg.action_for(b.base_slot).is_none() {
+                self.state = TrackerState::Consumed;
+                return GestureDecision::Swallow;
+            }
+        }
+
+        if now.saturating_duration_since(b.entered_at) >= EDGE_BEND_WAIT_TIMEOUT {
+            let action = cfg.action_for(b.base_slot).clone();
+            self.state = TrackerState::Consumed;
+            return Self::trigger_or_swallow(b.base_slot, action, b.start_x, b.start_y);
+        }
+
+        // Keep tracking the 90° corner forward while the finger slides horizontally inward.
+        let inward_dx = if b.base_slot.is_left_edge() { dx } else { -dx };
+        if inward_dx > 0.0 && dy.abs() < bend_px * 0.5 {
+            if let TrackerState::BentWait(ref mut cur) = self.state {
+                cur.bend_origin_x = x;
+            }
+        }
+
+        GestureDecision::Swallow
+    }
+
+    fn on_mouse_up(
+        &mut self,
+        x: f64,
+        y: f64,
+        double_click: bool,
+        cfg: &EdgeGesturesConfig,
+        now: Instant,
+    ) -> GestureDecision {
+        match self.state {
+            TrackerState::Idle => GestureDecision::Passthrough,
+            TrackerState::Consumed => {
                 self.state = TrackerState::Idle;
-                if right_click || tap_count >= 2 {
-                    return GestureDecision::Passthrough;
-                }
-                let Some(slot) =
-                    Self::classify_edge_slot(x, y, stream_w, stream_h, cfg.edge_zone_pct)
-                else {
-                    return GestureDecision::Passthrough;
-                };
-                if cfg.action_for(slot).is_none() {
-                    return GestureDecision::Passthrough;
-                }
-                self.state = TrackerState::Pending {
-                    slot,
-                    start_x: x,
-                    start_y: y,
-                    started_at: now,
-                    stream_w,
-                };
                 GestureDecision::Swallow
             }
-            InputEvent::MouseDragged { x, y } => match self.state {
-                TrackerState::Idle => GestureDecision::Passthrough,
-                TrackerState::Consumed => GestureDecision::Swallow,
-                TrackerState::Pending {
-                    slot,
-                    start_x,
-                    start_y,
-                    started_at,
-                    stream_w: sw,
-                } => {
-                    let dx = x - start_x;
-                    let dy = y - start_y;
-                    let inward_dx = if slot.is_left_edge() { dx } else { -dx };
-                    let min_swipe_px =
-                        (sw * (cfg.min_swipe_pct.clamp(3, 30) as f64 / 100.0)).max(24.0);
-                    let elapsed = now.saturating_duration_since(started_at);
+            TrackerState::Pending(p) => self.on_pending_up(p, x, y, double_click, cfg, now),
+            TrackerState::BentWait(b) => self.on_bent_wait_up(b, x, y, cfg),
+        }
+    }
 
-                    if elapsed <= EDGE_SWIPE_MAX_DURATION
-                        && inward_dx >= min_swipe_px
-                        && dy.abs() <= inward_dx * 0.85
-                    {
-                        let action = cfg.action_for(slot).clone();
-                        self.state = TrackerState::Consumed;
-                        if action.is_none() {
-                            return GestureDecision::Swallow;
-                        }
-                        return GestureDecision::Trigger {
-                            slot,
-                            action,
-                            start_x,
-                            start_y,
-                        };
-                    }
+    fn on_pending_up(
+        &mut self,
+        p: PendingData,
+        x: f64,
+        y: f64,
+        double_click: bool,
+        cfg: &EdgeGesturesConfig,
+        now: Instant,
+    ) -> GestureDecision {
+        self.state = TrackerState::Idle;
+        let dx = x - p.start_x;
+        let dy = y - p.start_y;
+        let inward_dx = if p.slot.is_left_edge() { dx } else { -dx };
+        let min_swipe_px =
+            (p.stream_w * (cfg.min_swipe_pct.clamp(3, 30) as f64 / 100.0)).max(24.0);
+        let elapsed = now.saturating_duration_since(p.started_at);
 
-                    // Fall back to a normal drag if the user moves mostly vertically (scrollbar),
-                    // moves outward toward the bezel, or holds beyond the short-swipe window.
-                    if elapsed > EDGE_SWIPE_MAX_DURATION
-                        || dy.abs() > min_swipe_px * 1.25
-                        || inward_dx < -16.0
-                    {
-                        self.state = TrackerState::Idle;
-                        return GestureDecision::Replay(vec![
-                            InputEvent::MouseDown {
-                                x: start_x,
-                                y: start_y,
-                                right_click: false,
-                                tap_count: 1,
-                            },
-                            InputEvent::MouseDragged { x, y },
-                        ]);
-                    }
+        // Support ultra-fast flicks that jump directly from Began to Ended without
+        // an intermediate Moved packet.
+        if elapsed <= EDGE_SWIPE_MAX_DURATION
+            && inward_dx >= min_swipe_px
+            && dy.abs() <= inward_dx * 0.85
+        {
+            let action = cfg.action_for(p.slot).clone();
+            return Self::trigger_or_swallow(p.slot, action, p.start_x, p.start_y);
+        }
 
-                    GestureDecision::Swallow
-                }
+        // Otherwise it was an ordinary tap near the edge -> replay down + up cleanly!
+        GestureDecision::Replay(vec![
+            InputEvent::MouseDown {
+                x: p.start_x,
+                y: p.start_y,
+                right_click: false,
+                tap_count: 1,
             },
             InputEvent::MouseUp {
                 x,
                 y,
                 double_click,
-            } => match self.state {
-                TrackerState::Idle => GestureDecision::Passthrough,
-                TrackerState::Consumed => {
-                    self.state = TrackerState::Idle;
-                    GestureDecision::Swallow
-                }
-                TrackerState::Pending {
-                    slot,
-                    start_x,
-                    start_y,
-                    started_at,
-                    stream_w: sw,
-                } => {
-                    self.state = TrackerState::Idle;
-                    let dx = x - start_x;
-                    let dy = y - start_y;
-                    let inward_dx = if slot.is_left_edge() { dx } else { -dx };
-                    let min_swipe_px =
-                        (sw * (cfg.min_swipe_pct.clamp(3, 30) as f64 / 100.0)).max(24.0);
-                    let elapsed = now.saturating_duration_since(started_at);
-
-                    // Support ultra-fast flicks that jump directly from Began to Ended without
-                    // an intermediate Moved packet.
-                    if elapsed <= EDGE_SWIPE_MAX_DURATION
-                        && inward_dx >= min_swipe_px
-                        && dy.abs() <= inward_dx * 0.85
-                    {
-                        let action = cfg.action_for(slot).clone();
-                        if action.is_none() {
-                            return GestureDecision::Swallow;
-                        }
-                        return GestureDecision::Trigger {
-                            slot,
-                            action,
-                            start_x,
-                            start_y,
-                        };
-                    }
-
-                    // Otherwise it was an ordinary tap near the edge -> replay down + up cleanly!
-                    GestureDecision::Replay(vec![
-                        InputEvent::MouseDown {
-                            x: start_x,
-                            y: start_y,
-                            right_click: false,
-                            tap_count: 1,
-                        },
-                        InputEvent::MouseUp {
-                            x,
-                            y,
-                            double_click,
-                        },
-                    ])
-                }
             },
-            // Keyboard / scroll events are never buffered by the single-finger edge-swipe tracker.
-            _ => GestureDecision::Passthrough,
+        ])
+    }
+
+    fn on_bent_wait_up(
+        &mut self,
+        b: BentWaitData,
+        x: f64,
+        y: f64,
+        cfg: &EdgeGesturesConfig,
+    ) -> GestureDecision {
+        self.state = TrackerState::Idle;
+        let dx = x - b.bend_origin_x;
+        let dy = y - b.bend_origin_y;
+        let bend_px = Self::bend_threshold_px(b.stream_w);
+        if let Some(bent_slot) = Self::detect_bend_slot(b.base_slot, dx, dy, bend_px) {
+            let bent_action = cfg.action_for(bent_slot).clone();
+            if !bent_action.is_none() {
+                return GestureDecision::Trigger {
+                    slot: bent_slot,
+                    action: bent_action,
+                    start_x: b.start_x,
+                    start_y: b.start_y,
+                };
+            }
         }
+        let action = cfg.action_for(b.base_slot).clone();
+        Self::trigger_or_swallow(b.base_slot, action, b.start_x, b.start_y)
     }
 }
 
@@ -529,6 +708,7 @@ mod tests {
             },
             right_top_swipe_left: GestureAction::TogglePause,
             right_bottom_swipe_left: GestureAction::ToggleInput,
+            ..Default::default()
         }
     }
 
@@ -826,5 +1006,589 @@ mod tests {
         assert!(now.year >= 2020);
         assert!((1..=12).contains(&now.month));
         assert!((1..=31).contains(&now.day));
+    }
+
+    #[test]
+    fn zero_latency_straight_swipe_triggers_immediately_without_bend_actions() {
+        let cfg = enabled_cfg();
+        let size = (2048, 1536);
+        let t0 = Instant::now();
+        let mut tr = EdgeGestureTracker::default();
+
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDown {
+                    x: 20.0,
+                    y: 200.0,
+                    right_click: false,
+                    tap_count: 1,
+                },
+                size,
+                &cfg,
+                t0,
+            ),
+            GestureDecision::Swallow
+        );
+        // Triggers on the very first horizontal drag crossing min_swipe_px (no 320ms wait).
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDragged { x: 200.0, y: 205.0 },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(30),
+            ),
+            GestureDecision::Trigger {
+                slot: EdgeGestureSlot::LeftTopSwipeRight,
+                action: cfg.left_top_swipe_right.clone(),
+                start_x: 20.0,
+                start_y: 200.0,
+            }
+        );
+    }
+
+    #[test]
+    fn bend_90_left_top_up_and_down_track_corner_forward() {
+        let mut cfg = enabled_cfg();
+        cfg.left_top_swipe_right_up = GestureAction::ToggleAnnotation;
+        cfg.left_top_swipe_right_down = GestureAction::ClearAnnotations;
+        let size = (2048, 1536);
+        let t0 = Instant::now();
+
+        // 1) Left-top: swipe right, keep sliding right, then bend 90° UP.
+        let mut tr = EdgeGestureTracker::default();
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDown {
+                    x: 25.0,
+                    y: 300.0,
+                    right_click: false,
+                    tap_count: 1,
+                },
+                size,
+                &cfg,
+                t0,
+            ),
+            GestureDecision::Swallow
+        );
+        // Crosses min_swipe_px -> enters BentWait (Swallow).
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDragged { x: 180.0, y: 302.0 },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(50),
+            ),
+            GestureDecision::Swallow
+        );
+        // Continues sliding horizontally -> advances bend_origin_x naturally.
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDragged { x: 300.0, y: 305.0 },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(90),
+            ),
+            GestureDecision::Swallow
+        );
+        // Unrelated event during BentWait is swallowed without breaking the bend.
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::Scroll { dx: 0.0, dy: -5.0 },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(100),
+            ),
+            GestureDecision::Swallow
+        );
+        // Sharp 90° turn UP from x=300 -> triggers LeftTopSwipeRightUp!
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDragged { x: 306.0, y: 230.0 },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(130),
+            ),
+            GestureDecision::Trigger {
+                slot: EdgeGestureSlot::LeftTopSwipeRightUp,
+                action: GestureAction::ToggleAnnotation,
+                start_x: 25.0,
+                start_y: 300.0,
+            }
+        );
+        // Tail lift is swallowed.
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseUp {
+                    x: 306.0,
+                    y: 225.0,
+                    double_click: false,
+                },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(160),
+            ),
+            GestureDecision::Swallow
+        );
+
+        // 2) Left-top: swipe right then bend 90° DOWN -> triggers LeftTopSwipeRightDown!
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDown {
+                    x: 25.0,
+                    y: 300.0,
+                    right_click: false,
+                    tap_count: 1,
+                },
+                size,
+                &cfg,
+                t0,
+            ),
+            GestureDecision::Swallow
+        );
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDragged { x: 190.0, y: 305.0 },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(50),
+            ),
+            GestureDecision::Swallow
+        );
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDragged { x: 196.0, y: 380.0 },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(110),
+            ),
+            GestureDecision::Trigger {
+                slot: EdgeGestureSlot::LeftTopSwipeRightDown,
+                action: GestureAction::ClearAnnotations,
+                start_x: 25.0,
+                start_y: 300.0,
+            }
+        );
+    }
+
+    #[test]
+    fn bend_90_right_top_up_and_right_bottom_down() {
+        let mut cfg = enabled_cfg();
+        cfg.right_top_swipe_left_up = GestureAction::Screenshot;
+        cfg.right_bottom_swipe_left_down = GestureAction::ToggleLowPower;
+        let size = (2048, 1536);
+        let t0 = Instant::now();
+        let mut tr = EdgeGestureTracker::default();
+
+        // 1) Right-top: swipe left, continue sliding left, then bend 90° UP.
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDown {
+                    x: 2020.0,
+                    y: 350.0,
+                    right_click: false,
+                    tap_count: 1,
+                },
+                size,
+                &cfg,
+                t0,
+            ),
+            GestureDecision::Swallow
+        );
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDragged {
+                    x: 1850.0,
+                    y: 352.0
+                },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(50),
+            ),
+            GestureDecision::Swallow
+        );
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDragged {
+                    x: 1740.0,
+                    y: 355.0
+                },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(90),
+            ),
+            GestureDecision::Swallow
+        );
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDragged {
+                    x: 1734.0,
+                    y: 280.0
+                },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(130),
+            ),
+            GestureDecision::Trigger {
+                slot: EdgeGestureSlot::RightTopSwipeLeftUp,
+                action: GestureAction::Screenshot,
+                start_x: 2020.0,
+                start_y: 350.0,
+            }
+        );
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseUp {
+                    x: 1734.0,
+                    y: 275.0,
+                    double_click: false,
+                },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(160),
+            ),
+            GestureDecision::Swallow
+        );
+
+        // 2) Right-bottom: swipe left then bend 90° DOWN.
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDown {
+                    x: 2020.0,
+                    y: 1200.0,
+                    right_click: false,
+                    tap_count: 1,
+                },
+                size,
+                &cfg,
+                t0,
+            ),
+            GestureDecision::Swallow
+        );
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDragged {
+                    x: 1840.0,
+                    y: 1205.0
+                },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(50),
+            ),
+            GestureDecision::Swallow
+        );
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDragged {
+                    x: 1835.0,
+                    y: 1280.0
+                },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(110),
+            ),
+            GestureDecision::Trigger {
+                slot: EdgeGestureSlot::RightBottomSwipeLeftDown,
+                action: GestureAction::ToggleLowPower,
+                start_x: 2020.0,
+                start_y: 1200.0,
+            }
+        );
+    }
+
+    #[test]
+    fn bent_wait_falls_back_to_straight_on_lift_and_on_timeout() {
+        let mut cfg = enabled_cfg();
+        cfg.left_top_swipe_right_up = GestureAction::ToggleAnnotation;
+        let size = (2048, 1536);
+        let t0 = Instant::now();
+        let mut tr = EdgeGestureTracker::default();
+
+        // 1) Fallback on finger lift (MouseUp) without bending.
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDown {
+                    x: 24.0,
+                    y: 250.0,
+                    right_click: false,
+                    tap_count: 1,
+                },
+                size,
+                &cfg,
+                t0,
+            ),
+            GestureDecision::Swallow
+        );
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDragged { x: 200.0, y: 255.0 },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(60),
+            ),
+            GestureDecision::Swallow
+        );
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseUp {
+                    x: 215.0,
+                    y: 258.0,
+                    double_click: false,
+                },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(120),
+            ),
+            GestureDecision::Trigger {
+                slot: EdgeGestureSlot::LeftTopSwipeRight,
+                action: cfg.left_top_swipe_right.clone(),
+                start_x: 24.0,
+                start_y: 250.0,
+            }
+        );
+
+        // 2) Fallback on 320ms timeout without bending.
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDown {
+                    x: 24.0,
+                    y: 250.0,
+                    right_click: false,
+                    tap_count: 1,
+                },
+                size,
+                &cfg,
+                t0,
+            ),
+            GestureDecision::Swallow
+        );
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDragged { x: 200.0, y: 252.0 },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(50),
+            ),
+            GestureDecision::Swallow
+        );
+        // Before 320ms elapsed since BentWait entry -> still waiting.
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDragged { x: 220.0, y: 255.0 },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(300),
+            ),
+            GestureDecision::Swallow
+        );
+        // At >= 320ms since BentWait entry (50 + 320 = 370ms) -> triggers straight!
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDragged { x: 230.0, y: 255.0 },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(370),
+            ),
+            GestureDecision::Trigger {
+                slot: EdgeGestureSlot::LeftTopSwipeRight,
+                action: cfg.left_top_swipe_right.clone(),
+                start_x: 24.0,
+                start_y: 250.0,
+            }
+        );
+        // Subsequent MouseUp is swallowed because state is Consumed.
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseUp {
+                    x: 230.0,
+                    y: 255.0,
+                    double_click: false,
+                },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(420),
+            ),
+            GestureDecision::Swallow
+        );
+    }
+
+    #[test]
+    fn bend_only_corner_does_not_falsely_trigger_straight_on_lift_or_timeout() {
+        let mut cfg = enabled_cfg();
+        cfg.left_top_swipe_right = GestureAction::None;
+        cfg.left_top_swipe_right_up = GestureAction::ToggleAnnotation;
+        let size = (2048, 1536);
+        let t0 = Instant::now();
+        let mut tr = EdgeGestureTracker::default();
+
+        // 1) Straight swipe + lift -> must Swallow (NOT trigger straight!).
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDown {
+                    x: 20.0,
+                    y: 250.0,
+                    right_click: false,
+                    tap_count: 1,
+                },
+                size,
+                &cfg,
+                t0,
+            ),
+            GestureDecision::Swallow
+        );
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDragged { x: 200.0, y: 252.0 },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(50),
+            ),
+            GestureDecision::Swallow
+        );
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseUp {
+                    x: 210.0,
+                    y: 252.0,
+                    double_click: false,
+                },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(100),
+            ),
+            GestureDecision::Swallow
+        );
+
+        // 2) Straight swipe + timeout -> must Swallow cleanly.
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDown {
+                    x: 20.0,
+                    y: 250.0,
+                    right_click: false,
+                    tap_count: 1,
+                },
+                size,
+                &cfg,
+                t0,
+            ),
+            GestureDecision::Swallow
+        );
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDragged { x: 200.0, y: 252.0 },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(50),
+            ),
+            GestureDecision::Swallow
+        );
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDragged { x: 210.0, y: 252.0 },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(400),
+            ),
+            GestureDecision::Swallow
+        );
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseUp {
+                    x: 210.0,
+                    y: 252.0,
+                    double_click: false,
+                },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(450),
+            ),
+            GestureDecision::Swallow
+        );
+
+        // 3) Bending in the configured UP direction still triggers!
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDown {
+                    x: 20.0,
+                    y: 250.0,
+                    right_click: false,
+                    tap_count: 1,
+                },
+                size,
+                &cfg,
+                t0,
+            ),
+            GestureDecision::Swallow
+        );
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDragged { x: 200.0, y: 252.0 },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(50),
+            ),
+            GestureDecision::Swallow
+        );
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDragged { x: 205.0, y: 180.0 },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(100),
+            ),
+            GestureDecision::Trigger {
+                slot: EdgeGestureSlot::LeftTopSwipeRightUp,
+                action: GestureAction::ToggleAnnotation,
+                start_x: 20.0,
+                start_y: 250.0,
+            }
+        );
+
+        // 4) Bending in the unconfigured DOWN direction cancels cleanly without leaking.
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDown {
+                    x: 20.0,
+                    y: 250.0,
+                    right_click: false,
+                    tap_count: 1,
+                },
+                size,
+                &cfg,
+                t0,
+            ),
+            GestureDecision::Swallow
+        );
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDragged { x: 200.0, y: 252.0 },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(50),
+            ),
+            GestureDecision::Swallow
+        );
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseDragged { x: 205.0, y: 330.0 },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(100),
+            ),
+            GestureDecision::Swallow
+        );
+        assert_eq!(
+            tr.on_event(
+                &InputEvent::MouseUp {
+                    x: 205.0,
+                    y: 330.0,
+                    double_click: false,
+                },
+                size,
+                &cfg,
+                t0 + Duration::from_millis(140),
+            ),
+            GestureDecision::Swallow
+        );
     }
 }

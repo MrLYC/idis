@@ -829,12 +829,21 @@ async function main() {
       hudCtrlAfter && (hudCtrlAfter.x + hudCtrlAfter.width) >= vpSize.width - 28 && Math.abs(hudCtrlAfter.y - hudCtrlBefore.y) > 40,
       `dragging #fsHudDragHandle to right half during remote control must snap #fsHud to right edge: before=${JSON.stringify(hudCtrlBefore)} after=${JSON.stringify(hudCtrlAfter)}`
     );
-    await pipViewPage.keyboard.press('Control+Shift+KeyM');
+    // Default host-managed shortcut Ctrl+Esc exits keyboard/mouse mode cleanly without leaving fullscreen,
+    // and host pushing a new shortcut (F8) updates the read-only badge & toggles seamlessly!
+    await pipViewPage.keyboard.press('Control+Escape');
     await pipViewPage.waitForFunction(() => !document.body.classList.contains('remote-control-active'), undefined, { timeout: 3000 });
     assert.equal(await pipViewPage.locator('#fsHudDragHandle').isVisible(), true, 'HUD drag handle must remain visible in view-only mode');
-    await pipViewPage.locator('#fsBtnControlHotkeyCfg').click();
-    await pipViewPage.locator('#controlHotkeyPresets button:has-text("F8")').click();
-    await pipViewPage.locator('#controlHotkeyPopover').getByRole('button', { name: '关闭', exact: true }).click();
+    assert.ok(
+      ((await pipViewPage.locator('#fsControlHotkeyBadge').textContent()) || '').includes('Ctrl+Esc'),
+      'read-only #fsControlHotkeyBadge must display default Ctrl+Esc shortcut'
+    );
+    srv.pushControlHotkeyToViewers('f8');
+    await pipViewPage.waitForFunction(
+      () => ((document.getElementById('fsControlHotkeyBadge')?.textContent) || '').includes('F8'),
+      undefined,
+      { timeout: 3000 },
+    );
     await pipViewPage.keyboard.press('F8');
     await pipViewPage.waitForFunction(() => document.body.classList.contains('remote-control-active'), undefined, { timeout: 3000 });
     await pipViewPage.keyboard.press('F8');

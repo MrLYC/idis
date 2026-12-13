@@ -1290,6 +1290,17 @@ export async function startMockAdminServer() {
         }
       }
     },
+    pushControlHotkeyToViewers: (spec) => {
+      for (const s of wsSessions) {
+        if (s.pathname === '/ws/stream') {
+          writeWsFrame(
+            s.socket,
+            0x1,
+            Buffer.from(JSON.stringify({ type: 'annotation_state', enabled: true, can_annotate: true, control_toggle_hotkey: spec, strokes: [] }), 'utf8'),
+          );
+        }
+      }
+    },
     dropViewerSockets: () => {
       for (const s of Array.from(wsSessions)) {
         if (s.pathname === '/ws/stream') s.socket.destroy();

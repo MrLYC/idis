@@ -15,7 +15,7 @@
 
 #define ID_MAX_GLOBAL_HOTKEYS 32
 #define ID_PRIVACY_MAX_BLUR_RECTS 24u
-#define ID_PRIVACY_BADGE_TAG 9001
+static NSString *const kIDPrivacyBadgeIdentifier = @"idis.privacy.badge";
 
 typedef void (*id_annotation_host_cb_t)(uint32_t display_id, int32_t kind, float x, float y);
 typedef void (*id_global_hotkey_cb_t)(int32_t slot_id, uint32_t cursor_display_id);
@@ -645,7 +645,7 @@ static NSView *id_annotation_make_blur_badge(void) {
     CGFloat w = ceil(lbl.frame.size.width) + 22.0;
     CGFloat h = ceil(lbl.frame.size.height) + 10.0;
     NSView *pill = [[NSView alloc] initWithFrame:NSMakeRect(0.0, 0.0, w, h)];
-    pill.tag = ID_PRIVACY_BADGE_TAG;
+    pill.identifier = kIDPrivacyBadgeIdentifier;
     pill.wantsLayer = YES;
     pill.layer.backgroundColor = [NSColor colorWithRed:0.06 green:0.09 blue:0.16 alpha:0.76].CGColor;
     pill.layer.cornerRadius = h * 0.5;
@@ -684,8 +684,17 @@ static NSVisualEffectView *id_annotation_make_blur_view(NSRect frame) {
     return vev;
 }
 
+static NSView *id_annotation_find_blur_badge(NSVisualEffectView *vev) {
+    for (NSView *sub in vev.subviews) {
+        if ([sub.identifier isEqualToString:kIDPrivacyBadgeIdentifier]) {
+            return sub;
+        }
+    }
+    return nil;
+}
+
 static void id_annotation_layout_blur_badge(NSVisualEffectView *vev, BOOL showBadge) {
-    NSView *badge = [vev viewWithTag:ID_PRIVACY_BADGE_TAG];
+    NSView *badge = id_annotation_find_blur_badge(vev);
     if (!badge) return;
     if (!showBadge) {
         badge.hidden = YES;

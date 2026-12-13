@@ -186,6 +186,50 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Extract release notes from CHANGELOG.md (with git log fallback)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          python3 - "$TAG" <<'PY' > release_notes.md
+          import re, subprocess, sys
+          from pathlib import Path
+
+          tag = sys.argv[1]
+          changelog = Path("CHANGELOG.md")
+          notes = ""
+          if changelog.is_file():
+              text = changelog.read_text(encoding="utf-8")
+              pattern = re.compile(
+                  rf"^## \[{re.escape(tag)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+                  re.MULTILINE | re.DOTALL,
+              )
+              m = pattern.search(text)
+              if m:
+                  notes = m.group(1).strip()
+
+          if not notes:
+              prev = subprocess.run(
+                  ["git", "describe", "--tags", "--abbrev=0", f"{tag}^"],
+                  capture_output=True, text=True, check=False,
+              ).stdout.strip()
+              rev_range = f"{prev}..{tag}" if prev else tag
+              commits = subprocess.run(
+                  ["git", "log", "--no-merges", "--pretty=format:- %s (%h)", rev_range],
+                  capture_output=True, text=True, check=False,
+              ).stdout.strip()
+              notes = f"### Changes\n\n{commits}" if commits else f"Release {tag}"
+
+          print(notes)
+          PY
+          test -s release_notes.md
+          cat release_notes.md
+
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
@@ -199,5 +243,6 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
+          body_path: release_notes.md
           generate_release_notes: true
           files: artifacts/*

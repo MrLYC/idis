@@ -100,12 +100,27 @@ function debugTrace(event, data = {}) {
 }
 
 // Always-on lightweight critical fault reporter for the built-in self-check graph
-// (rate-limited to 1 report per fault type every 5s; backend stores only sanitized in-memory ring).
+// (rate-limited per fault type; backend stores only sanitized in-memory ring).
 const viewerFaultLastSent = Object.create(null);
+let viewerPageUnloading = false;
+window.addEventListener('beforeunload', () => { viewerPageUnloading = true; });
+window.addEventListener('pagehide', () => { viewerPageUnloading = true; });
+window.addEventListener('pageshow', () => { viewerPageUnloading = false; });
+
+function isBenignViewerJsNoise(msg, filename = '') {
+  const low = String(msg || '').toLowerCase();
+  if (low.includes('resizeobserver loop') || low.includes('aborterror')) return true;
+  if (low === 'script error.' && !filename) return true;
+  const fLow = String(filename || '').toLowerCase();
+  return fLow.startsWith('chrome-extension://') || fLow.startsWith('moz-extension://') || fLow.startsWith('safari-web-extension://');
+}
+
 function reportViewerFault(event, data = {}) {
+  if (viewerPageUnloading) return;
   if (!authStatus || (!authStatus.viewer_logged_in && !authStatus.admin_logged_in)) return;
   const now = Date.now();
-  if (viewerFaultLastSent[event] && now - viewerFaultLastSent[event] < 5000) return;
+  const cooldownMs = (event === 'mse_stall' || event === 'ws_error' || event === 'p2p_ice_failed') ? 30000 : 5000;
+  if (viewerFaultLastSent[event] && now - viewerFaultLastSent[event] < cooldownMs) return;
   viewerFaultLastSent[event] = now;
   try {
     fetch('/api/debug/event', {
@@ -128,12 +143,14 @@ function extractCompactViewerStack(err) {
 }
 window.addEventListener('error', (ev) => {
   const msg = String(ev && (ev.message || (ev.error && ev.error.message)) || 'script_error').slice(0, 120);
+  if (isBenignViewerJsNoise(msg, ev && ev.filename ? ev.filename : '')) return;
   const stack = extractCompactViewerStack(ev && ev.error);
   reportViewerFault('js_error', { msg, line: ev && ev.lineno ? ev.lineno : 0, ...(stack ? { stack } : {}) });
 });
 window.addEventListener('unhandledrejection', (ev) => {
   const r = ev && ev.reason;
   const msg = String(r && r.message ? r.message : r || 'unhandled_rejection').slice(0, 120);
+  if ((r && r.name === 'AbortError') || isBenignViewerJsNoise(msg)) return;
   const stack = extractCompactViewerStack(r);
   reportViewerFault('js_error', { msg, kind: 'unhandledrejection', ...(stack ? { stack } : {}) });
 });

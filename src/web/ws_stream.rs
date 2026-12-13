@@ -145,9 +145,7 @@ pub(super) fn handle_ws_stream(
                 if sub.finish() {
                     self.registry.on_independent_web_capture_stopped();
                 }
-                if self.registry.is_web_client_cursor() {
-                    self.registry.sync_web_captures_show_cursor();
-                }
+                self.registry.sync_web_captures_show_cursor();
             }
         }
     }

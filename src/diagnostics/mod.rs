@@ -464,9 +464,16 @@ pub fn analyze_at_with_client_events(
     }
     let (total_frames, drop_ratio, drop_tier) = compute_drop_congestion(rt);
     if rt.max_abr_tier > 0 || drop_tier > 0 {
+        let usb_only = rt.active_usb_sessions > 0
+            && rt.active_ipad_sessions > 0
+            && rt.active_usb_sessions >= rt.active_ipad_sessions;
         push_evidence(
             &mut evidence_map,
-            "wifi_transport",
+            if usb_only {
+                "usb_transport"
+            } else {
+                "wifi_transport"
+            },
             DiagnosticEvidence {
                 kind: "live_state",
                 severity: Severity::Warn,
@@ -484,8 +491,16 @@ pub fn analyze_at_with_client_events(
                         rt.max_abr_tier, rt.total_dropped_frames
                     )
                 },
-                detail: "局域网带宽波动或 RTT 升高会触发降档与丢帧。".into(),
-                remediation: "靠近路由器、切至 5GHz Wi-Fi 或改用 USB 数据线直连，也可适当调低码率。".into(),
+                detail: if usb_only {
+                    "USB 通道出现编码/解码排队或线缆带宽受限，触发了自适应降档与丢帧。".into()
+                } else {
+                    "局域网带宽波动或 RTT 升高会触发降档与丢帧。".into()
+                },
+                remediation: if usb_only {
+                    "检查 USB 数据线与主机接口速率，或在「显示与手势」适当调低分辨率/码率以减轻 iPad 解码压力。".into()
+                } else {
+                    "靠近路由器、切至 5GHz Wi-Fi 或改用 USB 数据线直连，也可适当调低码率。".into()
+                },
                 source_hint: "src/session/data_channel.rs".into(),
                 count: 1,
             },
@@ -507,7 +522,7 @@ pub fn analyze_at_with_client_events(
             },
         );
     }
-    if rt.input_dropped_no_permission > 0 {
+    if rt.input_dropped_no_permission > 0 && !rt.accessibility_granted {
         push_evidence(
             &mut evidence_map,
             "input_gestures",
@@ -524,12 +539,17 @@ pub fn analyze_at_with_client_events(
         );
     }
     if !rt.allow_input && (rt.input_dropped_view_only > 0 || symptom == DiagnosticSymptom::InputFailed) {
+        let sev = if symptom == DiagnosticSymptom::InputFailed {
+            Severity::Warn
+        } else {
+            Severity::Info
+        };
         push_evidence(
             &mut evidence_map,
             "input_gestures",
             DiagnosticEvidence {
                 kind: "live_state",
-                severity: Severity::Warn,
+                severity: sev,
                 event_id: None,
                 summary: "全局「远程控屏」总开关当前为关闭状态（仅观看）".into(),
                 detail: format!(
@@ -563,12 +583,21 @@ pub fn analyze_at_with_client_events(
             .p2p_inactive_reason
             .as_deref()
             .unwrap_or("部分观众已回退直连");
+        let transient_p2p_state = rt.p2p_fallback_viewers == 0
+            && matches!(
+                reason,
+                "WebRTC 握手中" | "等待周期重平衡" | "无可用前台/中继节点"
+            );
         push_evidence(
             &mut evidence_map,
             "p2p_relay",
             DiagnosticEvidence {
                 kind: "live_state",
-                severity: Severity::Warn,
+                severity: if transient_p2p_state {
+                    Severity::Info
+                } else {
+                    Severity::Warn
+                },
                 event_id: None,
                 summary: format!("局域网 P2P 接力未完全激活或发生回退（{reason}）"),
                 detail: format!(
@@ -585,7 +614,7 @@ pub fn analyze_at_with_client_events(
         if !err.trim().is_empty() {
             push_evidence(
                 &mut evidence_map,
-                "capture_ffmpeg",
+                "config_lifecycle",
                 DiagnosticEvidence {
                     kind: "live_state",
                     severity: Severity::Warn,
@@ -668,6 +697,40 @@ pub fn analyze_at_with_client_events(
 
     // ==================== 3. Structured Debug Trace & Browser Fault Events Scan ====================
     let recent_cutoff_ms = recent_cutoff.saturating_mul(1000);
+    // Count recent `mse_stall` events across trace + client rings (deduped against mirrored admin
+    // events) so a single self-healed stall never escalates to a red root-cause alarm.
+    let has_admin_client_events = !client_events.is_empty();
+    let recent_mse_stall_count: usize = trace_events
+        .iter()
+        .filter(|ev| {
+            let ts_ms = ev.get("ts_unix_ms").and_then(Value::as_u64).unwrap_or(0);
+            let is_recent = ts_ms == 0 || ts_ms >= recent_cutoff_ms;
+            let name = ev.get("event").and_then(Value::as_str).unwrap_or("");
+            let is_admin_mirror = ev
+                .get("data")
+                .and_then(|d| d.get("source"))
+                .and_then(Value::as_str)
+                == Some("admin_ui");
+            is_recent && name == "mse_stall" && !(has_admin_client_events && is_admin_mirror)
+        })
+        .count()
+        + client_events
+            .iter()
+            .rev()
+            .take(40)
+            .filter(|cev| {
+                let is_recent = cev.ts_ms == 0 || cev.ts_ms >= recent_cutoff_ms;
+                is_recent && cev.kind == "mse_stall"
+            })
+            .count();
+
+    let browser_fault_target_node = |fault_kind: &str| -> &'static str {
+        match fault_kind {
+            "p2p_ice_failed" => "p2p_relay",
+            _ => "browser_player",
+        }
+    };
+
     for ev in trace_events {
         let ts_ms = ev.get("ts_unix_ms").and_then(Value::as_u64).unwrap_or(0);
         let is_recent = ts_ms == 0 || ts_ms >= recent_cutoff_ms;
@@ -675,11 +738,25 @@ pub fn analyze_at_with_client_events(
         let name = ev.get("event").and_then(Value::as_str).unwrap_or("");
         let data_str = ev.get("data").map(|v| v.to_string()).unwrap_or_default();
         if cat == "browser_fault" || is_critical_browser_fault(name) {
+            let is_admin_mirror = ev
+                .get("data")
+                .and_then(|d| d.get("source"))
+                .and_then(Value::as_str)
+                == Some("admin_ui");
+            if has_admin_client_events && is_admin_mirror {
+                // Already submitted in `client_events` by the live Admin tab — avoid double counting.
+                continue;
+            }
             let (sev, sum, rem, hint) = classify_browser_fault(name);
-            let effective_sev = if is_recent { sev } else { Severity::Info };
+            let effective_sev = if !is_recent || (name == "mse_stall" && recent_mse_stall_count < 3)
+            {
+                Severity::Info
+            } else {
+                sev
+            };
             push_evidence(
                 &mut evidence_map,
-                "browser_player",
+                browser_fault_target_node(name),
                 DiagnosticEvidence {
                     kind: "trace_event",
                     severity: effective_sev,
@@ -719,18 +796,35 @@ pub fn analyze_at_with_client_events(
     }
 
     // ==================== 3b. Admin Browser Client-Side Diagnostic Events ====================
-    for cev in client_events.iter().take(40) {
+    // Read newest 40 events (frontend ring appends newest at tail).
+    for cev in client_events.iter().rev().take(40) {
         let is_recent = cev.ts_ms == 0 || cev.ts_ms >= recent_cutoff_ms;
         let (sev, default_sum, rem, hint) = classify_browser_fault(&cev.kind);
-        let effective_sev = if is_recent { sev } else { Severity::Info };
         let clean_sum = if cev.summary.trim().is_empty() {
             default_sum.to_string()
         } else {
             truncate_chars(&scrub_text(cev.summary.trim()), 100)
         };
+        // Transient polling `Failed to fetch` on `/api/admin/state` (e.g. daemon restart, sleep/wake,
+        // or tab reload) is already recovered by the time this analyze request succeeds — keep as Info
+        // instead of blaming `browser_player` as a root cause.
+        let is_transient_poll_fetch = cev.kind == "api_error"
+            && clean_sum.contains("API 网络中断")
+            && (clean_sum.contains("/api/admin/state") || clean_sum.contains("/api/auth/status"))
+            && (cev.detail.contains("Failed to fetch")
+                || cev.detail.contains("Load failed")
+                || cev.detail.contains("无法连接"));
+        let effective_sev = if !is_recent
+            || is_transient_poll_fetch
+            || (cev.kind == "mse_stall" && recent_mse_stall_count < 3)
+        {
+            Severity::Info
+        } else {
+            sev
+        };
         push_evidence(
             &mut evidence_map,
-            "browser_player",
+            browser_fault_target_node(&cev.kind),
             DiagnosticEvidence {
                 kind: "client_event",
                 severity: effective_sev,

@@ -2,6 +2,7 @@ mod capture;
 mod control;
 
 use crate::config::WebScreenMode;
+use crate::session::window_routing::resolve_screen_target_from_parts;
 use crate::session::{SessionRegistry, SessionSnapshot, WebScreenSnapshot, WebViewerSnapshot};
 use anyhow::{anyhow, Result};
 use std::sync::atomic::Ordering;
@@ -120,16 +121,59 @@ impl SessionRegistry {
         self.list_shareable_windows()
     }
 
-    /// Bring a shareable macOS window (including Stage Manager / minimized windows) to the foreground
-    /// and invalidate the cached window list so the next poll reflects `on_screen = true`.
-    pub fn activate_shareable_window(&self, window_id: u32) -> Result<Vec<crate::platform::ShareableWindowInfo>> {
+    /// Bring a shareable desktop window to the foreground on its current display.
+    pub fn activate_shareable_window(
+        &self,
+        window_id: u32,
+    ) -> Result<Vec<crate::platform::ShareableWindowInfo>> {
+        self.activate_shareable_window_on_screen(window_id, None)
+    }
+
+    /// Bring a shareable desktop window (including Stage Manager / minimized windows) to the
+    /// foreground, optionally moving it onto `target_screen` (physical display, virtual display,
+    /// or active iPad extended display), and invalidate the cached window list.
+    pub fn activate_shareable_window_on_screen(
+        &self,
+        window_id: u32,
+        target_screen: Option<&str>,
+    ) -> Result<Vec<crate::platform::ShareableWindowInfo>> {
         if !self.backend.supports_window_capture() {
-            anyhow::bail!("当前平台暂不支持单窗口唤起（仅 macOS 支持）");
+            anyhow::bail!("当前平台暂不支持唤起应用窗口");
         }
         if window_id == 0 {
             anyhow::bail!("无效的窗口 ID");
         }
-        self.backend.activate_shareable_window(window_id)?;
+        let clean_target = target_screen
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("current"));
+        let target_display_id = if let Some(sid) = clean_target {
+            if is_window_target_screen(Some(sid)) {
+                anyhow::bail!("目标屏幕不能是应用窗口");
+            }
+            let resolved = resolve_screen_target_from_parts(
+                sid,
+                &self.backend,
+                &self.sessions,
+                &self.standalone_virtual_displays,
+                &self.standalone_web_capture,
+                &self.custom_web_captures,
+            )
+            .ok_or_else(|| {
+                if sid.starts_with("vd:") {
+                    anyhow!("目标虚拟屏未激活或不存在，请先在「独立虚拟屏」中激活后再唤起窗口")
+                } else {
+                    anyhow!("目标屏幕不存在或当前未在线: {sid}")
+                }
+            })?;
+            if resolved.display_id == 0 {
+                anyhow::bail!("目标屏幕尚未就绪（无有效显示器标识）");
+            }
+            Some(resolved.display_id)
+        } else {
+            None
+        };
+        self.backend
+            .activate_shareable_window_on_display(window_id, target_display_id)?;
         if let Ok(mut g) = self.cached_shareable_windows.lock() {
             *g = None;
         }

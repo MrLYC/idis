@@ -305,17 +305,17 @@ impl SessionRegistry {
             let mut out = Vec::new();
             if let Some(ref cap) = *standalone {
                 let matching: Vec<_> = subs.iter().filter(|s| s.target_screen.is_none()).collect();
-                let has_pip = matching
+                let has_pip_or_preview = matching
                     .iter()
-                    .any(|s| s.is_admin_pip || s.is_video_pip.load(Ordering::Acquire));
+                    .any(|s| s.is_admin_pip || s.is_preview_only || s.is_video_pip.load(Ordering::Acquire));
                 let sole_ctrl_prefers_client = ctrl_id != 0
-                    && !has_pip
+                    && !has_pip_or_preview
                     && !matching.is_empty()
                     && matching.iter().all(|s| s.id == ctrl_id)
                     && matching
                         .iter()
                         .any(|s| s.id == ctrl_id && s.prefer_client_cursor.load(Ordering::Acquire));
-                let want_show = if has_pip {
+                let want_show = if has_pip_or_preview {
                     true
                 } else if sole_ctrl_prefers_client {
                     false
@@ -328,24 +328,29 @@ impl SessionRegistry {
                 if is_window_target_screen(Some(tid.as_str())) {
                     continue;
                 }
+                let is_standalone_vd = tid.starts_with("vd:");
                 let matching: Vec<_> = subs
                     .iter()
                     .filter(|s| s.target_screen.as_deref() == Some(tid.as_str()))
                     .collect();
-                let has_pip = matching
+                let has_pip_or_preview = matching
                     .iter()
-                    .any(|s| s.is_admin_pip || s.is_video_pip.load(Ordering::Acquire));
+                    .any(|s| s.is_admin_pip || s.is_preview_only || s.is_video_pip.load(Ordering::Acquire));
                 let sole_ctrl_prefers_client = ctrl_id != 0
-                    && !has_pip
+                    && !has_pip_or_preview
                     && !matching.is_empty()
                     && matching.iter().all(|s| s.id == ctrl_id)
                     && matching
                         .iter()
                         .any(|s| s.id == ctrl_id && s.prefer_client_cursor.load(Ordering::Acquire));
-                let want_show = if has_pip {
+                // Standalone virtual displays always show the host cursor by default unless a sole
+                // remote controller explicitly opted into client-side cursor hiding.
+                let want_show = if has_pip_or_preview {
                     true
                 } else if sole_ctrl_prefers_client {
                     false
+                } else if is_standalone_vd {
+                    true
                 } else {
                     !web_cc
                 };
@@ -816,13 +821,9 @@ impl SessionRegistry {
             self.sync_capture_pause_states();
             return Err(e);
         }
-        // Re-sync `show_cursor` when `web_client_cursor` is active (e.g. if an Admin PiP attached
-        // to a capture with `web_client_cursor`, or if `web_client_cursor` toggled during blocking
-        // `start_capture()`). Exclude `sub_id` from waker notification so its initial `recv_timeout`
-        // never returns a spurious early `Timeout`.
-        if self.is_web_client_cursor() {
-            self.sync_web_captures_show_cursor_inner(true, Some(viewer_id));
-        }
+        // Always re-sync `show_cursor` on screen switch so per-viewer `prefer_client_cursor`
+        // overrides never leave `showsCursor` desynced.
+        self.sync_web_captures_show_cursor_inner(true, Some(viewer_id));
         self.stop_standalone_web_capture_if_no_viewers();
         self.sync_capture_pause_states();
         self.request_keyframe_for_target(target.as_deref());

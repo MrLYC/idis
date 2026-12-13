@@ -199,14 +199,18 @@ function resetMediaSource(codec, initToReplay = null) {
   };
   video.onerror = () => {
     if (mediaSource !== myMs) return;
+    const errCode = video.error ? video.error.code : null;
     const errPayload = {
-      code: video.error ? video.error.code : null,
+      code: errCode,
       message: video.error ? video.error.message : null,
       codec: currentCodec,
       dims: currentDims,
     };
     debugTrace('video_error', errPayload);
-    reportViewerFault('mse_error', errPayload);
+    // Ignore MEDIA_ERR_ABORTED (code === 1) and hidden-tab/unload GPU decoder teardown.
+    if (errCode !== 1 && !viewerPageUnloading && !isViewerHidden()) {
+      reportViewerFault('mse_error', errPayload);
+    }
     tryRecoverMediaSource('解码异常');
   };
   myMs.addEventListener('sourceopen', () => {
@@ -298,7 +302,12 @@ function pumpQueue() {
         tryRecoverMediaSource('解码缓冲配额已满');
       }
     } else if (currentCodec) {
-      reportViewerFault('sourcebuffer_error', { name: e.name, msg: String(e && e.message || '').slice(0, 100) });
+      const benignClose =
+        (e && (e.name === 'InvalidStateError' || e.name === 'AbortError')) &&
+        (!mediaSource || mediaSource.readyState !== 'open' || viewerPageUnloading);
+      if (!benignClose && !isViewerHidden()) {
+        reportViewerFault('sourcebuffer_error', { name: e.name, msg: String(e && e.message || '').slice(0, 100) });
+      }
       // Route through the 5-retry circuit breaker instead of resetting unconditionally.
       tryRecoverMediaSource('解码缓冲异常');
     }
@@ -318,7 +327,20 @@ function trimAndChaseLive(video) {
     // 4-stage smooth live catch-up: use gentle playbackRate ramps up to 1.0s so mobile/Android
     // MediaCodec never stutters on hard seeks mid-GOP; hard-seek immediately across multi-range
     // gaps (currentTime < lastRangeStart), static-screen clock runaway (> end + 0.12), >1.0s lag, or soft-reset.
-    if (!forceSeek && ((video.buffered.length > 1 && video.currentTime < lastRangeStart) || video.currentTime > end + 0.5)) {
+    // Note: `video.currentTime > end + 0.12` is completely normal on static macOS ScreenCaptureKit
+    // desktops (no frames sent while <video> clock advances) and is silently clamped below — never
+    // report it as `mse_stall`. Only report sustained multi-range gaps during active foreground playback.
+    if (
+      !forceSeek &&
+      !isViewerHidden() &&
+      !pipUserPaused &&
+      !p2pHostLocked &&
+      !video.paused &&
+      !video.seeking &&
+      video.readyState >= 2 &&
+      video.buffered.length > 1 &&
+      video.currentTime < lastRangeStart
+    ) {
       reportViewerFault('mse_stall', {
         ranges: video.buffered.length,
         ct: Number(video.currentTime.toFixed(2)),

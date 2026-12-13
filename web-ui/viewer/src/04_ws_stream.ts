@@ -468,7 +468,11 @@ function startStream() {
         }
       }
       if (streamGen !== myGen) return;
-      reportViewerFault('ws_error', { code: ev.code, got_frame: gotFrame });
+      const normalClose = ev.code === 1000 || ev.code === 1001;
+      const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+      if (!normalClose && !viewerPageUnloading && !isViewerHidden() && !offline) {
+        reportViewerFault('ws_error', { code: ev.code, got_frame: gotFrame });
+      }
       scheduleReconnect('连接已断开');
     }
   };

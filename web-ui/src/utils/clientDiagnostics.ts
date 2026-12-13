@@ -5,13 +5,45 @@ const DEDUP_WINDOW_MS = 2000;
 const SERVER_MIRROR_COOLDOWN_MS = 5000;
 const STORAGE_KEY = 'idis_client_diag_v1';
 const CRASH_SENTINEL_KEY = 'idis_admin_alive_v1';
-const CRASH_SENTINEL_MAX_AGE_MS = 30 * 60 * 1000;
-const PERSIST_TTL_MS = 10 * 60 * 1000;
+const CRASH_SENTINEL_MAX_AGE_MS = 5 * 60 * 1000;
+const PERSIST_TTL_MS = 5 * 60 * 1000;
 
 const ring: ClientDiagnosticEvent[] = [];
+const lastRecordedByKey: Record<string, number> = Object.create(null);
 const serverLastSent: Record<string, number> = Object.create(null);
 let hydrated = false;
 let installed = false;
+let pageUnloading = false;
+
+export function isPageUnloading(): boolean {
+  return pageUnloading;
+}
+
+function pruneExpired(now = Date.now()): boolean {
+  const cutoff = now - PERSIST_TTL_MS;
+  let removed = false;
+  while (ring.length > 0 && ring[0].ts_ms < cutoff) {
+    ring.shift();
+    removed = true;
+  }
+  return removed;
+}
+
+function isBenignJsNoise(msg: string, filename = ''): boolean {
+  const low = msg.toLowerCase();
+  if (low.includes('resizeobserver loop')) return true;
+  if (low === 'script error.' && !filename) return true;
+  if (low.includes('aborterror') || low.includes('the user aborted a request')) return true;
+  const fLow = filename.toLowerCase();
+  if (
+    fLow.startsWith('chrome-extension://') ||
+    fLow.startsWith('moz-extension://') ||
+    fLow.startsWith('safari-web-extension://')
+  ) {
+    return true;
+  }
+  return false;
+}
 
 function hydrateFromSession(): void {
   if (hydrated) return;
@@ -102,23 +134,21 @@ function mirrorFaultToServer(kind: string, summary: string, detail: string): voi
 }
 
 export function recordClientFault(kind: string, summary: string, detail = ''): void {
+  if (pageUnloading) return;
   hydrateFromSession();
   const now = Date.now();
+  pruneExpired(now);
   const cleanKind = cleanText(kind, 40) || 'js_error';
   const cleanSummary = cleanText(summary, 100);
   const cleanDetail = cleanText(detail, 240);
 
-  const last = ring.length > 0 ? ring[ring.length - 1] : null;
-  if (
-    last &&
-    last.kind === cleanKind &&
-    last.summary === cleanSummary &&
-    now - last.ts_ms < DEDUP_WINDOW_MS
-  ) {
-    last.ts_ms = now;
-    persistToSession();
+  const dedupKey = `${cleanKind}\0${cleanSummary}`;
+  const dedupWindow = cleanKind === 'mse_stall' || cleanKind === 'ws_error' ? 30_000 : DEDUP_WINDOW_MS;
+  const prevAt = lastRecordedByKey[dedupKey] || 0;
+  if (prevAt > 0 && now - prevAt < dedupWindow) {
     return;
   }
+  lastRecordedByKey[dedupKey] = now;
 
   ring.push({
     ts_ms: now,
@@ -149,8 +179,24 @@ export function recordClientFault(kind: string, summary: string, detail = ''): v
   }
 }
 
+export function clearClientFaultsByPrefix(kind: string, summaryPrefix: string): void {
+  hydrateFromSession();
+  const before = ring.length;
+  for (let i = ring.length - 1; i >= 0; i--) {
+    if (ring[i].kind === kind && ring[i].summary.startsWith(summaryPrefix)) {
+      ring.splice(i, 1);
+    }
+  }
+  if (ring.length !== before) {
+    persistToSession();
+  }
+}
+
 export function getClientDiagnosticEvents(): ClientDiagnosticEvent[] {
   hydrateFromSession();
+  if (pruneExpired()) {
+    persistToSession();
+  }
   return ring.slice();
 }
 
@@ -172,6 +218,7 @@ export function installClientDiagnostics(): void {
 
   window.addEventListener('error', (ev: ErrorEvent) => {
     const msg = ev.message || (ev.error instanceof Error ? ev.error.message : '未知前端脚本错误');
+    if (isBenignJsNoise(msg, ev.filename || '')) return;
     const loc = ev.filename ? `${ev.filename.split('/').pop() || ''}:${ev.lineno || 0}:${ev.colno || 0}` : '';
     const stack = extractCompactStack(ev.error);
     const detail = [msg, loc ? `(${loc})` : '', stack ? `| ${stack}` : ''].filter(Boolean).join(' ');
@@ -185,9 +232,20 @@ export function installClientDiagnostics(): void {
       : typeof reason === 'string'
         ? reason
         : '未捕获的异步 Promise 异常';
+    if ((reason instanceof Error && reason.name === 'AbortError') || isBenignJsNoise(msg)) return;
     const stack = extractCompactStack(reason);
     const detail = stack ? `${msg} | ${stack}` : msg;
     recordClientFault('js_error', '管理端出现未处理的异步异常', detail);
+  });
+
+  window.addEventListener('beforeunload', () => {
+    pageUnloading = true;
+  });
+  window.addEventListener('pagehide', () => {
+    pageUnloading = true;
+  });
+  window.addEventListener('pageshow', () => {
+    pageUnloading = false;
   });
 
   // Session-crash sentinel: normal close/reload clears the key on pagehide/beforeunload,
@@ -196,7 +254,7 @@ export function installClientDiagnostics(): void {
   if (typeof sessionStorage !== 'undefined') {
     try {
       const prevRaw = sessionStorage.getItem(CRASH_SENTINEL_KEY);
-      if (prevRaw) {
+      if (prevRaw && !window.opener) {
         const prevTs = Number(prevRaw);
         const ageMs = Number.isFinite(prevTs) ? Date.now() - prevTs : 0;
         if (ageMs >= 0 && ageMs <= CRASH_SENTINEL_MAX_AGE_MS) {
@@ -208,6 +266,7 @@ export function installClientDiagnostics(): void {
         }
       }
       const touchSentinel = () => {
+        if (typeof document !== 'undefined' && document.hidden) return;
         try {
           sessionStorage.setItem(CRASH_SENTINEL_KEY, String(Date.now()));
         } catch {
@@ -223,6 +282,10 @@ export function installClientDiagnostics(): void {
       };
       touchSentinel();
       window.setInterval(touchSentinel, 15_000);
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) clearSentinel();
+        else touchSentinel();
+      });
       window.addEventListener('pageshow', touchSentinel);
       window.addEventListener('pagehide', clearSentinel);
       window.addEventListener('beforeunload', clearSentinel);

@@ -99,6 +99,9 @@ async function main() {
     assert.ok(allTabText.includes('系统状态'), 'must include 系统状态 tab');
     assert.ok(allTabText.includes('系统概览'), 'status tab must render 系统概览');
     assert.ok(!allTabText.includes('系统概览与实时仪表盘'), 'status tab must use concise 系统概览 title');
+    assert.ok(!allTabText.includes('实时直方图解析'), 'histogram heading must omit parenthetical note');
+    assert.ok(allTabText.includes('应用窗口'), 'screens tab must render 应用窗口');
+    assert.ok(!allTabText.includes('仅 macOS · 仅观看'), 'App Window card must omit 仅 macOS badge');
     assert.ok(!allTabText.includes('GitHub Releases RSS'), 'release notes must not emphasize GitHub Releases RSS');
     assert.ok(allTabText.includes('网页副屏'), 'must use 网页副屏 copy');
     assert.ok(allTabText.includes('全局配置'), 'must use 全局配置 copy');
@@ -236,12 +239,21 @@ async function main() {
     await page.locator('#shareWindowChips .win-chip[data-win-id="778"]').click();
     assert.equal(await page.locator('#shareWindowChips .win-chip[data-win-id="778"].selected').count(), 1);
     // Activate off-screen window (e.g. docked in macOS Stage Manager) -> POST /api/admin/windows/activate
+    assert.equal(await page.locator('#windowActivateScreenSelect').isVisible(), true);
+    assert.equal(await page.locator('#windowActivateScreenSelect').inputValue(), 'current');
     assert.equal(await page.locator('#btnActivateWindow').isVisible(), true);
     await page.locator('#btnActivateWindow').click();
     await page.waitForTimeout(150);
     assert.ok(
-      srv.requests.some((r) => r.path === '/api/admin/windows/activate' && r.body.window_id === 778),
-      'clicking #btnActivateWindow must POST /api/admin/windows/activate with window_id'
+      srv.requests.some((r) => r.path === '/api/admin/windows/activate' && r.body.window_id === 778 && !r.body.target_screen),
+      'clicking #btnActivateWindow with default current screen must POST /api/admin/windows/activate without target_screen'
+    );
+    await page.locator('#windowActivateScreenSelect').selectOption('vd:5');
+    await page.locator('#btnActivateWindow').click();
+    await page.waitForTimeout(150);
+    assert.ok(
+      srv.requests.some((r) => r.path === '/api/admin/windows/activate' && r.body.window_id === 778 && r.body.target_screen === 'vd:5'),
+      'clicking #btnActivateWindow after picking vd:5 must POST target_screen=vd:5'
     );
     const pollsBefore = srv.getPollCount();
     await page.waitForTimeout(1500);

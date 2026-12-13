@@ -2035,6 +2035,8 @@ pub(super) fn handle_connection(
             #[derive(serde::Deserialize)]
             struct Req {
                 window_id: u32,
+                #[serde(default)]
+                target_screen: Option<String>,
             }
             let parsed: Req = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
@@ -2047,7 +2049,10 @@ pub(super) fn handle_connection(
                     );
                 }
             };
-            match state.registry.activate_shareable_window(parsed.window_id) {
+            match state
+                .registry
+                .activate_shareable_window_on_screen(parsed.window_id, parsed.target_screen.as_deref())
+            {
                 Ok(windows) => send_json(
                     &mut stream,
                     "200 OK",

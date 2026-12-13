@@ -632,7 +632,24 @@ static BOOL id_in_virtual_display_topology_guard_window(void) {
     [desc setValue:@(0x1E6D) forKey:@"vendorID"];
     [desc setValue:@(stableProductID) forKey:@"productID"];
     [desc setValue:@(stableSerial) forKey:@"serialNum"];
-    [desc setValue:dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0) forKey:@"queue"];
+    if ([desc respondsToSelector:NSSelectorFromString(@"setWhitePoint:")]) {
+        [desc setValue:[NSValue valueWithPoint:NSMakePoint(0.3127, 0.3290)] forKey:@"whitePoint"];
+    }
+    if ([desc respondsToSelector:NSSelectorFromString(@"setRedPrimary:")]) {
+        [desc setValue:[NSValue valueWithPoint:NSMakePoint(0.6400, 0.3300)] forKey:@"redPrimary"];
+    }
+    if ([desc respondsToSelector:NSSelectorFromString(@"setGreenPrimary:")]) {
+        [desc setValue:[NSValue valueWithPoint:NSMakePoint(0.3000, 0.6000)] forKey:@"greenPrimary"];
+    }
+    if ([desc respondsToSelector:NSSelectorFromString(@"setBluePrimary:")]) {
+        [desc setValue:[NSValue valueWithPoint:NSMakePoint(0.1500, 0.0600)] forKey:@"bluePrimary"];
+    }
+    static dispatch_queue_t gVdQueue = nil;
+    static dispatch_once_t vdQueueOnce;
+    dispatch_once(&vdQueueOnce, ^{
+        gVdQueue = dispatch_queue_create("com.mrlyc.idis.vd", DISPATCH_QUEUE_SERIAL);
+    });
+    [desc setValue:gVdQueue forKey:@"queue"];
     if (termHandler && [desc respondsToSelector:NSSelectorFromString(@"setTerminationHandler:")]) {
         [desc setValue:termHandler forKey:@"terminationHandler"];
     }
@@ -659,6 +676,15 @@ static BOOL id_in_virtual_display_topology_guard_window(void) {
     if (self.displayID == kCGNullDirectDisplay) {
         self.displayObj = nil;
         return nil;
+    }
+    // Ensure macOS WindowServer attaches the virtual display as an independent extended display
+    // rather than mirroring the primary screen (mirrored displays hide macOS Displays Arrangement).
+    if (CGDisplayMirrorsDisplay(self.displayID) != kCGNullDirectDisplay) {
+        CGDisplayConfigRef cfg = NULL;
+        if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess && cfg) {
+            CGConfigureDisplayMirrorOfDisplay(cfg, self.displayID, kCGNullDirectDisplay);
+            CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+        }
     }
     return self;
 }

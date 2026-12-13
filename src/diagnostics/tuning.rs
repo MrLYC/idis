@@ -254,7 +254,8 @@ pub(super) fn compute_tuning_recommendations(
             && cfg_fps >= 30
             && s.actual_fps < (cfg_fps as f32) * 0.65
             && s.max_in_flight > 0
-            && s.in_flight >= s.max_in_flight.saturating_sub(1)
+            && s.in_flight > 0
+            && s.in_flight >= s.max_in_flight.saturating_sub(1).max(1)
             && (rtt >= 60 || s.dropped_frames >= 5);
         let usb_high_rtt = s.transport == "usb" && rtt >= 100;
         let low_bw_high_rtt = rtt >= 130 && s.actual_bitrate_kbps > 0 && s.actual_bitrate_kbps <= 6500;
@@ -383,7 +384,7 @@ pub(super) fn compute_tuning_recommendations(
         let measured_kbps = rt
             .ipad_sessions
             .iter()
-            .filter(|s| s.actual_bitrate_kbps >= 1500)
+            .filter(|s| s.transport != "usb" && s.actual_bitrate_kbps >= 1500)
             .map(|s| s.actual_bitrate_kbps)
             .min();
         let raw_rec_br = if let Some(kbps) = measured_kbps {
@@ -504,31 +505,41 @@ pub(super) fn compute_tuning_recommendations(
         }
     }
 
-    // 4) Browser Player Decode / Memory Pressure (`mse_stall`, `quota_exceeded`, `tab_crash`)
+    // 4) Browser Player Decode / Memory Pressure (`mse_stall` >=3, `quota_exceeded`, `tab_crash`)
     let mut has_browser_mem_pressure = false;
-    let mut has_browser_decode_stall = false;
+    let mut recent_mse_stalls: usize = 0;
+    let has_admin_ce = !client_events.is_empty();
     for ev in trace_events {
         let ts_ms = ev.get("ts_unix_ms").and_then(Value::as_u64).unwrap_or(0);
         if ts_ms > 0 && ts_ms < recent_cutoff_ms {
             continue;
         }
         let name = ev.get("event").and_then(Value::as_str).unwrap_or("");
+        let is_admin_mirror = ev
+            .get("data")
+            .and_then(|d| d.get("source"))
+            .and_then(Value::as_str)
+            == Some("admin_ui");
+        if has_admin_ce && is_admin_mirror {
+            continue;
+        }
         if matches!(name, "quota_exceeded" | "tab_crash") {
             has_browser_mem_pressure = true;
         } else if name == "mse_stall" {
-            has_browser_decode_stall = true;
+            recent_mse_stalls += 1;
         }
     }
-    for cev in client_events {
+    for cev in client_events.iter().rev().take(40) {
         if cev.ts_ms > 0 && cev.ts_ms < recent_cutoff_ms {
             continue;
         }
         if matches!(cev.kind.as_str(), "quota_exceeded" | "tab_crash") {
             has_browser_mem_pressure = true;
         } else if cev.kind == "mse_stall" {
-            has_browser_decode_stall = true;
+            recent_mse_stalls += 1;
         }
     }
+    let has_browser_decode_stall = recent_mse_stalls >= 3;
 
     if has_browser_mem_pressure || has_browser_decode_stall {
         let w_fps = if rt.cfg_web_fps > 0 { rt.cfg_web_fps } else { 30 };
@@ -555,7 +566,11 @@ pub(super) fn compute_tuning_recommendations(
                 label: "网页副屏码率".into(),
                 current: format!("{w_br} Mbps"),
                 recommended: format!("{rec_w_br} Mbps"),
-                reason: "降低浏览器 MSE 缓冲占用，减少 QuotaExceeded 与内存溢出重载".into(),
+                reason: if has_browser_mem_pressure {
+                    "降低浏览器 MSE 缓冲占用，减少 QuotaExceeded 与内存溢出重载".into()
+                } else {
+                    "降低浏览器单帧码率与缓冲占用，减少持续解码卡顿".into()
+                },
             });
         }
         let rec_w_fps = if has_browser_mem_pressure { 24 } else { 30 };
@@ -566,7 +581,11 @@ pub(super) fn compute_tuning_recommendations(
                 label: "网页副屏帧率".into(),
                 current: format!("{w_fps} fps"),
                 recommended: format!("{rec_w_fps} fps"),
-                reason: "降低浏览器解码帧率，缓解解码停滞（mse_stall）".into(),
+                reason: if has_browser_decode_stall {
+                    "降低浏览器解码帧率，缓解持续解码停滞（mse_stall）".into()
+                } else {
+                    "降低浏览器解码吞吐与内存缓冲压力".into()
+                },
             });
         }
         if w_hidpi > 1 {
@@ -687,9 +706,9 @@ pub(super) fn compute_tuning_recommendations(
                             "单帧写出阻塞超过 {failed_threshold}s 后触发断连保护，当前「Wi-Fi 写超时断连容忍」仍为 {cur_wifi_timeout}s，遇到同类无线抖动仍可能断连。"
                         ),
                         remediation: format!(
-                            "点击下方「一键应用建议」或在「全局配置 → Wi-Fi 写超时断连容忍」调高至 {rec_timeout} 秒（即时生效）。"
+                            "点击上方「一键应用建议配置」或在「全局配置 → Wi-Fi 写超时断连容忍」调高至 {rec_timeout} 秒（即时生效）。"
                         ),
-                        source_hint: "src/transport/wifi.rs".into(),
+                        source_hint: "src/session/data_channel.rs".into(),
                         count: wifi_timeout_total_hits,
                     },
                 );

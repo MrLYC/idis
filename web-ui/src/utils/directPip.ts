@@ -55,8 +55,10 @@ export function toggleDirectScreenPip(
   onStatus?: DirectPipStatusCb,
 ): Promise<void> {
   const wrappedStatus: DirectPipStatusCb = (text, kind) => {
-    // directPipController reports failure states (decode/SourceBuffer/WS/unsupported) with 'warn' or 'err'.
-    if (kind === 'err' || kind === 'warn') {
+    // Report genuine PiP startup/WS/stream errors, while ignoring expected lifecycle/UX notices
+    // (host screen lock, gesture expiry prompt, unsupported browser, minimized window hint).
+    const benignNotice = /(已锁屏|请再点一次|请点击|暂不支持|已最小化|其他桌面|已暂停)/.test(text);
+    if (kind === 'err' || (kind === 'warn' && !benignNotice)) {
       recordClientFault('pip_error', '管理端画中画启动或推流失败', text);
     }
     onStatus?.(text, kind);

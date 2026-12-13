@@ -88,6 +88,15 @@ void *id_macos_virtual_display_create(
         if (!vd.lastModeMatchedExact || (settledW > 0 && (settledW != w || settledH != h))) {
             [vd selectMatchingCGDisplayModeLogicalW:w logicalH:h];
         }
+        // Re-verify un-mirrored extended topology after WindowServer settles DisplaySets so the
+        // virtual display always appears in macOS System Settings -> Displays -> Arrangement.
+        if (CGDisplayMirrorsDisplay(vd.displayID) != kCGNullDirectDisplay) {
+            CGDisplayConfigRef cfg = NULL;
+            if (CGBeginDisplayConfiguration(&cfg) == kCGErrorSuccess && cfg) {
+                CGConfigureDisplayMirrorOfDisplay(cfg, vd.displayID, kCGNullDirectDisplay);
+                CGCompleteDisplayConfiguration(cfg, kCGConfigureForSession);
+            }
+        }
         id_register_standalone_virtual_display(vd);
         id_mark_virtual_display_topology_change();
         id_reassert_active_virtual_displays_after_topology_change();

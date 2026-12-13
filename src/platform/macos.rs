@@ -129,7 +129,7 @@ extern "C" {
     ) -> *mut c_void;
     fn id_macos_list_shareable_windows() -> *mut c_char;
     fn id_macos_get_shareable_window(window_id: u32) -> *mut c_char;
-    fn id_macos_activate_window(window_id: u32) -> i32;
+    fn id_macos_activate_window(window_id: u32, target_display_id: u32) -> i32;
     fn id_macos_clipboard_read() -> *mut c_char;
     fn id_macos_clipboard_write(utf8: *const u8, len: usize) -> i32;
     fn id_macos_move_cursor_to_display(handle: *mut c_void, sidecar_touch: i32) -> i32;
@@ -1072,12 +1072,19 @@ impl DisplayBackend for MacOsBackend {
         parsed
     }
 
-    fn activate_shareable_window(&self, window_id: u32) -> Result<()> {
-        let rc = unsafe { id_macos_activate_window(window_id) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            anyhow::bail!("无法唤起目标窗口（窗口可能已关闭或无权限）")
+    fn activate_shareable_window_on_display(
+        &self,
+        window_id: u32,
+        target_display_id: Option<u32>,
+    ) -> Result<()> {
+        let did = target_display_id.unwrap_or(0);
+        let rc = unsafe { id_macos_activate_window(window_id, did) };
+        match rc {
+            0 => Ok(()),
+            -2 => anyhow::bail!("将窗口移动到指定屏幕需要开启 macOS「辅助功能」权限"),
+            -3 => anyhow::bail!("目标屏幕当前未在线或未激活，请确认屏幕已连接/激活"),
+            -4 => anyhow::bail!("未能定位或移动该应用窗口（可能为系统保护窗口或不支持调整位置）"),
+            _ => anyhow::bail!("无法唤起目标窗口（窗口可能已关闭或无权限）"),
         }
     }
 

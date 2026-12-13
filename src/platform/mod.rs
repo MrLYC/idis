@@ -714,8 +714,17 @@ pub trait DisplayBackend: Send + Sync {
     }
 
     /// Bring a shareable desktop window (e.g. minimized or docked in macOS Stage Manager) to the foreground.
-    fn activate_shareable_window(&self, _window_id: u32) -> Result<()> {
-        anyhow::bail!("当前平台暂不支持唤起单窗口到前台（仅 macOS 支持）")
+    fn activate_shareable_window(&self, window_id: u32) -> Result<()> {
+        self.activate_shareable_window_on_display(window_id, None)
+    }
+
+    /// Bring a shareable desktop window to the foreground, optionally moving it onto `target_display_id`.
+    fn activate_shareable_window_on_display(
+        &self,
+        _window_id: u32,
+        _target_display_id: Option<u32>,
+    ) -> Result<()> {
+        anyhow::bail!("当前平台暂不支持唤起应用窗口")
     }
 
     /// Read plain UTF-8 text from the host clipboard (capped at 64 KiB).

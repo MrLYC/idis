@@ -22,6 +22,8 @@ static CGPoint gSidecarLastHostOrigin = {0.0, 0.0};
 static BOOL gSidecarHasLastHostOrigin = NO;
 static CGPoint gSidecarLastPhysicalOrigin = {0.0, 0.0};
 static BOOL gSidecarHasLastPhysicalOrigin = NO;
+static CGPoint gSidecarLastWarpTarget = {0.0, 0.0};
+static BOOL gSidecarHasLastWarpTarget = NO;
 static uint64_t gSidecarRestoreGuardUntilNs = 0;
 static CGPoint gSidecarRestoreOrigin = {0.0, 0.0};
 static uint64_t gSidecarLastTapRetryNs = 0;
@@ -61,6 +63,23 @@ static BOOL id_sidecar_points_on_same_display(CGPoint a, CGPoint b) {
     CGDirectDisplayID da = id_sidecar_display_for_point(a);
     CGDirectDisplayID db = id_sidecar_display_for_point(b);
     return (da != kCGNullDirectDisplay && da == db);
+}
+
+static CGPoint id_sidecar_apply_clamped_delta(CGPoint origin, double dx, double dy) {
+    // Clamp per-event HID delta so a stale cross-display warp echo can never fling the cursor
+    // back off the origin display onto the virtual/iPad display.
+    double cdx = fmax(-48.0, fmin(48.0, isfinite(dx) ? dx : 0.0));
+    double cdy = fmax(-48.0, fmin(48.0, isfinite(dy) ? dy : 0.0));
+    CGPoint pt = CGPointMake(origin.x + cdx, origin.y + cdy);
+    CGDirectDisplayID disp = id_sidecar_display_for_point(origin);
+    if (disp != kCGNullDirectDisplay) {
+        CGRect b = CGDisplayBounds(disp);
+        if (b.size.width > 1.0 && b.size.height > 1.0) {
+            pt.x = fmax(b.origin.x, fmin(b.origin.x + b.size.width - 1.0, pt.x));
+            pt.y = fmax(b.origin.y, fmin(b.origin.y + b.size.height - 1.0, pt.y));
+        }
+    }
+    return pt;
 }
 
 static void id_sidecar_warp_to_point(CGPoint pt) {
@@ -189,6 +208,14 @@ static void id_sidecar_arm_warp_suppress(uint64_t durationMs) {
     atomic_store_explicit(&gSidecarWarpSuppressUntilNs, untilNs, memory_order_release);
 }
 
+static void id_sidecar_arm_warp_suppress_at(uint64_t durationMs, CGPoint targetPt) {
+    os_unfair_lock_lock(&gSidecarLock);
+    gSidecarLastWarpTarget = targetPt;
+    gSidecarHasLastWarpTarget = YES;
+    os_unfair_lock_unlock(&gSidecarLock);
+    id_sidecar_arm_warp_suppress(durationMs);
+}
+
 static void id_sidecar_schedule_hide_reassert(uint64_t expectedGen, uint64_t delayMs) {
     if (!atomic_load_explicit(&gSidecarTapReady, memory_order_acquire)) {
         return;
@@ -226,7 +253,9 @@ static void id_sidecar_schedule_park_at_origin(uint64_t expectedGen, uint64_t de
                 id_sidecar_warp_to_point(origin);
                 id_sidecar_hide_cursor_locked();
                 gSidecarParkedAtOrigin = YES;
-                id_sidecar_arm_warp_suppress(45);
+                gSidecarLastWarpTarget = origin;
+                gSidecarHasLastWarpTarget = YES;
+                id_sidecar_arm_warp_suppress(80);
                 atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
             }
             os_unfair_lock_unlock(&gSidecarLock);
@@ -280,15 +309,30 @@ static CGEventRef id_sidecar_event_tap_cb(
     double dy = CGEventGetDoubleValueField(event, kCGMouseEventDeltaY);
     BOOL active = atomic_load_explicit(&gSidecarActive, memory_order_acquire);
 
-    // Suppress brief post-warp WindowServer async cross-display / Space-switch mouse-moved echoes
-    // (small delta < 18px within 45ms of a synthetic warp), while letting real physical mouse
-    // sweeps break out immediately.
-    if (active && type == kCGEventMouseMoved) {
-        uint64_t suppressUntil = atomic_load_explicit(&gSidecarWarpSuppressUntilNs, memory_order_acquire);
-        if (suppressUntil != 0 && id_monotonic_ns() <= suppressUntil) {
-            if ((fabs(dx) + fabs(dy)) < 18.0) {
+    // Suppress brief post-warp WindowServer async cross-display / Space-switch mouse-moved echoes:
+    // - small drift (< 18px),
+    // - synthetic cross-display warp jumps (> 120px in a single event, e.g. Main -> iPad),
+    // - or echoes landing right on the synthetic warp target.
+    uint64_t suppressUntil = atomic_load_explicit(&gSidecarWarpSuppressUntilNs, memory_order_acquire);
+    BOOL inSuppressWindow = (suppressUntil != 0 && id_monotonic_ns() <= suppressUntil);
+    if (type == kCGEventMouseMoved && inSuppressWindow) {
+        double deltaMag = fabs(dx) + fabs(dy);
+        CGPoint evLoc = CGEventGetLocation(event);
+        BOOL nearWarpTarget = NO;
+        os_unfair_lock_lock(&gSidecarLock);
+        if (gSidecarHasLastWarpTarget) {
+            double warpDist = fabs(evLoc.x - gSidecarLastWarpTarget.x) + fabs(evLoc.y - gSidecarLastWarpTarget.y);
+            nearWarpTarget = (warpDist <= 24.0);
+        }
+        os_unfair_lock_unlock(&gSidecarLock);
+        if (active) {
+            if (deltaMag < 18.0 || deltaMag > 120.0 || nearWarpTarget) {
                 return event;
             }
+        } else if (nearWarpTarget || deltaMag > 120.0) {
+            // Do not let non-sidecar synthetic warp echoes (e.g. Web remote control) poison
+            // gSidecarLastPhysicalOrigin.
+            return event;
         }
     }
 
@@ -313,10 +357,7 @@ static CGEventRef id_sidecar_event_tap_cb(
                     double deltaMag = fabs(dx) + fabs(dy);
                     BOOL wrongDisp = !id_sidecar_points_on_same_display(evLoc, gSidecarRestoreOrigin);
                     if ((wrongDisp || dist > 120.0) && deltaMag < 80.0) {
-                        gSidecarRestoreOrigin = CGPointMake(
-                            gSidecarRestoreOrigin.x + dx,
-                            gSidecarRestoreOrigin.y + dy
-                        );
+                        gSidecarRestoreOrigin = id_sidecar_apply_clamped_delta(gSidecarRestoreOrigin, dx, dy);
                         CGPoint clamped = gSidecarRestoreOrigin;
                         id_sidecar_warp_to_point(clamped);
                         CGEventSetLocation(event, clamped);
@@ -361,10 +402,10 @@ static CGEventRef id_sidecar_event_tap_cb(
                 type == kCGEventLeftMouseDragged ||
                 type == kCGEventRightMouseDragged ||
                 type == kCGEventOtherMouseDragged) {
-                restored = CGPointMake(origin.x + dx, origin.y + dy);
+                restored = id_sidecar_apply_clamped_delta(origin, dx, dy);
             }
             gSidecarRestoreOrigin = restored;
-            gSidecarRestoreGuardUntilNs = nowNs + (80ULL * NSEC_PER_MSEC);
+            gSidecarRestoreGuardUntilNs = nowNs + (120ULL * NSEC_PER_MSEC);
             id_sidecar_warp_to_point(restored);
             CGEventSetLocation(event, restored);
         } else {
@@ -374,9 +415,9 @@ static CGEventRef id_sidecar_event_tap_cb(
             double dist = fabs(evLoc.x - origin.x) + fabs(evLoc.y - origin.y);
             BOOL wrongDisp = !id_sidecar_points_on_same_display(evLoc, origin);
             if (wrongDisp || dist > 120.0) {
-                CGPoint restored = CGPointMake(origin.x + dx, origin.y + dy);
+                CGPoint restored = id_sidecar_apply_clamped_delta(origin, dx, dy);
                 gSidecarRestoreOrigin = restored;
-                gSidecarRestoreGuardUntilNs = nowNs + (80ULL * NSEC_PER_MSEC);
+                gSidecarRestoreGuardUntilNs = nowNs + (120ULL * NSEC_PER_MSEC);
                 id_sidecar_warp_to_point(restored);
                 CGEventSetLocation(event, restored);
             } else {
@@ -654,14 +695,21 @@ static void id_sidecar_clear_for_non_sidecar_input(
         gSidecarHasLastHostOrigin = YES;
     } else if (targetDisplay != mainDisp) {
         // Web remote control operating on a secondary/virtual display: preserve the previous
-        // main-screen origin so a subsequent iPad touch restores to the main display instead of
-        // stranding the physical cursor on the virtual display.
+        // main-screen origin and keep a visible Sidecar return anchor when Sidecar mode is enabled,
+        // so moving the physical Mac mouse always snaps back to the primary display.
         if (wasActive && !CGRectContainsPoint(targetBounds, gSidecarSavedOrigin)) {
             gSidecarLastHostOrigin = gSidecarSavedOrigin;
             gSidecarHasLastHostOrigin = YES;
         } else if (hasCur && !CGRectContainsPoint(targetBounds, curLoc)) {
             gSidecarLastHostOrigin = curLoc;
             gSidecarHasLastHostOrigin = YES;
+        }
+        if (atomic_load_explicit(&gSidecarEnabled, memory_order_acquire) &&
+            atomic_load_explicit(&gSidecarTapReady, memory_order_acquire) &&
+            gSidecarHasLastHostOrigin &&
+            !CGRectContainsPoint(targetBounds, gSidecarLastHostOrigin)) {
+            gSidecarSavedOrigin = gSidecarLastHostOrigin;
+            atomic_store_explicit(&gSidecarActive, YES, memory_order_release);
         }
     }
     gSidecarButtonDown = NO;
@@ -804,9 +852,7 @@ int32_t id_macos_move_cursor_to_display(void *handle, int32_t sidecar_touch) {
             CFRelease(move);
         }
     }
-    if (useSidecar && !fallbackRestore) {
-        id_sidecar_arm_warp_suppress(45);
-    }
+    id_sidecar_arm_warp_suppress_at(80, pt);
     atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
     id_sidecar_reassert_hidden_after_post(useSidecar, fallbackRestore);
     // Give WindowServer a brief moment to register the pointer on this display before hotkey injection.
@@ -875,6 +921,7 @@ void id_macos_inject_mouse(
     // Hover pointer move (`kind == 6`, used by Web remote control).
     if (kind == 6) {
         id_sidecar_clear_for_non_sidecar_input(targetDisplay, bounds, pt, YES);
+        atomic_store_explicit(&gSidecarInTouchInjection, YES, memory_order_release);
         id_warp_cursor_to_display(targetDisplay, localPt, pt, usedFallback);
         CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
         if (move) {
@@ -882,6 +929,8 @@ void id_macos_inject_mouse(
             CGEventPost(kCGSessionEventTap, move);
             CFRelease(move);
         }
+        id_sidecar_arm_warp_suppress_at(80, pt);
+        atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
         return;
     }
 
@@ -930,9 +979,7 @@ void id_macos_inject_mouse(
             CGEventPost(kCGSessionEventTap, up);
             CFRelease(up);
         }
-        if (useSidecar && !fallbackRestore) {
-            id_sidecar_arm_warp_suppress(45);
-        }
+        id_sidecar_arm_warp_suppress_at(80, pt);
         atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
         id_sidecar_reassert_hidden_after_post(useSidecar, fallbackRestore);
         if (useSidecar && !fallbackRestore) {
@@ -997,9 +1044,7 @@ void id_macos_inject_mouse(
         CGEventPost(kCGSessionEventTap, ev);
         CFRelease(ev);
     }
-    if (useSidecar && !fallbackRestore) {
-        id_sidecar_arm_warp_suppress(45);
-    }
+    id_sidecar_arm_warp_suppress_at(80, pt);
     atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
     id_sidecar_reassert_hidden_after_post(useSidecar, fallbackRestore);
     if (useSidecar && !fallbackRestore && (kind == 2 || kind == 3)) {

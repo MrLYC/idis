@@ -991,8 +991,11 @@ fn gray_failure_probes_surface_in_self_check() {
         r1.root_cause_ids
     );
 
-    // 2) Frontend gray-failure probes (pip_black_frame, pip_close_failed, mse_stall) -> browser_player root cause
-    for kind in ["pip_black_frame", "pip_close_failed", "mse_stall"] {
+    // 2) Frontend gray-failure probes:
+    //    - pip_black_frame & pip_close_failed elevate immediately to browser_player Warn root cause
+    //    - single self-healed mse_stall stays Info (no false alarm on static desktop), while >=3
+    //      recent mse_stall events escalate to Warn root cause!
+    for kind in ["pip_black_frame", "pip_close_failed"] {
         let ce = vec![ClientDiagnosticEvent {
             ts_ms: (now - 1) * 1000,
             kind: kind.into(),
@@ -1007,6 +1010,99 @@ fn gray_failure_probes_surface_in_self_check() {
             r.root_cause_ids
         );
     }
+    let single_stall = vec![ClientDiagnosticEvent {
+        ts_ms: (now - 1) * 1000,
+        kind: "mse_stall".into(),
+        summary: "probe mse_stall".into(),
+        detail: "synthetic".into(),
+    }];
+    let r_single_stall =
+        analyze_at_with_client_events(now, DiagnosticSymptom::Auto, &rt, &[], &[], &single_stall);
+    assert_eq!(
+        r_single_stall.overall_status,
+        Severity::Info,
+        "single auto-recovered mse_stall must stay Info, not Warn"
+    );
+    assert!(
+        r_single_stall.root_cause_ids.is_empty(),
+        "single auto-recovered mse_stall must not trigger root_cause_ids"
+    );
+    let repeated_stalls: Vec<ClientDiagnosticEvent> = (0..3)
+        .map(|i| ClientDiagnosticEvent {
+            ts_ms: (now - 1 - i) * 1000,
+            kind: "mse_stall".into(),
+            summary: "probe mse_stall".into(),
+            detail: "synthetic".into(),
+        })
+        .collect();
+    let r_rep_stalls = analyze_at_with_client_events(
+        now,
+        DiagnosticSymptom::Auto,
+        &rt,
+        &[],
+        &[],
+        &repeated_stalls,
+    );
+    assert_eq!(r_rep_stalls.overall_status, Severity::Warn);
+    assert!(
+        r_rep_stalls.root_cause_ids.contains(&"browser_player".to_string()),
+        "3+ recent mse_stall events must surface browser_player root cause"
+    );
+
+    // 2b) Transient `/api/admin/state` Failed to fetch must stay Info (never false browser_player root cause),
+    //     while HTTP 500 on explicit API action still elevates to Warn.
+    let transient_fetch = vec![ClientDiagnosticEvent {
+        ts_ms: (now - 2) * 1000,
+        kind: "api_error".into(),
+        summary: "API 网络中断: /api/admin/state".into(),
+        detail: "Failed to fetch".into(),
+    }];
+    let r_tf = analyze_at_with_client_events(
+        now,
+        DiagnosticSymptom::Auto,
+        &rt,
+        &[],
+        &[],
+        &transient_fetch,
+    );
+    assert_eq!(
+        r_tf.overall_status,
+        Severity::Info,
+        "recovered transient /api/admin/state Failed to fetch must stay Info, not Warn"
+    );
+    assert!(
+        r_tf.root_cause_ids.is_empty(),
+        "recovered transient Failed to fetch must not trigger root_cause_ids"
+    );
+    let api_500 = vec![ClientDiagnosticEvent {
+        ts_ms: (now - 2) * 1000,
+        kind: "api_error".into(),
+        summary: "API 500: /api/admin/settings".into(),
+        detail: "internal error".into(),
+    }];
+    let r_500 =
+        analyze_at_with_client_events(now, DiagnosticSymptom::Auto, &rt, &[], &[], &api_500);
+    assert_eq!(r_500.overall_status, Severity::Warn);
+
+    // 2c) Historical input_dropped_no_permission must NOT warn once accessibility IS granted,
+    //     and transient P2P handshake state must stay Info.
+    let mut rt_recovered = rt.clone();
+    rt_recovered.accessibility_granted = true;
+    rt_recovered.input_dropped_no_permission = 5;
+    rt_recovered.p2p_enabled = true;
+    rt_recovered.p2p_total_viewers = 2;
+    rt_recovered.p2p_inactive_reason = Some("WebRTC 握手中".into());
+    let r_rec = analyze_at(now, DiagnosticSymptom::Auto, &rt_recovered, &[], &[]);
+    assert_eq!(
+        r_rec.overall_status,
+        Severity::Info,
+        "recovered accessibility + transient P2P handshake must stay Info, got: {:?}",
+        r_rec.root_cause_ids
+    );
+    assert!(
+        r_rec.root_cause_ids.is_empty(),
+        "recovered accessibility + transient P2P handshake must not trigger root_cause_ids"
+    );
 
     // 3) TLS/Tailscale cert init failure log -> web_stream root cause
     let tls_logs = vec![LogEntry {

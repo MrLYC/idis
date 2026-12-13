@@ -153,7 +153,84 @@ char *id_macos_get_shareable_window(uint32_t window_id) {
     }
 }
 
-int32_t id_macos_activate_window(uint32_t window_id) {
+static CGRect id_macos_display_usable_cg_bounds(uint32_t target_display_id, BOOL *outFound) {
+    if (outFound) *outFound = NO;
+    if (target_display_id == 0) return CGRectZero;
+    CGDirectDisplayID did = (CGDirectDisplayID)target_display_id;
+    CGFloat mainHeight = CGDisplayBounds(CGMainDisplayID()).size.height;
+    if ([NSThread isMainThread] && mainHeight > 0.0) {
+        for (NSScreen *scr in [NSScreen screens]) {
+            NSNumber *num = scr.deviceDescription[@"NSScreenNumber"];
+            if (num && num.unsignedIntValue == target_display_id) {
+                NSRect vis = scr.visibleFrame;
+                if (vis.size.width >= 64.0 && vis.size.height >= 64.0) {
+                    if (outFound) *outFound = YES;
+                    return CGRectMake(
+                        vis.origin.x,
+                        mainHeight - (vis.origin.y + vis.size.height),
+                        vis.size.width,
+                        vis.size.height
+                    );
+                }
+            }
+        }
+    }
+    CGRect raw = CGDisplayBounds(did);
+    if (raw.size.width >= 64.0 && raw.size.height >= 64.0) {
+        if (outFound) *outFound = YES;
+        if (raw.size.height > 100.0) {
+            // Reserve menu bar strip so the window titlebar is never placed under the top bar.
+            raw.origin.y += 28.0;
+            raw.size.height -= 28.0;
+        }
+        return raw;
+    }
+    return CGRectZero;
+}
+
+static BOOL id_ax_read_point(AXUIElementRef elem, CFStringRef attr, CGPoint *outPt) {
+    CFTypeRef ref = NULL;
+    if (AXUIElementCopyAttributeValue(elem, attr, &ref) != kAXErrorSuccess || !ref) return NO;
+    BOOL ok = (CFGetTypeID(ref) == AXValueGetTypeID() &&
+               AXValueGetValue((AXValueRef)ref, kAXValueTypeCGPoint, outPt));
+    CFRelease(ref);
+    return ok;
+}
+
+static BOOL id_ax_read_size(AXUIElementRef elem, CFStringRef attr, CGSize *outSz) {
+    CFTypeRef ref = NULL;
+    if (AXUIElementCopyAttributeValue(elem, attr, &ref) != kAXErrorSuccess || !ref) return NO;
+    BOOL ok = (CFGetTypeID(ref) == AXValueGetTypeID() &&
+               AXValueGetValue((AXValueRef)ref, kAXValueTypeCGSize, outSz));
+    CFRelease(ref);
+    return ok;
+}
+
+static BOOL id_ax_write_point(AXUIElementRef elem, CGPoint pt) {
+    Boolean settable = false;
+    if (AXUIElementIsAttributeSettable(elem, kAXPositionAttribute, &settable) != kAXErrorSuccess || !settable) {
+        return NO;
+    }
+    AXValueRef val = AXValueCreate(kAXValueTypeCGPoint, &pt);
+    if (!val) return NO;
+    AXError err = AXUIElementSetAttributeValue(elem, kAXPositionAttribute, val);
+    CFRelease(val);
+    return (err == kAXErrorSuccess);
+}
+
+static BOOL id_ax_write_size(AXUIElementRef elem, CGSize sz) {
+    Boolean settable = false;
+    if (AXUIElementIsAttributeSettable(elem, kAXSizeAttribute, &settable) != kAXErrorSuccess || !settable) {
+        return NO;
+    }
+    AXValueRef val = AXValueCreate(kAXValueTypeCGSize, &sz);
+    if (!val) return NO;
+    AXError err = AXUIElementSetAttributeValue(elem, kAXSizeAttribute, val);
+    CFRelease(val);
+    return (err == kAXErrorSuccess);
+}
+
+int32_t id_macos_activate_window(uint32_t window_id, uint32_t target_display_id) {
     @autoreleasepool {
         if (window_id == 0) return -1;
         NSDictionary *info = id_copy_window_info_by_id(window_id);
@@ -163,11 +240,28 @@ int32_t id_macos_activate_window(uint32_t window_id) {
         if (pid <= 0) return -1;
         NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
         if (!app) return -1;
-        [app unhide];
-        // NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps (1 | 2 = 3)
-        // brings the app out of Stage Manager / background Spaces cleanly across macOS 12–15+.
-        [app activateWithOptions:(NSApplicationActivationOptions)(1u | 2u)];
 
+        BOOL wantMove = (target_display_id != 0);
+        CGRect targetUsable = CGRectZero;
+        if (wantMove) {
+            if (!AXIsProcessTrusted()) {
+                return -2;
+            }
+            BOOL foundDisp = NO;
+            targetUsable = id_macos_display_usable_cg_bounds(target_display_id, &foundDisp);
+            if (!foundDisp || targetUsable.size.width < 64.0 || targetUsable.size.height < 64.0) {
+                return -3;
+            }
+        }
+
+        [app unhide];
+        if (!wantMove) {
+            // NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps (1 | 2 = 3)
+            // brings the app out of Stage Manager / background Spaces cleanly across macOS 12–15+.
+            [app activateWithOptions:(NSApplicationActivationOptions)(1u | 2u)];
+        }
+
+        int32_t moveResult = wantMove ? -4 : 0;
         if (AXIsProcessTrusted()) {
             NSString *targetTitle = info[(id)kCGWindowName];
             if (![targetTitle isKindOfClass:[NSString class]]) targetTitle = @"";
@@ -210,14 +304,8 @@ int32_t id_macos_activate_window(uint32_t window_id) {
                             }
                         }
                         if (hasBounds) {
-                            CFTypeRef szRef = NULL;
                             CGSize axSize = CGSizeZero;
-                            if (AXUIElementCopyAttributeValue(wElem, kAXSizeAttribute, &szRef) == kAXErrorSuccess && szRef) {
-                                if (CFGetTypeID(szRef) == AXValueGetTypeID()) {
-                                    AXValueGetValue((AXValueRef)szRef, kAXValueTypeCGSize, &axSize);
-                                }
-                                CFRelease(szRef);
-                            }
+                            (void)id_ax_read_size(wElem, kAXSizeAttribute, &axSize);
                             double diff = fabs(axSize.width - targetBounds.size.width) + fabs(axSize.height - targetBounds.size.height);
                             if (diff < bestScore) {
                                 bestScore = diff;
@@ -232,6 +320,81 @@ int32_t id_macos_activate_window(uint32_t window_id) {
                     }
                     if (bestWin) {
                         AXUIElementSetAttributeValue(bestWin, kAXMinimizedAttribute, kCFBooleanFalse);
+                        if (wantMove) {
+                            // Temporarily disable Electron/Chromium AXEnhancedUserInterface during move.
+                            BOOL restoredEnhancedUi = NO;
+                            CFTypeRef enhRef = NULL;
+                            if (AXUIElementCopyAttributeValue(appElem, CFSTR("AXEnhancedUserInterface"), &enhRef) == kAXErrorSuccess && enhRef) {
+                                if (CFGetTypeID(enhRef) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)enhRef)) {
+                                    AXUIElementSetAttributeValue(appElem, CFSTR("AXEnhancedUserInterface"), kCFBooleanFalse);
+                                    restoredEnhancedUi = YES;
+                                }
+                                CFRelease(enhRef);
+                            }
+
+                            // Exit native macOS fullscreen Space before moving across displays.
+                            CFTypeRef fsRef = NULL;
+                            if (AXUIElementCopyAttributeValue(bestWin, CFSTR("AXFullScreen"), &fsRef) == kAXErrorSuccess && fsRef) {
+                                if (CFGetTypeID(fsRef) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)fsRef)) {
+                                    AXUIElementSetAttributeValue(bestWin, CFSTR("AXFullScreen"), kCFBooleanFalse);
+                                }
+                                CFRelease(fsRef);
+                            }
+
+                            CGPoint curPos = hasBounds ? targetBounds.origin : CGPointZero;
+                            CGSize curSize = hasBounds ? targetBounds.size : CGSizeMake(800.0, 600.0);
+                            (void)id_ax_read_point(bestWin, kAXPositionAttribute, &curPos);
+                            (void)id_ax_read_size(bestWin, kAXSizeAttribute, &curSize);
+
+                            CGFloat newW = fmin(fmax(curSize.width, 120.0), targetUsable.size.width);
+                            CGFloat newH = fmin(fmax(curSize.height, 80.0), targetUsable.size.height);
+                            BOOL needShrink = (curSize.width > targetUsable.size.width + 1.0 ||
+                                               curSize.height > targetUsable.size.height + 1.0);
+                            if (needShrink) {
+                                (void)id_ax_write_size(bestWin, CGSizeMake(newW, newH));
+                            }
+
+                            CGPoint center = CGPointMake(curPos.x + curSize.width * 0.5, curPos.y + curSize.height * 0.5);
+                            CGPoint newPos;
+                            if (CGRectContainsPoint(targetUsable, center)) {
+                                CGFloat maxX = targetUsable.origin.x + fmax(0.0, targetUsable.size.width - newW);
+                                CGFloat maxY = targetUsable.origin.y + fmax(0.0, targetUsable.size.height - newH);
+                                newPos = CGPointMake(
+                                    fmax(targetUsable.origin.x, fmin(maxX, curPos.x)),
+                                    fmax(targetUsable.origin.y, fmin(maxY, curPos.y))
+                                );
+                            } else {
+                                newPos = CGPointMake(
+                                    targetUsable.origin.x + floor(fmax(0.0, (targetUsable.size.width - newW) * 0.5)),
+                                    targetUsable.origin.y + floor(fmax(0.0, (targetUsable.size.height - newH) * 0.5))
+                                );
+                            }
+
+                            if (id_ax_write_point(bestWin, newPos)) {
+                                moveResult = 0;
+                                if (needShrink) {
+                                    (void)id_ax_write_size(bestWin, CGSizeMake(newW, newH));
+                                }
+                                // Re-read actual size after cross-DPI move and re-clamp origin inside targetUsable.
+                                CGSize afterSz = CGSizeMake(newW, newH);
+                                if (id_ax_read_size(bestWin, kAXSizeAttribute, &afterSz)) {
+                                    CGFloat effW = fmin(afterSz.width, targetUsable.size.width);
+                                    CGFloat effH = fmin(afterSz.height, targetUsable.size.height);
+                                    CGFloat maxX = targetUsable.origin.x + fmax(0.0, targetUsable.size.width - effW);
+                                    CGFloat maxY = targetUsable.origin.y + fmax(0.0, targetUsable.size.height - effH);
+                                    CGPoint clampedPos = CGPointMake(
+                                        fmax(targetUsable.origin.x, fmin(maxX, newPos.x)),
+                                        fmax(targetUsable.origin.y, fmin(maxY, newPos.y))
+                                    );
+                                    if (fabs(clampedPos.x - newPos.x) > 1.0 || fabs(clampedPos.y - newPos.y) > 1.0) {
+                                        (void)id_ax_write_point(bestWin, clampedPos);
+                                    }
+                                }
+                            }
+                            if (restoredEnhancedUi) {
+                                AXUIElementSetAttributeValue(appElem, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
+                            }
+                        }
                         AXUIElementSetAttributeValue(bestWin, kAXMainAttribute, kCFBooleanTrue);
                         AXUIElementSetAttributeValue(appElem, kAXFocusedWindowAttribute, bestWin);
                         AXUIElementPerformAction(bestWin, kAXRaiseAction);
@@ -240,6 +403,12 @@ int32_t id_macos_activate_window(uint32_t window_id) {
                 if (winsRef) CFRelease(winsRef);
                 CFRelease(appElem);
             }
+        }
+        if (wantMove) {
+            if (moveResult == 0) {
+                [app activateWithOptions:(NSApplicationActivationOptions)2u];
+            }
+            return moveResult;
         }
         return 0;
     }

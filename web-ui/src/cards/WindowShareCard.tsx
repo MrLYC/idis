@@ -21,6 +21,7 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
   selectedIdRef.current = selectedId;
   const [closedNotice, setClosedNotice] = useState(false);
   const [includePreview, setIncludePreview] = useState(true);
+  const [activateTargetScreen, setActivateTargetScreen] = useState('');
   const [msg, setMsg] = useState<{ text: string; kind: '' | 'ok' | 'err' | 'warn' }>({ text: '', kind: '' });
 
   useEffect(() => {
@@ -80,17 +81,36 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
     });
   };
 
+  const screenChoices = (state.screens || []).filter((sc) => sc.kind !== 'window');
+  const activeScreenChoices = [
+    ...screenChoices,
+    ...(state.virtual_displays || [])
+      .filter((vd) => vd.active && !screenChoices.some((sc) => sc.id === `vd:${vd.id}`))
+      .map((vd) => ({ id: `vd:${vd.id}`, name: `虚拟屏 · ${vd.name}` })),
+  ];
+  const effectiveActivateTarget =
+    activateTargetScreen && activeScreenChoices.some((sc) => sc.id === activateTargetScreen)
+      ? activateTargetScreen
+      : '';
+
   const activateSelected = async () => {
     if (!selWin) {
       showToast('请先选择一个窗口', 'warn');
       return;
     }
+    const targetObj = effectiveActivateTarget
+      ? activeScreenChoices.find((sc) => sc.id === effectiveActivateTarget)
+      : null;
+    const payload: { window_id: number; target_screen?: string } = { window_id: selWin.id };
+    if (effectiveActivateTarget) {
+      payload.target_screen = effectiveActivateTarget;
+    }
     const r = await apiPost<{ ok?: boolean; windows?: ShareableWindowInfo[]; error?: string }>(
       '/api/admin/windows/activate',
-      { window_id: selWin.id },
+      payload,
     );
     if (!r.ok) {
-      const err = r.data?.error || '唤起窗口到前台失败';
+      const err = r.data?.error || '唤起窗口失败';
       setMsg({ text: err, kind: 'err' });
       showToast(err, 'err');
       return;
@@ -98,9 +118,10 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
     if (Array.isArray(r.data?.windows)) {
       setWindows(r.data.windows);
     }
-    const txt = `已将「${formatWindowOptionLabel(selWin)}」唤起到前台。`;
+    const destLabel = targetObj ? targetObj.name : '当前屏幕';
+    const txt = `已将「${formatWindowOptionLabel(selWin)}」唤起到 ${destLabel}。`;
     setMsg({ text: txt, kind: 'ok' });
-    showToast('窗口已唤起到前台', 'ok');
+    showToast(`窗口已唤起到 ${destLabel}`, 'ok');
     await onRefresh();
   };
 
@@ -197,8 +218,7 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
       id="windowShareCard"
       title={
         <>
-          <span>单窗口共享</span>
-          <span class="badge info">仅 macOS · 仅观看</span>
+          <span>应用窗口</span>
           <span id="shareWindowCountBadge" class="badge info">{windows.length} 个窗口</span>
         </>
       }
@@ -281,16 +301,34 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
             />
             同步本地预览窗
           </label>
-          <button
-            type="button"
-            id="btnActivateWindow"
-            class={selWin && selWin.on_screen === false ? 'warn' : undefined}
-            disabled={!selWin}
-            title="将所选窗口从台前调度/最小化状态唤起到主机前台，避免画面黑屏或静止"
-            onClick={() => void activateSelected()}
-          >
-            唤起到前台
-          </button>
+          <span class="row" style={{ gap: '4px' }}>
+            <select
+              id="windowActivateScreenSelect"
+              aria-label="选择唤起窗口的目标屏幕"
+              title="选择将窗口唤起到的目标屏幕（默认保持在当前屏幕，也可移至主屏或虚拟屏）"
+              disabled={!selWin}
+              value={effectiveActivateTarget}
+              style={{ padding: '4px 8px', fontSize: '12px', maxWidth: '170px' }}
+              onChange={(e) => setActivateTargetScreen((e.currentTarget as HTMLSelectElement).value)}
+            >
+              <option value="">当前屏幕</option>
+              {activeScreenChoices.map((sc) => (
+                <option key={sc.id} value={sc.id}>
+                  {sc.name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              id="btnActivateWindow"
+              class={selWin && selWin.on_screen === false ? 'warn' : undefined}
+              disabled={!selWin}
+              title="将所选窗口唤起到指定屏幕并置顶，避免画面黑屏或静止"
+              onClick={() => void activateSelected()}
+            >
+              唤起到屏幕
+            </button>
+          </span>
           <PipToggleButton
             id="btnPipWindow"
             screenId={selWin ? `window:${selWin.id}` : '__none__'}

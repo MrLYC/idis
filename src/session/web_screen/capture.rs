@@ -229,11 +229,13 @@ impl SessionRegistry {
             "Starting on-demand Web capture for screen '{screen_id}' (mode={capture_mode:?}, display_id={display_id}, window_id={window_id}, {w}x{h} @ {fps}fps, {}Mbps)",
             vs.web_bitrate_mbps
         );
+        let is_standalone_vd = screen_id.starts_with("vd:");
         let initial_show_cursor = is_window_target_screen(Some(screen_id))
+            || is_standalone_vd
             || !self.is_web_client_cursor()
             || self.web_subscribers.lock().unwrap().iter().any(|s| {
                 s.target_screen.as_deref() == Some(screen_id)
-                    && (s.is_admin_pip || s.is_video_pip.load(Ordering::Acquire))
+                    && (s.is_admin_pip || s.is_preview_only || s.is_video_pip.load(Ordering::Acquire))
             });
         let (mut cap_handle, frame_rx) = match self.backend.start_capture(&CaptureParams {
             mode: capture_mode,
@@ -603,7 +605,7 @@ impl SessionRegistry {
         let initial_show_cursor = !self.is_web_client_cursor()
             || self.web_subscribers.lock().unwrap().iter().any(|s| {
                 s.target_screen.is_none()
-                    && (s.is_admin_pip || s.is_video_pip.load(Ordering::Acquire))
+                    && (s.is_admin_pip || s.is_preview_only || s.is_video_pip.load(Ordering::Acquire))
             });
         let (mut cap_handle, frame_rx) = match self.backend.start_capture(&CaptureParams {
             mode: capture_mode,
@@ -1319,13 +1321,10 @@ impl SessionRegistry {
             self.sync_capture_pause_states();
             return Err(e);
         }
-        // Re-sync `show_cursor` when `web_client_cursor` is active (e.g. if an Admin PiP attached
-        // to a capture with `web_client_cursor`, or if `web_client_cursor` toggled during blocking
-        // `start_capture()`). Exclude `sub_id` from waker notification so its initial `recv_timeout`
-        // never returns a spurious early `Timeout`.
-        if self.is_web_client_cursor() {
-            self.sync_web_captures_show_cursor_inner(is_admin_pip, Some(sub_id));
-        }
+        // Always re-sync `show_cursor` on viewer join so per-viewer `prefer_client_cursor`
+        // overrides and Admin preview / PiP attachments never leave `showsCursor` stuck at false.
+        // Exclude `sub_id` from waker notification so its initial `recv_timeout` never returns early.
+        self.sync_web_captures_show_cursor_inner(is_admin_pip, Some(sub_id));
         // Auto-grant remote control when a pinned trusted Web device (`auto_web_control = true`)
         // connects and no other controller holds the lease (or it replaced its own stale session).
         if !is_preview_only

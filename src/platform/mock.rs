@@ -467,7 +467,11 @@ impl DisplayBackend for MockBackend {
         self.shareable_windows.lock().unwrap().clone()
     }
 
-    fn activate_shareable_window(&self, window_id: u32) -> Result<()> {
+    fn activate_shareable_window_on_display(
+        &self,
+        window_id: u32,
+        _target_display_id: Option<u32>,
+    ) -> Result<()> {
         let mut wins = self.shareable_windows.lock().unwrap();
         let Some(w) = wins.iter_mut().find(|w| w.id == window_id) else {
             return Err(anyhow!("目标窗口 #{window_id} 不存在或已关闭"));

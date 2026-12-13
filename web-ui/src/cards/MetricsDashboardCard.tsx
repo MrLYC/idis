@@ -113,28 +113,52 @@ function HistogramMiniBar({ stats, unit }: { stats: HistogramStats; unit: string
   if (stats.count <= 0) {
     return <span style={{ color: 'var(--muted)', fontSize: '11px' }}>暂无样本</span>;
   }
-  const bars = [
-    ...stats.buckets.map((b) => ({
+  const bars: {
+    label: string;
+    count: number;
+    ratio: number;
+    fromPct: number;
+    toPct: number;
+  }[] = [];
+  let prevCum = 0;
+  for (const b of stats.buckets) {
+    const fromPct = (prevCum / stats.count) * 100;
+    const toPct = (b.cumulative / stats.count) * 100;
+    bars.push({
       label: `≤${b.le}${unit}`,
       count: b.count,
       ratio: b.ratio,
-    })),
-    ...(stats.overflowCount > 0
-      ? [{ label: `>${stats.buckets[stats.buckets.length - 1]?.le ?? ''}${unit}`, count: stats.overflowCount, ratio: stats.overflowCount / stats.count }]
-      : []),
-  ];
+      fromPct,
+      toPct,
+    });
+    prevCum = b.cumulative;
+  }
+  if (stats.overflowCount > 0) {
+    const lastLe = stats.buckets[stats.buckets.length - 1]?.le ?? '';
+    bars.push({
+      label: `>${lastLe}${unit}`,
+      count: stats.overflowCount,
+      ratio: stats.overflowCount / stats.count,
+      fromPct: (prevCum / stats.count) * 100,
+      toPct: 100,
+    });
+  }
   const maxRatio = Math.max(0.01, ...bars.map((b) => b.ratio));
   return (
-    <div class="hist-mini-bars" title={bars.filter((b) => b.count > 0).map((b) => `${b.label}: ${b.count}`).join(' | ')}>
+    <div class="hist-mini-bars">
       {bars.map((b, i) => {
         const pct = Math.max(b.count > 0 ? 12 : 3, Math.round((b.ratio / maxRatio) * 100));
         const isTail = i >= Math.max(1, bars.length - 2) && b.count > 0;
+        const pRange =
+          b.count > 0
+            ? `分位 P${b.fromPct.toFixed(1)}–P${b.toPct.toFixed(1)}（累计 P${b.toPct.toFixed(1)}）`
+            : `累计分位 P${b.toPct.toFixed(1)}`;
         return (
           <span
             key={b.label}
             class={`hist-bar-col${isTail ? ' tail' : ''}${b.count === 0 ? ' empty' : ''}`}
             style={{ height: `${pct}%` }}
-            title={`${b.label}: ${b.count} (${(b.ratio * 100).toFixed(1)}%)`}
+            title={`${b.label}：${b.count} 次（占比 ${(b.ratio * 100).toFixed(1)}%）· ${pRange}`}
           />
         );
       })}
@@ -200,22 +224,33 @@ export function MetricsDashboardCard({ state, active, onRefresh }: MetricsDashbo
 
   useEffect(() => {
     if (!active) return;
-    void scrapeMetrics();
-    const interval = Number(pollMs);
-    if (!Number.isFinite(interval) || interval <= 0) return;
-
     let cancelled = false;
     let timer: number | null = null;
-    const schedule = () => {
+    const interval = Number(pollMs);
+
+    const scheduleNext = (delayMs: number) => {
       if (cancelled) return;
       timer = window.setTimeout(async () => {
         if (!cancelled && !document.hidden) {
           await scrapeMetrics();
         }
-        schedule();
-      }, interval);
+        if (!cancelled && Number.isFinite(interval) && interval > 0) {
+          scheduleNext(interval);
+        }
+      }, delayMs);
     };
-    schedule();
+
+    const hadPrev = prevSnapRef.current !== null;
+    void scrapeMetrics().then(() => {
+      if (cancelled) return;
+      // Compute initial FPS delta rates quickly (~1.2s) instead of leaving "采样中…" for 30s/60s.
+      if (!hadPrev) {
+        scheduleNext(1200);
+      } else if (Number.isFinite(interval) && interval > 0) {
+        scheduleNext(interval);
+      }
+    });
+
     const onVis = () => {
       if (!document.hidden && !cancelled) void scrapeMetrics();
     };
@@ -557,7 +592,7 @@ export function MetricsDashboardCard({ state, active, onRefresh }: MetricsDashbo
           {/* Latency & Frame-Interval Histograms Table */}
           <div class="sub-panel" style={{ marginTop: '12px' }}>
             <div class="metrics-section-head">
-              <strong>延迟与帧抖动分位分布（实时直方图解析）</strong>
+              <strong>延迟与帧抖动分位分布</strong>
               <span style={{ color: 'var(--muted)', fontSize: '12px' }}>
                 在途帧峰值 {kpis.maxInFlight} · 仅展示当前进程累计分布
               </span>

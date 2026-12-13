@@ -11,11 +11,26 @@ pub(super) fn handle_admin_metrics(stream: &mut WebStream, state: &WebState) -> 
     let input_stats = state.registry.input_stats();
     let p2p_fallback_viewers = web_viewers
         .iter()
-        .filter(|v| !v.is_admin_pip && state.p2p.viewer_snapshot(v.id).p2p_fallback_count > 0)
+        .filter(|v| {
+            if v.is_admin_pip {
+                return false;
+            }
+            let ps = state.p2p.viewer_snapshot(v.id);
+            ps.p2p_fallback_count > 0 && !ps.p2p_active
+        })
         .count();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let recent_cutoff_ms = now_ms.saturating_sub(300_000);
     let browser_fault_events = crate::debug_trace::recent_events()
         .iter()
         .filter(|ev| {
+            let ts_ms = ev.get("ts_unix_ms").and_then(serde_json::Value::as_u64).unwrap_or(0);
+            if ts_ms > 0 && ts_ms < recent_cutoff_ms {
+                return false;
+            }
             let cat = ev.get("cat").and_then(serde_json::Value::as_str).unwrap_or("");
             let name = ev.get("event").and_then(serde_json::Value::as_str).unwrap_or("");
             cat == "browser_fault" || crate::diagnostics::is_critical_browser_fault(name)
@@ -172,11 +187,19 @@ pub(super) fn build_diagnostic_report(
         active_ipad_sessions: sessions.iter().filter(|s| s.authorized).count(),
         max_abr_tier: sessions
             .iter()
+            .filter(|s| s.authorized)
             .filter_map(|s| s.abr.as_ref().map(|a| a.tier as u32))
             .max()
             .unwrap_or(0),
-        total_dropped_frames: sessions.iter().map(|s| s.dropped_frames).sum(),
-        any_session_paused: sessions.iter().any(|s| s.stream_paused),
+        total_dropped_frames: sessions
+            .iter()
+            .filter(|s| s.authorized)
+            .map(|s| s.dropped_frames)
+            .sum(),
+        any_session_paused: sessions
+            .iter()
+            .filter(|s| s.authorized)
+            .any(|s| s.stream_paused),
         input_dropped_no_permission: input_stats.dropped_no_permission,
         input_dropped_view_only: input_stats.dropped_view_only,
         input_decode_errors: input_stats.decode_errors,

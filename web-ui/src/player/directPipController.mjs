@@ -347,7 +347,25 @@ export function createDirectPipController(deps = {}) {
       typeof v.webkitSetPresentationMode === 'function'
     ) {
       try {
-        v.webkitSetPresentationMode('inline');
+        await Promise.race([
+          new Promise((resolve) => {
+            const onMode = () => {
+              if (v.webkitPresentationMode !== 'picture-in-picture') {
+                v.removeEventListener?.('webkitpresentationmodechanged', onMode);
+                resolve();
+              }
+            };
+            v.addEventListener?.('webkitpresentationmodechanged', onMode);
+            v.webkitSetPresentationMode('inline');
+            if (v.webkitPresentationMode !== 'picture-in-picture') {
+              v.removeEventListener?.('webkitpresentationmodechanged', onMode);
+              resolve();
+            }
+          }),
+          new Promise((resolve) => {
+            setTimer(resolve, 1500);
+          }),
+        ]);
       } catch (e) {
         exitErr = exitErr || String(e?.message || e || 'webkit_exit_error');
       }
@@ -495,15 +513,24 @@ export function createDirectPipController(deps = {}) {
     const start = v.buffered.start(0);
     const lastRangeStart = v.buffered.start(lastIdx);
     const end = v.buffered.end(lastIdx);
-    const hasGapStall = !forceSeek && v.buffered.length > 1 && v.currentTime < lastRangeStart;
-    const hasSevereDrift = !forceSeek && v.currentTime > end + 0.5;
-    if (hasGapStall || hasSevereDrift) {
+    // Static desktops naturally let <video>.currentTime drift past buffered.end while no frames
+    // arrive (event-driven capture); silently chase it without spamming `mse_stall`. Only report
+    // `mse_stall` on genuine multi-range buffer gaps while foreground playback is active.
+    const hasGapStall =
+      !forceSeek &&
+      !userPaused &&
+      !switchingScreen &&
+      !v.paused &&
+      !v.seeking &&
+      v.buffered.length > 1 &&
+      v.currentTime < lastRangeStart;
+    if (hasGapStall) {
       const now = nowFn();
-      if (now - lastStallFaultAt >= 5000) {
+      if (lastStallFaultAt === 0 || now - lastStallFaultAt >= 30000) {
         lastStallFaultAt = now;
         emitFault(
           'mse_stall',
-          hasGapStall ? '画中画缓冲出现多段空洞，已自动跳帧恢复' : '画中画播放时钟超出缓冲末尾，已自动追平',
+          '画中画缓冲出现多段空洞，已自动跳帧恢复',
           `ranges=${v.buffered.length} ct=${Number(v.currentTime).toFixed(2)} rangeStart=${Number(lastRangeStart).toFixed(2)} end=${Number(end).toFixed(2)}`,
         );
       }

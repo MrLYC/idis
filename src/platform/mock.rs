@@ -89,6 +89,7 @@ pub struct MockBackend {
     pub power_status_state: Arc<Mutex<HostPowerStatus>>,
     pub supports_native_annotation_overlay: Arc<AtomicBool>,
     pub recorded_annotation_updates: Arc<Mutex<Vec<(u32, String)>>>,
+    pub recorded_host_hud_updates: Arc<Mutex<Vec<(u32, String)>>>,
     pub host_annotation_cb: HostAnnotationCallbackSlot,
     pub recorded_global_hotkeys: GlobalHotkeysLog,
     pub global_hotkey_cb: GlobalHotkeyCallbackSlot,
@@ -156,6 +157,7 @@ impl Default for MockBackend {
             })),
             supports_native_annotation_overlay: Arc::new(AtomicBool::new(true)),
             recorded_annotation_updates: Arc::new(Mutex::new(Vec::new())),
+            recorded_host_hud_updates: Arc::new(Mutex::new(Vec::new())),
             host_annotation_cb: Arc::new(Mutex::new(None)),
             recorded_global_hotkeys: Arc::new(Mutex::new(Vec::new())),
             global_hotkey_cb: Arc::new(Mutex::new(None)),
@@ -795,6 +797,20 @@ impl DisplayBackend for MockBackend {
 
     fn clear_all_screen_annotations(&self) {
         self.recorded_annotation_updates
+            .lock()
+            .unwrap()
+            .push((0, r#"{"clear_all":true}"#.to_string()));
+    }
+
+    fn update_host_hud(&self, display_id: u32, payload_json: &str) {
+        self.recorded_host_hud_updates
+            .lock()
+            .unwrap()
+            .push((display_id, payload_json.to_string()));
+    }
+
+    fn clear_all_host_huds(&self) {
+        self.recorded_host_hud_updates
             .lock()
             .unwrap()
             .push((0, r#"{"clear_all":true}"#.to_string()));

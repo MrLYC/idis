@@ -267,6 +267,18 @@ pub(super) fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Re
             "last_hotkey".to_string(),
             serde_json::json!(state.registry.last_hotkey_snapshot()),
         );
+        obj.insert(
+            "host_hud".to_string(),
+            serde_json::json!(state.registry.host_hud_config()),
+        );
+        obj.insert(
+            "privacy_blur_enabled".to_string(),
+            serde_json::json!(state.registry.is_privacy_blur_enabled()),
+        );
+        obj.insert(
+            "privacy_blurred_windows".to_string(),
+            serde_json::json!(state.registry.privacy_blurred_windows()),
+        );
     }
     let mut cli_config_json = serde_json::json!({
         "mode": format!("{:?}", state.registry.effective_ipad_capture_mode()).to_lowercase(),
@@ -407,6 +419,11 @@ pub(super) fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Re
         .into_iter()
         .map(|(_, _, v)| v)
         .collect();
+    let privacy_blurred_windows = state.registry.privacy_blurred_windows();
+    let windows_json = super::enrich_shareable_windows_with_privacy_blur(
+        &shareable_windows,
+        &privacy_blurred_windows,
+    );
     send_json(
         stream,
         "200 OK",
@@ -431,7 +448,7 @@ pub(super) fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Re
             "builtin_presets": crate::user_config::ConfigPreset::builtin_presets(),
             "virtual_displays": state.registry.list_standalone_virtual_displays(),
             "screens": state.registry.list_target_screens(),
-            "windows": shareable_windows,
+            "windows": windows_json,
             "auto_screenshot": state.registry.auto_screenshot_status(),
             "logs": state.logs.snapshot(),
         }),
@@ -551,7 +568,25 @@ fn validate_settings_request(
             message: "配置文件存在语法错误，当前处于只读保护模式；请先在「配置文件」修复并保存有效 YAML 后再重置视频设置".to_string(),
         });
     }
+    validate_mirror_screens_not_privacy_blocked(state, payload)?;
     validate_fallible_paths_and_gestures(payload)
+}
+
+fn validate_mirror_screens_not_privacy_blocked(
+    state: &WebState,
+    payload: &UpdateSettingsReq,
+) -> std::result::Result<(), SettingsError> {
+    if let Some(ref raw) = payload.ipad_mirror_screen {
+        if let Err(e) = state.registry.ensure_screen_target_not_privacy_blocked(raw) {
+            return Err(SettingsError::bad_request(format!("{e:#}")));
+        }
+    }
+    if let Some(ref raw) = payload.web_mirror_screen {
+        if let Err(e) = state.registry.ensure_screen_target_not_privacy_blocked(raw) {
+            return Err(SettingsError::bad_request(format!("{e:#}")));
+        }
+    }
+    Ok(())
 }
 
 fn apply_annotation_and_interaction_hotkey_settings(
@@ -573,6 +608,9 @@ fn apply_annotation_and_interaction_hotkey_settings(
         if let Err(e) = state.registry.set_exit_annotation_hotkey(raw_hk) {
             return Err(SettingsError::bad_request(format!("{e:#}")));
         }
+    }
+    if let Some(hud) = payload.host_hud {
+        state.registry.set_host_hud_config(hud);
     }
     Ok(())
 }
@@ -604,7 +642,9 @@ fn apply_core_and_input_settings(
         state.registry.set_ipad_screen_mode(imode);
     }
     if let Some(ref imirror) = payload.ipad_mirror_screen {
-        let _ = state.registry.set_ipad_mirror_screen(imirror);
+        if let Err(e) = state.registry.set_ipad_mirror_screen(imirror) {
+            return Err(SettingsError::bad_request(format!("{e:#}")));
+        }
     }
     if let Some(cc) = payload.client_cursor {
         state.registry.set_client_cursor(cc);
@@ -759,7 +799,9 @@ fn apply_web_screen_and_screenshot_settings(
     payload: &UpdateSettingsReq,
 ) -> std::result::Result<(), SettingsError> {
     if let Some(ref wmirror) = payload.web_mirror_screen {
-        let _ = state.registry.set_web_mirror_screen(wmirror);
+        if let Err(e) = state.registry.set_web_mirror_screen(wmirror) {
+            return Err(SettingsError::bad_request(format!("{e:#}")));
+        }
     }
     if let Some(mode) = payload.web_screen_mode {
         if let Err(e) = state.registry.set_web_screen_mode(mode) {
@@ -978,6 +1020,18 @@ fn build_settings_response(
         obj.insert(
             "global_hotkeys".to_string(),
             serde_json::json!(state.registry.global_hotkeys()),
+        );
+        obj.insert(
+            "host_hud".to_string(),
+            serde_json::json!(state.registry.host_hud_config()),
+        );
+        obj.insert(
+            "privacy_blur_enabled".to_string(),
+            serde_json::json!(state.registry.is_privacy_blur_enabled()),
+        );
+        obj.insert(
+            "privacy_blurred_windows".to_string(),
+            serde_json::json!(state.registry.privacy_blurred_windows()),
         );
     }
     (extra_headers, resp)

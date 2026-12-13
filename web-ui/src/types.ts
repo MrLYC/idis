@@ -31,6 +31,8 @@ export type GestureActionKind =
   | 'close_web_sharing'
   | 'toggle_annotation'
   | 'clear_annotations'
+  | 'toggle_privacy_blur'
+  | 'identify_displays'
   | 'hotkey'
   | 'right_click'
   | 'scroll';
@@ -189,6 +191,12 @@ export interface PowerPolicyConfig {
   auto_low_power?: boolean;
 }
 
+export interface HostHudConfig {
+  show_osd: boolean;
+  show_share_badge: boolean;
+  show_click_ripples: boolean;
+}
+
 export interface LowPowerConfig {
   pause_web_sharing: boolean;
   disable_p2p: boolean;
@@ -283,6 +291,9 @@ export interface AdminSettings {
   host_lock_paused_web?: boolean;
   p2p_relay_enabled?: boolean;
   low_power: boolean;
+  host_hud?: HostHudConfig;
+  privacy_blur_enabled?: boolean;
+  privacy_blurred_windows?: number[];
   power_policy?: PowerPolicyConfig;
   low_power_policy?: LowPowerConfig;
   polling?: PollingConfig;
@@ -343,6 +354,7 @@ export interface ShareableWindowInfo {
   width: number;
   height: number;
   on_screen: boolean;
+  privacy_blurred?: boolean;
 }
 
 export interface SessionInfo {
@@ -584,6 +596,8 @@ export type GlobalHotkeyActionKind =
   | 'close_web_sharing'
   | 'toggle_annotation'
   | 'clear_annotations'
+  | 'toggle_privacy_blur'
+  | 'identify_displays'
   | 'hotkey'
   | 'right_click'
   | 'scroll';

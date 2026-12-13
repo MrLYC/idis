@@ -797,11 +797,17 @@ pub trait DisplayBackend: Send + Sync {
         false
     }
 
-    /// Push updated annotation overlay JSON (`{draw_mode, draw_color, draw_laser, strokes}`) to `display_id`.
+    /// Push updated collaboration overlay JSON (`{draw_mode, strokes, ripples, privacy_blur_enabled, privacy_window_ids, ...}`) to `display_id`.
     fn update_screen_annotations(&self, _display_id: u32, _payload_json: &str) {}
 
-    /// Clear & hide all native screen annotation overlays.
+    /// Clear & hide all native collaboration overlays.
     fn clear_all_screen_annotations(&self) {}
+
+    /// Push updated Host-only HUD JSON (`NSWindowSharingNone`: draw_pill, share_badge, osd, identify) to `display_id`.
+    fn update_host_hud(&self, _display_id: u32, _payload_json: &str) {}
+
+    /// Clear & hide all native Host-only HUD overlays.
+    fn clear_all_host_huds(&self) {}
 
     /// Register callback for Host local mouse/trackpad drawing events on the native overlay:
     /// `(display_id, kind: 0=down 1=drag 2=up 3=esc_exit, norm_x, norm_y)`.

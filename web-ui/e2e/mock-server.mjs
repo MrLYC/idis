@@ -113,6 +113,9 @@ export function createInitialMockState() {
       web_control_toggle_hotkey: 'ctrl+esc',
       exit_annotation_hotkey: 'esc',
       low_power: false,
+      host_hud: { show_osd: true, show_share_badge: true, show_click_ripples: true },
+      privacy_blur_enabled: true,
+      privacy_blurred_windows: [],
       ipad_screen_mode: 'extend',
       ipad_mirror_screen: 'main',
       max_extended_screens: 2,
@@ -1074,6 +1077,28 @@ export async function startMockAdminServer() {
     if (p === '/api/admin/virtual-displays/remove') {
       state.virtual_displays = state.virtual_displays.filter((v) => v.id !== body.id);
       return sendJson(res, 200, { ok: true });
+    }
+    if (p === '/api/admin/displays/identify') {
+      return sendJson(res, 200, { ok: true, count: 1 + state.virtual_displays.length, displays: [] });
+    }
+    if (p === '/api/admin/windows/privacy-blur') {
+      const set = new Set(state.settings.privacy_blurred_windows || []);
+      if (body.clear_all) set.clear();
+      if (typeof body.enabled === 'boolean') state.settings.privacy_blur_enabled = body.enabled;
+      if (typeof body.window_id === 'number') {
+        if (body.blurred === false) set.delete(body.window_id);
+        else set.add(body.window_id);
+      }
+      state.settings.privacy_blurred_windows = Array.from(set).sort((a, b) => a - b);
+      state.windows.forEach((w) => {
+        w.privacy_blurred = set.has(w.id);
+      });
+      return sendJson(res, 200, {
+        ok: true,
+        privacy_blur_enabled: state.settings.privacy_blur_enabled,
+        privacy_blurred_windows: state.settings.privacy_blurred_windows,
+        evicted_viewers: 0,
+      });
     }
     if (p === '/api/admin/screens/browse') {
       return sendJson(res, 200, {

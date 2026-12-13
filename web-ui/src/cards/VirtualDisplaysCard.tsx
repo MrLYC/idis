@@ -376,6 +376,7 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
   const [customH, setCustomH] = useState('360');
   const [busyId, setBusyId] = useState<number | null>(null);
   const [creating, setCreating] = useState(false);
+  const [identifying, setIdentifying] = useState(false);
   const [msg, setMsg] = useState<{ text: string; kind: '' | 'ok' | 'err' | 'warn' }>({ text: '', kind: '' });
   const activeCount = vds.filter((v) => v.active !== false).length;
 
@@ -483,6 +484,23 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
     await onRefresh();
   };
 
+  const identifyDisplays = async () => {
+    if (identifying) return;
+    setIdentifying(true);
+    try {
+      const r = await apiPost('/api/admin/displays/identify', {});
+      if (!r.ok) {
+        showErr(r.data?.error || '触发屏幕识别失败');
+        return;
+      }
+      const txt = '已在所有屏幕显示识别标号（2.5 秒）';
+      setMsg({ text: txt, kind: 'ok' });
+      showToast(txt, 'ok');
+    } finally {
+      setIdentifying(false);
+    }
+  };
+
   return (
     <CollapsibleCard
       id="virtualDisplayCard"
@@ -493,6 +511,17 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
             {formatVdCountBadge(vds.length, activeCount)}
           </span>
         </>
+      }
+      actions={
+        <button
+          type="button"
+          id="btnIdentifyDisplays"
+          disabled={identifying}
+          title="在所有物理屏与虚拟屏上叠加显示屏幕编号与名称（2.5 秒后自动消失）"
+          onClick={() => void identifyDisplays()}
+        >
+          {identifying ? '识别中…' : '识别屏幕'}
+        </button>
       }
     >
       <div style={{ borderTop: '1px solid var(--border)', paddingTop: '10px' }}>

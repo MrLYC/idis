@@ -503,6 +503,17 @@ pub(super) fn handle_admin_screens_browse(
             };
             (None, state.registry.describe_target_screen(None), w, h)
         } else {
+            if let Err(e) = state
+                .registry
+                .ensure_screen_target_not_privacy_blocked(raw_screen)
+            {
+                return send_json(
+                    stream,
+                    "400 Bad Request",
+                    &[],
+                    &serde_json::json!({ "error": format!("{e:#}") }),
+                );
+            }
             match state.registry.resolve_browse_screen(raw_screen) {
                 Ok((sid, label, w, h)) => (Some(sid), label, w, h),
                 Err(e) => {

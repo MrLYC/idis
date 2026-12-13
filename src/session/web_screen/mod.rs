@@ -1035,6 +1035,7 @@ impl SessionRegistry {
                 if !self.backend.supports_window_capture() {
                     return Err(anyhow!("当前平台不支持单窗口共享（仅 macOS 支持）"));
                 }
+                self.ensure_screen_target_not_privacy_blocked(&canonical)?;
                 let win = self
                     .backend
                     .find_shareable_window(wid)
@@ -1203,6 +1204,7 @@ impl SessionRegistry {
             info!("Runtime setting updated: exit_annotation_hotkey={normalized:?}");
             self.persist_config_patch(|c| c.exit_annotation_hotkey = normalized.clone());
             self.bump_and_notify_annotation_config_change();
+            self.refresh_all_host_huds();
         }
         Ok(normalized)
     }
@@ -1239,6 +1241,7 @@ impl SessionRegistry {
         if let Ok(mut r) = self.viewer_annotation_requests.lock() {
             r.remove(&viewer_id);
         }
+        self.refresh_all_host_huds();
     }
 
     pub fn viewer_request_annotation(&self, viewer_id: u64) -> bool {
@@ -1263,6 +1266,8 @@ impl SessionRegistry {
                 store.touch()
             };
             self.annotation_version.store(ver, Ordering::Release);
+            let label = self.viewer_display_label(viewer_id);
+            self.emit_host_hud_osd(0, format!("观众申请屏幕涂鸦 · {label}"), "request");
             self.wake_web_annotation_subscribers();
             self.notify_lifecycle_wakeup();
             info!("Web viewer #{viewer_id} requested screen annotation permission");
@@ -1389,12 +1394,17 @@ impl SessionRegistry {
                         s.annotation_draw_mode.store(false, Ordering::Release);
                     }
                 }
-                self.backend.clear_all_screen_annotations();
+                if self.has_active_privacy_blur() {
+                    self.push_all_collaboration_overlays();
+                } else {
+                    self.backend.clear_all_screen_annotations();
+                }
             } else {
                 for sid in &restore_screens {
                     self.push_native_overlay_for_screen(sid, None);
                 }
             }
+            self.refresh_all_host_huds();
             self.annotation_version.store(ver, Ordering::Release);
             self.wake_web_annotation_subscribers();
             self.notify_lifecycle_wakeup();
@@ -1836,6 +1846,27 @@ impl SessionRegistry {
                     "网页分享当前未开启".to_string()
                 })
             }
+            GlobalHotkeyAction::TogglePrivacyBlur => {
+                let (enabled, wins, evicted) = self.toggle_privacy_blur_enabled();
+                let msg = if enabled {
+                    if evicted > 0 {
+                        format!(
+                            "已开启隐私磨砂（保护 {} 个窗口，已移出 {} 名单窗口观众）",
+                            wins.len(),
+                            evicted
+                        )
+                    } else {
+                        format!("已开启隐私磨砂（保护 {} 个窗口）", wins.len())
+                    }
+                } else {
+                    "已暂停隐私磨砂".to_string()
+                };
+                HotkeyActionOutcome::done(msg)
+            }
+            GlobalHotkeyAction::IdentifyDisplays => {
+                let displays = self.trigger_identify_displays();
+                HotkeyActionOutcome::done(format!("已触发 {} 块屏幕识别卡片", displays.len()))
+            }
             _ => HotkeyActionOutcome::none(),
         }
     }
@@ -1991,7 +2022,9 @@ impl SessionRegistry {
             GlobalHotkeyAction::Screenshot
             | GlobalHotkeyAction::ToggleAutoScreenshot { .. }
             | GlobalHotkeyAction::LockHost
-            | GlobalHotkeyAction::CloseWebSharing => {
+            | GlobalHotkeyAction::CloseWebSharing
+            | GlobalHotkeyAction::TogglePrivacyBlur
+            | GlobalHotkeyAction::IdentifyDisplays => {
                 self.exec_hotkey_host_or_web(&entry.action, cursor_display_id)
             }
             GlobalHotkeyAction::Hotkey { .. }
@@ -2013,15 +2046,26 @@ impl SessionRegistry {
         if let Ok(mut g) = self.last_hotkey.lock() {
             *g = Some(snap.clone());
         }
+        let osd_text = snap
+            .blocked_reason
+            .as_deref()
+            .or(snap.detail.as_deref())
+            .unwrap_or(&snap.action)
+            .to_string();
+        let osd_kind = if snap.ok { "hotkey" } else { "warning" };
+        self.emit_host_hud_osd(cursor_display_id, osd_text, osd_kind);
         self.notify_lifecycle_wakeup();
         snap
     }
 
     pub fn is_host_annotation_drawing(&self) -> bool {
-        self.annotations
-            .lock()
-            .map(|s| s.host_draw.is_some())
-            .unwrap_or(false)
+        self.reconcile_host_draw_after_lock();
+        !self.is_host_screen_locked()
+            && self
+                .annotations
+                .lock()
+                .map(|s| s.host_draw.is_some())
+                .unwrap_or(false)
     }
 
     pub fn is_host_draw_active(&self) -> bool {
@@ -2126,6 +2170,9 @@ impl SessionRegistry {
         if enabled && !self.is_annotations_allowed() {
             anyhow::bail!("全局屏幕涂鸦当前已暂停");
         }
+        if enabled && self.is_host_screen_locked() {
+            anyhow::bail!("主机已锁屏，暂不可涂鸦");
+        }
         let (sid, did) = {
             let map = self.sessions.lock().unwrap();
             let Some(s) = map.get(key) else {
@@ -2160,6 +2207,7 @@ impl SessionRegistry {
         };
         self.annotation_version.store(ver, Ordering::Release);
         self.push_native_overlay_for_screen(&sid, did);
+        self.refresh_all_host_huds();
         self.wake_web_annotation_subscribers();
         self.notify_lifecycle_wakeup();
         info!("[{key}] iPad direct annotation draw mode -> {enabled} (screen={})", sid);
@@ -2235,6 +2283,7 @@ impl SessionRegistry {
         };
         self.annotation_version.store(ver, Ordering::Release);
         self.push_native_overlay_for_screen(&sid, did);
+        self.refresh_all_host_huds();
         self.wake_web_annotation_subscribers();
         self.notify_lifecycle_wakeup();
         true
@@ -2380,12 +2429,21 @@ impl SessionRegistry {
         let ipad_draw_color = self.active_ipad_draw_for_screen(screen_id);
         let exit_hk = self.exit_annotation_hotkey();
         let (exit_vk, exit_mods, exit_label) = resolve_exit_hotkey_overlay_fields(&exit_hk);
+        let ripples = self.active_click_ripples_for_screen(screen_id, now_ms);
+        let privacy_blur_enabled = self.is_privacy_blur_enabled();
+        let privacy_window_ids = self.privacy_blurred_windows();
+        let low_power = self.is_low_power();
+        let locked = self.is_host_screen_locked();
         let (display_id, payload) = {
             let store = self.annotations.lock().unwrap();
-            let draw_now = store
-                .host_draw
-                .as_ref()
-                .filter(|h| h.screen_id == screen_id);
+            let draw_now = (!locked)
+                .then(|| {
+                    store
+                        .host_draw
+                        .as_ref()
+                        .filter(|h| h.screen_id == screen_id)
+                })
+                .flatten();
             let did = display_id_override
                 .or_else(|| draw_now.map(|h| h.display_id))
                 .or_else(|| self.resolve_annotation_display_id(screen_id));
@@ -2405,6 +2463,10 @@ impl SessionRegistry {
                 "exit_hotkey_mods": exit_mods,
                 "exit_hotkey_label": exit_label,
                 "strokes": strokes,
+                "ripples": ripples,
+                "privacy_blur_enabled": privacy_blur_enabled,
+                "privacy_window_ids": privacy_window_ids,
+                "low_power": low_power,
             })
             .to_string();
             (did, json)
@@ -2507,7 +2569,7 @@ impl SessionRegistry {
     }
 
     pub fn viewer_annotation_undo(&self, viewer_id: u64) -> bool {
-        if !self.viewer_can_annotate(viewer_id) {
+        if !self.viewer_can_annotate(viewer_id) || self.is_host_screen_locked() {
             return false;
         }
         let screen_id = self.viewer_effective_annotation_screen(viewer_id);
@@ -2530,7 +2592,7 @@ impl SessionRegistry {
     }
 
     pub fn viewer_annotation_clear(&self, viewer_id: u64, clear_all_authors: bool) -> bool {
-        if !self.viewer_can_annotate(viewer_id) {
+        if !self.viewer_can_annotate(viewer_id) || self.is_host_screen_locked() {
             return false;
         }
         let screen_id = self.viewer_effective_annotation_screen(viewer_id);
@@ -2571,6 +2633,9 @@ impl SessionRegistry {
     ) -> Result<AnnotationAdminView> {
         let sid = normalize_target_screen_id(Some(screen_id)).unwrap_or_else(|| "main".to_string());
         if enabled {
+            if self.is_host_screen_locked() {
+                anyhow::bail!("主机已锁屏，暂不可涂鸦");
+            }
             if !self.backend.supports_native_annotation_overlay() {
                 anyhow::bail!("当前平台暂不支持宿主机屏幕直接涂鸦（网页观众仍可使用共享画板涂鸦）");
             }
@@ -2591,6 +2656,8 @@ impl SessionRegistry {
             let prev_hd = {
                 let mut store = self.annotations.lock().unwrap();
                 let prev = store.host_draw.take();
+                self.host_draw_lock_epoch
+                    .store(self.lock_state_epoch.load(Ordering::Acquire), Ordering::Release);
                 store.host_draw = Some(crate::session::annotation::HostDrawState {
                     screen_id: sid.clone(),
                     display_id,
@@ -2609,6 +2676,7 @@ impl SessionRegistry {
                 }
             }
             self.push_native_overlay_for_screen(&sid, Some(display_id));
+            self.refresh_all_host_huds();
             self.wake_web_annotation_subscribers();
             self.notify_lifecycle_wakeup();
         } else {
@@ -2623,6 +2691,7 @@ impl SessionRegistry {
             };
             if let Some(prev) = prev_hd {
                 self.push_native_overlay_for_screen(&prev.screen_id, Some(prev.display_id));
+                self.refresh_all_host_huds();
                 self.wake_web_annotation_subscribers();
                 self.notify_lifecycle_wakeup();
             }
@@ -2672,13 +2741,19 @@ impl SessionRegistry {
                     s.annotation_draw_mode.store(false, Ordering::Release);
                 }
             }
-            self.backend.clear_all_screen_annotations();
+            if self.has_active_privacy_blur() {
+                self.push_all_collaboration_overlays();
+            } else {
+                self.backend.clear_all_screen_annotations();
+            }
+            self.refresh_all_host_huds();
         } else {
             for sid in &affected {
                 self.push_native_overlay_for_screen(sid, None);
             }
             if let Some(ref hd) = prev_hd {
                 self.push_native_overlay_for_screen(&hd.screen_id, Some(hd.display_id));
+                self.refresh_all_host_huds();
             }
         }
         if !affected.is_empty() || prev_hd.is_some() {
@@ -2729,6 +2804,7 @@ impl SessionRegistry {
     }
 
     pub fn annotation_admin_snapshot(&self) -> AnnotationAdminView {
+        self.reconcile_host_draw_after_lock();
         let now_ms = crate::session::annotation::now_unix_ms();
         let mut store = self.annotations.lock().unwrap();
         store.prune_expired_lasers(now_ms);
@@ -2863,5 +2939,801 @@ pub(in crate::session) fn resolve_screen_id_for_display_id_from_parts(
         ("main".to_string(), eff_did)
     } else {
         (format!("display:{eff_did}"), eff_did)
+    }
+}
+
+fn parse_window_target_id(target: &str) -> Option<u32> {
+    let trimmed = target.trim();
+    if let Some(ScreenTarget::Window(wid)) = ScreenTarget::parse(trimmed) {
+        return Some(wid);
+    }
+    if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("window:") {
+        return trimmed[7..].trim().parse::<u32>().ok().filter(|&w| w > 0);
+    }
+    None
+}
+
+impl SessionRegistry {
+    /// Hard-block single-window sharing (`window:<wid>`) whenever privacy blur protects `wid`.
+    pub fn ensure_screen_target_not_privacy_blocked(&self, target: &str) -> Result<()> {
+        if let Some(wid) = parse_window_target_id(target) {
+            if self.is_window_privacy_protected(wid) {
+                anyhow::bail!("该窗口已开启隐私磨砂保护，禁止单窗口共享");
+            }
+        }
+        Ok(())
+    }
+
+    pub(in crate::session) fn ensure_optional_screen_target_not_privacy_blocked(
+        &self,
+        raw: Option<&str>,
+    ) -> Result<()> {
+        if let Some(target) = raw {
+            self.ensure_screen_target_not_privacy_blocked(target)?;
+        }
+        Ok(())
+    }
+
+    fn has_active_privacy_blur(&self) -> bool {
+        self.is_privacy_blur_enabled()
+            && self
+                .privacy_blurred_windows
+                .lock()
+                .ok()
+                .is_some_and(|s| !s.is_empty())
+    }
+
+    /// Exit active host draw mode if the host screen locked or a lock transition occurred since activation.
+    pub(in crate::session) fn reconcile_host_draw_after_lock(&self) {
+        let stale = self.is_host_screen_locked()
+            || self.lock_state_epoch.load(Ordering::Acquire)
+                != self.host_draw_lock_epoch.load(Ordering::Acquire);
+        if stale {
+            self.exit_host_draw_keep_strokes();
+        }
+    }
+
+    /// Exit active host draw mode while keeping all existing annotation strokes & privacy blur intact.
+    pub(in crate::session) fn exit_host_draw_keep_strokes(&self) {
+        let prev_hd = {
+            let mut store = self.annotations.lock().unwrap();
+            let prev = store.host_draw.take();
+            if prev.is_some() {
+                let ver = store.touch();
+                self.annotation_version.store(ver, Ordering::Release);
+            }
+            prev
+        };
+        if let Some(prev) = prev_hd {
+            self.push_native_overlay_for_screen(&prev.screen_id, Some(prev.display_id));
+            self.refresh_all_host_huds();
+            self.wake_web_annotation_subscribers();
+            self.notify_lifecycle_wakeup();
+        }
+    }
+
+    fn stop_privacy_blocked_custom_captures(&self) {
+        let mut to_stop: Vec<(String, crate::session::ActiveCapture)> = Vec::new();
+        if let Ok(mut custom) = self.custom_web_captures.lock() {
+            let blocked_keys: Vec<String> = custom
+                .keys()
+                .filter(|k| {
+                    parse_window_target_id(k)
+                        .is_some_and(|wid| self.is_window_privacy_protected(wid))
+                })
+                .cloned()
+                .collect();
+            for k in blocked_keys {
+                if let Some(cap) = custom.remove(&k) {
+                    to_stop.push((k, cap));
+                }
+            }
+        }
+        if !to_stop.is_empty() {
+            if let Ok(mut lf) = self.custom_web_last_frames.lock() {
+                for (k, _) in &to_stop {
+                    lf.remove(k);
+                }
+            }
+            for (k, mut cap) in to_stop {
+                info!("Stopping custom capture for privacy-protected window '{k}'");
+                cap.shutdown();
+            }
+        }
+    }
+
+    fn evict_privacy_blocked_window_shares(&self) -> usize {
+        let affected: Vec<(u64, bool)> = self
+            .web_subscribers
+            .lock()
+            .ok()
+            .map(|subs| {
+                subs.iter()
+                    .filter(|s| {
+                        s.target_screen
+                            .as_deref()
+                            .and_then(parse_window_target_id)
+                            .is_some_and(|wid| self.is_window_privacy_protected(wid))
+                    })
+                    .map(|s| (s.id, s.is_preview_only))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut evicted = 0usize;
+        for (vid, is_preview) in affected {
+            if is_preview {
+                if self.kick_web_viewer(vid).is_some() {
+                    evicted += 1;
+                }
+            } else if self.set_web_viewer_target_screen(vid, None).is_ok()
+                || self.kick_web_viewer(vid).is_some()
+            {
+                evicted += 1;
+            }
+        }
+        self.stop_privacy_blocked_custom_captures();
+        if self
+            .ensure_screen_target_not_privacy_blocked(&self.web_mirror_screen())
+            .is_err()
+        {
+            let _ = self.set_web_mirror_screen("main");
+        }
+        evicted
+    }
+
+    /// Update single-window privacy blur state, immediately evict any single-window viewers/captures
+    /// targeting newly protected windows, push collaboration overlays to all active displays, and emit HUD OSD.
+    pub fn update_privacy_blur(
+        &self,
+        window_id: Option<u32>,
+        blurred: Option<bool>,
+        enabled: Option<bool>,
+        clear_all: bool,
+    ) -> (bool, Vec<u32>, usize) {
+        if let Some(en) = enabled {
+            self.privacy_blur_enabled.store(en, Ordering::Release);
+        }
+        {
+            let mut set = self.privacy_blurred_windows.lock().unwrap();
+            if clear_all {
+                set.clear();
+            } else if let Some(wid) = window_id.filter(|&w| w > 0) {
+                let want = blurred.unwrap_or_else(|| !set.contains(&wid));
+                if want {
+                    set.insert(wid);
+                } else {
+                    set.remove(&wid);
+                }
+            }
+        }
+        let is_enabled = self.is_privacy_blur_enabled();
+        let window_ids = self.privacy_blurred_windows();
+        let evicted_viewers = if is_enabled && !window_ids.is_empty() {
+            self.evict_privacy_blocked_window_shares()
+        } else {
+            0
+        };
+        self.push_all_collaboration_overlays();
+        let toast = if is_enabled {
+            format!("隐私磨砂已开启（保护 {} 个窗口）", window_ids.len())
+        } else {
+            "隐私磨砂已暂停".to_string()
+        };
+        self.emit_host_hud_osd(0, toast, "privacy");
+        self.notify_lifecycle_wakeup();
+        info!(
+            "Privacy blur updated: enabled={}, windows={:?}, evicted_viewers={}",
+            is_enabled, window_ids, evicted_viewers
+        );
+        (is_enabled, window_ids, evicted_viewers)
+    }
+
+    pub fn toggle_privacy_blur_enabled(&self) -> (bool, Vec<u32>, usize) {
+        let next = !self.is_privacy_blur_enabled();
+        self.update_privacy_blur(None, None, Some(next), false)
+    }
+
+    fn active_click_ripples_for_screen(
+        &self,
+        screen_id: &str,
+        now_ms: u64,
+    ) -> Vec<crate::session::ClickRipple> {
+        let Ok(mut map) = self.click_ripples.lock() else {
+            return Vec::new();
+        };
+        if self.is_low_power() || !self.host_hud_config().show_click_ripples {
+            map.remove(screen_id);
+            return Vec::new();
+        }
+        let Some(list) = map.get_mut(screen_id) else {
+            return Vec::new();
+        };
+        list.retain(|r| now_ms.saturating_sub(r.ts_ms) <= 600);
+        let out = list.clone();
+        if list.is_empty() {
+            map.remove(screen_id);
+        }
+        out
+    }
+
+    pub(in crate::session) fn record_click_ripple_for_viewer(
+        &self,
+        viewer_id: u64,
+        nx: f32,
+        ny: f32,
+    ) {
+        if self.is_low_power() || !self.host_hud_config().show_click_ripples {
+            return;
+        }
+        let screen_id = self.viewer_effective_annotation_screen(viewer_id);
+        if is_window_target_screen(Some(&screen_id)) {
+            return;
+        }
+        let color = self.viewer_annotation_color(viewer_id);
+        let now_ms = crate::session::annotation::now_unix_ms();
+        {
+            let mut map = self.click_ripples.lock().unwrap();
+            let list = map.entry(screen_id.clone()).or_default();
+            list.retain(|r| now_ms.saturating_sub(r.ts_ms) <= 600);
+            if list.len() >= 16 {
+                list.remove(0);
+            }
+            list.push(crate::session::ClickRipple {
+                x: nx.clamp(0.0, 1.0),
+                y: ny.clamp(0.0, 1.0),
+                color,
+                ts_ms: now_ms,
+            });
+        }
+        self.push_native_overlay_for_screen(&screen_id, None);
+    }
+
+    /// Push collaboration overlays (strokes, ripples, privacy blur list, low_power) to every active display.
+    pub fn push_all_collaboration_overlays(&self) {
+        if !self.backend.supports_native_annotation_overlay() {
+            return;
+        }
+        for screen in self.list_target_screens() {
+            if screen.display_id != 0 {
+                self.push_native_overlay_for_screen(&screen.id, Some(screen.display_id));
+            }
+        }
+    }
+
+    fn host_hud_draw_pill_for_display(
+        &self,
+        screen_id: &str,
+        display_id: u32,
+    ) -> Option<serde_json::Value> {
+        if self.is_host_screen_locked() {
+            return None;
+        }
+        let exit_hk = self.exit_annotation_hotkey();
+        let (_, _, exit_label) = resolve_exit_hotkey_overlay_fields(&exit_hk);
+        if let Ok(store) = self.annotations.lock() {
+            if let Some(ref hd) = store.host_draw {
+                if hd.display_id == display_id || hd.screen_id == screen_id {
+                    let prefix = if hd.laser {
+                        "激光笔涂鸦中"
+                    } else {
+                        "本机屏幕涂鸦中"
+                    };
+                    return Some(serde_json::json!({
+                        "text": format!("{prefix} · 按 {exit_label} 退出"),
+                        "color": hd.color,
+                    }));
+                }
+            }
+        }
+        self.active_ipad_draw_for_screen(screen_id)
+            .map(|ipad_color| {
+                serde_json::json!({
+                    "text": format!("iPad 屏幕涂鸦中 · 按 {exit_label} 退出"),
+                    "color": ipad_color,
+                })
+            })
+    }
+
+    fn host_hud_share_badge_for_display(
+        &self,
+        display_id: u32,
+        hud_cfg: &crate::user_config::HostHudConfig,
+    ) -> Option<serde_json::Value> {
+        if !hud_cfg.show_share_badge {
+            return None;
+        }
+        let ctrl_id = self.web_controller_id.load(Ordering::Acquire);
+        let viewers: Vec<(u64, String)> = self
+            .web_subscribers
+            .lock()
+            .ok()
+            .map(|subs| {
+                subs.iter()
+                    .filter(|s| !s.is_preview_only && !s.is_admin_pip)
+                    .map(|s| {
+                        let label = s
+                            .label
+                            .clone()
+                            .unwrap_or_else(|| format!("观众 #{}", s.id));
+                        (s.id, label)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut count = 0usize;
+        let mut ctrl_label: Option<String> = None;
+        for (vid, label) in viewers {
+            let sid = self.viewer_effective_annotation_screen(vid);
+            if self.resolve_annotation_display_id(&sid) == Some(display_id) {
+                count += 1;
+                if vid == ctrl_id {
+                    ctrl_label = Some(label);
+                }
+            }
+        }
+        if let Some(label) = ctrl_label {
+            Some(serde_json::json!({
+                "text": format!("🖱 键鼠控制中 · {label}"),
+                "kind": "control",
+            }))
+        } else if count > 0 {
+            Some(serde_json::json!({
+                "text": format!("👁 {count} 人观看"),
+                "kind": "view",
+            }))
+        } else {
+            None
+        }
+    }
+
+    fn host_hud_osd_for_display(
+        &self,
+        display_id: u32,
+        main_did: u32,
+        now_ms: u64,
+        hud_cfg: &crate::user_config::HostHudConfig,
+    ) -> Option<serde_json::Value> {
+        if !hud_cfg.show_osd {
+            return None;
+        }
+        let mut guard = self.host_hud_osd.lock().ok()?;
+        let osd = guard.as_ref()?;
+        if osd.expires_ms <= now_ms {
+            *guard = None;
+            return None;
+        }
+        let matches_display =
+            osd.display_id == display_id || (osd.display_id == 0 && display_id == main_did);
+        matches_display.then(|| {
+            serde_json::json!({
+                "text": osd.text,
+                "kind": osd.kind,
+                "expires_ms": osd.expires_ms,
+            })
+        })
+    }
+
+    fn host_hud_identify_for_display(
+        &self,
+        display_id: u32,
+        now_ms: u64,
+    ) -> Option<serde_json::Value> {
+        let mut guard = self.host_hud_identify.lock().ok()?;
+        let id_state = guard.as_ref()?;
+        if id_state.expires_ms <= now_ms {
+            *guard = None;
+            return None;
+        }
+        id_state
+            .items
+            .iter()
+            .find(|(did, _, _, _)| *did == display_id)
+            .map(|(_, number, label, detail)| {
+                serde_json::json!({
+                    "number": number,
+                    "label": label,
+                    "detail": detail,
+                    "expires_ms": id_state.expires_ms,
+                })
+            })
+    }
+
+    pub fn push_host_hud_for_display(&self, display_id: u32) {
+        if !self.backend.supports_native_annotation_overlay() || display_id == 0 {
+            return;
+        }
+        let now_ms = crate::session::annotation::now_unix_ms();
+        let main_did = self.backend.main_display_id();
+        let hud_cfg = self.host_hud_config();
+        let (screen_id, _) = self.resolve_screen_id_for_cursor(display_id);
+        let draw_pill = self.host_hud_draw_pill_for_display(&screen_id, display_id);
+        let share_badge = self.host_hud_share_badge_for_display(display_id, &hud_cfg);
+        let osd = self.host_hud_osd_for_display(display_id, main_did, now_ms, &hud_cfg);
+        let identify = self.host_hud_identify_for_display(display_id, now_ms);
+        let payload = serde_json::json!({
+            "draw_pill": draw_pill,
+            "share_badge": share_badge,
+            "osd": osd,
+            "identify": identify,
+        })
+        .to_string();
+        self.backend.update_host_hud(display_id, &payload);
+    }
+
+    pub fn refresh_all_host_huds(&self) {
+        if !self.backend.supports_native_annotation_overlay() {
+            return;
+        }
+        for screen in self.list_target_screens() {
+            if screen.display_id != 0 {
+                self.push_host_hud_for_display(screen.display_id);
+            }
+        }
+    }
+
+    pub fn emit_host_hud_osd(
+        &self,
+        display_id: u32,
+        text: impl Into<String>,
+        kind: impl Into<String>,
+    ) {
+        let now_ms = crate::session::annotation::now_unix_ms();
+        let expires_ms = now_ms.saturating_add(2_000);
+        if let Ok(mut guard) = self.host_hud_osd.lock() {
+            *guard = Some(crate::session::HostHudOsdState {
+                display_id,
+                text: text.into(),
+                kind: kind.into(),
+                expires_ms,
+            });
+        }
+        if !self.host_hud_config().show_osd {
+            return;
+        }
+        let target_did = if display_id == 0 {
+            self.backend.main_display_id()
+        } else {
+            display_id
+        };
+        if target_did != 0 {
+            self.push_host_hud_for_display(target_did);
+        }
+    }
+
+    /// Flash big display-number identification cards across all active physical/virtual/iPad displays.
+    pub fn trigger_identify_displays(&self) -> Vec<serde_json::Value> {
+        let now_ms = crate::session::annotation::now_unix_ms();
+        let expires_ms = now_ms.saturating_add(2_500);
+        let screens = self.list_target_screens();
+        let mut items: Vec<(u32, usize, String, String)> = Vec::new();
+        let mut displays_json: Vec<serde_json::Value> = Vec::new();
+        for screen in screens {
+            if screen.display_id == 0 {
+                continue;
+            }
+            let number = items.len() + 1;
+            let detail = if screen.width > 0 && screen.height > 0 {
+                format!("{}×{} · {}", screen.width, screen.height, screen.id)
+            } else {
+                screen.id.clone()
+            };
+            items.push((screen.display_id, number, screen.name.clone(), detail.clone()));
+            displays_json.push(serde_json::json!({
+                "number": number,
+                "id": screen.id,
+                "kind": screen.kind,
+                "label": screen.name,
+                "detail": detail,
+                "display_id": screen.display_id,
+                "width": screen.width,
+                "height": screen.height,
+                "is_main": screen.is_main,
+            }));
+        }
+        if let Ok(mut guard) = self.host_hud_identify.lock() {
+            *guard = Some(crate::session::HostHudIdentifyState {
+                expires_ms,
+                items: items.clone(),
+            });
+        }
+        for (did, _, _, _) in &items {
+            self.push_host_hud_for_display(*did);
+        }
+        displays_json
+    }
+}
+
+#[cfg(test)]
+mod phase2_tests {
+    use super::*;
+    use crate::config::AppConfig;
+    use crate::platform::mock::MockBackend;
+    use crate::platform::ShareableWindowInfo;
+    use crate::user_config::{GlobalHotkeyAction, GlobalHotkeyEntry, HostHudConfig};
+    use std::sync::Arc;
+
+    fn make_phase2_registry() -> (SessionRegistry, Arc<MockBackend>) {
+        use clap::Parser;
+        let mut cfg = AppConfig::try_parse_from(["idis", "--config", "none"]).unwrap();
+        cfg.max_web_viewers = 4;
+        cfg.web_screen_mode = Some(crate::config::WebScreenMode::Main);
+        let backend = Arc::new(MockBackend::new());
+        backend.shareable_windows.lock().unwrap().push(ShareableWindowInfo {
+            id: 4242,
+            app: "SecretApp".to_string(),
+            title: "Vault".to_string(),
+            width: 800,
+            height: 600,
+            on_screen: true,
+        });
+        let reg = SessionRegistry::new(cfg, backend.clone());
+        (reg, backend)
+    }
+
+    #[test]
+    fn privacy_blur_hard_blocks_all_window_share_paths_and_evicts_viewers() {
+        let (reg, backend) = make_phase2_registry();
+        let sub_reg = reg
+            .subscribe_web_stream_for_screen(
+                "127.0.0.1:10001".to_string(),
+                None,
+                None,
+                Some("ViewerA".to_string()),
+                false,
+                Some("window:4242"),
+                false,
+                false,
+            )
+            .expect("regular viewer subscribes to unblurred window");
+        let sub_preview = reg
+            .subscribe_web_stream_for_screen(
+                "127.0.0.1:10002".to_string(),
+                Some("preview-tag".to_string()),
+                None,
+                Some("PreviewA".to_string()),
+                true,
+                Some("window:4242"),
+                true,
+                false,
+            )
+            .expect("preview viewer subscribes to unblurred window");
+
+        let (enabled, wins, evicted) = reg.update_privacy_blur(Some(4242), Some(true), None, false);
+        assert!(enabled);
+        assert_eq!(wins, vec![4242]);
+        assert_eq!(evicted, 2);
+
+        // Preview viewer was kicked; regular viewer switched off window:4242 back to default.
+        let viewers = reg.list_web_viewers();
+        assert!(!viewers.iter().any(|v| v.id == sub_preview.id));
+        let v_reg = viewers
+            .iter()
+            .find(|v| v.id == sub_reg.id)
+            .expect("regular viewer remains connected on default screen");
+        assert_eq!(v_reg.target_screen, None);
+
+        // Hard-block enforced across every single-window share entry point.
+        assert!(reg.resolve_browse_screen("window:4242").is_err());
+        assert!(reg.set_web_viewer_target_screen(sub_reg.id, Some("window:4242")).is_err());
+        assert!(reg.set_web_mirror_screen("window:4242").is_err());
+        assert!(reg.set_ipad_mirror_screen("window:4242").is_err());
+        assert!(reg
+            .subscribe_web_stream_for_screen(
+                "127.0.0.1:10003".to_string(),
+                None,
+                None,
+                None,
+                false,
+                Some("window:4242"),
+                false,
+                false,
+            )
+            .is_err());
+        assert!(reg.ensure_custom_web_capture("window:4242").is_err());
+
+        // Collaboration overlay payload includes privacy_blur_enabled & privacy_window_ids.
+        {
+            let annot_updates = backend.recorded_annotation_updates.lock().unwrap();
+            let last_annot: serde_json::Value =
+                serde_json::from_str(&annot_updates.last().unwrap().1).unwrap();
+            assert_eq!(last_annot["privacy_blur_enabled"], true);
+            assert_eq!(last_annot["privacy_window_ids"], serde_json::json!([4242]));
+        }
+
+        // Pausing privacy blur allows single-window share again.
+        let (en2, wins2, _) = reg.toggle_privacy_blur_enabled();
+        assert!(!en2);
+        assert_eq!(wins2, vec![4242]);
+        assert!(reg.resolve_browse_screen("window:4242").is_ok());
+        drop(sub_reg);
+        drop(sub_preview);
+    }
+
+    #[test]
+    fn lock_and_low_power_preserve_privacy_blur_strokes_and_suppress_ripples() {
+        let (reg, backend) = make_phase2_registry();
+        let _ = reg.update_privacy_blur(Some(4242), Some(true), Some(true), false);
+        let sub = reg
+            .subscribe_web_stream_for_screen(
+                "127.0.0.1:10010".to_string(),
+                None,
+                None,
+                Some("Alice".to_string()),
+                false,
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        reg.viewer_annotation_start(sub.id, Some("#ff0000"), 4.0, false, 0.2, 0.2)
+            .unwrap();
+        let _ = reg.viewer_annotation_finish(sub.id);
+        reg.admin_set_host_draw("main", true, None, None, None)
+            .unwrap();
+        assert!(reg.is_host_annotation_drawing());
+
+        // Q13 A: Lock screen exits active host draw & blocks new writes while keeping privacy blur & strokes intact.
+        reg.on_host_screen_lock_changed(true);
+        assert!(!reg.is_host_annotation_drawing());
+        assert!(reg.is_privacy_blur_enabled());
+        assert_eq!(reg.privacy_blurred_windows(), vec![4242]);
+        assert!(reg.is_window_privacy_protected(4242));
+        assert!(reg
+            .viewer_annotation_start(sub.id, Some("#00ff00"), 4.0, false, 0.5, 0.5)
+            .is_err());
+        let snap = reg.annotation_admin_snapshot();
+        assert_eq!(snap.total_strokes, 1);
+
+        reg.on_host_screen_lock_changed(false);
+        assert!(!reg.is_host_annotation_drawing());
+
+        // Remote click ripple pushes when normal, suppressed in low_power, and low_power keeps privacy blur enabled.
+        reg.set_web_viewer_control(sub.id, true).unwrap();
+        backend.recorded_annotation_updates.lock().unwrap().clear();
+        let injected = reg
+            .inject_web_viewer_normalized_input(
+                sub.id,
+                "down",
+                Some(0.4),
+                Some(0.6),
+                false,
+                0.0,
+                0.0,
+                None,
+                None,
+                None,
+                0,
+            )
+            .unwrap();
+        assert!(injected);
+        let has_ripple = backend
+            .recorded_annotation_updates
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, j)| {
+                serde_json::from_str::<serde_json::Value>(j)
+                    .ok()
+                    .and_then(|v| v["ripples"].as_array().map(|a| !a.is_empty()))
+                    .unwrap_or(false)
+            });
+        assert!(has_ripple);
+
+        backend.recorded_annotation_updates.lock().unwrap().clear();
+        reg.set_low_power(true);
+        assert!(reg.is_privacy_blur_enabled());
+        assert!(reg.is_window_privacy_protected(4242));
+        let last_lp: serde_json::Value = serde_json::from_str(
+            &backend
+                .recorded_annotation_updates
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        assert_eq!(last_lp["low_power"], true);
+        assert_eq!(last_lp["privacy_blur_enabled"], true);
+        assert_eq!(last_lp["ripples"], serde_json::json!([]));
+        drop(sub);
+    }
+
+    #[test]
+    fn host_hud_config_identify_displays_hotkeys_and_osd_triggers_work() {
+        let (reg, backend) = make_phase2_registry();
+        backend.additional_displays.lock().unwrap().push((
+            2,
+            "Studio Display".to_string(),
+            1920,
+            0,
+            2560,
+            1440,
+        ));
+
+        // HostHudConfig persistence round-trip.
+        let custom_hud = HostHudConfig {
+            show_osd: true,
+            show_share_badge: true,
+            show_click_ripples: false,
+        };
+        reg.set_host_hud_config(custom_hud);
+        let exported = reg.export_user_config();
+        assert_eq!(exported.host_hud, custom_hud);
+
+        // Identify Displays across main (1) + additional display (2).
+        backend.recorded_host_hud_updates.lock().unwrap().clear();
+        let displays = reg.trigger_identify_displays();
+        assert_eq!(displays.len(), 2);
+        let hud_updates = backend.recorded_host_hud_updates.lock().unwrap().clone();
+        assert!(hud_updates.iter().any(|(did, j)| {
+            *did == 1
+                && serde_json::from_str::<serde_json::Value>(j)
+                    .ok()
+                    .and_then(|v| v["identify"]["number"].as_u64())
+                    == Some(1)
+        }));
+        assert!(hud_updates.iter().any(|(did, j)| {
+            *did == 2
+                && serde_json::from_str::<serde_json::Value>(j)
+                    .ok()
+                    .and_then(|v| v["identify"]["number"].as_u64())
+                    == Some(2)
+        }));
+
+        // Global hotkey TogglePrivacyBlur + IdentifyDisplays emit Host HUD OSD.
+        let hk_blur = GlobalHotkeyEntry {
+            id: "hk-blur".to_string(),
+            enabled: true,
+            keys: "ctrl+opt+b".to_string(),
+            action: GlobalHotkeyAction::TogglePrivacyBlur,
+        };
+        let snap_blur = reg.execute_global_hotkey_entry(&hk_blur, 1);
+        assert!(snap_blur.ok);
+        assert!(!reg.is_privacy_blur_enabled());
+
+        let hk_id = GlobalHotkeyEntry {
+            id: "hk-id".to_string(),
+            enabled: true,
+            keys: "ctrl+opt+i".to_string(),
+            action: GlobalHotkeyAction::IdentifyDisplays,
+        };
+        let snap_id = reg.execute_global_hotkey_entry(&hk_id, 1);
+        assert!(snap_id.ok);
+
+        // Viewer requesting annotation emits Host HUD OSD.
+        reg.set_annotation_require_approval(true);
+        let sub = reg
+            .subscribe_web_stream_for_screen(
+                "127.0.0.1:10020".to_string(),
+                None,
+                None,
+                Some("Bob".to_string()),
+                false,
+                None,
+                false,
+                false,
+            )
+            .unwrap();
+        backend.recorded_host_hud_updates.lock().unwrap().clear();
+        assert!(reg.viewer_request_annotation(sub.id));
+        let has_req_osd = backend
+            .recorded_host_hud_updates
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, j)| j.contains("观众申请屏幕涂鸦"));
+        assert!(has_req_osd);
+
+        drop(sub);
+        drop(reg);
+        let cleared = backend
+            .recorded_host_hud_updates
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(did, j)| *did == 0 && j.contains("clear_all"));
+        assert!(cleared);
     }
 }

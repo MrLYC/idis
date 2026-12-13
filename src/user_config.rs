@@ -1665,6 +1665,10 @@ pub enum GlobalHotkeyAction {
     ToggleAnnotation,
     /// Clear all annotations on the screen currently under the cursor (or active iPad screen).
     ClearAnnotations,
+    /// Toggle single-window frosted privacy blur overlay on/off.
+    TogglePrivacyBlur,
+    /// Flash big display-number identification cards across all connected physical/virtual displays.
+    IdentifyDisplays,
     /// Inject a custom keyboard shortcut (e.g. `ctrl+left`, `cmd+tab`, `space`).
     Hotkey {
         keys: String,
@@ -1705,19 +1709,35 @@ impl GlobalHotkeyAction {
         Ok(())
     }
 
+    fn describe_overlay_or_session_label(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::ToggleHostDraw => "启用/暂停本机屏幕涂鸦",
+            Self::ToggleAnnotationsEnabled => "全局启用/暂停涂鸦功能",
+            Self::ClearAllAnnotations => "清理全部屏幕涂鸦",
+            Self::TogglePause => "暂停/恢复 iPad 投屏",
+            Self::Disconnect => "断开 iPad 投屏",
+            Self::ToggleInput => "开关远程控屏",
+            Self::ToggleLowPower => "开关省电模式",
+            Self::CyclePreset => "循环切换预设",
+            Self::RequestKeyframe => "刷新关键帧",
+            Self::Screenshot => "截屏并保存",
+            Self::LockHost => "锁定电脑屏幕",
+            Self::CloseWebSharing => "暂停网页观看",
+            Self::ToggleAnnotation => "切换 iPad 涂鸦模式",
+            Self::ClearAnnotations => "清空当前屏涂鸦",
+            Self::TogglePrivacyBlur => "开关窗口隐私磨砂",
+            Self::IdentifyDisplays => "识别所有屏幕",
+            Self::RightClick => "模拟鼠标右键",
+            _ => return None,
+        })
+    }
+
     pub fn describe(&self) -> String {
+        if let Some(label) = self.describe_overlay_or_session_label() {
+            return label.to_string();
+        }
         match self {
-            Self::ToggleHostDraw => "启用/暂停本机屏幕涂鸦".to_string(),
-            Self::ToggleAnnotationsEnabled => "全局启用/暂停涂鸦功能".to_string(),
-            Self::ClearAllAnnotations => "清理全部屏幕涂鸦".to_string(),
-            Self::TogglePause => "暂停/恢复 iPad 投屏".to_string(),
-            Self::Disconnect => "断开 iPad 投屏".to_string(),
-            Self::ToggleInput => "开关远程控屏".to_string(),
-            Self::ToggleLowPower => "开关省电模式".to_string(),
-            Self::CyclePreset => "循环切换预设".to_string(),
             Self::ApplyPreset { preset } => format!("应用预设: {preset}"),
-            Self::RequestKeyframe => "刷新关键帧".to_string(),
-            Self::Screenshot => "截屏并保存".to_string(),
             Self::ToggleAutoScreenshot { use_ipad_screen } => {
                 if *use_ipad_screen {
                     "开关持续截屏 (iPad 屏幕)".to_string()
@@ -1725,10 +1745,6 @@ impl GlobalHotkeyAction {
                     "开关持续截屏 (按持续截屏配置)".to_string()
                 }
             }
-            Self::LockHost => "锁定电脑屏幕".to_string(),
-            Self::CloseWebSharing => "暂停网页观看".to_string(),
-            Self::ToggleAnnotation => "切换 iPad 涂鸦模式".to_string(),
-            Self::ClearAnnotations => "清空当前屏涂鸦".to_string(),
             Self::Hotkey {
                 keys,
                 move_cursor_to_ipad,
@@ -1739,7 +1755,6 @@ impl GlobalHotkeyAction {
                     format!("转发快捷键: {keys}")
                 }
             }
-            Self::RightClick => "模拟鼠标右键".to_string(),
             Self::Scroll { delta } => {
                 if *delta > 0 {
                     format!("向上滚动 ({delta})")
@@ -1747,6 +1762,7 @@ impl GlobalHotkeyAction {
                     format!("向下滚动 ({delta})")
                 }
             }
+            _ => String::new(),
         }
     }
 
@@ -1755,7 +1771,9 @@ impl GlobalHotkeyAction {
         Some(match self {
             Self::ToggleHostDraw
             | Self::ToggleAnnotationsEnabled
-            | Self::ClearAllAnnotations => return None,
+            | Self::ClearAllAnnotations
+            | Self::TogglePrivacyBlur
+            | Self::IdentifyDisplays => return None,
             Self::TogglePause => GestureAction::TogglePause,
             Self::Disconnect => GestureAction::Disconnect,
             Self::ToggleInput => GestureAction::ToggleInput,
@@ -1982,6 +2000,41 @@ pub fn normalize_exit_annotation_hotkey(raw: &str) -> Result<String> {
     Ok(parsed.canonical)
 }
 
+/// Persistent Host-only HUD & collaboration feedback preferences (`host_hud` in `idis.yaml`).
+/// Host HUD items (OSD, share badge, identify displays, host-draw pill) render in an
+/// `NSWindowSharingNone` window visible ONLY on the host Mac (never captured in viewer streams
+/// or continuous screenshots). Click ripples render in the collaboration layer and auto-disable
+/// in `low_power` mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostHudConfig {
+    /// Show transient host-only OSD toast for global hotkeys, edge/bent gestures & viewer requests.
+    #[serde(default = "default_true")]
+    pub show_osd: bool,
+    /// Show compact host-only corner badge when remote viewers are watching or controlling a screen.
+    #[serde(default = "default_true")]
+    pub show_share_badge: bool,
+    /// Show expanding click ripples in collaboration layer when remote keyboard/mouse mode clicks.
+    #[serde(default = "default_true")]
+    pub show_click_ripples: bool,
+}
+
+impl Default for HostHudConfig {
+    fn default() -> Self {
+        Self {
+            show_osd: true,
+            show_share_badge: true,
+            show_click_ripples: true,
+        }
+    }
+}
+
+impl HostHudConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Unified YAML configuration model saved at `~/.config/idis.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserConfigFile {
@@ -1989,6 +2042,8 @@ pub struct UserConfigFile {
     pub low_power: bool,
     #[serde(default, skip_serializing_if = "LowPowerConfig::is_default")]
     pub low_power_policy: LowPowerConfig,
+    #[serde(default, skip_serializing_if = "HostHudConfig::is_default")]
+    pub host_hud: HostHudConfig,
     #[serde(default)]
     pub allow_input: bool,
     #[serde(default = "default_true")]
@@ -2102,6 +2157,7 @@ impl Default for UserConfigFile {
         Self {
             low_power: false,
             low_power_policy: LowPowerConfig::default(),
+            host_hud: HostHudConfig::default(),
             allow_input: false,
             allow_annotations: true,
             annotation_require_approval: false,

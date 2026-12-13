@@ -198,6 +198,7 @@ impl SessionRegistry {
         UserConfigFile {
             low_power: self.is_low_power(),
             low_power_policy: self.low_power_policy(),
+            host_hud: self.host_hud_config(),
             allow_input: self.is_input_allowed(),
             allow_annotations: self.is_annotations_allowed(),
             annotation_require_approval: self.is_annotation_approval_required(),
@@ -523,6 +524,7 @@ impl SessionRegistry {
             .store(eff_cfg.web_require_approval, Ordering::Release);
         self.low_power.store(eff_cfg.low_power, Ordering::Release);
         *self.low_power_policy.lock().unwrap() = eff_cfg.low_power_policy.clone();
+        *self.host_hud.lock().unwrap() = eff_cfg.host_hud;
         // Always clear any prior toggle snapshot when applying a full config or preset (ConfigAndPresets.tla).
         if let Ok(mut snap) = self.low_power_snapshot.lock() {
             *snap = None;
@@ -675,6 +677,8 @@ impl SessionRegistry {
 
         let final_cfg = self.export_user_config();
         drop(_tx);
+        self.push_all_collaboration_overlays();
+        self.refresh_all_host_huds();
 
         // Disconnect any active sessions whose fingerprint was removed from `trusted_devices`
         // AFTER releasing `config_tx_lock` so teardown thread joins never block config updates.
@@ -2070,6 +2074,19 @@ impl SessionRegistry {
                 c.low_power = enabled;
             });
         }
+        drop(_tx);
+        self.on_low_power_transition_overlays(prev != enabled);
+    }
+
+    fn on_low_power_transition_overlays(&self, changed: bool) {
+        if changed {
+            if self.is_low_power() {
+                if let Ok(mut ripples) = self.click_ripples.lock() {
+                    ripples.clear();
+                }
+            }
+            self.push_all_collaboration_overlays();
+        }
     }
 
     pub fn is_input_allowed(&self) -> bool {
@@ -2288,6 +2305,7 @@ impl SessionRegistry {
     }
 
     pub fn set_ipad_mirror_screen(&self, raw: &str) -> Result<String> {
+        self.ensure_screen_target_not_privacy_blocked(raw)?;
         let normalized = crate::user_config::normalize_mirror_screen_id(raw);
         let prev = {
             let mut g = self.ipad_mirror_screen.lock().unwrap();
@@ -2318,6 +2336,7 @@ impl SessionRegistry {
     }
 
     pub fn set_web_mirror_screen(&self, raw: &str) -> Result<String> {
+        self.ensure_screen_target_not_privacy_blocked(raw)?;
         let normalized = crate::user_config::normalize_mirror_screen_id(raw);
         let prev = {
             let mut g = self.web_mirror_screen.lock().unwrap();

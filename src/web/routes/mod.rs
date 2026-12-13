@@ -290,6 +290,8 @@ pub(super) struct UpdateSettingsReq {
     wifi_send_timeout_secs: Option<u64>,
     power_policy: Option<crate::user_config::PowerPolicyConfig>,
     low_power_policy: Option<crate::user_config::LowPowerConfig>,
+    #[serde(default)]
+    host_hud: Option<crate::user_config::HostHudConfig>,
     trust_ttl_hours: Option<u64>,
     trust_cleanup_mins: Option<u64>,
     admin_cookie_ttl_hours: Option<u64>,
@@ -407,6 +409,8 @@ fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
         | ("POST", "/api/admin/auto-screenshot/stop")
         | ("GET", "/api/admin/windows")
         | ("POST", "/api/admin/windows/activate")
+        | ("POST", "/api/admin/windows/privacy-blur")
+        | ("POST", "/api/admin/displays/identify")
         | ("POST", "/api/admin/annotations/host-draw")
         | ("POST", "/api/admin/annotations/ipad-draw")
         | ("POST", "/api/admin/annotations/undo")
@@ -2185,14 +2189,38 @@ fn handle_admin_diagnostics_clear_crash(ctx: &mut RouteCtx) -> Result<()> {
     )
 }
 
+pub(super) fn enrich_shareable_windows_with_privacy_blur(
+    windows: &[crate::platform::ShareableWindowInfo],
+    blurred_windows: &[u32],
+) -> Vec<serde_json::Value> {
+    windows
+        .iter()
+        .map(|w| {
+            let mut v = serde_json::to_value(w).unwrap_or_default();
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert(
+                    "privacy_blurred".to_string(),
+                    serde_json::json!(blurred_windows.binary_search(&w.id).is_ok()),
+                );
+            }
+            v
+        })
+        .collect()
+}
+
 fn handle_admin_windows_list(ctx: &mut RouteCtx) -> Result<()> {
+    let windows = ctx.state.registry.list_shareable_windows();
+    let blurred = ctx.state.registry.privacy_blurred_windows();
+    let windows_json = enrich_shareable_windows_with_privacy_blur(&windows, &blurred);
     send_json(
         &mut ctx.stream,
         "200 OK",
         &[],
         &serde_json::json!({
             "supported": ctx.state.registry.supports_window_capture(),
-            "windows": ctx.state.registry.list_shareable_windows(),
+            "privacy_blur_enabled": ctx.state.registry.is_privacy_blur_enabled(),
+            "privacy_blurred_windows": blurred,
+            "windows": windows_json,
         }),
     )
 }
@@ -2371,12 +2399,16 @@ fn handle_admin_windows_activate(ctx: &mut RouteCtx) -> Result<()> {
         parsed.window_id,
         parsed.target_screen.as_deref(),
     ) {
-        Ok(windows) => send_json(
-            &mut ctx.stream,
-            "200 OK",
-            &[],
-            &serde_json::json!({ "ok": true, "windows": windows }),
-        ),
+        Ok(windows) => {
+            let blurred = ctx.state.registry.privacy_blurred_windows();
+            let windows_json = enrich_shareable_windows_with_privacy_blur(&windows, &blurred);
+            send_json(
+                &mut ctx.stream,
+                "200 OK",
+                &[],
+                &serde_json::json!({ "ok": true, "windows": windows_json }),
+            )
+        }
         Err(e) => send_json(
             &mut ctx.stream,
             "400 Bad Request",
@@ -2384,6 +2416,60 @@ fn handle_admin_windows_activate(ctx: &mut RouteCtx) -> Result<()> {
             &serde_json::json!({ "error": format!("{e:#}") }),
         ),
     }
+}
+
+fn handle_admin_windows_privacy_blur(ctx: &mut RouteCtx) -> Result<()> {
+    #[derive(serde::Deserialize, Default)]
+    struct Req {
+        #[serde(default)]
+        window_id: Option<u32>,
+        #[serde(default)]
+        blurred: Option<bool>,
+        #[serde(default)]
+        enabled: Option<bool>,
+        #[serde(default)]
+        clear_all: bool,
+    }
+    let parsed: Req = if ctx.req.body.is_empty() {
+        Req::default()
+    } else {
+        match serde_json::from_slice(&ctx.req.body) {
+            Ok(v) => v,
+            Err(_) => return send_invalid_json(&mut ctx.stream),
+        }
+    };
+    let (privacy_blur_enabled, privacy_blurred_windows, evicted_viewers) =
+        ctx.state.registry.update_privacy_blur(
+            parsed.window_id,
+            parsed.blurred,
+            parsed.enabled,
+            parsed.clear_all,
+        );
+    send_json(
+        &mut ctx.stream,
+        "200 OK",
+        &[],
+        &serde_json::json!({
+            "ok": true,
+            "privacy_blur_enabled": privacy_blur_enabled,
+            "privacy_blurred_windows": privacy_blurred_windows,
+            "evicted_viewers": evicted_viewers,
+        }),
+    )
+}
+
+fn handle_admin_displays_identify(ctx: &mut RouteCtx) -> Result<()> {
+    let displays = ctx.state.registry.trigger_identify_displays();
+    send_json(
+        &mut ctx.stream,
+        "200 OK",
+        &[],
+        &serde_json::json!({
+            "ok": true,
+            "count": displays.len(),
+            "displays": displays,
+        }),
+    )
 }
 
 fn handle_admin_screens_browse_route(ctx: &mut RouteCtx) -> Result<()> {
@@ -2434,6 +2520,18 @@ fn handle_admin_screens_ws(mut ctx: RouteCtx) -> Result<()> {
     let screen_id_opt = if raw_screen.is_empty() || raw_screen.eq_ignore_ascii_case("default") {
         None
     } else {
+        if let Err(e) = ctx
+            .state
+            .registry
+            .ensure_screen_target_not_privacy_blocked(&raw_screen)
+        {
+            return send_json(
+                &mut ctx.stream,
+                "400 Bad Request",
+                &[],
+                &serde_json::json!({ "error": format!("{e:#}") }),
+            );
+        }
         match ctx.state.registry.resolve_browse_screen(&raw_screen) {
             Ok((sid, _, _, _)) => Some(sid),
             Err(e) => {
@@ -2581,6 +2679,8 @@ fn dispatch_admin_post_annotation_route(ctx: &mut RouteCtx) -> Result<()> {
         "/api/admin/annotations/clear" => handle_admin_annotations_clear(ctx),
         "/api/admin/hotkeys/trigger" => handle_admin_hotkeys_trigger(ctx),
         "/api/admin/windows/activate" => handle_admin_windows_activate(ctx),
+        "/api/admin/windows/privacy-blur" => handle_admin_windows_privacy_blur(ctx),
+        "/api/admin/displays/identify" => handle_admin_displays_identify(ctx),
         _ => send_not_found(&mut ctx.stream),
     }
 }
@@ -2675,6 +2775,7 @@ fn dispatch_admin_post_route(ctx: &mut RouteCtx) -> Result<()> {
     if path.starts_with("/api/admin/annotations/")
         || path.starts_with("/api/admin/hotkeys/")
         || path.starts_with("/api/admin/windows/")
+        || path.starts_with("/api/admin/displays/")
     {
         return dispatch_admin_post_annotation_route(ctx);
     }
@@ -2786,6 +2887,8 @@ mod route_policy_tests {
             ("POST", "/api/admin/system/check-update"),
             ("POST", "/api/admin/system/update"),
             ("POST", "/api/admin/daemon/restart"),
+            ("POST", "/api/admin/windows/privacy-blur"),
+            ("POST", "/api/admin/displays/identify"),
         ] {
             let pol = route_policy(m, path).expect("system/daemon route must be in allowlist");
             assert!(pol.allows_scope(ListenerScope::Admin));

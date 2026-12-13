@@ -61,6 +61,7 @@ impl SessionRegistry {
         key: &str,
         raw_screen: Option<&str>,
     ) -> Result<Option<String>> {
+        self.ensure_optional_screen_target_not_privacy_blocked(raw_screen)?;
         let normalized = normalize_ipad_target_screen(raw_screen);
         let own_extend_display_id = self.own_extend_display_id(key);
         if let Some(ref sid) = normalized {
@@ -121,6 +122,7 @@ impl SessionRegistry {
         sid: &str,
         own_extend_display_id: Option<u32>,
     ) -> Result<()> {
+        self.ensure_screen_target_not_privacy_blocked(sid)?;
         if let Some(target_ipad) = sid.strip_prefix("ipad:") {
             self.validate_ipad_mirror_source(key, target_ipad.trim())?;
         }
@@ -1232,6 +1234,17 @@ impl SessionRegistry {
             None => self.execute_host_and_input_gesture(&ctx)?,
         };
 
+        let osd_text = outcome
+            .blocked_reason
+            .as_deref()
+            .or(outcome.detail.as_deref())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| ctx.action.describe());
+        let osd_kind = if outcome.blocked_reason.is_some() {
+            "warning"
+        } else {
+            "gesture"
+        };
         *self.last_gesture.lock().unwrap() = Some(super::gestures::LastGestureSnapshot::now(
             ctx.slot,
             &ctx.action,
@@ -1239,6 +1252,7 @@ impl SessionRegistry {
             outcome.detail,
             outcome.blocked_reason,
         ));
+        self.emit_host_hud_osd(0, osd_text, osd_kind);
         Ok(outcome.disconnected)
     }
 
@@ -1257,6 +1271,7 @@ impl SessionRegistry {
                 None,
                 Some("已关闭远程触控".to_string()),
             ));
+            self.emit_host_hud_osd(0, "已关闭远程触控", "warning");
             return false;
         }
         if !ctx.has_accessibility {
@@ -1270,6 +1285,7 @@ impl SessionRegistry {
                 None,
                 Some("缺少系统辅助功能权限".to_string()),
             ));
+            self.emit_host_hud_osd(0, "缺少系统辅助功能权限", "warning");
             return false;
         }
         true

@@ -13532,3 +13532,232 @@ fn multi_viewer_bidirectional_screen_annotations_and_unique_colors_e2e() {
     web.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phase2_dual_layer_hud_and_privacy_blur_non_bypassable_e2e() {
+    use idis::platform::ShareableWindowInfo;
+    use idis::web::{start_web_server, LogBuffer};
+
+    let dir = std::env::temp_dir().join(format!(
+        "idis_phase2_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let cfg_path = dir.join("idis.yaml");
+
+    let mut cfg = test_config();
+    cfg.web = true;
+    cfg.web_bind = "127.0.0.1:0".to_string();
+    cfg.max_web_viewers = 4;
+    cfg.allow_input = true;
+    cfg.web_screen_mode = Some(idis::config::WebScreenMode::Main);
+    cfg.config_file = Some(cfg_path.to_string_lossy().into_owned());
+
+    let mock = Arc::new(MockBackend::default());
+    mock.shareable_windows.lock().unwrap().push(ShareableWindowInfo {
+        id: 777,
+        app: "SecretChat".to_string(),
+        title: "Confidential".to_string(),
+        width: 800,
+        height: 600,
+        on_screen: true,
+    });
+    let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+    SessionRegistry::attach_global_hotkey_dispatcher(&reg);
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("p2adm99".to_string()),
+        Some("p2view99".to_string()),
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .expect("start web");
+    let admin_addr = web.addr;
+
+    fn http_call_full(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, Vec<String>, String) {
+        use std::io::{Read, Write};
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let b = body.unwrap_or("");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nConnection: close\r\n"
+        );
+        if let Some(c) = cookie {
+            req.push_str(&format!("Cookie: {c}\r\n"));
+        }
+        if !b.is_empty() {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(b);
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let set_cookies = head
+            .lines()
+            .filter_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.eq_ignore_ascii_case("set-cookie") {
+                    Some(v.trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        (code, set_cookies, resp_body.to_string())
+    }
+
+    let (cl, hl, _) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        Some(r#"{"token":"p2adm99"}"#),
+    );
+    assert_eq!(cl, 200);
+    let admin_cookie = hl
+        .iter()
+        .find_map(|h| h.split(';').next().filter(|p| p.starts_with("idis_admin=")))
+        .unwrap()
+        .to_string();
+
+    // 1) Mark window:777 privacy blurred -> collaboration overlay receives privacy_window_ids=[777],
+    //    and single-window browse is HARD-BLOCKED!
+    let (cb, _, bb) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/windows/privacy-blur",
+        Some(&admin_cookie),
+        Some(r#"{"window_id":777,"blurred":true}"#),
+    );
+    assert_eq!(cb, 200, "privacy-blur POST failed: {bb}");
+    assert!(reg.is_window_privacy_protected(777));
+    assert!(
+        mock.recorded_annotation_updates
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, j)| j.contains(r#""privacy_blur_enabled":true"#) && j.contains("[777]")),
+        "collaboration overlay must receive privacy_window_ids=[777]"
+    );
+
+    let (cbr, _, bbr) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/screens/browse",
+        Some(&admin_cookie),
+        Some(r#"{"screen_id":"window:777"}"#),
+    );
+    assert_eq!(cbr, 400, "privacy-blurred window MUST hard-block single-window browse: {bbr}");
+    assert!(bbr.contains("隐私磨砂"), "error message should explain privacy blur block: {bbr}");
+
+    // 2) Turn privacy blur off -> viewer switches onto window:777 -> re-enabling privacy blur
+    //    immediately evicts/switches that viewer off window:777!
+    let (c_off, _, _) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/windows/privacy-blur",
+        Some(&admin_cookie),
+        Some(r#"{"enabled":false}"#),
+    );
+    assert_eq!(c_off, 200);
+    let sub = reg
+        .subscribe_web_stream("127.0.0.1:50001".parse().unwrap(), Some("fp:p2v1".into()))
+        .expect("subscribe viewer");
+    let vid = sub.id;
+    assert!(reg.set_web_viewer_target_screen(vid, Some("window:777")).is_ok());
+    let (c_on, _, b_on) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/windows/privacy-blur",
+        Some(&admin_cookie),
+        Some(r#"{"enabled":true}"#),
+    );
+    assert_eq!(c_on, 200, "re-enable privacy blur failed: {b_on}");
+    let v_on: serde_json::Value = serde_json::from_str(&b_on).unwrap();
+    assert!(v_on["evicted_viewers"].as_u64().unwrap_or(0) >= 1, "re-enabling privacy blur must evict/switch viewer off window:777: {b_on}");
+    let cur_target = reg
+        .list_web_viewers()
+        .into_iter()
+        .find(|v| v.id == vid)
+        .and_then(|v| v.target_screen);
+    assert_ne!(cur_target.as_deref(), Some("window:777"), "viewer must no longer target privacy-blurred window:777");
+
+    // 3) Identify Displays pushes Host-only HUD `identify` card
+    mock.recorded_host_hud_updates.lock().unwrap().clear();
+    let (cid, _, bid) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/displays/identify",
+        Some(&admin_cookie),
+        Some(r#"{}"#),
+    );
+    assert_eq!(cid, 200, "displays/identify failed: {bid}");
+    assert!(
+        mock.recorded_host_hud_updates
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, j)| j.contains(r#""identify""#) && j.contains(r#""number":1"#)),
+        "POST /api/admin/displays/identify must push identify card to Host HUD"
+    );
+
+    // 4) Remote keyboard/mouse mouse_down emits click ripple; low_power keeps privacy blur ON while suppressing ripples
+    assert!(reg.set_web_viewer_control(vid, true).unwrap());
+    mock.recorded_annotation_updates.lock().unwrap().clear();
+    let ok_inj = reg
+        .inject_web_viewer_normalized_input(vid, "down", Some(0.4), Some(0.5), false, 0.0, 0.0, None, None, None, 0)
+        .unwrap();
+    assert!(ok_inj);
+    assert!(
+        mock.recorded_annotation_updates
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, j)| j.contains(r#""ripples":[{"#)),
+        "remote mouse_down must emit click ripple to collaboration overlay"
+    );
+
+    // 5) Persist host_hud via POST /api/admin/settings & verify low_power never disables privacy blur
+    let (chud, _, bhud) = http_call_full(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(r#"{"host_hud":{"show_osd":false,"show_share_badge":true,"show_click_ripples":false},"low_power":true}"#),
+    );
+    assert_eq!(chud, 200, "save host_hud & low_power failed: {bhud}");
+    assert!(reg.is_window_privacy_protected(777), "low_power MUST NEVER disable window privacy blur");
+    let yaml = std::fs::read_to_string(&cfg_path).unwrap();
+    let parsed = idis::user_config::UserConfigFile::from_yaml_str(&yaml).unwrap();
+    assert!(!parsed.host_hud.show_osd);
+    assert!(parsed.host_hud.show_share_badge);
+    assert!(!parsed.host_hud.show_click_ripples);
+
+    drop(sub);
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}

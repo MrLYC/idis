@@ -99,11 +99,46 @@ function keyEventToCanonicalCombo(e: KeyboardEvent, opts: KeyComboOptions = {}):
   return `${mods.join('+')}+${main}`;
 }
 
+const HOTKEY_ACTION_LABELS: Record<GlobalHotkeyActionKind, string> = {
+  toggle_host_draw: '启用/暂停本机屏幕涂鸦',
+  toggle_annotations_enabled: '全局启用/暂停屏幕涂鸦',
+  clear_all_annotations: '清理全部屏幕涂鸦',
+  toggle_annotation: '切换 iPad 涂鸦模式',
+  clear_annotations: '清空当前屏涂鸦',
+  toggle_pause: '暂停或恢复 iPad 投屏',
+  disconnect: '彻底断开 iPad 投屏',
+  toggle_input: '开关键鼠模式',
+  toggle_low_power: '开关省电模式',
+  cycle_preset: '循环切换预设',
+  apply_preset: '应用指定预设',
+  request_keyframe: '立即刷新画面',
+  screenshot: '截屏并保存',
+  toggle_auto_screenshot: '开关持续截屏',
+  lock_host: '锁定电脑屏幕',
+  close_web_sharing: '暂停网页观看',
+  toggle_privacy_blur: '开关窗口隐私磨砂',
+  identify_displays: '识别所有屏幕',
+  hotkey: '转发自定义快捷键',
+  right_click: '模拟鼠标右键',
+  scroll: '垂直滚轮滚动',
+};
+
+function describeAction(action: GlobalHotkeyAction | string): string {
+  if (typeof action === 'string') {
+    return HOTKEY_ACTION_LABELS[action as GlobalHotkeyActionKind] || action;
+  }
+  const base = HOTKEY_ACTION_LABELS[action.kind] || action.kind;
+  if (action.kind === 'apply_preset' && action.preset) return `${base}（${action.preset}）`;
+  if (action.kind === 'hotkey' && action.keys) return `${base}（${action.keys}）`;
+  return base;
+}
+
 function defaultActionForKind(kind: GlobalHotkeyActionKind, firstPreset: string): GlobalHotkeyAction {
   if (kind === 'apply_preset') return { kind, preset: firstPreset };
   if (kind === 'toggle_auto_screenshot') return { kind, use_ipad_screen: true };
   if (kind === 'hotkey') return { kind, keys: 'ctrl+left', move_cursor_to_ipad: false };
   if (kind === 'scroll') return { kind, delta: -120 };
+  if (kind === 'toggle_privacy_blur' || kind === 'identify_displays') return { kind };
   return { kind };
 }
 
@@ -461,6 +496,8 @@ function GlobalHotkeyRow({
               <option value="toggle_auto_screenshot">开关持续截屏</option>
               <option value="lock_host">锁定电脑屏幕</option>
               <option value="close_web_sharing">暂停网页观看</option>
+              <option value="toggle_privacy_blur">开关窗口隐私磨砂</option>
+              <option value="identify_displays">识别所有屏幕</option>
             </optgroup>
             <optgroup label="键鼠转发（需开启键鼠模式）">
               <option value="hotkey">转发自定义快捷键</option>
@@ -818,7 +855,7 @@ export function HotkeysCard({ state, syncGen = 0, onRefresh }: HotkeysCardProps)
           <span>最近触发：</span>
           <code>{lastHk.keys || lastHk.id}</code>
           <span> → </span>
-          <strong>{lastHk.action}</strong>
+          <strong>{describeAction(lastHk.action)}</strong>
           {lastHk.blocked_reason ? (
             <span class="badge warn" style={{ marginLeft: '6px' }}>{lastHk.blocked_reason}</span>
           ) : lastHk.detail ? (

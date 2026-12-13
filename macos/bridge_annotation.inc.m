@@ -1,15 +1,33 @@
-// Native macOS per-display transparent click-through annotation overlay.
-// Supports simultaneous multi-viewer strokes (each in its assigned color), auto-fading
-// laser strokes, and optional Host local mouse/trackpad drawing mode (Esc to exit).
+// Native macOS per-display dual-layer transparent overlay + global hotkeys.
+//
+// Layer 1 — Collaboration Layer (`IDAnnotationPanel` / `IDAnnotationOverlayView`):
+//   - `NSWindowSharingReadOnly` (captured by ScreenCaptureKit & continuous screenshots, visible to Host & Viewers).
+//   - Subview order: `blurContainerView` (reusable `NSVisualEffectView` single-window frosted-glass privacy blur
+//     with live Z-order exposed-region tracking) BELOW `IDAnnotationOverlayView` (click ripples + smooth Bezier strokes).
+//   - Zero screen border highlight and zero Host-only status pills.
+//
+// Layer 2 — Host-Only HUD Layer (`IDHostHudPanel` / `IDHostHudView`):
+//   - `NSWindowSharingNone`, `ignoresMouseEvents = YES`, `level = NSScreenSaverWindowLevel + 1`.
+//   - Visible ONLY on the Host Mac; NEVER captured by ScreenCaptureKit, viewer streams, or continuous screenshots.
+//   - Renders Host-only draw status pill, share badge, transient OSD toast, and screen-identify card.
+
+#import <QuartzCore/QuartzCore.h>
 
 #define ID_MAX_GLOBAL_HOTKEYS 32
+#define ID_PRIVACY_MAX_BLUR_RECTS 24u
+#define ID_PRIVACY_BADGE_TAG 9001
+
 typedef void (*id_annotation_host_cb_t)(uint32_t display_id, int32_t kind, float x, float y);
 typedef void (*id_global_hotkey_cb_t)(int32_t slot_id, uint32_t cursor_display_id);
+
 static os_unfair_lock gAnnotCbLock = OS_UNFAIR_LOCK_INIT;
 static id_annotation_host_cb_t gAnnotHostCb = NULL;
 static id_global_hotkey_cb_t gGlobalHotkeyCb = NULL;
 static EventHandlerRef gGlobalHotkeyHandlerRef = NULL;
 static EventHotKeyRef gGlobalHotkeyRefs[ID_MAX_GLOBAL_HOTKEYS] = { NULL };
+
+// Forward declarations for helpers shared between view/panel implementations.
+static void id_annotation_hide_panel_if_idle(NSWindow *win);
 
 static BOOL id_annotation_has_gui_session(void) {
     CFDictionaryRef sess = CGSessionCopyCurrentDictionary();
@@ -18,9 +36,39 @@ static BOOL id_annotation_has_gui_session(void) {
     return YES;
 }
 
+static void id_annotation_ensure_nsapp(void) {
+    if (!NSApp) {
+        [NSApplication sharedApplication];
+    }
+}
+
 static uint64_t id_annotation_unix_ms(void) {
     NSTimeInterval sec = [[NSDate date] timeIntervalSince1970];
     return sec > 0.0 ? (uint64_t)(sec * 1000.0) : 0ULL;
+}
+
+static NSString *id_annotation_dict_string(NSDictionary *dict, NSString *key, NSString *fallback) {
+    if (![dict isKindOfClass:[NSDictionary class]]) return fallback;
+    id raw = dict[key];
+    if ([raw isKindOfClass:[NSString class]] && [(NSString *)raw length] > 0) {
+        return (NSString *)raw;
+    }
+    return fallback;
+}
+
+static uint64_t id_annotation_dict_u64(NSDictionary *dict, NSString *key) {
+    if (![dict isKindOfClass:[NSDictionary class]]) return 0ULL;
+    id raw = dict[key];
+    return [raw isKindOfClass:[NSNumber class]] ? [raw unsignedLongLongValue] : 0ULL;
+}
+
+static CGFloat id_annotation_fade_alpha(uint64_t nowMs, uint64_t expiresMs, uint64_t fadeMs) {
+    if (expiresMs == 0ULL || nowMs >= expiresMs) return 0.0;
+    uint64_t rem = expiresMs - nowMs;
+    if (fadeMs > 0ULL && rem < fadeMs) {
+        return (CGFloat)rem / (CGFloat)fadeMs;
+    }
+    return 1.0;
 }
 
 static void id_annotation_parse_hex(NSString *hex, CGFloat *r, CGFloat *g, CGFloat *b) {
@@ -62,9 +110,356 @@ static uint8_t id_annotation_event_mod_mask(NSEventModifierFlags flags) {
     return mask;
 }
 
+static NSRect id_annotation_cocoa_frame_for_display(uint32_t displayID) {
+    CGRect cgBounds = CGDisplayBounds((CGDirectDisplayID)displayID);
+    if (cgBounds.size.width < 64.0 || cgBounds.size.height < 64.0) {
+        return NSZeroRect;
+    }
+    CGFloat mainH = CGDisplayBounds(CGMainDisplayID()).size.height;
+    if (mainH < 64.0) mainH = cgBounds.size.height;
+    CGFloat cocoaY = mainH - (cgBounds.origin.y + cgBounds.size.height);
+    return NSMakeRect(cgBounds.origin.x, cocoaY, cgBounds.size.width, cgBounds.size.height);
+}
+
+// =========================================================================
+// Layer 1 Helpers: Z-order Exposed-Region Privacy Blur Geometry
+// =========================================================================
+
+static void id_append_nonempty_rect(
+    NSMutableArray<NSValue *> *out,
+    NSUInteger maxRects,
+    CGFloat x,
+    CGFloat y,
+    CGFloat w,
+    CGFloat h
+) {
+    if (out.count >= maxRects || w < 2.0 || h < 2.0) return;
+    [out addObject:[NSValue valueWithRect:NSMakeRect(x, y, w, h)]];
+}
+
+static void id_subtract_one_rect(
+    CGRect r,
+    CGRect occ,
+    NSMutableArray<NSValue *> *out,
+    NSUInteger maxRects
+) {
+    if (out.count >= maxRects) return;
+    CGRect inter = CGRectIntersection(r, occ);
+    if (CGRectIsNull(inter) || CGRectIsEmpty(inter) || inter.size.width < 1.0 || inter.size.height < 1.0) {
+        [out addObject:[NSValue valueWithRect:NSRectFromCGRect(r)]];
+        return;
+    }
+
+    CGFloat rx0 = CGRectGetMinX(r), rx1 = CGRectGetMaxX(r);
+    CGFloat ry0 = CGRectGetMinY(r), ry1 = CGRectGetMaxY(r);
+    CGFloat ix0 = CGRectGetMinX(inter), ix1 = CGRectGetMaxX(inter);
+    CGFloat iy0 = CGRectGetMinY(inter), iy1 = CGRectGetMaxY(inter);
+
+    // Top, bottom, left-middle, right-middle disjoint strips of (R \ occ).
+    id_append_nonempty_rect(out, maxRects, rx0, ry0, rx1 - rx0, iy0 - ry0);
+    id_append_nonempty_rect(out, maxRects, rx0, iy1, rx1 - rx0, ry1 - iy1);
+    id_append_nonempty_rect(out, maxRects, rx0, iy0, ix0 - rx0, iy1 - iy0);
+    id_append_nonempty_rect(out, maxRects, ix1, iy0, rx1 - ix1, iy1 - iy0);
+}
+
+static NSArray<NSValue *> *id_subtract_rect_from_list(
+    NSArray<NSValue *> *rects,
+    CGRect occ,
+    NSUInteger maxRects
+) {
+    NSMutableArray<NSValue *> *out = [NSMutableArray arrayWithCapacity:rects.count];
+    for (NSValue *val in rects) {
+        if (out.count >= maxRects) break;
+        id_subtract_one_rect(NSRectToCGRect([val rectValue]), occ, out, maxRects);
+    }
+    return out;
+}
+
+static NSArray<NSValue *> *id_exposed_rects_for_target(
+    CGRect clipped,
+    NSArray<NSValue *> *occluders,
+    NSUInteger maxRects
+) {
+    NSArray<NSValue *> *list = @[ [NSValue valueWithRect:NSRectFromCGRect(clipped)] ];
+    for (NSValue *occVal in occluders) {
+        list = id_subtract_rect_from_list(list, NSRectToCGRect([occVal rectValue]), maxRects);
+        if (list.count == 0) break;
+    }
+    return list;
+}
+
+static NSUInteger id_largest_rect_index(NSArray<NSValue *> *rects) {
+    NSUInteger bestIdx = 0;
+    CGFloat bestArea = -1.0;
+    for (NSUInteger i = 0; i < rects.count; i++) {
+        CGRect r = NSRectToCGRect([rects[i] rectValue]);
+        CGFloat area = r.size.width * r.size.height;
+        if (area > bestArea) {
+            bestArea = area;
+            bestIdx = i;
+        }
+    }
+    return bestIdx;
+}
+
+static void id_append_exposed_cocoa_rects(
+    NSArray<NSValue *> *exposed,
+    CGRect dispBounds,
+    NSMutableArray<NSDictionary *> *out,
+    NSUInteger maxTotal
+) {
+    if (exposed.count == 0 || out.count >= maxTotal) return;
+    NSUInteger largestIdx = id_largest_rect_index(exposed);
+    for (NSUInteger i = 0; i < exposed.count && out.count < maxTotal; i++) {
+        CGRect cgR = NSRectToCGRect([exposed[i] rectValue]);
+        if (cgR.size.width < 2.0 || cgR.size.height < 2.0) continue;
+        CGFloat localX = cgR.origin.x - dispBounds.origin.x;
+        CGFloat localTop = cgR.origin.y - dispBounds.origin.y;
+        CGFloat localCocoaY = dispBounds.size.height - (localTop + cgR.size.height);
+        NSRect cocoaRect = NSMakeRect(localX, localCocoaY, cgR.size.width, cgR.size.height);
+        BOOL showBadge = (i == largestIdx && cocoaRect.size.width >= 110.0 && cocoaRect.size.height >= 36.0);
+        [out addObject:@{
+            @"rect": [NSValue valueWithRect:cocoaRect],
+            @"badge": @(showBadge),
+        }];
+    }
+}
+
+static BOOL id_window_clipped_bounds(NSDictionary *win, CGRect dispBounds, CGRect *outClipped) {
+    id rawBounds = win[(id)kCGWindowBounds];
+    if (![rawBounds isKindOfClass:[NSDictionary class]]) return NO;
+    CGRect cgRect = CGRectZero;
+    if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)rawBounds, &cgRect)) {
+        return NO;
+    }
+    CGRect clipped = CGRectIntersection(cgRect, dispBounds);
+    if (CGRectIsNull(clipped) || CGRectIsEmpty(clipped) || clipped.size.width < 2.0 || clipped.size.height < 2.0) {
+        return NO;
+    }
+    *outClipped = clipped;
+    return YES;
+}
+
+static BOOL id_is_normal_occluder_window(NSDictionary *win) {
+    int layer = [win[(id)kCGWindowLayer] intValue];
+    if (layer != 0) return NO;
+    id rawAlpha = win[(id)kCGWindowAlpha];
+    double alpha = [rawAlpha isKindOfClass:[NSNumber class]] ? [rawAlpha doubleValue] : 1.0;
+    return alpha > 0.05;
+}
+
+static NSArray<NSDictionary *> *id_compute_privacy_blur_rects_for_display(
+    uint32_t displayID,
+    NSSet<NSNumber *> *targetIDs
+) {
+    if (displayID == 0 || targetIDs.count == 0) return @[];
+    CGRect dispBounds = CGDisplayBounds((CGDirectDisplayID)displayID);
+    if (dispBounds.size.width < 64.0 || dispBounds.size.height < 64.0) return @[];
+
+    CFArrayRef winList = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID
+    );
+    if (!winList) return @[];
+
+    NSArray *windows = (__bridge NSArray *)winList;
+    pid_t selfPid = getpid();
+    NSMutableArray<NSValue *> *occluders = [NSMutableArray array];
+    NSMutableArray<NSDictionary *> *results = [NSMutableArray array];
+
+    for (id item in windows) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *win = (NSDictionary *)item;
+        if ((pid_t)[win[(id)kCGWindowOwnerPID] intValue] == selfPid) continue;
+
+        CGRect clipped = CGRectZero;
+        if (!id_window_clipped_bounds(win, dispBounds, &clipped)) continue;
+
+        uint32_t wid = (uint32_t)[win[(id)kCGWindowNumber] unsignedIntValue];
+        if ([targetIDs containsObject:@(wid)]) {
+            if (results.count < ID_PRIVACY_MAX_BLUR_RECTS) {
+                NSArray<NSValue *> *exposed = id_exposed_rects_for_target(clipped, occluders, ID_PRIVACY_MAX_BLUR_RECTS);
+                id_append_exposed_cocoa_rects(exposed, dispBounds, results, ID_PRIVACY_MAX_BLUR_RECTS);
+            }
+            [occluders addObject:[NSValue valueWithRect:NSRectFromCGRect(clipped)]];
+        } else if (id_is_normal_occluder_window(win)) {
+            [occluders addObject:[NSValue valueWithRect:NSRectFromCGRect(clipped)]];
+        }
+    }
+
+    CFRelease(winList);
+    return results;
+}
+
+// =========================================================================
+// Layer 1 Helpers: Click Ripples & Smooth Bezier Strokes
+// =========================================================================
+
+static NSUInteger id_annotation_count_active_ripples(
+    NSArray<NSDictionary *> *ripples,
+    uint64_t nowMs,
+    uint64_t maxAgeMs
+) {
+    NSUInteger count = 0;
+    for (id item in ripples) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        uint64_t tsMs = id_annotation_dict_u64((NSDictionary *)item, @"ts_ms");
+        if (tsMs == 0ULL || tsMs > nowMs + 500ULL) continue;
+        uint64_t age = (nowMs >= tsMs) ? (nowMs - tsMs) : 0ULL;
+        if (age < maxAgeMs) count++;
+    }
+    return count;
+}
+
+static BOOL id_annotation_has_active_laser(NSArray<NSDictionary *> *strokes, uint64_t nowMs) {
+    for (id item in strokes) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSDictionary *st = (NSDictionary *)item;
+        if (![st[@"laser"] boolValue]) continue;
+        BOOL finished = [st[@"finished"] boolValue];
+        uint64_t updatedMs = id_annotation_dict_u64(st, @"updated_ms");
+        if (!finished || nowMs <= updatedMs + 2800ULL) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static CGFloat id_annotation_stroke_alpha(NSDictionary *st, uint64_t nowMs) {
+    BOOL isLaser = [st[@"laser"] boolValue];
+    BOOL finished = [st[@"finished"] boolValue];
+    uint64_t updatedMs = id_annotation_dict_u64(st, @"updated_ms");
+    if (!isLaser || !finished || nowMs <= updatedMs) {
+        return 1.0;
+    }
+    uint64_t age = nowMs - updatedMs;
+    if (age >= 2800ULL) return 0.0;
+    if (age > 1500ULL) {
+        return fmax(0.0, 1.0 - ((double)(age - 1500ULL) / 1300.0));
+    }
+    return 1.0;
+}
+
+static void id_annotation_draw_ripple(
+    CGContextRef ctx,
+    NSDictionary *rip,
+    CGFloat w,
+    CGFloat h,
+    uint64_t nowMs
+) {
+    if (![rip isKindOfClass:[NSDictionary class]]) return;
+    uint64_t tsMs = id_annotation_dict_u64(rip, @"ts_ms");
+    if (tsMs == 0ULL || tsMs > nowMs + 500ULL) return;
+    uint64_t age = (nowMs >= tsMs) ? (nowMs - tsMs) : 0ULL;
+    if (age > 500ULL) return;
+
+    double nx = [rip[@"x"] isKindOfClass:[NSNumber class]] ? [rip[@"x"] doubleValue] : -1.0;
+    double ny = [rip[@"y"] isKindOfClass:[NSNumber class]] ? [rip[@"y"] doubleValue] : -1.0;
+    if (nx < 0.0 || nx > 1.0 || ny < 0.0 || ny > 1.0) return;
+
+    double t = (double)age / 500.0;
+    double ease = 1.0 - (1.0 - t) * (1.0 - t);
+    CGFloat radius = (CGFloat)(8.0 + 28.0 * ease);
+    CGFloat alpha = (CGFloat)(0.78 * (1.0 - t));
+    CGFloat cx = (CGFloat)(nx * w);
+    CGFloat cy = (CGFloat)(ny * h);
+
+    CGFloat r = 0.35, g = 0.68, b = 0.96;
+    id_annotation_parse_hex(rip[@"color"], &r, &g, &b);
+
+    CGRect outerRect = CGRectMake(cx - radius, cy - radius, radius * 2.0, radius * 2.0);
+    CGContextSaveGState(ctx);
+    CGContextSetLineWidth(ctx, 4.5);
+    CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.38 * alpha);
+    CGContextStrokeEllipseInRect(ctx, outerRect);
+
+    CGContextSetLineWidth(ctx, 2.5);
+    CGContextSetRGBStrokeColor(ctx, r, g, b, alpha);
+    CGContextStrokeEllipseInRect(ctx, outerRect);
+
+    if (t < 0.75) {
+        CGFloat innerR = radius * 0.56;
+        CGRect innerRect = CGRectMake(cx - innerR, cy - innerR, innerR * 2.0, innerR * 2.0);
+        CGContextSetLineWidth(ctx, 1.5);
+        CGContextSetRGBStrokeColor(ctx, r, g, b, alpha * 0.55);
+        CGContextStrokeEllipseInRect(ctx, innerRect);
+    }
+    CGContextRestoreGState(ctx);
+}
+
+static CGMutablePathRef id_annotation_build_stroke_path(NSArray *pts, CGFloat w, CGFloat h) {
+    NSArray *p0 = pts[0];
+    if (![p0 isKindOfClass:[NSArray class]] || p0.count < 2) return NULL;
+
+    CGMutablePathRef path = CGPathCreateMutable();
+    CGPoint firstPt = CGPointMake([p0[0] doubleValue] * w, [p0[1] doubleValue] * h);
+    CGPathMoveToPoint(path, NULL, firstPt.x, firstPt.y);
+
+    if (pts.count == 1) {
+        CGPathAddLineToPoint(path, NULL, firstPt.x + 0.5, firstPt.y + 0.5);
+        return path;
+    }
+
+    CGPoint prev = firstPt;
+    for (NSUInteger i = 1; i < pts.count; i++) {
+        NSArray *pi = pts[i];
+        if (![pi isKindOfClass:[NSArray class]] || pi.count < 2) continue;
+        CGPoint cur = CGPointMake([pi[0] doubleValue] * w, [pi[1] doubleValue] * h);
+        CGPoint mid = CGPointMake((prev.x + cur.x) * 0.5, (prev.y + cur.y) * 0.5);
+        CGPathAddQuadCurveToPoint(path, NULL, prev.x, prev.y, mid.x, mid.y);
+        prev = cur;
+    }
+    CGPathAddLineToPoint(path, NULL, prev.x, prev.y);
+    return path;
+}
+
+static void id_annotation_draw_stroke(
+    CGContextRef ctx,
+    NSDictionary *st,
+    CGFloat w,
+    CGFloat h,
+    CGFloat scaleFactor,
+    uint64_t nowMs
+) {
+    if (![st isKindOfClass:[NSDictionary class]]) return;
+    NSArray *pts = st[@"points"];
+    if (![pts isKindOfClass:[NSArray class]] || pts.count == 0) return;
+
+    CGFloat alpha = id_annotation_stroke_alpha(st, nowMs);
+    if (alpha <= 0.001) return;
+
+    CGMutablePathRef path = id_annotation_build_stroke_path(pts, w, h);
+    if (!path) return;
+
+    CGFloat r = 0.784, g = 0.361, b = 0.361;
+    id_annotation_parse_hex(st[@"color"], &r, &g, &b);
+    double rawWidth = [st[@"width"] doubleValue];
+    if (rawWidth < 1.5) rawWidth = 4.0;
+    CGFloat strokeW = (CGFloat)rawWidth * scaleFactor;
+
+    // Subtle dark contrast halo so bright ink remains crisp over light desktops.
+    CGContextSaveGState(ctx);
+    CGContextAddPath(ctx, path);
+    CGContextSetLineWidth(ctx, strokeW + 2.5);
+    CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.42 * alpha);
+    CGContextStrokePath(ctx);
+
+    CGContextAddPath(ctx, path);
+    CGContextSetLineWidth(ctx, strokeW);
+    CGContextSetRGBStrokeColor(ctx, r, g, b, alpha);
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
+    CGPathRelease(path);
+}
+
+// =========================================================================
+// Layer 1: IDAnnotationOverlayView & IDAnnotationPanel
+// =========================================================================
+
 @interface IDAnnotationOverlayView : NSView
 @property (nonatomic, assign) uint32_t displayID;
 @property (nonatomic, copy) NSArray<NSDictionary *> *strokes;
+@property (nonatomic, copy) NSArray<NSDictionary *> *ripples;
 @property (nonatomic, assign) BOOL drawMode;
 @property (nonatomic, copy) NSString *drawColor;
 @property (nonatomic, assign) BOOL drawLaser;
@@ -74,8 +469,8 @@ static uint8_t id_annotation_event_mod_mask(NSEventModifierFlags flags) {
 @property (nonatomic, assign) uint8_t exitHotkeyMods;
 @property (nonatomic, copy) NSString *exitHotkeyLabel;
 @property (nonatomic, assign) BOOL suppressDoubleClickStroke;
-@property (nonatomic, strong) NSTimer *laserTimer;
-- (void)refreshLaserTimer;
+@property (nonatomic, strong) NSTimer *animTimer;
+- (void)refreshAnimTimer;
 @end
 
 @implementation IDAnnotationOverlayView
@@ -83,6 +478,8 @@ static uint8_t id_annotation_event_mod_mask(NSEventModifierFlags flags) {
 - (instancetype)initWithFrame:(NSRect)frameRect {
     self = [super initWithFrame:frameRect];
     if (self) {
+        _strokes = @[];
+        _ripples = @[];
         _exitHotkeyVK = 53u;
         _exitHotkeyMods = 0u;
         _exitHotkeyLabel = @"Esc";
@@ -158,38 +555,32 @@ static uint8_t id_annotation_event_mod_mask(NSEventModifierFlags flags) {
     [super keyDown:event];
 }
 
-- (void)refreshLaserTimer {
-    BOOL hasLaser = NO;
+- (void)refreshAnimTimer {
     uint64_t nowMs = id_annotation_unix_ms();
-    for (NSDictionary *st in self.strokes) {
-        if ([st[@"laser"] boolValue]) {
-            BOOL finished = [st[@"finished"] boolValue];
-            uint64_t updatedMs = [st[@"updated_ms"] unsignedLongLongValue];
-            if (!finished || nowMs <= updatedMs + 2800ULL) {
-                hasLaser = YES;
-                break;
-            }
-        }
-    }
-    if (hasLaser) {
-        if (!self.laserTimer) {
+    BOOL hasAnim = id_annotation_has_active_laser(self.strokes, nowMs)
+        || id_annotation_count_active_ripples(self.ripples, nowMs, 520ULL) > 0;
+    if (hasAnim) {
+        if (!self.animTimer) {
             __weak typeof(self) weakSelf = self;
-            self.laserTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 30.0)
-                                                              repeats:YES
-                                                                block:^(NSTimer * _Nonnull t) {
+            self.animTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 30.0)
+                                                             repeats:YES
+                                                               block:^(NSTimer * _Nonnull t) {
                 IDAnnotationOverlayView *strongSelf = weakSelf;
                 if (!strongSelf) {
                     [t invalidate];
                     return;
                 }
                 [strongSelf setNeedsDisplay:YES];
-                [strongSelf refreshLaserTimer];
+                [strongSelf refreshAnimTimer];
             }];
         }
-    } else if (self.laserTimer) {
-        [self.laserTimer invalidate];
-        self.laserTimer = nil;
+        return;
     }
+    if (self.animTimer) {
+        [self.animTimer invalidate];
+        self.animTimer = nil;
+    }
+    id_annotation_hide_panel_if_idle(self.window);
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
@@ -208,103 +599,26 @@ static uint8_t id_annotation_event_mod_mask(NSEventModifierFlags flags) {
     CGContextSetLineCap(ctx, kCGLineCapRound);
     CGContextSetLineJoin(ctx, kCGLineJoinRound);
 
-    for (NSDictionary *st in self.strokes) {
-        NSArray *pts = st[@"points"];
-        if (![pts isKindOfClass:[NSArray class]] || pts.count == 0) continue;
-
-        BOOL isLaser = [st[@"laser"] boolValue];
-        BOOL finished = [st[@"finished"] boolValue];
-        uint64_t updatedMs = [st[@"updated_ms"] unsignedLongLongValue];
-        CGFloat alpha = 1.0;
-        if (isLaser && finished && nowMs > updatedMs) {
-            uint64_t age = nowMs - updatedMs;
-            if (age >= 2800ULL) continue;
-            if (age > 1500ULL) {
-                alpha = fmax(0.0, 1.0 - ((double)(age - 1500ULL) / 1300.0));
-            }
-        }
-
-        CGFloat r = 0.784, g = 0.361, b = 0.361;
-        id_annotation_parse_hex(st[@"color"], &r, &g, &b);
-        double rawWidth = [st[@"width"] doubleValue];
-        if (rawWidth < 1.5) rawWidth = 4.0;
-        CGFloat strokeW = (CGFloat)rawWidth * scaleFactor;
-
-        CGMutablePathRef path = CGPathCreateMutable();
-        NSArray *p0 = pts[0];
-        if (![p0 isKindOfClass:[NSArray class]] || p0.count < 2) {
-            CGPathRelease(path);
-            continue;
-        }
-        CGPoint firstPt = CGPointMake([p0[0] doubleValue] * w, [p0[1] doubleValue] * h);
-        CGPathMoveToPoint(path, NULL, firstPt.x, firstPt.y);
-
-        if (pts.count == 1) {
-            CGPathAddLineToPoint(path, NULL, firstPt.x + 0.5, firstPt.y + 0.5);
-        } else {
-            CGPoint prev = firstPt;
-            for (NSUInteger i = 1; i < pts.count; i++) {
-                NSArray *pi = pts[i];
-                if (![pi isKindOfClass:[NSArray class]] || pi.count < 2) continue;
-                CGPoint cur = CGPointMake([pi[0] doubleValue] * w, [pi[1] doubleValue] * h);
-                CGPoint mid = CGPointMake((prev.x + cur.x) * 0.5, (prev.y + cur.y) * 0.5);
-                CGPathAddQuadCurveToPoint(path, NULL, prev.x, prev.y, mid.x, mid.y);
-                prev = cur;
-            }
-            CGPathAddLineToPoint(path, NULL, prev.x, prev.y);
-        }
-
-        // Subtle dark contrast halo so bright ink remains crisp over light desktops.
-        CGContextSaveGState(ctx);
-        CGContextAddPath(ctx, path);
-        CGContextSetLineWidth(ctx, strokeW + 2.5);
-        CGContextSetRGBStrokeColor(ctx, 0.0, 0.0, 0.0, 0.42 * alpha);
-        CGContextStrokePath(ctx);
-
-        CGContextAddPath(ctx, path);
-        CGContextSetLineWidth(ctx, strokeW);
-        CGContextSetRGBStrokeColor(ctx, r, g, b, alpha);
-        CGContextStrokePath(ctx);
-        CGContextRestoreGState(ctx);
-        CGPathRelease(path);
+    for (NSDictionary *rip in self.ripples) {
+        id_annotation_draw_ripple(ctx, rip, w, h, nowMs);
     }
-
-    if (self.drawMode || self.ipadDrawMode) {
-        // Compact top-center status pill only (no screen border highlight) when direct drawing is active.
-        CGFloat r = 0.784, g = 0.361, b = 0.361;
-        id_annotation_parse_hex(self.drawMode ? self.drawColor : self.ipadDrawColor, &r, &g, &b);
-        CGContextSaveGState(ctx);
-
-        NSString *hkLabel = (self.exitHotkeyLabel.length > 0) ? self.exitHotkeyLabel : @"Esc";
-        NSString *badgeText = self.drawMode
-            ? (self.drawLaser
-                ? [NSString stringWithFormat:@"✦ 本机激光笔涂鸦中 · %@ 退出", hkLabel]
-                : [NSString stringWithFormat:@"✏ 本机涂鸦中 · %@ 退出", hkLabel])
-            : @"✏ iPad 涂鸦中（边缘短滑退出）";
-        NSDictionary *attrs = @{
-            NSFontAttributeName: [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold],
-            NSForegroundColorAttributeName: [NSColor whiteColor],
-        };
-        NSSize textSz = [badgeText sizeWithAttributes:attrs];
-        CGFloat pillW = textSz.width + 28.0;
-        CGFloat pillH = 28.0;
-        CGRect pillRect = CGRectMake((w - pillW) * 0.5, 36.0, pillW, pillH);
-        NSBezierPath *pill = [NSBezierPath bezierPathWithRoundedRect:pillRect xRadius:14.0 yRadius:14.0];
-        [[NSColor colorWithRed:0.06 green:0.09 blue:0.16 alpha:0.86] setFill];
-        [pill fill];
-        [[NSColor colorWithRed:r green:g blue:b alpha:0.95] setStroke];
-        pill.lineWidth = 1.5;
-        [pill stroke];
-        [badgeText drawAtPoint:NSMakePoint(pillRect.origin.x + 14.0, pillRect.origin.y + (pillH - textSz.height) * 0.5)
-                withAttributes:attrs];
-        CGContextRestoreGState(ctx);
+    for (NSDictionary *st in self.strokes) {
+        id_annotation_draw_stroke(ctx, st, w, h, scaleFactor, nowMs);
     }
 }
 
 @end
 
 @interface IDAnnotationPanel : NSPanel
+@property (nonatomic, assign) uint32_t displayID;
+@property (nonatomic, strong) NSView *blurContainerView;
 @property (nonatomic, strong) IDAnnotationOverlayView *overlayView;
+@property (nonatomic, strong) NSMutableArray<NSVisualEffectView *> *blurViews;
+@property (nonatomic, assign) BOOL privacyBlurEnabled;
+@property (nonatomic, copy) NSSet<NSNumber *> *privacyWindowIDs;
+@property (nonatomic, assign) BOOL lowPowerMode;
+@property (nonatomic, strong) NSTimer *privacyTimer;
+@property (nonatomic, assign) NSTimeInterval privacyTimerInterval;
 @end
 
 @implementation IDAnnotationPanel
@@ -318,118 +632,262 @@ static uint8_t id_annotation_event_mod_mask(NSEventModifierFlags flags) {
 
 static NSMutableDictionary<NSNumber *, IDAnnotationPanel *> *gAnnotationPanels = nil;
 
-static NSRect id_annotation_cocoa_frame_for_display(uint32_t displayID) {
-    CGRect cgBounds = CGDisplayBounds((CGDirectDisplayID)displayID);
-    if (cgBounds.size.width < 64.0 || cgBounds.size.height < 64.0) {
-        return NSZeroRect;
+// =========================================================================
+// Layer 1: Privacy Blur Subview Pool & Live Tracking Timer
+// =========================================================================
+
+static NSView *id_annotation_make_blur_badge(void) {
+    NSTextField *lbl = [NSTextField labelWithString:@"🔒 隐私保护"];
+    lbl.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold];
+    lbl.textColor = [NSColor colorWithWhite:1.0 alpha:0.94];
+    lbl.alignment = NSTextAlignmentCenter;
+    [lbl sizeToFit];
+    CGFloat w = ceil(lbl.frame.size.width) + 22.0;
+    CGFloat h = ceil(lbl.frame.size.height) + 10.0;
+    NSView *pill = [[NSView alloc] initWithFrame:NSMakeRect(0.0, 0.0, w, h)];
+    pill.tag = ID_PRIVACY_BADGE_TAG;
+    pill.wantsLayer = YES;
+    pill.layer.backgroundColor = [NSColor colorWithRed:0.06 green:0.09 blue:0.16 alpha:0.76].CGColor;
+    pill.layer.cornerRadius = h * 0.5;
+    pill.layer.masksToBounds = YES;
+    pill.layer.borderWidth = 1.0;
+    pill.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.20].CGColor;
+    lbl.frame = NSMakeRect(
+        floor((w - lbl.frame.size.width) * 0.5),
+        floor((h - lbl.frame.size.height) * 0.5),
+        lbl.frame.size.width,
+        lbl.frame.size.height
+    );
+    [pill addSubview:lbl];
+    pill.hidden = YES;
+    return pill;
+}
+
+static NSVisualEffectView *id_annotation_make_blur_view(NSRect frame) {
+    NSVisualEffectView *vev = [[NSVisualEffectView alloc] initWithFrame:frame];
+    vev.blendingMode = NSVisualEffectBlendingModeBehindWindow;
+    vev.material = NSVisualEffectMaterialHUDWindow;
+    vev.state = NSVisualEffectStateActive;
+    vev.wantsLayer = YES;
+    vev.layer.cornerRadius = 10.0;
+    vev.layer.masksToBounds = YES;
+    vev.layer.borderWidth = 1.0;
+    vev.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.18].CGColor;
+
+    NSView *tint = [[NSView alloc] initWithFrame:vev.bounds];
+    tint.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    tint.wantsLayer = YES;
+    tint.layer.backgroundColor = [NSColor colorWithRed:0.08 green:0.11 blue:0.18 alpha:0.32].CGColor;
+    [vev addSubview:tint];
+
+    [vev addSubview:id_annotation_make_blur_badge()];
+    return vev;
+}
+
+static void id_annotation_layout_blur_badge(NSVisualEffectView *vev, BOOL showBadge) {
+    NSView *badge = [vev viewWithTag:ID_PRIVACY_BADGE_TAG];
+    if (!badge) return;
+    if (!showBadge) {
+        badge.hidden = YES;
+        return;
     }
-    CGFloat mainH = CGDisplayBounds(CGMainDisplayID()).size.height;
-    if (mainH < 64.0) mainH = cgBounds.size.height;
-    CGFloat cocoaY = mainH - (cgBounds.origin.y + cgBounds.size.height);
-    return NSMakeRect(cgBounds.origin.x, cocoaY, cgBounds.size.width, cgBounds.size.height);
+    NSRect b = vev.bounds;
+    NSRect bf = badge.frame;
+    if (b.size.width < bf.size.width + 12.0 || b.size.height < bf.size.height + 10.0) {
+        badge.hidden = YES;
+        return;
+    }
+    badge.frame = NSMakeRect(
+        floor((b.size.width - bf.size.width) * 0.5),
+        floor((b.size.height - bf.size.height) * 0.5),
+        bf.size.width,
+        bf.size.height
+    );
+    badge.hidden = NO;
+}
+
+static void id_annotation_clear_blur_views(IDAnnotationPanel *panel) {
+    for (NSVisualEffectView *vev in panel.blurViews) {
+        [vev removeFromSuperview];
+    }
+    [panel.blurViews removeAllObjects];
+}
+
+static void id_annotation_apply_blur_views(IDAnnotationPanel *panel, NSArray<NSDictionary *> *entries) {
+    NSUInteger needed = entries.count;
+    while (panel.blurViews.count > needed) {
+        NSVisualEffectView *extra = panel.blurViews.lastObject;
+        [extra removeFromSuperview];
+        [panel.blurViews removeLastObject];
+    }
+    for (NSUInteger i = 0; i < needed; i++) {
+        NSDictionary *entry = entries[i];
+        NSRect r = [entry[@"rect"] rectValue];
+        BOOL showBadge = [entry[@"badge"] boolValue];
+        NSVisualEffectView *vev = nil;
+        if (i < panel.blurViews.count) {
+            vev = panel.blurViews[i];
+            if (!NSEqualRects(vev.frame, r)) {
+                vev.frame = r;
+            }
+        } else {
+            vev = id_annotation_make_blur_view(r);
+            [panel.blurContainerView addSubview:vev];
+            [panel.blurViews addObject:vev];
+        }
+        id_annotation_layout_blur_badge(vev, showBadge);
+    }
+}
+
+static void id_annotation_refresh_privacy_blur(IDAnnotationPanel *panel) {
+    if (!panel) return;
+    if (!panel.privacyBlurEnabled || panel.privacyWindowIDs.count == 0) {
+        id_annotation_clear_blur_views(panel);
+        return;
+    }
+    NSArray<NSDictionary *> *rects = id_compute_privacy_blur_rects_for_display(
+        panel.displayID,
+        panel.privacyWindowIDs
+    );
+    id_annotation_apply_blur_views(panel, rects);
+}
+
+static void id_annotation_sync_privacy_timer(IDAnnotationPanel *panel) {
+    if (!panel) return;
+    BOOL active = panel.privacyBlurEnabled && panel.privacyWindowIDs.count > 0;
+    if (!active) {
+        if (panel.privacyTimer) {
+            [panel.privacyTimer invalidate];
+            panel.privacyTimer = nil;
+            panel.privacyTimerInterval = 0.0;
+        }
+        id_annotation_clear_blur_views(panel);
+        return;
+    }
+    NSTimeInterval wantInterval = panel.lowPowerMode ? 0.35 : 0.12;
+    if (panel.privacyTimer && fabs(panel.privacyTimerInterval - wantInterval) < 0.01) {
+        return;
+    }
+    if (panel.privacyTimer) {
+        [panel.privacyTimer invalidate];
+        panel.privacyTimer = nil;
+    }
+    panel.privacyTimerInterval = wantInterval;
+    __weak IDAnnotationPanel *weakPanel = panel;
+    panel.privacyTimer = [NSTimer scheduledTimerWithTimeInterval:wantInterval
+                                                         repeats:YES
+                                                           block:^(NSTimer * _Nonnull t) {
+        IDAnnotationPanel *strongPanel = weakPanel;
+        if (!strongPanel || !strongPanel.privacyBlurEnabled || strongPanel.privacyWindowIDs.count == 0) {
+            [t invalidate];
+            if (strongPanel) {
+                strongPanel.privacyTimer = nil;
+                strongPanel.privacyTimerInterval = 0.0;
+                id_annotation_clear_blur_views(strongPanel);
+            }
+            return;
+        }
+        id_annotation_refresh_privacy_blur(strongPanel);
+    }];
+}
+
+static void id_annotation_hide_panel_if_idle(NSWindow *win) {
+    if (![win isKindOfClass:[IDAnnotationPanel class]]) return;
+    IDAnnotationPanel *panel = (IDAnnotationPanel *)win;
+    IDAnnotationOverlayView *ov = panel.overlayView;
+    BOOL privacyActive = panel.privacyBlurEnabled && panel.privacyWindowIDs.count > 0;
+    uint64_t nowMs = id_annotation_unix_ms();
+    if (!ov.drawMode
+        && ov.strokes.count == 0
+        && id_annotation_count_active_ripples(ov.ripples, nowMs, 520ULL) == 0
+        && !privacyActive) {
+        panel.ignoresMouseEvents = YES;
+        [panel orderOut:nil];
+    }
+}
+
+// =========================================================================
+// Layer 1: Panel Creation, Update, and Lifecycle
+// =========================================================================
+
+static NSSet<NSNumber *> *id_annotation_parse_window_id_set(id rawArr) {
+    if (![rawArr isKindOfClass:[NSArray class]]) return [NSSet set];
+    NSMutableSet<NSNumber *> *set = [NSMutableSet set];
+    for (id item in (NSArray *)rawArr) {
+        if ([item isKindOfClass:[NSNumber class]]) {
+            uint32_t wid = [item unsignedIntValue];
+            if (wid > 0u) [set addObject:@(wid)];
+        }
+    }
+    return [set copy];
+}
+
+static IDAnnotationPanel *id_annotation_create_panel(uint32_t displayID, NSRect frame) {
+    IDAnnotationPanel *panel = [[IDAnnotationPanel alloc]
+        initWithContentRect:frame
+                  styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    panel.opaque = NO;
+    panel.backgroundColor = [NSColor clearColor];
+    panel.hasShadow = NO;
+    panel.level = NSScreenSaverWindowLevel;
+    [panel setSharingType:NSWindowSharingReadOnly];
+    panel.collectionBehavior =
+        NSWindowCollectionBehaviorCanJoinAllSpaces |
+        NSWindowCollectionBehaviorFullScreenAuxiliary |
+        NSWindowCollectionBehaviorStationary |
+        NSWindowCollectionBehaviorIgnoresCycle;
+    panel.hidesOnDeactivate = NO;
+    panel.releasedWhenClosed = NO;
+    panel.displayID = displayID;
+    panel.blurViews = [NSMutableArray array];
+
+    NSRect bounds = NSMakeRect(0.0, 0.0, frame.size.width, frame.size.height);
+    NSView *root = [[NSView alloc] initWithFrame:bounds];
+    root.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+
+    NSView *blurContainer = [[NSView alloc] initWithFrame:bounds];
+    blurContainer.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [root addSubview:blurContainer];
+
+    IDAnnotationOverlayView *view = [[IDAnnotationOverlayView alloc] initWithFrame:bounds];
+    view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    view.displayID = displayID;
+    [root addSubview:view];
+
+    panel.blurContainerView = blurContainer;
+    panel.overlayView = view;
+    panel.contentView = root;
+    return panel;
+}
+
+static void id_annotation_reset_and_hide_panel(IDAnnotationPanel *panel) {
+    if (!panel) return;
+    panel.overlayView.strokes = @[];
+    panel.overlayView.ripples = @[];
+    panel.overlayView.drawMode = NO;
+    panel.overlayView.ipadDrawMode = NO;
+    panel.privacyBlurEnabled = NO;
+    panel.privacyWindowIDs = [NSSet set];
+    panel.lowPowerMode = NO;
+    id_annotation_sync_privacy_timer(panel);
+    [panel.overlayView refreshAnimTimer];
+    panel.ignoresMouseEvents = YES;
+    [panel orderOut:nil];
 }
 
 static void id_annotation_apply_exit_hotkey(IDAnnotationOverlayView *view, NSDictionary *obj) {
     id rawVK = obj[@"exit_hotkey_vk"];
     id rawMods = obj[@"exit_hotkey_mods"];
-    id rawLabel = obj[@"exit_hotkey_label"];
     view.exitHotkeyVK = [rawVK isKindOfClass:[NSNumber class]] ? [rawVK unsignedIntValue] : 53u;
     view.exitHotkeyMods = [rawMods isKindOfClass:[NSNumber class]]
         ? (uint8_t)([rawMods unsignedIntValue] & 0x0Fu)
         : 0u;
-    view.exitHotkeyLabel = ([rawLabel isKindOfClass:[NSString class]] && [rawLabel length] > 0)
-        ? rawLabel
-        : @"Esc";
+    view.exitHotkeyLabel = id_annotation_dict_string(obj, @"exit_hotkey_label", @"Esc");
 }
 
-static void id_annotation_apply_on_main(uint32_t displayID, NSString *jsonStr) {
-    if (!id_annotation_has_gui_session()) return;
-    if (!NSApp) {
-        [NSApplication sharedApplication];
-    }
-    if (!gAnnotationPanels) {
-        gAnnotationPanels = [NSMutableDictionary dictionary];
-    }
-
-    NSData *data = [jsonStr dataUsingEncoding:NSUTF8StringEncoding];
-    NSDictionary *obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-    if (![obj isKindOfClass:[NSDictionary class]]) return;
-
-    BOOL drawMode = [obj[@"draw_mode"] boolValue];
-    NSString *drawColor = [obj[@"draw_color"] isKindOfClass:[NSString class]] ? obj[@"draw_color"] : @"#C85C5C";
-    BOOL drawLaser = [obj[@"draw_laser"] boolValue];
-    BOOL ipadDrawMode = [obj[@"ipad_draw_mode"] boolValue];
-    NSString *ipadDrawColor = [obj[@"ipad_draw_color"] isKindOfClass:[NSString class]] ? obj[@"ipad_draw_color"] : @"#5286B8";
-    NSArray *strokes = [obj[@"strokes"] isKindOfClass:[NSArray class]] ? obj[@"strokes"] : @[];
-
-    NSNumber *key = @(displayID);
-    IDAnnotationPanel *panel = gAnnotationPanels[key];
-
-    if (!drawMode && !ipadDrawMode && strokes.count == 0) {
-        if (panel) {
-            panel.overlayView.strokes = @[];
-            panel.overlayView.drawMode = NO;
-            panel.overlayView.ipadDrawMode = NO;
-            [panel.overlayView refreshLaserTimer];
-            panel.ignoresMouseEvents = YES;
-            [panel orderOut:nil];
-        }
-        return;
-    }
-
-    NSRect frame = id_annotation_cocoa_frame_for_display(displayID);
-    if (frame.size.width < 64.0 || frame.size.height < 64.0) {
-        if (panel) {
-            panel.overlayView.strokes = @[];
-            panel.overlayView.drawMode = NO;
-            panel.overlayView.ipadDrawMode = NO;
-            [panel.overlayView refreshLaserTimer];
-            [panel orderOut:nil];
-        }
-        return;
-    }
-
-    if (!panel) {
-        panel = [[IDAnnotationPanel alloc]
-            initWithContentRect:frame
-                      styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
-                        backing:NSBackingStoreBuffered
-                          defer:NO];
-        panel.opaque = NO;
-        panel.backgroundColor = [NSColor clearColor];
-        panel.hasShadow = NO;
-        panel.level = CGShieldingWindowLevel() - 1;
-        panel.collectionBehavior =
-            NSWindowCollectionBehaviorCanJoinAllSpaces |
-            NSWindowCollectionBehaviorFullScreenAuxiliary |
-            NSWindowCollectionBehaviorStationary |
-            NSWindowCollectionBehaviorIgnoresCycle;
-        panel.hidesOnDeactivate = NO;
-        panel.releasedWhenClosed = NO;
-
-        IDAnnotationOverlayView *view = [[IDAnnotationOverlayView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
-        view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        view.displayID = displayID;
-        panel.overlayView = view;
-        panel.contentView = view;
-        gAnnotationPanels[key] = panel;
-    } else if (!NSEqualRects(panel.frame, frame)) {
-        [panel setFrame:frame display:NO];
-    }
-
-    BOOL prevDraw = panel.overlayView.drawMode;
-    panel.overlayView.displayID = displayID;
-    panel.overlayView.strokes = strokes;
-    panel.overlayView.drawMode = drawMode;
-    panel.overlayView.drawColor = drawColor;
-    panel.overlayView.drawLaser = drawLaser;
-    panel.overlayView.ipadDrawMode = ipadDrawMode;
-    panel.overlayView.ipadDrawColor = ipadDrawColor;
-    id_annotation_apply_exit_hotkey(panel.overlayView, obj);
-    panel.ignoresMouseEvents = !drawMode;
-    [panel.overlayView refreshLaserTimer];
-    [panel.overlayView setNeedsDisplay:YES];
-
+static void id_annotation_sync_panel_focus(IDAnnotationPanel *panel, BOOL drawMode, BOOL prevDraw) {
     if (drawMode) {
         [panel orderFrontRegardless];
         if (!prevDraw) {
@@ -444,6 +902,73 @@ static void id_annotation_apply_on_main(uint32_t displayID, NSString *jsonStr) {
         }
         [panel orderFrontRegardless];
     }
+}
+
+static void id_annotation_apply_on_main(uint32_t displayID, NSString *jsonStr) {
+    if (!id_annotation_has_gui_session()) return;
+    id_annotation_ensure_nsapp();
+    if (!gAnnotationPanels) {
+        gAnnotationPanels = [NSMutableDictionary dictionary];
+    }
+
+    NSData *data = [jsonStr dataUsingEncoding:NSUTF8StringEncoding];
+    NSDictionary *obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![obj isKindOfClass:[NSDictionary class]]) return;
+
+    BOOL drawMode = [obj[@"draw_mode"] boolValue];
+    NSArray *strokes = [obj[@"strokes"] isKindOfClass:[NSArray class]] ? obj[@"strokes"] : @[];
+    NSArray *ripples = [obj[@"ripples"] isKindOfClass:[NSArray class]] ? obj[@"ripples"] : @[];
+    BOOL privacyBlurEnabled = [obj[@"privacy_blur_enabled"] boolValue];
+    NSSet<NSNumber *> *privacyWindowIDs = id_annotation_parse_window_id_set(obj[@"privacy_window_ids"]);
+    BOOL lowPower = [obj[@"low_power"] boolValue];
+
+    uint64_t nowMs = id_annotation_unix_ms();
+    NSUInteger activeRipples = id_annotation_count_active_ripples(ripples, nowMs, 520ULL);
+    BOOL privacyActive = privacyBlurEnabled && privacyWindowIDs.count > 0;
+
+    NSNumber *key = @(displayID);
+    IDAnnotationPanel *panel = gAnnotationPanels[key];
+
+    if (!drawMode && strokes.count == 0 && activeRipples == 0 && !privacyActive) {
+        id_annotation_reset_and_hide_panel(panel);
+        return;
+    }
+
+    NSRect frame = id_annotation_cocoa_frame_for_display(displayID);
+    if (frame.size.width < 64.0 || frame.size.height < 64.0) {
+        id_annotation_reset_and_hide_panel(panel);
+        return;
+    }
+
+    if (!panel) {
+        panel = id_annotation_create_panel(displayID, frame);
+        gAnnotationPanels[key] = panel;
+    } else if (!NSEqualRects(panel.frame, frame)) {
+        [panel setFrame:frame display:NO];
+    }
+
+    BOOL prevDraw = panel.overlayView.drawMode;
+    panel.displayID = displayID;
+    panel.overlayView.displayID = displayID;
+    panel.overlayView.strokes = strokes;
+    panel.overlayView.ripples = ripples;
+    panel.overlayView.drawMode = drawMode;
+    panel.overlayView.drawColor = id_annotation_dict_string(obj, @"draw_color", @"#C85C5C");
+    panel.overlayView.drawLaser = [obj[@"draw_laser"] boolValue];
+    panel.overlayView.ipadDrawMode = [obj[@"ipad_draw_mode"] boolValue];
+    panel.overlayView.ipadDrawColor = id_annotation_dict_string(obj, @"ipad_draw_color", @"#5286B8");
+    id_annotation_apply_exit_hotkey(panel.overlayView, obj);
+
+    panel.privacyBlurEnabled = privacyBlurEnabled;
+    panel.privacyWindowIDs = privacyWindowIDs;
+    panel.lowPowerMode = lowPower;
+    id_annotation_refresh_privacy_blur(panel);
+    id_annotation_sync_privacy_timer(panel);
+
+    panel.ignoresMouseEvents = !drawMode;
+    [panel.overlayView refreshAnimTimer];
+    [panel.overlayView setNeedsDisplay:YES];
+    id_annotation_sync_panel_focus(panel, drawMode, prevDraw);
 }
 
 int32_t id_macos_annotation_set_host_cb(id_annotation_host_cb_t cb) {
@@ -475,13 +1000,7 @@ void id_macos_annotation_clear_all(void) {
         void (^work)(void) = ^{
             if (!gAnnotationPanels) return;
             for (NSNumber *k in [gAnnotationPanels allKeys]) {
-                IDAnnotationPanel *panel = gAnnotationPanels[k];
-                panel.overlayView.strokes = @[];
-                panel.overlayView.drawMode = NO;
-                panel.overlayView.ipadDrawMode = NO;
-                [panel.overlayView refreshLaserTimer];
-                panel.ignoresMouseEvents = YES;
-                [panel orderOut:nil];
+                id_annotation_reset_and_hide_panel(gAnnotationPanels[k]);
             }
         };
         if ([NSThread isMainThread]) {
@@ -495,6 +1014,435 @@ void id_macos_annotation_clear_all(void) {
         }
     }
 }
+
+// =========================================================================
+// Layer 2: Host-Only HUD Overlay (`NSWindowSharingNone`)
+// =========================================================================
+
+static void id_host_hud_draw_pill_box(
+    CGRect rect,
+    CGFloat radius,
+    NSColor *fill,
+    NSColor *stroke,
+    CGFloat lineWidth
+) {
+    NSBezierPath *pill = [NSBezierPath bezierPathWithRoundedRect:rect xRadius:radius yRadius:radius];
+    [fill setFill];
+    [pill fill];
+    [stroke setStroke];
+    pill.lineWidth = lineWidth;
+    [pill stroke];
+}
+
+static void id_host_hud_draw_draw_pill(NSDictionary *pill, CGFloat w) {
+    NSString *text = id_annotation_dict_string(pill, @"text", nil);
+    if (!text) return;
+
+    CGFloat r = 0.784, g = 0.361, b = 0.361;
+    id_annotation_parse_hex(pill[@"color"], &r, &g, &b);
+
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:13.0 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: [NSColor whiteColor],
+    };
+    NSSize textSz = [text sizeWithAttributes:attrs];
+    CGFloat pillW = textSz.width + 28.0;
+    CGFloat pillH = 28.0;
+    CGRect rect = CGRectMake((w - pillW) * 0.5, 36.0, pillW, pillH);
+
+    id_host_hud_draw_pill_box(
+        rect,
+        14.0,
+        [NSColor colorWithRed:0.06 green:0.09 blue:0.16 alpha:0.86],
+        [NSColor colorWithRed:r green:g blue:b alpha:0.95],
+        1.5
+    );
+    [text drawAtPoint:NSMakePoint(rect.origin.x + 14.0, rect.origin.y + (pillH - textSz.height) * 0.5)
+       withAttributes:attrs];
+}
+
+static void id_host_hud_draw_share_badge(NSDictionary *badge, CGFloat w) {
+    NSString *text = id_annotation_dict_string(badge, @"text", nil);
+    if (!text) return;
+
+    NSString *kind = id_annotation_dict_string(badge, @"kind", @"view");
+    BOOL isControl = [kind isEqualToString:@"control"];
+    NSColor *border = isControl
+        ? [NSColor colorWithRed:0.96 green:0.68 blue:0.22 alpha:0.94]
+        : [NSColor colorWithRed:0.20 green:0.78 blue:0.72 alpha:0.90];
+
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: [NSColor whiteColor],
+    };
+    NSSize textSz = [text sizeWithAttributes:attrs];
+    CGFloat pillW = textSz.width + 28.0;
+    CGFloat pillH = 28.0;
+    CGRect rect = CGRectMake(fmax(18.0, w - pillW - 18.0), 36.0, pillW, pillH);
+
+    id_host_hud_draw_pill_box(
+        rect,
+        14.0,
+        [NSColor colorWithRed:0.06 green:0.09 blue:0.16 alpha:0.86],
+        border,
+        1.5
+    );
+    [text drawAtPoint:NSMakePoint(rect.origin.x + 14.0, rect.origin.y + (pillH - textSz.height) * 0.5)
+       withAttributes:attrs];
+}
+
+static NSColor *id_host_hud_osd_border_color(NSString *kind, CGFloat alpha) {
+    if ([kind isEqualToString:@"ok"]) {
+        return [NSColor colorWithRed:0.24 green:0.82 blue:0.54 alpha:0.94 * alpha];
+    }
+    if ([kind isEqualToString:@"warn"]) {
+        return [NSColor colorWithRed:0.96 green:0.66 blue:0.22 alpha:0.94 * alpha];
+    }
+    return [NSColor colorWithRed:0.38 green:0.68 blue:0.96 alpha:0.94 * alpha];
+}
+
+static void id_host_hud_draw_osd(NSDictionary *osd, CGFloat w, CGFloat h, uint64_t nowMs) {
+    NSString *text = id_annotation_dict_string(osd, @"text", nil);
+    if (!text) return;
+    CGFloat alpha = id_annotation_fade_alpha(nowMs, id_annotation_dict_u64(osd, @"expires_ms"), 250ULL);
+    if (alpha <= 0.001) return;
+
+    NSString *kind = id_annotation_dict_string(osd, @"kind", @"info");
+    NSMutableParagraphStyle *center = [[NSMutableParagraphStyle alloc] init];
+    center.alignment = NSTextAlignmentCenter;
+    center.lineBreakMode = NSLineBreakByTruncatingTail;
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:13.5 weight:NSFontWeightSemibold],
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:alpha],
+        NSParagraphStyleAttributeName: center,
+    };
+    NSSize textSz = [text sizeWithAttributes:attrs];
+    CGFloat pillW = fmax(64.0, fmin(w - 48.0, textSz.width + 32.0));
+    CGFloat pillH = 34.0;
+    CGRect rect = CGRectMake((w - pillW) * 0.5, fmax(24.0, h - 96.0), pillW, pillH);
+
+    id_host_hud_draw_pill_box(
+        rect,
+        17.0,
+        [NSColor colorWithRed:0.06 green:0.09 blue:0.16 alpha:0.88 * alpha],
+        id_host_hud_osd_border_color(kind, alpha),
+        1.5
+    );
+    CGRect textRect = CGRectMake(
+        rect.origin.x + 14.0,
+        rect.origin.y + (pillH - textSz.height) * 0.5,
+        pillW - 28.0,
+        textSz.height + 2.0
+    );
+    [text drawInRect:textRect withAttributes:attrs];
+}
+
+static void id_host_hud_draw_identify(NSDictionary *ident, CGFloat w, CGFloat h, uint64_t nowMs) {
+    if (![ident isKindOfClass:[NSDictionary class]]) return;
+    CGFloat alpha = id_annotation_fade_alpha(nowMs, id_annotation_dict_u64(ident, @"expires_ms"), 250ULL);
+    if (alpha <= 0.001) return;
+
+    int number = [ident[@"number"] isKindOfClass:[NSNumber class]] ? [ident[@"number"] intValue] : 1;
+    NSString *numStr = [NSString stringWithFormat:@"%d", number];
+    NSString *label = id_annotation_dict_string(ident, @"label", @"");
+    NSString *detail = id_annotation_dict_string(ident, @"detail", @"");
+
+    CGFloat cardW = 280.0;
+    CGFloat cardH = 140.0;
+    CGRect card = CGRectMake((w - cardW) * 0.5, (h - cardH) * 0.5, cardW, cardH);
+
+    id_host_hud_draw_pill_box(
+        card,
+        18.0,
+        [NSColor colorWithRed:0.06 green:0.09 blue:0.16 alpha:0.90 * alpha],
+        [NSColor colorWithWhite:1.0 alpha:0.24 * alpha],
+        1.5
+    );
+
+    NSMutableParagraphStyle *center = [[NSMutableParagraphStyle alloc] init];
+    center.alignment = NSTextAlignmentCenter;
+    center.lineBreakMode = NSLineBreakByTruncatingTail;
+
+    NSDictionary *numAttrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:52.0 weight:NSFontWeightBold],
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:alpha],
+        NSParagraphStyleAttributeName: center,
+    };
+    [numStr drawInRect:CGRectMake(card.origin.x + 12.0, card.origin.y + 12.0, cardW - 24.0, 62.0)
+        withAttributes:numAttrs];
+
+    if (label.length > 0) {
+        NSDictionary *lblAttrs = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:15.0 weight:NSFontWeightSemibold],
+            NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.96 * alpha],
+            NSParagraphStyleAttributeName: center,
+        };
+        [label drawInRect:CGRectMake(card.origin.x + 16.0, card.origin.y + 80.0, cardW - 32.0, 22.0)
+           withAttributes:lblAttrs];
+    }
+
+    if (detail.length > 0) {
+        NSDictionary *detAttrs = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightRegular],
+            NSForegroundColorAttributeName: [NSColor colorWithRed:0.76 green:0.82 blue:0.90 alpha:0.90 * alpha],
+            NSParagraphStyleAttributeName: center,
+        };
+        [detail drawInRect:CGRectMake(card.origin.x + 16.0, card.origin.y + 106.0, cardW - 32.0, 18.0)
+            withAttributes:detAttrs];
+    }
+}
+
+@interface IDHostHudView : NSView
+@property (nonatomic, copy) NSDictionary *drawPill;
+@property (nonatomic, copy) NSDictionary *shareBadge;
+@property (nonatomic, copy) NSDictionary *osd;
+@property (nonatomic, copy) NSDictionary *identify;
+@property (nonatomic, strong) NSTimer *hudTimer;
+- (BOOL)hasActiveTimedContentAt:(uint64_t)nowMs;
+- (BOOL)hasAnyVisibleContentAt:(uint64_t)nowMs;
+- (void)refreshHudTimer;
+@end
+
+@implementation IDHostHudView
+
+- (BOOL)isFlipped {
+    return YES;
+}
+
+- (BOOL)hasActiveTimedContentAt:(uint64_t)nowMs {
+    BOOL osdActive = id_annotation_dict_string(self.osd, @"text", nil) != nil
+        && id_annotation_dict_u64(self.osd, @"expires_ms") > nowMs;
+    BOOL identActive = [self.identify isKindOfClass:[NSDictionary class]]
+        && id_annotation_dict_u64(self.identify, @"expires_ms") > nowMs;
+    return osdActive || identActive;
+}
+
+- (BOOL)hasAnyVisibleContentAt:(uint64_t)nowMs {
+    if (id_annotation_dict_string(self.drawPill, @"text", nil) != nil) return YES;
+    if (id_annotation_dict_string(self.shareBadge, @"text", nil) != nil) return YES;
+    return [self hasActiveTimedContentAt:nowMs];
+}
+
+- (void)refreshHudTimer {
+    uint64_t nowMs = id_annotation_unix_ms();
+    if ([self hasActiveTimedContentAt:nowMs]) {
+        if (!self.hudTimer) {
+            __weak typeof(self) weakSelf = self;
+            self.hudTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 30.0)
+                                                            repeats:YES
+                                                              block:^(NSTimer * _Nonnull t) {
+                IDHostHudView *strongSelf = weakSelf;
+                if (!strongSelf) {
+                    [t invalidate];
+                    return;
+                }
+                [strongSelf setNeedsDisplay:YES];
+                [strongSelf refreshHudTimer];
+            }];
+        }
+        return;
+    }
+    if (self.hudTimer) {
+        [self.hudTimer invalidate];
+        self.hudTimer = nil;
+    }
+    if (![self hasAnyVisibleContentAt:nowMs]) {
+        NSWindow *win = self.window;
+        if (win) {
+            [win orderOut:nil];
+        }
+    }
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    (void)dirtyRect;
+    CGContextRef ctx = [[NSGraphicsContext currentContext] CGContext];
+    if (!ctx) return;
+
+    CGContextClearRect(ctx, self.bounds);
+    CGFloat w = self.bounds.size.width;
+    CGFloat h = self.bounds.size.height;
+    if (w < 2.0 || h < 2.0) return;
+
+    uint64_t nowMs = id_annotation_unix_ms();
+    if (self.drawPill) {
+        id_host_hud_draw_draw_pill(self.drawPill, w);
+    }
+    if (self.shareBadge) {
+        id_host_hud_draw_share_badge(self.shareBadge, w);
+    }
+    if (self.osd) {
+        id_host_hud_draw_osd(self.osd, w, h, nowMs);
+    }
+    if (self.identify) {
+        id_host_hud_draw_identify(self.identify, w, h, nowMs);
+    }
+}
+
+@end
+
+@interface IDHostHudPanel : NSPanel
+@property (nonatomic, strong) IDHostHudView *hudView;
+@end
+
+@implementation IDHostHudPanel
+- (BOOL)canBecomeKeyWindow {
+    return NO;
+}
+- (BOOL)canBecomeMainWindow {
+    return NO;
+}
+@end
+
+static NSMutableDictionary<NSNumber *, IDHostHudPanel *> *gHostHudPanels = nil;
+
+static IDHostHudPanel *id_host_hud_create_panel(NSRect frame) {
+    IDHostHudPanel *panel = [[IDHostHudPanel alloc]
+        initWithContentRect:frame
+                  styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
+                    backing:NSBackingStoreBuffered
+                      defer:NO];
+    panel.opaque = NO;
+    panel.backgroundColor = [NSColor clearColor];
+    panel.hasShadow = NO;
+    panel.ignoresMouseEvents = YES;
+    panel.level = NSScreenSaverWindowLevel + 1;
+    [panel setSharingType:NSWindowSharingNone];
+    panel.collectionBehavior =
+        NSWindowCollectionBehaviorCanJoinAllSpaces |
+        NSWindowCollectionBehaviorFullScreenAuxiliary |
+        NSWindowCollectionBehaviorStationary |
+        NSWindowCollectionBehaviorIgnoresCycle;
+    panel.hidesOnDeactivate = NO;
+    panel.releasedWhenClosed = NO;
+
+    IDHostHudView *view = [[IDHostHudView alloc] initWithFrame:NSMakeRect(0.0, 0.0, frame.size.width, frame.size.height)];
+    view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    panel.hudView = view;
+    panel.contentView = view;
+    return panel;
+}
+
+static void id_host_hud_reset_and_hide_panel(IDHostHudPanel *panel) {
+    if (!panel) return;
+    panel.hudView.drawPill = nil;
+    panel.hudView.shareBadge = nil;
+    panel.hudView.osd = nil;
+    panel.hudView.identify = nil;
+    [panel.hudView refreshHudTimer];
+    [panel orderOut:nil];
+}
+
+static NSDictionary *id_host_hud_opt_dict(NSDictionary *obj, NSString *key) {
+    id raw = obj[key];
+    return [raw isKindOfClass:[NSDictionary class]] ? (NSDictionary *)raw : nil;
+}
+
+static NSDictionary *id_host_hud_valid_text_dict(NSDictionary *obj, NSString *key) {
+    NSDictionary *d = id_host_hud_opt_dict(obj, key);
+    return id_annotation_dict_string(d, @"text", nil) ? d : nil;
+}
+
+static NSDictionary *id_host_hud_valid_timed_dict(
+    NSDictionary *obj,
+    NSString *key,
+    BOOL requireText,
+    uint64_t nowMs
+) {
+    NSDictionary *d = requireText
+        ? id_host_hud_valid_text_dict(obj, key)
+        : id_host_hud_opt_dict(obj, key);
+    if (!d || id_annotation_dict_u64(d, @"expires_ms") <= nowMs) return nil;
+    return d;
+}
+
+static void id_host_hud_apply_on_main(uint32_t displayID, NSString *jsonStr) {
+    if (!id_annotation_has_gui_session()) return;
+    id_annotation_ensure_nsapp();
+    if (!gHostHudPanels) {
+        gHostHudPanels = [NSMutableDictionary dictionary];
+    }
+
+    NSData *data = [jsonStr dataUsingEncoding:NSUTF8StringEncoding];
+    NSDictionary *obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![obj isKindOfClass:[NSDictionary class]]) return;
+
+    uint64_t nowMs = id_annotation_unix_ms();
+    NSDictionary *drawPill = id_host_hud_valid_text_dict(obj, @"draw_pill");
+    NSDictionary *shareBadge = id_host_hud_valid_text_dict(obj, @"share_badge");
+    NSDictionary *osd = id_host_hud_valid_timed_dict(obj, @"osd", YES, nowMs);
+    NSDictionary *identify = id_host_hud_valid_timed_dict(obj, @"identify", NO, nowMs);
+
+    NSNumber *key = @(displayID);
+    IDHostHudPanel *panel = gHostHudPanels[key];
+
+    if (!drawPill && !shareBadge && !osd && !identify) {
+        id_host_hud_reset_and_hide_panel(panel);
+        return;
+    }
+
+    NSRect frame = id_annotation_cocoa_frame_for_display(displayID);
+    if (frame.size.width < 64.0 || frame.size.height < 64.0) {
+        id_host_hud_reset_and_hide_panel(panel);
+        return;
+    }
+
+    if (!panel) {
+        panel = id_host_hud_create_panel(frame);
+        gHostHudPanels[key] = panel;
+    } else if (!NSEqualRects(panel.frame, frame)) {
+        [panel setFrame:frame display:NO];
+    }
+
+    panel.hudView.drawPill = drawPill;
+    panel.hudView.shareBadge = shareBadge;
+    panel.hudView.osd = osd;
+    panel.hudView.identify = identify;
+    [panel.hudView refreshHudTimer];
+    [panel.hudView setNeedsDisplay:YES];
+    [panel orderFrontRegardless];
+}
+
+void id_macos_host_hud_update(uint32_t display_id, const char *json_utf8) {
+    @autoreleasepool {
+        if (display_id == 0 || !json_utf8) return;
+        NSString *jsonStr = [NSString stringWithUTF8String:json_utf8];
+        if (!jsonStr) return;
+        if ([NSThread isMainThread]) {
+            id_host_hud_apply_on_main(display_id, jsonStr);
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @autoreleasepool {
+                    id_host_hud_apply_on_main(display_id, jsonStr);
+                }
+            });
+        }
+    }
+}
+
+void id_macos_host_hud_clear_all(void) {
+    @autoreleasepool {
+        void (^work)(void) = ^{
+            if (!gHostHudPanels) return;
+            for (NSNumber *k in [gHostHudPanels allKeys]) {
+                id_host_hud_reset_and_hide_panel(gHostHudPanels[k]);
+            }
+        };
+        if ([NSThread isMainThread]) {
+            work();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                @autoreleasepool {
+                    work();
+                }
+            });
+        }
+    }
+}
+
+// =========================================================================
+// Global Carbon Hotkeys
+// =========================================================================
 
 static uint32_t id_annotation_display_id_under_cursor(void) {
     CGDirectDisplayID mainID = CGMainDisplayID();
@@ -553,9 +1501,7 @@ static UInt32 id_annotation_carbon_modifiers(uint8_t mods) {
 
 static void id_global_apply_hotkeys_on_main(NSArray<NSDictionary *> *items) {
     if (!id_annotation_has_gui_session()) return;
-    if (!NSApp) {
-        [NSApplication sharedApplication];
-    }
+    id_annotation_ensure_nsapp();
     for (int i = 0; i < ID_MAX_GLOBAL_HOTKEYS; i++) {
         if (gGlobalHotkeyRefs[i]) {
             UnregisterEventHotKey(gGlobalHotkeyRefs[i]);

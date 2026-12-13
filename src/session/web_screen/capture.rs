@@ -911,6 +911,7 @@ impl SessionRegistry {
         screen_id: &str,
         vs: &VideoSettings,
     ) -> Result<CustomWebCaptureSpec> {
+        self.ensure_screen_target_not_privacy_blocked(screen_id)?;
         let parsed_target = ScreenTarget::parse(screen_id)
             .ok_or_else(|| anyhow!("不支持自定义采集的目标屏幕: {screen_id}"))?;
         let eff_hidpi = if self.backend.supports_hidpi() {
@@ -999,6 +1000,7 @@ impl SessionRegistry {
     }
 
     pub(in crate::session) fn ensure_custom_web_capture(&self, screen_id: &str) -> Result<()> {
+        self.ensure_screen_target_not_privacy_blocked(screen_id)?;
         let _mode_guard = self.web_mode_lock.lock().unwrap();
         if !self.should_start_custom_web_capture(screen_id) {
             return Ok(());
@@ -1383,7 +1385,14 @@ impl SessionRegistry {
 
     /// Start any missing on-demand custom captures for pinned Web viewers (e.g. viewers that joined
     /// while host lock paused Web transmission and must resume cleanly upon unlock).
+    fn sync_lock_host_draw_before_resume(&self) {
+        if self.is_host_screen_locked() {
+            self.exit_host_draw_keep_strokes();
+        }
+    }
+
     pub(in crate::session) fn resume_custom_web_captures_if_needed(&self) {
+        self.sync_lock_host_draw_before_resume();
         let can_capture_while_locked =
             !cfg!(target_os = "windows") || self.backend.capabilities().secure_desktop_capture;
         if self.is_host_lock_paused_web()
@@ -1519,8 +1528,10 @@ impl SessionRegistry {
                 "网页观看已关闭（当前网页观看上限为 0，请在管理后台「网页副屏配置」调大观看上限）"
             ));
         }
+        self.ensure_optional_screen_target_not_privacy_blocked(raw_target_screen)?;
         let target_screen = normalize_target_screen_id(raw_target_screen);
         if let Some(ref tid) = target_screen {
+            self.ensure_screen_target_not_privacy_blocked(tid)?;
             let _ = self.resolve_browse_screen(tid)?;
         }
         let sub_id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
@@ -1547,6 +1558,7 @@ impl SessionRegistry {
                     "网页观看已关闭（当前处于低电量模式，请退出低电量模式后再试）"
                 ));
             }
+            self.ensure_optional_screen_target_not_privacy_blocked(target_screen.as_deref())?;
             let effective_admin_pip = is_preview_only && is_admin_pip;
             let replaced_viewer_id = if is_preview_only {
                 admit_preview_subscriber(&mut subs, effective_admin_pip, session_tag.as_deref())?;
@@ -1622,6 +1634,7 @@ impl SessionRegistry {
         // Always sync capture pause states on viewer join (e.g. Viewer 2 joining while Viewer 1
         // had paused standalone capture in a background tab, or shared-mode iPad paused).
         self.sync_capture_pause_states();
+        self.refresh_all_host_huds();
         self.request_keyframe_for_target(target_screen.as_deref());
 
         Ok(WebStreamSubscription {

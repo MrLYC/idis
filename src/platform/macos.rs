@@ -169,6 +169,8 @@ extern "C" {
     fn id_macos_annotation_set_host_cb(cb: extern "C" fn(u32, i32, f32, f32)) -> i32;
     fn id_macos_annotation_update(display_id: u32, json_utf8: *const c_char);
     fn id_macos_annotation_clear_all();
+    fn id_macos_host_hud_update(display_id: u32, json_utf8: *const c_char);
+    fn id_macos_host_hud_clear_all();
     fn id_macos_global_hotkey_set_cb(cb: extern "C" fn(i32, u32)) -> i32;
     fn id_macos_global_hotkey_set_bindings(
         slots: *const i32,
@@ -1166,6 +1168,19 @@ impl DisplayBackend for MacOsBackend {
 
     fn clear_all_screen_annotations(&self) {
         unsafe { id_macos_annotation_clear_all() };
+    }
+
+    fn update_host_hud(&self, display_id: u32, payload_json: &str) {
+        if display_id == 0 {
+            return;
+        }
+        if let Ok(c_json) = CString::new(payload_json) {
+            unsafe { id_macos_host_hud_update(display_id, c_json.as_ptr()) };
+        }
+    }
+
+    fn clear_all_host_huds(&self) {
+        unsafe { id_macos_host_hud_clear_all() };
     }
 
     fn install_host_annotation_callback(

@@ -9,6 +9,7 @@ import type {
   AdminSettings,
   AdminState,
   HostCapabilities,
+  HostHudConfig,
   HostPowerStatusSnapshot,
   LockAction,
   LowPowerConfig,
@@ -35,6 +36,9 @@ interface GlobalConfigDraft {
   pollCursor: string;
   pollUsb: string;
   pollAdmin: string;
+  hostHudShowOsd: boolean;
+  hostHudShowShareBadge: boolean;
+  hostHudShowClickRipples: boolean;
 }
 
 interface ParsedGlobalConfigValues {
@@ -126,6 +130,7 @@ function buildGlobalServerDraft(state: AdminState): GlobalConfigDraft {
   const s = state.settings;
   const c = state.connection || {};
   const p = state.polling || s.polling || { main_loop_ms: 250, cursor_poll_ms: 8, usb_retry_ms: 1000, admin_poll_ms: 2000 };
+  const hud = s.host_hud;
   return {
     portIdleSecs: String(s.port_idle_close_secs ?? c.port_idle_close_secs ?? 0),
     wifiSendTimeoutSecs: String(s.wifi_send_timeout_secs ?? 8),
@@ -139,6 +144,9 @@ function buildGlobalServerDraft(state: AdminState): GlobalConfigDraft {
     pollCursor: String(p.cursor_poll_ms ?? 8),
     pollUsb: String(p.usb_retry_ms ?? 1000),
     pollAdmin: String(p.admin_poll_ms ?? 2000),
+    hostHudShowOsd: hud?.show_osd ?? true,
+    hostHudShowShareBadge: hud?.show_share_badge ?? true,
+    hostHudShowClickRipples: hud?.show_click_ripples ?? true,
   };
 }
 
@@ -297,6 +305,22 @@ function validateGlobalConfigDraft(
   };
 }
 
+function buildHostHudPatch(
+  draft: GlobalConfigDraft,
+  serverDraft: GlobalConfigDraft,
+): HostHudConfig | null {
+  const changed =
+    draft.hostHudShowOsd !== serverDraft.hostHudShowOsd ||
+    draft.hostHudShowShareBadge !== serverDraft.hostHudShowShareBadge ||
+    draft.hostHudShowClickRipples !== serverDraft.hostHudShowClickRipples;
+  if (!changed) return null;
+  return {
+    show_osd: draft.hostHudShowOsd,
+    show_share_badge: draft.hostHudShowShareBadge,
+    show_click_ripples: draft.hostHudShowClickRipples,
+  };
+}
+
 function buildGlobalConfigPayload(
   draft: GlobalConfigDraft,
   serverDraft: GlobalConfigDraft,
@@ -326,6 +350,8 @@ function buildGlobalConfigPayload(
     payload.usb_retry_ms = v.usb;
     payload.admin_poll_ms = v.admin;
   }
+  const hudPatch = buildHostHudPatch(draft, serverDraft);
+  if (hudPatch) payload.host_hud = hudPatch;
   return payload;
 }
 
@@ -1127,6 +1153,48 @@ function LockAndIdlePolicyColumn({
   );
 }
 
+interface HostHudSectionProps {
+  draft: GlobalConfigDraft;
+  patchDraft: (partial: Partial<GlobalConfigDraft>) => void;
+}
+
+function HostHudSection({ draft, patchDraft }: HostHudSectionProps) {
+  return (
+    <div id="hostHudSection" class="stat" style={{ marginTop: '12px' }}>
+      <div class="label" style={{ marginBottom: '6px' }}>主机提示与视觉反馈</div>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+        <label class="row" style={{ gap: '6px', fontSize: '12px', cursor: 'pointer', alignItems: 'center' }}>
+          <input
+            id="hostHudOsdChk"
+            type="checkbox"
+            checked={draft.hostHudShowOsd}
+            onChange={(e) => patchDraft({ hostHudShowOsd: (e.currentTarget as HTMLInputElement).checked })}
+          />
+          <span>操作回执 OSD（快捷键、边缘折滑、涂鸦申请提示，仅本机可见）</span>
+        </label>
+        <label class="row" style={{ gap: '6px', fontSize: '12px', cursor: 'pointer', alignItems: 'center' }}>
+          <input
+            id="hostHudShareBadgeChk"
+            type="checkbox"
+            checked={draft.hostHudShowShareBadge}
+            onChange={(e) => patchDraft({ hostHudShowShareBadge: (e.currentTarget as HTMLInputElement).checked })}
+          />
+          <span>共享状态角标（有观众观看或键鼠控制时在角落提醒，仅本机可见）</span>
+        </label>
+        <label class="row" style={{ gap: '6px', fontSize: '12px', cursor: 'pointer', alignItems: 'center' }}>
+          <input
+            id="hostHudClickRipplesChk"
+            type="checkbox"
+            checked={draft.hostHudShowClickRipples}
+            onChange={(e) => patchDraft({ hostHudShowClickRipples: (e.currentTarget as HTMLInputElement).checked })}
+          />
+          <span>键鼠点击涟漪（远程点击时显示柔和涟漪，省电模式下自动关闭）</span>
+        </label>
+      </div>
+    </div>
+  );
+}
+
 interface GlobalAdvancedPollingSectionProps {
   isMac: boolean;
   caps: HostCapabilities;
@@ -1353,6 +1421,9 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
           onRefresh={onRefresh}
         />
       </div>
+
+      {/* Host-Only HUD Preferences */}
+      <HostHudSection draft={draft} patchDraft={patchDraft} />
 
       {/* Collapsible Advanced / Expert Settings (Active Polling + FFmpeg Path) */}
       <GlobalAdvancedPollingSection

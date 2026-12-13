@@ -40,6 +40,9 @@ impl SessionRegistry {
     /// Revoke the active Web controller lease (if any), release any held left mouse button,
     /// and wake the revoked viewer's stream loop so it immediately receives `control_state=false`.
     pub fn revoke_web_controller(&self, reason: &str) -> Option<u64> {
+        if reason == "host_locked" || self.is_host_screen_locked() {
+            self.exit_host_draw_keep_strokes();
+        }
         let prev = self.web_controller_id.swap(0, Ordering::AcqRel);
         if prev == 0 {
             return None;
@@ -55,6 +58,7 @@ impl SessionRegistry {
         }
         self.sync_web_captures_show_cursor_inner(false, None);
         self.bump_and_notify_annotation_config_change();
+        self.refresh_all_host_huds();
         info!("Web viewer #{prev} remote control revoked ({reason})");
         Some(prev)
     }
@@ -79,6 +83,7 @@ impl SessionRegistry {
                 }
                 self.sync_web_captures_show_cursor_inner(false, None);
                 self.bump_and_notify_annotation_config_change();
+                self.refresh_all_host_huds();
                 info!("Web viewer #{viewer_id} remote control revoked by Admin");
             }
             return Ok(false);
@@ -134,6 +139,7 @@ impl SessionRegistry {
         self.cancel_auto_lock_on_disconnect("web_controller_granted");
         self.sync_web_captures_show_cursor_inner(false, None);
         self.bump_and_notify_annotation_config_change();
+        self.refresh_all_host_huds();
         target_waker.wake();
         Ok(true)
     }
@@ -223,6 +229,7 @@ impl SessionRegistry {
                     w.wake();
                 }
                 self.bump_and_notify_annotation_config_change();
+                self.refresh_all_host_huds();
                 info!("Web viewer #{viewer_id} turned OFF remote control from viewer page");
             }
             return Ok(false);
@@ -266,6 +273,7 @@ impl SessionRegistry {
         self.cancel_auto_lock_on_disconnect("web_controller_granted");
         self.sync_web_captures_show_cursor_inner(false, None);
         self.bump_and_notify_annotation_config_change();
+        self.refresh_all_host_huds();
         target_waker.wake();
         Ok(true)
     }
@@ -733,8 +741,26 @@ impl SessionRegistry {
         self.input_counters
             .injected
             .fetch_add(1, Ordering::Relaxed);
+        self.maybe_record_click_ripple_from_input(viewer_id, kind, nx, ny);
         self.record_web_activity();
         Ok(true)
+    }
+
+    fn maybe_record_click_ripple_from_input(
+        &self,
+        viewer_id: u64,
+        kind: &str,
+        nx: Option<f64>,
+        ny: Option<f64>,
+    ) {
+        if kind != "down" {
+            return;
+        }
+        if let (Some(rx), Some(ry)) = (nx, ny) {
+            if rx.is_finite() && ry.is_finite() {
+                self.record_click_ripple_for_viewer(viewer_id, rx as f32, ry as f32);
+            }
+        }
     }
 
     /// Trigger the host OS Secure Attention Sequence (`Ctrl+Alt+Del`) from the active remote controller
@@ -776,13 +802,16 @@ impl SessionRegistry {
         viewer_id: u64,
         raw_target: Option<&str>,
     ) -> Result<Option<String>> {
+        self.ensure_optional_screen_target_not_privacy_blocked(raw_target)?;
         let target = normalize_target_screen_id(raw_target);
         if let Some(ref tid) = target {
+            self.ensure_screen_target_not_privacy_blocked(tid)?;
             let _ = self.resolve_browse_screen(tid)?;
         }
         let prev_annot_screen = self.viewer_effective_annotation_screen(viewer_id);
         let (found, prev_target, waker, revoked_ctrl) = {
             let mut subs = self.web_subscribers.lock().unwrap();
+            self.ensure_optional_screen_target_not_privacy_blocked(target.as_deref())?;
             if let Some(entry) = subs.iter_mut().find(|s| s.id == viewer_id) {
                 if entry.is_admin_pip {
                     return Err(anyhow!("管理端画中画不支持切换目标屏幕"));
@@ -841,6 +870,7 @@ impl SessionRegistry {
         self.sync_web_captures_show_cursor_inner(true, Some(viewer_id));
         self.stop_standalone_web_capture_if_no_viewers();
         self.sync_capture_pause_states();
+        self.refresh_all_host_huds();
         self.request_keyframe_for_target(target.as_deref());
         if let Some(w) = waker {
             w.wake();
@@ -914,6 +944,7 @@ impl SessionRegistry {
             let _ = self.ensure_standalone_web_capture();
         }
         self.sync_capture_pause_states();
+        self.refresh_all_host_huds();
         for w in wakers {
             w.wake();
         }
@@ -948,6 +979,7 @@ impl SessionRegistry {
         };
         if removed > 0 {
             self.stop_standalone_web_capture_if_no_viewers();
+            self.refresh_all_host_huds();
         }
         removed
     }
@@ -956,8 +988,9 @@ impl SessionRegistry {
         &self,
         mut should_kick: impl FnMut(&WebSubscriberEntry) -> bool,
     ) -> Vec<String> {
-        let fps = {
+        let (fps, kicked_any) = {
             let mut subs = self.web_subscribers.lock().unwrap();
+            let before = subs.len();
             let mut out = Vec::new();
             let mut kept = Vec::with_capacity(subs.len());
             for s in subs.drain(..) {
@@ -971,9 +1004,13 @@ impl SessionRegistry {
                 }
             }
             *subs = kept;
-            out
+            let kicked_any = subs.len() < before;
+            (out, kicked_any)
         };
         self.stop_standalone_web_capture_if_no_viewers();
+        if kicked_any {
+            self.refresh_all_host_huds();
+        }
         fps
     }
 

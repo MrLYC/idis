@@ -18,8 +18,6 @@
     }
   },
   "ratchet_overrides": {
-    "macos/bridge_annotation.inc.m::drawRect:": 25,
-    "macos/bridge_annotation.inc.m::id_annotation_apply_on_main": 21,
     "macos/bridge_bonjour_display.inc.m::initWithWidth:": 26,
     "macos/bridge_bonjour_display.inc.m::selectMatchingCGDisplayModeLogicalW:": 26,
     "macos/bridge_capture.inc.m::applyWindowResizeWidth:": 23,
@@ -69,7 +67,6 @@
     "src/trust.rs::refresh_trusted_devices_at": 28,
     "src/update.rs::html_fragment_to_plain_text": 26,
     "src/user_config.rs::describe": 21,
-    "src/user_config.rs::describe#2": 23,
     "src/user_config.rs::normalize_screenshot_dir": 23,
     "src/web/http.rs::read_http_request_from": 21,
     "src/web/mod.rs::enqueue_pending_approval_with_liveness": 21,

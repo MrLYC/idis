@@ -264,6 +264,28 @@ async function main() {
       srv.requests.some((r) => r.path === '/api/admin/windows/activate' && r.body.window_id === 778 && r.body.target_screen === 'vd:5'),
       'clicking #btnActivateWindow after picking vd:5 must POST target_screen=vd:5'
     );
+    // Phase 2: Identify Displays & Single-Window Frosted Privacy Blur hard-block UI check
+    srv.requests.length = 0;
+    await page.locator('#btnIdentifyDisplays').click();
+    await page.waitForTimeout(120);
+    assert.ok(
+      srv.requests.some((r) => r.path === '/api/admin/displays/identify'),
+      'clicking #btnIdentifyDisplays must POST /api/admin/displays/identify'
+    );
+    srv.requests.length = 0;
+    await page.locator('#btnToggleWindowPrivacyBlur').click();
+    await page.waitForTimeout(150);
+    assert.ok(
+      srv.requests.some((r) => r.path === '/api/admin/windows/privacy-blur' && r.body.window_id === 778 && r.body.blurred === true),
+      'clicking #btnToggleWindowPrivacyBlur must POST window_id=778 blurred=true'
+    );
+    assert.equal(await page.locator('#shareWindowChips .win-chip[data-win-id="778"][data-privacy-blurred="1"]').count(), 1, 'blurred window chip must show data-privacy-blurred="1"');
+    assert.equal(await page.locator('#btnPipWindow').isDisabled(), true, 'privacy-blurred window must hard-disable #btnPipWindow');
+    assert.equal(await page.locator('#btnBrowseWindow').isDisabled(), true, 'privacy-blurred window must hard-disable #btnBrowseWindow');
+    assert.equal(await page.locator('#btnPushWindowToViewers').isDisabled(), true, 'privacy-blurred window must hard-disable #btnPushWindowToViewers');
+    await page.locator('#btnToggleWindowPrivacyBlur').click();
+    await page.waitForTimeout(150);
+    assert.equal(await page.locator('#btnPushWindowToViewers').isDisabled(), false, 'removing privacy blur must re-enable #btnPushWindowToViewers');
     const pollsBefore = srv.getPollCount();
     await page.waitForTimeout(1500);
     assert.ok(srv.getPollCount() > pollsBefore, 'background poll must have fired');
@@ -363,6 +385,16 @@ async function main() {
       assert.ok(
         srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.main_loop_ms === 100 && r.body.port_idle_close_secs === 600 && r.body.admin_cookie_ttl_hours === 168 && r.body.wifi_send_timeout_secs === 12 && !('polling' in r.body)),
         'unified GlobalConfig save must POST port_idle_close_secs, admin_cookie_ttl_hours, wifi_send_timeout_secs, and flat main_loop_ms in one request'
+      );
+      // Phase 2: Host HUD preferences section inside GlobalConfigCard
+      assert.equal(await page.locator('#hostHudSection').isVisible(), true, 'GlobalConfigCard must render #hostHudSection');
+      srv.requests.length = 0;
+      await page.locator('#hostHudClickRipplesChk').click();
+      await page.locator('#btnSaveGlobalConfig').click();
+      await page.waitForTimeout(150);
+      assert.ok(
+        srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.host_hud?.show_click_ripples === false),
+        'saving #hostHudClickRipplesChk must POST host_hud.show_click_ripples=false'
       );
 
       // Power policy switches: enabling auto-checks both iPad & Web, and each port can be toggled independently

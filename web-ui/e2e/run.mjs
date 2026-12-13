@@ -665,7 +665,7 @@ async function main() {
     await page.setViewportSize({ width: 1280, height: 900 });
     await page.locator('#btnQuickSelfCheck ~ button:has-text("刷新")').click();
     await page.waitForTimeout(200);
-    await switchTab(page, 'display');
+    await switchTab(page, 'screens');
     await page.locator('#btnPipDefaultWebScreen').click();
     await page.waitForFunction(() => {
       const v = document.getElementById('adminDirectPipVideo');

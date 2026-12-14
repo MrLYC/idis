@@ -129,7 +129,11 @@ function appendWebServerFlags(ctx) {
     ctx.pushFlag('--web-screen-mode', 'independent');
   }
   if (s.web_require_approval) ctx.pushFlag('--web-require-approval');
-  if (s.web_client_cursor || c.web_client_cursor) ctx.pushFlag('--web-client-cursor');
+  if (s.web_client_cursor === false || c.no_web_client_cursor) {
+    ctx.pushFlag('--no-web-client-cursor');
+  } else if (ctx.showAll && (s.web_client_cursor !== false || c.web_client_cursor)) {
+    ctx.pushFlag('--web-client-cursor');
+  }
   pushIfNotDefault(ctx, '--trust-ttl-hours', pickSetting(s.trust_ttl_hours, c.trust_ttl_hours), 72);
   pushIfNotDefault(ctx, '--trust-cleanup-mins', pickSetting(s.trust_cleanup_mins, c.trust_cleanup_mins), 120);
   pushIfNotDefault(ctx, '--admin-cookie-ttl-hours', pickSetting(s.admin_cookie_ttl_hours, c.admin_cookie_ttl_hours), 720);

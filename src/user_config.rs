@@ -1444,7 +1444,7 @@ pub struct WebConfigSection {
     pub hidpi: u32,
     #[serde(default)]
     pub max_pixel_edge: u32,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub client_cursor: bool,
     #[serde(default = "default_mirror_screen")]
     pub mirror_screen: String,
@@ -1459,7 +1459,7 @@ impl Default for WebConfigSection {
             bitrate_mbps: default_bitrate_mbps(),
             hidpi: default_hidpi(),
             max_pixel_edge: 0,
-            client_cursor: false,
+            client_cursor: true,
             mirror_screen: default_mirror_screen(),
         }
     }

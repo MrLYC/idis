@@ -308,7 +308,7 @@ impl SessionRegistry {
         let mut count = 0usize;
         let mut has_pip_or_preview = false;
         let mut all_are_ctrl = ctrl_id != 0;
-        let mut ctrl_prefers_client = false;
+        let mut ctrl_cursor_pref = 0u8;
         for s in subs
             .iter()
             .filter(|s| s.target_screen.as_deref() == target_screen)
@@ -319,14 +319,18 @@ impl SessionRegistry {
             }
             if s.id != ctrl_id {
                 all_are_ctrl = false;
-            } else if s.prefer_client_cursor.load(Ordering::Acquire) {
-                ctrl_prefers_client = true;
+            } else {
+                ctrl_cursor_pref = s.cursor_pref.load(Ordering::Acquire);
             }
         }
         if has_pip_or_preview {
             true
-        } else if count > 0 && all_are_ctrl && ctrl_prefers_client {
-            false
+        } else if count > 0 && all_are_ctrl {
+            match ctrl_cursor_pref {
+                1 => false,
+                2 => true,
+                _ => default_show,
+            }
         } else {
             default_show
         }
@@ -427,14 +431,15 @@ impl SessionRegistry {
         }
     }
 
-    /// Record whether a browser viewer prefers its own client cursor (hiding host-composited cursor
-    /// when it is the sole active controller on that Web capture) and re-sync `show_cursor`.
+    /// Record whether a browser viewer prefers its own client cursor (`1`) or host-composited
+    /// server cursor (`2`) when it is the sole active controller on that Web capture, and re-sync `show_cursor`.
     pub fn set_web_viewer_prefer_client_cursor(&self, viewer_id: u64, prefer_client: bool) {
+        let next_pref: u8 = if prefer_client { 1 } else { 2 };
         let changed = {
             let subs = self.web_subscribers.lock().unwrap();
             subs.iter()
                 .find(|s| s.id == viewer_id)
-                .map(|s| s.prefer_client_cursor.swap(prefer_client, Ordering::AcqRel) != prefer_client)
+                .map(|s| s.cursor_pref.swap(next_pref, Ordering::AcqRel) != next_pref)
                 .unwrap_or(false)
         };
         if changed {
@@ -475,6 +480,7 @@ impl SessionRegistry {
         }
         let web_cc = self.is_web_client_cursor();
         let ipad_cc = self.is_client_cursor();
+        let ctrl_id = self.web_controller_id.load(Ordering::Acquire);
         if let Some(ref tid) = entry.target_screen {
             if let Some(ipad_key) = tid.strip_prefix("ipad:") {
                 let target_lower = ipad_key.to_ascii_lowercase();
@@ -495,20 +501,13 @@ impl SessionRegistry {
                 }
                 false
             } else if custom.contains_key(tid) {
-                let has_pip = subs.iter().any(|s| {
-                    s.target_screen.as_deref() == Some(tid.as_str())
-                        && (s.is_admin_pip || s.is_video_pip.load(Ordering::Acquire))
-                });
-                web_cc && !has_pip
+                let default_show = tid.starts_with("vd:") || !web_cc;
+                !Self::compute_web_capture_show_cursor(&subs, Some(tid.as_str()), ctrl_id, default_show)
             } else {
                 false
             }
         } else if standalone.is_some() {
-            let has_pip = subs.iter().any(|s| {
-                s.target_screen.is_none()
-                    && (s.is_admin_pip || s.is_video_pip.load(Ordering::Acquire))
-            });
-            web_cc && !has_pip
+            !Self::compute_web_capture_show_cursor(&subs, None, ctrl_id, !web_cc)
         } else {
             let owner_id = self.web_follow_ipad_session_id.load(Ordering::Acquire);
             if owner_id != 0

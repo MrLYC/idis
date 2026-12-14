@@ -129,7 +129,7 @@ export function createInitialMockState() {
       auto_max_in_flight: true,
       client_cursor: false,
       sidecar_touch: true,
-      web_client_cursor: false,
+      web_client_cursor: true,
       web_screen_mode: 'follow_ipad',
       web_mirror_screen: 'main',
       web_independent_screen: false,

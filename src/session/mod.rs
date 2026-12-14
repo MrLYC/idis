@@ -862,8 +862,8 @@ fn resolve_control_and_limits(
         "--no-web-client-cursor",
         config.web_client_cursor,
         "--web-client-cursor",
-        config.web_client_cursor,
-        loaded_yaml.map(|y| y.web.client_cursor).unwrap_or(false),
+        true,
+        loaded_yaml.map(|y| y.web.client_cursor).unwrap_or(true),
     );
     let web_require_approval = resolve_cli_bool(
         config.no_web_require_approval,

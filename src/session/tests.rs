@@ -4395,16 +4395,29 @@ use std::time::Duration;
                 .unwrap_or(true)
         };
 
-        // Default: composited server cursor is shown
-        assert!(last_show_cursor());
+        // Default: Web secondary screen defaults to client-side cursor (capture starts with
+        // show_cursor=false and no redundant set_show_cursor call is needed)
+        assert!(reg.is_web_client_cursor());
+        assert!(reg.is_web_viewer_client_cursor_enabled(vid1));
+        assert!(mock.recorded_show_cursor.lock().unwrap().is_empty());
 
-        // Grant controller & switch Viewer preference to client cursor -> server cursor hides
+        // Grant controller & switch Viewer preference to server cursor -> server cursor is shown
         assert!(reg.set_web_viewer_control(vid1, true).unwrap());
+        reg.set_web_viewer_prefer_client_cursor(vid1, false);
+        assert!(
+            last_show_cursor(),
+            "sole active controller requesting server cursor must show host-composited cursor even when web_client_cursor=true"
+        );
+        assert!(!reg.is_web_viewer_client_cursor_enabled(vid1));
+
+        // Switch global web_client_cursor=false, then sole controller requests client cursor -> hides host cursor
+        reg.set_web_client_cursor(false);
         reg.set_web_viewer_prefer_client_cursor(vid1, true);
         assert!(
             !last_show_cursor(),
             "sole active controller requesting client cursor must hide host-composited cursor"
         );
+        assert!(reg.is_web_viewer_client_cursor_enabled(vid1));
 
         // Authorized controller can also read/write clipboard even when global iPad allow_input=false
         *mock.clipboard_text.lock().unwrap() = "from-host".to_string();

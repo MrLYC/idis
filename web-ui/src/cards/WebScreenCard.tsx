@@ -113,7 +113,7 @@ function buildWebServerDraft(state: AdminState, supportsHidpi: boolean): WebScre
     edgeKey: edgeKeyOf(v.web_max_pixel_edge),
     webEdge: String(v.web_max_pixel_edge || 1920),
     p2pEnabled: s.p2p_relay_enabled !== false,
-    webClientCursor: !!s.web_client_cursor,
+    webClientCursor: s.web_client_cursor !== false,
   };
 }
 
@@ -527,8 +527,8 @@ function WebAdvancedSettingsSection({ draft, patchDraft }: WebAdvancedSettingsSe
             <SkuChips
               id="webCursorChips"
               options={[
+                { value: 'client', label: '客户端独立绘制（默认）', okStyle: true },
                 { value: 'host', label: '服务端画面内嵌' },
-                { value: 'client', label: '客户端独立绘制', okStyle: true },
               ]}
               selected={draft.webClientCursor ? 'client' : 'host'}
               onSelect={(val) => patchDraft({ webClientCursor: val === 'client' })}

@@ -475,8 +475,9 @@ pub(super) struct WebSubscriberEntry {
     pub(super) is_admin_pip: bool,
     /// Browser viewer currently presenting `<video>` in native Picture-in-Picture (cannot render DOM cursor overlay).
     pub(super) is_video_pip: Arc<AtomicBool>,
-    /// Active Web controller prefers client (local browser) cursor over host-composited cursor.
-    pub(super) prefer_client_cursor: Arc<AtomicBool>,
+    /// Active Web controller per-viewer cursor override:
+    /// `0` = inherit global `web_client_cursor`, `1` = prefer client cursor, `2` = prefer server cursor.
+    pub(super) cursor_pref: Arc<std::sync::atomic::AtomicU8>,
     pub(super) target_screen: Option<String>,
     pub(super) screen_epoch: Arc<AtomicU64>,
     pub(super) connected_at: Instant,

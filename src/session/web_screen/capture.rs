@@ -1588,7 +1588,7 @@ impl SessionRegistry {
                 is_preview_only,
                 is_admin_pip: effective_admin_pip,
                 is_video_pip: Arc::new(AtomicBool::new(false)),
-                prefer_client_cursor: Arc::new(AtomicBool::new(false)),
+                cursor_pref: Arc::new(std::sync::atomic::AtomicU8::new(0)),
                 target_screen: target_screen.clone(),
                 screen_epoch: screen_epoch.clone(),
                 connected_at: Instant::now(),

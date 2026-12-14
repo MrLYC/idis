@@ -613,11 +613,11 @@ pub struct AppConfig {
     #[arg(long = "no-web-require-approval", default_value_t = false, conflicts_with = "web_require_approval", help_heading = "Web Console & P2P")]
     pub no_web_require_approval: bool,
 
-    /// Use low-latency client-side cursor overlay for Web secondary screen instead of compositing cursor into H.264 frames (default: false)
+    /// Use low-latency client-side cursor for Web secondary screen instead of compositing cursor into H.264 frames (default: true)
     #[arg(long, default_value_t = false, conflicts_with = "no_web_client_cursor", help_heading = "Web Console & P2P")]
     pub web_client_cursor: bool,
 
-    /// Explicitly disable Web client-side cursor overlay (overrides ~/.config/idis.yaml)
+    /// Disable Web client-side cursor and composite host cursor into H.264 frames (overrides ~/.config/idis.yaml)
     #[arg(long = "no-web-client-cursor", default_value_t = false, conflicts_with = "web_client_cursor", help_heading = "Web Console & P2P")]
     pub no_web_client_cursor: bool,
 

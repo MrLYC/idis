@@ -26,7 +26,7 @@ const CTRL_SHOW_LOCAL_CURSOR_STORAGE_KEY = 'idis_ctrl_show_local_cursor_v1';
 const DEFAULT_CTRL_TOGGLE_HOTKEY = { ctrl: true, shift: false, alt: false, meta: false, code: 'Escape', key: 'Escape' };
 let controlToggleHotkey: { ctrl: boolean; shift: boolean; alt: boolean; meta: boolean; code: string; key: string } | null = { ...DEFAULT_CTRL_TOGGLE_HOTKEY };
 let controlHotkeyRecording = false;
-let showLocalCursorInControl = false;
+let showLocalCursorInControl = true;
 let pointerInsideVideoContent = true;
 let ctrlLastPtX = 0.5;
 let ctrlLastPtY = 0.5;
@@ -34,9 +34,9 @@ let ctrlLastPtY = 0.5;
 function loadControlLocalCursorPref() {
   try {
     const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(CTRL_SHOW_LOCAL_CURSOR_STORAGE_KEY) : null;
-    showLocalCursorInControl = raw === '1';
+    showLocalCursorInControl = raw !== '0';
   } catch (_) {
-    showLocalCursorInControl = false;
+    showLocalCursorInControl = true;
   }
 }
 

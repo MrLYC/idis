@@ -956,7 +956,7 @@ fn apply_video_settings(
     }
     if payload.reset_web_video == Some(true) {
         let _ = state.registry.reset_web_video_settings();
-        state.registry.set_web_client_cursor(false);
+        state.registry.set_web_client_cursor(true);
         let _ = state.registry.set_web_mirror_screen("main");
         state.registry.set_p2p_relay_enabled(true);
         state.p2p.set_enabled(state.registry.is_p2p_relay_enabled());

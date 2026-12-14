@@ -101,7 +101,7 @@
             <span class="row hidden control-quick-keys" id="controlQuickKeys">
               <button type="button" class="btn-ico-label" id="btnMobileKeyboard" aria-label="呼出软键盘" aria-pressed="false" onclick="toggleMobileKeyboard()" title="呼出软键盘与常用功能键"><svg class="v-ico" aria-hidden="true"><use href="#vi-keyboard"></use></svg><span class="btn-label">键盘</span></button>
               <button type="button" class="btn-ico-label" id="btnClipboardSync" aria-label="剪贴板同步" onclick="toggleClipboardDock()" title="键鼠模式剪贴板同步（手动读取或写入主机纯文本剪贴板）"><svg class="v-ico" aria-hidden="true"><use href="#vi-clipboard"></use></svg><span class="btn-label">剪贴板</span></button>
-              <button type="button" class="desktop-cursor-only btn-ico-label" id="btnToggleLocalCursor" aria-label="切换服务端/客户端鼠标" aria-pressed="false" onclick="toggleControlLocalCursor()" title="当前显示服务端（被控主机）鼠标；点击切换为「显示客户端鼠标」"><svg class="v-ico" aria-hidden="true"><use id="btnToggleLocalCursorIcon" href="#vi-monitor"></use></svg><span class="btn-label" id="btnToggleLocalCursorLabel">鼠标：服务端</span></button>
+              <button type="button" class="desktop-cursor-only btn-ico-label primary" id="btnToggleLocalCursor" aria-label="切换服务端/客户端鼠标" aria-pressed="true" onclick="toggleControlLocalCursor()" title="当前显示客户端（本机浏览器）鼠标；点击切换为「显示服务端鼠标」"><svg class="v-ico" aria-hidden="true"><use id="btnToggleLocalCursorIcon" href="#vi-pointer"></use></svg><span class="btn-label" id="btnToggleLocalCursorLabel">鼠标：客户端</span></button>
               <span class="desktop-quick-keys">
                 <button type="button" onclick="sendQuickKeySpecial(0x35)" title="发送 Esc">Esc</button>
                 <button type="button" onclick="sendQuickKeySpecial(0x30)" title="发送 Tab">Tab</button>
@@ -160,7 +160,7 @@
             <span class="badge info hotkey-badge hidden" id="fsControlHotkeyBadge" title="可在管理后台「操控手势 → 快捷键管理」中修改">Ctrl+Esc</span>
             <button type="button" class="hidden fs-icon-btn" id="fsBtnMobileKeyboard" aria-label="呼出软键盘" aria-pressed="false" onclick="toggleMobileKeyboard()" title="呼出软键盘"><svg class="v-ico" aria-hidden="true"><use href="#vi-keyboard"></use></svg></button>
             <button type="button" class="hidden fs-icon-btn" id="fsBtnClipboardSync" aria-label="键鼠剪贴板同步" onclick="toggleClipboardDock()" title="键鼠模式剪贴板同步"><svg class="v-ico" aria-hidden="true"><use href="#vi-clipboard"></use></svg></button>
-            <button type="button" class="hidden desktop-cursor-only fs-icon-btn" id="fsBtnToggleLocalCursor" aria-label="切换服务端/客户端鼠标" aria-pressed="false" onclick="toggleControlLocalCursor()" title="当前显示服务端（被控主机）鼠标；点击切换为「显示客户端鼠标」"><svg class="v-ico" aria-hidden="true"><use id="fsBtnToggleLocalCursorIcon" href="#vi-monitor"></use></svg></button>
+            <button type="button" class="hidden desktop-cursor-only fs-icon-btn primary" id="fsBtnToggleLocalCursor" aria-label="切换服务端/客户端鼠标" aria-pressed="true" onclick="toggleControlLocalCursor()" title="当前显示客户端（本机浏览器）鼠标；点击切换为「显示服务端鼠标」"><svg class="v-ico" aria-hidden="true"><use id="fsBtnToggleLocalCursorIcon" href="#vi-pointer"></use></svg></button>
             <button type="button" class="hidden" id="fsBtnSendSas" onclick="sendHostSas()" title="发送 Windows 安全注意序列 (Ctrl+Alt+Del) 以唤醒锁屏密码框">Ctrl+Alt+Del</button>
             <span class="zoom-group" id="fsZoomGroup">
               <button type="button" class="zoom-step-btn btn-ico-only" aria-label="缩小" onclick="stepViewZoom(-0.25)"><svg class="v-ico" aria-hidden="true"><use href="#vi-minus"></use></svg></button>

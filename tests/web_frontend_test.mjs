@@ -720,20 +720,24 @@ console.log('PASS [1/6]: Static DOM ID, Preact single-file integrity & zero-CDN 
     // so client's own native cursor MUST stay visible (never hidden with cursor:none)
     wsCur.onmessage({ data: JSON.stringify({ type: 'control_state', granted: true }) });
     assert.equal(curStage.classList.contains('client-cursor-hide-local'), false, 'client-cursor mode must keep client native cursor visible');
+    assert.equal(envCur.elements.get('btnToggleLocalCursor').getAttribute('aria-pressed'), 'true', 'Web control must default to client cursor');
 
-    // Disabling cursor_mode (server renders cursor in video) -> remote control hides local browser cursor by default
+    // Disabling cursor_mode (server renders cursor in video) while local preference is still client ->
+    // local cursor remains visible until user toggles to server cursor mode
     wsCur.onmessage({ data: JSON.stringify({ type: 'cursor_mode', enabled: false }) });
-    assert.equal(curStage.classList.contains('client-cursor-hide-local'), true, 'server-cursor mode in remote control hides local cursor by default');
+    assert.equal(curStage.classList.contains('client-cursor-hide-local'), false, 'default client-cursor preference keeps local browser cursor visible');
 
-    // User can explicitly toggle local browser cursor visible & back to hidden (persisted in localStorage)
+    // User can explicitly toggle to server cursor (hides local browser cursor) & back to client cursor (persisted in localStorage)
     envCur.ctx.toggleControlLocalCursor();
-    assert.equal(curStage.classList.contains('client-cursor-hide-local'), false, 'toggleControlLocalCursor(on) must show local browser cursor');
-    assert.equal(envCur.ctx.localStorage.getItem('idis_ctrl_show_local_cursor_v1'), '1');
-    envCur.ctx.toggleControlLocalCursor();
-    assert.equal(curStage.classList.contains('client-cursor-hide-local'), true, 'toggleControlLocalCursor(off) must re-hide local browser cursor');
+    assert.equal(curStage.classList.contains('client-cursor-hide-local'), true, 'toggleControlLocalCursor(server) must hide local browser cursor');
     assert.equal(envCur.ctx.localStorage.getItem('idis_ctrl_show_local_cursor_v1'), '0');
+    envCur.ctx.toggleControlLocalCursor();
+    assert.equal(curStage.classList.contains('client-cursor-hide-local'), false, 'toggleControlLocalCursor(client) must re-show local browser cursor');
+    assert.equal(envCur.ctx.localStorage.getItem('idis_ctrl_show_local_cursor_v1'), '1');
 
-    // Exiting remote control restores local browser cursor immediately
+    // Switch to server cursor then exit remote control -> exiting remote control restores local browser cursor immediately
+    envCur.ctx.toggleControlLocalCursor();
+    assert.equal(curStage.classList.contains('client-cursor-hide-local'), true);
     wsCur.onmessage({ data: JSON.stringify({ type: 'control_state', granted: false }) });
     assert.equal(curStage.classList.contains('client-cursor-hide-local'), false, 'exiting remote control must restore local browser cursor');
 

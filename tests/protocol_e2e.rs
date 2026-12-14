@@ -1056,9 +1056,14 @@ fn web_admin_control_and_passcode_viewer_stream() {
     assert!(resp_hdr.contains("101 Switching Protocols"), "got {resp_hdr}");
     assert!(resp_hdr.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
 
-    let (op1, p1) = read_ws_frame_client(&mut ws);
-    assert_eq!(op1, 0x1, "expected JSON init text frame");
-    let meta: serde_json::Value = serde_json::from_slice(&p1).unwrap();
+    let meta: serde_json::Value = loop {
+        let (op1, p1) = read_ws_frame_client(&mut ws);
+        assert_eq!(op1, 0x1, "expected JSON control/init text frame before fMP4");
+        let v: serde_json::Value = serde_json::from_slice(&p1).unwrap();
+        if v["type"] == "init" {
+            break v;
+        }
+    };
     assert_eq!(meta["type"], "init");
     assert_eq!(meta["width"], 1280);
     assert_eq!(meta["height"], 720);
@@ -10728,7 +10733,7 @@ fn web_client_cursor_ws_overlay_and_pip_fallback_e2e() {
     let admin_addr = web.addr;
     let viewer_addr = SocketAddr::from(([127, 0, 0, 1], web.viewer_addr().unwrap().port()));
 
-    // 1) Admin login & verify web_client_cursor defaults to false (independent from iPad client_cursor)
+    // 1) Admin login & verify web_client_cursor defaults to true (independent from iPad client_cursor=false)
     let (code, head, _) = http_post_json(
         admin_addr,
         "/api/admin/login",
@@ -10740,7 +10745,7 @@ fn web_client_cursor_ws_overlay_and_pip_fallback_e2e() {
     let (st_code, _, st_body) = http_get(admin_addr, "/api/admin/state", Some(&cookie));
     assert_eq!(st_code, 200);
     let st_json: serde_json::Value = serde_json::from_str(&st_body).unwrap();
-    assert_eq!(st_json["settings"]["web_client_cursor"], false);
+    assert_eq!(st_json["settings"]["web_client_cursor"], true);
     assert_eq!(st_json["settings"]["client_cursor"], false);
 
     // 2) Viewer login & connect WebSocket viewer to standalone Web screen
@@ -10755,51 +10760,18 @@ fn web_client_cursor_ws_overlay_and_pip_fallback_e2e() {
     let mut ws = ws_open(viewer_addr, &view_cookie);
     ws.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
 
-    // Wait for initial video init frame so standalone capture is live
+    // Wait for initial video init frame AND initial cursor_mode=true JSON (and zero legacy 0x04/0x05 frames)
     let mut got_init = false;
+    let mut saw_mode_on = false;
+    let mut saw_legacy_cursor_bin = false;
     let t0 = Instant::now();
-    while t0.elapsed() < Duration::from_secs(4) {
+    while t0.elapsed() < Duration::from_secs(4) && (!got_init || !saw_mode_on) {
         if let Some((op, payload)) = ws_read(&mut ws) {
             if op == 0x1 {
                 if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) {
                     if v["type"] == "init" {
                         got_init = true;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    assert!(got_init, "expected initial video init frame on /ws/stream");
-
-    // 3) Toggle web_client_cursor=true via Admin API -> persists to YAML and does NOT flip iPad client_cursor
-    let (set_code, _, set_body) = http_post_json(
-        admin_addr,
-        "/api/admin/settings",
-        Some(&cookie),
-        r#"{"web_client_cursor":true}"#,
-    );
-    assert_eq!(set_code, 200);
-    let set_json: serde_json::Value = serde_json::from_str(&set_body).unwrap();
-    assert_eq!(set_json["web_client_cursor"], true);
-    assert_eq!(set_json["client_cursor"], false);
-    assert!(reg.is_web_client_cursor());
-    assert!(!reg.is_client_cursor());
-    let yaml_text = std::fs::read_to_string(&cfg_path).expect("YAML persisted");
-    assert!(
-        yaml_text.contains("client_cursor: true"),
-        "expected web.client_cursor persisted in YAML:\n{yaml_text}"
-    );
-
-    // 4) Viewer MUST receive cursor_mode=true JSON (and MUST NOT emit obsolete 0x04/0x05 cursor bitmap frames)
-    let mut saw_mode_on = false;
-    let mut saw_legacy_cursor_bin = false;
-    let t1 = Instant::now();
-    while t1.elapsed() < Duration::from_secs(4) && !saw_mode_on {
-        if let Some((op, payload)) = ws_read(&mut ws) {
-            if op == 0x1 {
-                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) {
-                    if v["type"] == "cursor_mode" && v["enabled"] == true {
+                    } else if v["type"] == "cursor_mode" && v["enabled"] == true {
                         saw_mode_on = true;
                     }
                 }
@@ -10808,13 +10780,14 @@ fn web_client_cursor_ws_overlay_and_pip_fallback_e2e() {
             }
         }
     }
-    assert!(saw_mode_on, "expected cursor_mode=true JSON frame");
+    assert!(got_init, "expected initial video init frame on /ws/stream");
+    assert!(saw_mode_on, "expected default cursor_mode=true JSON frame");
     assert!(
         !saw_legacy_cursor_bin,
         "viewer WS stream must no longer poll/send unused 0x04/0x05 cursor bitmap frames"
     );
 
-    // 5) Entering native Video PiP MUST temporarily fall back to composited cursor (cursor_mode=false)
+    // 3) Entering native Video PiP MUST temporarily fall back to composited cursor (cursor_mode=false)
     ws_send_text(&mut ws, r#"{"type":"viewer_pip","active":true}"#);
     let mut saw_pip_off = false;
     let t2 = Instant::now();
@@ -10832,7 +10805,7 @@ fn web_client_cursor_ws_overlay_and_pip_fallback_e2e() {
     }
     assert!(saw_pip_off, "entering Video PiP must emit cursor_mode=false fallback");
 
-    // 6) Leaving Video PiP MUST resume client cursor overlay (cursor_mode=true)
+    // 4) Leaving Video PiP MUST resume client cursor mode (cursor_mode=true)
     ws_send_text(&mut ws, r#"{"type":"viewer_pip","active":false}"#);
     let mut saw_pip_resume = false;
     let t3 = Instant::now();
@@ -10850,7 +10823,7 @@ fn web_client_cursor_ws_overlay_and_pip_fallback_e2e() {
     }
     assert!(saw_pip_resume, "leaving Video PiP must resume cursor_mode=true");
 
-    // 7) Disabling web_client_cursor via Admin API MUST push cursor_mode=false immediately
+    // 5) Disabling web_client_cursor via Admin API persists to YAML and pushes cursor_mode=false
     let (off_code, _, off_body) = http_post_json(
         admin_addr,
         "/api/admin/settings",
@@ -10860,6 +10833,13 @@ fn web_client_cursor_ws_overlay_and_pip_fallback_e2e() {
     assert_eq!(off_code, 200);
     let off_json: serde_json::Value = serde_json::from_str(&off_body).unwrap();
     assert_eq!(off_json["web_client_cursor"], false);
+    assert_eq!(off_json["client_cursor"], false);
+    assert!(!reg.is_web_client_cursor());
+    let yaml_text = std::fs::read_to_string(&cfg_path).expect("YAML persisted");
+    assert!(
+        yaml_text.contains("client_cursor: false"),
+        "expected web.client_cursor=false persisted in YAML:\n{yaml_text}"
+    );
     let mut saw_mode_off = false;
     let t4 = Instant::now();
     while t4.elapsed() < Duration::from_secs(3) {
@@ -10876,11 +10856,37 @@ fn web_client_cursor_ws_overlay_and_pip_fallback_e2e() {
     }
     assert!(saw_mode_off, "disabling web_client_cursor must emit cursor_mode=false");
 
-    // 8) Verify host capture `set_show_cursor` transitions: false (enable) -> true (PiP) -> false (leave PiP) -> true (disable)
+    // 6) Re-enabling web_client_cursor via Admin API restores cursor_mode=true
+    let (on_code, _, on_body) = http_post_json(
+        admin_addr,
+        "/api/admin/settings",
+        Some(&cookie),
+        r#"{"web_client_cursor":true}"#,
+    );
+    assert_eq!(on_code, 200);
+    let on_json: serde_json::Value = serde_json::from_str(&on_body).unwrap();
+    assert_eq!(on_json["web_client_cursor"], true);
+    let mut saw_mode_re_on = false;
+    let t5 = Instant::now();
+    while t5.elapsed() < Duration::from_secs(3) {
+        if let Some((op, payload)) = ws_read(&mut ws) {
+            if op == 0x1 {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                    if v["type"] == "cursor_mode" && v["enabled"] == true {
+                        saw_mode_re_on = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    assert!(saw_mode_re_on, "re-enabling web_client_cursor must emit cursor_mode=true");
+
+    // 7) Verify host capture `set_show_cursor` transitions: true (PiP) -> false (leave PiP) -> true (disable) -> false (re-enable)
     let show_seq = mock.recorded_show_cursor.lock().unwrap().clone();
     assert!(
-        show_seq.windows(4).any(|w| w == [false, true, false, true]),
-        "expected set_show_cursor sequence [false, true, false, true] across enable/PiP/resume/disable, got: {show_seq:?}"
+        show_seq.windows(4).any(|w| w == [true, false, true, false]),
+        "expected set_show_cursor sequence [true, false, true, false] across PiP/resume/disable/re-enable, got: {show_seq:?}"
     );
 
     drop(ws);

@@ -18,7 +18,7 @@ import { PresetsCard } from './cards/PresetsCard';
 import { TrustedDevicesCard } from './cards/TrustedDevicesCard';
 import { VirtualDisplaysCard } from './cards/VirtualDisplaysCard';
 import { WebScreenCard } from './cards/WebScreenCard';
-import { WindowShareCard } from './cards/WindowShareCard';
+import { OverviewWindowMaskGroupsCard, WindowShareCard } from './cards/WindowShareCard';
 import { CollapsibleCard } from './components/CollapsibleCard';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ToastProvider, useToast } from './components/Toast';
@@ -29,7 +29,7 @@ import { fmtUptime } from './utils/format';
 type WorkspaceTab = 'overview' | 'screens' | 'display' | 'status' | 'system';
 
 const WORKSPACE_TABS: { id: WorkspaceTab; label: string }[] = [
-  { id: 'overview', label: '连接概览' },
+  { id: 'overview', label: '实时中控' },
   { id: 'screens', label: '屏幕管理' },
   { id: 'display', label: '操控手势' },
   { id: 'status', label: '系统状态' },
@@ -391,6 +391,11 @@ function WorkspacePanels({
           state={state}
           onRefresh={onRefresh}
           onOpenConfig={() => onSelectTab('display')}
+        />
+        <OverviewWindowMaskGroupsCard
+          state={state}
+          onRefresh={onRefresh}
+          onOpenConfig={() => onSelectTab('screens')}
         />
       </div>
 

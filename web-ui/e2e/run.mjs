@@ -109,7 +109,7 @@ async function main() {
       emojiButtons.push(...badBtns.map((txt) => `${t}:${txt}`));
     }
     assert.deepEqual(emojiButtons, [], `Admin <button> elements must contain ZERO emojis, found: ${JSON.stringify(emojiButtons)}`);
-    assert.ok(allTabText.includes('连接概览'), 'must include 4-char 连接概览 tab');
+    assert.ok(allTabText.includes('实时中控'), 'must include 4-char 实时中控 tab');
     assert.ok(allTabText.includes('屏幕管理'), 'must include 4-char 屏幕管理 tab');
     assert.ok(allTabText.includes('操控手势'), 'must include 4-char 操控手势 tab');
     assert.ok(allTabText.includes('系统状态'), 'must include 4-char 系统状态 tab');
@@ -1512,6 +1512,29 @@ async function main() {
     assert.ok(
       (await page.locator('#overviewAutoScreenshotCard').innerText()).includes('持续截屏'),
       'overview tab must render continuous screenshot status card (#overviewAutoScreenshotCard)',
+    );
+    await page.locator('#overviewWindowMaskCard').waitFor({ state: 'visible', timeout: 3000 });
+    const overviewMaskChip = page.locator('#overviewWindowMaskGroupsChips .sku-chip').first();
+    assert.ok(
+      (await overviewMaskChip.innerText()).includes('办公隐私'),
+      'overview tab must render quick-toggle chip for saved window mask group',
+    );
+    srv.requests.length = 0;
+    await overviewMaskChip.click();
+    await page.waitForTimeout(150);
+    assert.ok(
+      srv.requests.some(
+        (r) =>
+          r.path === '/api/admin/windows/privacy-blur' &&
+          typeof r.body.toggle_group_id === 'string' &&
+          r.body.group_enabled === true,
+      ),
+      'clicking overview window mask group chip must POST toggle_group_id + group_enabled=true',
+    );
+    assert.equal(
+      await overviewMaskChip.getAttribute('aria-pressed'),
+      'true',
+      'enabled overview window mask group chip must set aria-pressed=true',
     );
     const annotChipTexts = await page.locator('#annotModeChips .sku-chip').allInnerTexts();
     assert.deepEqual(annotChipTexts, ['需审批', '自由涂鸦'], 'annotModeChips must expose 2 clean modes');

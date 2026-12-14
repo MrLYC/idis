@@ -180,7 +180,7 @@ function buildPushButtonMeta(
   return {
     text: '推送给网页',
     title: maxWebViewers === 0
-      ? '当前无在线观众（网页观看上限为 0，可先点「画中画」「预览窗」，或在「连接概览」开启观看）'
+      ? '当前无在线观众（网页观看上限为 0，可先点「画中画」「预览窗」，或在「实时中控」开启观看）'
       : '当前暂无在线网页观众（可先点「画中画」「预览窗」或让浏览器连入）',
   };
 }
@@ -677,11 +677,16 @@ async function postWindowMaskGroups(
 async function postToggleWindowMaskGroup(
   group: WindowMaskGroup,
   nextEnabled: boolean,
+  ensureMasterEnabled = false,
 ): Promise<PrivacyBlurActionResult> {
-  const r = await apiPost<PrivacyBlurResponse>('/api/admin/windows/privacy-blur', {
+  const payload: Record<string, unknown> = {
     toggle_group_id: group.id,
     group_enabled: nextEnabled,
-  });
+  };
+  if (ensureMasterEnabled && nextEnabled) {
+    payload.enabled = true;
+  }
+  const r = await apiPost<PrivacyBlurResponse>('/api/admin/windows/privacy-blur', payload);
   if (!r.ok) {
     return { ok: false, err: r.data?.error || '切换遮罩分组状态失败' };
   }
@@ -1408,5 +1413,124 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
       />
       {msg.text && <div id="windowShareMsg" class={`msg ${msg.kind}`}>{msg.text}</div>}
     </CollapsibleCard>
+  );
+}
+
+interface OverviewWindowMaskGroupsCardProps {
+  state: AdminState;
+  onRefresh: () => Promise<void>;
+  onOpenConfig: () => void;
+}
+
+export function OverviewWindowMaskGroupsCard({
+  state,
+  onRefresh,
+  onOpenConfig,
+}: OverviewWindowMaskGroupsCardProps) {
+  const showToast = useToast();
+  const [busy, setBusy] = useState(false);
+
+  if (!state.host.supports_window_capture) {
+    return null;
+  }
+
+  const maskEnabled = state.settings.privacy_blur_enabled !== false;
+  const groups = state.settings.window_mask_groups || [];
+  const activeCount = maskEnabled ? groups.filter((g) => g.enabled).length : 0;
+  const badgeCls = !maskEnabled ? 'warn' : activeCount > 0 ? 'ok' : 'info';
+  const badgeText = !maskEnabled
+    ? '总开关已关'
+    : activeCount > 0
+      ? `已启用 ${activeCount}/${groups.length} 组`
+      : groups.length > 0
+        ? `已配置 ${groups.length} 组`
+        : '未配置分组';
+
+  const toggleMaster = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const res = await postPrivacyBlurToggle(!maskEnabled);
+      if (!res.ok) {
+        showToast(res.err, 'err');
+        return;
+      }
+      showToast(res.text, 'ok');
+      await onRefresh();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toggleGroup = async (group: WindowMaskGroup) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const nextEnabled = !(maskEnabled && group.enabled);
+      const res = await postToggleWindowMaskGroup(group, nextEnabled, !maskEnabled);
+      if (!res.ok) {
+        showToast(res.err, 'err');
+        return;
+      }
+      showToast(res.text, 'ok');
+      await onRefresh();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div class="card" id="overviewWindowMaskCard">
+      <div class="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+        <div class="row" style={{ gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+          <strong style={{ fontSize: '14px' }}>窗口遮罩分组</strong>
+          <span class={`badge ${badgeCls}`} id="overviewWindowMaskBadge">{badgeText}</span>
+          {groups.length === 0 && (
+            <span style={{ color: 'var(--muted)', fontSize: '12px' }}>
+              暂未配置分组，点右侧「配置」添加需要一键遮罩的窗口
+            </span>
+          )}
+        </div>
+        <div class="row" style={{ gap: '6px' }}>
+          {groups.length > 0 && (
+            <button
+              type="button"
+              id="btnOverviewWindowMaskMaster"
+              class={maskEnabled ? 'warn' : 'ok'}
+              disabled={busy}
+              onClick={() => void toggleMaster()}
+            >
+              {maskEnabled ? '暂停遮罩' : '开启遮罩'}
+            </button>
+          )}
+          <button type="button" id="btnOverviewWindowMaskConfig" onClick={onOpenConfig}>
+            配置
+          </button>
+        </div>
+      </div>
+      {groups.length > 0 && (
+        <div class="sku-chips" id="overviewWindowMaskGroupsChips" style={{ marginTop: '8px' }}>
+          {groups.map((group) => {
+            const active = maskEnabled && group.enabled;
+            const preview = group.targets.slice(0, 3).map(formatMaskTargetLabel).join('、');
+            const tip = `${group.name}（${group.targets.length} 项${preview ? `：${preview}` : ''}）— 点击${active ? '停用' : '开启'}`;
+            return (
+              <button
+                key={group.id}
+                type="button"
+                class={`sku-chip${active ? ' selected-ok' : ''}`}
+                data-overview-mask-group={group.id}
+                aria-pressed={active ? 'true' : 'false'}
+                title={tip}
+                disabled={busy}
+                onClick={() => void toggleGroup(group)}
+              >
+                {group.name}（{group.targets.length}）
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
   );
 }

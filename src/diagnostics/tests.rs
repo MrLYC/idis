@@ -1367,6 +1367,164 @@ fn wifi_send_timeout_diagnostics_detects_disconnect_and_converges_in_one_click()
 }
 
 #[test]
+fn wifi_send_timeout_real_device_deadline_and_so_sndtimeo_takes_max_and_converges() {
+    let exact_msg = "[IDIS-3107] [<redacted>] Wi-Fi video send failed after 29257 frames: write_vectored frame deadline exceeded (8001ms, SO_SNDTIMEO=7s)";
+    assert_eq!(parse_wifi_send_timeout_evidence(exact_msg), Some(8));
+    assert_eq!(
+        parse_wifi_send_timeout_evidence("write_vectored frame deadline exceeded (3000ms, SO_SNDTIMEO=8s)"),
+        Some(8)
+    );
+    assert_eq!(
+        parse_wifi_send_timeout_evidence("write_vectored frame deadline exceeded (12004ms)"),
+        Some(12)
+    );
+    assert_eq!(
+        parse_wifi_send_timeout_evidence("Broken pipe (os error 32)"),
+        None
+    );
+
+    let now = 1_700_006_000u64;
+    let base_rt = RuntimeDiagnosticInput {
+        version: "0.8.1".into(),
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        screen_recording_required: true,
+        screen_recording_granted: true,
+        accessibility_required: true,
+        accessibility_granted: true,
+        wifi_enabled: true,
+        cfg_wifi_send_timeout_secs: 8,
+        ..Default::default()
+    };
+    let logs = vec![LogEntry {
+        ts: now - 3600, // historical (>15m ago) to verify Warn evidence is NOT suppressed
+        level: "WARN".into(),
+        target: "idis::events".into(),
+        event_id: Some("IDIS-3107".into()),
+        message: exact_msg.into(),
+    }];
+
+    let r_before = analyze_at(now, DiagnosticSymptom::Auto, &base_rt, &logs, &[]);
+    assert_eq!(r_before.overall_status, Severity::Warn);
+    assert!(r_before.root_cause_ids.contains(&"wifi_transport".to_string()));
+    let wifi_node = r_before.nodes.iter().find(|n| n.id == "wifi_transport").unwrap();
+    assert!(
+        wifi_node
+            .evidence
+            .iter()
+            .any(|ev| ev.severity == Severity::Warn && ev.event_id.as_deref() == Some("IDIS-3107")),
+        "expected Warn IDIS-3107 evidence on wifi_transport, got {:?}",
+        wifi_node.evidence
+    );
+    let rec = r_before
+        .recommended_tuning
+        .iter()
+        .find(|r| r.category == "wifi_send_timeout")
+        .expect("deadline exceeded (8001ms, SO_SNDTIMEO=7s) at 8s config must recommend 12s");
+    assert_eq!(rec.settings_patch["wifi_send_timeout_secs"], 12);
+
+    let rt_after = RuntimeDiagnosticInput {
+        cfg_wifi_send_timeout_secs: 12,
+        ..base_rt
+    };
+    let r_after = analyze_at(now, DiagnosticSymptom::Auto, &rt_after, &logs, &[]);
+    assert!(
+        !r_after
+            .recommended_tuning
+            .iter()
+            .any(|r| r.category == "wifi_send_timeout"),
+        "recommendation must converge to None after raising wifi_send_timeout_secs to 12s, got {:?}",
+        r_after.recommended_tuning
+    );
+}
+
+#[test]
+fn scan_macos_ips_reports_in_dirs_picks_newest_across_user_and_system_dirs() {
+    let base = std::env::temp_dir().join(format!("idis-ips-dirs-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let user_dir = base.join("user_diag");
+    let sys_dir = base.join("sys_diag");
+    let missing_dir = base.join("does_not_exist");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    std::fs::create_dir_all(&sys_dir).unwrap();
+
+    let make_ips = |symbol: &str| {
+        format!(
+            r#"{{"app_name":"idis","timestamp":"2026-12-06 10:45:00.00 +0800"}}
+{{
+  "procName": "idis",
+  "app_version": "0.8.1",
+  "cpuType": "ARM-64",
+  "exception": {{ "type": "EXC_BAD_ACCESS", "signal": "SIGSEGV" }},
+  "usedImages": [
+    {{ "name": "idis", "path": "/usr/local/bin/idis" }}
+  ],
+  "threads": [
+    {{
+      "triggered": true,
+      "frames": [
+        {{ "imageIndex": 0, "symbol": "{symbol}", "symbolLocation": 16 }}
+      ]
+    }}
+  ]
+}}"#
+        )
+    };
+
+    let now_time = SystemTime::now();
+    let now_secs = now_time.duration_since(UNIX_EPOCH).unwrap().as_secs();
+
+    let older_path = user_dir.join("idis-2026-12-06-100000.ips");
+    std::fs::write(&older_path, make_ips("older_user_crash_sym")).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&older_path)
+        .unwrap()
+        .set_modified(now_time - std::time::Duration::from_secs(180))
+        .unwrap();
+
+    let newer_path = sys_dir.join("idis_2026-12-06-104500.ips");
+    std::fs::write(&newer_path, make_ips("newer_sys_crash_sym")).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&newer_path)
+        .unwrap()
+        .set_modified(now_time - std::time::Duration::from_secs(20))
+        .unwrap();
+
+    // Picks newer system report even when user_dir is listed first
+    let picked = scan_macos_ips_reports_in_dirs(&[&user_dir, &sys_dir], now_secs, 0)
+        .expect("must find newest .ips across both dirs");
+    assert!(
+        picked.location.contains("newer_sys_crash_sym"),
+        "expected newer system dir crash, got {}",
+        picked.location
+    );
+
+    // Works when first directory does not exist (fallback to second directory)
+    let fallback = scan_macos_ips_reports_in_dirs(&[&missing_dir, &sys_dir], now_secs, 0)
+        .expect("must fall back to existing directory");
+    assert!(fallback.location.contains("newer_sys_crash_sym"));
+
+    // Now make user_dir report newer than sys_dir -> must pick user_dir report
+    std::fs::File::options()
+        .write(true)
+        .open(&older_path)
+        .unwrap()
+        .set_modified(now_time - std::time::Duration::from_secs(5))
+        .unwrap();
+    let picked_user = scan_macos_ips_reports_in_dirs(&[&user_dir, &sys_dir], now_secs, 0)
+        .expect("must pick newer user dir crash");
+    assert!(
+        picked_user.location.contains("older_user_crash_sym"),
+        "expected newer user dir crash, got {}",
+        picked_user.location
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn usb_live_probes_and_log_codes_detect_usbmuxd_offline_app_closed_flapping_and_io_errors() {
     let now = 1_700_009_000u64;
     let healthy_rt = RuntimeDiagnosticInput {

@@ -606,6 +606,7 @@ fn run_telemetry_read_loop(
                 }
             }
             Ok(None) => {
+                crate::metrics::inc_wifi_disconnect("telemetry_eof");
                 info!("[{key}] telemetry EOF");
                 break;
             }
@@ -760,6 +761,7 @@ fn handle_data_connection(
                 }
             }
             Ok(None) => {
+                crate::metrics::inc_wifi_disconnect("data_eof");
                 info!("[{key}] data channel EOF");
                 break;
             }

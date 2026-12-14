@@ -409,8 +409,22 @@ pub fn scan_macos_ips_reports_in(dir: &Path, now_secs: u64, dismissed_ts: u64) -
     None
 }
 
+/// Scan multiple macOS `DiagnosticReports` directories (e.g. `~/Library/Logs/DiagnosticReports`
+/// and `/Library/Logs/DiagnosticReports`) and pick the newest valid recent `idis-*.ips` /
+/// `idis_*.ips` crash report across all of them.
+pub fn scan_macos_ips_reports_in_dirs<P: AsRef<Path>>(
+    dirs: &[P],
+    now_secs: u64,
+    dismissed_ts: u64,
+) -> Option<CrashRecord> {
+    dirs.iter()
+        .filter_map(|dir| scan_macos_ips_reports_in(dir.as_ref(), now_secs, dismissed_ts))
+        .max_by_key(|rec| rec.ts)
+}
+
 /// Load the newest recent crash record across `~/.config/idis-last-crash.log` (Rust panic) and,
-/// on macOS (outside mock mode), `~/Library/Logs/DiagnosticReports/idis-*.ips` (native C/ObjC crashes).
+/// on macOS (outside mock mode), `~/Library/Logs/DiagnosticReports` and
+/// `/Library/Logs/DiagnosticReports` (`idis-*.ips` / `idis_*.ips` native C/ObjC crashes).
 pub fn load_latest_crash_record(config_path: Option<&Path>, include_macos_ips: bool) -> Option<CrashRecord> {
     let crash_path = crash_log_path_for(config_path)?;
     let panic_rec = read_last_crash_record(&crash_path);
@@ -421,10 +435,12 @@ pub fn load_latest_crash_record(config_path: Option<&Path>, include_macos_ips: b
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let dismissed_ts = read_crash_dismissed_ts(&crash_path);
-        std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .map(|h| h.join("Library").join("Logs").join("DiagnosticReports"))
-            .and_then(|dir| scan_macos_ips_reports_in(&dir, now, dismissed_ts))
+        let mut dirs: Vec<PathBuf> = Vec::with_capacity(2);
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(PathBuf::from(home).join("Library").join("Logs").join("DiagnosticReports"));
+        }
+        dirs.push(PathBuf::from("/Library/Logs/DiagnosticReports"));
+        scan_macos_ips_reports_in_dirs(&dirs, now, dismissed_ts)
     } else {
         None
     };

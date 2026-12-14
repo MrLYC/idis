@@ -924,11 +924,13 @@ function AnnotationColorSwatches({ palette, paletteNames, selectedColor, onSelec
       {palette.map((hex: string, idx: number) => {
         const cnName = paletteNames[idx] || '';
         const colorLabel = cnName || hex;
+        const active = selectedColor === hex;
         return (
           <button
             key={hex}
             type="button"
             aria-label={colorLabel}
+            aria-pressed={active ? 'true' : 'false'}
             title={colorLabel}
             onClick={() => onSelect(hex)}
             style={{
@@ -938,8 +940,8 @@ function AnnotationColorSwatches({ palette, paletteNames, selectedColor, onSelec
               padding: 0,
               borderRadius: '50%',
               background: hex,
-              border: selectedColor === hex ? '2px solid var(--text)' : '1px solid var(--border)',
-              transform: selectedColor === hex ? 'scale(1.15)' : undefined,
+              border: active ? '2px solid var(--text)' : '1px solid var(--border)',
+              transform: active ? 'scale(1.15)' : undefined,
             }}
           />
         );

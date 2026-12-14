@@ -82,12 +82,18 @@ function makeMockElement(id = '') {
       if (this._text === '') this.children.length = 0;
     },
     appendChild(c) {
+      if (c && c.parentNode && Array.isArray(c.parentNode.children)) {
+        const prevIdx = c.parentNode.children.indexOf(c);
+        if (prevIdx >= 0) c.parentNode.children.splice(prevIdx, 1);
+      }
       this.children.push(c);
+      if (c && typeof c === 'object') c.parentNode = this;
       return c;
     },
     removeChild(c) {
       const idx = this.children.indexOf(c);
       if (idx >= 0) this.children.splice(idx, 1);
+      if (c && typeof c === 'object' && c.parentNode === this) c.parentNode = null;
       return c;
     },
     focus: () => {},
@@ -1212,11 +1218,13 @@ console.log('PASS [1/6]: Static DOM ID, Preact single-file integrity & zero-CDN 
   const kbdDock = envQ.elements.get('mobileKbdDock');
   assert.equal(kbdDock.classList.contains('hidden'), false, 'toggleMobileKeyboard must open mobileKbdDock');
   assert.equal(kbdDock.classList.contains('dock-top'), false, 'mobileKbdDock starts docked at bottom by default');
-  assert.equal(envQ.elements.get('btnMobileKbdPos').textContent, '⬆ 移至顶部', 'bottom-docked keyboard must offer ⬆ 移至顶部');
+  assert.equal(envQ.elements.get('btnMobileKbdPos').textContent, '移至顶部', 'bottom-docked keyboard must offer 移至顶部');
+  assert.equal(envQ.elements.get('btnMobileKbdPosIcon').getAttribute('href'), '#vi-arrow-up', 'bottom-docked keyboard must use arrow-up SVG icon');
   envQ.ctx.toggleMobileKeyboardPosition();
   assert.equal(kbdDock.classList.contains('dock-top'), true, 'toggleMobileKeyboardPosition must switch mobileKbdDock to top');
   assert.equal(kbdDock.style.bottom, 'auto', 'top-docked mobileKbdDock must release bottom anchor');
-  assert.equal(envQ.elements.get('btnMobileKbdPos').textContent, '⬇ 移至底部', 'top-docked keyboard must offer ⬇ 移至底部');
+  assert.equal(envQ.elements.get('btnMobileKbdPos').textContent, '移至底部', 'top-docked keyboard must offer 移至底部');
+  assert.equal(envQ.elements.get('btnMobileKbdPosIcon').getAttribute('href'), '#vi-arrow-down', 'top-docked keyboard must use arrow-down SVG icon');
   // UX-3 (TLA+ HudAndKbdDockNeverOverlap): top-docked keyboard moves #fsHud to bottom so dock never covers HUD
   assert.equal(envQ.elements.get('fsHud').classList.contains('hud-bottom'), true, 'top-docked mobileKbdDock must move fsHud to bottom');
   // Custom mid-screen drag must switch to floating mode, clamp safely, and preserve page-fullscreen even if native fullscreen drops
@@ -1369,6 +1377,31 @@ console.log('PASS [1/6]: Static DOM ID, Preact single-file integrity & zero-CDN 
       && viewerHtml.includes('body.popup-mode #fsStreamMeta'),
     'UX-F3/F6 regression: fs-hud-pull must sit above mobile-kbd-dock and popup-mode must compact HUD'
   );
+  // Unified viewer dock + zero-emoji monochrome SVG + mobile viewport-fit=cover guardrails
+  assert.ok(
+    viewerHtml.includes('viewport-fit=cover'),
+    'viewer.html must include viewport-fit=cover for mobile notch/safe-area ergonomics'
+  );
+  const viewerMarkupOnly = viewerHtml.replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '').replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, '');
+  const badViewerControlBtns = [...viewerMarkupOnly.matchAll(/<button\b[^>]*>([\s\S]*?)<\/button>/gi)]
+    .map((m) => m[1].replace(/<[^>]+>/g, '').trim())
+    .filter((txt) => /[\p{Extended_Pictographic}⤢⤡⧉↻↩✕⋮⋯⌫⏎⬆⬇←↑↓→]/u.test(txt));
+  assert.deepEqual(
+    badViewerControlBtns,
+    [],
+    `viewer.html <button> controls must contain ZERO emojis or legacy dingbats, found: ${JSON.stringify(badViewerControlBtns)}`
+  );
+  // #annotBar must be hosted inside #viewerToolbar in normal mode and move seamlessly into #fsHud in fullscreen
+  envQ.ctx.exitPageFullscreen();
+  const annotBarEl = envQ.elements.get('annotBar');
+  const viewerToolbarEl = envQ.elements.get('viewerToolbar');
+  assert.equal(annotBarEl.parentNode, viewerToolbarEl, 'normal mode must host #annotBar inside #viewerToolbar');
+  assert.equal(annotBarEl.classList.contains('annot-bar-toolbar'), true);
+  envQ.ctx.enterPageFullscreen();
+  assert.equal(annotBarEl.parentNode, fsHudEl, 'fullscreen mode must host #annotBar seamlessly inside #fsHud');
+  assert.equal(annotBarEl.classList.contains('annot-bar-hud'), true);
+  envQ.ctx.exitPageFullscreen();
+  assert.equal(annotBarEl.parentNode, viewerToolbarEl, 'exiting fullscreen must return #annotBar into #viewerToolbar');
 }
 console.log('PASS [2/6]: viewer.html approval, 4001 non-reconnect, QuotaExceededError, MSE IDR gate, movable kbd & keydown guard');
 

@@ -154,7 +154,7 @@ function canStartFsHudDrag(handle, target) {
   if (!isFloatingHudMode()) return false;
   if (handle && (target === handle || (handle.contains && handle.contains(target)))) return true;
   if (!target || !target.closest) return false;
-  return !target.closest('button, input, select, textarea, a');
+  return !target.closest('button, input, select, textarea, a, #fsMoreMenu, .annot-swatches');
 }
 
 function startFsHudDrag(hud, el, kind, clientX, clientY, pointerId) {
@@ -332,11 +332,20 @@ function bindFsHudWindowPointerEvents() {
     endFsHudDrag(true);
   });
   window.addEventListener('blur', () => endFsHudDrag(true));
-  window.addEventListener('resize', syncFsHudCustomPosition);
+  window.addEventListener('resize', () => {
+    closeFsMoreMenu();
+    syncFsHudCustomPosition();
+  });
   if (window.visualViewport && typeof window.visualViewport.addEventListener === 'function') {
     window.visualViewport.addEventListener('resize', syncFsHudCustomPosition);
     window.visualViewport.addEventListener('scroll', syncFsHudCustomPosition);
   }
+  document.addEventListener('click', (e) => {
+    if (!fsMoreMenuOpen) return;
+    const t = (e && e.target) as HTMLElement | null;
+    if (t && t.closest && t.closest('#fsMoreMenu, #fsBtnMore')) return;
+    closeFsMoreMenu();
+  });
 }
 
 function bindFsHudTouchFallbackEvents(hud, handle) {
@@ -583,6 +592,80 @@ function isWakeFsHudEdgeAllowedInControl(evOrForce) {
   return cx >= vp.left + vp.width - 20;
 }
 
+let fsMoreMenuOpen = false;
+
+function closeFsMoreMenu() {
+  const menu = document.getElementById('fsMoreMenu');
+  const btn = document.getElementById('fsBtnMore');
+  const overflow = document.getElementById('fsOverflowItems');
+  const mainRow = document.getElementById('fsHudMain');
+  fsMoreMenuOpen = false;
+  if (menu) {
+    menu.classList.add('hidden');
+    menu.classList.remove('open-up');
+  }
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+  if (overflow && mainRow && overflow.parentNode !== mainRow) {
+    if (btn && btn.parentNode === mainRow && typeof mainRow.insertBefore === 'function') {
+      mainRow.insertBefore(overflow, btn);
+    } else if (typeof mainRow.appendChild === 'function') {
+      mainRow.appendChild(overflow);
+    }
+  }
+}
+
+function toggleFsMoreMenu() {
+  if (fsMoreMenuOpen) {
+    closeFsMoreMenu();
+    wakeFsHud(true);
+    return;
+  }
+  const menu = document.getElementById('fsMoreMenu');
+  const btn = document.getElementById('fsBtnMore');
+  const overflow = document.getElementById('fsOverflowItems');
+  const hud = document.getElementById('fsHud');
+  if (!menu || !btn || !overflow) return;
+  fsMoreMenuOpen = true;
+  if (typeof menu.appendChild === 'function' && overflow.parentNode !== menu) {
+    menu.appendChild(overflow);
+  }
+  menu.classList.remove('hidden');
+  const vp = getFloatingHudViewportRect();
+  const rect = hud && hud.getBoundingClientRect ? hud.getBoundingClientRect() : null;
+  const openUp = !!(hud && hud.classList.contains('hud-bottom'))
+    || !!(rect && rect.bottom > vp.top + vp.height - 190);
+  menu.classList.toggle('open-up', openUp);
+  btn.setAttribute('aria-expanded', 'true');
+  if (fsHudTimer) {
+    clearTimeout(fsHudTimer);
+    fsHudTimer = null;
+  }
+}
+
+function collapseFsHud() {
+  closeFsMoreMenu();
+  const hud = document.getElementById('fsHud');
+  if (!hud || !isFloatingHudMode()) return;
+  if (fsHudTimer) {
+    clearTimeout(fsHudTimer);
+    fsHudTimer = null;
+  }
+  hud.classList.add('idle');
+  syncFsHudCustomPosition();
+}
+
+function syncAnnotBarHost() {
+  const bar = document.getElementById('annotBar');
+  if (!bar) return;
+  const inFloating = isFloatingHudMode();
+  const target = document.getElementById(inFloating ? 'fsHud' : 'viewerToolbar');
+  if (target && typeof target.appendChild === 'function' && bar.parentNode !== target) {
+    target.appendChild(bar);
+  }
+  bar.classList.toggle('annot-bar-hud', inFloating);
+  bar.classList.toggle('annot-bar-toolbar', !inFloating);
+}
+
 function wakeFsHud(evOrForce) {
   if (!isFloatingHudMode()) return;
   const hud = document.getElementById('fsHud');
@@ -598,9 +681,12 @@ function wakeFsHud(evOrForce) {
   }
   hud.classList.remove('idle');
   if (fsHudTimer) clearTimeout(fsHudTimer);
-  if (fsHudHovered || fsHudDragState) return;
+  const annotating = document.body.classList.contains('annotate-active');
+  if (fsHudHovered || fsHudDragState || fsMoreMenuOpen || annotating) return;
   fsHudTimer = setTimeout(() => {
-    if (isFloatingHudMode() && !fsHudHovered && !fsHudDragState) {
+    const stillAnnotating = document.body.classList.contains('annotate-active');
+    if (isFloatingHudMode() && !fsHudHovered && !fsHudDragState && !fsMoreMenuOpen && !stillAnnotating) {
+      closeFsMoreMenu();
       hud.classList.add('idle');
       syncFsHudCustomPosition();
     }
@@ -612,14 +698,20 @@ function updateFullscreenButton() {
   const inCtrl = isRemoteControlActive();
   const exitLabel = inCtrl ? '退出全屏' : '退出全屏 (Esc)';
   const enterLabel = inCtrl ? '网页全屏' : '网页全屏 (F)';
+  const nextLabel = fs ? exitLabel : enterLabel;
+  const nextIcon = fs ? 'vi-shrink' : 'vi-expand';
   const btn = document.getElementById('btnFullscreen');
   if (btn) {
-    btn.textContent = fs ? exitLabel : enterLabel;
+    setIconUse('btnFullscreenIcon', nextIcon);
+    setBtnLabel('btnFullscreen', 'btnFullscreenLabel', nextLabel);
+    btn.setAttribute('aria-label', nextLabel);
     btn.setAttribute('aria-pressed', fs ? 'true' : 'false');
   }
   const fsBtn = document.getElementById('fsBtnFullscreen');
   if (fsBtn) {
-    fsBtn.textContent = fs ? exitLabel : enterLabel;
+    setIconUse('fsBtnFullscreenIcon', nextIcon);
+    setBtnLabel('fsBtnFullscreen', 'fsBtnFullscreenLabel', nextLabel);
+    fsBtn.setAttribute('aria-label', nextLabel);
     fsBtn.setAttribute('aria-pressed', fs ? 'true' : 'false');
   }
 }

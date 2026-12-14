@@ -12071,12 +12071,13 @@ fn wifi_send_timeout_global_config_and_diagnostics_closed_loop_e2e() {
     assert_eq!(st_json["settings"]["wifi_send_timeout_secs"], 8);
     assert_eq!(reg.wifi_send_timeout_secs(), 8);
 
-    // 2) Record a real IDIS-3107 Wi-Fi write-timeout disconnect log -> self-check must diagnose
+    // 2) Record a real IDIS-3107 Wi-Fi write-timeout disconnect log matching actual production
+    //    format (deadline=8001ms while SO_SNDTIMEO=timeout-1=7s) -> self-check must diagnose
     //    wifi_transport and recommend bumping wifi_send_timeout_secs -> 12
     logs.push(
         "WARN".to_string(),
         "idis::events".to_string(),
-        "[IDIS-3107] [<redacted>] Wi-Fi video send failed after 65321 frames: write timeout (SO_SNDTIMEO=8s, elapsed=8004ms): Resource temporarily unavailable (os error 35)".to_string(),
+        "[IDIS-3107] [<redacted>] Wi-Fi video send failed after 29257 frames: write_vectored frame deadline exceeded (8001ms, SO_SNDTIMEO=7s)".to_string(),
     );
 
     let (cd1, _, diag1_body) = http_call_full(
@@ -12144,7 +12145,7 @@ fn wifi_send_timeout_global_config_and_diagnostics_closed_loop_e2e() {
         "expected wifi_send_timeout tuning to converge after apply, got: {diag2_body}"
     );
 
-    // 5) Prometheus /metrics must expose the new wifi_send_timeout tuning action counter
+    // 5) Prometheus /metrics must expose wifi_send_timeout tuning action + Wi-Fi disconnect & ABR counters
     let (cm, _, metrics_body) =
         http_call_full(admin_addr, "GET", "/metrics", Some(&admin_cookie), None);
     assert_eq!(cm, 200);
@@ -12153,6 +12154,11 @@ fn wifi_send_timeout_global_config_and_diagnostics_closed_loop_e2e() {
             "idis_diagnostics_tuning_actions_total{category=\"wifi_send_timeout\",action=\"apply\"} "
         ),
         "expected wifi_send_timeout apply counter in /metrics"
+    );
+    assert!(
+        metrics_body.contains("idis_wifi_disconnects_total{reason=\"send_timeout\"} ")
+            && metrics_body.contains("idis_abr_downgrades_total "),
+        "expected Wi-Fi disconnect & ABR downgrade counters in /metrics"
     );
 
     stop.store(true, Ordering::SeqCst);

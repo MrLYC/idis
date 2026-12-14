@@ -21,7 +21,10 @@ function releaseViewerWakeLock() {
 
 function updateVideoPipButtons(active) {
   const label = active ? '退出画中画' : '画中画';
-  for (const id of ['btnVideoPip', 'fsBtnVideoPip']) {
+  for (const [id, labelId] of [
+    ['btnVideoPip', 'btnVideoPipLabel'],
+    ['fsBtnVideoPip', 'fsBtnVideoPipLabel'],
+  ]) {
     const el = document.getElementById(id) as HTMLButtonElement | null;
     if (!el) continue;
     if (isDocPipFrame) {
@@ -29,11 +32,11 @@ function updateVideoPipButtons(active) {
       el.disabled = true;
       continue;
     }
-    el.textContent = id === 'fsBtnVideoPip' ? '⧉' : label;
+    setBtnLabel(id, labelId, label);
     el.title = active ? '点击退出视频画中画' : '弹出无边框置顶画中画小窗';
     el.setAttribute('aria-label', label);
     el.setAttribute('aria-pressed', active ? 'true' : 'false');
-    if (id === 'fsBtnVideoPip') el.classList.toggle('primary', active);
+    el.classList.toggle('primary', active);
   }
 }
 
@@ -102,6 +105,7 @@ async function enterVideoPip(video) {
 }
 
 async function toggleVideoPip() {
+  closeFsMoreMenu();
   if (isDocPipFrame) {
     showToast('当前已在独立置顶预览窗中，无需再嵌套画中画', 'info');
     return;
@@ -192,6 +196,7 @@ async function toggleVideoPip() {
       }
     });
   }
+  syncAnnotBarHost();
   if (document.body.classList.contains('popup-mode')) {
     updateFullscreenButton();
     wakeFsHud(true);
@@ -200,7 +205,9 @@ async function toggleVideoPip() {
 
 function enterPageFullscreen() {
   debugTrace('fullscreen_enter', {});
+  closeFsMoreMenu();
   document.body.classList.add('page-fullscreen');
+  syncAnnotBarHost();
   updateFullscreenButton();
   wakeFsHud(true);
   syncFsHudCustomPosition();
@@ -214,7 +221,9 @@ function enterPageFullscreen() {
 }
 
 function exitPageFullscreen() {
+  closeFsMoreMenu();
   document.body.classList.remove('page-fullscreen');
+  syncAnnotBarHost();
   if (fsHudTimer) { clearTimeout(fsHudTimer); fsHudTimer = null; }
   const hud = document.getElementById('fsHud');
   const pull = document.getElementById('fsHudPull');
@@ -262,7 +271,9 @@ function onNativeFullscreenChange() {
       || (Date.now() - lastMobileKbdInteractAt < 1800)
     );
     if (!preserveMobileFs) {
+      closeFsMoreMenu();
       document.body.classList.remove('page-fullscreen');
+      syncAnnotBarHost();
       if (fsHudTimer) { clearTimeout(fsHudTimer); fsHudTimer = null; }
       const hud = document.getElementById('fsHud');
       const pull = document.getElementById('fsHudPull');
@@ -281,6 +292,7 @@ function onNativeFullscreenChange() {
     }
   } else if (nativeFs && currentTab === 'view' && authStatus.viewer_logged_in) {
     document.body.classList.add('page-fullscreen');
+    syncAnnotBarHost();
     wakeFsHud(true);
   }
   updateFullscreenButton();

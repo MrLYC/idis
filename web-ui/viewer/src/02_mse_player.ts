@@ -18,7 +18,8 @@ function setStreamStatus(text, cls) {
     const el = document.getElementById(id);
     if (el) {
       el.textContent = text;
-      el.className = 'badge ' + cls;
+      el.className = id === 'fsStreamStatus' ? 'badge fs-status-pill ' + cls : 'badge ' + cls;
+      if (id === 'fsStreamStatus') el.title = text;
     }
   }
   if (cls === 'ok' && text === '实时画面中') {

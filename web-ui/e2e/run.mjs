@@ -780,20 +780,57 @@ async function main() {
     await viewPage.setViewportSize({ width: 390, height: 844 });
     await viewPage.goto(`${srv.url}/view`, { waitUntil: 'domcontentloaded' });
     await viewPage.waitForSelector('#screenVideo', { state: 'attached' });
-    const viewA11y = await viewPage.evaluate(() => ({
-      zoomOutLabel: document.querySelector('#viewerZoomGroup button[aria-label="缩小"]') !== null,
-      zoomInLabel: document.querySelector('#viewerZoomGroup button[aria-label="放大"]') !== null,
-      pipPressed: document.getElementById('btnVideoPip')?.getAttribute('aria-pressed'),
-      hasMobileDock: document.getElementById('mobileKbdDock') !== null,
-    }));
+    const viewA11y = await viewPage.evaluate(() => {
+      const emojiOrDingbat = /[\p{Extended_Pictographic}⤢⤡⧉↻↩✕⋮⋯⌫⏎⬆⬇←↑↓→]/u;
+      const badBtns = Array.from(document.querySelectorAll('button'))
+        .map((b) => (b.textContent || '').trim())
+        .filter((txt) => emojiOrDingbat.test(txt));
+      const metaViewport = document.querySelector('meta[name="viewport"]')?.getAttribute('content') || '';
+      const annotBar = document.getElementById('annotBar');
+      const toolbar = document.getElementById('viewerToolbar');
+      return {
+        zoomOutLabel: document.querySelector('#viewerZoomGroup button[aria-label="缩小"]') !== null,
+        zoomInLabel: document.querySelector('#viewerZoomGroup button[aria-label="放大"]') !== null,
+        pipPressed: document.getElementById('btnVideoPip')?.getAttribute('aria-pressed'),
+        hasMobileDock: document.getElementById('mobileKbdDock') !== null,
+        hasViewportFitCover: metaViewport.includes('viewport-fit=cover'),
+        badBtns,
+        overflowPx: document.documentElement.scrollWidth - window.innerWidth,
+        annotInToolbar: !!annotBar && !!toolbar && annotBar.parentElement === toolbar,
+      };
+    });
     assert.equal(viewA11y.zoomOutLabel, true, '/view zoom-out button must have aria-label');
     assert.equal(viewA11y.zoomInLabel, true, '/view zoom-in button must have aria-label');
     assert.equal(viewA11y.pipPressed, 'false', '/view PiP button must expose aria-pressed');
     assert.equal(viewA11y.hasMobileDock, true, '/view must include #mobileKbdDock');
+    assert.equal(viewA11y.hasViewportFitCover, true, '/view must set viewport-fit=cover');
+    assert.deepEqual(viewA11y.badBtns, [], `/view buttons must have zero emojis/dingbats, got: ${JSON.stringify(viewA11y.badBtns)}`);
+    assert.ok(viewA11y.overflowPx <= 1, `/view mobile 390px must have 0 horizontal overflow, got ${viewA11y.overflowPx}px`);
+    assert.equal(viewA11y.annotInToolbar, true, '/view normal mode must host #annotBar inside #viewerToolbar');
+
+    // Mobile fullscreen: #annotBar moves into unified #fsHud, #fsBtnMore toggles #fsMoreMenu, zero overflow
+    await viewPage.locator('#btnFullscreen').click();
+    await viewPage.waitForFunction(() => document.body.classList.contains('page-fullscreen'), undefined, { timeout: 3000 });
+    await viewPage.locator('#fsBtnMore').click();
+    const mobileFsCheck = await viewPage.evaluate(() => {
+      const annotBar = document.getElementById('annotBar');
+      const fsHud = document.getElementById('fsHud');
+      const moreMenu = document.getElementById('fsMoreMenu');
+      return {
+        annotInFsHud: !!annotBar && !!fsHud && annotBar.parentElement === fsHud,
+        moreMenuVisible: !!moreMenu && !moreMenu.classList.contains('hidden'),
+        overflowPx: document.documentElement.scrollWidth - window.innerWidth,
+      };
+    });
+    assert.equal(mobileFsCheck.annotInFsHud, true, '/view fullscreen mode must move #annotBar inside #fsHud');
+    assert.equal(mobileFsCheck.moreMenuVisible, true, '/view mobile fullscreen #fsBtnMore must open #fsMoreMenu');
+    assert.ok(mobileFsCheck.overflowPx <= 1, `/view mobile fullscreen must have 0 horizontal overflow, got ${mobileFsCheck.overflowPx}px`);
+    await viewPage.locator('#fsBtnFullscreen').click();
+    await viewPage.waitForFunction(() => !document.body.classList.contains('page-fullscreen'), undefined, { timeout: 3000 });
     assert.deepEqual(viewPageErrors, [], `unexpected /view pageerror: ${viewPageErrors.join('; ')}`);
     assert.deepEqual(viewConsoleErrors, [], `unexpected /view console.error: ${viewConsoleErrors.join('; ')}`);
     await viewPage.close();
-    console.log('PASS [E2E 9/11]: Real Chromium /view mobile smoke test, a11y labels & zero errors');
+    console.log('PASS [E2E 9/11]: Real Chromium /view mobile 390px (0 overflow, unified dock, zero-emoji SVG, a11y)');
 
     // =========================================================================
     // [10] Real-Chromium H.264 fMP4 MSE decoding + Real PiP cross-profile/cross-res
@@ -1039,7 +1076,8 @@ async function main() {
       return !!pull && getComputedStyle(pull).display !== 'none';
     }, undefined, { timeout: 3000 });
     const pullText = (await pipViewPage.locator('#fsHudPull').textContent() || '').trim();
-    assert.equal(pullText, '⋯', `collapsed #fsHudPull must be icon-only "⋯", got ${JSON.stringify(pullText)}`);
+    assert.equal(pullText, '', `collapsed #fsHudPull must be pure SVG icon-only with no text, got ${JSON.stringify(pullText)}`);
+    assert.equal(await pipViewPage.locator('#fsHudPull svg').count(), 1, 'collapsed #fsHudPull must render inline SVG icon');
     const pullBefore = await pipViewPage.locator('#fsHudPull').boundingBox();
     assert.ok(pullBefore && pullBefore.width <= 36, `collapsed #fsHudPull must be minimal width, got ${JSON.stringify(pullBefore)}`);
     assert.ok(

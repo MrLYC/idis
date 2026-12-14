@@ -53,6 +53,7 @@ mod tests;
 
 pub use crash::*;
 pub use graph::*;
+pub(crate) use tuning::parse_wifi_send_timeout_evidence;
 use tuning::{
     build_feedback_and_issue_url, classify_browser_fault_for_role, compute_causal_attribution,
     compute_drop_congestion, compute_tuning_recommendations, edge_dominates, is_admin_client_event,

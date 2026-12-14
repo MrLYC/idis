@@ -409,6 +409,7 @@ async function requestViewerApproval(manual?: boolean) {
 }
 
 async function viewerLogout() {
+  if (typeof closeFsMoreMenu === 'function') closeFsMoreMenu();
   manualReconnectRequired = false;
   if (viewerApprovalAbort) {
     try { viewerApprovalAbort.abort(); } catch (_) {}

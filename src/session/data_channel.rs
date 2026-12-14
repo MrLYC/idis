@@ -2816,6 +2816,12 @@ impl IpadStreamLoop {
                     err: crate::log_events::Scrubbed(&err_msg),
                 });
             } else {
+                let reason = if is_wifi_send_timeout_err(&e, &err_msg) {
+                    "send_timeout"
+                } else {
+                    "write_error"
+                };
+                crate::metrics::inc_wifi_disconnect(reason);
                 crate::log_events::emit(crate::log_events::LogEvent::WifiVideoSendFailed {
                     session: crate::log_events::Sensitive(&self.cfg.key),
                     sent_frames: crate::log_events::Public(self.st.sent_frames),
@@ -3185,6 +3191,9 @@ impl IpadStreamLoop {
             return;
         };
         let spec = tier_spec(new_t);
+        if new_t > old_t {
+            crate::metrics::inc_abr_downgrade();
+        }
         info!(
             "[{}] ABR tier {old_t} -> {new_t} ({}): {}% stream, {}fps, {}Mbps, max_edge={}px (win sent={}, drops={}, avg_send={:.1}ms, rtt={})",
             self.cfg.key,
@@ -3330,4 +3339,16 @@ pub(super) fn extract_bplist_payloads(bytes: &[u8]) -> Vec<&[u8]> {
         return vec![&bytes[pos..]];
     }
     vec![bytes]
+}
+
+fn is_wifi_send_timeout_err(err: &anyhow::Error, err_msg: &str) -> bool {
+    crate::diagnostics::parse_wifi_send_timeout_evidence(err_msg).is_some()
+        || err.chain().any(|cause| {
+            cause.downcast_ref::<std::io::Error>().is_some_and(|io_err| {
+                matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                )
+            })
+        })
 }

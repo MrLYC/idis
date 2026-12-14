@@ -102,12 +102,16 @@ function applyViewTransform() {
       video.style.transform = nextTransform;
     }
   }
+  const zoomed = viewScale > 1.001;
   if (stage) {
-    const zoomed = viewScale > 1.001;
     if (stage.classList.contains('zoomed') !== zoomed) {
       stage.classList.toggle('zoomed', zoomed);
     }
     if (!zoomed && stage.classList.contains('dragging')) stage.classList.remove('dragging');
+  }
+  for (const zid of ['viewerZoomGroup', 'fsZoomGroup']) {
+    const zg = document.getElementById(zid);
+    if (zg) zg.classList.toggle('is-zoomed', zoomed);
   }
   const pct = `${Math.round(viewScale * 100)}%`;
   if (pct !== lastRenderedZoomPct) {

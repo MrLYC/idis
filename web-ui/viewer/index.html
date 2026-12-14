@@ -2,11 +2,45 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>idis 网页副屏</title>
 <link rel="stylesheet" href="./viewer.css">
 </head>
 <body>
+<svg class="v-icon-sprite" aria-hidden="true" focusable="false">
+  <defs>
+    <symbol id="vi-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="vi-pointer" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4l7.07 17 2.51-7.39L21 11.07z"/><path d="M13 13l6 6"/></symbol>
+    <symbol id="vi-pen" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/><path d="m15 5 4 4"/></symbol>
+    <symbol id="vi-sparkles" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/></symbol>
+    <symbol id="vi-keyboard" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="5" rx="2"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 13h.01M18 13h.01M9 13h6"/></symbol>
+    <symbol id="vi-clipboard" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="8" height="4" x="8" y="2" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></symbol>
+    <symbol id="vi-monitor" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8M12 17v4"/></symbol>
+    <symbol id="vi-undo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"/></symbol>
+    <symbol id="vi-eraser" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/></symbol>
+    <symbol id="vi-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></symbol>
+    <symbol id="vi-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+    <symbol id="vi-maximize" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M9 21H3v-6"/><path d="M21 3l-7 7"/><path d="M3 21l7-7"/></symbol>
+    <symbol id="vi-minimize" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14h6v6"/><path d="M20 10h-6V4"/><path d="M14 10l7-7"/><path d="M3 21l7-7"/></symbol>
+    <symbol id="vi-pip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 9V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v10c0 1.1.9 2 2 2h4"/><rect width="10" height="7" x="12" y="13" rx="2"/></symbol>
+    <symbol id="vi-refresh" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></symbol>
+    <symbol id="vi-expand" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></symbol>
+    <symbol id="vi-shrink" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3v3a2 2 0 0 1-2 2H3"/><path d="M21 8h-3a2 2 0 0 1-2-2V3"/><path d="M3 16h3a2 2 0 0 1 2 2v3"/><path d="M16 21v-3a2 2 0 0 1 2-2h3"/></symbol>
+    <symbol id="vi-more-h" viewBox="0 0 24 24" fill="currentColor" stroke="none"><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/><circle cx="5" cy="12" r="1.6"/></symbol>
+    <symbol id="vi-grip" viewBox="0 0 24 24" fill="currentColor" stroke="none"><circle cx="9" cy="6" r="1.3"/><circle cx="9" cy="12" r="1.3"/><circle cx="9" cy="18" r="1.3"/><circle cx="15" cy="6" r="1.3"/><circle cx="15" cy="12" r="1.3"/><circle cx="15" cy="18" r="1.3"/></symbol>
+    <symbol id="vi-arrow-up" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></symbol>
+    <symbol id="vi-arrow-down" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></symbol>
+    <symbol id="vi-arrow-left" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5"/><path d="m12 19-7-7 7-7"/></symbol>
+    <symbol id="vi-arrow-right" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></symbol>
+    <symbol id="vi-chevron-up" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m18 15-6-6-6 6"/></symbol>
+    <symbol id="vi-delete" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 5H9l-7 7 7 7h11a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2Z"/><path d="m18 9-6 6"/><path d="m12 9 6 6"/></symbol>
+    <symbol id="vi-enter" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 10 4 15 9 20"/><path d="M20 4v7a4 4 0 0 1-4 4H4"/></symbol>
+    <symbol id="vi-logout" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></symbol>
+    <symbol id="vi-minus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></symbol>
+    <symbol id="vi-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="M12 5v14"/></symbol>
+  </defs>
+</svg>
+
 <header>
   <div class="brand">
     <span>idis</span>
@@ -51,55 +85,62 @@
 
   <!-- ==================== VIEWER STAGE ==================== -->
   <section id="secViewStage" class="hidden">
-    <div class="card">
-      <div class="viewer-toolbar">
-        <div class="row">
-          <span class="badge info" id="streamStatus">未连接</span>
-          <span class="badge info hidden" id="streamSourceBadge"></span>
-          <span class="badge ok hidden" id="streamP2pBadge"></span>
-          <span class="badge info" id="controlModeBadge" title="当前为观看模式；管理员授予键鼠权限后可切换至键鼠模式">观看模式 · 滚轮/双指缩放 · 拖拽</span>
-          <span id="streamMeta" style="color:var(--muted);font-size:12px"></span>
+    <div class="card viewer-card">
+      <div class="viewer-toolbar" id="viewerToolbar">
+        <div class="viewer-toolbar-main">
+          <div class="row viewer-toolbar-status">
+            <span class="badge info" id="streamStatus">未连接</span>
+            <span class="badge info hidden" id="streamSourceBadge"></span>
+            <span class="badge ok hidden" id="streamP2pBadge"></span>
+            <span class="badge info" id="controlModeBadge" title="当前为观看模式；管理员授予键鼠权限后可切换至键鼠模式">观看模式 · 滚轮/双指缩放 · 拖拽</span>
+            <span id="streamMeta" class="stream-meta"></span>
+          </div>
+          <div class="row viewer-toolbar-actions">
+            <button type="button" class="hidden btn-ico-label" id="btnToggleControlPause" onclick="toggleRemoteControlActive()" aria-label="退出键鼠模式"><svg class="v-ico" aria-hidden="true"><use id="btnToggleControlIcon" href="#vi-eye"></use></svg><span class="btn-label" id="btnToggleControlLabel">退出键鼠</span></button>
+            <span class="badge info hotkey-badge hidden" id="controlHotkeyBadge" title="可在管理后台「操控手势 → 快捷键管理」中修改">Ctrl+Esc 切换键鼠</span>
+            <span class="row hidden control-quick-keys" id="controlQuickKeys">
+              <button type="button" class="btn-ico-label" id="btnMobileKeyboard" aria-label="呼出软键盘" aria-pressed="false" onclick="toggleMobileKeyboard()" title="呼出软键盘与常用功能键"><svg class="v-ico" aria-hidden="true"><use href="#vi-keyboard"></use></svg><span class="btn-label">键盘</span></button>
+              <button type="button" class="btn-ico-label" id="btnClipboardSync" aria-label="剪贴板同步" onclick="toggleClipboardDock()" title="键鼠模式剪贴板同步（手动读取或写入主机纯文本剪贴板）"><svg class="v-ico" aria-hidden="true"><use href="#vi-clipboard"></use></svg><span class="btn-label">剪贴板</span></button>
+              <button type="button" class="desktop-cursor-only btn-ico-label" id="btnToggleLocalCursor" aria-label="切换服务端/客户端鼠标" aria-pressed="false" onclick="toggleControlLocalCursor()" title="当前显示服务端（被控主机）鼠标；点击切换为「显示客户端鼠标」"><svg class="v-ico" aria-hidden="true"><use id="btnToggleLocalCursorIcon" href="#vi-monitor"></use></svg><span class="btn-label" id="btnToggleLocalCursorLabel">鼠标：服务端</span></button>
+              <span class="desktop-quick-keys">
+                <button type="button" onclick="sendQuickKeySpecial(0x35)" title="发送 Esc">Esc</button>
+                <button type="button" onclick="sendQuickKeySpecial(0x30)" title="发送 Tab">Tab</button>
+                <button type="button" class="btn-ico-only" aria-label="发送退格" onclick="sendQuickKeySpecial(0x33)" title="发送退格"><svg class="v-ico" aria-hidden="true"><use href="#vi-delete"></use></svg></button>
+                <button type="button" class="btn-ico-only" aria-label="发送回车" onclick="sendQuickKeySpecial(0x24)" title="发送回车"><svg class="v-ico" aria-hidden="true"><use href="#vi-enter"></use></svg></button>
+                <input id="remoteTextInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" placeholder="输入文本后回车发送" onkeydown="onRemoteTextKeydown(event, 'remoteTextInput')" onbeforeinput="onRemoteTextBeforeInput(event, 'remoteTextInput')">
+                <button type="button" onclick="sendRemoteTextInput('remoteTextInput')" title="发送输入框文本">发送</button>
+              </span>
+              <button type="button" class="hidden" id="btnSendSas" onclick="sendHostSas()" title="发送 Windows 安全注意序列 (Ctrl+Alt+Del) 以唤醒锁屏密码框">Ctrl+Alt+Del</button>
+            </span>
+            <select class="hidden viewer-screen-select" id="viewerScreenSelect" aria-label="切换当前观看画面" title="仅切换当前窗口的观看画面（不影响其他在线观众）" onfocus="requestViewerScreenList()" onchange="onViewerScreenSelectChange(this)"></select>
+            <span class="zoom-group" id="viewerZoomGroup" title="缩放画面（观看模式 / 涂鸦模式下可用：支持鼠标滚轮、双指捏合，按 0 重置）">
+              <button type="button" class="zoom-step-btn btn-ico-only" aria-label="缩小" onclick="stepViewZoom(-0.25)"><svg class="v-ico" aria-hidden="true"><use href="#vi-minus"></use></svg></button>
+              <button type="button" id="btnZoomReset" aria-label="重置缩放" onclick="resetViewZoom()">100%</button>
+              <button type="button" class="zoom-step-btn btn-ico-only" aria-label="放大" onclick="stepViewZoom(0.25)"><svg class="v-ico" aria-hidden="true"><use href="#vi-plus"></use></svg></button>
+            </span>
+            <button type="button" class="btn-ico-label" id="btnAnnotate" aria-label="涂鸦" aria-pressed="false" onclick="toggleAnnotateMode()" title="在当前屏幕上涂鸦标记（支持双指缩放、双击撤销、右键清自己）"><svg class="v-ico" aria-hidden="true"><use href="#vi-pen"></use></svg><span class="annot-dot" id="annotMyColorDot"></span><span class="btn-label" id="annotBtnLabel">涂鸦</span></button>
+            <button type="button" class="btn-ico-label" id="btnToggleFit" aria-label="适应画面" aria-pressed="false" onclick="toggleFit()" title="当前 100% 适应画面，点击放大至铺满画面（可拖动查看）"><svg class="v-ico" aria-hidden="true"><use id="btnToggleFitIcon" href="#vi-maximize"></use></svg><span class="btn-label" id="btnToggleFitLabel">适应画面</span></button>
+            <button type="button" class="btn-ico-label" id="btnVideoPip" aria-label="画中画" aria-pressed="false" onclick="toggleVideoPip()" title="弹出无边框置顶视频画中画小窗（纯观看）"><svg class="v-ico" aria-hidden="true"><use href="#vi-pip"></use></svg><span class="btn-label" id="btnVideoPipLabel">画中画</span></button>
+            <button type="button" class="btn-ico-label" id="btnReconnect" aria-label="重连画面" onclick="reconnectStream()" title="重连画面"><svg class="v-ico" aria-hidden="true"><use href="#vi-refresh"></use></svg><span class="btn-label">重连</span></button>
+            <button type="button" class="primary btn-ico-label" id="btnFullscreen" aria-label="网页全屏" aria-pressed="false" onclick="togglePageFullscreen()"><svg class="v-ico" aria-hidden="true"><use id="btnFullscreenIcon" href="#vi-expand"></use></svg><span class="btn-label" id="btnFullscreenLabel">网页全屏 (F)</span></button>
+            <button type="button" class="btn-ico-label" id="btnViewerLogout" aria-label="退出观看" onclick="viewerLogout()" title="退出观看"><svg class="v-ico" aria-hidden="true"><use href="#vi-logout"></use></svg><span class="btn-label">退出</span></button>
+          </div>
         </div>
-        <div class="row">
-          <button class="hidden" id="btnToggleControlPause" onclick="toggleRemoteControlActive()">退出键鼠模式</button>
-          <span class="badge info hotkey-badge hidden" id="controlHotkeyBadge" title="可在管理后台「操控手势 → 快捷键管理」中修改">Ctrl+Esc 切换键鼠</span>
-          <span class="row hidden" id="controlQuickKeys" style="gap:4px">
-            <button type="button" id="btnMobileKeyboard" aria-pressed="false" onclick="toggleMobileKeyboard()" title="呼出软键盘与常用功能键">⌨️ 键盘</button>
-            <button type="button" id="btnClipboardSync" onclick="toggleClipboardDock()" title="键鼠模式剪贴板同步（手动读取或写入主机纯文本剪贴板）">📋 剪贴板</button>
-            <button type="button" class="desktop-cursor-only" id="btnToggleLocalCursor" aria-pressed="false" onclick="toggleControlLocalCursor()" title="当前显示服务端（被控主机）鼠标；点击切换为「显示客户端鼠标」">鼠标：服务端</button>
-            <button type="button" onclick="sendQuickKeySpecial(0x35)" title="发送 Esc">Esc</button>
-            <button type="button" onclick="sendQuickKeySpecial(0x30)" title="发送 Tab">Tab</button>
-            <button type="button" onclick="sendQuickKeySpecial(0x33)" title="发送退格">⌫</button>
-            <button type="button" onclick="sendQuickKeySpecial(0x24)" title="发送回车">⏎</button>
-            <button type="button" class="hidden" id="btnSendSas" onclick="sendHostSas()" title="发送 Windows 安全注意序列 (Ctrl+Alt+Del) 以唤醒锁屏密码框">Ctrl+Alt+Del</button>
-            <input id="remoteTextInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" placeholder="输入文本后回车发送" style="width:160px;padding:4px 8px;font-size:12px" onkeydown="onRemoteTextKeydown(event, 'remoteTextInput')" onbeforeinput="onRemoteTextBeforeInput(event, 'remoteTextInput')">
-            <button type="button" onclick="sendRemoteTextInput('remoteTextInput')" title="发送输入框文本">发送</button>
+        <div class="annot-bar annot-bar-toolbar hidden" id="annotBar" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()" onmousedown="event.stopPropagation()">
+          <span class="annot-swatches" id="annotSwatches"></span>
+          <span class="annot-actions">
+            <button type="button" class="btn-ico-label" id="btnAnnotLaser" aria-label="切换画笔与激光笔" aria-pressed="false" onclick="toggleAnnotateLaser()" title="切换普通画笔 / 激光笔（松手自动淡出）"><svg class="v-ico" aria-hidden="true"><use id="btnAnnotLaserIcon" href="#vi-pen"></use></svg><span class="btn-label" id="btnAnnotLaserLabel">画笔</span></button>
+            <button type="button" class="btn-ico-label" id="btnAnnotUndo" aria-label="撤销上一笔" onclick="undoMyAnnotation()" title="撤销我的上一笔（双击画布也可快速撤销）"><svg class="v-ico" aria-hidden="true"><use href="#vi-undo"></use></svg><span class="btn-label">撤销</span></button>
+            <button type="button" class="btn-ico-label" id="btnAnnotClearMine" aria-label="清空我的涂鸦" onclick="clearAnnotations('self')" title="清空我的涂鸦（桌面端右键画布也可快速清空）"><svg class="v-ico" aria-hidden="true"><use href="#vi-eraser"></use></svg><span class="btn-label">清自己</span></button>
+            <button type="button" class="hidden btn-ico-label" id="btnAnnotClearAll" aria-label="清空全部涂鸦" onclick="clearAnnotations('all')" title="清空当前屏幕全部涂鸦"><svg class="v-ico" aria-hidden="true"><use href="#vi-trash"></use></svg><span class="btn-label">清空全部</span></button>
+            <button type="button" class="btn-ico-only annot-fs-only" id="btnAnnotCollapse" aria-label="收起工具栏" onclick="collapseFsHud()" title="收起工具栏以全屏涂鸦（点击侧边彩色胶囊恢复）"><svg class="v-ico" aria-hidden="true"><use href="#vi-chevron-up"></use></svg></button>
+            <button type="button" class="btn-ico-only" id="btnAnnotClose" aria-label="退出涂鸦模式" onclick="closeAnnotateMode()" title="退出涂鸦模式"><svg class="v-ico" aria-hidden="true"><use href="#vi-x"></use></svg></button>
           </span>
-          <select class="hidden" id="viewerScreenSelect" aria-label="切换当前观看画面" title="仅切换当前窗口的观看画面（不影响其他在线观众）" style="padding:5px 8px;font-size:12px;max-width:210px" onfocus="requestViewerScreenList()" onchange="onViewerScreenSelectChange(this)"></select>
-          <span class="zoom-group" id="viewerZoomGroup" title="缩放画面（观看模式 / 涂鸦模式下可用：支持鼠标滚轮、双指捏合，按 0 重置）">
-            <button aria-label="缩小" onclick="stepViewZoom(-0.25)">−</button>
-            <button id="btnZoomReset" aria-label="重置缩放" onclick="resetViewZoom()">100%</button>
-            <button aria-label="放大" onclick="stepViewZoom(0.25)">+</button>
-          </span>
-          <button type="button" id="btnAnnotate" aria-pressed="false" onclick="toggleAnnotateMode()" title="在当前屏幕上涂鸦标记（支持双指缩放、双击撤销、右键清自己）"><span class="annot-dot" id="annotMyColorDot"></span><span id="annotBtnLabel">涂鸦</span></button>
-          <button onclick="reconnectStream()">重连画面</button>
-          <button id="btnToggleFit" aria-pressed="false" onclick="toggleFit()" title="当前 100% 适应画面，点击放大至铺满画面（可拖动查看）">适应画面</button>
-          <button id="btnVideoPip" aria-pressed="false" onclick="toggleVideoPip()" title="弹出无边框置顶视频画中画小窗（纯观看）">画中画</button>
-          <button class="primary" id="btnFullscreen" aria-pressed="false" onclick="togglePageFullscreen()">网页全屏 (F)</button>
-          <button onclick="viewerLogout()">退出观看</button>
         </div>
       </div>
       <div class="viewer-stage" id="viewerStage" onmousemove="wakeFsHud(event)" ontouchstart="wakeFsHud(event)">
         <video id="screenVideo" autoplay muted playsinline></video>
         <canvas class="annot-canvas" id="annotCanvas"></canvas>
-        <div class="annot-bar hidden" id="annotBar" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()" onpointerdown="event.stopPropagation()" onpointermove="event.stopPropagation()" onpointerup="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()" ontouchmove="event.stopPropagation()" ontouchend="event.stopPropagation()">
-          <span class="annot-swatches" id="annotSwatches"></span>
-          <button type="button" id="btnAnnotLaser" aria-pressed="false" onclick="toggleAnnotateLaser()" title="切换普通画笔 / 激光笔（松手自动淡出）">画笔</button>
-          <button type="button" id="btnAnnotUndo" onclick="undoMyAnnotation()" title="撤销我的上一笔（双击画布也可快速撤销）">↩ 撤销</button>
-          <button type="button" id="btnAnnotClearMine" onclick="clearAnnotations('self')" title="清空我的涂鸦（桌面端右键画布也可快速清空）">清自己</button>
-          <button type="button" class="hidden" id="btnAnnotClearAll" onclick="clearAnnotations('all')" title="清空当前屏幕全部涂鸦">清空全部</button>
-          <button type="button" id="btnAnnotClose" onclick="closeAnnotateMode()" title="退出涂鸦模式">✕</button>
-        </div>
         <div class="host-draw-notice hidden" id="hostDrawNotice">主机本机涂鸦中，键鼠输入已暂挂</div>
         <div class="tap-ripple" id="tapRipple"></div>
         <div class="stage-overlay hidden" id="stageOverlay" onclick="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()">
@@ -108,34 +149,41 @@
           <button class="primary hidden" id="stageOverlayBtn" onclick="reconnectStream()">重连画面</button>
         </div>
         <div class="fs-hud" id="fsHud" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()">
-          <span class="fs-hud-drag" id="fsHudDragHandle" title="按住拖动控制栏，松手自动就近贴靠左/右侧边（双击恢复默认）" aria-label="拖动全屏控制栏">⋮⋮</span>
-          <span class="badge info" id="fsStreamStatus">未连接</span>
-          <span class="badge info hidden" id="fsStreamSourceBadge"></span>
-          <span class="badge ok hidden" id="fsStreamP2pBadge"></span>
-          <span id="fsStreamMeta" style="color:var(--muted);font-size:12px"></span>
-          <select class="hidden" id="fsViewerScreenSelect" aria-label="切换当前观看画面" title="仅切换当前窗口的观看画面" style="padding:4px 8px;font-size:12px;max-width:190px" onfocus="requestViewerScreenList()" onchange="onViewerScreenSelectChange(this)"></select>
-          <button type="button" class="hidden fs-icon-btn" id="fsBtnToggleControl" aria-label="切换键鼠模式" onclick="toggleRemoteControlActive()">🖱</button>
-          <span class="badge info hotkey-badge hidden" id="fsControlHotkeyBadge" title="可在管理后台「操控手势 → 快捷键管理」中修改">Ctrl+Esc</span>
-          <button type="button" class="hidden fs-icon-btn" id="fsBtnMobileKeyboard" aria-label="呼出软键盘" aria-pressed="false" onclick="toggleMobileKeyboard()" title="呼出软键盘">⌨️</button>
-          <button type="button" class="hidden fs-icon-btn" id="fsBtnClipboardSync" aria-label="键鼠剪贴板同步" onclick="toggleClipboardDock()" title="键鼠模式剪贴板同步">📋</button>
-          <button type="button" class="hidden desktop-cursor-only fs-icon-btn" id="fsBtnToggleLocalCursor" aria-label="切换服务端/客户端鼠标" aria-pressed="false" onclick="toggleControlLocalCursor()" title="当前显示服务端（被控主机）鼠标；点击切换为「显示客户端鼠标」">🖥</button>
-          <button type="button" class="hidden" id="fsBtnSendSas" onclick="sendHostSas()" title="发送 Windows 安全注意序列 (Ctrl+Alt+Del) 以唤醒锁屏密码框">Ctrl+Alt+Del</button>
-          <span class="zoom-group" id="fsZoomGroup">
-            <button aria-label="缩小" onclick="stepViewZoom(-0.25)">−</button>
-            <button id="fsBtnZoomReset" aria-label="重置缩放" onclick="resetViewZoom()">100%</button>
-            <button aria-label="放大" onclick="stepViewZoom(0.25)">+</button>
-          </span>
-          <button type="button" class="fs-icon-btn" id="fsBtnAnnotate" aria-label="屏幕涂鸦标记" aria-pressed="false" onclick="toggleAnnotateMode()" title="在当前屏幕上涂鸦标记（多观众自动分配专属颜色）"><span class="annot-dot" id="fsAnnotMyColorDot"></span></button>
-          <button type="button" class="fs-icon-btn" id="fsBtnToggleFit" aria-label="适应画面" aria-pressed="false" onclick="toggleFit()" title="当前 100% 适应画面，点击放大至铺满画面（可拖动查看）">⤢</button>
-          <button type="button" class="fs-icon-btn" id="fsBtnVideoPip" aria-label="视频画中画" aria-pressed="false" onclick="toggleVideoPip()" title="弹出无边框置顶画中画小窗">⧉</button>
-          <button type="button" class="fs-icon-btn" id="fsBtnReconnect" aria-label="重连画面" onclick="reconnectStream()" title="重连画面">↻</button>
-          <button class="primary" id="fsBtnFullscreen" aria-pressed="true" onclick="togglePageFullscreen()">退出全屏 (Esc)</button>
+          <div class="fs-hud-main" id="fsHudMain">
+            <span class="fs-hud-drag" id="fsHudDragHandle" title="按住拖动控制栏，松手自动就近贴靠左/右侧边（双击恢复默认）" aria-label="拖动全屏控制栏"><svg class="v-ico" aria-hidden="true"><use href="#vi-grip"></use></svg></span>
+            <span class="badge info fs-status-pill" id="fsStreamStatus">未连接</span>
+            <span class="badge info hidden" id="fsStreamSourceBadge"></span>
+            <span class="badge ok hidden" id="fsStreamP2pBadge"></span>
+            <span id="fsStreamMeta" class="stream-meta"></span>
+            <select class="hidden fs-screen-select" id="fsViewerScreenSelect" aria-label="切换当前观看画面" title="仅切换当前窗口的观看画面" onfocus="requestViewerScreenList()" onchange="onViewerScreenSelectChange(this)"></select>
+            <button type="button" class="hidden fs-icon-btn" id="fsBtnToggleControl" aria-label="切换键鼠模式" onclick="toggleRemoteControlActive()"><svg class="v-ico" aria-hidden="true"><use id="fsBtnToggleControlIcon" href="#vi-pointer"></use></svg></button>
+            <span class="badge info hotkey-badge hidden" id="fsControlHotkeyBadge" title="可在管理后台「操控手势 → 快捷键管理」中修改">Ctrl+Esc</span>
+            <button type="button" class="hidden fs-icon-btn" id="fsBtnMobileKeyboard" aria-label="呼出软键盘" aria-pressed="false" onclick="toggleMobileKeyboard()" title="呼出软键盘"><svg class="v-ico" aria-hidden="true"><use href="#vi-keyboard"></use></svg></button>
+            <button type="button" class="hidden fs-icon-btn" id="fsBtnClipboardSync" aria-label="键鼠剪贴板同步" onclick="toggleClipboardDock()" title="键鼠模式剪贴板同步"><svg class="v-ico" aria-hidden="true"><use href="#vi-clipboard"></use></svg></button>
+            <button type="button" class="hidden desktop-cursor-only fs-icon-btn" id="fsBtnToggleLocalCursor" aria-label="切换服务端/客户端鼠标" aria-pressed="false" onclick="toggleControlLocalCursor()" title="当前显示服务端（被控主机）鼠标；点击切换为「显示客户端鼠标」"><svg class="v-ico" aria-hidden="true"><use id="fsBtnToggleLocalCursorIcon" href="#vi-monitor"></use></svg></button>
+            <button type="button" class="hidden" id="fsBtnSendSas" onclick="sendHostSas()" title="发送 Windows 安全注意序列 (Ctrl+Alt+Del) 以唤醒锁屏密码框">Ctrl+Alt+Del</button>
+            <span class="zoom-group" id="fsZoomGroup">
+              <button type="button" class="zoom-step-btn btn-ico-only" aria-label="缩小" onclick="stepViewZoom(-0.25)"><svg class="v-ico" aria-hidden="true"><use href="#vi-minus"></use></svg></button>
+              <button type="button" id="fsBtnZoomReset" aria-label="重置缩放" onclick="resetViewZoom()">100%</button>
+              <button type="button" class="zoom-step-btn btn-ico-only" aria-label="放大" onclick="stepViewZoom(0.25)"><svg class="v-ico" aria-hidden="true"><use href="#vi-plus"></use></svg></button>
+            </span>
+            <button type="button" class="fs-icon-btn fs-annot-btn" id="fsBtnAnnotate" aria-label="屏幕涂鸦标记" aria-pressed="false" onclick="toggleAnnotateMode()" title="在当前屏幕上涂鸦标记（多观众自动分配专属颜色）"><svg class="v-ico" aria-hidden="true"><use href="#vi-pen"></use></svg><span class="annot-dot" id="fsAnnotMyColorDot"></span></button>
+            <span class="fs-overflow-items" id="fsOverflowItems">
+              <button type="button" class="fs-icon-btn" id="fsBtnToggleFit" aria-label="适应画面" aria-pressed="false" onclick="toggleFit()" title="当前 100% 适应画面，点击放大至铺满画面（可拖动查看）"><svg class="v-ico" aria-hidden="true"><use id="fsBtnToggleFitIcon" href="#vi-maximize"></use></svg><span class="fs-more-label" id="fsBtnToggleFitLabel">适应画面</span></button>
+              <button type="button" class="fs-icon-btn" id="fsBtnVideoPip" aria-label="视频画中画" aria-pressed="false" onclick="toggleVideoPip()" title="弹出无边框置顶画中画小窗"><svg class="v-ico" aria-hidden="true"><use href="#vi-pip"></use></svg><span class="fs-more-label" id="fsBtnVideoPipLabel">画中画</span></button>
+              <button type="button" class="fs-icon-btn" id="fsBtnReconnect" aria-label="重连画面" onclick="reconnectStream()" title="重连画面"><svg class="v-ico" aria-hidden="true"><use href="#vi-refresh"></use></svg><span class="fs-more-label">重连画面</span></button>
+              <button type="button" class="fs-icon-btn fs-more-only" id="fsBtnLogout" aria-label="退出观看" onclick="viewerLogout()" title="退出观看"><svg class="v-ico" aria-hidden="true"><use href="#vi-logout"></use></svg><span class="fs-more-label">退出观看</span></button>
+            </span>
+            <button type="button" class="fs-icon-btn fs-more-toggle" id="fsBtnMore" aria-haspopup="true" aria-expanded="false" aria-label="更多操作" title="更多操作" onclick="toggleFsMoreMenu()"><svg class="v-ico" aria-hidden="true"><use href="#vi-more-h"></use></svg></button>
+            <button type="button" class="primary fs-exit-btn" id="fsBtnFullscreen" aria-label="退出全屏" aria-pressed="true" onclick="togglePageFullscreen()"><svg class="v-ico" aria-hidden="true"><use id="fsBtnFullscreenIcon" href="#vi-shrink"></use></svg><span class="fs-fs-label" id="fsBtnFullscreenLabel">退出全屏 (Esc)</span></button>
+          </div>
+          <div class="fs-more-menu hidden" id="fsMoreMenu" role="menu" onclick="event.stopPropagation()"></div>
         </div>
-        <button type="button" class="fs-hud-pull" id="fsHudPull" aria-label="展开控制栏" title="点击展开控制栏；按住拖动并贴靠左/右侧边；双击恢复默认">⋯</button>
+        <button type="button" class="fs-hud-pull" id="fsHudPull" aria-label="展开控制栏" title="点击展开控制栏；按住拖动并贴靠左/右侧边；双击恢复默认"><svg class="v-ico" aria-hidden="true"><use href="#vi-more-h"></use></svg><span class="fs-pull-annot-dot" id="fsPullAnnotDot" aria-hidden="true"></span></button>
         <div class="clipboard-dock hidden" id="clipboardDock" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()" onpointerdown="event.stopPropagation()" onpointermove="event.stopPropagation()" onpointerup="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()" onkeydown="event.stopPropagation()" onkeyup="event.stopPropagation()">
           <div class="row" style="justify-content:space-between;align-items:center">
             <strong style="font-size:13px">键鼠剪贴板同步</strong>
-            <button type="button" onclick="closeClipboardDock()">关闭</button>
+            <button type="button" class="btn-ico-only" aria-label="关闭剪贴板同步" onclick="closeClipboardDock()" title="关闭"><svg class="v-ico" aria-hidden="true"><use href="#vi-x"></use></svg></button>
           </div>
           <textarea id="clipboardTextArea" placeholder="在此粘贴文本后点击「写入主机」，或点「读取主机」拉取主机剪贴板（仅纯文本，上限 64 KiB）"></textarea>
           <div class="row" style="gap:6px;flex-wrap:wrap">
@@ -146,9 +194,9 @@
         </div>
         <div class="mobile-kbd-dock hidden" id="mobileKbdDock" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()" onpointerdown="event.stopPropagation()" onpointermove="event.stopPropagation()" onpointerup="event.stopPropagation()" onpointercancel="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()" ontouchmove="event.stopPropagation()" ontouchend="event.stopPropagation()" ontouchcancel="event.stopPropagation()">
           <div class="mobile-kbd-head">
-            <div class="mobile-kbd-drag" id="mobileKbdDragHandle" title="上下拖动软键盘位置">⋮⋮ 拖动移动软键盘</div>
+            <div class="mobile-kbd-drag" id="mobileKbdDragHandle" title="上下拖动软键盘位置"><svg class="v-ico" aria-hidden="true"><use href="#vi-grip"></use></svg><span>拖动移动软键盘</span></div>
             <div class="mobile-kbd-head-actions">
-              <button type="button" id="btnMobileKbdPos" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="toggleMobileKeyboardPosition()" title="一键切换软键盘到顶部或底部">⬆ 移至顶部</button>
+              <button type="button" class="btn-ico-label" id="btnMobileKbdPos" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="toggleMobileKeyboardPosition()" title="一键切换软键盘到顶部或底部"><svg class="v-ico" aria-hidden="true"><use id="btnMobileKbdPosIcon" href="#vi-arrow-up"></use></svg><span id="btnMobileKbdPosLabel">移至顶部</span></button>
               <button type="button" onclick="closeMobileKeyboard()">收起</button>
             </div>
           </div>
@@ -159,13 +207,13 @@
           <div class="mobile-kbd-keys">
             <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x35)">Esc</button>
             <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x30)">Tab</button>
-            <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x33)">⌫ 退格</button>
-            <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x24)">⏎ 回车</button>
+            <button type="button" class="btn-ico-label" aria-label="退格" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x33)"><svg class="v-ico" aria-hidden="true"><use href="#vi-delete"></use></svg><span>退格</span></button>
+            <button type="button" class="btn-ico-label" aria-label="回车" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x24)"><svg class="v-ico" aria-hidden="true"><use href="#vi-enter"></use></svg><span>回车</span></button>
             <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeyText(' ')">空格</button>
-            <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x7B)">←</button>
-            <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x7E)">↑</button>
-            <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x7D)">↓</button>
-            <button type="button" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x7C)">→</button>
+            <button type="button" class="btn-ico-only" aria-label="左方向键" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x7B)"><svg class="v-ico" aria-hidden="true"><use href="#vi-arrow-left"></use></svg></button>
+            <button type="button" class="btn-ico-only" aria-label="上方向键" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x7E)"><svg class="v-ico" aria-hidden="true"><use href="#vi-arrow-up"></use></svg></button>
+            <button type="button" class="btn-ico-only" aria-label="下方向键" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x7D)"><svg class="v-ico" aria-hidden="true"><use href="#vi-arrow-down"></use></svg></button>
+            <button type="button" class="btn-ico-only" aria-label="右方向键" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendQuickKeySpecial(0x7C)"><svg class="v-ico" aria-hidden="true"><use href="#vi-arrow-right"></use></svg></button>
             <button type="button" class="hidden" id="mobileBtnSendSas" onpointerdown="event.preventDefault()" onmousedown="event.preventDefault()" onclick="sendHostSas()">Ctrl+Alt+Del</button>
           </div>
         </div>
@@ -174,7 +222,6 @@
   </section>
 </main>
 <div class="toast-stack" id="toastStack" aria-live="polite"></div>
-
 
 <script type="module" src="/@idis-viewer-entry.ts"></script>
 </body>

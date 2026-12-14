@@ -287,6 +287,48 @@ pub fn usb_metrics_snapshot() -> UsbMetricsSnapshot {
     }
 }
 
+// ==================== Lock-Free Wi-Fi Transport & ABR Metrics ====================
+const WIFI_DISCONNECT_REASONS: [&str; 4] = [
+    "send_timeout",
+    "write_error",
+    "data_eof",
+    "telemetry_eof",
+];
+static WIFI_DISCONNECTS_TOTAL: [AtomicU64; 4] = [ZERO_U64; 4];
+static ABR_DOWNGRADES_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Lock-free snapshot of Wi-Fi transport disconnect & ABR downgrade counters.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct WifiAbrMetricsSnapshot {
+    pub wifi_send_timeouts_total: u64,
+    pub wifi_write_errors_total: u64,
+    pub wifi_data_eof_total: u64,
+    pub wifi_telemetry_eof_total: u64,
+    pub abr_downgrades_total: u64,
+}
+
+#[inline]
+pub fn inc_wifi_disconnect(reason: &str) {
+    if let Some(idx) = WIFI_DISCONNECT_REASONS.iter().position(|&r| r == reason) {
+        WIFI_DISCONNECTS_TOTAL[idx].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub fn inc_abr_downgrade() {
+    ABR_DOWNGRADES_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn wifi_abr_metrics_snapshot() -> WifiAbrMetricsSnapshot {
+    WifiAbrMetricsSnapshot {
+        wifi_send_timeouts_total: WIFI_DISCONNECTS_TOTAL[0].load(Ordering::Relaxed),
+        wifi_write_errors_total: WIFI_DISCONNECTS_TOTAL[1].load(Ordering::Relaxed),
+        wifi_data_eof_total: WIFI_DISCONNECTS_TOTAL[2].load(Ordering::Relaxed),
+        wifi_telemetry_eof_total: WIFI_DISCONNECTS_TOTAL[3].load(Ordering::Relaxed),
+        abr_downgrades_total: ABR_DOWNGRADES_TOTAL.load(Ordering::Relaxed),
+    }
+}
+
 // ==================== Lock-Free Annotations, Window Mask, Hotkeys & Edge Gestures Metrics ====================
 static ANNOTATIONS_ACTIVE_STROKES: AtomicU64 = AtomicU64::new(0);
 static ANNOTATIONS_STROKES_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -1127,6 +1169,8 @@ pub fn render_prometheus(snap: &MetricsRuntimeSnapshot) -> String {
         );
     }
 
+    render_wifi_and_abr_metrics(&mut out);
+
     // 5. Lock-free Histograms (tail latency, frame interval jank, frame size & RunLoop responsiveness)
     let _ = writeln!(
         out,
@@ -1186,6 +1230,32 @@ pub fn render_prometheus(snap: &MetricsRuntimeSnapshot) -> String {
     render_feature_metrics(&mut out, &feature_metrics_snapshot());
 
     out
+}
+
+fn render_wifi_and_abr_metrics(out: &mut String) {
+    let _ = writeln!(
+        out,
+        "# HELP idis_wifi_disconnects_total Process-lifetime Wi-Fi iPad session disconnects by reason."
+    );
+    let _ = writeln!(out, "# TYPE idis_wifi_disconnects_total counter");
+    for (idx, reason) in WIFI_DISCONNECT_REASONS.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "idis_wifi_disconnects_total{{reason=\"{reason}\"}} {}",
+            WIFI_DISCONNECTS_TOTAL[idx].load(Ordering::Relaxed)
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_abr_downgrades_total Process-lifetime adaptive bitrate (ABR) tier step-downs."
+    );
+    let _ = writeln!(out, "# TYPE idis_abr_downgrades_total counter");
+    let _ = writeln!(
+        out,
+        "idis_abr_downgrades_total {}",
+        ABR_DOWNGRADES_TOTAL.load(Ordering::Relaxed)
+    );
 }
 
 fn render_feature_metrics(out: &mut String, features: &FeatureMetricsSnapshot) {
@@ -1579,5 +1649,35 @@ mod tests {
         set_annotations_active_strokes(0);
         set_window_mask_state(false, 0, 0);
         set_global_hotkeys_state(0, 0);
+    }
+
+    #[test]
+    fn wifi_disconnect_and_abr_downgrade_metrics_track_counters_and_reject_untrusted_labels() {
+        let before = wifi_abr_metrics_snapshot();
+
+        inc_wifi_disconnect("send_timeout");
+        inc_wifi_disconnect("write_error");
+        inc_wifi_disconnect("data_eof");
+        inc_wifi_disconnect("telemetry_eof");
+        inc_wifi_disconnect("untrusted_wifi_reason");
+        inc_abr_downgrade();
+        inc_abr_downgrade();
+
+        let after = wifi_abr_metrics_snapshot();
+        assert_eq!(after.wifi_send_timeouts_total, before.wifi_send_timeouts_total + 1);
+        assert_eq!(after.wifi_write_errors_total, before.wifi_write_errors_total + 1);
+        assert_eq!(after.wifi_data_eof_total, before.wifi_data_eof_total + 1);
+        assert_eq!(after.wifi_telemetry_eof_total, before.wifi_telemetry_eof_total + 1);
+        assert_eq!(after.abr_downgrades_total, before.abr_downgrades_total + 2);
+
+        let body = render_prometheus(&MetricsRuntimeSnapshot::default());
+        assert!(body.contains("# TYPE idis_wifi_disconnects_total counter\n"));
+        assert!(body.contains("idis_wifi_disconnects_total{reason=\"send_timeout\"} "));
+        assert!(body.contains("idis_wifi_disconnects_total{reason=\"write_error\"} "));
+        assert!(body.contains("idis_wifi_disconnects_total{reason=\"data_eof\"} "));
+        assert!(body.contains("idis_wifi_disconnects_total{reason=\"telemetry_eof\"} "));
+        assert!(body.contains("# TYPE idis_abr_downgrades_total counter\n"));
+        assert!(body.contains("idis_abr_downgrades_total "));
+        assert!(!body.contains("untrusted_wifi_reason"));
     }
 }

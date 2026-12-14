@@ -203,16 +203,29 @@ function syncAnnotTriggerButtons(active: boolean) {
   }
 }
 
+function syncAnnotLaserButtonUi() {
+  const laserBtn = document.getElementById('btnAnnotLaser');
+  if (!laserBtn) return;
+  const label = annotLaser ? '激光笔' : '画笔';
+  laserBtn.setAttribute('aria-pressed', annotLaser ? 'true' : 'false');
+  laserBtn.classList.toggle('primary', annotLaser);
+  laserBtn.setAttribute('aria-label', label);
+  setIconUse('btnAnnotLaserIcon', annotLaser ? 'vi-sparkles' : 'vi-pen');
+  setBtnLabel('btnAnnotLaser', 'btnAnnotLaserLabel', label);
+}
+
 function updateAnnotUi() {
   const active = isAnnotateModeActive();
   const canvas = document.getElementById('annotCanvas') as HTMLCanvasElement | null;
   const bar = document.getElementById('annotBar');
-  const laserBtn = document.getElementById('btnAnnotLaser');
   const clearAllBtn = document.getElementById('btnAnnotClearAll');
   const dot = document.getElementById('annotMyColorDot');
   const fsDot = document.getElementById('fsAnnotMyColorDot');
+  const pullDot = document.getElementById('fsPullAnnotDot');
+  const pull = document.getElementById('fsHudPull');
 
   document.body.classList.toggle('annotate-active', active);
+  if (typeof syncAnnotBarHost === 'function') syncAnnotBarHost();
   if (canvas) {
     canvas.classList.toggle('drawing', active);
   }
@@ -223,15 +236,17 @@ function updateAnnotUi() {
   if (clearAllBtn) {
     clearAllBtn.classList.toggle('hidden', !annotCanClearAll);
   }
-  for (const d of [dot, fsDot]) {
+  for (const d of [dot, fsDot, pullDot]) {
     if (d) (d as HTMLElement).style.background = annotMyColor;
   }
-  if (laserBtn) {
-    laserBtn.setAttribute('aria-pressed', annotLaser ? 'true' : 'false');
-    laserBtn.classList.toggle('primary', annotLaser);
-    laserBtn.textContent = annotLaser ? '激光笔' : '画笔';
+  if (pull && pull.style && typeof pull.style.setProperty === 'function') {
+    pull.style.setProperty('--annot-color', annotMyColor);
   }
+  syncAnnotLaserButtonUi();
   renderAnnotSwatches();
+  if (isFloatingHudMode()) {
+    syncFsHudCustomPosition();
+  }
 }
 
 function renderAnnotSwatches() {
@@ -249,9 +264,12 @@ function renderAnnotSwatches() {
     const b = document.createElement('button');
     b.type = 'button';
     b.className = `annot-swatch${hex.toUpperCase() === annotMyColor.toUpperCase() ? ' selected' : ''}`;
-    b.style.background = hex;
     b.title = hex.toUpperCase() === annotAssignedColor.toUpperCase() ? `${colorLabel}（默认）` : colorLabel;
     b.setAttribute('aria-label', colorLabel);
+    const core = document.createElement('span');
+    core.className = 'annot-swatch-core';
+    core.style.background = hex;
+    b.appendChild(core);
     b.onclick = (e) => {
       e.stopPropagation();
       setAnnotateColor(hex);
@@ -475,6 +493,7 @@ function toggleAnnotateMode() {
   }
   updateAnnotUi();
   updateControlUi();
+  if (isFloatingHudMode()) wakeFsHud(true);
   scheduleAnnotRender();
 }
 
@@ -491,6 +510,7 @@ function closeAnnotateMode() {
   annotPinching = false;
   updateAnnotUi();
   updateControlUi();
+  if (isFloatingHudMode()) wakeFsHud(true);
   scheduleAnnotRender();
 }
 

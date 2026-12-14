@@ -16,6 +16,7 @@ const VIEWER_WINDOW_EXPORTS = [
   // DOM inline-handler callbacks
   'closeClipboardDock',
   'closeMobileKeyboard',
+  'collapseFsHud',
   'copyClipboardBoxToLocal',
   'onRemoteTextBeforeInput',
   'onRemoteTextKeydown',
@@ -35,6 +36,7 @@ const VIEWER_WINDOW_EXPORTS = [
   'toggleClipboardDock',
   'toggleControlLocalCursor',
   'toggleFit',
+  'toggleFsMoreMenu',
   'toggleAnnotateMode',
   'closeAnnotateMode',
   'toggleAnnotateLaser',
@@ -63,6 +65,7 @@ const VIEWER_WINDOW_EXPORTS = [
   'resetFsHudPosition',
   'setFsHudPositionPx',
   'setMobileKeyboardCustomTop',
+  'syncAnnotBarHost',
   'syncFsHudCustomPosition',
   'syncViewerVisibilityState',
   'tryRecoverMediaSource',

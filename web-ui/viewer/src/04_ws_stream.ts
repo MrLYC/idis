@@ -630,6 +630,7 @@ function stopStream(preserveMseCounter = false) {
 
 let lastReconnectClickAt = 0;
 function reconnectStream(preserveMseCounter = false) {
+  if (typeof closeFsMoreMenu === 'function') closeFsMoreMenu();
   const now = Date.now();
   if (!preserveMseCounter && now - lastReconnectClickAt < 500) return;
   lastReconnectClickAt = now;
@@ -643,14 +644,19 @@ function syncFitButtonUi() {
   const stage = document.getElementById('viewerStage');
   const isFill = !!(stage && stage.classList.contains('fill'));
   const label = isFill ? '铺满画面' : '适应画面';
-  const icon = isFill ? '⤡' : '⤢';
-  for (const id of ['btnToggleFit', 'fsBtnToggleFit']) {
+  const iconSym = isFill ? 'vi-minimize' : 'vi-maximize';
+  const title = isFill
+    ? '当前已放大铺满画面（可拖动查看），点击恢复 100% 适应画面'
+    : '当前 100% 适应画面，点击放大至铺满画面（可拖动查看）';
+  for (const [id, iconId, labelId] of [
+    ['btnToggleFit', 'btnToggleFitIcon', 'btnToggleFitLabel'],
+    ['fsBtnToggleFit', 'fsBtnToggleFitIcon', 'fsBtnToggleFitLabel'],
+  ]) {
     const btn = document.getElementById(id);
     if (!btn) continue;
-    btn.textContent = id === 'fsBtnToggleFit' ? icon : label;
-    btn.title = isFill
-      ? '当前已放大铺满画面（可拖动查看），点击恢复 100% 适应画面'
-      : '当前 100% 适应画面，点击放大至铺满画面（可拖动查看）';
+    setIconUse(iconId, iconSym);
+    setBtnLabel(id, labelId, label);
+    btn.title = title;
     btn.setAttribute('aria-label', label);
     btn.setAttribute('aria-pressed', isFill ? 'true' : 'false');
     btn.classList.toggle('primary', isFill);
@@ -658,6 +664,7 @@ function syncFitButtonUi() {
 }
 
 function toggleFit() {
+  if (typeof closeFsMoreMenu === 'function') closeFsMoreMenu();
   if (isRemoteControlActive()) return;
   const stage = document.getElementById('viewerStage');
   if (!stage) return;

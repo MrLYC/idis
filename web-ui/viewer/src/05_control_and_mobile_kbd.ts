@@ -54,16 +54,19 @@ function syncLocalCursorToggleUi() {
   const title = showLocalCursorInControl
     ? '当前显示客户端（本机浏览器）鼠标；点击切换为「显示服务端鼠标」'
     : '当前显示服务端（被控主机）鼠标；点击切换为「显示客户端鼠标」';
+  const iconSym = showLocalCursorInControl ? 'vi-pointer' : 'vi-monitor';
   const btn = document.getElementById('btnToggleLocalCursor');
   if (btn) {
-    btn.textContent = label;
+    setIconUse('btnToggleLocalCursorIcon', iconSym);
+    setBtnLabel('btnToggleLocalCursor', 'btnToggleLocalCursorLabel', label);
     btn.title = title;
+    btn.setAttribute('aria-label', label);
     btn.setAttribute('aria-pressed', showLocalCursorInControl ? 'true' : 'false');
-    btn.className = `desktop-cursor-only${showLocalCursorInControl ? ' primary' : ''}`;
+    btn.className = `desktop-cursor-only btn-ico-label${showLocalCursorInControl ? ' primary' : ''}`;
   }
   const fsBtn = document.getElementById('fsBtnToggleLocalCursor');
   if (fsBtn) {
-    fsBtn.textContent = showLocalCursorInControl ? '🖱' : '🖥';
+    setIconUse('fsBtnToggleLocalCursorIcon', iconSym);
     fsBtn.title = title;
     fsBtn.setAttribute('aria-label', label);
     fsBtn.setAttribute('aria-pressed', showLocalCursorInControl ? 'true' : 'false');
@@ -176,24 +179,22 @@ function syncControlStageAndZoomVisibility(stage, activeCtrl) {
 function applyGrantedControlToggleButtons(activeCtrl, hkTitleSuffix) {
   const btnPause = document.getElementById('btnToggleControlPause');
   if (btnPause) {
-    btnPause.classList.remove('hidden');
-    if (canSelfToggleControl) {
-      btnPause.className = 'warn';
-      btnPause.textContent = '👁 退出键鼠模式';
-      btnPause.title = `退出键鼠模式并切回观看模式（解锁页面缩放与拖拽）${hkTitleSuffix}`;
-    } else {
-      btnPause.className = activeCtrl ? 'warn' : 'ok';
-      btnPause.textContent = activeCtrl ? '👁 退出键鼠模式' : '🖱 进入键鼠模式';
-      btnPause.title = activeCtrl
+    const showExit = canSelfToggleControl || activeCtrl;
+    const label = showExit ? '退出键鼠' : '键鼠模式';
+    btnPause.className = `btn-ico-label ${showExit ? 'warn' : 'ok'}`;
+    setIconUse('btnToggleControlIcon', showExit ? 'vi-eye' : 'vi-pointer');
+    setBtnLabel('btnToggleControlPause', 'btnToggleControlLabel', label);
+    btnPause.setAttribute('aria-label', showExit ? '退出键鼠模式' : '进入键鼠模式');
+    btnPause.title = canSelfToggleControl
+      ? `退出键鼠模式并切回观看模式（解锁页面缩放与拖拽）${hkTitleSuffix}`
+      : (activeCtrl
         ? `退出键鼠模式以切回观看模式（解锁双指/滚轮缩放）${hkTitleSuffix}`
-        : `进入键鼠模式（自动退出涂鸦并还原 100% 缩放）${hkTitleSuffix}`;
-    }
+        : `进入键鼠模式（自动退出涂鸦并还原 100% 缩放）${hkTitleSuffix}`);
   }
   const fsBtnCtrl = document.getElementById('fsBtnToggleControl');
   if (fsBtnCtrl) {
-    fsBtnCtrl.classList.remove('hidden');
     fsBtnCtrl.className = `fs-icon-btn ${activeCtrl ? 'warn' : 'ok'}`;
-    fsBtnCtrl.textContent = activeCtrl ? '👁' : '🖱';
+    setIconUse('fsBtnToggleControlIcon', activeCtrl ? 'vi-eye' : 'vi-pointer');
     fsBtnCtrl.title = `${activeCtrl ? '退出键鼠模式（切回观看模式）' : '进入键鼠模式'}${hkTitleSuffix}`;
     fsBtnCtrl.setAttribute('aria-label', activeCtrl ? '退出键鼠模式' : '进入键鼠模式');
   }
@@ -220,26 +221,24 @@ function applyRevokedControlUi(stage, badge, hkTitleSuffix) {
   const btnPause = document.getElementById('btnToggleControlPause');
   if (btnPause) {
     if (canSelfToggleControl) {
-      btnPause.classList.remove('hidden');
-      btnPause.className = 'ok';
-      btnPause.textContent = '🖱 进入键鼠模式';
+      btnPause.className = 'btn-ico-label ok';
+      setIconUse('btnToggleControlIcon', 'vi-pointer');
+      setBtnLabel('btnToggleControlPause', 'btnToggleControlLabel', '键鼠模式');
+      btnPause.setAttribute('aria-label', '进入键鼠模式');
       btnPause.title = `开启固定键鼠权限并进入键鼠模式${hkTitleSuffix}`;
     } else {
-      btnPause.classList.add('hidden');
-      btnPause.className = 'hidden';
+      btnPause.className = 'btn-ico-label hidden';
     }
   }
   const fsBtnCtrl = document.getElementById('fsBtnToggleControl');
   if (fsBtnCtrl) {
     if (canSelfToggleControl) {
-      fsBtnCtrl.classList.remove('hidden');
       fsBtnCtrl.className = 'fs-icon-btn ok';
-      fsBtnCtrl.textContent = '🖱';
+      setIconUse('fsBtnToggleControlIcon', 'vi-pointer');
       fsBtnCtrl.title = `开启固定键鼠权限并进入键鼠模式${hkTitleSuffix}`;
       fsBtnCtrl.setAttribute('aria-label', '进入键鼠模式');
     } else {
-      fsBtnCtrl.classList.add('hidden');
-      fsBtnCtrl.className = 'hidden';
+      fsBtnCtrl.className = 'fs-icon-btn hidden';
     }
   }
   for (const id of ['fsBtnMobileKeyboard', 'fsBtnClipboardSync', 'controlQuickKeys', 'btnSendSas', 'fsBtnSendSas', 'mobileBtnSendSas']) {
@@ -350,7 +349,8 @@ function updateMobileKeyboardPosButton() {
   const btn = document.getElementById('btnMobileKbdPos');
   if (!btn) return;
   const inUpperHalf = mobileKbdMode === 'top' || (mobileKbdMode === 'custom' && mobileKbdCustomRatio < 0.5);
-  btn.textContent = inUpperHalf ? '⬇ 移至底部' : '⬆ 移至顶部';
+  setIconUse('btnMobileKbdPosIcon', inUpperHalf ? 'vi-arrow-down' : 'vi-arrow-up');
+  setBtnLabel('btnMobileKbdPos', 'btnMobileKbdPosLabel', inUpperHalf ? '移至底部' : '移至顶部');
 }
 
 function syncFsHudDockAvoidance() {

@@ -102,43 +102,49 @@ pub(super) fn compute_drop_congestion(rt: &RuntimeDiagnosticInput) -> (u64, f64,
     (total_frames, drop_ratio, drop_tier)
 }
 
+fn parse_tag_u64(msg: &str, prefix: &str) -> Option<u64> {
+    let idx = msg.find(prefix)?;
+    let rest = &msg[idx + prefix.len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u64>().ok()
+}
+
 /// Parse the Wi-Fi write timeout threshold (in seconds) from an `IDIS-3107` (`WifiVideoSendFailed`)
 /// log message. Returns:
 /// - `Some(n)` (`n > 0`) when the message is a write-timeout disconnect with an explicit timeout
-///   (`SO_SNDTIMEO=Ns` or `deadline exceeded (Mms)`).
+///   (`deadline exceeded (Mms)` and/or `SO_SNDTIMEO=Ns`). When both are present (e.g.
+///   `deadline exceeded (8001ms, SO_SNDTIMEO=7s)` where `SO_SNDTIMEO` is set to `timeout - 1`),
+///   takes the maximum so the actual configured deadline is preserved.
 /// - `Some(0)` when the message is a legacy write-timeout disconnect (`Resource temporarily
 ///   unavailable`, `os error 35`, `os error 11`, `timed out`, `WouldBlock`, `TimedOut`) without an
 ///   explicit threshold tag.
 /// - `None` when the message is a non-timeout disconnect (e.g. `Broken pipe`, `Connection reset`).
-pub(super) fn parse_wifi_send_timeout_evidence(msg: &str) -> Option<u32> {
-    if let Some(idx) = msg.find("SO_SNDTIMEO=") {
-        let rest = &msg[idx + "SO_SNDTIMEO=".len()..];
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(secs) = digits.parse::<u32>() {
-            if secs > 0 {
-                return Some(secs.clamp(1, 30));
-            }
-        }
-    }
-    if let Some(idx) = msg.find("deadline exceeded (") {
-        let rest = &msg[idx + "deadline exceeded (".len()..];
-        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if let Ok(ms) = digits.parse::<u64>() {
-            let secs = ((ms.saturating_add(500)) / 1000).clamp(1, 30) as u32;
-            return Some(secs);
-        }
+pub(crate) fn parse_wifi_send_timeout_evidence(msg: &str) -> Option<u32> {
+    let deadline_secs = parse_tag_u64(msg, "deadline exceeded (")
+        .map(|ms| ((ms.saturating_add(500)) / 1000).clamp(1, 30) as u32);
+    let sndtimeo_secs = parse_tag_u64(msg, "SO_SNDTIMEO=")
+        .filter(|&s| s > 0)
+        .map(|s| s.clamp(1, 30) as u32);
+    if let Some(max_secs) = match (deadline_secs, sndtimeo_secs) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    } {
+        return Some(max_secs);
     }
     let lower = msg.to_ascii_lowercase();
-    if lower.contains("write timeout")
-        || lower.contains("timed out")
-        || lower.contains("resource temporarily unavailable")
-        || lower.contains("os error 35")
-        || lower.contains("os error 11")
-        || lower.contains("wouldblock")
-    {
-        return Some(0);
-    }
-    None
+    const TIMEOUT_MARKERS: &[&str] = &[
+        "write timeout",
+        "deadline exceeded",
+        "timed out",
+        "resource temporarily unavailable",
+        "os error 35",
+        "os error 11",
+        "wouldblock",
+    ];
+    TIMEOUT_MARKERS
+        .iter()
+        .any(|m| lower.contains(m))
+        .then_some(0)
 }
 
 fn compute_resolution_metrics(rt: &RuntimeDiagnosticInput) -> Option<ResolutionMetrics<'_>> {

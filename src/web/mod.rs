@@ -217,6 +217,7 @@ struct WebState {
     preview_tickets: Mutex<HashMap<String, PreviewTicket>>,
     preview_sessions: Mutex<HashMap<String, PreviewSession>>,
     web_once_approved: Mutex<HashMap<String, u64>>,
+    web_once_control: Mutex<HashMap<String, u64>>,
     login_failures: Mutex<HashMap<(IpAddr, bool), LoginFailureState>>,
     debug_event_rates: Mutex<HashMap<IpAddr, (Instant, u32)>>,
     lan_ip_cache: Mutex<Option<(Instant, Vec<String>)>>,
@@ -861,6 +862,7 @@ impl WebState {
             // so `login_viewer_with_token` is totally ordered against rotation!
             self.viewer_sessions.lock().unwrap().clear();
             self.web_once_approved.lock().unwrap().clear();
+            self.web_once_control.lock().unwrap().clear();
         }
         if self.view_token.lock().unwrap().is_none() {
             self.clear_preview_access();
@@ -1134,14 +1136,45 @@ impl WebState {
         map.insert(fp, now);
     }
 
+    pub(super) fn grant_web_viewer_once_control(&self, fingerprint: &str) {
+        const WEB_ONCE_CONTROL_TTL_SECS: u64 = 120;
+        let Some(fp) = crate::trust::normalize_fingerprint(fingerprint) else {
+            return;
+        };
+        let now = unix_now_secs();
+        let mut map = self.web_once_control.lock().unwrap();
+        map.retain(|_, created| now.saturating_sub(*created) <= WEB_ONCE_CONTROL_TTL_SECS);
+        while map.len() >= MAX_ACTIVE_SESSIONS {
+            if let Some(oldest) = map.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone()) {
+                map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        map.insert(fp, now);
+    }
+
+    pub(super) fn consume_web_viewer_once_control(&self, fingerprint: &str) -> bool {
+        const WEB_ONCE_CONTROL_TTL_SECS: u64 = 120;
+        let Some(fp) = crate::trust::normalize_fingerprint(fingerprint) else {
+            return false;
+        };
+        let now = unix_now_secs();
+        let mut map = self.web_once_control.lock().unwrap();
+        map.retain(|_, created| now.saturating_sub(*created) <= WEB_ONCE_CONTROL_TTL_SECS);
+        map.remove(&fp).is_some()
+    }
+
     fn revoke_web_viewer_once(&self, fingerprint: &str) {
         if let Some(fp) = crate::trust::normalize_fingerprint(fingerprint) {
             self.web_once_approved.lock().unwrap().remove(&fp);
+            self.web_once_control.lock().unwrap().remove(&fp);
         }
     }
 
     pub(super) fn clear_web_once_approvals(&self) {
         self.web_once_approved.lock().unwrap().clear();
+        self.web_once_control.lock().unwrap().clear();
     }
 
     pub(super) fn kick_unapproved_web_viewers(&self) -> usize {
@@ -1878,6 +1911,7 @@ pub fn start_web_server_with_options(
         preview_tickets: Mutex::new(HashMap::new()),
         preview_sessions: Mutex::new(HashMap::new()),
         web_once_approved: Mutex::new(HashMap::new()),
+        web_once_control: Mutex::new(HashMap::new()),
         login_failures: Mutex::new(HashMap::new()),
         debug_event_rates: Mutex::new(HashMap::new()),
         per_ip_conns: Mutex::new(HashMap::new()),

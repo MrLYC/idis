@@ -369,7 +369,7 @@ fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
             Some(BOTH_PUBLIC)
         }
         ("GET", "/admin")
-        | ("GET", "/watch")
+        | ("GET", "/screen")
         | ("POST", "/api/admin/login")
         | ("POST", "/api/admin/logout") => Some(ADMIN_PUBLIC),
         ("GET", "/view")
@@ -603,7 +603,7 @@ fn handle_tls_or_http_redirect(
 
 fn should_mint_viewer_id(scope: ListenerScope, req: &HttpRequest) -> bool {
     scope == ListenerScope::Viewer
-        || (scope == ListenerScope::Admin && req.method == "GET" && req.path == "/watch")
+        || (scope == ListenerScope::Admin && req.method == "GET" && req.path == "/screen")
 }
 
 fn resolve_viewer_identity(
@@ -1058,7 +1058,7 @@ fn handle_viewer_page(ctx: &mut RouteCtx) -> Result<()> {
     )
 }
 
-const WATCH_LOW_POWER_PAUSED_HTML: &str = r#"<!doctype html>
+const SCREEN_LOW_POWER_PAUSED_HTML: &str = r#"<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -1104,7 +1104,7 @@ fn is_valid_dns_or_ipv4_host(host: &str) -> bool {
     })
 }
 
-fn parse_safe_watch_host(raw: &str) -> Option<String> {
+fn parse_safe_screen_host(raw: &str) -> Option<String> {
     let safe = sanitize_http_host(raw)?;
     if let Some(rest) = safe.strip_prefix('[') {
         let (v6, after) = rest.split_once(']')?;
@@ -1131,66 +1131,79 @@ fn parse_safe_watch_host(raw: &str) -> Option<String> {
     is_valid_dns_or_ipv4_host(host).then(|| host.to_string())
 }
 
-fn resolve_watch_target_host(headers: &HashMap<String, String>, listen_ip: IpAddr) -> String {
+fn resolve_screen_target_host(headers: &HashMap<String, String>, listen_ip: IpAddr) -> String {
     headers
         .get("host")
-        .and_then(|raw| parse_safe_watch_host(raw))
+        .and_then(|raw| parse_safe_screen_host(raw))
         .unwrap_or_else(|| format_url_host(listen_ip))
 }
 
-fn parse_watch_query_options(query: Option<&str>) -> (&'static str, Option<String>) {
-    let fs = match parse_query_param(query, "fs").as_deref().map(str::trim) {
-        Some("0") => "0",
-        _ => "1",
-    };
-    let screen = parse_query_param(query, "screen")
-        .map(|s| s.trim().to_string())
-        .filter(|s| {
-            !s.is_empty()
-                && s.len() <= 64
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
-        });
-    (fs, screen)
+fn sanitize_screen_id(raw: String) -> Option<String> {
+    let s = raw.trim().to_string();
+    (!s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-')))
+    .then_some(s)
 }
 
-fn build_watch_next_path(fs: &str, screen: Option<&str>) -> String {
-    let mut parts = Vec::new();
-    if fs == "0" {
-        parts.push("fs=0".to_string());
-    }
-    if let Some(scr) = screen {
-        parts.push(format!("screen={}", percent_encode_query_val(scr)));
-    }
-    if parts.is_empty() {
-        "/watch".to_string()
-    } else {
-        format!("/watch?{}", parts.join("&"))
+fn parse_screen_query_id(query: Option<&str>) -> Option<String> {
+    parse_query_param(query, "id")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| parse_query_param(query, "screen"))
+        .and_then(sanitize_screen_id)
+}
+
+fn build_screen_next_path(screen_id: Option<&str>) -> String {
+    match screen_id {
+        Some(scr) => format!("/screen?id={scr}"),
+        None => "/screen".to_string(),
     }
 }
 
-fn build_watch_viewer_location(
+fn build_screen_viewer_location(
     scheme: &str,
     target_host: &str,
     viewer_port: u16,
-    fs: &str,
-    screen: Option<&str>,
+    screen_id: Option<&str>,
     view_token: &str,
 ) -> String {
-    let mut loc = format!("{scheme}://{target_host}:{viewer_port}/view?fs={fs}");
-    if let Some(scr) = screen {
-        loc.push_str("&screen=");
-        loc.push_str(&percent_encode_query_val(scr));
+    let mut loc = format!("{scheme}://{target_host}:{viewer_port}/view");
+    if let Some(scr) = screen_id {
+        loc.push_str("?screen=");
+        loc.push_str(scr);
     }
     loc.push_str("#token=");
     loc.push_str(&percent_encode_query_val(view_token));
     loc
 }
 
-fn handle_admin_watch_redirect(ctx: &mut RouteCtx) -> Result<()> {
-    let (fs, screen) = parse_watch_query_options(ctx.req.query.as_deref());
+fn promote_admin_screen_browser_controller(ctx: &RouteCtx) {
+    ctx.state.approve_web_viewer_once(&ctx.viewer_fp);
+    if !ctx
+        .state
+        .registry
+        .trust_store()
+        .is_trusted(Some(&ctx.viewer_fp))
+    {
+        let _ = ctx.state.registry.trust_device_and_save(
+            &ctx.viewer_fp,
+            "",
+            &ctx.viewer_label,
+            "Web Browser",
+        );
+    }
+    let _ = ctx
+        .state
+        .registry
+        .set_trusted_auto_web_control(&ctx.viewer_fp, true);
+    ctx.state.grant_web_viewer_once_control(&ctx.viewer_fp);
+}
+
+fn handle_admin_screen_redirect(ctx: &mut RouteCtx) -> Result<()> {
+    let screen_id = parse_screen_query_id(ctx.req.query.as_deref());
     if !ctx.is_admin {
-        let next = build_watch_next_path(fs, screen.as_deref());
+        let next = build_screen_next_path(screen_id.as_deref());
         let loc = format!("Location: /?next={}", percent_encode_query_val(&next));
         return send_response(
             &mut ctx.stream,
@@ -1206,7 +1219,7 @@ fn handle_admin_watch_redirect(ctx: &mut RouteCtx) -> Result<()> {
             "503 Service Unavailable",
             "text/html; charset=utf-8",
             &[],
-            WATCH_LOW_POWER_PAUSED_HTML.as_bytes(),
+            SCREEN_LOW_POWER_PAUSED_HTML.as_bytes(),
         );
     }
     if ctx.state.registry.max_web_viewers() == 0 {
@@ -1216,25 +1229,24 @@ fn handle_admin_watch_redirect(ctx: &mut RouteCtx) -> Result<()> {
     ctx.state.sync_viewer_listener();
     ctx.state.registry.record_external_activity();
     ctx.state.registry.record_web_activity();
-    ctx.state.approve_web_viewer_once(&ctx.viewer_fp);
+    promote_admin_screen_browser_controller(ctx);
 
     let viewer_port = ctx
         .state
         .viewer_addr()
         .map(|a| a.port())
         .unwrap_or_else(|| ctx.state.web_addr.port());
-    let target_host = resolve_watch_target_host(&ctx.req.headers, ctx.listen_ip);
+    let target_host = resolve_screen_target_host(&ctx.req.headers, ctx.listen_ip);
     let scheme = if !ctx.secure_attr.is_empty() {
         "https"
     } else {
         "http"
     };
-    let loc = build_watch_viewer_location(
+    let loc = build_screen_viewer_location(
         scheme,
         &target_host,
         viewer_port,
-        fs,
-        screen.as_deref(),
+        screen_id.as_deref(),
         &view_token,
     );
     let mut extra = vec![format!("Location: {loc}")];
@@ -3041,7 +3053,7 @@ fn dispatch_route(mut ctx: RouteCtx) -> Result<()> {
         ("GET", "/view") => handle_viewer_page(&mut ctx),
         ("GET", "/") => handle_root_page(&mut ctx),
         ("GET", "/admin") => handle_admin_page(&mut ctx),
-        ("GET", "/watch") => handle_admin_watch_redirect(&mut ctx),
+        ("GET", "/screen") => handle_admin_screen_redirect(&mut ctx),
         ("GET", "/api/auth/status") => handle_auth_status(&mut ctx),
         ("POST", "/api/debug/event") => handle_debug_event(&mut ctx),
         ("GET", "/ws/stream") => handle_viewer_ws_stream(ctx),
@@ -3112,10 +3124,12 @@ mod route_policy_tests {
         assert!(!p_login.allows_scope(ListenerScope::Viewer));
         assert!(!p_login.require_admin);
 
-        let p_watch = route_policy("GET", "/watch").unwrap();
-        assert!(p_watch.allows_scope(ListenerScope::Admin));
-        assert!(!p_watch.allows_scope(ListenerScope::Viewer));
-        assert!(!p_watch.require_admin);
+        let p_screen = route_policy("GET", "/screen").unwrap();
+        assert!(p_screen.allows_scope(ListenerScope::Admin));
+        assert!(!p_screen.allows_scope(ListenerScope::Viewer));
+        assert!(!p_screen.require_admin);
+        assert!(route_policy("POST", "/screen").is_none());
+        assert!(route_policy("GET", "/watch").is_none());
         assert!(route_policy("POST", "/watch").is_none());
 
         let p_view = route_policy("GET", "/view").unwrap();

@@ -2162,6 +2162,13 @@ pub(super) fn handle_ws_stream(
             b"viewer session revoked during upgrade",
         );
     }
+    if !is_preview_only
+        && viewer_fingerprint
+            .as_deref()
+            .is_some_and(|fp| state.consume_web_viewer_once_control(fp))
+    {
+        let _ = state.registry.set_web_viewer_control(sub.id, true);
+    }
     complete_ws_upgrade(&mut stream, ws_key)?;
     info!(
         "[web {peer}] Extended-screen WebSocket stream started (viewer_id={})",

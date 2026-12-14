@@ -47,7 +47,6 @@ let urlTokenFailed = false;
 const initSearchParams = new URLSearchParams(location.search);
 const isPopupMode = initSearchParams.get('popup') === '1';
 const isDocPipFrame = initSearchParams.get('doc_pip') === '1';
-let pendingAutoFullscreen = initSearchParams.get('fs') === '1';
 let currentTargetScreen = initSearchParams.get('screen') || '';
 if (isPopupMode) {
   document.body.classList.add('popup-mode');
@@ -66,7 +65,7 @@ if (location.hash && location.hash.length > 1) {
 if (initSearchParams.has('token')) {
   urlTokenFailed = true;
   history.replaceState(null, '', '/view');
-} else if (initSearchParams.has('ticket') || initSearchParams.has('fs')) {
+} else if (initSearchParams.has('ticket')) {
   const keep = new URLSearchParams();
   if (isPopupMode) keep.set('popup', '1');
   if (initSearchParams.get('doc_pip') === '1') keep.set('doc_pip', '1');
@@ -303,10 +302,6 @@ function renderView() {
       return;
     }
     startStream();
-    if (pendingAutoFullscreen) {
-      pendingAutoFullscreen = false;
-      triggerAutoFullscreenOnEntry();
-    }
   } else {
     viewerApprovalDenied = false;
     exitPageFullscreen();

@@ -5,7 +5,7 @@ interface LoginCardProps {
   onLoggedIn: () => Promise<void>;
 }
 
-const SAFE_NEXT_PATH_RE = /^\/watch(\?[A-Za-z0-9=&:_%.-]*)?$/;
+const SAFE_NEXT_PATH_RE = /^\/screen(\?[A-Za-z0-9=&:_%.-]*)?$/;
 
 function resolveSafeNextPath(): string | null {
   if (typeof window === 'undefined') return null;

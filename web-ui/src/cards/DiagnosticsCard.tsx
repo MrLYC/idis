@@ -101,10 +101,29 @@ type ShowToast = ReturnType<typeof useToast>;
 type GraphNodePos = { x: number; y: number; cx: number; cy: number };
 type GraphLayout = { pos: Record<string, GraphNodePos>; svgH: number };
 
-function computeGraphLayout(report: DiagnosticReport | null): GraphLayout | null {
+function isDiagNodeApplicable(n: DiagnosticNodeResult, state?: AdminState): boolean {
+  if (n.status !== 'ok' || (n.evidence && n.evidence.length > 0)) return true;
+  const os = (state?.host?.os || '').toLowerCase();
+  if (!os) return true;
+  if (n.id === 'capture_macos' && os !== 'macos') return false;
+  if (n.id === 'capture_ffmpeg' && os === 'macos') return false;
+  if (
+    n.id === 'virtual_display' &&
+    state?.host?.supports_virtual_display === false &&
+    state?.host?.capabilities?.virtual_display === false
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function computeGraphLayout(
+  report: DiagnosticReport | null,
+  visibleNodes: DiagnosticNodeResult[],
+): GraphLayout | null {
   if (!report) return null;
   const cols: DiagnosticNodeResult[][] = [[], [], []];
-  for (const n of report.nodes) {
+  for (const n of visibleNodes) {
     const colIdx = Math.max(0, Math.min(2, n.layer));
     cols[colIdx].push(n);
   }
@@ -669,12 +688,12 @@ function DiagCausalGraph({
 }
 
 function DiagScopeList({
-  report,
+  visibleNodeCount,
   displayScopes,
   nodeMap,
   selectedNodeId,
 }: {
-  report: DiagnosticReport;
+  visibleNodeCount: number;
   displayScopes: DiagnosticNodeResult[];
   nodeMap: Map<string, DiagnosticNodeResult>;
   selectedNodeId: string;
@@ -683,7 +702,7 @@ function DiagScopeList({
     <div id="diagScopeList" style={{ marginTop: '10px' }}>
       {displayScopes.length === 0 ? (
         <div class="diag-scope-item sev-ok" style={{ fontSize: '12.5px', color: 'var(--muted)' }}>
-          所有 {report.nodes.length} 个子系统（含浏览器渲染端）当前均无异常告警；如果问题刚才发生但未捕获，可先在下方「系统信息与诊断」打开「调试日志」，复现问题后再点「重新分析」或直接点「一键提 GitHub Issue」。
+          所有 {visibleNodeCount} 个子系统（含浏览器渲染端）当前均无异常告警；如果问题刚才发生但未捕获，可先在下方「系统信息与诊断」打开「调试日志」，复现问题后再点「重新分析」或直接点「一键提 GitHub Issue」。
         </div>
       ) : (
         displayScopes.map((n) => {
@@ -766,8 +785,13 @@ export function DiagnosticsCard({ state, autoRunTrigger = 0, onSettingsApplied }
     }
   }, [autoRunTrigger]);
 
+  const visibleNodes = useMemo(
+    () => (report ? report.nodes.filter((n) => isDiagNodeApplicable(n, state)) : []),
+    [report, state],
+  );
+
   // Compute deterministic 3-column DAG node coordinates
-  const graphLayout = useMemo(() => computeGraphLayout(report), [report]);
+  const graphLayout = useMemo(() => computeGraphLayout(report, visibleNodes), [report, visibleNodes]);
 
   const nodeMap = useMemo(() => {
     const m = new Map<string, DiagnosticNodeResult>();
@@ -924,7 +948,7 @@ export function DiagnosticsCard({ state, autoRunTrigger = 0, onSettingsApplied }
 
           {/* Ranked Scope Details */}
           <DiagScopeList
-            report={report}
+            visibleNodeCount={visibleNodes.length}
             displayScopes={displayScopes}
             nodeMap={nodeMap}
             selectedNodeId={selectedNodeId}

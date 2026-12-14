@@ -134,12 +134,12 @@ async function main() {
     assert.ok(!allTabText.includes('安全与策略'), 'must never use 安全与策略');
     assert.ok(!allTabText.includes('定时 / 变化持续截屏'), 'must never use 定时 / 变化持续截屏');
 
-    // Verify bookmarkable /watch direct shortcut on overview tab (zero emojis)
+    // Verify bookmarkable /screen direct shortcut on overview tab (zero emojis)
     await switchTab(page, 'overview');
-    const watchShortcut = await page.evaluate(() => {
-      const link = document.getElementById('linkAdminWatchDirect');
-      const copyBtn = document.getElementById('btnCopyAdminWatchUrl');
-      const row = document.getElementById('adminWatchShortcutRow');
+    const screenShortcut = await page.evaluate(() => {
+      const link = document.getElementById('linkAdminScreenDirect');
+      const copyBtn = document.getElementById('btnCopyAdminScreenUrl');
+      const row = document.getElementById('adminScreenShortcutRow');
       return {
         hasRow: !!row,
         href: link ? link.getAttribute('href') : null,
@@ -147,10 +147,10 @@ async function main() {
         copyText: copyBtn ? (copyBtn.textContent || '').trim() : '',
       };
     });
-    assert.equal(watchShortcut.hasRow, true, 'overview tab must render #adminWatchShortcutRow');
-    assert.equal(watchShortcut.href, '/watch', '#linkAdminWatchDirect must point to /watch');
-    assert.equal(watchShortcut.linkText, '直达副屏', '#linkAdminWatchDirect must render clean label with zero emojis');
-    assert.equal(watchShortcut.copyText, '复制直达', '#btnCopyAdminWatchUrl must render clean label with zero emojis');
+    assert.equal(screenShortcut.hasRow, true, 'overview tab must render #adminScreenShortcutRow');
+    assert.equal(screenShortcut.href, '/screen', '#linkAdminScreenDirect must point to /screen');
+    assert.equal(screenShortcut.linkText, '直达副屏', '#linkAdminScreenDirect must render clean label with zero emojis');
+    assert.equal(screenShortcut.copyText, '复制直达', '#btnCopyAdminScreenUrl must render clean label with zero emojis');
 
     // Verify computed CSS of .sku-chip.selected vs unselected .sku-chip on display tab
     await switchTab(page, 'display');
@@ -709,8 +709,18 @@ async function main() {
       await page.waitForSelector('#diagGraphSvg [data-diag-node="permissions"]');
       assert.equal(
         await page.locator('#diagGraphSvg [data-diag-node]').count(),
-        13,
-        'diagnostics causal graph must render all 13 subsystem nodes (including browser_player)'
+        12,
+        'diagnostics causal graph on macOS must render all 12 applicable subsystem nodes (hiding healthy capture_ffmpeg)'
+      );
+      assert.equal(
+        await page.locator('#diagGraphSvg [data-diag-node="capture_macos"]').count(),
+        1,
+        'diagnostics causal graph on macOS must display capture_macos'
+      );
+      assert.equal(
+        await page.locator('#diagGraphSvg [data-diag-node="capture_ffmpeg"]').count(),
+        0,
+        'diagnostics causal graph on macOS must hide healthy capture_ffmpeg'
       );
       const scopeText = await page.locator('#diagScopeList').innerText();
       assert.ok(

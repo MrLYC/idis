@@ -463,21 +463,23 @@ function WebViewerCardHeader({
   );
 }
 
-function AdminWatchShortcutRow({ onCopyWatchUrl }: { onCopyWatchUrl: (url: string) => void }) {
-  const watchUrl = `${typeof window !== 'undefined' ? window.location.origin : ''}/watch`;
+function AdminScreenShortcutRow({ onCopyScreenUrl }: { onCopyScreenUrl: (url: string) => void }) {
+  const screenUrl = `${typeof window !== 'undefined' ? window.location.origin : ''}/screen`;
   return (
-    <div class="conn-subbox" id="adminWatchShortcutRow">
+    <div class="conn-subbox" id="adminScreenShortcutRow">
       <div class="row" style={{ justifyContent: 'space-between', gap: '6px' }}>
         <span style={{ fontSize: '12px', color: 'var(--muted)' }}>
-          管理员直达（可加入书签，自动按当前地址开启端口并全屏进入）
+          管理员直达（可加入书签，自动按当前地址开启端口并设为主控设备）
         </span>
       </div>
       <div class="conn-ep">
-        <code>{watchUrl}</code>
+        <code title="已登录管理员直达网页副屏并设为主控设备，支持追加 ?id=屏幕ID 指定屏幕">
+          {screenUrl}
+        </code>
         <a
-          id="linkAdminWatchDirect"
+          id="linkAdminScreenDirect"
           class="btn btn-link"
-          href="/watch"
+          href="/screen"
           target="_blank"
           rel="noopener"
           style={{ padding: '4px 9px', fontSize: '12px' }}
@@ -486,10 +488,10 @@ function AdminWatchShortcutRow({ onCopyWatchUrl }: { onCopyWatchUrl: (url: strin
         </a>
         <button
           type="button"
-          id="btnCopyAdminWatchUrl"
+          id="btnCopyAdminScreenUrl"
           class="primary"
           style={{ padding: '4px 9px', fontSize: '12px' }}
-          onClick={() => onCopyWatchUrl(watchUrl)}
+          onClick={() => onCopyScreenUrl(screenUrl)}
         >
           复制直达
         </button>
@@ -608,8 +610,8 @@ function WebViewerCard({ state, onRefresh }: PortsAndQrCardProps) {
           onCopyUrl={(url) => copyText(url, () => showToast('已复制网页观看链接', 'ok'))}
         />
 
-        <AdminWatchShortcutRow
-          onCopyWatchUrl={(url) => copyText(url, () => showToast('已复制管理员直达链接', 'ok'))}
+        <AdminScreenShortcutRow
+          onCopyScreenUrl={(url) => copyText(url, () => showToast('已复制管理员直达链接', 'ok'))}
         />
 
         <WebViewerTokenBox

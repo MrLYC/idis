@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { apiPost } from '../api';
 import { CollapsibleCard } from '../components/CollapsibleCard';
 import { useToast } from '../components/Toast';
@@ -669,52 +669,73 @@ function useHotkeyRecorder(
   onCancel: () => void,
   onWarn: (msg: string) => void,
 ) {
-  useEffect(() => {
-    if (!recordingTarget) return;
-    const cancelNorm = canonicalizeHotkeyText(recordCancelKey);
-    const stopTip = cancelNorm ? `按 ${cancelNorm} 或点击「取消录入」停止录制` : '点击「取消录入」停止录制';
-    const isEditingCancelKey = recordingTarget.kind === 'builtin' && recordingTarget.field === 'recordCancel';
+  const latestRef = useRef({
+    recordingTarget,
+    recordCancelKey,
+    onBuiltinRecorded,
+    onGlobalRecorded,
+    onCancel,
+    onWarn,
+  });
+  latestRef.current = {
+    recordingTarget,
+    recordCancelKey,
+    onBuiltinRecorded,
+    onGlobalRecorded,
+    onCancel,
+    onWarn,
+  };
+  const isRecording = recordingTarget !== null;
 
+  useLayoutEffect(() => {
+    if (!isRecording) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      const cur = latestRef.current;
+      const target = cur.recordingTarget;
+      if (!target) return;
       e.preventDefault();
       e.stopPropagation();
+
+      const cancelNorm = canonicalizeHotkeyText(cur.recordCancelKey);
+      const stopTip = cancelNorm ? `按 ${cancelNorm} 或点击「取消录入」停止录制` : '点击「取消录入」停止录制';
+      const isEditingCancelKey = target.kind === 'builtin' && target.field === 'recordCancel';
 
       if (!isEditingCancelKey && cancelNorm) {
         const pressedAny = keyEventToCanonicalCombo(e, { allowSingleKey: true });
         if (pressedAny === cancelNorm) {
-          onCancel();
+          cur.onCancel();
           return;
         }
       }
 
-      if (recordingTarget.kind === 'global') {
+      if (target.kind === 'global') {
         const combo = keyEventToCanonicalCombo(e, { allowFnWithoutMod: true });
         if (!combo) {
           if (!MODIFIER_KEYS.has(e.key)) {
-            onWarn(`全局快捷键须包含修饰键（如 ctrl+alt+a）或使用 F1–F12；${stopTip}`);
+            cur.onWarn(`全局快捷键须包含修饰键（如 ctrl+alt+a）或使用 F1–F12；${stopTip}`);
           }
           return;
         }
-        onGlobalRecorded(recordingTarget.idx, combo);
+        cur.onGlobalRecorded(target.idx, combo);
         return;
       }
 
       const opts: KeyComboOptions =
-        recordingTarget.field === 'exitAnnotation' || recordingTarget.field === 'recordCancel'
+        target.field === 'exitAnnotation' || target.field === 'recordCancel'
           ? { allowSingleKey: true }
           : { allowFnWithoutMod: true };
       const combo = keyEventToCanonicalCombo(e, opts);
       if (!combo) {
-        if (recordingTarget.field === 'webControlToggle' && !MODIFIER_KEYS.has(e.key)) {
-          onWarn(`退出网页键鼠模式须包含修饰键（如 ctrl+esc）或使用 F1–F12；${stopTip}`);
+        if (target.field === 'webControlToggle' && !MODIFIER_KEYS.has(e.key)) {
+          cur.onWarn(`退出网页键鼠模式须包含修饰键（如 ctrl+esc）或使用 F1–F12；${stopTip}`);
         }
         return;
       }
-      onBuiltinRecorded(recordingTarget.field, combo);
+      cur.onBuiltinRecorded(target.field, combo);
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [recordingTarget, recordCancelKey, onBuiltinRecorded, onGlobalRecorded, onCancel, onWarn]);
+  }, [isRecording]);
 }
 
 export function HotkeysCard({ state, syncGen = 0, onRefresh }: HotkeysCardProps) {

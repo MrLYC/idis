@@ -589,6 +589,7 @@ async function main() {
       assert.equal(await page.locator('#hotkeyRecordCancelInput').inputValue(), 'esc', '#hotkeyRecordCancelInput must default to esc');
       // Record F1 into webControlToggle
       await page.locator('#btnRecordWebControlHotkey').click();
+      assert.equal(await page.locator('#btnRecordWebControlHotkey').innerText(), '取消录入', 'clicking record must enter recording mode immediately');
       await page.keyboard.press('F1');
       assert.equal(await page.locator('#webControlHotkeyInput').inputValue(), 'f1', 'recording F1 on builtin webControlToggle must capture "f1"');
       // Record F12 as custom stop-recording key

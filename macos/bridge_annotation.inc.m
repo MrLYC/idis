@@ -190,21 +190,15 @@ static NSArray<NSValue *> *id_exposed_rects_for_target(
     return list;
 }
 
-static NSUInteger id_largest_rect_index(NSArray<NSValue *> *rects) {
-    NSUInteger bestIdx = 0;
-    CGFloat bestArea = -1.0;
-    for (NSUInteger i = 0; i < rects.count; i++) {
-        CGRect r = NSRectToCGRect([rects[i] rectValue]);
-        CGFloat area = r.size.width * r.size.height;
-        if (area > bestArea) {
-            bestArea = area;
-            bestIdx = i;
-        }
-    }
-    return bestIdx;
+static NSRect id_cg_rect_to_display_cocoa_rect(CGRect cgR, CGRect dispBounds) {
+    CGFloat localX = cgR.origin.x - dispBounds.origin.x;
+    CGFloat localTop = cgR.origin.y - dispBounds.origin.y;
+    CGFloat localCocoaY = dispBounds.size.height - (localTop + cgR.size.height);
+    return NSMakeRect(localX, localCocoaY, cgR.size.width, cgR.size.height);
 }
 
 static void id_append_exposed_cocoa_rects(
+    CGRect clipped,
     NSArray<NSValue *> *exposed,
     CGRect dispBounds,
     NSString *labelText,
@@ -212,25 +206,37 @@ static void id_append_exposed_cocoa_rects(
     NSUInteger maxTotal
 ) {
     if (exposed.count == 0 || out.count >= maxTotal) return;
-    NSUInteger largestIdx = id_largest_rect_index(exposed);
-    NSString *safeLabel = [labelText isKindOfClass:[NSString class]] ? labelText : @"";
-    for (NSUInteger i = 0; i < exposed.count && out.count < maxTotal; i++) {
-        CGRect cgR = NSRectToCGRect([exposed[i] rectValue]);
-        if (cgR.size.width < 2.0 || cgR.size.height < 2.0) continue;
-        CGFloat localX = cgR.origin.x - dispBounds.origin.x;
-        CGFloat localTop = cgR.origin.y - dispBounds.origin.y;
-        CGFloat localCocoaY = dispBounds.size.height - (localTop + cgR.size.height);
-        NSRect cocoaRect = NSMakeRect(localX, localCocoaY, cgR.size.width, cgR.size.height);
-        BOOL showBadge = (i == largestIdx
-            && safeLabel.length > 0
-            && cocoaRect.size.width >= 48.0
-            && cocoaRect.size.height >= 32.0);
-        [out addObject:@{
-            @"rect": [NSValue valueWithRect:cocoaRect],
-            @"badge": @(showBadge),
-            @"label": safeLabel,
-        }];
+    NSRect fullCocoaRect = id_cg_rect_to_display_cocoa_rect(clipped, dispBounds);
+    NSMutableArray<NSValue *> *subRects = [NSMutableArray arrayWithCapacity:exposed.count];
+    NSRect largestSubRect = NSZeroRect;
+    CGFloat bestArea = -1.0;
+
+    for (NSValue *val in exposed) {
+        CGRect cgR = NSRectToCGRect([val rectValue]);
+        if (cgR.size.width < 6.0 || cgR.size.height < 6.0) continue;
+        NSRect cocoaR = id_cg_rect_to_display_cocoa_rect(cgR, dispBounds);
+        [subRects addObject:[NSValue valueWithRect:cocoaR]];
+        CGFloat area = cocoaR.size.width * cocoaR.size.height;
+        if (area > bestArea) {
+            bestArea = area;
+            largestSubRect = cocoaR;
+        }
     }
+    if (subRects.count == 0) return;
+
+    BOOL isOccluded = (subRects.count > 1) || !NSEqualRects([subRects[0] rectValue], fullCocoaRect);
+    NSString *safeLabel = [labelText isKindOfClass:[NSString class]] ? labelText : @"";
+    BOOL showBadge = (safeLabel.length > 0
+        && largestSubRect.size.width >= 48.0
+        && largestSubRect.size.height >= 32.0);
+    [out addObject:@{
+        @"rect": [NSValue valueWithRect:fullCocoaRect],
+        @"sub_rects": [subRects copy],
+        @"badge_rect": [NSValue valueWithRect:largestSubRect],
+        @"occluded": @(isOccluded),
+        @"badge": @(showBadge),
+        @"label": safeLabel,
+    }];
 }
 
 static BOOL id_window_clipped_bounds(
@@ -364,11 +370,40 @@ static BOOL id_privacy_window_rule_eligible(
     return YES;
 }
 
+static NSString *id_privacy_window_display_name(NSDictionary *win) {
+    NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    id rawOwner = win[(id)kCGWindowOwnerName];
+    id rawTitle = win[(id)kCGWindowName];
+    NSString *owner = [rawOwner isKindOfClass:[NSString class]]
+        ? [(NSString *)rawOwner stringByTrimmingCharactersInSet:ws] : @"";
+    NSString *title = [rawTitle isKindOfClass:[NSString class]]
+        ? [(NSString *)rawTitle stringByTrimmingCharactersInSet:ws] : @"";
+
+    NSString *name = nil;
+    if (owner.length > 0 && title.length > 0 && [owner caseInsensitiveCompare:title] != NSOrderedSame) {
+        NSRange prefix = [title rangeOfString:owner options:(NSCaseInsensitiveSearch | NSAnchoredSearch)];
+        name = (prefix.location == 0)
+            ? title
+            : [NSString stringWithFormat:@"%@ · %@", owner, title];
+    } else if (owner.length > 0) {
+        name = owner;
+    } else if (title.length > 0) {
+        name = title;
+    } else {
+        name = @"已遮罩窗口";
+    }
+    if (name.length > 36u) {
+        NSRange seq = [name rangeOfComposedCharacterSequenceAtIndex:35u];
+        NSString *cut = [[name substringToIndex:seq.location] stringByTrimmingCharactersInSet:ws];
+        return [cut stringByAppendingString:@"…"];
+    }
+    return name;
+}
+
 static BOOL id_privacy_match_window_rule(
     NSDictionary *win,
     CGRect fullRect,
     NSArray<NSDictionary *> *rules,
-    NSString *defaultLabel,
     NSString **outLabel
 ) {
     if (rules.count == 0) return NO;
@@ -387,8 +422,7 @@ static BOOL id_privacy_match_window_rule(
                 continue;
             }
         }
-        NSString *ruleLabel = rule[@"label"];
-        *outLabel = [ruleLabel isKindOfClass:[NSString class]] ? ruleLabel : (defaultLabel ?: @"");
+        *outLabel = id_privacy_window_display_name(win);
         return YES;
     }
     return NO;
@@ -399,22 +433,20 @@ static BOOL id_privacy_match_target_window(
     CGRect fullRect,
     NSSet<NSNumber *> *targetIDs,
     NSArray<NSDictionary *> *rules,
-    NSString *defaultLabel,
     NSString **outLabel
 ) {
     uint32_t wid = (uint32_t)[win[(id)kCGWindowNumber] unsignedIntValue];
     if ([targetIDs containsObject:@(wid)]) {
-        *outLabel = defaultLabel ?: @"";
+        *outLabel = id_privacy_window_display_name(win);
         return YES;
     }
-    return id_privacy_match_window_rule(win, fullRect, rules, defaultLabel, outLabel);
+    return id_privacy_match_window_rule(win, fullRect, rules, outLabel);
 }
 
 static NSArray<NSDictionary *> *id_compute_privacy_blur_rects_for_display(
     uint32_t displayID,
     NSSet<NSNumber *> *targetIDs,
-    NSArray<NSDictionary *> *rules,
-    NSString *defaultLabel
+    NSArray<NSDictionary *> *rules
 ) {
     if (displayID == 0 || (targetIDs.count == 0 && rules.count == 0)) return @[];
     CGRect dispBounds = CGDisplayBounds((CGDirectDisplayID)displayID);
@@ -442,10 +474,10 @@ static NSArray<NSDictionary *> *id_compute_privacy_blur_rects_for_display(
         if (!id_window_clipped_bounds(win, dispBounds, &fullRect, &clipped)) continue;
 
         NSString *matchedLabel = nil;
-        if (id_privacy_match_target_window(win, fullRect, targetIDs, rules, defaultLabel, &matchedLabel)) {
+        if (id_privacy_match_target_window(win, fullRect, targetIDs, rules, &matchedLabel)) {
             if (results.count < ID_PRIVACY_MAX_BLUR_RECTS) {
                 NSArray<NSValue *> *exposed = id_exposed_rects_for_target(clipped, occluders, ID_PRIVACY_MAX_BLUR_RECTS);
-                id_append_exposed_cocoa_rects(exposed, dispBounds, matchedLabel, results, ID_PRIVACY_MAX_BLUR_RECTS);
+                id_append_exposed_cocoa_rects(clipped, exposed, dispBounds, matchedLabel, results, ID_PRIVACY_MAX_BLUR_RECTS);
             }
             [occluders addObject:[NSValue valueWithRect:NSRectFromCGRect(clipped)]];
         } else if (id_is_strict_opaque_occluder(win, dispBounds, clipped, regularCache)) {
@@ -821,6 +853,7 @@ static void id_annotation_draw_stroke(
 @property (nonatomic, strong) NSView *blurContainerView;
 @property (nonatomic, strong) IDAnnotationOverlayView *overlayView;
 @property (nonatomic, strong) NSMutableArray<NSVisualEffectView *> *blurViews;
+@property (nonatomic, strong) NSMutableArray<NSString *> *blurMaskKeys;
 @property (nonatomic, assign) BOOL privacyBlurEnabled;
 @property (nonatomic, copy) NSSet<NSNumber *> *privacyWindowIDs;
 @property (nonatomic, copy) NSString *privacyMaskLabel;
@@ -927,7 +960,8 @@ static void id_annotation_parse_privacy_hex(NSString *hex, CGFloat *r, CGFloat *
 static void id_annotation_apply_blur_style(
     NSVisualEffectView *vev,
     NSString *style,
-    NSString *colorHex
+    NSString *colorHex,
+    BOOL isOccluded
 ) {
     if (!vev) return;
     CGFloat r = 0.0, g = 0.0, b = 0.0;
@@ -953,6 +987,7 @@ static void id_annotation_apply_blur_style(
         tintAlpha = 0.42;
     }
 
+    vev.layer.borderWidth = isOccluded ? 0.0 : 1.0;
     NSColor *borderColor = (lum > 0.62)
         ? [NSColor colorWithWhite:0.0 alpha:0.16]
         : [NSColor colorWithWhite:1.0 alpha:0.18];
@@ -983,7 +1018,12 @@ static NSTextField *id_annotation_find_blur_badge_label(NSView *badge) {
     return nil;
 }
 
-static void id_annotation_layout_blur_badge(NSVisualEffectView *vev, BOOL showBadge, NSString *labelText) {
+static void id_annotation_layout_blur_badge(
+    NSVisualEffectView *vev,
+    BOOL showBadge,
+    NSString *labelText,
+    NSRect localBadgeRect
+) {
     NSView *badge = id_annotation_find_blur_badge(vev);
     if (!badge) return;
     if (!showBadge || ![labelText isKindOfClass:[NSString class]] || labelText.length == 0) {
@@ -1000,9 +1040,9 @@ static void id_annotation_layout_blur_badge(NSVisualEffectView *vev, BOOL showBa
     }
     [lbl sizeToFit];
 
+    NSRect b = NSIntersectionRect(localBadgeRect, vev.bounds);
     CGFloat naturalW = ceil(lbl.frame.size.width) + 22.0;
     CGFloat h = ceil(lbl.frame.size.height) + 10.0;
-    NSRect b = vev.bounds;
     CGFloat minRequiredW = fmin(naturalW + 12.0, 84.0);
     if (b.size.width < minRequiredW || b.size.height < h + 10.0) {
         badge.hidden = YES;
@@ -1011,8 +1051,8 @@ static void id_annotation_layout_blur_badge(NSVisualEffectView *vev, BOOL showBa
     CGFloat w = fmin(naturalW, b.size.width - 16.0);
     CGFloat lblW = fmin(lbl.frame.size.width, fmax(8.0, w - 22.0));
     badge.frame = NSMakeRect(
-        floor((b.size.width - w) * 0.5),
-        floor((b.size.height - h) * 0.5),
+        floor(b.origin.x + (b.size.width - w) * 0.5),
+        floor(b.origin.y + (b.size.height - h) * 0.5),
         w,
         h
     );
@@ -1024,6 +1064,111 @@ static void id_annotation_layout_blur_badge(NSVisualEffectView *vev, BOOL showBa
         lbl.frame.size.height
     );
     badge.hidden = NO;
+}
+
+static NSArray<NSValue *> *id_annotation_local_sub_rects(NSRect fullRect, NSArray<NSValue *> *subRects) {
+    NSMutableArray<NSValue *> *local = [NSMutableArray arrayWithCapacity:subRects.count];
+    CGFloat fw = fullRect.size.width;
+    CGFloat fh = fullRect.size.height;
+    for (NSValue *val in subRects) {
+        NSRect s = [val rectValue];
+        CGFloat lx0 = fmax(0.0, floor(s.origin.x - fullRect.origin.x));
+        CGFloat ly0 = fmax(0.0, floor(s.origin.y - fullRect.origin.y));
+        CGFloat lx1 = fmin(fw, ceil(NSMaxX(s) - fullRect.origin.x));
+        CGFloat ly1 = fmin(fh, ceil(NSMaxY(s) - fullRect.origin.y));
+        if (lx1 > lx0 && ly1 > ly0) {
+            [local addObject:[NSValue valueWithRect:NSMakeRect(lx0, ly0, lx1 - lx0, ly1 - ly0)]];
+        }
+    }
+    return [local copy];
+}
+
+static NSString *id_annotation_mask_signature(NSRect fullRect, NSArray<NSValue *> *localRects) {
+    NSMutableString *sig = [NSMutableString stringWithFormat:@"%ld,%ld,%ld,%ld",
+        (long)lrint(fullRect.origin.x * 2.0),
+        (long)lrint(fullRect.origin.y * 2.0),
+        (long)lrint(fullRect.size.width * 2.0),
+        (long)lrint(fullRect.size.height * 2.0)];
+    for (NSValue *val in localRects) {
+        NSRect r = [val rectValue];
+        [sig appendFormat:@"|%ld,%ld,%ld,%ld",
+            (long)lrint(r.origin.x * 2.0),
+            (long)lrint(r.origin.y * 2.0),
+            (long)lrint(r.size.width * 2.0),
+            (long)lrint(r.size.height * 2.0)];
+    }
+    return [sig copy];
+}
+
+static NSImage *id_annotation_make_mask_image(NSSize size, NSArray<NSValue *> *localRects) {
+    if (size.width < 1.0 || size.height < 1.0 || localRects.count == 0) return nil;
+    NSArray<NSValue *> *rectsCopy = [localRects copy];
+    return [NSImage imageWithSize:size
+                          flipped:NO
+                   drawingHandler:^BOOL(NSRect dstRect) {
+        [[NSBezierPath bezierPathWithRoundedRect:dstRect xRadius:10.0 yRadius:10.0] addClip];
+        [[NSColor blackColor] setFill];
+        NSBezierPath *unionPath = [NSBezierPath bezierPath];
+        for (NSValue *val in rectsCopy) {
+            [unionPath appendBezierPathWithRect:[val rectValue]];
+        }
+        [unionPath fill];
+        return YES;
+    }];
+}
+
+static CAShapeLayer *id_annotation_make_shape_mask(NSRect bounds, NSArray<NSValue *> *localRects) {
+    CGMutablePathRef path = CGPathCreateMutable();
+    if (!path) return nil;
+    for (NSValue *val in localRects) {
+        CGRect r = NSRectToCGRect([val rectValue]);
+        if (r.size.width > 0.0 && r.size.height > 0.0) {
+            CGPathAddRect(path, NULL, r);
+        }
+    }
+    CAShapeLayer *mask = [CAShapeLayer layer];
+    mask.frame = NSRectToCGRect(bounds);
+    mask.fillRule = kCAFillRuleNonZero;
+    mask.fillColor = [NSColor blackColor].CGColor;
+    mask.path = path;
+    CGPathRelease(path);
+    return mask;
+}
+
+static void id_annotation_sync_blur_mask(
+    IDAnnotationPanel *panel,
+    NSUInteger idx,
+    NSVisualEffectView *vev,
+    NSRect fullRect,
+    BOOL isOccluded,
+    NSArray<NSValue *> *subRects
+) {
+    NSString *prevKey = (idx < panel.blurMaskKeys.count) ? panel.blurMaskKeys[idx] : @"";
+    if (!isOccluded) {
+        if (![prevKey isEqualToString:@"full"]) {
+            vev.maskImage = nil;
+            NSView *tint = id_annotation_find_blur_tint(vev);
+            if (tint) tint.layer.mask = nil;
+            if (idx < panel.blurMaskKeys.count) {
+                panel.blurMaskKeys[idx] = @"full";
+            }
+        }
+        return;
+    }
+
+    NSArray<NSValue *> *localRects = id_annotation_local_sub_rects(fullRect, subRects);
+    NSString *maskKey = id_annotation_mask_signature(fullRect, localRects);
+    if ([prevKey isEqualToString:maskKey]) {
+        return;
+    }
+    vev.maskImage = id_annotation_make_mask_image(vev.bounds.size, localRects);
+    NSView *tint = id_annotation_find_blur_tint(vev);
+    if (tint) {
+        tint.layer.mask = id_annotation_make_shape_mask(vev.bounds, localRects);
+    }
+    if (idx < panel.blurMaskKeys.count) {
+        panel.blurMaskKeys[idx] = maskKey;
+    }
 }
 
 static BOOL id_annotation_privacy_is_active(IDAnnotationPanel *panel) {
@@ -1038,21 +1183,32 @@ static void id_annotation_clear_blur_views(IDAnnotationPanel *panel) {
         [vev removeFromSuperview];
     }
     [panel.blurViews removeAllObjects];
+    [panel.blurMaskKeys removeAllObjects];
     [panel.blurContainerView setNeedsDisplay:YES];
 }
 
 static void id_annotation_apply_blur_views(IDAnnotationPanel *panel, NSArray<NSDictionary *> *entries) {
+    if (!panel.blurMaskKeys) {
+        panel.blurMaskKeys = [NSMutableArray array];
+    }
     NSUInteger needed = entries.count;
     while (panel.blurViews.count > needed) {
         NSVisualEffectView *extra = panel.blurViews.lastObject;
         [extra removeFromSuperview];
         [panel.blurViews removeLastObject];
     }
+    while (panel.blurMaskKeys.count > needed) {
+        [panel.blurMaskKeys removeLastObject];
+    }
     for (NSUInteger i = 0; i < needed; i++) {
         NSDictionary *entry = entries[i];
         NSRect r = [entry[@"rect"] rectValue];
+        BOOL isOccluded = [entry[@"occluded"] boolValue];
         BOOL showBadge = [entry[@"badge"] boolValue];
         NSString *labelText = [entry[@"label"] isKindOfClass:[NSString class]] ? entry[@"label"] : @"";
+        NSArray<NSValue *> *subRects = [entry[@"sub_rects"] isKindOfClass:[NSArray class]] ? entry[@"sub_rects"] : @[];
+        NSRect badgeRect = [entry[@"badge_rect"] rectValue];
+
         NSVisualEffectView *vev = nil;
         if (i < panel.blurViews.count) {
             vev = panel.blurViews[i];
@@ -1063,9 +1219,24 @@ static void id_annotation_apply_blur_views(IDAnnotationPanel *panel, NSArray<NSD
             vev = id_annotation_make_blur_view(r);
             [panel.blurContainerView addSubview:vev];
             [panel.blurViews addObject:vev];
+            [panel.blurMaskKeys addObject:@""];
         }
-        id_annotation_apply_blur_style(vev, panel.privacyMaskStyle, panel.privacyMaskColor);
-        id_annotation_layout_blur_badge(vev, showBadge, labelText);
+        if (panel.blurMaskKeys.count <= i) {
+            [panel.blurMaskKeys addObject:@""];
+        }
+
+        id_annotation_apply_blur_style(vev, panel.privacyMaskStyle, panel.privacyMaskColor, isOccluded);
+        id_annotation_sync_blur_mask(panel, i, vev, r, isOccluded, subRects);
+
+        NSRect localBadgeRect = isOccluded
+            ? NSMakeRect(
+                badgeRect.origin.x - r.origin.x,
+                badgeRect.origin.y - r.origin.y,
+                badgeRect.size.width,
+                badgeRect.size.height
+              )
+            : vev.bounds;
+        id_annotation_layout_blur_badge(vev, showBadge, labelText, localBadgeRect);
         [vev setNeedsDisplay:YES];
     }
     [panel.blurContainerView setNeedsDisplay:YES];
@@ -1080,8 +1251,7 @@ static void id_annotation_refresh_privacy_blur(IDAnnotationPanel *panel) {
     NSArray<NSDictionary *> *rects = id_compute_privacy_blur_rects_for_display(
         panel.displayID,
         panel.privacyWindowIDs,
-        panel.privacyWindowRules,
-        panel.privacyMaskLabel
+        panel.privacyWindowRules
     );
     id_annotation_apply_blur_views(panel, rects);
     if (rects.count > 0) {
@@ -1221,6 +1391,7 @@ static IDAnnotationPanel *id_annotation_create_panel(uint32_t displayID, NSRect 
     panel.releasedWhenClosed = NO;
     panel.displayID = displayID;
     panel.blurViews = [NSMutableArray array];
+    panel.blurMaskKeys = [NSMutableArray array];
     panel.privacyWindowIDs = [NSSet set];
     panel.privacyMaskLabel = @"🔒";
     panel.privacyMaskStyle = @"frosted";

@@ -134,23 +134,11 @@ async function main() {
     assert.ok(!allTabText.includes('安全与策略'), 'must never use 安全与策略');
     assert.ok(!allTabText.includes('定时 / 变化持续截屏'), 'must never use 定时 / 变化持续截屏');
 
-    // Verify bookmarkable /view direct shortcut on overview tab (zero emojis)
+    // Verify duplicate Admin /view shortcut row is removed from overview PortsAndQrCard
+    // while header #tabView continues to serve as the single unified /view shortcut.
     await switchTab(page, 'overview');
-    const screenShortcut = await page.evaluate(() => {
-      const link = document.getElementById('linkAdminScreenDirect');
-      const copyBtn = document.getElementById('btnCopyAdminScreenUrl');
-      const row = document.getElementById('adminScreenShortcutRow');
-      return {
-        hasRow: !!row,
-        href: link ? link.getAttribute('href') : null,
-        linkText: link ? (link.textContent || '').trim() : '',
-        copyText: copyBtn ? (copyBtn.textContent || '').trim() : '',
-      };
-    });
-    assert.equal(screenShortcut.hasRow, true, 'overview tab must render #adminScreenShortcutRow');
-    assert.equal(screenShortcut.href, '/view', '#linkAdminScreenDirect must point to /view');
-    assert.equal(screenShortcut.linkText, '直达副屏', '#linkAdminScreenDirect must render clean label with zero emojis');
-    assert.equal(screenShortcut.copyText, '复制直达', '#btnCopyAdminScreenUrl must render clean label with zero emojis');
+    assert.equal(await page.locator('#linkAdminScreenDirect').count(), 0, 'duplicate #linkAdminScreenDirect must be removed from PortsAndQrCard');
+    assert.equal(await page.locator('#adminScreenShortcutRow').count(), 0, 'duplicate #adminScreenShortcutRow must be removed from PortsAndQrCard');
     assert.equal(await page.locator('#tabView').getAttribute('href'), '/view', 'header #tabView must unify 本机预览 with /view');
     assert.equal((await page.locator('#tabView').innerText()).trim(), '本机预览', 'header #tabView must render clean 本机预览 label');
 
@@ -325,8 +313,10 @@ async function main() {
     await page.waitForTimeout(150);
     assert.equal(await page.locator('#btnPushWindowToViewers').isDisabled(), false, 'removing privacy blur must re-enable #btnPushWindowToViewers');
 
-    // Window Mask custom display label + style chips + color swatches + persistent multi-window mask groups
-    assert.equal(await page.locator('#windowMaskLabelInput').inputValue(), '🔒', 'default #windowMaskLabelInput must be 🔒');
+    // Window Mask appearance (style chips + color swatches) + persistent multi-window mask groups
+    // Manual custom mask label input is removed since masked windows auto-display their own window name.
+    assert.equal(await page.locator('#windowMaskLabelInput').count(), 0, 'manual #windowMaskLabelInput must be removed');
+    assert.equal(await page.locator('#btnSaveWindowMaskLabel').count(), 0, 'manual #btnSaveWindowMaskLabel must be removed');
     assert.equal(
       await page.locator('#windowMaskStyleChips .sku-chip.selected').innerText(),
       '标准磨砂',
@@ -353,18 +343,10 @@ async function main() {
       'clicking 黛青 color swatch must POST { color: "#1B3A4B" } to /api/admin/windows/privacy-blur',
     );
     srv.requests.length = 0;
-    await page.locator('#windowMaskLabelInput').fill('机密');
-    await page.locator('#btnSaveWindowMaskLabel').click();
-    await page.waitForTimeout(150);
-    assert.ok(
-      srv.requests.some((r) => r.path === '/api/admin/windows/privacy-blur' && r.body.label === '机密'),
-      'saving #windowMaskLabelInput must POST label="机密" to /api/admin/windows/privacy-blur'
-    );
-    srv.requests.length = 0;
     await page.locator('#btnNewWindowMaskGroup').click();
     await page.locator('#windowMaskGroupEditor').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#maskGroupLabelInput').count(), 0, 'manual #maskGroupLabelInput must be removed from group editor');
     await page.locator('#maskGroupNameInput').fill('办公隐私');
-    await page.locator('#maskGroupLabelInput').fill('保密');
     await page.locator('#windowMaskGroupEditor input[data-mask-win-id="777"]').check();
     await page.locator('#windowMaskGroupEditor input[data-mask-win-id="778"]').check();
     await page.locator('#btnSaveMaskGroup').click();
@@ -896,6 +878,52 @@ async function main() {
     assert.equal(mobileFsCheck.annotInFsHud, true, '/view fullscreen mode must move #annotBar inside #fsHud');
     assert.equal(mobileFsCheck.moreMenuVisible, true, '/view mobile fullscreen #fsBtnMore must open #fsMoreMenu');
     assert.ok(mobileFsCheck.overflowPx <= 1, `/view mobile fullscreen must have 0 horizontal overflow, got ${mobileFsCheck.overflowPx}px`);
+    // Close #fsMoreMenu and verify fullscreen annotation mode edge-snap auto-hide & mid-canvas touch guard
+    await viewPage.locator('#fsBtnMore').click();
+    await viewPage.waitForFunction(() => {
+      const v = document.getElementById('screenVideo');
+      return !!v && v.readyState >= 1;
+    }, undefined, { timeout: 6000 });
+    srv.pushControlHotkeyToViewers(null);
+    await viewPage.waitForFunction(() => {
+      const btn = document.getElementById('fsBtnAnnotate');
+      return !!btn && !btn.classList.contains('hidden');
+    }, undefined, { timeout: 3000 });
+    await viewPage.evaluate(() => window.wakeFsHud(true));
+    await viewPage.locator('#fsBtnAnnotate').click();
+    await viewPage.waitForFunction(() => document.body.classList.contains('annotate-active'), undefined, { timeout: 3000 });
+    // Collapsing #fsHud in fullscreen annotate mode tucks to edge-snapped #fsHudPull with live brush dot
+    await viewPage.locator('#btnAnnotCollapse').click();
+    await viewPage.waitForFunction(() => {
+      const hud = document.getElementById('fsHud');
+      const pull = document.getElementById('fsHudPull');
+      const dot = document.getElementById('fsPullAnnotDot');
+      return !!hud && hud.classList.contains('idle')
+        && !!pull && getComputedStyle(pull).display !== 'none'
+        && !!dot && getComputedStyle(dot).display !== 'none';
+    }, undefined, { timeout: 3000 });
+    // Mid-canvas touch / pointermove while annotating MUST NOT pop #fsHud back open
+    const midCanvasResult = await viewPage.evaluate(() => {
+      window.wakeFsHud({ clientX: 195, clientY: 420 });
+      window.wakeFsHud({ touches: [{ clientX: 195, clientY: 420 }] });
+      return document.getElementById('fsHud')?.classList.contains('idle') === true;
+    });
+    assert.equal(midCanvasResult, true, 'mid-canvas touch in fullscreen annotate mode must NOT wake collapsed #fsHud');
+    // Tapping #fsHudPull restores #fsHud cleanly; starting a stroke on #annotCanvas tucks it back immediately
+    await viewPage.locator('#fsHudPull').click();
+    await viewPage.waitForFunction(() => !document.getElementById('fsHud')?.classList.contains('idle'), undefined, { timeout: 3000 });
+    const canvasBox = await viewPage.locator('#annotCanvas').boundingBox();
+    assert.ok(canvasBox && canvasBox.width >= 10 && canvasBox.height >= 10, `annotCanvas must be laid out in fullscreen annotate mode, got ${JSON.stringify(canvasBox)}`);
+    await viewPage.mouse.move(canvasBox.x + canvasBox.width / 2, canvasBox.y + canvasBox.height / 2);
+    await viewPage.mouse.down();
+    await viewPage.mouse.move(canvasBox.x + canvasBox.width / 2 + 24, canvasBox.y + canvasBox.height / 2 + 12, { steps: 3 });
+    await viewPage.mouse.up();
+    await viewPage.waitForFunction(() => document.getElementById('fsHud')?.classList.contains('idle') === true, undefined, { timeout: 3000 });
+    // Restore #fsHud via #fsHudPull and exit annotate + fullscreen cleanly
+    await viewPage.locator('#fsHudPull').click();
+    await viewPage.waitForFunction(() => !document.getElementById('fsHud')?.classList.contains('idle'), undefined, { timeout: 3000 });
+    await viewPage.locator('#fsBtnAnnotate').click();
+    await viewPage.waitForFunction(() => !document.body.classList.contains('annotate-active'), undefined, { timeout: 3000 });
     await viewPage.locator('#fsBtnFullscreen').click();
     await viewPage.waitForFunction(() => !document.body.classList.contains('page-fullscreen'), undefined, { timeout: 3000 });
     assert.deepEqual(viewPageErrors, [], `unexpected /view pageerror: ${viewPageErrors.join('; ')}`);

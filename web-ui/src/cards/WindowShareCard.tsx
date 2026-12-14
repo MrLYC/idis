@@ -21,7 +21,6 @@ interface ScreenChoice {
 type PipStatusKind = 'ok' | 'err' | 'warn' | 'info';
 
 const PRIVACY_BLOCK_TOOLTIP = '该窗口已开启窗口遮罩保护，禁止单窗口共享';
-const DEFAULT_WINDOW_MASK_LABEL = '🔒';
 const DEFAULT_WINDOW_MASK_STYLE: WindowMaskStyle = 'frosted';
 const DEFAULT_WINDOW_MASK_COLOR = '#141C2E';
 
@@ -272,38 +271,22 @@ function WindowMaskAppearanceBar({
 function PrivacyBlurSummaryBar({
   blurredCount,
   privacyBlurEnabled,
-  serverMaskLabel,
   maskStyle,
   maskColor,
   busy,
-  onSaveLabel,
   onSelectStyle,
   onSelectColor,
   onToggleGlobal,
 }: {
   blurredCount: number;
   privacyBlurEnabled: boolean;
-  serverMaskLabel: string;
   maskStyle: WindowMaskStyle;
   maskColor: string;
   busy: boolean;
-  onSaveLabel: (label: string) => Promise<boolean>;
   onSelectStyle: (style: WindowMaskStyle) => Promise<void>;
   onSelectColor: (color: string) => Promise<void>;
   onToggleGlobal: () => Promise<void>;
 }) {
-  const [labelDraft, setLabelDraft] = useState<string>(serverMaskLabel);
-  const [labelDirty, setLabelDirty] = useState(false);
-
-  useEffect(() => {
-    if (!labelDirty) setLabelDraft(serverMaskLabel);
-  }, [serverMaskLabel, labelDirty]);
-
-  const handleSaveLabel = async () => {
-    const ok = await onSaveLabel(labelDraft.trim());
-    if (ok) setLabelDirty(false);
-  };
-
   const active = privacyBlurEnabled && blurredCount > 0;
   return (
     <div style={{ marginBottom: '8px' }}>
@@ -335,34 +318,6 @@ function PrivacyBlurSummaryBar({
               {privacyBlurEnabled ? '暂停遮罩' : '开启遮罩'}
             </button>
           )}
-        </div>
-        <div class="row" style={{ gap: '6px', flexWrap: 'nowrap', alignItems: 'center' }}>
-          <span style={{ color: 'var(--muted)', fontSize: '12px', whiteSpace: 'nowrap' }}>遮罩文字：</span>
-          <input
-            id="windowMaskLabelInput"
-            type="text"
-            maxLength={32}
-            value={labelDraft}
-            placeholder="默认 🔒（留空不显示文字）"
-            style={{ width: '160px', padding: '3px 8px', fontSize: '12px' }}
-            onInput={(e) => {
-              setLabelDraft((e.currentTarget as HTMLInputElement).value);
-              setLabelDirty(true);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') void handleSaveLabel();
-            }}
-          />
-          <button
-            type="button"
-            id="btnSaveWindowMaskLabel"
-            class={labelDirty ? 'primary' : undefined}
-            style={{ padding: '3px 9px', fontSize: '12px', whiteSpace: 'nowrap' }}
-            disabled={busy}
-            onClick={() => void handleSaveLabel()}
-          >
-            保存文字
-          </button>
         </div>
       </div>
       <WindowMaskAppearanceBar
@@ -674,18 +629,6 @@ async function postWindowPrivacyBlur(
   };
 }
 
-async function postWindowMaskLabel(label: string): Promise<PrivacyBlurActionResult> {
-  const r = await apiPost<PrivacyBlurResponse>('/api/admin/windows/privacy-blur', { label });
-  if (!r.ok) {
-    return { ok: false, err: r.data?.error || '保存遮罩文字失败' };
-  }
-  return {
-    ok: true,
-    text: label ? `已更新遮罩文字为「${label}」` : '已清空遮罩文字（不显示文字）',
-    windows: Array.isArray(r.data?.windows) ? r.data.windows : undefined,
-  };
-}
-
 async function postWindowMaskStyle(style: WindowMaskStyle): Promise<PrivacyBlurActionResult> {
   const r = await apiPost<PrivacyBlurResponse>('/api/admin/windows/privacy-blur', { style });
   if (!r.ok) {
@@ -783,7 +726,6 @@ function dedupeMaskTargets(targets: WindowMaskTarget[]): WindowMaskTarget[] {
 interface MaskGroupEditorState {
   editingId: string | null;
   name: string;
-  label: string;
   appOnly: boolean;
   selectedWinIds: number[];
   preservedTargets: WindowMaskTarget[];
@@ -794,7 +736,7 @@ function buildInitialEditorState(
   windows: ShareableWindowInfo[],
 ): MaskGroupEditorState {
   if (!group) {
-    return { editingId: null, name: '', label: '', appOnly: false, selectedWinIds: [], preservedTargets: [] };
+    return { editingId: null, name: '', appOnly: false, selectedWinIds: [], preservedTargets: [] };
   }
   const allAppOnly = group.targets.length > 0 && group.targets.every((t) => !t.title);
   const selectedWinIds: number[] = [];
@@ -814,7 +756,6 @@ function buildInitialEditorState(
   return {
     editingId: group.id,
     name: group.name,
-    label: group.label || '',
     appOnly: allAppOnly,
     selectedWinIds,
     preservedTargets,
@@ -867,15 +808,6 @@ function WindowMaskGroupEditor({
           style={{ width: '170px', padding: '4px 8px', fontSize: '12px' }}
           value={editor.name}
           onInput={(e) => onChange({ name: (e.currentTarget as HTMLInputElement).value })}
-        />
-        <input
-          id="maskGroupLabelInput"
-          type="text"
-          maxLength={32}
-          placeholder="留空沿用全局文字"
-          style={{ width: '150px', padding: '4px 8px', fontSize: '12px' }}
-          value={editor.label}
-          onInput={(e) => onChange({ label: (e.currentTarget as HTMLInputElement).value })}
         />
         <label class="row" style={{ gap: '4px', fontSize: '12px', cursor: 'pointer' }}>
           <input
@@ -988,7 +920,6 @@ function WindowMaskGroupRow({
           {group.targets.length} 个窗口/应用
           {previewTargets ? `（${previewTargets}${moreSuffix}）` : ''}
         </span>
-        {group.label && <span class="badge info">文字：{group.label}</span>}
       </div>
       <div class="row-actions">
         <button
@@ -1057,13 +988,12 @@ function WindowMaskGroupsSection({
       onWarn('请至少勾选一个要遮罩的窗口');
       return;
     }
-    const labelVal = editor.label.trim();
     const existing = editor.editingId ? groups.find((g) => g.id === editor.editingId) : null;
     const nextGroup: WindowMaskGroup = {
       id: existing ? existing.id : `grp-${Date.now().toString(36)}`,
       name,
       enabled: existing ? existing.enabled : true,
-      label: labelVal || null,
+      label: null,
       targets,
     };
     const nextGroups = existing
@@ -1227,7 +1157,6 @@ function usePrivacyBlurActions({
       if (!selWin) return;
       await runAction(() => postWindowPrivacyBlur(selWin, !isSelBlurred));
     },
-    saveWindowMaskLabel: (label: string) => runAction(() => postWindowMaskLabel(label)),
     setWindowMaskStyle: async (style: WindowMaskStyle) => {
       await runAction(() => postWindowMaskStyle(style));
     },
@@ -1253,7 +1182,6 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
   const [includePreview, setIncludePreview] = useState(true);
   const [activateTargetScreen, setActivateTargetScreen] = useState('current');
   const [msg, setMsg] = useState<{ text: string; kind: '' | 'ok' | 'err' | 'warn' }>({ text: '', kind: '' });
-  const serverMaskLabel = state.settings.window_mask_label ?? DEFAULT_WINDOW_MASK_LABEL;
   const serverMaskStyle = resolveMaskStyle(state.settings.window_mask_style);
   const serverMaskColor = normalizeMaskHex(state.settings.window_mask_color);
 
@@ -1285,7 +1213,6 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
     blurBusy,
     toggleGlobalPrivacyBlur,
     toggleSelectedWindowPrivacyBlur,
-    saveWindowMaskLabel,
     setWindowMaskStyle,
     setWindowMaskColor,
     saveWindowMaskGroups,
@@ -1429,11 +1356,9 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
       <PrivacyBlurSummaryBar
         blurredCount={blurredIds.size}
         privacyBlurEnabled={privacyBlurEnabled}
-        serverMaskLabel={serverMaskLabel}
         maskStyle={serverMaskStyle}
         maskColor={serverMaskColor}
         busy={blurBusy}
-        onSaveLabel={saveWindowMaskLabel}
         onSelectStyle={setWindowMaskStyle}
         onSelectColor={setWindowMaskColor}
         onToggleGlobal={async () => {

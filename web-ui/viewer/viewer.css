@@ -715,8 +715,8 @@ body.page-fullscreen .fs-hud.idle, body.popup-mode .fs-hud.idle { opacity: 0; po
   position: absolute;
   right: 3px;
   bottom: 3px;
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
   background: var(--annot-color, #5286B8);
   border: 1.5px solid rgba(18, 22, 30, 0.95);
@@ -724,7 +724,7 @@ body.page-fullscreen .fs-hud.idle, body.popup-mode .fs-hud.idle { opacity: 0; po
 }
 body.annotate-active .fs-hud-pull {
   border-color: var(--annot-color, var(--accent));
-  box-shadow: 0 0 0 2px rgba(47, 129, 247, 0.28), 0 4px 16px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--annot-color, var(--accent)) 35%, transparent), 0 4px 16px rgba(0, 0, 0, 0.45);
 }
 body.annotate-active .fs-pull-annot-dot {
   display: block;

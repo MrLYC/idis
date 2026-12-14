@@ -609,11 +609,20 @@ function finishLocalAnnotStroke() {
   scheduleAnnotRender();
 }
 
+function collapseFsHudForAnnotStroke() {
+  if (!isFloatingHudMode()) return;
+  const hud = document.getElementById('fsHud');
+  if (hud && !hud.classList.contains('idle') && typeof collapseFsHud === 'function') {
+    collapseFsHud();
+  }
+}
+
 function startLocalAnnotStroke(
   canvas: HTMLCanvasElement,
   down: { pointerId: number; normPt: [number, number] },
   firstMovePt: [number, number],
 ) {
+  collapseFsHudForAnnotStroke();
   annotDrawing = true;
   annotActivePointerId = down.pointerId;
   annotStrokeStartedAt = Date.now();
@@ -714,6 +723,7 @@ function onAnnotCanvasPointerDown(canvas: HTMLCanvasElement, e: PointerEvent) {
     normPt: pt,
     downAt: Date.now(),
   };
+  collapseFsHudForAnnotStroke();
 }
 
 function maybePromotePendingAnnotStroke(canvas: HTMLCanvasElement, e: PointerEvent): boolean {

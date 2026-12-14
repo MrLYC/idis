@@ -1317,6 +1317,18 @@ console.log('PASS [1/6]: Static DOM ID, Preact single-file integrity & zero-CDN 
   assert.equal(envQ.elements.get('fsBtnFullscreen').textContent, '退出全屏 (Esc)', 'fsBtnFullscreen must restore (Esc) hint when control is exited');
   assert.equal(envQ.elements.get('viewerZoomGroup').classList.contains('hidden'), false, 'viewerZoomGroup must reappear when control is exited');
   assert.equal(envQ.elements.get('btnToggleFit').classList.contains('hidden'), false, 'btnToggleFit must reappear when control is exited');
+  // Fullscreen annotation mode: mid-screen pointer/touch events must NOT wake collapsed #fsHud,
+  // while explicit #fsHudPull / wakeFsHud(true) wakes it cleanly.
+  envQ.ctx.document.body.classList.add('annotate-active');
+  envQ.ctx.collapseFsHud();
+  assert.equal(fsHudEl.classList.contains('idle'), true, 'collapseFsHud must collapse #fsHud to idle during fullscreen annotate-active mode');
+  envQ.ctx.wakeFsHud({ clientX: 600, clientY: 220 });
+  assert.equal(fsHudEl.classList.contains('idle'), true, 'mid-screen pointer event in fullscreen annotate-active mode must NOT wake collapsed #fsHud');
+  envQ.ctx.wakeFsHud({ touches: [{ clientX: 600, clientY: 220 }] });
+  assert.equal(fsHudEl.classList.contains('idle'), true, 'mid-screen touch event in fullscreen annotate-active mode must NOT wake collapsed #fsHud');
+  envQ.ctx.wakeFsHud(true);
+  assert.equal(fsHudEl.classList.contains('idle'), false, 'explicit #fsHudPull / wakeFsHud(true) must wake #fsHud cleanly in fullscreen annotate-active mode');
+  envQ.ctx.document.body.classList.remove('annotate-active');
   for (const fn of tsListeners) {
     fn({ target: stageEl, touches: [{ clientX: 100, clientY: 200 }, { clientX: 200, clientY: 200 }], preventDefault: () => {} });
   }

@@ -463,43 +463,6 @@ function WebViewerCardHeader({
   );
 }
 
-function AdminScreenShortcutRow({ onCopyScreenUrl }: { onCopyScreenUrl: (url: string) => void }) {
-  const screenUrl = `${typeof window !== 'undefined' ? window.location.origin : ''}/view`;
-  return (
-    <div class="conn-subbox" id="adminScreenShortcutRow">
-      <div class="row" style={{ justifyContent: 'space-between', gap: '6px' }}>
-        <span style={{ fontSize: '12px', color: 'var(--muted)' }}>
-          管理员直达（/view 可加入书签，支持 ?id=屏幕ID，自动按当前地址开启端口并设为主控设备）
-        </span>
-      </div>
-      <div class="conn-ep">
-        <code title="已登录管理员通过 /view 直达网页副屏并设为主控设备，支持追加 ?id=屏幕ID 指定屏幕">
-          {screenUrl}
-        </code>
-        <a
-          id="linkAdminScreenDirect"
-          class="btn btn-link"
-          href="/view"
-          target="_blank"
-          rel="noopener"
-          style={{ padding: '4px 9px', fontSize: '12px' }}
-        >
-          直达副屏
-        </a>
-        <button
-          type="button"
-          id="btnCopyAdminScreenUrl"
-          class="primary"
-          style={{ padding: '4px 9px', fontSize: '12px' }}
-          onClick={() => onCopyScreenUrl(screenUrl)}
-        >
-          复制直达
-        </button>
-      </div>
-    </div>
-  );
-}
-
 function WebViewerCard({ state, onRefresh }: PortsAndQrCardProps) {
   const showToast = useToast();
   const c = state.connection || {};
@@ -608,10 +571,6 @@ function WebViewerCard({ state, onRefresh }: PortsAndQrCardProps) {
           activeWebUrl={activeWebUrl}
           onSelectWebIdx={setSelectedWebIdx}
           onCopyUrl={(url) => copyText(url, () => showToast('已复制网页观看链接', 'ok'))}
-        />
-
-        <AdminScreenShortcutRow
-          onCopyScreenUrl={(url) => copyText(url, () => showToast('已复制管理员直达链接', 'ok'))}
         />
 
         <WebViewerTokenBox

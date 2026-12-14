@@ -241,7 +241,8 @@ function isFsHudDragPointerMatch(e) {
 }
 
 function bindFsHudHoverAndHandleEvents(hud, handle) {
-  hud.addEventListener('pointerenter', () => {
+  hud.addEventListener('pointerenter', (e) => {
+    if (e && e.pointerType && e.pointerType !== 'mouse') return;
     fsHudHovered = true;
     if (fsHudTimer) {
       clearTimeout(fsHudTimer);
@@ -646,6 +647,7 @@ function collapseFsHud() {
   closeFsMoreMenu();
   const hud = document.getElementById('fsHud');
   if (!hud || !isFloatingHudMode()) return;
+  fsHudHovered = false;
   if (fsHudTimer) {
     clearTimeout(fsHudTimer);
     fsHudTimer = null;
@@ -673,19 +675,18 @@ function wakeFsHud(evOrForce) {
   // Never expand #fsHud while the user is grabbing/dragging the collapsed #fsHudPull icon
   // (moving the pointer across #viewerStage would otherwise hide #fsHudPull mid-drag).
   if (isWakeFsHudBlockedByPull(evOrForce)) return;
-  // While remote control is active, normal pointer/touch events on the remote desktop must NOT
-  // pop up the floating HUD over the screen area (only docked left/right edge hover <= 20px or
-  // explicit pull-tab / force wakes it), eliminating accidental clicks on fullscreen/screen controls.
-  if (evOrForce !== true && isRemoteControlActive() && !isWakeFsHudEdgeAllowedInControl(evOrForce)) {
+  const annotating = document.body.classList.contains('annotate-active');
+  // While remote control or annotation mode is active, normal pointer/touch events on the canvas
+  // must NOT pop up the floating HUD over the screen area (only docked left/right edge hover <= 20px
+  // or explicit pull-tab / force wakes it), eliminating accidental toolbar obstruction.
+  if (evOrForce !== true && (isRemoteControlActive() || annotating) && !isWakeFsHudEdgeAllowedInControl(evOrForce)) {
     return;
   }
   hud.classList.remove('idle');
   if (fsHudTimer) clearTimeout(fsHudTimer);
-  const annotating = document.body.classList.contains('annotate-active');
-  if (fsHudHovered || fsHudDragState || fsMoreMenuOpen || annotating) return;
+  if (fsHudHovered || fsHudDragState || fsMoreMenuOpen) return;
   fsHudTimer = setTimeout(() => {
-    const stillAnnotating = document.body.classList.contains('annotate-active');
-    if (isFloatingHudMode() && !fsHudHovered && !fsHudDragState && !fsMoreMenuOpen && !stillAnnotating) {
+    if (isFloatingHudMode() && !fsHudHovered && !fsHudDragState && !fsMoreMenuOpen) {
       closeFsMoreMenu();
       hud.classList.add('idle');
       syncFsHudCustomPosition();

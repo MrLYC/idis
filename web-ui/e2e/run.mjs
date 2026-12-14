@@ -661,6 +661,15 @@ async function main() {
       for (const img of qrImgs) {
         assert.ok(img.complete && img.nw > 0 && img.nh > 0, `QR image broken: ${JSON.stringify(img)}`);
       }
+      const viewerCardText = await page.locator('#viewerConnCard').innerText();
+      assert.ok(!viewerCardText.includes('端口 :'), `Web viewer card must not show port badge, got: ${viewerCardText}`);
+      if (await page.locator('#viewerLinksBox select').count() > 0) {
+        assert.equal(
+          await page.locator('#viewerLinksBox code').count(),
+          0,
+          'when network selector dropdown is shown, #viewerLinksBox must not repeat the URL in <code>'
+        );
+      }
 
       // 7b. Permission banner buttons must POST { kind } and succeed with 200 OK
       srv.requests.length = 0;

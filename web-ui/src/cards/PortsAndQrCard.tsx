@@ -230,27 +230,23 @@ function WebViewerLinksBox({
   return (
     <div id="viewerLinksBox">
       {showPublicWebQr && activeWebUrl ? (
-        <>
-          {webBaseUrls.length > 1 && (
-            <div class="row" style={{ marginBottom: '6px' }}>
-              <span style={{ color: 'var(--muted)', fontSize: '12px' }}>选择网络：</span>
-              <select
-                value={String(selectedWebIdx)}
-                style={{ fontSize: '12px', padding: '4px 8px', maxWidth: '100%' }}
-                onChange={(e) => onSelectWebIdx(Number((e.currentTarget as HTMLSelectElement).value))}
-              >
-                {webBaseUrls.map((u, idx) => (
-                  <option key={u} value={String(idx)}>{u}</option>
-                ))}
-              </select>
-            </div>
-          )}
+        webBaseUrls.length > 1 ? (
           <div class="conn-ep">
-            <code>{activeWebUrl}</code>
+            <span style={{ color: 'var(--muted)', fontSize: '12px', whiteSpace: 'nowrap' }}>选择网络：</span>
+            <select
+              aria-label="选择网络"
+              value={String(selectedWebIdx)}
+              style={{ flex: 1, minWidth: '160px', maxWidth: '100%', fontSize: '12px', padding: '4px 8px' }}
+              onChange={(e) => onSelectWebIdx(Number((e.currentTarget as HTMLSelectElement).value))}
+            >
+              {webBaseUrls.map((u, idx) => (
+                <option key={u} value={String(idx)}>{u}</option>
+              ))}
+            </select>
             <button
               type="button"
               class="ok"
-              style={{ padding: '4px 9px', fontSize: '12px' }}
+              style={{ padding: '4px 9px', fontSize: '12px', whiteSpace: 'nowrap' }}
               onClick={() => onCopyUrl(activeWebUrl)}
             >
               复制链接
@@ -260,12 +256,33 @@ function WebViewerLinksBox({
               href={activeWebUrl}
               target="_blank"
               rel="noopener noreferrer"
-              style={{ padding: '4px 9px', fontSize: '12px' }}
+              style={{ padding: '4px 9px', fontSize: '12px', whiteSpace: 'nowrap' }}
             >
               打开 ↗
             </a>
           </div>
-        </>
+        ) : (
+          <div class="conn-ep">
+            <code>{activeWebUrl}</code>
+            <button
+              type="button"
+              class="ok"
+              style={{ padding: '4px 9px', fontSize: '12px', whiteSpace: 'nowrap' }}
+              onClick={() => onCopyUrl(activeWebUrl)}
+            >
+              复制链接
+            </button>
+            <a
+              class="btn-link"
+              href={activeWebUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              style={{ padding: '4px 9px', fontSize: '12px', whiteSpace: 'nowrap' }}
+            >
+              打开 ↗
+            </a>
+          </div>
+        )
       ) : (
         <div style={{ color: 'var(--muted)', fontSize: '12px' }}>
           {lpWebPaused
@@ -395,7 +412,6 @@ function WebViewerQrSlot({
 function WebViewerCardHeader({
   webStatusBadge,
   showPublicWebQr,
-  webPortNum,
   webIdleRem,
   lpWebPaused,
   hasPublicWebToken,
@@ -405,7 +421,6 @@ function WebViewerCardHeader({
 }: {
   webStatusBadge: { cls: string; text: string };
   showPublicWebQr: boolean;
-  webPortNum?: number | null;
   webIdleRem: number;
   lpWebPaused: boolean;
   hasPublicWebToken: boolean;
@@ -418,9 +433,6 @@ function WebViewerCardHeader({
       <div class="row" style={{ gap: '6px' }}>
         <span class="conn-title">网页副屏</span>
         <span id="viewTokenBadge" class={webStatusBadge.cls}>{webStatusBadge.text}</span>
-        {showPublicWebQr && webPortNum && (
-          <span class="badge info" title="与管理后台隔离的独立观看端口">端口 :{webPortNum}</span>
-        )}
         {showPublicWebQr && webIdleRem > 0 && (
           <span class="badge info" title="当前无观看连接，超时将自动暂停">
             空闲 {fmtIdleCountdown(webIdleRem)} 后暂停
@@ -536,7 +548,6 @@ function WebViewerCard({ state, onRefresh }: PortsAndQrCardProps) {
   const activeWebUrl = webBaseUrls[Math.min(selectedWebIdx, Math.max(0, webBaseUrls.length - 1))] || '';
   const matchedWebSvg = matchWebQrSvg(activeWebUrl, includeTokenInQr, c);
   const webIdleRem = Number(c.web_viewer_idle_remaining_secs || 0);
-  const webPortNum = c.web_viewer_port || c.viewer_port;
   const webStatusBadge = getWebStatusBadge(showPublicWebQr, lpWebPaused, hasPublicWebToken);
 
   const onQuickWebAction = () => {
@@ -553,7 +564,6 @@ function WebViewerCard({ state, onRefresh }: PortsAndQrCardProps) {
         <WebViewerCardHeader
           webStatusBadge={webStatusBadge}
           showPublicWebQr={showPublicWebQr}
-          webPortNum={webPortNum}
           webIdleRem={webIdleRem}
           lpWebPaused={lpWebPaused}
           hasPublicWebToken={hasPublicWebToken}

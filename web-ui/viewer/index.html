@@ -94,7 +94,7 @@
         <canvas class="annot-canvas" id="annotCanvas"></canvas>
         <div class="annot-bar hidden" id="annotBar" onclick="event.stopPropagation()" ondblclick="event.stopPropagation()" onpointerdown="event.stopPropagation()" onpointermove="event.stopPropagation()" onpointerup="event.stopPropagation()" onmousedown="event.stopPropagation()" ontouchstart="event.stopPropagation()" ontouchmove="event.stopPropagation()" ontouchend="event.stopPropagation()">
           <span class="annot-swatches" id="annotSwatches"></span>
-          <button type="button" id="btnAnnotLaser" aria-pressed="false" onclick="toggleAnnotateLaser()" title="切换普通画笔 / 激光笔（松手自动淡出）">✏ 画笔</button>
+          <button type="button" id="btnAnnotLaser" aria-pressed="false" onclick="toggleAnnotateLaser()" title="切换普通画笔 / 激光笔（松手自动淡出）">画笔</button>
           <button type="button" id="btnAnnotUndo" onclick="undoMyAnnotation()" title="撤销我的上一笔（双击画布也可快速撤销）">↩ 撤销</button>
           <button type="button" id="btnAnnotClearMine" onclick="clearAnnotations('self')" title="清空我的涂鸦（桌面端右键画布也可快速清空）">清自己</button>
           <button type="button" class="hidden" id="btnAnnotClearAll" onclick="clearAnnotations('all')" title="清空当前屏幕全部涂鸦">清空全部</button>
@@ -125,7 +125,7 @@
             <button id="fsBtnZoomReset" aria-label="重置缩放" onclick="resetViewZoom()">100%</button>
             <button aria-label="放大" onclick="stepViewZoom(0.25)">+</button>
           </span>
-          <button type="button" class="fs-icon-btn" id="fsBtnAnnotate" aria-label="屏幕涂鸦标记" aria-pressed="false" onclick="toggleAnnotateMode()" title="在当前屏幕上涂鸦标记（多观众自动分配专属颜色）"><span class="annot-dot" id="fsAnnotMyColorDot"></span>✏</button>
+          <button type="button" class="fs-icon-btn" id="fsBtnAnnotate" aria-label="屏幕涂鸦标记" aria-pressed="false" onclick="toggleAnnotateMode()" title="在当前屏幕上涂鸦标记（多观众自动分配专属颜色）"><span class="annot-dot" id="fsAnnotMyColorDot"></span></button>
           <button type="button" class="fs-icon-btn" id="fsBtnToggleFit" aria-label="适应画面" aria-pressed="false" onclick="toggleFit()" title="当前 100% 适应画面，点击放大至铺满画面（可拖动查看）">⤢</button>
           <button type="button" class="fs-icon-btn" id="fsBtnVideoPip" aria-label="视频画中画" aria-pressed="false" onclick="toggleVideoPip()" title="弹出无边框置顶画中画小窗">⧉</button>
           <button type="button" class="fs-icon-btn" id="fsBtnReconnect" aria-label="重连画面" onclick="reconnectStream()" title="重连画面">↻</button>

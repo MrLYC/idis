@@ -112,10 +112,13 @@ export function createInitialMockState() {
       annotation_require_approval: false,
       web_control_toggle_hotkey: 'ctrl+esc',
       exit_annotation_hotkey: 'esc',
+      hotkey_record_cancel_key: 'esc',
       low_power: false,
       host_hud: { show_osd: true, show_share_badge: true, show_click_ripples: true },
       privacy_blur_enabled: true,
       privacy_blurred_windows: [],
+      window_mask_label: '🔒',
+      window_mask_groups: [],
       ipad_screen_mode: 'extend',
       ipad_mirror_screen: 'main',
       max_extended_screens: 2,
@@ -591,6 +594,40 @@ export async function startMockAdminServer() {
         'idis_main_runloop_tick_ms_bucket{le="+Inf"} 100',
         'idis_main_runloop_tick_ms_sum 120.000',
         'idis_main_runloop_tick_ms_count 100',
+        '# HELP idis_annotations_active_strokes Currently active screen annotation strokes across all displays.',
+        '# TYPE idis_annotations_active_strokes gauge',
+        'idis_annotations_active_strokes 2',
+        '# HELP idis_annotations_strokes_total Process-lifetime screen annotation strokes created.',
+        '# TYPE idis_annotations_strokes_total counter',
+        'idis_annotations_strokes_total 15',
+        '# HELP idis_annotations_rejected_total Process-lifetime screen annotation attempts rejected.',
+        '# TYPE idis_annotations_rejected_total counter',
+        'idis_annotations_rejected_total 0',
+        '# HELP idis_window_mask_enabled Whether window masking is globally enabled.',
+        '# TYPE idis_window_mask_enabled gauge',
+        `idis_window_mask_enabled ${state.settings.privacy_blur_enabled ? 1 : 0}`,
+        '# HELP idis_window_mask_groups_active Number of enabled window mask rule groups.',
+        '# TYPE idis_window_mask_groups_active gauge',
+        `idis_window_mask_groups_active ${(state.settings.window_mask_groups || []).filter((g) => g.enabled).length}`,
+        '# HELP idis_window_mask_targets Total target rules across enabled window mask groups.',
+        '# TYPE idis_window_mask_targets gauge',
+        `idis_window_mask_targets ${(state.settings.window_mask_groups || []).filter((g) => g.enabled).reduce((n, g) => n + (g.targets?.length || 0), 0)}`,
+        '# HELP idis_window_mask_blocked_shares_total Process-lifetime single-window shares blocked by window mask rules.',
+        '# TYPE idis_window_mask_blocked_shares_total counter',
+        'idis_window_mask_blocked_shares_total 1',
+        '# HELP idis_global_hotkeys_registered Number of currently registered host global hotkeys.',
+        '# TYPE idis_global_hotkeys_registered gauge',
+        'idis_global_hotkeys_registered 3',
+        '# HELP idis_global_hotkeys_failed Number of host global hotkeys that failed to register.',
+        '# TYPE idis_global_hotkeys_failed gauge',
+        'idis_global_hotkeys_failed 0',
+        '# HELP idis_global_hotkeys_triggered_total Process-lifetime host global hotkey activations.',
+        '# TYPE idis_global_hotkeys_triggered_total counter',
+        'idis_global_hotkeys_triggered_total 5',
+        '# HELP idis_edge_gestures_triggered_total Process-lifetime iPad edge gestures triggered by trajectory kind.',
+        '# TYPE idis_edge_gestures_triggered_total counter',
+        'idis_edge_gestures_triggered_total{kind="straight"} 7',
+        'idis_edge_gestures_triggered_total{kind="bent"} 3',
         '',
       ].join('\n');
       res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8' });
@@ -1085,18 +1122,36 @@ export async function startMockAdminServer() {
       const set = new Set(state.settings.privacy_blurred_windows || []);
       if (body.clear_all) set.clear();
       if (typeof body.enabled === 'boolean') state.settings.privacy_blur_enabled = body.enabled;
+      if (typeof body.label === 'string') state.settings.window_mask_label = body.label;
+      if (Array.isArray(body.groups)) state.settings.window_mask_groups = body.groups;
+      if (typeof body.toggle_group_id === 'string') {
+        const grp = (state.settings.window_mask_groups || []).find((g) => g.id === body.toggle_group_id);
+        if (grp) {
+          grp.enabled = typeof body.group_enabled === 'boolean' ? body.group_enabled : !grp.enabled;
+        }
+      }
       if (typeof body.window_id === 'number') {
         if (body.blurred === false) set.delete(body.window_id);
         else set.add(body.window_id);
       }
       state.settings.privacy_blurred_windows = Array.from(set).sort((a, b) => a - b);
+      const activeGroups = (state.settings.window_mask_groups || []).filter((g) => g.enabled);
+      const matchesGroup = (w) => activeGroups.some((g) => (g.targets || []).some((t) => {
+        const sameApp = String(t.app || '').trim().toLowerCase() === String(w.app || '').trim().toLowerCase();
+        if (!sameApp) return false;
+        const tgtTitle = String(t.title || '').trim().toLowerCase();
+        return !tgtTitle || tgtTitle === String(w.title || '').trim().toLowerCase();
+      }));
       state.windows.forEach((w) => {
-        w.privacy_blurred = set.has(w.id);
+        w.privacy_blurred = set.has(w.id) || matchesGroup(w);
       });
       return sendJson(res, 200, {
         ok: true,
         privacy_blur_enabled: state.settings.privacy_blur_enabled,
         privacy_blurred_windows: state.settings.privacy_blurred_windows,
+        window_mask_label: state.settings.window_mask_label,
+        window_mask_groups: state.settings.window_mask_groups,
+        windows: state.windows,
         evicted_viewers: 0,
       });
     }

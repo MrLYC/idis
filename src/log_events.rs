@@ -135,6 +135,8 @@ pub enum LogCode {
 
     // 21xx — Window Share & Routing
     CustomWebCaptureResumeFailed = 2101,
+    WindowMaskBlockedShare = 2104,
+    WindowMaskOverlayUnavailable = 2105,
     MacScWindowMissing = 2111,
     MacScWindowGoneInStream = 2112,
     MacScWindowResizeUpdErr = 2113,
@@ -189,6 +191,7 @@ pub enum LogCode {
     // 34xx — Remote Input & Gestures
     RemoteInputDroppedNoPermission = 3401,
     RemoteInputDecodeFailed = 3402,
+    GlobalHotkeyRegisterFailed = 3405,
     MacInjectMouseZeroBounds = 3411,
 
     // 40xx — High-PII Audit Events (non-fault)
@@ -507,6 +510,32 @@ pub const CATALOG: &[LogCodeMeta] = &[
             Severity::Warn,
             "解锁或切换后恢复自定义网页屏幕采集失败",
             "在「在线连接」中重新为观众选择目标屏幕或窗口。",
+            "src/session/web_screen/mod.rs"
+        ),
+    },
+    LogCodeMeta {
+        code: LogCode::WindowMaskBlockedShare,
+        id: "IDIS-2104",
+        rust_variant: Some("WindowMaskBlockedShare"),
+        macos_trace_key: None,
+        diagnostic: diag!(
+            "window_share",
+            Severity::Warn,
+            "窗口遮罩策略已拦截敏感窗口共享",
+            "目标窗口命中「窗口遮罩」规则；如需单独共享请调整或停用对应遮罩规则组。",
+            "src/session/web_screen/mod.rs"
+        ),
+    },
+    LogCodeMeta {
+        code: LogCode::WindowMaskOverlayUnavailable,
+        id: "IDIS-2105",
+        rust_variant: Some("WindowMaskOverlayUnavailable"),
+        macos_trace_key: None,
+        diagnostic: diag!(
+            "window_share",
+            Severity::Warn,
+            "当前平台或环境不支持原生窗口遮罩层",
+            "仅 macOS 支持实时原生窗口遮罩；请确认系统权限完整，或改用单窗口共享以保护敏感内容。",
             "src/session/web_screen/mod.rs"
         ),
     },
@@ -1039,6 +1068,19 @@ pub const CATALOG: &[LogCodeMeta] = &[
         ),
     },
     LogCodeMeta {
+        code: LogCode::GlobalHotkeyRegisterFailed,
+        id: "IDIS-3405",
+        rust_variant: Some("GlobalHotkeyRegisterFailed"),
+        macos_trace_key: None,
+        diagnostic: diag!(
+            "input_gestures",
+            Severity::Warn,
+            "全局快捷键注册失败（可能与系统或其他应用快捷键冲突）",
+            "请在「操控手势 → 快捷键管理」中为冲突的快捷键更换按键组合。",
+            "src/session/web_screen/mod.rs"
+        ),
+    },
+    LogCodeMeta {
         code: LogCode::MacInjectMouseZeroBounds,
         id: "IDIS-3411",
         rust_variant: None,
@@ -1180,6 +1222,13 @@ pub enum LogEvent<'a> {
         target_id: Scrubbed<&'a str>,
         err: Scrubbed<&'a dyn fmt::Display>,
     },
+    WindowMaskBlockedShare {
+        target: Public<String>,
+        reason: Public<String>,
+    },
+    WindowMaskOverlayUnavailable {
+        reason: Public<String>,
+    },
 
     // 22xx
     WindowOffscreenOrMinimized {
@@ -1307,6 +1356,11 @@ pub enum LogEvent<'a> {
         head_hex: Public<&'a str>,
         err: Scrubbed<&'a dyn fmt::Display>,
     },
+    GlobalHotkeyRegisterFailed {
+        keys: Public<String>,
+        action: Public<String>,
+        reason: Scrubbed<String>,
+    },
 
     // 40xx — High-PII Audit
     HandshakeReceived {
@@ -1360,6 +1414,8 @@ impl LogEvent<'_> {
         Some(match self {
             Self::LiveVideoReconfigureFailed { .. } => LogCode::LiveVideoReconfigureFailed,
             Self::CustomWebCaptureResumeFailed { .. } => LogCode::CustomWebCaptureResumeFailed,
+            Self::WindowMaskBlockedShare { .. } => LogCode::WindowMaskBlockedShare,
+            Self::WindowMaskOverlayUnavailable { .. } => LogCode::WindowMaskOverlayUnavailable,
             Self::WindowOffscreenOrMinimized { .. } => LogCode::WindowOffscreenOrMinimized,
             Self::DisplayCaptureStartFailed { .. } => LogCode::DisplayCaptureStartFailed,
             Self::CaptureFrameChannelClosed { .. } => LogCode::CaptureFrameChannelClosed,
@@ -1409,6 +1465,7 @@ impl LogEvent<'_> {
             Self::P2pSignalingSaturated { .. } => LogCode::P2pSignalingSaturated,
             Self::RemoteInputDroppedNoPermission { .. } => LogCode::RemoteInputDroppedNoPermission,
             Self::RemoteInputDecodeFailed { .. } => LogCode::RemoteInputDecodeFailed,
+            Self::GlobalHotkeyRegisterFailed { .. } => LogCode::GlobalHotkeyRegisterFailed,
             Self::HandshakeReceived { .. } => LogCode::HandshakeReceived,
             _ => return None,
         })
@@ -1545,6 +1602,15 @@ impl LogEvent<'_> {
                 "Failed to resume custom Web capture for '{}' after unlock: {}",
                 target_id.render_arg(mode),
                 err.render_arg(mode)
+            ),
+            Self::WindowMaskBlockedShare { target, reason } => format!(
+                "[window-mask] Blocked window share for target={}: {}",
+                target.render_arg(mode),
+                reason.render_arg(mode)
+            ),
+            Self::WindowMaskOverlayUnavailable { reason } => format!(
+                "[window-mask] Native window mask overlay unavailable: {}",
+                reason.render_arg(mode)
             ),
             Self::WindowOffscreenOrMinimized { target } => format!(
                 "[web-screen:{}] Target window is off-screen or minimized (on_screen=false) — macOS ScreenCaptureKit cannot deliver frames until restored",
@@ -1741,6 +1807,16 @@ impl LogEvent<'_> {
                 len.render_arg(mode),
                 head_hex.render_arg(mode),
                 err.render_arg(mode)
+            ),
+            Self::GlobalHotkeyRegisterFailed {
+                keys,
+                action,
+                reason,
+            } => format!(
+                "[hotkey] Failed to register global hotkey '{}' ({}): {}",
+                keys.render_arg(mode),
+                action.render_arg(mode),
+                reason.render_arg(mode)
             ),
             Self::HandshakeReceived {
                 session,
@@ -2036,5 +2112,38 @@ mod tests {
         .render(RenderMode::Local);
         assert!(rl_local.contains("198.51.100.42:50001"));
         assert!(rl_local.contains("192.0.2.10"));
+
+        // New v0.8.2 events: GlobalHotkeyRegisterFailed (IDIS-3405), WindowMaskBlockedShare (IDIS-2104),
+        // WindowMaskOverlayUnavailable (IDIS-2105)
+        let hk_ev = LogEvent::GlobalHotkeyRegisterFailed {
+            keys: Public("ctrl+alt+a".to_string()),
+            action: Public("toggle_host_draw".to_string()),
+            reason: Scrubbed("conflict with /Users/alice/app on 192.168.1.50".to_string()),
+        };
+        assert_eq!(hk_ev.code(), LogCode::GlobalHotkeyRegisterFailed);
+        assert_eq!(hk_ev.level(), LogLevel::Warn);
+        let hk_sanitized = hk_ev.render(RenderMode::Sanitized);
+        assert!(hk_sanitized.starts_with("[IDIS-3405] "));
+        assert!(hk_sanitized.contains("ctrl+alt+a"));
+        assert!(hk_sanitized.contains("toggle_host_draw"));
+        assert!(!hk_sanitized.contains("alice"));
+        assert!(!hk_sanitized.contains("192.168.1.50"));
+
+        let mask_blocked = LogEvent::WindowMaskBlockedShare {
+            target: Public("window:42".to_string()),
+            reason: Public("matched mask group".to_string()),
+        };
+        assert_eq!(mask_blocked.code(), LogCode::WindowMaskBlockedShare);
+        assert!(mask_blocked
+            .render(RenderMode::Sanitized)
+            .starts_with("[IDIS-2104] "));
+
+        let mask_unavail = LogEvent::WindowMaskOverlayUnavailable {
+            reason: Public("unsupported platform".to_string()),
+        };
+        assert_eq!(mask_unavail.code(), LogCode::WindowMaskOverlayUnavailable);
+        assert!(mask_unavail
+            .render(RenderMode::Sanitized)
+            .starts_with("[IDIS-2105] "));
     }
 }

@@ -13670,7 +13670,7 @@ fn phase2_dual_layer_hud_and_privacy_blur_non_bypassable_e2e() {
         Some(r#"{"screen_id":"window:777"}"#),
     );
     assert_eq!(cbr, 400, "privacy-blurred window MUST hard-block single-window browse: {bbr}");
-    assert!(bbr.contains("隐私磨砂"), "error message should explain privacy blur block: {bbr}");
+    assert!(bbr.contains("窗口遮罩"), "error message should explain window mask block: {bbr}");
 
     // 2) Turn privacy blur off -> viewer switches onto window:777 -> re-enabling privacy blur
     //    immediately evicts/switches that viewer off window:777!
@@ -13758,6 +13758,309 @@ fn phase2_dual_layer_hud_and_privacy_blur_non_bypassable_e2e() {
     drop(sub);
     stop.store(true, Ordering::SeqCst);
     reg.close_all();
+    web.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn phase2_http_call(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    cookie: Option<&str>,
+    body: Option<&str>,
+) -> (u16, Vec<String>, String) {
+    use std::io::{Read, Write};
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let b = body.unwrap_or("");
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nConnection: close\r\n"
+    );
+    if let Some(c) = cookie {
+        req.push_str(&format!("Cookie: {c}\r\n"));
+    }
+    if !b.is_empty() {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    req.push_str("\r\n");
+    req.push_str(b);
+    s.write_all(req.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    let _ = s.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let code = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    let set_cookies = head
+        .lines()
+        .filter_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("set-cookie")
+                .then(|| v.trim().to_string())
+        })
+        .collect();
+    (code, set_cookies, resp_body.to_string())
+}
+
+#[test]
+fn v082_window_mask_rules_ipad_draw_status_card_metrics_and_diagnostics_e2e() {
+    use idis::platform::ShareableWindowInfo;
+    use idis::web::{start_web_server, LogBuffer};
+
+    let dir = std::env::temp_dir().join(format!(
+        "idis_v082_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let cfg_path = dir.join("idis.yaml");
+
+    let mut cfg = test_config();
+    cfg.web = true;
+    cfg.web_bind = "127.0.0.1:0".to_string();
+    cfg.max_web_viewers = 4;
+    cfg.allow_input = true;
+    cfg.web_screen_mode = Some(idis::config::WebScreenMode::Main);
+    cfg.config_file = Some(cfg_path.to_string_lossy().into_owned());
+
+    let mock = Arc::new(MockBackend::default());
+    mock.shareable_windows.lock().unwrap().push(ShareableWindowInfo {
+        id: 888,
+        app: "SecretChat".to_string(),
+        title: "TopSecret Room".to_string(),
+        width: 800,
+        height: 600,
+        on_screen: true,
+    });
+    let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+    SessionRegistry::attach_global_hotkey_dispatcher(&reg);
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("v082adm9".to_string()),
+        Some("v082view".to_string()),
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .expect("start web");
+    let admin_addr = web.addr;
+
+    let (cl, hl, _) = phase2_http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        Some(r#"{"token":"v082adm9"}"#),
+    );
+    assert_eq!(cl, 200);
+    let admin_cookie = hl
+        .iter()
+        .find_map(|h| h.split(';').next().filter(|p| p.starts_with("idis_admin=")))
+        .unwrap()
+        .to_string();
+
+    // 1) Persistent window_mask_groups + window_mask_label saved to YAML, rule-matches SecretChat
+    //    without any ad-hoc window_id blur, hard-blocks browse, and pushes rules+label to overlay!
+    mock.recorded_annotation_updates.lock().unwrap().clear();
+    let (cm, _, bm) = phase2_http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/windows/privacy-blur",
+        Some(&admin_cookie),
+        Some(
+            r#"{"enabled":true,"window_mask_label":"机密遮罩","window_mask_groups":[{"id":"g-secret","name":"机密通讯","enabled":true,"label":"请勿偷窥","targets":[{"app":"SecretChat"}]}]}"#,
+        ),
+    );
+    assert_eq!(cm, 200, "window mask rules POST failed: {bm}");
+    assert!(reg.privacy_blurred_windows().is_empty());
+    assert!(reg.is_window_privacy_protected(888));
+    let has_overlay_rules = mock
+        .recorded_annotation_updates
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, j)| {
+            j.contains(r#""privacy_mask_label":"机密遮罩""#)
+                && j.contains(r#""privacy_window_rules":[{"app":"SecretChat","label":"请勿偷窥"}]"#)
+        });
+    assert!(
+        has_overlay_rules,
+        "overlay payload must contain privacy_mask_label and privacy_window_rules"
+    );
+
+    let (cbr, _, bbr) = phase2_http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/screens/browse",
+        Some(&admin_cookie),
+        Some(r#"{"screen_id":"window:888"}"#),
+    );
+    assert_eq!(cbr, 400, "rule-matched window MUST hard-block single-window browse: {bbr}");
+    assert!(bbr.contains("窗口遮罩"), "error message should mention 窗口遮罩: {bbr}");
+
+    // 2) hotkey_record_cancel_key persistence + allow_annotations=false via /api/admin/settings
+    let (cs, _, bs) = phase2_http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(
+            r#"{"hotkey_record_cancel_key":"Ctrl + Shift + Esc","allow_annotations":false,"global_hotkeys":[{"id":"hk-status","enabled":true,"keys":"ctrl+alt+s","action":{"kind":"show_screen_status"}}]}"#,
+        ),
+    );
+    assert_eq!(cs, 200, "save v0.8.2 settings failed: {bs}");
+    let parsed_yaml =
+        idis::user_config::UserConfigFile::from_yaml_str(&std::fs::read_to_string(&cfg_path).unwrap())
+            .unwrap();
+    assert_eq!(parsed_yaml.hotkey_record_cancel_key, "ctrl+shift+esc");
+    assert_eq!(parsed_yaml.window_mask_label, "机密遮罩");
+    assert_eq!(parsed_yaml.window_mask_groups.len(), 1);
+
+    // 3) iPad direct draw works even when allow_annotations == false!
+    let wifi_cfg = test_config();
+    let mut wifi = start_wifi_server(wifi_cfg, mock.clone(), reg.clone(), stop.clone())
+        .expect("start wifi for ipad direct draw");
+    let mut tel = TcpStream::connect(wifi.telemetry_addr).expect("connect ipad telemetry");
+    tel.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write_canal_block(
+        &mut tel,
+        &make_handshake_packet_custom("uid-v082-ipad", "V082Pad", 1024, 768, "5"),
+    )
+    .expect("send handshake");
+    let _ = read_canal_block(&mut tel).unwrap().unwrap();
+    let _ = read_canal_block(&mut tel).unwrap().unwrap();
+    let mut data_ch = TcpStream::connect(wifi.data_addr).expect("connect ipad data");
+    data_ch.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut ipad_key = String::new();
+    for _ in 0..40 {
+        if let Some(s) = reg.list_sessions().into_iter().find(|s| s.authorized && s.streaming) {
+            ipad_key = s.key;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!ipad_key.is_empty(), "simulated iPad must authorize");
+
+    let (cid, _, bid) = phase2_http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/annotations/ipad-draw",
+        Some(&admin_cookie),
+        Some(&serde_json::json!({ "key": ipad_key, "enabled": true }).to_string()),
+    );
+    assert_eq!(cid, 200, "iPad direct draw MUST succeed when allow_annotations=false: {bid}");
+    assert!(reg.is_ipad_annotation_drawing(&ipad_key));
+    assert!(reg.ipad_annotation_start(&ipad_key, 0.3, 0.4));
+    assert!(reg.ipad_annotation_finish(&ipad_key));
+
+    // Trigger straight edge gesture on iPad so edge gesture metric increments
+    write_canal_block(&mut data_ch, &make_touch_event_bytes(0, 1012.0, 150.0)).unwrap();
+    write_canal_block(&mut data_ch, &make_touch_event_bytes(1, 720.0, 154.0)).unwrap();
+    write_canal_block(&mut data_ch, &make_touch_event_bytes(3, 720.0, 154.0)).unwrap();
+    thread::sleep(Duration::from_millis(80));
+
+    // 4) Host draw ON emits transient OSD and NEVER emits persistent draw_pill;
+    //    GlobalHotkeyAction::ShowScreenStatus pushes status_card to Host HUD!
+    mock.recorded_host_hud_updates.lock().unwrap().clear();
+    let (chd, _, bhd) = phase2_http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/annotations/host-draw",
+        Some(&admin_cookie),
+        Some(r#"{"screen_id":"main","enabled":true}"#),
+    );
+    assert_eq!(chd, 200, "host-draw enable failed: {bhd}");
+    {
+        let huds = mock.recorded_host_hud_updates.lock().unwrap();
+        assert!(
+            huds.iter().any(|(_, j)| j.contains("已开启本机涂鸦")),
+            "enabling host draw must emit brief OSD"
+        );
+        assert!(
+            huds.iter().all(|(_, j)| !j.contains("draw_pill")),
+            "Host HUD must never emit persistent draw_pill"
+        );
+    }
+
+    mock.recorded_host_hud_updates.lock().unwrap().clear();
+    let (ct, _, bt) = phase2_http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/hotkeys/trigger",
+        Some(&admin_cookie),
+        Some(r#"{"id":"hk-status"}"#),
+    );
+    assert_eq!(ct, 200, "trigger ShowScreenStatus failed: {bt}");
+    let has_status_card = mock
+        .recorded_host_hud_updates
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, j)| {
+            j.contains(r#""status_card""#)
+                && j.contains(r#""duration_ms":3500"#)
+                && j.contains("窗口遮罩")
+                && !j.contains("draw_pill")
+        });
+    assert!(has_status_card, "ShowScreenStatus must push status_card without draw_pill");
+
+    // 5) Prometheus /metrics exposes new v0.8.2 feature counters
+    let (cmet, _, bmet) = phase2_http_call(admin_addr, "GET", "/metrics", Some(&admin_cookie), None);
+    assert_eq!(cmet, 200, "/metrics failed");
+    for metric_name in [
+        "idis_window_mask_blocked_shares_total",
+        "idis_annotations_strokes_total",
+        "idis_global_hotkeys_triggered_total",
+        "idis_edge_gestures_triggered_total",
+    ] {
+        assert!(
+            bmet.contains(metric_name),
+            "/metrics must expose {metric_name}"
+        );
+    }
+
+    // 6) Diagnostics analyze surfaces live probes: pending annotation request & non-overlay window mask warning
+    reg.set_allow_annotations(true);
+    reg.set_annotation_require_approval(true);
+    let sub = reg
+        .subscribe_web_stream("127.0.0.1:50099".parse().unwrap(), Some("fp:v082v".into()))
+        .expect("subscribe viewer");
+    assert!(reg.viewer_request_annotation(sub.id));
+    mock.supports_native_annotation_overlay
+        .store(false, Ordering::Release);
+
+    let (cdiag, _, bdiag) = phase2_http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/diagnostics/analyze",
+        Some(&admin_cookie),
+        Some(r#"{"symptom":"auto"}"#),
+    );
+    assert_eq!(cdiag, 200, "diagnostics analyze failed: {bdiag}");
+    assert!(
+        bdiag.contains("等待屏幕涂鸦权限审批"),
+        "diagnostics must surface pending annotation request probe: {bdiag}"
+    );
+    assert!(
+        bdiag.contains("当前平台不支持原生窗口遮罩层"),
+        "diagnostics must surface non-overlay window mask warning probe: {bdiag}"
+    );
+
+    drop(sub);
+    drop(data_ch);
+    drop(tel);
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    wifi.stop();
     web.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }

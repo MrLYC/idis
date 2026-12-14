@@ -53,7 +53,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
           <div class="card" id="adminErrorFallback" style={{ borderColor: 'var(--err)' }}>
             <h2 style={{ color: 'var(--err)' }}>管理端界面遇到异常</h2>
             <p style={{ color: 'var(--muted)', fontSize: '13px', margin: '8px 0 12px' }}>
-              该渲染错误已自动脱敏并记录到「异常自检」诊断队列，恢复界面后可点击顶部「🩺 异常自检」查看或一键反馈。
+              该渲染错误已自动脱敏并记录到「异常自检」诊断队列，恢复界面后可点击顶部「异常自检」查看或一键反馈。
             </p>
             <pre class="log-box" style={{ maxHeight: '140px', marginBottom: '12px' }}>
               {this.state.errorSummary}

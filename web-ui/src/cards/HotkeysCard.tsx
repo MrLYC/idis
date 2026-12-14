@@ -20,6 +20,7 @@ interface HotkeysCardProps {
 
 const DEFAULT_WEB_CONTROL_HOTKEY = 'ctrl+esc';
 const DEFAULT_EXIT_ANNOTATION_HOTKEY = 'esc';
+const DEFAULT_RECORD_CANCEL_HOTKEY = 'esc';
 
 const DEFAULT_HOTKEYS: GlobalHotkeyEntry[] = [
   { id: 'annot-draw', enabled: true, keys: 'ctrl+alt+a', action: { kind: 'toggle_host_draw' } },
@@ -46,11 +47,12 @@ const SPECIAL_KEY_MAP: Record<string, string> = {
 
 const MODIFIER_KEYS = new Set(['Control', 'Alt', 'Shift', 'Meta']);
 
-type BuiltinHotkeyField = 'webControlToggle' | 'exitAnnotation';
+type BuiltinHotkeyField = 'webControlToggle' | 'exitAnnotation' | 'recordCancel';
 
 interface BuiltinHotkeysDraft {
   webControlToggle: string;
   exitAnnotation: string;
+  recordCancel: string;
 }
 
 type RecordingTarget =
@@ -116,8 +118,9 @@ const HOTKEY_ACTION_LABELS: Record<GlobalHotkeyActionKind, string> = {
   toggle_auto_screenshot: '开关持续截屏',
   lock_host: '锁定电脑屏幕',
   close_web_sharing: '暂停网页观看',
-  toggle_privacy_blur: '开关窗口隐私磨砂',
+  toggle_privacy_blur: '开关窗口遮罩',
   identify_displays: '识别所有屏幕',
+  show_screen_status: '查看当前屏幕状态',
   hotkey: '转发自定义快捷键',
   right_click: '模拟鼠标右键',
   scroll: '垂直滚轮滚动',
@@ -138,7 +141,7 @@ function defaultActionForKind(kind: GlobalHotkeyActionKind, firstPreset: string)
   if (kind === 'toggle_auto_screenshot') return { kind, use_ipad_screen: true };
   if (kind === 'hotkey') return { kind, keys: 'ctrl+left', move_cursor_to_ipad: false };
   if (kind === 'scroll') return { kind, delta: -120 };
-  if (kind === 'toggle_privacy_blur' || kind === 'identify_displays') return { kind };
+  if (kind === 'toggle_privacy_blur' || kind === 'identify_displays' || kind === 'show_screen_status') return { kind };
   return { kind };
 }
 
@@ -170,6 +173,7 @@ function BuiltinHotkeysSection({
 }: BuiltinHotkeysSectionProps) {
   const isRecWeb = recordingField === 'webControlToggle';
   const isRecAnnot = recordingField === 'exitAnnotation';
+  const isRecCancel = recordingField === 'recordCancel';
 
   return (
     <div
@@ -309,6 +313,62 @@ function BuiltinHotkeysSection({
                 </div>
               </td>
             </tr>
+            <tr>
+              <td>
+                <strong>取消快捷键录制</strong>
+              </td>
+              <td>
+                <div class="row" style={{ gap: '4px', flexWrap: 'nowrap' }}>
+                  <input
+                    id="hotkeyRecordCancelInput"
+                    type="text"
+                    value={isRecCancel ? '' : draft.recordCancel}
+                    placeholder={isRecCancel ? '请按任意单键或组合键…' : '留空禁用（默认 esc）'}
+                    readOnly={isRecCancel}
+                    style={{
+                      width: '156px',
+                      padding: '4px 7px',
+                      fontSize: '12px',
+                      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                      borderColor: isRecCancel ? 'var(--accent)' : undefined,
+                    }}
+                    onInput={(e) => onPatch({ recordCancel: (e.currentTarget as HTMLInputElement).value })}
+                  />
+                  <button
+                    type="button"
+                    id="btnRecordCancelHotkey"
+                    class={isRecCancel ? 'primary' : undefined}
+                    style={{ padding: '4px 8px', fontSize: '12px', whiteSpace: 'nowrap' }}
+                    onClick={() => onToggleRecord('recordCancel')}
+                  >
+                    {isRecCancel ? '取消录入' : '录制'}
+                  </button>
+                </div>
+              </td>
+              <td style={{ color: 'var(--muted)', fontSize: '12px' }}>
+                录制全局快捷键时按该键取消录入，支持任意单键或组合键（默认 <code>esc</code>，留空后仅点按钮取消）
+              </td>
+              <td style={{ textAlign: 'right' }}>
+                <div class="row-actions">
+                  <button
+                    type="button"
+                    id="btnClearRecordCancelHotkey"
+                    style={{ padding: '3px 7px', fontSize: '12px' }}
+                    onClick={() => onPatch({ recordCancel: '' })}
+                  >
+                    清空
+                  </button>
+                  <button
+                    type="button"
+                    id="btnResetRecordCancelHotkey"
+                    style={{ padding: '3px 7px', fontSize: '12px' }}
+                    onClick={() => onPatch({ recordCancel: DEFAULT_RECORD_CANCEL_HOTKEY })}
+                  >
+                    默认
+                  </button>
+                </div>
+              </td>
+            </tr>
           </tbody>
         </table>
       </div>
@@ -408,6 +468,7 @@ interface GlobalHotkeyRowProps {
   item: GlobalHotkeyEntry;
   idx: number;
   isRec: boolean;
+  recordCancelKey: string;
   isTesting: boolean;
   presets: ConfigPreset[];
   firstPreset: string;
@@ -423,6 +484,7 @@ function GlobalHotkeyRow({
   item,
   idx,
   isRec,
+  recordCancelKey,
   isTesting,
   presets,
   firstPreset,
@@ -448,7 +510,11 @@ function GlobalHotkeyRow({
           <input
             type="text"
             value={isRec ? '' : item.keys}
-            placeholder={isRec ? '请按下组合键…(Esc取消)' : '如 ctrl+alt+a'}
+            placeholder={
+              isRec
+                ? (recordCancelKey ? `请按下组合键…(${recordCancelKey}取消)` : '请按下组合键…(点击取消)')
+                : '如 ctrl+alt+a'
+            }
             readOnly={isRec}
             style={{
               width: '136px',
@@ -496,8 +562,9 @@ function GlobalHotkeyRow({
               <option value="toggle_auto_screenshot">开关持续截屏</option>
               <option value="lock_host">锁定电脑屏幕</option>
               <option value="close_web_sharing">暂停网页观看</option>
-              <option value="toggle_privacy_blur">开关窗口隐私磨砂</option>
+              <option value="toggle_privacy_blur">开关窗口遮罩</option>
               <option value="identify_displays">识别所有屏幕</option>
+              <option value="show_screen_status">查看当前屏幕状态</option>
             </optgroup>
             <optgroup label="键鼠转发（需开启键鼠模式）">
               <option value="hotkey">转发自定义快捷键</option>
@@ -540,6 +607,7 @@ function GlobalHotkeyRow({
 
 function useHotkeyRecorder(
   recordingTarget: RecordingTarget,
+  recordCancelKey: string,
   onBuiltinRecorded: (field: BuiltinHotkeyField, combo: string) => void,
   onGlobalRecorded: (idx: number, combo: string) => void,
   onCancel: () => void,
@@ -547,12 +615,14 @@ function useHotkeyRecorder(
 ) {
   useEffect(() => {
     if (!recordingTarget) return;
+    const cancelNorm = recordCancelKey.trim().toLowerCase();
     const onKeyDown = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
 
       if (recordingTarget.kind === 'global') {
-        if (e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+        const pressedAny = keyEventToCanonicalCombo(e, { allowSingleKey: true });
+        if (cancelNorm && pressedAny === cancelNorm) {
           onCancel();
           return;
         }
@@ -563,7 +633,7 @@ function useHotkeyRecorder(
       }
 
       const opts: KeyComboOptions =
-        recordingTarget.field === 'exitAnnotation'
+        recordingTarget.field === 'exitAnnotation' || recordingTarget.field === 'recordCancel'
           ? { allowSingleKey: true }
           : { allowFnWithoutMod: true };
       const combo = keyEventToCanonicalCombo(e, opts);
@@ -577,7 +647,7 @@ function useHotkeyRecorder(
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [recordingTarget, onBuiltinRecorded, onGlobalRecorded, onCancel, onWarn]);
+  }, [recordingTarget, recordCancelKey, onBuiltinRecorded, onGlobalRecorded, onCancel, onWarn]);
 }
 
 export function HotkeysCard({ state, syncGen = 0, onRefresh }: HotkeysCardProps) {
@@ -592,6 +662,7 @@ export function HotkeysCard({ state, syncGen = 0, onRefresh }: HotkeysCardProps)
   const serverBuiltin: BuiltinHotkeysDraft = {
     webControlToggle: s.web_control_toggle_hotkey ?? DEFAULT_WEB_CONTROL_HOTKEY,
     exitAnnotation: s.exit_annotation_hotkey || state.annotations?.exit_hotkey || DEFAULT_EXIT_ANNOTATION_HOTKEY,
+    recordCancel: s.hotkey_record_cancel_key ?? DEFAULT_RECORD_CANCEL_HOTKEY,
   };
   const {
     draft: builtinDraft,
@@ -614,8 +685,11 @@ export function HotkeysCard({ state, syncGen = 0, onRefresh }: HotkeysCardProps)
     }
   }, [serverSig, syncGen, dirty]);
 
+  const activeRecordCancelKey = builtinDraft.recordCancel.trim().toLowerCase();
+
   useHotkeyRecorder(
     recordingTarget,
+    activeRecordCancelKey,
     (field, combo) => {
       patchBuiltinDraft({ [field]: combo });
       setRecordingTarget(null);
@@ -676,15 +750,21 @@ export function HotkeysCard({ state, syncGen = 0, onRefresh }: HotkeysCardProps)
     try {
       const nextWeb = builtinDraft.webControlToggle.trim();
       const nextAnnot = builtinDraft.exitAnnotation.trim() || DEFAULT_EXIT_ANNOTATION_HOTKEY;
+      const nextCancel = builtinDraft.recordCancel.trim().toLowerCase();
       const r = await apiPost('/api/admin/settings', {
         web_control_toggle_hotkey: nextWeb,
         exit_annotation_hotkey: nextAnnot,
+        hotkey_record_cancel_key: nextCancel,
       });
       if (!r.ok) {
         showToast(r.data?.error || '保存内置快捷键失败', 'err');
         return;
       }
-      markBuiltinSaved({ webControlToggle: nextWeb, exitAnnotation: nextAnnot });
+      markBuiltinSaved({
+        webControlToggle: nextWeb,
+        exitAnnotation: nextAnnot,
+        recordCancel: nextCancel,
+      });
       setRecordingTarget(null);
       showToast('已保存内置交互快捷键', 'ok');
       await onRefresh();
@@ -799,6 +879,7 @@ export function HotkeysCard({ state, syncGen = 0, onRefresh }: HotkeysCardProps)
                     item={item}
                     idx={idx}
                     isRec={isRec}
+                    recordCancelKey={activeRecordCancelKey}
                     isTesting={testingId === item.id}
                     presets={presets}
                     firstPreset={firstPreset}

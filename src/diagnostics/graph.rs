@@ -392,6 +392,11 @@ pub struct RuntimeDiagnosticInput {
     pub cfg_web_max_pixel_edge: u32,
     pub cfg_wifi_send_timeout_secs: u32,
     pub ipad_sessions: Vec<SessionTelemetryInput>,
+    pub global_hotkey_failures: Vec<String>,
+    pub window_mask_active_rules: usize,
+    pub window_mask_matched_windows: usize,
+    pub window_mask_overlay_supported: bool,
+    pub annotation_pending_requests: usize,
 }
 
 /// Single quantitative parameter change suggested by the self-check tuning advisor.

@@ -220,6 +220,46 @@ function extractUsbMetrics(parsed: ParsedPrometheus, hostUsb: boolean | undefine
   };
 }
 
+function extractFeatureMetrics(parsed: ParsedPrometheus) {
+  const annotActive = getScalar(parsed, 'idis_annotations_active_strokes');
+  const annotTotal = getScalar(parsed, 'idis_annotations_strokes_total');
+  const annotRejected = getScalar(parsed, 'idis_annotations_rejected_total');
+  const maskEnabled = getScalar(parsed, 'idis_window_mask_enabled');
+  const maskGroupsActive = getScalar(parsed, 'idis_window_mask_groups_active');
+  const maskTargets = getScalar(parsed, 'idis_window_mask_targets');
+  const maskBlocked = getScalar(parsed, 'idis_window_mask_blocked_shares_total');
+  const hkRegistered = getScalar(parsed, 'idis_global_hotkeys_registered');
+  const hkFailed = getScalar(parsed, 'idis_global_hotkeys_failed');
+  const hkTriggered = getScalar(parsed, 'idis_global_hotkeys_triggered_total');
+  const gestStraight = getScalar(parsed, 'idis_edge_gestures_triggered_total', { kind: 'straight' });
+  const gestBent = getScalar(parsed, 'idis_edge_gestures_triggered_total', { kind: 'bent' });
+  const hasFeatureMetrics = [
+    annotActive,
+    annotTotal,
+    maskGroupsActive,
+    maskBlocked,
+    hkRegistered,
+    hkTriggered,
+    gestStraight,
+    gestBent,
+  ].some((v) => v !== null);
+  return {
+    hasFeatureMetrics,
+    annotActive: annotActive ?? 0,
+    annotTotal: annotTotal ?? 0,
+    annotRejected: annotRejected ?? 0,
+    maskEnabled: (maskEnabled ?? 1) >= 1,
+    maskGroupsActive: maskGroupsActive ?? 0,
+    maskTargets: maskTargets ?? 0,
+    maskBlocked: maskBlocked ?? 0,
+    hkRegistered: hkRegistered ?? 0,
+    hkFailed: hkFailed ?? 0,
+    hkTriggered: hkTriggered ?? 0,
+    gestStraight: gestStraight ?? 0,
+    gestBent: gestBent ?? 0,
+  };
+}
+
 function buildMetricsKpis(parsed: ParsedPrometheus, hostUptimeSecs: number, hostUsb: boolean | undefined) {
   return {
     ...extractCoreMetrics(parsed, hostUptimeSecs),
@@ -227,6 +267,7 @@ function buildMetricsKpis(parsed: ParsedPrometheus, hostUptimeSecs: number, host
     ...extractAuthMetrics(parsed),
     ...extractFaultAndDiagMetrics(parsed),
     ...extractUsbMetrics(parsed, hostUsb),
+    ...extractFeatureMetrics(parsed),
   };
 }
 
@@ -575,6 +616,48 @@ function MetricsSecurityAndFaultsSection({ kpis }: { kpis: MetricsKpis }) {
   );
 }
 
+function MetricsFeaturesPanel({ kpis }: { kpis: MetricsKpis }) {
+  if (!kpis.hasFeatureMetrics) return null;
+  return (
+    <div class="sub-panel" id="metricsFeaturesPanel" style={{ marginTop: '12px' }}>
+      <div class="metrics-section-head">
+        <strong>交互功能自监控</strong>
+        <span class={`badge ${kpis.hkFailed > 0 ? 'warn' : 'info'}`}>
+          {kpis.maskEnabled ? '遮罩就绪' : '遮罩暂停'}
+        </span>
+      </div>
+      <div class="metrics-fault-list" style={{ marginTop: '8px' }}>
+        <div class="metrics-fault-row">
+          <span>屏幕涂鸦笔迹 / 累计</span>
+          <strong>
+            {fmtInt(kpis.annotActive)} / {fmtInt(kpis.annotTotal)}
+            {kpis.annotRejected > 0 ? `（拦截 ${fmtInt(kpis.annotRejected)}）` : ''}
+          </strong>
+        </div>
+        <div class="metrics-fault-row">
+          <span>窗口遮罩组 / 拦截</span>
+          <strong>
+            {fmtInt(kpis.maskGroupsActive)} 组（{fmtInt(kpis.maskTargets)} 目标） / {fmtInt(kpis.maskBlocked)}
+          </strong>
+        </div>
+        <div class="metrics-fault-row">
+          <span>全局快捷键已注册 / 触发</span>
+          <strong style={{ color: kpis.hkFailed > 0 ? 'var(--warn)' : undefined }}>
+            {fmtInt(kpis.hkRegistered)} / {fmtInt(kpis.hkTriggered)}
+            {kpis.hkFailed > 0 ? `（失败 ${fmtInt(kpis.hkFailed)}）` : ''}
+          </strong>
+        </div>
+        <div class="metrics-fault-row">
+          <span>边缘直滑 / 折滑触发</span>
+          <strong>
+            {fmtInt(kpis.gestStraight)} / {fmtInt(kpis.gestBent)}
+          </strong>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function MetricsUsbPanel({ kpis }: { kpis: MetricsKpis }) {
   const usbBadgeCls = getUsbBadgeVariant(kpis);
   const usbHeaderText = !kpis.usbEnabled
@@ -864,6 +947,9 @@ export function MetricsDashboardCard({ state, active }: MetricsDashboardCardProp
 
           {/* Security / Brute-Force & Fault Counters */}
           <MetricsSecurityAndFaultsSection kpis={kpis} />
+
+          {/* Feature Self-Monitoring Counters */}
+          <MetricsFeaturesPanel kpis={kpis} />
 
           {/* USB / usbmuxd Wired Channel Telemetry */}
           <MetricsUsbPanel kpis={kpis} />

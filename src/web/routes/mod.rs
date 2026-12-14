@@ -240,6 +240,13 @@ pub(super) struct UpdateSettingsReq {
     annotation_require_approval: Option<bool>,
     web_control_toggle_hotkey: Option<String>,
     exit_annotation_hotkey: Option<String>,
+    hotkey_record_cancel_key: Option<String>,
+    #[serde(default, alias = "privacy_blur_enabled")]
+    window_mask_enabled: Option<bool>,
+    #[serde(default)]
+    window_mask_label: Option<String>,
+    #[serde(default)]
+    window_mask_groups: Option<Vec<crate::user_config::WindowMaskGroup>>,
     #[serde(default)]
     global_hotkeys: Option<Vec<crate::user_config::GlobalHotkeyEntry>>,
     client_cursor: Option<bool>,
@@ -2192,16 +2199,20 @@ fn handle_admin_diagnostics_clear_crash(ctx: &mut RouteCtx) -> Result<()> {
 pub(super) fn enrich_shareable_windows_with_privacy_blur(
     windows: &[crate::platform::ShareableWindowInfo],
     blurred_windows: &[u32],
+    mask_groups: &[crate::user_config::WindowMaskGroup],
 ) -> Vec<serde_json::Value> {
     windows
         .iter()
         .map(|w| {
             let mut v = serde_json::to_value(w).unwrap_or_default();
+            let is_adhoc = blurred_windows.binary_search(&w.id).is_ok();
+            let is_rule = crate::session::window_matches_mask_group(w, mask_groups);
             if let Some(obj) = v.as_object_mut() {
                 obj.insert(
                     "privacy_blurred".to_string(),
-                    serde_json::json!(blurred_windows.binary_search(&w.id).is_ok()),
+                    serde_json::json!(is_adhoc || is_rule),
                 );
+                obj.insert("masked_by_rule".to_string(), serde_json::json!(is_rule));
             }
             v
         })
@@ -2211,15 +2222,21 @@ pub(super) fn enrich_shareable_windows_with_privacy_blur(
 fn handle_admin_windows_list(ctx: &mut RouteCtx) -> Result<()> {
     let windows = ctx.state.registry.list_shareable_windows();
     let blurred = ctx.state.registry.privacy_blurred_windows();
-    let windows_json = enrich_shareable_windows_with_privacy_blur(&windows, &blurred);
+    let mask_enabled = ctx.state.registry.is_privacy_blur_enabled();
+    let mask_label = ctx.state.registry.window_mask_label();
+    let mask_groups = ctx.state.registry.window_mask_groups();
+    let windows_json = enrich_shareable_windows_with_privacy_blur(&windows, &blurred, &mask_groups);
     send_json(
         &mut ctx.stream,
         "200 OK",
         &[],
         &serde_json::json!({
             "supported": ctx.state.registry.supports_window_capture(),
-            "privacy_blur_enabled": ctx.state.registry.is_privacy_blur_enabled(),
+            "privacy_blur_enabled": mask_enabled,
+            "window_mask_enabled": mask_enabled,
             "privacy_blurred_windows": blurred,
+            "window_mask_label": mask_label,
+            "window_mask_groups": mask_groups,
             "windows": windows_json,
         }),
     )
@@ -2401,7 +2418,9 @@ fn handle_admin_windows_activate(ctx: &mut RouteCtx) -> Result<()> {
     ) {
         Ok(windows) => {
             let blurred = ctx.state.registry.privacy_blurred_windows();
-            let windows_json = enrich_shareable_windows_with_privacy_blur(&windows, &blurred);
+            let mask_groups = ctx.state.registry.window_mask_groups();
+            let windows_json =
+                enrich_shareable_windows_with_privacy_blur(&windows, &blurred, &mask_groups);
             send_json(
                 &mut ctx.stream,
                 "200 OK",
@@ -2429,6 +2448,14 @@ fn handle_admin_windows_privacy_blur(ctx: &mut RouteCtx) -> Result<()> {
         enabled: Option<bool>,
         #[serde(default)]
         clear_all: bool,
+        #[serde(default, alias = "label")]
+        window_mask_label: Option<String>,
+        #[serde(default, alias = "groups")]
+        window_mask_groups: Option<Vec<crate::user_config::WindowMaskGroup>>,
+        #[serde(default)]
+        toggle_group_id: Option<String>,
+        #[serde(default)]
+        group_enabled: Option<bool>,
     }
     let parsed: Req = if ctx.req.body.is_empty() {
         Req::default()
@@ -2438,24 +2465,40 @@ fn handle_admin_windows_privacy_blur(ctx: &mut RouteCtx) -> Result<()> {
             Err(_) => return send_invalid_json(&mut ctx.stream),
         }
     };
-    let (privacy_blur_enabled, privacy_blurred_windows, evicted_viewers) =
-        ctx.state.registry.update_privacy_blur(
-            parsed.window_id,
-            parsed.blurred,
-            parsed.enabled,
-            parsed.clear_all,
-        );
-    send_json(
-        &mut ctx.stream,
-        "200 OK",
-        &[],
-        &serde_json::json!({
-            "ok": true,
-            "privacy_blur_enabled": privacy_blur_enabled,
-            "privacy_blurred_windows": privacy_blurred_windows,
-            "evicted_viewers": evicted_viewers,
-        }),
-    )
+    match ctx
+        .state
+        .registry
+        .update_window_mask(crate::session::WindowMaskUpdate {
+            window_id: parsed.window_id,
+            blurred: parsed.blurred,
+            enabled: parsed.enabled,
+            clear_all: parsed.clear_all,
+            window_mask_label: parsed.window_mask_label,
+            window_mask_groups: parsed.window_mask_groups,
+            toggle_group_id: parsed.toggle_group_id,
+            group_enabled: parsed.group_enabled,
+        }) {
+        Ok(res) => send_json(
+            &mut ctx.stream,
+            "200 OK",
+            &[],
+            &serde_json::json!({
+                "ok": true,
+                "privacy_blur_enabled": res.enabled,
+                "window_mask_enabled": res.enabled,
+                "privacy_blurred_windows": res.blurred_windows,
+                "window_mask_label": res.window_mask_label,
+                "window_mask_groups": res.window_mask_groups,
+                "evicted_viewers": res.evicted_viewers,
+            }),
+        ),
+        Err(e) => send_json(
+            &mut ctx.stream,
+            "400 Bad Request",
+            &[],
+            &serde_json::json!({ "error": format!("{e:#}") }),
+        ),
+    }
 }
 
 fn handle_admin_displays_identify(ctx: &mut RouteCtx) -> Result<()> {

@@ -1669,6 +1669,9 @@ pub enum GlobalHotkeyAction {
     TogglePrivacyBlur,
     /// Flash big display-number identification cards across all connected physical/virtual displays.
     IdentifyDisplays,
+    /// Show current connected display & sharing status overlay on the host HUD.
+    #[serde(rename = "show_screen_status")]
+    ShowScreenStatus,
     /// Inject a custom keyboard shortcut (e.g. `ctrl+left`, `cmd+tab`, `space`).
     Hotkey {
         keys: String,
@@ -1725,8 +1728,9 @@ impl GlobalHotkeyAction {
             Self::CloseWebSharing => "暂停网页观看",
             Self::ToggleAnnotation => "切换 iPad 涂鸦模式",
             Self::ClearAnnotations => "清空当前屏涂鸦",
-            Self::TogglePrivacyBlur => "开关窗口隐私磨砂",
+            Self::TogglePrivacyBlur => "开关窗口遮罩",
             Self::IdentifyDisplays => "识别所有屏幕",
+            Self::ShowScreenStatus => "查看当前屏幕状态",
             Self::RightClick => "模拟鼠标右键",
             _ => return None,
         })
@@ -1773,7 +1777,8 @@ impl GlobalHotkeyAction {
             | Self::ToggleAnnotationsEnabled
             | Self::ClearAllAnnotations
             | Self::TogglePrivacyBlur
-            | Self::IdentifyDisplays => return None,
+            | Self::IdentifyDisplays
+            | Self::ShowScreenStatus => return None,
             Self::TogglePause => GestureAction::TogglePause,
             Self::Disconnect => GestureAction::Disconnect,
             Self::ToggleInput => GestureAction::ToggleInput,
@@ -2035,6 +2040,150 @@ impl HostHudConfig {
     }
 }
 
+pub const MAX_WINDOW_MASK_GROUPS: usize = 16;
+pub const MAX_WINDOW_MASK_TARGETS_PER_GROUP: usize = 32;
+pub const MAX_WINDOW_MASK_LABEL_CHARS: usize = 32;
+pub const DEFAULT_WINDOW_MASK_LABEL: &str = "🔒";
+pub const DEFAULT_HOTKEY_RECORD_CANCEL_KEY: &str = "esc";
+
+pub fn default_window_mask_label() -> String {
+    DEFAULT_WINDOW_MASK_LABEL.to_string()
+}
+
+fn is_default_window_mask_label(v: &str) -> bool {
+    v == DEFAULT_WINDOW_MASK_LABEL
+}
+
+pub fn default_hotkey_record_cancel_key() -> String {
+    DEFAULT_HOTKEY_RECORD_CANCEL_KEY.to_string()
+}
+
+fn is_default_hotkey_record_cancel_key(v: &str) -> bool {
+    v.eq_ignore_ascii_case(DEFAULT_HOTKEY_RECORD_CANCEL_KEY)
+}
+
+/// Target application (and optional window-title substring) matched by a window mask group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowMaskTarget {
+    pub app: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// Configurable group of window-masking rules protecting sensitive applications/windows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowMaskGroup {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub targets: Vec<WindowMaskTarget>,
+}
+
+/// Sanitize the default overlay label shown on masked windows (clamped to <= 32 chars).
+pub fn normalize_window_mask_label(raw: &str) -> String {
+    let cleaned = sanitize_single_line(raw, MAX_WINDOW_MASK_LABEL_CHARS);
+    if cleaned.is_empty() {
+        default_window_mask_label()
+    } else {
+        cleaned
+    }
+}
+
+fn sanitize_window_mask_group_id(
+    raw: &str,
+    seen_ids: &mut std::collections::HashSet<String>,
+    next_id: &mut usize,
+) -> String {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(40)
+        .collect();
+    if !clean.is_empty() && seen_ids.insert(clean.clone()) {
+        return clean;
+    }
+    loop {
+        let candidate = format!("mask-{}", *next_id);
+        *next_id += 1;
+        if seen_ids.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+}
+
+fn normalize_window_mask_targets(
+    targets: Vec<WindowMaskTarget>,
+    group_idx: usize,
+) -> Result<Vec<WindowMaskTarget>> {
+    if targets.len() > MAX_WINDOW_MASK_TARGETS_PER_GROUP {
+        return Err(anyhow!(
+            "第 {} 个窗口遮罩规则组的目标数量不能超过 {MAX_WINDOW_MASK_TARGETS_PER_GROUP} 个",
+            group_idx + 1
+        ));
+    }
+    let mut normalized = Vec::with_capacity(targets.len());
+    for target in targets {
+        let app = sanitize_single_line(&target.app, 128);
+        if app.is_empty() {
+            continue;
+        }
+        let title = target
+            .title
+            .as_deref()
+            .map(|t| sanitize_single_line(t, 160))
+            .filter(|t| !t.is_empty());
+        normalized.push(WindowMaskTarget { app, title });
+    }
+    Ok(normalized)
+}
+
+/// Validate and sanitize configured window mask groups (max 16 groups, max 32 targets/group,
+/// trimmed app/title/name, label clamped to <= 32 chars).
+pub fn validate_and_normalize_window_mask_groups(groups: &mut [WindowMaskGroup]) -> Result<()> {
+    if groups.len() > MAX_WINDOW_MASK_GROUPS {
+        return Err(anyhow!(
+            "窗口遮罩规则组数量不能超过 {MAX_WINDOW_MASK_GROUPS} 个"
+        ));
+    }
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut next_id = 1usize;
+    for (idx, group) in groups.iter_mut().enumerate() {
+        group.id = sanitize_window_mask_group_id(&group.id, &mut seen_ids, &mut next_id);
+        let name = sanitize_single_line(&group.name, 64);
+        group.name = if name.is_empty() {
+            format!("遮罩组 {}", idx + 1)
+        } else {
+            name
+        };
+        group.label = group
+            .label
+            .as_deref()
+            .map(|l| sanitize_single_line(l, MAX_WINDOW_MASK_LABEL_CHARS))
+            .filter(|l| !l.is_empty());
+        let raw_targets = std::mem::take(&mut group.targets);
+        group.targets = normalize_window_mask_targets(raw_targets, idx)?;
+    }
+    Ok(())
+}
+
+/// Validate and canonicalize the shortcut-recorder cancel key.
+/// Empty string disables the cancel key; non-empty allows a valid single key or modifier combo (lowercase).
+pub fn normalize_hotkey_record_cancel_key(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let parsed = parse_hotkey_spec(trimmed).context("录制快捷键取消键无效")?;
+    Ok(parsed.canonical)
+}
+
 /// Unified YAML configuration model saved at `~/.config/idis.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserConfigFile {
@@ -2060,6 +2209,20 @@ pub struct UserConfigFile {
         skip_serializing_if = "is_default_exit_annotation_hotkey"
     )]
     pub exit_annotation_hotkey: String,
+    #[serde(
+        default = "default_hotkey_record_cancel_key",
+        skip_serializing_if = "is_default_hotkey_record_cancel_key"
+    )]
+    pub hotkey_record_cancel_key: String,
+    #[serde(default = "default_true", alias = "privacy_blur_enabled")]
+    pub window_mask_enabled: bool,
+    #[serde(
+        default = "default_window_mask_label",
+        skip_serializing_if = "is_default_window_mask_label"
+    )]
+    pub window_mask_label: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub window_mask_groups: Vec<WindowMaskGroup>,
     #[serde(default = "default_global_hotkeys", skip_serializing_if = "is_default_global_hotkeys")]
     pub global_hotkeys: Vec<GlobalHotkeyEntry>,
     /// Legacy alias migrated into `global_hotkeys` during load (never re-serialized).
@@ -2163,6 +2326,10 @@ impl Default for UserConfigFile {
             annotation_require_approval: false,
             web_control_toggle_hotkey: default_web_control_toggle_hotkey(),
             exit_annotation_hotkey: default_exit_annotation_hotkey(),
+            hotkey_record_cancel_key: default_hotkey_record_cancel_key(),
+            window_mask_enabled: true,
+            window_mask_label: default_window_mask_label(),
+            window_mask_groups: Vec::new(),
             global_hotkeys: default_global_hotkeys(),
             annotation_hotkeys: None,
             client_cursor: false,
@@ -2334,6 +2501,10 @@ impl UserConfigFile {
             normalize_web_control_toggle_hotkey(&self.web_control_toggle_hotkey)?;
         self.exit_annotation_hotkey =
             normalize_exit_annotation_hotkey(&self.exit_annotation_hotkey)?;
+        self.hotkey_record_cancel_key =
+            normalize_hotkey_record_cancel_key(&self.hotkey_record_cancel_key)?;
+        self.window_mask_label = normalize_window_mask_label(&self.window_mask_label);
+        validate_and_normalize_window_mask_groups(&mut self.window_mask_groups)?;
         validate_global_hotkeys(&mut self.global_hotkeys)?;
         self.active_preset = self
             .active_preset
@@ -3005,5 +3176,130 @@ gestures:
         assert_eq!(parsed.global_hotkeys, custom);
         assert_eq!(parsed.gestures.left_top_swipe_right, GestureAction::ToggleAnnotation);
         assert_eq!(parsed.gestures.right_bottom_swipe_left, GestureAction::ClearAnnotations);
+    }
+
+    #[test]
+    fn window_mask_config_and_hotkey_polish_validate_and_roundtrip() {
+        // Defaults load cleanly from empty YAML
+        let def = UserConfigFile::from_yaml_str("").unwrap();
+        assert!(def.window_mask_enabled);
+        assert_eq!(def.window_mask_label, "🔒");
+        assert!(def.window_mask_groups.is_empty());
+        assert_eq!(def.hotkey_record_cancel_key, "esc");
+
+        // Legacy alias `privacy_blur_enabled` maps into `window_mask_enabled`
+        let alias_cfg = UserConfigFile::from_yaml_str("privacy_blur_enabled: false\n").unwrap();
+        assert!(!alias_cfg.window_mask_enabled);
+
+        // Hotkey actions: ShowScreenStatus + updated TogglePrivacyBlur label
+        assert_eq!(
+            GlobalHotkeyAction::ShowScreenStatus.describe(),
+            "查看当前屏幕状态"
+        );
+        assert!(GlobalHotkeyAction::ShowScreenStatus.to_gesture_action().is_none());
+        let ss_json = serde_json::to_string(&GlobalHotkeyAction::ShowScreenStatus).unwrap();
+        assert_eq!(ss_json, r#"{"kind":"show_screen_status"}"#);
+        let ss_back: GlobalHotkeyAction = serde_json::from_str(&ss_json).unwrap();
+        assert_eq!(ss_back, GlobalHotkeyAction::ShowScreenStatus);
+
+        assert_eq!(
+            GlobalHotkeyAction::TogglePrivacyBlur.describe(),
+            "开关窗口遮罩"
+        );
+        let blur_json = serde_json::to_string(&GlobalHotkeyAction::TogglePrivacyBlur).unwrap();
+        assert_eq!(blur_json, r#"{"kind":"toggle_privacy_blur"}"#);
+
+        // hotkey_record_cancel_key: empty allowed, single & combo canonicalized lowercase, invalid rejected
+        assert_eq!(normalize_hotkey_record_cancel_key("").unwrap(), "");
+        assert_eq!(normalize_hotkey_record_cancel_key("  ESC ").unwrap(), "esc");
+        assert_eq!(
+            normalize_hotkey_record_cancel_key("Ctrl + Shift + Esc").unwrap(),
+            "ctrl+shift+esc"
+        );
+        assert!(normalize_hotkey_record_cancel_key("not_a_real_key").is_err());
+
+        // WindowMaskGroup sanitization: trims app/title/name, clamps label <= 32 chars, drops empty apps, dedupes ids
+        let long_label = "隐私保护标签".repeat(10);
+        let mut groups = vec![
+            WindowMaskGroup {
+                id: "  work-1  ".to_string(),
+                name: "  工作敏感窗口 \n ".to_string(),
+                enabled: true,
+                label: Some(format!("  {long_label}  ")),
+                targets: vec![
+                    WindowMaskTarget {
+                        app: "  WeChat  ".to_string(),
+                        title: Some("  机密群聊  ".to_string()),
+                    },
+                    WindowMaskTarget {
+                        app: "   ".to_string(),
+                        title: Some("ignored".to_string()),
+                    },
+                    WindowMaskTarget {
+                        app: "Slack".to_string(),
+                        title: Some("   ".to_string()),
+                    },
+                ],
+            },
+            WindowMaskGroup {
+                id: "work-1".to_string(), // duplicate id -> auto-assigned
+                name: "   ".to_string(),
+                enabled: false,
+                label: Some("   ".to_string()),
+                targets: vec![],
+            },
+        ];
+        validate_and_normalize_window_mask_groups(&mut groups).unwrap();
+        assert_eq!(groups[0].id, "work-1");
+        assert_eq!(groups[0].name, "工作敏感窗口");
+        assert_eq!(groups[0].label.as_ref().unwrap().chars().count(), 32);
+        assert_eq!(groups[0].targets.len(), 2);
+        assert_eq!(groups[0].targets[0].app, "WeChat");
+        assert_eq!(groups[0].targets[0].title.as_deref(), Some("机密群聊"));
+        assert_eq!(groups[0].targets[1].app, "Slack");
+        assert_eq!(groups[0].targets[1].title, None);
+        assert_eq!(groups[1].id, "mask-1");
+        assert_eq!(groups[1].name, "遮罩组 2");
+        assert_eq!(groups[1].label, None);
+
+        // Bounds enforcement: > 16 groups or > 32 targets/group rejected
+        let mut too_many_groups: Vec<WindowMaskGroup> = (0..17)
+            .map(|i| WindowMaskGroup {
+                id: format!("g{i}"),
+                name: format!("Group {i}"),
+                enabled: true,
+                label: None,
+                targets: vec![],
+            })
+            .collect();
+        assert!(validate_and_normalize_window_mask_groups(&mut too_many_groups).is_err());
+
+        let mut too_many_targets = vec![WindowMaskGroup {
+            id: "g0".to_string(),
+            name: "Huge".to_string(),
+            enabled: true,
+            label: None,
+            targets: (0..33)
+                .map(|i| WindowMaskTarget {
+                    app: format!("App{i}"),
+                    title: None,
+                })
+                .collect(),
+        }];
+        assert!(validate_and_normalize_window_mask_groups(&mut too_many_targets).is_err());
+
+        // YAML roundtrip
+        let cfg = UserConfigFile {
+            window_mask_enabled: true,
+            window_mask_label: "机密".to_string(),
+            window_mask_groups: groups.clone(),
+            hotkey_record_cancel_key: "ctrl+esc".to_string(),
+            ..UserConfigFile::default()
+        };
+        let yaml = cfg.to_yaml_string().unwrap();
+        let parsed = UserConfigFile::from_yaml_str(&yaml).unwrap();
+        assert_eq!(parsed.window_mask_label, "机密");
+        assert_eq!(parsed.window_mask_groups, groups);
+        assert_eq!(parsed.hotkey_record_cancel_key, "ctrl+esc");
     }
 }

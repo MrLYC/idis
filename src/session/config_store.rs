@@ -204,6 +204,10 @@ impl SessionRegistry {
             annotation_require_approval: self.is_annotation_approval_required(),
             web_control_toggle_hotkey: self.web_control_toggle_hotkey(),
             exit_annotation_hotkey: self.exit_annotation_hotkey(),
+            hotkey_record_cancel_key: self.hotkey_record_cancel_key(),
+            window_mask_enabled: self.is_privacy_blur_enabled(),
+            window_mask_label: self.window_mask_label(),
+            window_mask_groups: self.window_mask_groups(),
             global_hotkeys: self.global_hotkeys(),
             annotation_hotkeys: None,
             client_cursor: self.is_client_cursor(),
@@ -503,16 +507,19 @@ impl SessionRegistry {
         *self.web_control_toggle_hotkey.lock().unwrap() =
             eff_cfg.web_control_toggle_hotkey.clone();
         *self.exit_annotation_hotkey.lock().unwrap() = eff_cfg.exit_annotation_hotkey.clone();
+        *self.hotkey_record_cancel_key.lock().unwrap() =
+            eff_cfg.hotkey_record_cancel_key.clone();
+        self.privacy_blur_enabled
+            .store(eff_cfg.window_mask_enabled, Ordering::Release);
+        *self.window_mask_label.lock().unwrap() = eff_cfg.window_mask_label.clone();
+        *self.window_mask_groups.lock().unwrap() = eff_cfg.window_mask_groups.clone();
+        self.sync_window_mask_after_config_apply();
         self.bump_and_notify_annotation_config_change();
         {
             let mut hk = self.global_hotkeys.lock().unwrap();
             *hk = eff_cfg.global_hotkeys.clone();
         }
-        if self.backend.supports_global_hotkeys() {
-            let bindings =
-                crate::user_config::resolve_global_hotkey_bindings(&eff_cfg.global_hotkeys);
-            self.backend.set_global_hotkeys(&bindings);
-        }
+        self.sync_global_hotkeys_to_backend(&eff_cfg.global_hotkeys);
         if prev_allow && !eff_cfg.allow_input {
             self.release_all_stuck_mouse_buttons();
             self.revoke_web_controller("allow_input_disabled");

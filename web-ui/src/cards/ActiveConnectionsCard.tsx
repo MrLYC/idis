@@ -215,7 +215,6 @@ interface IpadSessionRowProps {
   ipadMirrorScreen: string | undefined;
   supportsVd: boolean;
   lowPower: boolean;
-  allowAnnotations: boolean;
   annotPalette: string[];
   annotPaletteNames: string[];
   onAssignScreen: (key: string, val: string, el: HTMLSelectElement, prevVal: string) => void;
@@ -231,7 +230,6 @@ function IpadSessionRow({
   ipadMirrorScreen,
   supportsVd,
   lowPower,
-  allowAnnotations,
   annotPalette,
   annotPaletteNames,
   onAssignScreen,
@@ -329,11 +327,17 @@ function IpadSessionRow({
           <button
             type="button"
             class={sess.annotation_draw_mode ? 'warn' : undefined}
-            disabled={!sess.authorized || !allowAnnotations}
-            title={sess.annotation_draw_mode ? '点击退出 iPad 直画涂鸦模式' : '开启后在 iPad 上直接涂鸦（不移动电脑光标）'}
+            disabled={!sess.authorized}
+            title={
+              !sess.authorized
+                ? '设备尚未完成握手授权'
+                : sess.annotation_draw_mode
+                  ? '点击退出 iPad 直画涂鸦模式'
+                  : '开启后在 iPad 上直接涂鸦（不移动电脑光标）'
+            }
             onClick={() => onToggleDraw(sess)}
           >
-            {sess.annotation_draw_mode ? '退出涂鸦' : 'iPad涂鸦'}
+            {sess.annotation_draw_mode ? '退出涂鸦' : '涂鸦'}
           </button>
           <button type="button" class="danger" onClick={() => onDisconnect(sess.key)}>
             断开
@@ -351,7 +355,6 @@ interface IpadSessionsSectionProps {
   ipadMirrorScreen: string | undefined;
   supportsVd: boolean;
   lowPower: boolean;
-  allowAnnotations: boolean;
   annotPalette: string[];
   annotPaletteNames: string[];
   onRefresh: () => Promise<void>;
@@ -364,7 +367,6 @@ function IpadSessionsSection({
   ipadMirrorScreen,
   supportsVd,
   lowPower,
-  allowAnnotations,
   annotPalette,
   annotPaletteNames,
   onRefresh,
@@ -408,10 +410,10 @@ function IpadSessionsSection({
   return (
     <>
       <div class="conn-section-hd" style={{ marginTop: '4px' }}>
-        <span>iPad / 扩展屏设备</span>
+        <span>设备</span>
         {sessions.length > 0 && (
           <ConfirmButton
-            label="断开全部设备"
+            label="全部断开"
             confirmLabel="确认断开全部设备？"
             onConfirm={() => disconnectSession('*')}
           />
@@ -443,7 +445,6 @@ function IpadSessionsSection({
                   ipadMirrorScreen={ipadMirrorScreen}
                   supportsVd={supportsVd}
                   lowPower={lowPower}
-                  allowAnnotations={allowAnnotations}
                   annotPalette={annotPalette}
                   annotPaletteNames={annotPaletteNames}
                   onAssignScreen={(key, val, el, prevVal) => void assignIpadScreen(key, val, el, prevVal)}
@@ -856,10 +857,10 @@ function WebViewersSection({
   return (
     <>
       <div class="conn-section-hd">
-        <span>在线网页观众</span>
+        <span>网页</span>
         {viewers.length > 0 && (
           <ConfirmButton
-            label="断开全部网页观众"
+            label="全部断开"
             confirmLabel="确认踢出全部网页观众？"
             onConfirm={() => kickViewer(null)}
           />
@@ -1142,9 +1143,14 @@ function AnnotationsControlSection({
             class={activeHostDraw?.screen_id === annotScreen ? 'warn' : 'primary'}
             style={{ padding: '4px 10px', fontSize: '12px' }}
             disabled={annotBusy}
+            title={
+              activeHostDraw?.screen_id === annotScreen
+                ? `退出本机屏幕涂鸦（也可按 ${exitHotkeyLabel}）`
+                : '在本机屏幕上直接涂鸦'
+            }
             onClick={() => void toggleHostDraw()}
           >
-            {activeHostDraw?.screen_id === annotScreen ? `退出本机涂鸦 (${exitHotkeyLabel})` : '在本机屏幕涂鸦'}
+            {activeHostDraw?.screen_id === annotScreen ? '退出涂鸦' : '涂鸦'}
           </button>
         )}
         <button
@@ -1153,7 +1159,7 @@ function AnnotationsControlSection({
           style={{ padding: '4px 10px', fontSize: '12px' }}
           onClick={() => void undoScreenAnnotation()}
         >
-          撤销一笔
+          撤销
         </button>
         <button
           type="button"
@@ -1161,7 +1167,7 @@ function AnnotationsControlSection({
           style={{ padding: '4px 10px', fontSize: '12px' }}
           onClick={() => void clearScreenAnnotations(false)}
         >
-          清当前屏
+          清屏
         </button>
         <button
           type="button"
@@ -1183,9 +1189,6 @@ function AnnotationsControlSection({
           ))}
         </div>
       )}
-      <div style={{ color: 'var(--muted)', fontSize: '11px', marginTop: '4px' }}>
-        每位网页观众与 iPad 连接后自动分配专属中国传统色（茜红、霁蓝、竹青等），多人可同时涂鸦；iPad 原生扩展屏可通过边缘手势或上方「iPad涂鸦」直画且不移动电脑光标，所有快捷键均可在「操控手势 → 快捷键管理」统一配置。
-      </div>
     </div>
   );
 }
@@ -1249,7 +1252,6 @@ export function ActiveConnectionsCard({ state, onRefresh }: ActiveConnectionsCar
         ipadMirrorScreen={s.ipad_mirror_screen}
         supportsVd={supportsVd}
         lowPower={lowPower}
-        allowAnnotations={allowAnnotations}
         annotPalette={annotPalette}
         annotPaletteNames={annotPaletteNames}
         onRefresh={onRefresh}

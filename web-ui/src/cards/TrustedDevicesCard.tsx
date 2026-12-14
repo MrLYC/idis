@@ -377,10 +377,10 @@ function TrustedDeviceRow({
           {prefTxt && (
             <button
               type="button"
-              title="清除该设备的独立偏好，恢复跟随全局设置"
+              title="重置该设备的独立偏好，恢复跟随全局设置"
               onClick={() => void onClearPrefs(t.fingerprint)}
             >
-              清偏好
+              重置偏好
             </button>
           )}
           <ConfirmButton
@@ -506,8 +506,8 @@ export function TrustedDevicesCard({ state, syncGen = 0, onRefresh }: TrustedDev
     postTrustedAction(
       '/api/admin/trusted/clear-prefs',
       { fingerprint: fp },
-      '已清除该设备的独立偏好',
-      '清除偏好失败',
+      '已重置该设备的独立偏好',
+      '重置偏好失败',
       showToast,
       onRefresh,
     );

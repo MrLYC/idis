@@ -241,12 +241,26 @@ export interface InputStats {
   gestures_triggered?: number;
 }
 
+export interface WindowMaskTarget {
+  app: string;
+  title?: string | null;
+}
+
+export interface WindowMaskGroup {
+  id: string;
+  name: string;
+  enabled: boolean;
+  label?: string | null;
+  targets: WindowMaskTarget[];
+}
+
 export interface AdminSettings {
   allow_input: boolean;
   allow_annotations?: boolean;
   annotation_require_approval?: boolean;
   web_control_toggle_hotkey?: string;
   exit_annotation_hotkey?: string;
+  hotkey_record_cancel_key?: string;
   global_hotkeys?: GlobalHotkeyEntry[];
   global_hotkeys_supported?: boolean;
   last_hotkey?: LastHotkeyInfo | null;
@@ -294,6 +308,8 @@ export interface AdminSettings {
   host_hud?: HostHudConfig;
   privacy_blur_enabled?: boolean;
   privacy_blurred_windows?: number[];
+  window_mask_label?: string;
+  window_mask_groups?: WindowMaskGroup[];
   power_policy?: PowerPolicyConfig;
   low_power_policy?: LowPowerConfig;
   polling?: PollingConfig;
@@ -598,6 +614,7 @@ export type GlobalHotkeyActionKind =
   | 'clear_annotations'
   | 'toggle_privacy_blur'
   | 'identify_displays'
+  | 'show_screen_status'
   | 'hotkey'
   | 'right_click'
   | 'scroll';

@@ -14,7 +14,10 @@ mod tests;
 pub use auto_screenshot::AutoScreenshotStatus;
 pub use flow_control::{FlowControl, WebStreamSubscription};
 pub use gestures::LastGestureSnapshot;
-pub use web_screen::{is_window_target_screen, normalize_target_screen_id, ScreenTarget};
+pub use web_screen::{
+    is_window_target_screen, normalize_target_screen_id, window_matches_mask_group, ScreenTarget,
+    WindowMaskUpdate, WindowMaskUpdateResult,
+};
 pub use window_routing::{
     ScreenTargetInfo, StandaloneVirtualDisplayInfo, MAX_STANDALONE_VIRTUAL_DISPLAYS,
 };
@@ -403,6 +406,15 @@ pub(super) struct HostHudIdentifyState {
     pub items: Vec<(u32, usize, String, String)>,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct HostHudStatusCardState {
+    pub display_id: u32,
+    pub title: String,
+    pub lines: Vec<String>,
+    pub ts_ms: u64,
+    pub duration_ms: u64,
+}
+
 pub struct SessionRegistry {
     config: AppConfig,
     backend: Arc<dyn DisplayBackend>,
@@ -426,19 +438,25 @@ pub struct SessionRegistry {
     annotation_require_approval: AtomicBool,
     web_control_toggle_hotkey: Mutex<String>,
     exit_annotation_hotkey: Arc<Mutex<String>>,
+    hotkey_record_cancel_key: Mutex<String>,
     viewer_annotation_grants: Mutex<HashSet<u64>>,
     viewer_annotation_requests: Mutex<HashSet<u64>>,
     annotations: Arc<Mutex<annotation::AnnotationStore>>,
     annotation_version: Arc<AtomicU64>,
     host_draw_lock_epoch: Arc<AtomicU64>,
     global_hotkeys: Mutex<Vec<crate::user_config::GlobalHotkeyEntry>>,
+    global_hotkey_failures: Mutex<Vec<String>>,
     last_hotkey: Mutex<Option<annotation::LastHotkeySnapshot>>,
     host_hud: Mutex<crate::user_config::HostHudConfig>,
     privacy_blur_enabled: Arc<AtomicBool>,
     privacy_blurred_windows: Arc<Mutex<HashSet<u32>>>,
+    window_mask_label: Arc<Mutex<String>>,
+    window_mask_groups: Arc<Mutex<Vec<crate::user_config::WindowMaskGroup>>>,
+    window_mask_overlay_warned: AtomicBool,
     click_ripples: Arc<Mutex<HashMap<String, Vec<ClickRipple>>>>,
     host_hud_osd: Mutex<Option<HostHudOsdState>>,
     host_hud_identify: Mutex<Option<HostHudIdentifyState>>,
+    host_hud_status_card: Mutex<Option<HostHudStatusCardState>>,
     client_cursor: Arc<AtomicBool>,
     sidecar_touch: Arc<AtomicBool>,
     web_client_cursor: Arc<AtomicBool>,
@@ -596,6 +614,10 @@ struct ResolvedPathsAndPresets {
     annotation_require_approval: bool,
     web_control_toggle_hotkey: String,
     exit_annotation_hotkey: String,
+    hotkey_record_cancel_key: String,
+    window_mask_enabled: bool,
+    window_mask_label: String,
+    window_mask_groups: Vec<crate::user_config::WindowMaskGroup>,
     global_hotkeys: Vec<crate::user_config::GlobalHotkeyEntry>,
 }
 
@@ -1320,6 +1342,16 @@ fn resolve_paths_and_presets(
     let exit_annotation_hotkey = loaded_yaml
         .map(|y| y.exit_annotation_hotkey.clone())
         .unwrap_or_else(crate::user_config::default_exit_annotation_hotkey);
+    let hotkey_record_cancel_key = loaded_yaml
+        .map(|y| y.hotkey_record_cancel_key.clone())
+        .unwrap_or_else(crate::user_config::default_hotkey_record_cancel_key);
+    let window_mask_enabled = loaded_yaml.map(|y| y.window_mask_enabled).unwrap_or(true);
+    let window_mask_label = loaded_yaml
+        .map(|y| y.window_mask_label.clone())
+        .unwrap_or_else(crate::user_config::default_window_mask_label);
+    let window_mask_groups = loaded_yaml
+        .map(|y| y.window_mask_groups.clone())
+        .unwrap_or_default();
     let global_hotkeys = loaded_yaml
         .map(|y| y.global_hotkeys.clone())
         .unwrap_or_else(crate::user_config::default_global_hotkeys);
@@ -1337,6 +1369,10 @@ fn resolve_paths_and_presets(
         annotation_require_approval,
         web_control_toggle_hotkey,
         exit_annotation_hotkey,
+        hotkey_record_cancel_key,
+        window_mask_enabled,
+        window_mask_label,
+        window_mask_groups,
         global_hotkeys,
     }
 }
@@ -1378,6 +1414,7 @@ fn apply_host_annotation_kind(
                 if let Some(ref mut cur_hd) = store.host_draw {
                     cur_hd.active_stroke_id = Some(sid);
                 }
+                crate::metrics::inc_annotations_strokes();
                 true
             } else {
                 false
@@ -1420,6 +1457,8 @@ struct HostAnnotCbCtx {
     low_power: Arc<AtomicBool>,
     privacy_blur_enabled: Arc<AtomicBool>,
     privacy_blurred_windows: Arc<Mutex<HashSet<u32>>>,
+    window_mask_label: Arc<Mutex<String>>,
+    window_mask_groups: Arc<Mutex<Vec<crate::user_config::WindowMaskGroup>>>,
     click_ripples: Arc<Mutex<HashMap<String, Vec<ClickRipple>>>>,
     activity_signal: Arc<(Mutex<u64>, Condvar)>,
     web_subscribers: Arc<Mutex<Vec<WebSubscriberEntry>>>,
@@ -1474,6 +1513,16 @@ fn install_host_annotation_callback(ctx: HostAnnotCbCtx) {
         let low_power = ctx.low_power.load(Ordering::Acquire);
         let privacy_blur_enabled = ctx.privacy_blur_enabled.load(Ordering::Acquire);
         let privacy_window_ids = snapshot_sorted_privacy_windows(&ctx.privacy_blurred_windows);
+        let privacy_mask_label = ctx
+            .window_mask_label
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| crate::user_config::default_window_mask_label());
+        let privacy_window_rules = ctx
+            .window_mask_groups
+            .lock()
+            .map(|g| web_screen::build_privacy_window_rules_json(&g))
+            .unwrap_or_default();
         let payload_opt: Option<(u32, String)> = {
             let Ok(mut store) = ctx.annotations.lock() else {
                 return;
@@ -1493,6 +1542,10 @@ fn install_host_annotation_callback(ctx: HostAnnotCbCtx) {
             };
             if changed {
                 ctx.annotation_version.store(store.version(), Ordering::Release);
+                if kind != 1 {
+                    let (_, total_strokes) = store.screen_summaries(now_ms);
+                    crate::metrics::set_annotations_active_strokes(total_strokes);
+                }
                 let draw_now = store
                     .host_draw
                     .as_ref()
@@ -1515,6 +1568,8 @@ fn install_host_annotation_callback(ctx: HostAnnotCbCtx) {
                     "ripples": ripples,
                     "privacy_blur_enabled": privacy_blur_enabled,
                     "privacy_window_ids": privacy_window_ids,
+                    "privacy_mask_label": privacy_mask_label,
+                    "privacy_window_rules": privacy_window_rules,
                     "low_power": low_power,
                 })
                 .to_string();
@@ -1601,8 +1656,10 @@ impl SessionRegistry {
         let lock_state_epoch = Arc::new(AtomicU64::new(1));
         let host_draw_lock_epoch = Arc::new(AtomicU64::new(1));
         let low_power = Arc::new(AtomicBool::new(ctrl.low_power));
-        let privacy_blur_enabled = Arc::new(AtomicBool::new(true));
+        let privacy_blur_enabled = Arc::new(AtomicBool::new(extra.window_mask_enabled));
         let privacy_blurred_windows = Arc::new(Mutex::new(HashSet::new()));
+        let window_mask_label = Arc::new(Mutex::new(extra.window_mask_label));
+        let window_mask_groups = Arc::new(Mutex::new(extra.window_mask_groups));
         let click_ripples: Arc<Mutex<HashMap<String, Vec<ClickRipple>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let sessions: Arc<Mutex<HashMap<String, ClientSession>>> =
@@ -1628,15 +1685,12 @@ impl SessionRegistry {
             low_power: low_power.clone(),
             privacy_blur_enabled: privacy_blur_enabled.clone(),
             privacy_blurred_windows: privacy_blurred_windows.clone(),
+            window_mask_label: window_mask_label.clone(),
+            window_mask_groups: window_mask_groups.clone(),
             click_ripples: click_ripples.clone(),
             activity_signal: activity_signal.clone(),
             web_subscribers: web_subscribers.clone(),
         });
-        if backend.supports_global_hotkeys() {
-            let bindings =
-                crate::user_config::resolve_global_hotkey_bindings(&extra.global_hotkeys);
-            backend.set_global_hotkeys(&bindings);
-        }
         let reg = Self {
             config,
             backend,
@@ -1660,19 +1714,25 @@ impl SessionRegistry {
             annotation_require_approval: AtomicBool::new(extra.annotation_require_approval),
             web_control_toggle_hotkey: Mutex::new(extra.web_control_toggle_hotkey),
             exit_annotation_hotkey,
+            hotkey_record_cancel_key: Mutex::new(extra.hotkey_record_cancel_key),
             viewer_annotation_grants: Mutex::new(HashSet::new()),
             viewer_annotation_requests: Mutex::new(HashSet::new()),
             annotations,
             annotation_version,
             host_draw_lock_epoch,
             global_hotkeys: Mutex::new(extra.global_hotkeys),
+            global_hotkey_failures: Mutex::new(Vec::new()),
             last_hotkey: Mutex::new(None),
             host_hud: Mutex::new(init_host_hud),
             privacy_blur_enabled,
             privacy_blurred_windows,
+            window_mask_label,
+            window_mask_groups,
+            window_mask_overlay_warned: AtomicBool::new(false),
             click_ripples,
             host_hud_osd: Mutex::new(None),
             host_hud_identify: Mutex::new(None),
+            host_hud_status_card: Mutex::new(None),
             client_cursor: Arc::new(AtomicBool::new(ctrl.client_cursor)),
             sidecar_touch: Arc::new(AtomicBool::new(ctrl.sidecar_touch)),
             web_client_cursor: Arc::new(AtomicBool::new(ctrl.web_client_cursor)),
@@ -1766,6 +1826,9 @@ impl SessionRegistry {
             tty_reader_started: AtomicBool::new(false),
             cached_shareable_windows: Mutex::new(None),
         };
+        reg.sync_global_hotkeys_to_backend(&reg.global_hotkeys());
+        reg.sync_window_mask_metrics();
+        reg.maybe_warn_window_mask_overlay_unavailable();
         if !extra.virtual_displays.is_empty() {
             reg.restore_virtual_displays_from_config(&extra.virtual_displays);
         }
@@ -2493,14 +2556,52 @@ impl SessionRegistry {
         snapshot_sorted_privacy_windows(&self.privacy_blurred_windows)
     }
 
+    pub fn window_mask_label(&self) -> String {
+        self.window_mask_label.lock().unwrap().clone()
+    }
+
+    pub fn window_mask_groups(&self) -> Vec<crate::user_config::WindowMaskGroup> {
+        self.window_mask_groups.lock().unwrap().clone()
+    }
+
+    pub fn hotkey_record_cancel_key(&self) -> String {
+        self.hotkey_record_cancel_key.lock().unwrap().clone()
+    }
+
+    pub fn global_hotkey_failures(&self) -> Vec<String> {
+        self.global_hotkey_failures.lock().unwrap().clone()
+    }
+
+    pub fn annotation_pending_requests_count(&self) -> usize {
+        self.viewer_annotation_requests
+            .lock()
+            .map(|r| r.len())
+            .unwrap_or(0)
+    }
+
     pub fn is_window_privacy_protected(&self, window_id: u32) -> bool {
-        window_id != 0
-            && self.is_privacy_blur_enabled()
-            && self
-                .privacy_blurred_windows
-                .lock()
-                .ok()
-                .is_some_and(|s| s.contains(&window_id))
+        if window_id == 0 || !self.is_privacy_blur_enabled() {
+            return false;
+        }
+        if self
+            .privacy_blurred_windows
+            .lock()
+            .ok()
+            .is_some_and(|s| s.contains(&window_id))
+        {
+            return true;
+        }
+        let groups = self.window_mask_groups();
+        let has_enabled_targets = groups
+            .iter()
+            .any(|g| g.enabled && !g.targets.is_empty());
+        if !has_enabled_targets {
+            return false;
+        }
+        self.list_shareable_windows()
+            .iter()
+            .find(|w| w.id == window_id)
+            .is_some_and(|w| web_screen::window_matches_mask_group(w, &groups))
     }
 }
 

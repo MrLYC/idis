@@ -1577,3 +1577,111 @@ fn pareto_probes_tcc_inactive_vd_sidecar_tap_and_recovered_log_suppression() {
     let perm_node = r_rec.nodes.iter().find(|n| n.id == "permissions").unwrap();
     assert!(perm_node.evidence.iter().any(|e| e.summary.contains("已恢复")));
 }
+
+#[test]
+fn v082_live_probes_and_log_code_bindings_cover_hotkeys_mask_and_annotations() {
+    let now = 1_700_050_000u64;
+    let base_rt = RuntimeDiagnosticInput {
+        version: "0.8.2".into(),
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        screen_recording_required: true,
+        screen_recording_granted: true,
+        accessibility_required: true,
+        accessibility_granted: true,
+        allow_input: true,
+        wifi_enabled: true,
+        lan_ip_count: 1,
+        viewer_listener_active: true,
+        ..Default::default()
+    };
+
+    // 1) Global hotkey registration failures -> Warn root-cause on `input_gestures`
+    let rt_hk = RuntimeDiagnosticInput {
+        global_hotkey_failures: vec!["ctrl+alt+a".into(), "cmd+shift+d".into()],
+        ..base_rt.clone()
+    };
+    let r_hk = analyze_at(now, DiagnosticSymptom::Auto, &rt_hk, &[], &[]);
+    assert_eq!(r_hk.overall_status, Severity::Warn);
+    assert!(r_hk.root_cause_ids.contains(&"input_gestures".to_string()));
+    let input_node = r_hk.nodes.iter().find(|n| n.id == "input_gestures").unwrap();
+    assert!(input_node
+        .evidence
+        .iter()
+        .any(|e| e.remediation.contains("操控手势 → 快捷键管理")));
+
+    // 2) Active window mask rules without platform overlay support -> Warn on `window_share`
+    let rt_mask_unavail = RuntimeDiagnosticInput {
+        window_mask_active_rules: 3,
+        window_mask_matched_windows: 1,
+        window_mask_overlay_supported: false,
+        ..base_rt.clone()
+    };
+    let r_mask = analyze_at(now, DiagnosticSymptom::Auto, &rt_mask_unavail, &[], &[]);
+    assert_eq!(r_mask.overall_status, Severity::Warn);
+    assert!(r_mask.root_cause_ids.contains(&"window_share".to_string()));
+
+    // Supported overlay stays Ok
+    let rt_mask_ok = RuntimeDiagnosticInput {
+        window_mask_active_rules: 3,
+        window_mask_matched_windows: 2,
+        window_mask_overlay_supported: true,
+        ..base_rt.clone()
+    };
+    assert_eq!(
+        analyze_at(now, DiagnosticSymptom::Auto, &rt_mask_ok, &[], &[]).overall_status,
+        Severity::Ok
+    );
+
+    // 3) Pending annotation approval requests -> Info hint (never Warn/root cause)
+    let rt_annot = RuntimeDiagnosticInput {
+        annotation_pending_requests: 2,
+        ..base_rt.clone()
+    };
+    let r_annot = analyze_at(now, DiagnosticSymptom::Auto, &rt_annot, &[], &[]);
+    assert_eq!(r_annot.overall_status, Severity::Info);
+    assert!(r_annot.root_cause_ids.is_empty());
+    let auth_node = r_annot.nodes.iter().find(|n| n.id == "auth_lock").unwrap();
+    assert!(auth_node.evidence.iter().any(|e| e.summary.contains("涂鸦权限审批")));
+
+    // 4) Structured LogCode bindings: IDIS-3405 -> input_gestures; IDIS-2104 & IDIS-2105 -> window_share
+    let logs = vec![
+        LogEntry {
+            ts: now - 5,
+            level: "WARN".into(),
+            target: "idis::events".into(),
+            event_id: Some("IDIS-3405".into()),
+            message: "[IDIS-3405] [hotkey] Failed to register global hotkey 'ctrl+alt+a'".into(),
+        },
+        LogEntry {
+            ts: now - 4,
+            level: "WARN".into(),
+            target: "idis::events".into(),
+            event_id: Some("IDIS-2104".into()),
+            message: "[IDIS-2104] [window-mask] Blocked window share".into(),
+        },
+        LogEntry {
+            ts: now - 3,
+            level: "WARN".into(),
+            target: "idis::events".into(),
+            event_id: Some("IDIS-2105".into()),
+            message: "[IDIS-2105] [window-mask] Native window mask overlay unavailable".into(),
+        },
+    ];
+    let r_logs = analyze_at(now, DiagnosticSymptom::Auto, &base_rt, &logs, &[]);
+    assert_eq!(r_logs.overall_status, Severity::Warn);
+    let log_input = r_logs.nodes.iter().find(|n| n.id == "input_gestures").unwrap();
+    assert!(log_input
+        .evidence
+        .iter()
+        .any(|e| e.event_id.as_deref() == Some("IDIS-3405")));
+    let log_ws = r_logs.nodes.iter().find(|n| n.id == "window_share").unwrap();
+    assert!(log_ws
+        .evidence
+        .iter()
+        .any(|e| e.event_id.as_deref() == Some("IDIS-2104")));
+    assert!(log_ws
+        .evidence
+        .iter()
+        .any(|e| e.event_id.as_deref() == Some("IDIS-2105")));
+}

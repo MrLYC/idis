@@ -787,6 +787,75 @@ fn probe_p2p_and_screenshot(rt: &RuntimeDiagnosticInput, evidence_map: &mut Evid
     }
 }
 
+fn probe_hotkeys_mask_and_annotations(
+    rt: &RuntimeDiagnosticInput,
+    evidence_map: &mut EvidenceMap,
+) {
+    if !rt.global_hotkey_failures.is_empty() {
+        let sample: Vec<String> = rt
+            .global_hotkey_failures
+            .iter()
+            .take(8)
+            .map(|k| scrub_text(k))
+            .collect();
+        push_evidence(
+            evidence_map,
+            "input_gestures",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Warn,
+                event_id: None,
+                summary: format!(
+                    "有 {} 条全局快捷键注册失败（可能与系统或其他应用冲突）",
+                    rt.global_hotkey_failures.len()
+                ),
+                detail: format!("注册失败的按键组合：{}", sample.join("、")),
+                remediation: "请在「操控手势 → 快捷键管理」中为冲突的快捷键更换按键组合，或停用不需要的条目。".into(),
+                source_hint: "src/session/web_screen/mod.rs".into(),
+                count: rt.global_hotkey_failures.len(),
+            },
+        );
+    }
+    if rt.window_mask_active_rules > 0 && !rt.window_mask_overlay_supported {
+        push_evidence(
+            evidence_map,
+            "window_share",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Warn,
+                event_id: None,
+                summary: "当前平台不支持原生窗口遮罩层，已启用的窗口遮罩规则无法实时生效".into(),
+                detail: format!(
+                    "已配置 {} 条生效中的遮罩规则（当前匹配 {} 个窗口），但系统不支持原生窗口遮罩叠加层。",
+                    rt.window_mask_active_rules, rt.window_mask_matched_windows
+                ),
+                remediation: "实时原生窗口遮罩目前仅支持 macOS；在当前平台请优先使用单窗口共享或提前隐藏敏感窗口。".into(),
+                source_hint: "src/session/web_screen/mod.rs".into(),
+                count: rt.window_mask_active_rules,
+            },
+        );
+    }
+    if rt.annotation_pending_requests > 0 {
+        push_evidence(
+            evidence_map,
+            "auth_lock",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Info,
+                event_id: None,
+                summary: format!(
+                    "有 {} 位观众正在等待屏幕涂鸦权限审批",
+                    rt.annotation_pending_requests
+                ),
+                detail: "管理员开启「涂鸦需审批」后，观众需获得放行才能在共享画面上标注。".into(),
+                remediation: "前往「在线连接」或页面顶部审批横幅，点击「允许涂鸦」或「拒绝」。".into(),
+                source_hint: "src/session/annotation.rs".into(),
+                count: rt.annotation_pending_requests,
+            },
+        );
+    }
+}
+
 fn collect_live_runtime_probes(
     symptom: DiagnosticSymptom,
     rt: &RuntimeDiagnosticInput,
@@ -801,6 +870,7 @@ fn collect_live_runtime_probes(
     probe_congestion_and_pause(symptom, rt, evidence_map);
     probe_input_gestures(symptom, rt, evidence_map);
     probe_p2p_and_screenshot(rt, evidence_map);
+    probe_hotkeys_mask_and_annotations(rt, evidence_map);
 }
 
 // Live-state recovery overrides: when real-time OS/session probes prove a previous transient

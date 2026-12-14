@@ -18,6 +18,31 @@ interface ViewerAnnotStroke {
   finished: boolean;
 }
 
+interface LocalActiveStroke {
+  color: string;
+  width: number;
+  laser: boolean;
+  points: [number, number][];
+}
+
+interface LocalHandoffStroke extends LocalActiveStroke {
+  finishedAt: number;
+  serverAckAt: number;
+  videoFramesAfterAck: number;
+  fadeStartAt: number;
+}
+
+type VideoWithFrameCallback = HTMLVideoElement & {
+  requestVideoFrameCallback?: (cb: () => void) => number;
+  cancelVideoFrameCallback?: (handle: number) => void;
+};
+
+const ANNOT_MAX_HANDOFF_STROKES = 16;
+const ANNOT_HANDOFF_VIDEO_FRAMES = 2;
+const ANNOT_HANDOFF_ACK_FALLBACK_MS = 360;
+const ANNOT_HANDOFF_SAFETY_TIMEOUT_MS = 900;
+const ANNOT_HANDOFF_FADE_MS = 90;
+
 const ANNOT_DEFAULT_PALETTE = [
   '#C85C5C',
   '#5286B8',
@@ -59,16 +84,20 @@ let annotWidth = 4.0;
 let annotPalette: string[] = [...ANNOT_DEFAULT_PALETTE];
 let annotPaletteNames: string[] = [...ANNOT_DEFAULT_PALETTE_NAMES];
 let annotServerStrokes: ViewerAnnotStroke[] = [];
+let annotMyAuthorId: number | null = null;
 
 function getAnnotColorName(hex: string): string {
   const idx = annotPalette.findIndex((c) => c.toUpperCase() === hex.toUpperCase());
   return idx >= 0 && annotPaletteNames[idx] ? annotPaletteNames[idx] : hex;
 }
 
-// Local optimistic in-flight stroke (for 0ms tactile feedback) + short post-finish handoff buffer
+// Local optimistic in-flight stroke (for 0ms tactile feedback) + bounded post-finish handoff queue
 let annotDrawing = false;
 let annotActivePointerId: number | null = null;
-let annotLocalStroke: { color: string; width: number; laser: boolean; points: [number, number][]; finishedAt: number } | null = null;
+let annotActiveStroke: LocalActiveStroke | null = null;
+let annotHandoffStrokes: LocalHandoffStroke[] = [];
+let annotVideoFrameCbId: number | null = null;
+let annotVideoFrameCbVideo: VideoWithFrameCallback | null = null;
 let annotPendingMovePts: [number, number][] = [];
 let annotMoveRaf = 0;
 let annotRenderRaf = 0;
@@ -200,7 +229,7 @@ function updateAnnotUi() {
   if (laserBtn) {
     laserBtn.setAttribute('aria-pressed', annotLaser ? 'true' : 'false');
     laserBtn.classList.toggle('primary', annotLaser);
-    laserBtn.textContent = annotLaser ? '✦ 激光笔' : '✏ 画笔';
+    laserBtn.textContent = annotLaser ? '激光笔' : '画笔';
   }
   renderAnnotSwatches();
 }
@@ -257,10 +286,100 @@ function syncAnnotStatePermissions(meta: Record<string, any>) {
   }
 }
 
+function stopAnnotVideoFrameWatch() {
+  if (annotVideoFrameCbId !== null && annotVideoFrameCbVideo) {
+    try {
+      annotVideoFrameCbVideo.cancelVideoFrameCallback?.(annotVideoFrameCbId);
+    } catch {}
+  }
+  annotVideoFrameCbId = null;
+  annotVideoFrameCbVideo = null;
+}
+
+function hasPendingVideoFrameHandoff(): boolean {
+  return annotNativeOverlay && annotHandoffStrokes.some(
+    (s) => s.serverAckAt > 0 && s.fadeStartAt === 0 && s.videoFramesAfterAck < ANNOT_HANDOFF_VIDEO_FRAMES,
+  );
+}
+
+function onAnnotVideoFramePresented() {
+  annotVideoFrameCbId = null;
+  annotVideoFrameCbVideo = null;
+  for (const stroke of annotHandoffStrokes) {
+    if (stroke.serverAckAt > 0 && stroke.fadeStartAt === 0) {
+      stroke.videoFramesAfterAck += 1;
+    }
+  }
+  if (hasPendingVideoFrameHandoff()) {
+    ensureAnnotVideoFrameWatch();
+  }
+  scheduleAnnotRender();
+}
+
+function ensureAnnotVideoFrameWatch() {
+  if (annotVideoFrameCbId !== null || !hasPendingVideoFrameHandoff()) return;
+  const video = document.getElementById('screenVideo') as VideoWithFrameCallback | null;
+  if (!video || typeof video.requestVideoFrameCallback !== 'function') return;
+  annotVideoFrameCbVideo = video;
+  annotVideoFrameCbId = video.requestVideoFrameCallback(onAnnotVideoFramePresented);
+}
+
+function isAnnotPointNear(a: [number, number], b: [number, number], eps = 0.02): boolean {
+  return Math.abs(a[0] - b[0]) <= eps && Math.abs(a[1] - b[1]) <= eps;
+}
+
+function doesServerStrokeMatchHandoff(st: ViewerAnnotStroke, local: LocalHandoffStroke): boolean {
+  if (!st.finished) return false;
+  if (annotMyAuthorId !== null && st.author_id !== annotMyAuthorId) return false;
+  if (st.color.toUpperCase() !== local.color.toUpperCase() || !!st.laser !== !!local.laser) return false;
+  if (!st.points || st.points.length === 0 || local.points.length === 0) return false;
+  if (!isAnnotPointNear(st.points[0], local.points[0])) return false;
+  if (local.points.length < 512) {
+    return isAnnotPointNear(st.points[st.points.length - 1], local.points[local.points.length - 1]);
+  }
+  return true;
+}
+
+function isHandoffAckedByServer(
+  stroke: LocalHandoffStroke,
+  now: number,
+  hasMyUnfinished: boolean,
+): boolean {
+  if (annotServerStrokes.some((st) => doesServerStrokeMatchHandoff(st, stroke))) {
+    return true;
+  }
+  if (hasMyUnfinished) return false;
+  return stroke.finishedAt <= now;
+}
+
+function reconcileAnnotHandoffOnServerState(now: number) {
+  if (annotHandoffStrokes.length === 0) return;
+  const hasMyUnfinished = annotMyAuthorId !== null
+    && annotServerStrokes.some((st) => st.author_id === annotMyAuthorId && !st.finished);
+  if (!annotNativeOverlay) {
+    annotHandoffStrokes = annotHandoffStrokes.filter(
+      (stroke) => !isHandoffAckedByServer(stroke, now, hasMyUnfinished),
+    );
+    if (annotHandoffStrokes.length === 0) {
+      stopAnnotVideoFrameWatch();
+    }
+    return;
+  }
+  for (const stroke of annotHandoffStrokes) {
+    if (stroke.serverAckAt === 0 && isHandoffAckedByServer(stroke, now, hasMyUnfinished)) {
+      stroke.serverAckAt = now;
+    }
+  }
+  ensureAnnotVideoFrameWatch();
+}
+
 function handleAnnotationState(meta: Record<string, any>) {
   const prevHostDraw = annotHostDrawActive;
   annotNativeOverlay = !!meta.native_overlay;
   annotHostDrawActive = !!(meta.host_draw_active ?? meta.host_drawing);
+  if (typeof meta.my_author_id === 'number' && Number.isFinite(meta.my_author_id)) {
+    annotMyAuthorId = meta.my_author_id;
+  }
   if (typeof meta.control_toggle_hotkey === 'string') {
     applyServerControlToggleHotkey(meta.control_toggle_hotkey);
   }
@@ -278,6 +397,7 @@ function handleAnnotationState(meta: Record<string, any>) {
     annotPaletteNames = meta.palette_names.filter((c: unknown) => typeof c === 'string') as string[];
   }
   annotServerStrokes = Array.isArray(meta.strokes) ? meta.strokes : [];
+  reconcileAnnotHandoffOnServerState(Date.now());
   bindAnnotCanvasEvents();
   syncAnnotCanvasLayout();
   updateAnnotUi();
@@ -292,7 +412,10 @@ function resetAnnotSessionState() {
   annotDrawing = false;
   annotActivePointerId = null;
   annotPendingDown = null;
-  annotLocalStroke = null;
+  annotActiveStroke = null;
+  annotHandoffStrokes = [];
+  annotMyAuthorId = null;
+  stopAnnotVideoFrameWatch();
   annotPendingMovePts = [];
   annotLastTap = null;
   annotActiveTouchIds.clear();
@@ -379,7 +502,13 @@ function sendAnnotWs(payload: Record<string, unknown>) {
 }
 
 function undoMyAnnotation(showHint = false) {
-  annotLocalStroke = null;
+  annotActiveStroke = null;
+  if (annotHandoffStrokes.length > 0) {
+    annotHandoffStrokes.pop();
+    if (annotHandoffStrokes.length === 0) {
+      stopAnnotVideoFrameWatch();
+    }
+  }
   sendAnnotWs({ type: 'annotate_undo' });
   if (showHint) showToast('已撤销上一笔涂鸦', 'info');
   scheduleAnnotRender();
@@ -391,7 +520,9 @@ function clearAnnotations(scope: 'self' | 'mine' | 'all' = 'self') {
     showToast('仅主控或管理员可清空全部涂鸦', 'warn');
     return;
   }
-  annotLocalStroke = null;
+  annotActiveStroke = null;
+  annotHandoffStrokes = [];
+  stopAnnotVideoFrameWatch();
   sendAnnotWs({ type: 'annotate_clear', scope: isAll ? 'all' : 'self' });
   showToast(isAll ? '已清空当前屏幕全部涂鸦' : '已清空我的涂鸦', 'ok');
   scheduleAnnotRender();
@@ -421,13 +552,26 @@ function finishLocalAnnotStroke() {
   if (!annotDrawing) return;
   annotDrawing = false;
   annotActivePointerId = null;
-  if (annotPendingMovePts.length > 0) {
+  while (annotPendingMovePts.length > 0) {
     const pts = annotPendingMovePts.splice(0, 64);
     sendAnnotWs({ type: 'annotate_move', points: pts });
   }
   sendAnnotWs({ type: 'annotate_end' });
-  if (annotLocalStroke) {
-    annotLocalStroke.finishedAt = Date.now();
+  if (annotActiveStroke) {
+    annotHandoffStrokes.push({
+      color: annotActiveStroke.color,
+      width: annotActiveStroke.width,
+      laser: annotActiveStroke.laser,
+      points: annotActiveStroke.points,
+      finishedAt: Date.now(),
+      serverAckAt: 0,
+      videoFramesAfterAck: 0,
+      fadeStartAt: 0,
+    });
+    while (annotHandoffStrokes.length > ANNOT_MAX_HANDOFF_STROKES) {
+      annotHandoffStrokes.shift();
+    }
+    annotActiveStroke = null;
   }
   scheduleAnnotRender();
 }
@@ -441,12 +585,11 @@ function startLocalAnnotStroke(
   annotActivePointerId = down.pointerId;
   annotStrokeStartedAt = Date.now();
   annotPendingMovePts = [];
-  annotLocalStroke = {
+  annotActiveStroke = {
     color: annotMyColor,
     width: annotWidth,
     laser: annotLaser,
     points: [down.normPt, firstMovePt],
-    finishedAt: 0,
   };
   try { canvas.setPointerCapture(down.pointerId); } catch {}
   sendAnnotWs({
@@ -474,7 +617,13 @@ function cancelAnnotForPinch(canvas: HTMLCanvasElement) {
   const strokeAge = Date.now() - annotStrokeStartedAt;
   finishLocalAnnotStroke();
   if (strokeAge < 200) {
-    annotLocalStroke = null;
+    annotActiveStroke = null;
+    if (annotHandoffStrokes.length > 0) {
+      annotHandoffStrokes.pop();
+      if (annotHandoffStrokes.length === 0) {
+        stopAnnotVideoFrameWatch();
+      }
+    }
     sendAnnotWs({ type: 'annotate_undo' });
     scheduleAnnotRender();
   }
@@ -558,11 +707,11 @@ function onAnnotCanvasPointerMove(canvas: HTMLCanvasElement, e: PointerEvent) {
   e.preventDefault();
   e.stopPropagation();
   const pt = canvasClientToNorm(e.clientX, e.clientY);
-  if (!pt || !annotLocalStroke) return;
-  const prev = annotLocalStroke.points[annotLocalStroke.points.length - 1];
+  if (!pt || !annotActiveStroke) return;
+  const prev = annotActiveStroke.points[annotActiveStroke.points.length - 1];
   if (prev && Math.abs(prev[0] - pt[0]) < 0.001 && Math.abs(prev[1] - pt[1]) < 0.001) return;
-  if (annotLocalStroke.points.length < 512) {
-    annotLocalStroke.points.push(pt);
+  if (annotActiveStroke.points.length < 512) {
+    annotActiveStroke.points.push(pt);
   }
   annotPendingMovePts.push(pt);
   if (!annotMoveRaf) {
@@ -684,6 +833,76 @@ function scheduleAnnotRender() {
   annotRenderRaf = requestAnimationFrame(renderAnnotCanvas);
 }
 
+function renderServerAnnotStrokes(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  now: number,
+): boolean {
+  let needNextFrame = false;
+  for (const st of annotServerStrokes) {
+    let alpha = 1;
+    if (st.laser && st.finished) {
+      const age = Math.max(0, now - st.updated_ms);
+      if (age >= 2800) continue;
+      if (age > 1500) {
+        alpha = Math.max(0, 1 - (age - 1500) / 1300);
+      }
+      needNextFrame = true;
+    }
+    drawSmoothStrokeOnCanvas(ctx, w, h, st.points, st.color, st.width, alpha);
+  }
+  return needNextFrame;
+}
+
+function isHandoffStrokeReadyToFade(stroke: LocalHandoffStroke, now: number): boolean {
+  if (now - stroke.finishedAt >= ANNOT_HANDOFF_SAFETY_TIMEOUT_MS) {
+    return true;
+  }
+  if (!annotNativeOverlay || stroke.serverAckAt <= 0) {
+    return false;
+  }
+  return stroke.videoFramesAfterAck >= ANNOT_HANDOFF_VIDEO_FRAMES
+    || (now - stroke.serverAckAt) >= ANNOT_HANDOFF_ACK_FALLBACK_MS;
+}
+
+function computeHandoffStrokeAlpha(stroke: LocalHandoffStroke, now: number): number {
+  if (stroke.fadeStartAt === 0 && isHandoffStrokeReadyToFade(stroke, now)) {
+    stroke.fadeStartAt = now;
+  }
+  if (stroke.fadeStartAt === 0) {
+    return 1;
+  }
+  const fadeElapsed = now - stroke.fadeStartAt;
+  if (fadeElapsed >= ANNOT_HANDOFF_FADE_MS) {
+    return 0;
+  }
+  return Math.max(0, 1 - fadeElapsed / ANNOT_HANDOFF_FADE_MS);
+}
+
+function renderHandoffAnnotStrokes(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  now: number,
+): boolean {
+  if (annotHandoffStrokes.length === 0) return false;
+  const remaining: LocalHandoffStroke[] = [];
+  for (const stroke of annotHandoffStrokes) {
+    const alpha = computeHandoffStrokeAlpha(stroke, now);
+    if (alpha > 0) {
+      drawSmoothStrokeOnCanvas(ctx, w, h, stroke.points, stroke.color, stroke.width, alpha);
+      remaining.push(stroke);
+    }
+  }
+  annotHandoffStrokes = remaining;
+  if (annotHandoffStrokes.length === 0) {
+    stopAnnotVideoFrameWatch();
+    return false;
+  }
+  return true;
+}
+
 function renderAnnotCanvas() {
   annotRenderRaf = 0;
   const canvas = document.getElementById('annotCanvas') as HTMLCanvasElement | null;
@@ -700,45 +919,24 @@ function renderAnnotCanvas() {
   // When host does NOT render a native display overlay (Windows/Linux/single-window),
   // render all shared multi-viewer strokes on the local canvas.
   if (!annotNativeOverlay) {
-    for (const st of annotServerStrokes) {
-      let alpha = 1;
-      if (st.laser && st.finished) {
-        const age = Math.max(0, now - st.updated_ms);
-        if (age >= 2800) continue;
-        if (age > 1500) {
-          alpha = Math.max(0, 1 - (age - 1500) / 1300);
-        }
-        needNextFrame = true;
-      }
-      drawSmoothStrokeOnCanvas(ctx, w, h, st.points, st.color, st.width, alpha);
-    }
+    needNextFrame = renderServerAnnotStrokes(ctx, w, h, now) || needNextFrame;
   }
 
-  // Always render the viewer's own active optimistic stroke for 0ms latency;
-  // after pointerup on native-overlay hosts, fade out quickly (~180ms) to hand off to the video stream.
-  if (annotLocalStroke) {
-    let alpha = 1;
-    if (annotLocalStroke.finishedAt > 0) {
-      const elapsed = now - annotLocalStroke.finishedAt;
-      const handoffMs = annotNativeOverlay ? 180 : 80;
-      if (elapsed >= handoffMs) {
-        annotLocalStroke = null;
-      } else {
-        alpha = Math.max(0, 1 - elapsed / handoffMs);
-        needNextFrame = true;
-      }
-    }
-    if (annotLocalStroke) {
-      drawSmoothStrokeOnCanvas(
-        ctx,
-        w,
-        h,
-        annotLocalStroke.points,
-        annotLocalStroke.color,
-        annotLocalStroke.width,
-        alpha,
-      );
-    }
+  // Render recently finished strokes held in the handoff queue until the video stream
+  // (on native-overlay hosts) or server stroke state catches up, then cross-fade smoothly.
+  needNextFrame = renderHandoffAnnotStrokes(ctx, w, h, now) || needNextFrame;
+
+  // Always render the viewer's own active optimistic stroke for 0ms tactile latency.
+  if (annotActiveStroke) {
+    drawSmoothStrokeOnCanvas(
+      ctx,
+      w,
+      h,
+      annotActiveStroke.points,
+      annotActiveStroke.color,
+      annotActiveStroke.width,
+      1,
+    );
   }
 
   if (needNextFrame) {

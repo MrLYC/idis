@@ -958,11 +958,14 @@ function LowPowerPolicySection({ settings, syncGen, onRefresh }: LowPowerPolicyS
       id="lowPowerPolicySection"
       style={{ marginTop: '10px', paddingTop: '10px', borderTop: '1px dashed var(--border)' }}
     >
-      <div class="row" style={{ justifyContent: 'space-between', marginBottom: '6px', gap: '6px' }}>
-        <span class="label">省电模式自定义策略（进入省电时暂停/启用的特性与覆盖值）</span>
+      <div class="row" style={{ justifyContent: 'space-between', marginBottom: '4px', gap: '6px' }}>
+        <span class="label">省电模式自定义策略</span>
         <span class={`badge ${settings.low_power ? 'ok' : 'info'}`}>
           {settings.low_power ? '当前省电中 · 修改即时生效' : '待机 · 开启省电时生效'}
         </span>
+      </div>
+      <div style={{ color: 'var(--muted)', fontSize: '11px', marginBottom: '6px' }}>
+        以下策略仅在开启「省电模式」时生效，正常模式保持全速编码与完整交互。
       </div>
 
       <LowPowerPolicyToggles lpDraft={lpDraft} lpBusy={lpBusy} patchLpDraft={patchLpDraft} />
@@ -1160,7 +1163,7 @@ interface HostHudSectionProps {
 
 function HostHudSection({ draft, patchDraft }: HostHudSectionProps) {
   return (
-    <div id="hostHudSection" class="stat" style={{ marginTop: '12px' }}>
+    <div id="hostHudSection" class="stat" style={{ marginTop: 0, marginBottom: '12px' }}>
       <div class="label" style={{ marginBottom: '6px' }}>主机提示与视觉反馈</div>
       <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
         <label class="row" style={{ gap: '6px', fontSize: '12px', cursor: 'pointer', alignItems: 'center' }}>
@@ -1400,6 +1403,8 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
         ) : undefined
       }
     >
+      {/* Host-Only HUD Preferences (prominently placed at top for immediate visibility) */}
+      <HostHudSection draft={draft} patchDraft={patchDraft} />
 
       <div class="grid">
         {/* Column 1: Paths, limits & session */}
@@ -1421,9 +1426,6 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
           onRefresh={onRefresh}
         />
       </div>
-
-      {/* Host-Only HUD Preferences */}
-      <HostHudSection draft={draft} patchDraft={patchDraft} />
 
       {/* Collapsible Advanced / Expert Settings (Active Polling + FFmpeg Path) */}
       <GlobalAdvancedPollingSection

@@ -256,6 +256,10 @@ pub(super) fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Re
             serde_json::json!(state.registry.exit_annotation_hotkey()),
         );
         obj.insert(
+            "hotkey_record_cancel_key".to_string(),
+            serde_json::json!(state.registry.hotkey_record_cancel_key()),
+        );
+        obj.insert(
             "global_hotkeys".to_string(),
             serde_json::json!(state.registry.global_hotkeys()),
         );
@@ -271,13 +275,26 @@ pub(super) fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Re
             "host_hud".to_string(),
             serde_json::json!(state.registry.host_hud_config()),
         );
+        let mask_enabled = state.registry.is_privacy_blur_enabled();
         obj.insert(
             "privacy_blur_enabled".to_string(),
-            serde_json::json!(state.registry.is_privacy_blur_enabled()),
+            serde_json::json!(mask_enabled),
+        );
+        obj.insert(
+            "window_mask_enabled".to_string(),
+            serde_json::json!(mask_enabled),
         );
         obj.insert(
             "privacy_blurred_windows".to_string(),
             serde_json::json!(state.registry.privacy_blurred_windows()),
+        );
+        obj.insert(
+            "window_mask_label".to_string(),
+            serde_json::json!(state.registry.window_mask_label()),
+        );
+        obj.insert(
+            "window_mask_groups".to_string(),
+            serde_json::json!(state.registry.window_mask_groups()),
         );
     }
     let mut cli_config_json = serde_json::json!({
@@ -420,9 +437,11 @@ pub(super) fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Re
         .map(|(_, _, v)| v)
         .collect();
     let privacy_blurred_windows = state.registry.privacy_blurred_windows();
+    let window_mask_groups = state.registry.window_mask_groups();
     let windows_json = super::enrich_shareable_windows_with_privacy_blur(
         &shareable_windows,
         &privacy_blurred_windows,
+        &window_mask_groups,
     );
     send_json(
         stream,
@@ -488,6 +507,17 @@ fn validate_fallible_hotkeys(
     }
     if let Some(ref raw_hk) = payload.exit_annotation_hotkey {
         if let Err(e) = crate::user_config::normalize_exit_annotation_hotkey(raw_hk) {
+            return Err(SettingsError::bad_request(format!("{e:#}")));
+        }
+    }
+    if let Some(ref raw_cancel) = payload.hotkey_record_cancel_key {
+        if let Err(e) = crate::user_config::normalize_hotkey_record_cancel_key(raw_cancel) {
+            return Err(SettingsError::bad_request(format!("{e:#}")));
+        }
+    }
+    if let Some(ref groups) = payload.window_mask_groups {
+        let mut probe = groups.clone();
+        if let Err(e) = crate::user_config::validate_and_normalize_window_mask_groups(&mut probe) {
             return Err(SettingsError::bad_request(format!("{e:#}")));
         }
     }
@@ -589,9 +619,32 @@ fn validate_mirror_screens_not_privacy_blocked(
     Ok(())
 }
 
+fn apply_window_mask_settings(
+    state: &WebState,
+    payload: &mut UpdateSettingsReq,
+) -> std::result::Result<(), SettingsError> {
+    if payload.window_mask_enabled.is_some()
+        || payload.window_mask_label.is_some()
+        || payload.window_mask_groups.is_some()
+    {
+        if let Err(e) = state
+            .registry
+            .update_window_mask(crate::session::WindowMaskUpdate {
+                enabled: payload.window_mask_enabled,
+                window_mask_label: payload.window_mask_label.take(),
+                window_mask_groups: payload.window_mask_groups.take(),
+                ..Default::default()
+            })
+        {
+            return Err(SettingsError::bad_request(format!("{e:#}")));
+        }
+    }
+    Ok(())
+}
+
 fn apply_annotation_and_interaction_hotkey_settings(
     state: &WebState,
-    payload: &UpdateSettingsReq,
+    payload: &mut UpdateSettingsReq,
 ) -> std::result::Result<(), SettingsError> {
     if let Some(allow_annot) = payload.allow_annotations {
         state.registry.set_allow_annotations(allow_annot);
@@ -609,10 +662,15 @@ fn apply_annotation_and_interaction_hotkey_settings(
             return Err(SettingsError::bad_request(format!("{e:#}")));
         }
     }
+    if let Some(ref raw_cancel) = payload.hotkey_record_cancel_key {
+        if let Err(e) = state.registry.set_hotkey_record_cancel_key(raw_cancel) {
+            return Err(SettingsError::bad_request(format!("{e:#}")));
+        }
+    }
     if let Some(hud) = payload.host_hud {
         state.registry.set_host_hud_config(hud);
     }
-    Ok(())
+    apply_window_mask_settings(state, payload)
 }
 
 fn apply_core_and_input_settings(
@@ -1018,6 +1076,10 @@ fn build_settings_response(
             serde_json::json!(state.registry.exit_annotation_hotkey()),
         );
         obj.insert(
+            "hotkey_record_cancel_key".to_string(),
+            serde_json::json!(state.registry.hotkey_record_cancel_key()),
+        );
+        obj.insert(
             "global_hotkeys".to_string(),
             serde_json::json!(state.registry.global_hotkeys()),
         );
@@ -1025,13 +1087,26 @@ fn build_settings_response(
             "host_hud".to_string(),
             serde_json::json!(state.registry.host_hud_config()),
         );
+        let mask_enabled = state.registry.is_privacy_blur_enabled();
         obj.insert(
             "privacy_blur_enabled".to_string(),
-            serde_json::json!(state.registry.is_privacy_blur_enabled()),
+            serde_json::json!(mask_enabled),
+        );
+        obj.insert(
+            "window_mask_enabled".to_string(),
+            serde_json::json!(mask_enabled),
         );
         obj.insert(
             "privacy_blurred_windows".to_string(),
             serde_json::json!(state.registry.privacy_blurred_windows()),
+        );
+        obj.insert(
+            "window_mask_label".to_string(),
+            serde_json::json!(state.registry.window_mask_label()),
+        );
+        obj.insert(
+            "window_mask_groups".to_string(),
+            serde_json::json!(state.registry.window_mask_groups()),
         );
     }
     (extra_headers, resp)

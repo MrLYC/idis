@@ -1213,6 +1213,11 @@ impl SessionRegistry {
         self.input_counters
             .gestures_triggered
             .fetch_add(1, Ordering::Relaxed);
+        if ctx.slot.bend_slots().is_some() {
+            crate::metrics::inc_edge_gesture_straight();
+        } else {
+            crate::metrics::inc_edge_gesture_bent();
+        }
         info!(
             "[{}] Edge gesture triggered: {} -> {}",
             ctx.key,

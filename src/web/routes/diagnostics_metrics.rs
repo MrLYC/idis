@@ -159,6 +159,8 @@ pub(super) fn build_diagnostic_report(
         .map(|v| v.name.clone())
         .collect();
 
+    let (window_mask_active_rules, window_mask_matched_windows) =
+        state.registry.window_mask_diagnostic_counts();
     let rt = crate::diagnostics::RuntimeDiagnosticInput {
         version: env!("CARGO_PKG_VERSION").to_string(),
         os: std::env::consts::OS.to_string(),
@@ -248,6 +250,11 @@ pub(super) fn build_diagnostic_report(
         cfg_web_max_pixel_edge: video.web_max_pixel_edge,
         cfg_wifi_send_timeout_secs: state.registry.wifi_send_timeout_secs() as u32,
         ipad_sessions,
+        global_hotkey_failures: state.registry.global_hotkey_failures(),
+        window_mask_active_rules,
+        window_mask_matched_windows,
+        window_mask_overlay_supported: state.registry.supports_native_annotation_overlay(),
+        annotation_pending_requests: state.registry.annotation_pending_requests_count(),
     };
 
     let logs = state.logs.snapshot();

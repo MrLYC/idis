@@ -287,6 +287,123 @@ pub fn usb_metrics_snapshot() -> UsbMetricsSnapshot {
     }
 }
 
+// ==================== Lock-Free Annotations, Window Mask, Hotkeys & Edge Gestures Metrics ====================
+static ANNOTATIONS_ACTIVE_STROKES: AtomicU64 = AtomicU64::new(0);
+static ANNOTATIONS_STROKES_TOTAL: AtomicU64 = AtomicU64::new(0);
+static ANNOTATIONS_REJECTED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+static WINDOW_MASK_ENABLED: AtomicBool = AtomicBool::new(false);
+static WINDOW_MASK_GROUPS_ACTIVE: AtomicU64 = AtomicU64::new(0);
+static WINDOW_MASK_TARGETS: AtomicU64 = AtomicU64::new(0);
+static WINDOW_MASK_BLOCKED_SHARES_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+static GLOBAL_HOTKEYS_REGISTERED: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_HOTKEYS_FAILED: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_HOTKEYS_TRIGGERED_TOTAL: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_HOTKEYS_FAILED_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+static EDGE_GESTURES_STRAIGHT_TOTAL: AtomicU64 = AtomicU64::new(0);
+static EDGE_GESTURES_BENT_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Point-in-time live gauges and process-lifetime counters for annotations, window masking,
+/// global hotkeys, and iPad edge gestures (zero PII, strictly bounded static labels).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FeatureMetricsSnapshot {
+    pub annotations_active_strokes: u64,
+    pub annotations_strokes_total: u64,
+    pub annotations_rejected_total: u64,
+    pub window_mask_enabled: bool,
+    pub window_mask_groups_active: u64,
+    pub window_mask_targets: u64,
+    pub window_mask_blocked_shares_total: u64,
+    pub global_hotkeys_registered: u64,
+    pub global_hotkeys_failed: u64,
+    pub global_hotkeys_triggered_total: u64,
+    pub global_hotkeys_failed_total: u64,
+    pub edge_gestures_straight_total: u64,
+    pub edge_gestures_bent_total: u64,
+}
+
+#[inline]
+pub fn set_annotations_active_strokes(count: usize) {
+    ANNOTATIONS_ACTIVE_STROKES.store(count as u64, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn inc_annotations_strokes() {
+    ANNOTATIONS_STROKES_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn inc_annotations_rejected() {
+    ANNOTATIONS_REJECTED_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn set_window_mask_state(enabled: bool, groups_active: usize, targets: usize) {
+    WINDOW_MASK_ENABLED.store(enabled, Ordering::Relaxed);
+    WINDOW_MASK_GROUPS_ACTIVE.store(groups_active as u64, Ordering::Relaxed);
+    WINDOW_MASK_TARGETS.store(targets as u64, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn inc_window_mask_blocked_shares() {
+    WINDOW_MASK_BLOCKED_SHARES_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn set_global_hotkeys_state(registered: usize, failed: usize) {
+    GLOBAL_HOTKEYS_REGISTERED.store(registered as u64, Ordering::Relaxed);
+    GLOBAL_HOTKEYS_FAILED.store(failed as u64, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn inc_global_hotkeys_triggered() {
+    GLOBAL_HOTKEYS_TRIGGERED_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn inc_global_hotkeys_failed() {
+    GLOBAL_HOTKEYS_FAILED_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn inc_edge_gesture_straight() {
+    EDGE_GESTURES_STRAIGHT_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn inc_edge_gesture_bent() {
+    EDGE_GESTURES_BENT_TOTAL.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn inc_edge_gesture_triggered(kind: &str) {
+    match kind {
+        "straight" => inc_edge_gesture_straight(),
+        "bent" => inc_edge_gesture_bent(),
+        _ => {}
+    }
+}
+
+pub fn feature_metrics_snapshot() -> FeatureMetricsSnapshot {
+    FeatureMetricsSnapshot {
+        annotations_active_strokes: ANNOTATIONS_ACTIVE_STROKES.load(Ordering::Relaxed),
+        annotations_strokes_total: ANNOTATIONS_STROKES_TOTAL.load(Ordering::Relaxed),
+        annotations_rejected_total: ANNOTATIONS_REJECTED_TOTAL.load(Ordering::Relaxed),
+        window_mask_enabled: WINDOW_MASK_ENABLED.load(Ordering::Relaxed),
+        window_mask_groups_active: WINDOW_MASK_GROUPS_ACTIVE.load(Ordering::Relaxed),
+        window_mask_targets: WINDOW_MASK_TARGETS.load(Ordering::Relaxed),
+        window_mask_blocked_shares_total: WINDOW_MASK_BLOCKED_SHARES_TOTAL.load(Ordering::Relaxed),
+        global_hotkeys_registered: GLOBAL_HOTKEYS_REGISTERED.load(Ordering::Relaxed),
+        global_hotkeys_failed: GLOBAL_HOTKEYS_FAILED.load(Ordering::Relaxed),
+        global_hotkeys_triggered_total: GLOBAL_HOTKEYS_TRIGGERED_TOTAL.load(Ordering::Relaxed),
+        global_hotkeys_failed_total: GLOBAL_HOTKEYS_FAILED_TOTAL.load(Ordering::Relaxed),
+        edge_gestures_straight_total: EDGE_GESTURES_STRAIGHT_TOTAL.load(Ordering::Relaxed),
+        edge_gestures_bent_total: EDGE_GESTURES_BENT_TOTAL.load(Ordering::Relaxed),
+    }
+}
+
 /// Hard upper bound on distinct local `listen_ip` label values tracked in auth metrics so
 /// Prometheus cardinality remains strictly bounded even on hosts with many virtual NICs.
 const MAX_AUTH_LISTEN_IPS: usize = 16;
@@ -1065,7 +1182,145 @@ pub fn render_prometheus(snap: &MetricsRuntimeSnapshot) -> String {
     let _ = writeln!(out, "# TYPE idis_main_runloop_tick_ms histogram");
     HIST_MAIN_RUNLOOP_TICK_MS.write_series(&mut out, "idis_main_runloop_tick_ms", None);
 
+    // 6. Annotations, window masking, global hotkeys & edge gestures metrics
+    render_feature_metrics(&mut out, &feature_metrics_snapshot());
+
     out
+}
+
+fn render_feature_metrics(out: &mut String, features: &FeatureMetricsSnapshot) {
+    let _ = writeln!(
+        out,
+        "# HELP idis_annotations_active_strokes Currently active screen annotation strokes across all displays."
+    );
+    let _ = writeln!(out, "# TYPE idis_annotations_active_strokes gauge");
+    let _ = writeln!(
+        out,
+        "idis_annotations_active_strokes {}",
+        features.annotations_active_strokes
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_annotations_strokes_total Process-lifetime screen annotation strokes created."
+    );
+    let _ = writeln!(out, "# TYPE idis_annotations_strokes_total counter");
+    let _ = writeln!(
+        out,
+        "idis_annotations_strokes_total {}",
+        features.annotations_strokes_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_annotations_rejected_total Process-lifetime screen annotation attempts rejected by policy/approval."
+    );
+    let _ = writeln!(out, "# TYPE idis_annotations_rejected_total counter");
+    let _ = writeln!(
+        out,
+        "idis_annotations_rejected_total {}",
+        features.annotations_rejected_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_window_mask_enabled Whether window masking is globally enabled (1=enabled, 0=disabled)."
+    );
+    let _ = writeln!(out, "# TYPE idis_window_mask_enabled gauge");
+    let _ = writeln!(
+        out,
+        "idis_window_mask_enabled {}",
+        u8::from(features.window_mask_enabled)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_window_mask_groups_active Number of enabled window mask rule groups."
+    );
+    let _ = writeln!(out, "# TYPE idis_window_mask_groups_active gauge");
+    let _ = writeln!(
+        out,
+        "idis_window_mask_groups_active {}",
+        features.window_mask_groups_active
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_window_mask_targets Total target rules across enabled window mask groups."
+    );
+    let _ = writeln!(out, "# TYPE idis_window_mask_targets gauge");
+    let _ = writeln!(out, "idis_window_mask_targets {}", features.window_mask_targets);
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_window_mask_blocked_shares_total Process-lifetime single-window shares blocked by window mask rules."
+    );
+    let _ = writeln!(out, "# TYPE idis_window_mask_blocked_shares_total counter");
+    let _ = writeln!(
+        out,
+        "idis_window_mask_blocked_shares_total {}",
+        features.window_mask_blocked_shares_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_global_hotkeys_registered Number of currently registered host global hotkeys."
+    );
+    let _ = writeln!(out, "# TYPE idis_global_hotkeys_registered gauge");
+    let _ = writeln!(
+        out,
+        "idis_global_hotkeys_registered {}",
+        features.global_hotkeys_registered
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_global_hotkeys_failed Number of host global hotkeys that failed to register."
+    );
+    let _ = writeln!(out, "# TYPE idis_global_hotkeys_failed gauge");
+    let _ = writeln!(
+        out,
+        "idis_global_hotkeys_failed {}",
+        features.global_hotkeys_failed
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_global_hotkeys_triggered_total Process-lifetime host global hotkey activations."
+    );
+    let _ = writeln!(out, "# TYPE idis_global_hotkeys_triggered_total counter");
+    let _ = writeln!(
+        out,
+        "idis_global_hotkeys_triggered_total {}",
+        features.global_hotkeys_triggered_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_global_hotkeys_failed_total Process-lifetime host global hotkey registration failures."
+    );
+    let _ = writeln!(out, "# TYPE idis_global_hotkeys_failed_total counter");
+    let _ = writeln!(
+        out,
+        "idis_global_hotkeys_failed_total {}",
+        features.global_hotkeys_failed_total
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_edge_gestures_triggered_total Process-lifetime iPad edge gestures triggered by trajectory kind."
+    );
+    let _ = writeln!(out, "# TYPE idis_edge_gestures_triggered_total counter");
+    let _ = writeln!(
+        out,
+        "idis_edge_gestures_triggered_total{{kind=\"straight\"}} {}",
+        features.edge_gestures_straight_total
+    );
+    let _ = writeln!(
+        out,
+        "idis_edge_gestures_triggered_total{{kind=\"bent\"}} {}",
+        features.edge_gestures_bent_total
+    );
 }
 
 #[cfg(test)]
@@ -1273,5 +1528,56 @@ mod tests {
         // Reset gauges so parallel unit tests don't see stale test state
         set_usb_usbmuxd_up(false);
         set_usb_attached_devices(0);
+    }
+
+    #[test]
+    fn feature_metrics_track_annotations_window_mask_hotkeys_and_edge_gestures() {
+        set_annotations_active_strokes(7);
+        inc_annotations_strokes();
+        inc_annotations_rejected();
+        set_window_mask_state(true, 3, 9);
+        inc_window_mask_blocked_shares();
+        set_global_hotkeys_state(5, 1);
+        inc_global_hotkeys_triggered();
+        inc_global_hotkeys_failed();
+        inc_edge_gesture_triggered("straight");
+        inc_edge_gesture_triggered("bent");
+        inc_edge_gesture_triggered("untrusted_kind");
+
+        let feat = feature_metrics_snapshot();
+        assert_eq!(feat.annotations_active_strokes, 7);
+        assert!(feat.annotations_strokes_total >= 1);
+        assert!(feat.annotations_rejected_total >= 1);
+        assert!(feat.window_mask_enabled);
+        assert_eq!(feat.window_mask_groups_active, 3);
+        assert_eq!(feat.window_mask_targets, 9);
+        assert!(feat.window_mask_blocked_shares_total >= 1);
+        assert_eq!(feat.global_hotkeys_registered, 5);
+        assert_eq!(feat.global_hotkeys_failed, 1);
+        assert!(feat.global_hotkeys_triggered_total >= 1);
+        assert!(feat.global_hotkeys_failed_total >= 1);
+        assert!(feat.edge_gestures_straight_total >= 1);
+        assert!(feat.edge_gestures_bent_total >= 1);
+
+        let body = render_prometheus(&MetricsRuntimeSnapshot::default());
+        assert!(body.contains("idis_annotations_active_strokes 7\n"));
+        assert!(body.contains("# TYPE idis_annotations_strokes_total counter\n"));
+        assert!(body.contains("# TYPE idis_annotations_rejected_total counter\n"));
+        assert!(body.contains("idis_window_mask_enabled 1\n"));
+        assert!(body.contains("idis_window_mask_groups_active 3\n"));
+        assert!(body.contains("idis_window_mask_targets 9\n"));
+        assert!(body.contains("# TYPE idis_window_mask_blocked_shares_total counter\n"));
+        assert!(body.contains("idis_global_hotkeys_registered 5\n"));
+        assert!(body.contains("idis_global_hotkeys_failed 1\n"));
+        assert!(body.contains("# TYPE idis_global_hotkeys_triggered_total counter\n"));
+        assert!(body.contains("# TYPE idis_global_hotkeys_failed_total counter\n"));
+        assert!(body.contains("idis_edge_gestures_triggered_total{kind=\"straight\"} "));
+        assert!(body.contains("idis_edge_gestures_triggered_total{kind=\"bent\"} "));
+        assert!(!body.contains("untrusted_kind"));
+
+        // Reset gauges so parallel unit tests don't see stale test state
+        set_annotations_active_strokes(0);
+        set_window_mask_state(false, 0, 0);
+        set_global_hotkeys_state(0, 0);
     }
 }

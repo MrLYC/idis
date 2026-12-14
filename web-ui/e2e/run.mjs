@@ -90,12 +90,25 @@ async function main() {
     const tabCount = await page.locator('#workspaceTabs [role="tab"]').count();
     assert.equal(tabCount, 5, 'must render 5 task-oriented workspace tabs (including status)');
 
-    // Inspect copy across all 5 tabs
+    // Inspect copy across all 5 tabs & verify ZERO emojis in any visible Admin <button>
     let allTabText = '';
+    const emojiButtons = [];
     for (const t of ['overview', 'screens', 'display', 'status', 'system']) {
       await switchTab(page, t);
       allTabText += '\n' + (await page.locator('body').innerText());
+      const badBtns = await page.evaluate(() => {
+        const re = /[\p{Extended_Pictographic}\u2715]/u;
+        return Array.from(document.querySelectorAll('button'))
+          .filter((b) => {
+            const style = getComputedStyle(b);
+            return style.display !== 'none' && style.visibility !== 'hidden' && b.offsetParent !== null;
+          })
+          .map((b) => (b.textContent || '').trim())
+          .filter((txt) => re.test(txt));
+      });
+      emojiButtons.push(...badBtns.map((txt) => `${t}:${txt}`));
     }
+    assert.deepEqual(emojiButtons, [], `Admin <button> elements must contain ZERO emojis, found: ${JSON.stringify(emojiButtons)}`);
     assert.ok(allTabText.includes('连接概览'), 'must include 4-char 连接概览 tab');
     assert.ok(allTabText.includes('屏幕管理'), 'must include 4-char 屏幕管理 tab');
     assert.ok(allTabText.includes('操控手势'), 'must include 4-char 操控手势 tab');
@@ -286,6 +299,51 @@ async function main() {
     await page.locator('#btnToggleWindowPrivacyBlur').click();
     await page.waitForTimeout(150);
     assert.equal(await page.locator('#btnPushWindowToViewers').isDisabled(), false, 'removing privacy blur must re-enable #btnPushWindowToViewers');
+
+    // Window Mask custom display label + persistent multi-window mask groups
+    assert.equal(await page.locator('#windowMaskLabelInput').inputValue(), '🔒', 'default #windowMaskLabelInput must be 🔒');
+    srv.requests.length = 0;
+    await page.locator('#windowMaskLabelInput').fill('机密');
+    await page.locator('#btnSaveWindowMaskLabel').click();
+    await page.waitForTimeout(150);
+    assert.ok(
+      srv.requests.some((r) => r.path === '/api/admin/windows/privacy-blur' && r.body.label === '机密'),
+      'saving #windowMaskLabelInput must POST label="机密" to /api/admin/windows/privacy-blur'
+    );
+    srv.requests.length = 0;
+    await page.locator('#btnNewWindowMaskGroup').click();
+    await page.locator('#windowMaskGroupEditor').waitFor({ state: 'visible' });
+    await page.locator('#maskGroupNameInput').fill('办公隐私');
+    await page.locator('#maskGroupLabelInput').fill('保密');
+    await page.locator('#windowMaskGroupEditor input[data-mask-win-id="777"]').check();
+    await page.locator('#windowMaskGroupEditor input[data-mask-win-id="778"]').check();
+    await page.locator('#btnSaveMaskGroup').click();
+    await page.waitForTimeout(150);
+    assert.ok(
+      srv.requests.some(
+        (r) =>
+          r.path === '/api/admin/windows/privacy-blur' &&
+          Array.isArray(r.body.groups) &&
+          r.body.groups.length === 1 &&
+          r.body.groups[0].name === '办公隐私' &&
+          r.body.groups[0].targets.length === 2
+      ),
+      'saving new window mask group must POST persistent groups with 2 targets'
+    );
+    assert.equal(
+      await page.locator('#shareWindowChips .win-chip[data-win-id="777"][data-privacy-blurred="1"]').count(),
+      1,
+      'enabled mask group must mark target window 777 as masked'
+    );
+    srv.requests.length = 0;
+    await page.locator('#windowMaskGroupsSection [data-mask-group-toggle]').first().click();
+    await page.waitForTimeout(150);
+    assert.ok(
+      srv.requests.some(
+        (r) => r.path === '/api/admin/windows/privacy-blur' && typeof r.body.toggle_group_id === 'string' && r.body.group_enabled === false
+      ),
+      'toggling mask group off must POST toggle_group_id + group_enabled=false'
+    );
     const pollsBefore = srv.getPollCount();
     await page.waitForTimeout(1500);
     assert.ok(srv.getPollCount() > pollsBefore, 'background poll must have fired');
@@ -386,8 +444,15 @@ async function main() {
         srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.main_loop_ms === 100 && r.body.port_idle_close_secs === 600 && r.body.admin_cookie_ttl_hours === 168 && r.body.wifi_send_timeout_secs === 12 && !('polling' in r.body)),
         'unified GlobalConfig save must POST port_idle_close_secs, admin_cookie_ttl_hours, wifi_send_timeout_secs, and flat main_loop_ms in one request'
       );
-      // Phase 2: Host HUD preferences section inside GlobalConfigCard
+      // Phase 2: Host HUD preferences section prominently placed at TOP of GlobalConfigCard
       assert.equal(await page.locator('#hostHudSection').isVisible(), true, 'GlobalConfigCard must render #hostHudSection');
+      const hudAboveGrid = await page.evaluate(() => {
+        const hud = document.getElementById('hostHudSection');
+        const grid = document.querySelector('#globalConfigCard .grid');
+        if (!hud || !grid) return false;
+        return hud.getBoundingClientRect().top < grid.getBoundingClientRect().top;
+      });
+      assert.equal(hudAboveGrid, true, '#hostHudSection must be placed prominently at the top of GlobalConfigCard above .grid');
       srv.requests.length = 0;
       await page.locator('#hostHudClickRipplesChk').click();
       await page.locator('#btnSaveGlobalConfig').click();
@@ -469,6 +534,15 @@ async function main() {
       await bendToggle.click();
       assert.ok(await page.locator('#gesturesCard .gesture-bent-panel [data-gesture-slot]').count() >= 2, 'expanding bend toggle must reveal up/down bend rows');
       assert.equal(await page.locator('#builtinHotkeysSection').isVisible(), true, 'HotkeysCard must render builtin interaction hotkeys section');
+      assert.equal(await page.locator('#hotkeyRecordCancelInput').inputValue(), 'esc', '#hotkeyRecordCancelInput must default to esc');
+      srv.requests.length = 0;
+      await page.locator('#hotkeyRecordCancelInput').fill('f12');
+      await page.locator('#btnSaveBuiltinHotkeys').click();
+      await page.waitForTimeout(150);
+      assert.ok(
+        srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.hotkey_record_cancel_key === 'f12'),
+        'saving #hotkeyRecordCancelInput must POST hotkey_record_cancel_key="f12"'
+      );
     }
     console.log('PASS [E2E 6/11]: Edge gestures layout invariant, toggle_auto_screenshot & clean preview copy');
 
@@ -562,9 +636,17 @@ async function main() {
       assert.equal(
         await page.locator('#wsTab-status').getAttribute('aria-selected'),
         'true',
-        'clicking 🩺 异常自检 must switch to the 系统状态 (status) tab'
+        'clicking 异常自检 must switch to the 系统状态 (status) tab'
       );
       await page.waitForSelector('#metricsDashboardCard #metricsKpiGrid', { timeout: 4000 });
+      const featText = await page.locator('#metricsFeaturesPanel').innerText();
+      assert.ok(
+        featText.includes('屏幕涂鸦笔迹 / 累计') &&
+          featText.includes('窗口遮罩组 / 拦截') &&
+          featText.includes('全局快捷键已注册 / 触发') &&
+          featText.includes('边缘直滑 / 折滑触发'),
+        `metrics features panel must render self-monitoring counters, got:\n${featText}`
+      );
       const rssText = await page.locator('#metricKpiRss').innerText();
       assert.ok(rssText.includes('MiB') && rssText.includes('FD 42'), `metrics dashboard must parse RSS & FDs from /metrics, got:\n${rssText}`);
       assert.equal(

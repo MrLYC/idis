@@ -298,7 +298,7 @@ function SlimStatusBar({
             title={`立即关闭当前画中画${pip.label ? `（${pip.label}）` : ''}并停止推流`}
             onClick={onClosePip}
           >
-            {pip.busyScreenId && !pip.activeScreenId ? '✕ 取消画中画' : '✕ 关闭画中画'}
+            {pip.busyScreenId && !pip.activeScreenId ? '取消画中画' : '关闭画中画'}
           </button>
         )}
         <button
@@ -328,7 +328,7 @@ function SlimStatusBar({
           title="打开故障因果图谱并执行一键异常自检"
           onClick={onOpenSelfCheck}
         >
-          🩺 异常自检
+          异常自检
         </button>
         <button type="button" style={{ padding: '4px 9px', fontSize: '12px' }} onClick={() => void onRefresh()}>
           刷新

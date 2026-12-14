@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import { apiPost } from '../api';
 import { CollapsibleCard } from '../components/CollapsibleCard';
 import { ConfirmButton } from '../components/ConfirmButton';
-import { PipToggleButton } from '../components/PipToggleButton';
+import { RowActionMenu, type RowActionItem } from '../components/RowActionMenu';
 import { ScreenSelect } from '../components/ScreenSelect';
 import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
@@ -18,6 +18,12 @@ import type {
   WebScreenSnapshot,
   WebViewerInfo,
 } from '../types';
+import {
+  isDirectVideoPipSupported,
+  toggleDirectScreenPip,
+  useDirectPipState,
+  type DirectPipState,
+} from '../utils/directPip';
 import { openScreenPreviewPopup } from '../utils/format';
 import { buildGroupedScreenOptions, resolveScreenDims, type ScreenOptionGroup } from '../utils/screenOptions';
 
@@ -207,6 +213,65 @@ function SessionTransportDetails({ sess }: { sess: SessionInfo }) {
   );
 }
 
+const DIRECT_PIP_SUPPORTED = isDirectVideoPipSupported();
+
+function buildPipRowAction(
+  pip: DirectPipState,
+  screenId: string | null,
+  title: string,
+  disabled: boolean,
+  onToast: (text: string, kind: 'ok' | 'err' | 'warn' | 'info') => void,
+): RowActionItem {
+  if (!DIRECT_PIP_SUPPORTED) {
+    return {
+      id: 'pip',
+      label: '画中画预览',
+      disabled: true,
+      title: '当前浏览器不支持系统画中画（可改用预览窗）',
+      onSelect: () => {},
+    };
+  }
+  const key = screenId && screenId.trim() ? screenId.trim() : 'default';
+  const active = pip.activeScreenId === key;
+  const busy = pip.busyScreenId === key;
+  const ready = pip.readyScreenId === key;
+  const anyBusy = !!pip.busyScreenId;
+  const label = active || busy ? '停止画中画' : ready ? '弹出画中画' : '画中画预览';
+  const tip = busy
+    ? '画中画正在连接首帧，点击可立即取消'
+    : active
+      ? '关闭系统画中画浮窗（关闭后自动停止推流）'
+      : ready
+        ? '画面已就绪，点击弹出系统画中画浮窗'
+        : '弹出系统置顶画中画浮窗：仅画面、只读观看';
+  return {
+    id: 'pip',
+    label,
+    active: active || busy,
+    disabled: (disabled && !active && !busy) || (anyBusy && !busy && !active),
+    title: tip,
+    onSelect: () => {
+      void toggleDirectScreenPip(screenId, title, onToast);
+    },
+  };
+}
+
+function buildClearAnnotRowAction(
+  strokes: number | undefined,
+  subjectLabel: string,
+  onClear: () => void,
+): RowActionItem {
+  const count = strokes || 0;
+  return {
+    id: 'clear-annot',
+    label: '清除涂鸦',
+    badge: count > 0 ? String(count) : undefined,
+    disabled: count <= 0,
+    title: count > 0 ? `清除${subjectLabel}在所有屏幕上的 ${count} 条涂鸦笔迹` : `${subjectLabel}当前暂无涂鸦`,
+    onSelect: onClear,
+  };
+}
+
 interface IpadSessionRowProps {
   sess: SessionInfo;
   screens: ScreenOption[];
@@ -216,8 +281,10 @@ interface IpadSessionRowProps {
   lowPower: boolean;
   annotPalette: string[];
   annotPaletteNames: string[];
+  pip: DirectPipState;
   onAssignScreen: (key: string, val: string, el: HTMLSelectElement, prevVal: string) => void;
   onToggleDraw: (sess: SessionInfo) => void;
+  onClearAnnotations: (sess: SessionInfo) => void;
   onDisconnect: (key: string) => void;
   onToast: (text: string, kind: 'ok' | 'err' | 'warn' | 'info') => void;
 }
@@ -231,8 +298,10 @@ function IpadSessionRow({
   lowPower,
   annotPalette,
   annotPaletteNames,
+  pip,
   onAssignScreen,
   onToggleDraw,
+  onClearAnnotations,
   onDisconnect,
   onToast,
 }: IpadSessionRowProps) {
@@ -248,9 +317,27 @@ function IpadSessionRow({
   const resTxt = sess.width && sess.height
     ? `${sess.width}×${sess.height}${sess.hidpi ? ` (${sess.hidpi}x)` : ''}`
     : '-';
+  const menuItems: RowActionItem[] = [
+    buildPipRowAction(pip, ipadPreview.screenId, ipadPreview.label, lowPower || !sess.streaming, onToast),
+    {
+      id: 'preview',
+      label: '预览窗',
+      disabled: lowPower || !sess.streaming,
+      title: lowPower ? '省电模式下已暂停本地预览' : `在本机打开独立预览窗口：${ipadPreview.label}`,
+      onSelect: () => void openScreenPreviewPopup(ipadPreview.screenId, ipadPreview.width, ipadPreview.height, ipadPreview.label, onToast),
+    },
+    buildClearAnnotRowAction(sess.annotation_strokes, '该设备', () => onClearAnnotations(sess)),
+    {
+      id: 'disconnect',
+      label: '断开连接',
+      danger: true,
+      dividerBefore: true,
+      onSelect: () => onDisconnect(sess.key),
+    },
+  ];
 
   return (
-    <tr>
+    <tr data-session-key={sess.key}>
       <td>
         <div>
           {sess.annotation_color && (
@@ -271,6 +358,15 @@ function IpadSessionRow({
           <strong>{sess.name || 'iPad'}</strong>
           {sess.annotation_draw_mode && (
             <span class="badge warn" style={{ marginLeft: '6px', fontSize: '10px' }}>涂鸦中</span>
+          )}
+          {(sess.annotation_strokes || 0) > 0 && (
+            <span
+              class="badge info"
+              style={{ marginLeft: '6px', fontSize: '10px' }}
+              title={`该设备当前有 ${sess.annotation_strokes} 条涂鸦笔迹`}
+            >
+              {sess.annotation_strokes} 笔
+            </span>
           )}
         </div>
         {sess.model && <div style={{ color: 'var(--muted)', fontSize: '11px' }}>{sess.model}</div>}
@@ -307,22 +403,6 @@ function IpadSessionRow({
       </td>
       <td>
         <div class="row-actions">
-          <PipToggleButton
-            screenId={ipadPreview.screenId}
-            title={ipadPreview.label}
-            compact
-            variant="secondary"
-            disabled={lowPower || !sess.streaming}
-            onStatus={onToast}
-          />
-          <button
-            type="button"
-            disabled={lowPower || !sess.streaming}
-            title={lowPower ? '省电模式下已暂停本地预览' : `在本机打开独立预览窗口：${ipadPreview.label}`}
-            onClick={() => void openScreenPreviewPopup(ipadPreview.screenId, ipadPreview.width, ipadPreview.height, ipadPreview.label, onToast)}
-          >
-            预览窗
-          </button>
           <button
             type="button"
             class={sess.annotation_draw_mode ? 'warn' : undefined}
@@ -338,9 +418,7 @@ function IpadSessionRow({
           >
             {sess.annotation_draw_mode ? '退出涂鸦' : '涂鸦'}
           </button>
-          <button type="button" class="danger" onClick={() => onDisconnect(sess.key)}>
-            断开
-          </button>
+          <RowActionMenu ariaLabel={`${sess.name || 'iPad'} 更多操作`} items={menuItems} />
         </div>
       </td>
     </tr>
@@ -371,6 +449,7 @@ function IpadSessionsSection({
   onRefresh,
 }: IpadSessionsSectionProps) {
   const showToast = useToast();
+  const pip = useDirectPipState();
 
   const disconnectSession = async (key: string) => {
     const r = await apiPost('/api/admin/sessions/disconnect', { key });
@@ -403,6 +482,16 @@ function IpadSessionsSection({
         : `已退出 ${sess.name || 'iPad'} 涂鸦模式`,
       'ok',
     );
+    await onRefresh();
+  };
+
+  const clearIpadAnnotations = async (sess: SessionInfo) => {
+    const r = await apiPost('/api/admin/annotations/clear', { session_key: sess.key });
+    if (!r.ok) {
+      showToast(r.data?.error || '清除设备涂鸦失败', 'err');
+      return;
+    }
+    showToast(`已清除 ${sess.name || 'iPad'} 的屏幕涂鸦`, 'ok');
     await onRefresh();
   };
 
@@ -446,8 +535,10 @@ function IpadSessionsSection({
                   lowPower={lowPower}
                   annotPalette={annotPalette}
                   annotPaletteNames={annotPaletteNames}
+                  pip={pip}
                   onAssignScreen={(key, val, el, prevVal) => void assignIpadScreen(key, val, el, prevVal)}
                   onToggleDraw={(item) => void toggleIpadDraw(item)}
+                  onClearAnnotations={(item) => void clearIpadAnnotations(item)}
                   onDisconnect={(key) => void disconnectSession(key)}
                   onToast={(t, k) => showToast(t, k)}
                 />
@@ -498,64 +589,6 @@ function buildViewerControlToast(
   };
 }
 
-function WebViewerAnnotateButtons({
-  v,
-  allowAnnotations,
-  annotationRequireApproval,
-  onViewerAnnotate,
-}: {
-  v: WebViewerInfo;
-  allowAnnotations: boolean;
-  annotationRequireApproval: boolean;
-  onViewerAnnotate: (id: number, action: ViewerAnnotateAction) => void;
-}) {
-  if (v.is_preview_only) return null;
-  if (v.annotation_requested) {
-    return (
-      <>
-        <button
-          type="button"
-          class="primary btn-approve-annotate"
-          title="批准该观众在屏幕上涂鸦"
-          onClick={() => onViewerAnnotate(v.id, 'grant')}
-        >
-          批准涂鸦
-        </button>
-        <button
-          type="button"
-          class="warn btn-deny-annotate"
-          title="拒绝该观众的涂鸦申请"
-          onClick={() => onViewerAnnotate(v.id, 'deny')}
-        >
-          拒绝
-        </button>
-      </>
-    );
-  }
-  if (allowAnnotations && annotationRequireApproval && !v.can_control) {
-    return v.can_annotate ? (
-      <button
-        type="button"
-        class="warn btn-revoke-annotate"
-        title="收回该观众的涂鸦权限"
-        onClick={() => onViewerAnnotate(v.id, 'revoke')}
-      >
-        收回涂鸦
-      </button>
-    ) : (
-      <button
-        type="button"
-        class="btn-grant-annotate"
-        title="允许该观众在屏幕上涂鸦"
-        onClick={() => onViewerAnnotate(v.id, 'grant')}
-      >
-        允许涂鸦
-      </button>
-    );
-  }
-  return null;
-}
-
 interface WebViewerRowActionsProps {
   v: WebViewerInfo;
   curTarget: string;
@@ -565,14 +598,16 @@ interface WebViewerRowActionsProps {
   inputInjectionDisabled: boolean;
   allowAnnotations: boolean;
   annotationRequireApproval: boolean;
+  pip: DirectPipState;
   onBrowseViewer: (v: WebViewerInfo) => void;
   onToggleControl: (id: number, grant: boolean) => void;
   onViewerAnnotate: (id: number, action: ViewerAnnotateAction) => void;
+  onClearAnnotations: (v: WebViewerInfo) => void;
   onKickViewer: (id: number) => void;
   onToast: (text: string, kind: 'ok' | 'err' | 'warn' | 'info') => void;
 }
 
-function WebViewerRowActions({
+function buildViewerMenuItems({
   v,
   curTarget,
   isSingleWin,
@@ -581,42 +616,85 @@ function WebViewerRowActions({
   inputInjectionDisabled,
   allowAnnotations,
   annotationRequireApproval,
+  pip,
   onBrowseViewer,
   onToggleControl,
   onViewerAnnotate,
+  onClearAnnotations,
   onKickViewer,
   onToast,
-}: WebViewerRowActionsProps) {
+}: WebViewerRowActionsProps): RowActionItem[] {
+  const items: RowActionItem[] = [];
+  if (!v.is_preview_only) {
+    items.push(buildPipRowAction(pip, curTarget || null, v.screen_label || previewLabel, lowPower, onToast));
+    items.push({
+      id: 'preview',
+      label: '预览窗',
+      disabled: lowPower,
+      title: '在本机小窗核对这位观众当前看到的画面',
+      onSelect: () => onBrowseViewer(v),
+    });
+    if (v.annotation_requested && !isSingleWin) {
+      items.push({
+        id: 'toggle-control',
+        label: v.can_control ? '收回键鼠' : '授予键鼠',
+        active: !!v.can_control,
+        disabled: !v.can_control && (lowPower || inputInjectionDisabled),
+        onSelect: () => onToggleControl(v.id, !v.can_control),
+      });
+    }
+    if (allowAnnotations && annotationRequireApproval && !v.can_control && !v.annotation_requested) {
+      items.push({
+        id: 'toggle-annotate',
+        label: v.can_annotate ? '收回涂鸦' : '允许涂鸦',
+        active: !!v.can_annotate,
+        title: v.can_annotate ? '收回该观众的涂鸦权限' : '允许该观众在屏幕上涂鸦',
+        onSelect: () => onViewerAnnotate(v.id, v.can_annotate ? 'revoke' : 'grant'),
+      });
+    }
+    items.push(buildClearAnnotRowAction(v.annotation_strokes, '该观众', () => onClearAnnotations(v)));
+  }
+  items.push({
+    id: 'disconnect',
+    label: '断开连接',
+    danger: true,
+    dividerBefore: true,
+    onSelect: () => onKickViewer(v.id),
+  });
+  return items;
+}
+
+function WebViewerRowActions(props: WebViewerRowActionsProps) {
+  const { v, isSingleWin, lowPower, inputInjectionDisabled, onToggleControl, onViewerAnnotate } = props;
   const controlTitle = lowPower
     ? '省电模式下禁止授予键鼠模式'
     : inputInjectionDisabled
       ? '当前主机平台暂不支持远程键鼠输入注入'
       : undefined;
+  const menuItems = buildViewerMenuItems(props);
 
   return (
     <div class="row-actions">
-      {!v.is_preview_only && (
-        <PipToggleButton
-          screenId={curTarget || null}
-          title={v.screen_label || previewLabel}
-          compact
-          variant="secondary"
-          disabled={lowPower}
-          onStatus={onToast}
-        />
-      )}
-      {!v.is_preview_only && (
-        <button
-          type="button"
-          class="btn-preview-viewer"
-          disabled={lowPower}
-          title="在本机小窗核对这位观众当前看到的画面"
-          onClick={() => onBrowseViewer(v)}
-        >
-          预览窗
-        </button>
-      )}
-      {!v.is_preview_only && !isSingleWin && (
+      {!v.is_preview_only && v.annotation_requested ? (
+        <>
+          <button
+            type="button"
+            class="primary btn-approve-annotate"
+            title="批准该观众在屏幕上涂鸦"
+            onClick={() => onViewerAnnotate(v.id, 'grant')}
+          >
+            批准涂鸦
+          </button>
+          <button
+            type="button"
+            class="warn btn-deny-annotate"
+            title="拒绝该观众的涂鸦申请"
+            onClick={() => onViewerAnnotate(v.id, 'deny')}
+          >
+            拒绝
+          </button>
+        </>
+      ) : !v.is_preview_only && !isSingleWin ? (
         <button
           type="button"
           class={`${v.can_control ? 'warn' : 'primary'} btn-toggle-control`}
@@ -626,20 +704,8 @@ function WebViewerRowActions({
         >
           {v.can_control ? '收回键鼠' : '授予键鼠'}
         </button>
-      )}
-      <WebViewerAnnotateButtons
-        v={v}
-        allowAnnotations={allowAnnotations}
-        annotationRequireApproval={annotationRequireApproval}
-        onViewerAnnotate={onViewerAnnotate}
-      />
-      <button
-        type="button"
-        class="danger btn-kick-viewer"
-        onClick={() => onKickViewer(v.id)}
-      >
-        断开
-      </button>
+      ) : null}
+      <RowActionMenu ariaLabel={`${v.label || `观众 #${v.id}`} 更多操作`} items={menuItems} />
     </div>
   );
 }
@@ -656,10 +722,12 @@ interface WebViewerRowProps {
   annotationRequireApproval: boolean;
   annotPalette: string[];
   annotPaletteNames: string[];
+  pip: DirectPipState;
   onAssignScreen: (id: number, val: string, el: HTMLSelectElement, prevVal: string) => void;
   onBrowseViewer: (v: WebViewerInfo) => void;
   onToggleControl: (id: number, grant: boolean) => void;
   onViewerAnnotate: (id: number, action: ViewerAnnotateAction) => void;
+  onClearAnnotations: (v: WebViewerInfo) => void;
   onKickViewer: (id: number) => void;
   onToast: (text: string, kind: 'ok' | 'err' | 'warn' | 'info') => void;
 }
@@ -676,10 +744,12 @@ function WebViewerRow({
   annotationRequireApproval,
   annotPalette,
   annotPaletteNames,
+  pip,
   onAssignScreen,
   onBrowseViewer,
   onToggleControl,
   onViewerAnnotate,
+  onClearAnnotations,
   onKickViewer,
   onToast,
 }: WebViewerRowProps) {
@@ -695,7 +765,7 @@ function WebViewerRow({
   const netDetail = formatViewerNetDetail(v);
 
   return (
-    <tr>
+    <tr data-viewer-id={v.id}>
       <td>
         <div>
           {v.annotation_color && !v.is_preview_only && (
@@ -715,6 +785,15 @@ function WebViewerRow({
           )}
           <strong>{v.label || `浏览器 #${v.id}`}</strong>{' '}
           <span style={{ color: 'var(--muted)', fontSize: '11px' }}>#{v.id}</span>
+          {!v.is_preview_only && (v.annotation_strokes || 0) > 0 && (
+            <span
+              class="badge info"
+              style={{ marginLeft: '6px', fontSize: '10px' }}
+              title={`该观众当前有 ${v.annotation_strokes} 条涂鸦笔迹`}
+            >
+              {v.annotation_strokes} 笔
+            </span>
+          )}
         </div>
         <div style={{ color: 'var(--muted)', fontSize: '11px' }}>
           <code>{v.peer}</code> · 已连 <span data-viewer-conn={v.id}>{v.connected_secs}s</span>
@@ -758,9 +837,11 @@ function WebViewerRow({
           inputInjectionDisabled={inputInjectionDisabled}
           allowAnnotations={allowAnnotations}
           annotationRequireApproval={annotationRequireApproval}
+          pip={pip}
           onBrowseViewer={onBrowseViewer}
           onToggleControl={onToggleControl}
           onViewerAnnotate={onViewerAnnotate}
+          onClearAnnotations={onClearAnnotations}
           onKickViewer={onKickViewer}
           onToast={onToast}
         />
@@ -799,6 +880,7 @@ function WebViewersSection({
   onRefresh,
 }: WebViewersSectionProps) {
   const showToast = useToast();
+  const pip = useDirectPipState();
 
   const kickViewer = async (id: number | null) => {
     const r = await apiPost('/api/admin/viewers/disconnect', { id });
@@ -853,6 +935,16 @@ function WebViewersSection({
     await openScreenPreviewPopup(sid, width, height, v.screen_label || '远程观众画面', (t, k) => showToast(t, k));
   };
 
+  const clearViewerAnnotations = async (v: WebViewerInfo) => {
+    const r = await apiPost('/api/admin/annotations/clear', { viewer_id: v.id });
+    if (!r.ok) {
+      showToast(r.data?.error || '清除观众涂鸦失败', 'err');
+      return;
+    }
+    showToast(`已清除观众 #${v.id} 的屏幕涂鸦`, 'ok');
+    await onRefresh();
+  };
+
   return (
     <>
       <div class="conn-section-hd">
@@ -895,10 +987,12 @@ function WebViewersSection({
                   annotationRequireApproval={annotationRequireApproval}
                   annotPalette={annotPalette}
                   annotPaletteNames={annotPaletteNames}
+                  pip={pip}
                   onAssignScreen={(id, val, el, prevVal) => void assignViewerScreen(id, val, el, prevVal)}
                   onBrowseViewer={(item) => void browseRemoteViewer(item)}
                   onToggleControl={(id, grant) => void toggleViewerControl(id, grant)}
                   onViewerAnnotate={(id, action) => void updateViewerAnnotate(id, action)}
+                  onClearAnnotations={(item) => void clearViewerAnnotations(item)}
                   onKickViewer={(id) => void kickViewer(id)}
                   onToast={(t, k) => showToast(t, k)}
                 />

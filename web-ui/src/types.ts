@@ -246,6 +246,8 @@ export interface WindowMaskTarget {
   title?: string | null;
 }
 
+export type WindowMaskStyle = 'frosted' | 'frosted_light' | 'frosted_heavy' | 'solid';
+
 export interface WindowMaskGroup {
   id: string;
   name: string;
@@ -309,6 +311,8 @@ export interface AdminSettings {
   privacy_blur_enabled?: boolean;
   privacy_blurred_windows?: number[];
   window_mask_label?: string;
+  window_mask_style?: WindowMaskStyle;
+  window_mask_color?: string;
   window_mask_groups?: WindowMaskGroup[];
   power_policy?: PowerPolicyConfig;
   low_power_policy?: LowPowerConfig;
@@ -406,6 +410,7 @@ export interface SessionInfo {
   screen_label?: string | null;
   annotation_color?: string | null;
   annotation_draw_mode?: boolean;
+  annotation_strokes?: number;
   abr?: {
     enabled?: boolean;
     tier?: number;
@@ -432,6 +437,7 @@ export interface WebViewerInfo {
   can_control?: boolean;
   can_annotate?: boolean;
   annotation_requested?: boolean;
+  annotation_strokes?: number;
   is_preview_only?: boolean;
   p2p_active?: boolean;
   p2p_parent_id?: number | null;

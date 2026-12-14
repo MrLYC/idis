@@ -2106,6 +2106,9 @@ pub const MAX_WINDOW_MASK_GROUPS: usize = 16;
 pub const MAX_WINDOW_MASK_TARGETS_PER_GROUP: usize = 32;
 pub const MAX_WINDOW_MASK_LABEL_CHARS: usize = 32;
 pub const DEFAULT_WINDOW_MASK_LABEL: &str = "🔒";
+pub const DEFAULT_WINDOW_MASK_STYLE: &str = "frosted";
+pub const VALID_WINDOW_MASK_STYLES: &[&str] = &["frosted", "frosted_light", "frosted_heavy", "solid"];
+pub const DEFAULT_WINDOW_MASK_COLOR: &str = "#141C2E";
 pub const DEFAULT_HOTKEY_RECORD_CANCEL_KEY: &str = "esc";
 
 pub fn default_window_mask_label() -> String {
@@ -2114,6 +2117,47 @@ pub fn default_window_mask_label() -> String {
 
 fn is_default_window_mask_label(v: &str) -> bool {
     v == DEFAULT_WINDOW_MASK_LABEL
+}
+
+pub fn default_window_mask_style() -> String {
+    DEFAULT_WINDOW_MASK_STYLE.to_string()
+}
+
+fn is_default_window_mask_style(v: &str) -> bool {
+    v.eq_ignore_ascii_case(DEFAULT_WINDOW_MASK_STYLE)
+}
+
+/// Normalize the window mask visual style (`frosted`, `frosted_light`, `frosted_heavy`, `solid`).
+/// Invalid or empty values fall back to `"frosted"`.
+pub fn normalize_window_mask_style(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if VALID_WINDOW_MASK_STYLES.contains(&lower.as_str()) {
+        lower
+    } else {
+        default_window_mask_style()
+    }
+}
+
+pub fn default_window_mask_color() -> String {
+    DEFAULT_WINDOW_MASK_COLOR.to_string()
+}
+
+fn is_default_window_mask_color(v: &str) -> bool {
+    v.eq_ignore_ascii_case(DEFAULT_WINDOW_MASK_COLOR)
+}
+
+/// Normalize a window mask tint/solid hex color (`#RRGGBB` uppercase); falls back to `#141C2E`.
+pub fn normalize_window_mask_color(raw: &str) -> String {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if bytes.len() == 7
+        && bytes[0] == b'#'
+        && bytes[1..].iter().all(|b| b.is_ascii_hexdigit())
+    {
+        s.to_ascii_uppercase()
+    } else {
+        default_window_mask_color()
+    }
 }
 
 pub fn default_hotkey_record_cancel_key() -> String {
@@ -2283,6 +2327,16 @@ pub struct UserConfigFile {
         skip_serializing_if = "is_default_window_mask_label"
     )]
     pub window_mask_label: String,
+    #[serde(
+        default = "default_window_mask_style",
+        skip_serializing_if = "is_default_window_mask_style"
+    )]
+    pub window_mask_style: String,
+    #[serde(
+        default = "default_window_mask_color",
+        skip_serializing_if = "is_default_window_mask_color"
+    )]
+    pub window_mask_color: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub window_mask_groups: Vec<WindowMaskGroup>,
     #[serde(default = "default_global_hotkeys", skip_serializing_if = "is_default_global_hotkeys")]
@@ -2391,6 +2445,8 @@ impl Default for UserConfigFile {
             hotkey_record_cancel_key: default_hotkey_record_cancel_key(),
             window_mask_enabled: true,
             window_mask_label: default_window_mask_label(),
+            window_mask_style: default_window_mask_style(),
+            window_mask_color: default_window_mask_color(),
             window_mask_groups: Vec::new(),
             global_hotkeys: default_global_hotkeys(),
             annotation_hotkeys: None,
@@ -2566,6 +2622,8 @@ impl UserConfigFile {
         self.hotkey_record_cancel_key =
             normalize_hotkey_record_cancel_key(&self.hotkey_record_cancel_key)?;
         self.window_mask_label = normalize_window_mask_label(&self.window_mask_label);
+        self.window_mask_style = normalize_window_mask_style(&self.window_mask_style);
+        self.window_mask_color = normalize_window_mask_color(&self.window_mask_color);
         validate_and_normalize_window_mask_groups(&mut self.window_mask_groups)?;
         validate_global_hotkeys(&mut self.global_hotkeys)?;
         self.active_preset = self
@@ -3288,8 +3346,31 @@ gestures:
         let def = UserConfigFile::from_yaml_str("").unwrap();
         assert!(def.window_mask_enabled);
         assert_eq!(def.window_mask_label, "🔒");
+        assert_eq!(def.window_mask_style, DEFAULT_WINDOW_MASK_STYLE);
+        assert_eq!(def.window_mask_color, DEFAULT_WINDOW_MASK_COLOR);
         assert!(def.window_mask_groups.is_empty());
         assert_eq!(def.hotkey_record_cancel_key, "esc");
+
+        // Window mask style & color normalization
+        for style in VALID_WINDOW_MASK_STYLES {
+            assert_eq!(normalize_window_mask_style(&format!("  {}  ", style.to_uppercase())), *style);
+        }
+        assert_eq!(normalize_window_mask_style(""), DEFAULT_WINDOW_MASK_STYLE);
+        assert_eq!(normalize_window_mask_style("blurry_invalid"), DEFAULT_WINDOW_MASK_STYLE);
+        assert_eq!(normalize_window_mask_color("  #1b3a4b "), "#1B3A4B");
+        assert_eq!(normalize_window_mask_color("#ffffff"), "#FFFFFF");
+        assert_eq!(normalize_window_mask_color(""), DEFAULT_WINDOW_MASK_COLOR);
+        assert_eq!(normalize_window_mask_color("#123"), DEFAULT_WINDOW_MASK_COLOR);
+        assert_eq!(normalize_window_mask_color("141C2E"), DEFAULT_WINDOW_MASK_COLOR);
+        assert_eq!(normalize_window_mask_color("#GGGGGG"), DEFAULT_WINDOW_MASK_COLOR);
+
+        // Invalid YAML style/color gracefully fall back to defaults
+        let invalid_sc = UserConfigFile::from_yaml_str(
+            "window_mask_style: invalid_style\nwindow_mask_color: '#ZZZ'\n",
+        )
+        .unwrap();
+        assert_eq!(invalid_sc.window_mask_style, DEFAULT_WINDOW_MASK_STYLE);
+        assert_eq!(invalid_sc.window_mask_color, DEFAULT_WINDOW_MASK_COLOR);
 
         // Legacy alias `privacy_blur_enabled` maps into `window_mask_enabled`
         let alias_cfg = UserConfigFile::from_yaml_str("privacy_blur_enabled: false\n").unwrap();
@@ -3396,6 +3477,8 @@ gestures:
         let cfg = UserConfigFile {
             window_mask_enabled: true,
             window_mask_label: "机密".to_string(),
+            window_mask_style: "solid".to_string(),
+            window_mask_color: "#1B3A4B".to_string(),
             window_mask_groups: groups.clone(),
             hotkey_record_cancel_key: "ctrl+esc".to_string(),
             ..UserConfigFile::default()
@@ -3403,6 +3486,8 @@ gestures:
         let yaml = cfg.to_yaml_string().unwrap();
         let parsed = UserConfigFile::from_yaml_str(&yaml).unwrap();
         assert_eq!(parsed.window_mask_label, "机密");
+        assert_eq!(parsed.window_mask_style, "solid");
+        assert_eq!(parsed.window_mask_color, "#1B3A4B");
         assert_eq!(parsed.window_mask_groups, groups);
         assert_eq!(parsed.hotkey_record_cancel_key, "ctrl+esc");
     }

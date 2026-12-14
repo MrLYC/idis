@@ -207,6 +207,8 @@ impl SessionRegistry {
             hotkey_record_cancel_key: self.hotkey_record_cancel_key(),
             window_mask_enabled: self.is_privacy_blur_enabled(),
             window_mask_label: self.window_mask_label(),
+            window_mask_style: self.window_mask_style(),
+            window_mask_color: self.window_mask_color(),
             window_mask_groups: self.window_mask_groups(),
             global_hotkeys: self.global_hotkeys(),
             annotation_hotkeys: None,
@@ -512,6 +514,8 @@ impl SessionRegistry {
         self.privacy_blur_enabled
             .store(eff_cfg.window_mask_enabled, Ordering::Release);
         *self.window_mask_label.lock().unwrap() = eff_cfg.window_mask_label.clone();
+        *self.window_mask_style.lock().unwrap() = eff_cfg.window_mask_style.clone();
+        *self.window_mask_color.lock().unwrap() = eff_cfg.window_mask_color.clone();
         *self.window_mask_groups.lock().unwrap() = eff_cfg.window_mask_groups.clone();
         self.sync_window_mask_after_config_apply();
         self.bump_and_notify_annotation_config_change();

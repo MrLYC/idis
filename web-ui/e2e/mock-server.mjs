@@ -118,6 +118,8 @@ export function createInitialMockState() {
       privacy_blur_enabled: true,
       privacy_blurred_windows: [],
       window_mask_label: '🔒',
+      window_mask_style: 'frosted',
+      window_mask_color: '#141C2E',
       window_mask_groups: [],
       ipad_screen_mode: 'extend',
       ipad_mirror_screen: 'main',
@@ -248,6 +250,7 @@ export function createInitialMockState() {
         target_screen: 'window:777',
         screen_label: '窗口 · Safari - Docs',
         can_control: false,
+        annotation_strokes: 2,
         is_preview_only: false,
         p2p_active: false,
         p2p_parent_id: null,
@@ -1166,11 +1169,31 @@ export async function startMockAdminServer() {
       }
       return sendJson(res, 200, { ok: true, annotations: a });
     }
+    if (p === '/api/admin/annotations/clear') {
+      if (typeof body.viewer_id === 'number') {
+        const v = state.web_viewers.find((x) => x.id === body.viewer_id);
+        if (v) v.annotation_strokes = 0;
+      } else if (typeof body.session_key === 'string') {
+        const sess = state.sessions.find((x) => x.key === body.session_key);
+        if (sess) sess.annotation_strokes = 0;
+      } else {
+        state.web_viewers.forEach((v) => { v.annotation_strokes = 0; });
+        state.sessions.forEach((sess) => { sess.annotation_strokes = 0; });
+        state.annotations.total_strokes = 0;
+      }
+      return sendJson(res, 200, { ok: true });
+    }
     if (p === '/api/admin/windows/privacy-blur') {
       const set = new Set(state.settings.privacy_blurred_windows || []);
       if (body.clear_all) set.clear();
       if (typeof body.enabled === 'boolean') state.settings.privacy_blur_enabled = body.enabled;
       if (typeof body.label === 'string') state.settings.window_mask_label = body.label;
+      if (typeof body.style === 'string' && ['frosted', 'frosted_light', 'frosted_heavy', 'solid'].includes(body.style)) {
+        state.settings.window_mask_style = body.style;
+      }
+      if (typeof body.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(body.color.trim())) {
+        state.settings.window_mask_color = body.color.trim().toUpperCase();
+      }
       if (Array.isArray(body.groups)) state.settings.window_mask_groups = body.groups;
       if (typeof body.toggle_group_id === 'string') {
         const grp = (state.settings.window_mask_groups || []).find((g) => g.id === body.toggle_group_id);
@@ -1198,6 +1221,8 @@ export async function startMockAdminServer() {
         privacy_blur_enabled: state.settings.privacy_blur_enabled,
         privacy_blurred_windows: state.settings.privacy_blurred_windows,
         window_mask_label: state.settings.window_mask_label,
+        window_mask_style: state.settings.window_mask_style,
+        window_mask_color: state.settings.window_mask_color,
         window_mask_groups: state.settings.window_mask_groups,
         windows: state.windows,
         evicted_viewers: 0,

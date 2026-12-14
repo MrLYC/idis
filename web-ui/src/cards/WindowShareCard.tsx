@@ -3,8 +3,9 @@ import { api, apiPost } from '../api';
 import { CollapsibleCard } from '../components/CollapsibleCard';
 import { ConfirmButton } from '../components/ConfirmButton';
 import { PipToggleButton } from '../components/PipToggleButton';
+import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
-import type { AdminState, ShareableWindowInfo, WindowMaskGroup, WindowMaskTarget } from '../types';
+import type { AdminState, ShareableWindowInfo, WindowMaskGroup, WindowMaskStyle, WindowMaskTarget } from '../types';
 import { formatWindowOptionLabel, openScreenPreviewPopup, truncateGraphemeSafe } from '../utils/format';
 
 interface WindowShareCardProps {
@@ -21,6 +22,34 @@ type PipStatusKind = 'ok' | 'err' | 'warn' | 'info';
 
 const PRIVACY_BLOCK_TOOLTIP = '该窗口已开启窗口遮罩保护，禁止单窗口共享';
 const DEFAULT_WINDOW_MASK_LABEL = '🔒';
+const DEFAULT_WINDOW_MASK_STYLE: WindowMaskStyle = 'frosted';
+const DEFAULT_WINDOW_MASK_COLOR = '#141C2E';
+
+const WINDOW_MASK_STYLE_OPTIONS: { value: WindowMaskStyle; label: string; title: string }[] = [
+  { value: 'frosted', label: '标准磨砂', title: '适度模糊搭配柔和底色，清晰辨识遮挡区域' },
+  { value: 'frosted_light', label: '浅色磨砂', title: '轻度通透磨砂，画面过渡更柔和' },
+  { value: 'frosted_heavy', label: '重度磨砂', title: '高强度深度磨砂，强力隐匿敏感内容' },
+  { value: 'solid', label: '纯色遮挡', title: '完全不透明纯色覆盖，零画面透出' },
+];
+
+const WINDOW_MASK_COLOR_PRESETS: { hex: string; name: string }[] = [
+  { hex: '#141C2E', name: '深墨蓝' },
+  { hex: '#111318', name: '碳黑' },
+  { hex: '#E6EDF3', name: '霜白' },
+  { hex: '#3A3D42', name: '暖灰' },
+  { hex: '#1B3A4B', name: '黛青' },
+  { hex: '#2D1E3E', name: '绛紫' },
+];
+
+function resolveMaskStyle(raw: WindowMaskStyle | undefined): WindowMaskStyle {
+  if (raw === 'frosted_light' || raw === 'frosted_heavy' || raw === 'solid') return raw;
+  return DEFAULT_WINDOW_MASK_STYLE;
+}
+
+function normalizeMaskHex(raw: string | undefined): string {
+  const s = (raw || '').trim();
+  return /^#[0-9a-fA-F]{6}$/.test(s) ? s.toUpperCase() : DEFAULT_WINDOW_MASK_COLOR;
+}
 
 interface PrivacyBlurResponse {
   ok?: boolean;
@@ -176,19 +205,91 @@ async function assignViewersScreen(
   return { okCount, lastErr };
 }
 
+function WindowMaskAppearanceBar({
+  maskStyle,
+  maskColor,
+  busy,
+  onSelectStyle,
+  onSelectColor,
+}: {
+  maskStyle: WindowMaskStyle;
+  maskColor: string;
+  busy: boolean;
+  onSelectStyle: (style: WindowMaskStyle) => Promise<void>;
+  onSelectColor: (color: string) => Promise<void>;
+}) {
+  return (
+    <div
+      class="row"
+      style={{ marginTop: '6px', gap: '12px', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' }}
+    >
+      <div class="row" style={{ gap: '6px', flexWrap: 'wrap', alignItems: 'center' }}>
+        <span style={{ color: 'var(--muted)', fontSize: '12px', whiteSpace: 'nowrap' }}>遮罩效果：</span>
+        <SkuChips
+          id="windowMaskStyleChips"
+          options={WINDOW_MASK_STYLE_OPTIONS}
+          selected={maskStyle}
+          disabled={busy}
+          onSelect={(val) => void onSelectStyle(val)}
+        />
+      </div>
+      <div class="row" style={{ gap: '6px', flexWrap: 'wrap', alignItems: 'center' }}>
+        <span style={{ color: 'var(--muted)', fontSize: '12px', whiteSpace: 'nowrap' }}>遮罩颜色：</span>
+        <span id="windowMaskColorSwatches" class="row" style={{ gap: '5px', alignItems: 'center' }}>
+          {WINDOW_MASK_COLOR_PRESETS.map((preset) => {
+            const active = maskColor === preset.hex;
+            return (
+              <button
+                key={preset.hex}
+                type="button"
+                class="mask-color-swatch"
+                data-mask-color={preset.hex}
+                aria-label={preset.name}
+                aria-pressed={active ? 'true' : 'false'}
+                title={preset.name}
+                disabled={busy}
+                style={{ background: preset.hex }}
+                onClick={() => void onSelectColor(preset.hex)}
+              />
+            );
+          })}
+          <input
+            id="windowMaskColorPicker"
+            type="color"
+            class="mask-color-picker"
+            aria-label="自定义遮罩颜色"
+            title={`自定义遮罩颜色（当前 ${maskColor}）`}
+            disabled={busy}
+            value={maskColor.toLowerCase()}
+            onChange={(e) => void onSelectColor((e.currentTarget as HTMLInputElement).value)}
+          />
+        </span>
+      </div>
+    </div>
+  );
+}
+
 function PrivacyBlurSummaryBar({
   blurredCount,
   privacyBlurEnabled,
   serverMaskLabel,
+  maskStyle,
+  maskColor,
   busy,
   onSaveLabel,
+  onSelectStyle,
+  onSelectColor,
   onToggleGlobal,
 }: {
   blurredCount: number;
   privacyBlurEnabled: boolean;
   serverMaskLabel: string;
+  maskStyle: WindowMaskStyle;
+  maskColor: string;
   busy: boolean;
   onSaveLabel: (label: string) => Promise<boolean>;
+  onSelectStyle: (style: WindowMaskStyle) => Promise<void>;
+  onSelectColor: (color: string) => Promise<void>;
   onToggleGlobal: () => Promise<void>;
 }) {
   const [labelDraft, setLabelDraft] = useState<string>(serverMaskLabel);
@@ -205,63 +306,72 @@ function PrivacyBlurSummaryBar({
 
   const active = privacyBlurEnabled && blurredCount > 0;
   return (
-    <div
-      class="row"
-      style={{ marginBottom: '8px', gap: '8px', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' }}
-    >
-      <div class="row" style={{ gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
-        <span id="privacyBlurBadge" class={`badge ${active ? 'warn' : 'info'}`}>
-          窗口遮罩：{blurredCount} 个窗口
-        </span>
-        {blurredCount > 0 && !privacyBlurEnabled && (
-          <span class="badge info">已暂停</span>
-        )}
-        {(blurredCount > 0 || !privacyBlurEnabled) && (
+    <div style={{ marginBottom: '8px' }}>
+      <div
+        class="row"
+        style={{ gap: '8px', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between' }}
+      >
+        <div class="row" style={{ gap: '8px', flexWrap: 'wrap', alignItems: 'center' }}>
+          <span id="privacyBlurBadge" class={`badge ${active ? 'warn' : 'info'}`}>
+            窗口遮罩：{blurredCount} 个窗口
+          </span>
+          {blurredCount > 0 && !privacyBlurEnabled && (
+            <span class="badge info">已暂停</span>
+          )}
+          {(blurredCount > 0 || !privacyBlurEnabled) && (
+            <button
+              type="button"
+              id="btnTogglePrivacyBlur"
+              class={privacyBlurEnabled ? undefined : 'ok'}
+              style={{ padding: '3px 10px', fontSize: '12px' }}
+              disabled={busy}
+              title={
+                privacyBlurEnabled
+                  ? '暂停所有已标记窗口的窗口遮罩保护'
+                  : '恢复已标记窗口的窗口遮罩保护（将自动撤回对应单窗口观众）'
+              }
+              onClick={() => void onToggleGlobal()}
+            >
+              {privacyBlurEnabled ? '暂停遮罩' : '开启遮罩'}
+            </button>
+          )}
+        </div>
+        <div class="row" style={{ gap: '6px', flexWrap: 'nowrap', alignItems: 'center' }}>
+          <span style={{ color: 'var(--muted)', fontSize: '12px', whiteSpace: 'nowrap' }}>遮罩文字：</span>
+          <input
+            id="windowMaskLabelInput"
+            type="text"
+            maxLength={32}
+            value={labelDraft}
+            placeholder="默认 🔒（留空不显示文字）"
+            style={{ width: '160px', padding: '3px 8px', fontSize: '12px' }}
+            onInput={(e) => {
+              setLabelDraft((e.currentTarget as HTMLInputElement).value);
+              setLabelDirty(true);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') void handleSaveLabel();
+            }}
+          />
           <button
             type="button"
-            id="btnTogglePrivacyBlur"
-            class={privacyBlurEnabled ? undefined : 'ok'}
-            style={{ padding: '3px 10px', fontSize: '12px' }}
+            id="btnSaveWindowMaskLabel"
+            class={labelDirty ? 'primary' : undefined}
+            style={{ padding: '3px 9px', fontSize: '12px', whiteSpace: 'nowrap' }}
             disabled={busy}
-            title={
-              privacyBlurEnabled
-                ? '暂停所有已标记窗口的窗口遮罩保护'
-                : '恢复已标记窗口的窗口遮罩保护（将自动撤回对应单窗口观众）'
-            }
-            onClick={() => void onToggleGlobal()}
+            onClick={() => void handleSaveLabel()}
           >
-            {privacyBlurEnabled ? '暂停遮罩' : '开启遮罩'}
+            保存文字
           </button>
-        )}
+        </div>
       </div>
-      <div class="row" style={{ gap: '6px', flexWrap: 'nowrap', alignItems: 'center' }}>
-        <span style={{ color: 'var(--muted)', fontSize: '12px', whiteSpace: 'nowrap' }}>遮罩文字：</span>
-        <input
-          id="windowMaskLabelInput"
-          type="text"
-          maxLength={32}
-          value={labelDraft}
-          placeholder="默认 🔒（留空不显示文字）"
-          style={{ width: '160px', padding: '3px 8px', fontSize: '12px' }}
-          onInput={(e) => {
-            setLabelDraft((e.currentTarget as HTMLInputElement).value);
-            setLabelDirty(true);
-          }}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') void handleSaveLabel();
-          }}
-        />
-        <button
-          type="button"
-          id="btnSaveWindowMaskLabel"
-          class={labelDirty ? 'primary' : undefined}
-          style={{ padding: '3px 9px', fontSize: '12px', whiteSpace: 'nowrap' }}
-          disabled={busy}
-          onClick={() => void handleSaveLabel()}
-        >
-          保存文字
-        </button>
-      </div>
+      <WindowMaskAppearanceBar
+        maskStyle={maskStyle}
+        maskColor={maskColor}
+        busy={busy}
+        onSelectStyle={onSelectStyle}
+        onSelectColor={onSelectColor}
+      />
     </div>
   );
 }
@@ -572,6 +682,34 @@ async function postWindowMaskLabel(label: string): Promise<PrivacyBlurActionResu
   return {
     ok: true,
     text: label ? `已更新遮罩文字为「${label}」` : '已清空遮罩文字（不显示文字）',
+    windows: Array.isArray(r.data?.windows) ? r.data.windows : undefined,
+  };
+}
+
+async function postWindowMaskStyle(style: WindowMaskStyle): Promise<PrivacyBlurActionResult> {
+  const r = await apiPost<PrivacyBlurResponse>('/api/admin/windows/privacy-blur', { style });
+  if (!r.ok) {
+    return { ok: false, err: r.data?.error || '更新遮罩效果失败' };
+  }
+  const label = WINDOW_MASK_STYLE_OPTIONS.find((opt) => opt.value === style)?.label || style;
+  return {
+    ok: true,
+    text: `已将窗口遮罩效果切换为「${label}」`,
+    windows: Array.isArray(r.data?.windows) ? r.data.windows : undefined,
+  };
+}
+
+async function postWindowMaskColor(color: string): Promise<PrivacyBlurActionResult> {
+  const normalized = normalizeMaskHex(color);
+  const r = await apiPost<PrivacyBlurResponse>('/api/admin/windows/privacy-blur', { color: normalized });
+  if (!r.ok) {
+    return { ok: false, err: r.data?.error || '更新遮罩颜色失败' };
+  }
+  const preset = WINDOW_MASK_COLOR_PRESETS.find((p) => p.hex === normalized);
+  const desc = preset ? `${preset.name} (${normalized})` : normalized;
+  return {
+    ok: true,
+    text: `已将窗口遮罩颜色设为 ${desc}`,
     windows: Array.isArray(r.data?.windows) ? r.data.windows : undefined,
   };
 }
@@ -1090,6 +1228,12 @@ function usePrivacyBlurActions({
       await runAction(() => postWindowPrivacyBlur(selWin, !isSelBlurred));
     },
     saveWindowMaskLabel: (label: string) => runAction(() => postWindowMaskLabel(label)),
+    setWindowMaskStyle: async (style: WindowMaskStyle) => {
+      await runAction(() => postWindowMaskStyle(style));
+    },
+    setWindowMaskColor: async (color: string) => {
+      await runAction(() => postWindowMaskColor(color));
+    },
     saveWindowMaskGroups: (groups: WindowMaskGroup[], okText: string) =>
       runAction(() => postWindowMaskGroups(groups, okText)),
     toggleWindowMaskGroup: async (group: WindowMaskGroup, nextEnabled: boolean) => {
@@ -1110,6 +1254,8 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
   const [activateTargetScreen, setActivateTargetScreen] = useState('current');
   const [msg, setMsg] = useState<{ text: string; kind: '' | 'ok' | 'err' | 'warn' }>({ text: '', kind: '' });
   const serverMaskLabel = state.settings.window_mask_label ?? DEFAULT_WINDOW_MASK_LABEL;
+  const serverMaskStyle = resolveMaskStyle(state.settings.window_mask_style);
+  const serverMaskColor = normalizeMaskHex(state.settings.window_mask_color);
 
   useEffect(() => {
     const list = state.windows || [];
@@ -1140,6 +1286,8 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
     toggleGlobalPrivacyBlur,
     toggleSelectedWindowPrivacyBlur,
     saveWindowMaskLabel,
+    setWindowMaskStyle,
+    setWindowMaskColor,
     saveWindowMaskGroups,
     toggleWindowMaskGroup,
   } = usePrivacyBlurActions({
@@ -1282,8 +1430,12 @@ export function WindowShareCard({ state, onRefresh }: WindowShareCardProps) {
         blurredCount={blurredIds.size}
         privacyBlurEnabled={privacyBlurEnabled}
         serverMaskLabel={serverMaskLabel}
+        maskStyle={serverMaskStyle}
+        maskColor={serverMaskColor}
         busy={blurBusy}
         onSaveLabel={saveWindowMaskLabel}
+        onSelectStyle={setWindowMaskStyle}
+        onSelectColor={setWindowMaskColor}
         onToggleGlobal={async () => {
           await toggleGlobalPrivacyBlur();
         }}

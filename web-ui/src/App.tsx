@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { api, apiPost } from './api';
 import { ActiveConnectionsCard } from './cards/ActiveConnectionsCard';
-import { AutoScreenshotCard } from './cards/AutoScreenshotCard';
+import { AutoScreenshotCard, OverviewAutoScreenshotCard } from './cards/AutoScreenshotCard';
 import { BannersAndPending } from './cards/BannersAndPending';
 import { CliYamlLogsCards } from './cards/CliYamlLogsCards';
 import { DiagnosticsCard } from './cards/DiagnosticsCard';
@@ -24,7 +24,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { ToastProvider, useToast } from './components/Toast';
 import type { AdminState, AuthStatus } from './types';
 import { closeDirectPip, useDirectPipState } from './utils/directPip';
-import { fmtUptime, openScreenPreviewPopup } from './utils/format';
+import { fmtUptime } from './utils/format';
 
 type WorkspaceTab = 'overview' | 'screens' | 'display' | 'status' | 'system';
 
@@ -120,40 +120,11 @@ function useAdminStateSync(
 function deriveHeaderStatus(state: AdminState | null, auth: AuthStatus | null) {
   const debugOn = !!(state?.host.debug_logging_enabled ?? state?.host.debug_enabled ?? auth?.debug_logging_enabled);
   const serviceMode = !!(state?.host.capabilities?.secure_desktop_capture ?? state?.host.capabilities?.windows_service_mode);
-  const viewerPort = state?.connection?.web_viewer_port || state?.connection?.viewer_port;
   const lowPowerWebPaused = !!(
     state?.settings?.low_power &&
     (state?.settings?.low_power_policy?.pause_web_sharing ?? true)
   );
-  const viewerActive = !!(
-    state?.settings?.view_token_enabled &&
-    (state?.settings?.max_web_viewers ?? 0) > 0 &&
-    !lowPowerWebPaused &&
-    viewerPort
-  );
-  const viewerHref = viewerActive
-    ? `${location.protocol}//${location.hostname}:${viewerPort}/view${state?.settings?.view_token ? `#token=${encodeURIComponent(state.settings.view_token)}` : ''}`
-    : undefined;
-  return { debugOn, serviceMode, lowPowerWebPaused, viewerHref };
-}
-
-async function openLocalPreviewWindow(
-  state: AdminState | null,
-  lowPowerWebPaused: boolean,
-  showToast: ShowToast,
-) {
-  if (lowPowerWebPaused) {
-    showToast('当前处于省电模式（已配置暂停网页分享），退出省电或在全局配置中放行后可预览', 'warn');
-    return;
-  }
-  const ws = state?.web_screen;
-  await openScreenPreviewPopup(
-    null,
-    ws?.logical_width || ws?.width || 1280,
-    ws?.logical_height || ws?.height || 720,
-    '本机预览画面',
-    (t, k) => showToast(t, k),
-  );
+  return { debugOn, serviceMode, lowPowerWebPaused };
 }
 
 async function toggleAdminSetting(
@@ -177,15 +148,11 @@ function AppHeader({
   debugOn,
   serviceMode,
   lowPowerWebPaused,
-  viewerHref,
-  onOpenLocalPreview,
 }: {
   state: AdminState | null;
   debugOn: boolean;
   serviceMode: boolean;
   lowPowerWebPaused: boolean;
-  viewerHref?: string;
-  onOpenLocalPreview: () => Promise<void>;
 }) {
   return (
     <header>
@@ -220,28 +187,29 @@ function AppHeader({
       </div>
       <div class="tabs">
         {state && (
-          viewerHref ? (
-            <a
-              class="tab"
-              id="tabView"
-              href={viewerHref}
-              target="_blank"
-              rel="noopener noreferrer"
-              style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}
-            >
-              网页副屏观看 ↗
-            </a>
-          ) : (
+          lowPowerWebPaused ? (
             <button
               type="button"
               class="tab"
-              id="tabLocalPreview"
-              disabled={lowPowerWebPaused}
-              title={lowPowerWebPaused ? '省电模式下已暂停本地预览（可在全局配置中调整）' : '在本机小窗预览默认网页副屏画面（不对外开放端口）'}
-              onClick={() => void onOpenLocalPreview()}
+              id="tabView"
+              disabled
+              aria-disabled="true"
+              title="当前处于省电模式（已配置暂停网页副屏），退出省电或在全局配置中放行后可打开"
             >
-              本机预览 ↗
+              本机预览
             </button>
+          ) : (
+            <a
+              class="tab"
+              id="tabView"
+              href="/view"
+              target="_blank"
+              rel="noopener noreferrer"
+              title="打开网页副屏并设为主控（自动按 iPad 设备 → 网页主控 → 网页观众 → 主屏幕 顺序选择画面）"
+              style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}
+            >
+              本机预览
+            </a>
           )
         )}
       </div>
@@ -399,6 +367,7 @@ function WorkspacePanels({
   diagRunTrigger,
   configCardOpen,
   onConfigCardToggle,
+  onSelectTab,
   onRefresh,
   onRefreshAndSync,
 }: {
@@ -408,6 +377,7 @@ function WorkspacePanels({
   diagRunTrigger: number;
   configCardOpen: boolean;
   onConfigCardToggle: (open: boolean) => void;
+  onSelectTab: (tab: WorkspaceTab) => void;
   onRefresh: () => Promise<void>;
   onRefreshAndSync: () => Promise<void>;
 }) {
@@ -417,6 +387,11 @@ function WorkspacePanels({
       <div role="tabpanel" id="panel-overview" hidden={activeTab !== 'overview'}>
         <PortsAndQrCard state={state} onRefresh={onRefresh} />
         <ActiveConnectionsCard state={state} onRefresh={onRefresh} />
+        <OverviewAutoScreenshotCard
+          state={state}
+          onRefresh={onRefresh}
+          onOpenConfig={() => onSelectTab('display')}
+        />
       </div>
 
       {/* Tab 2: Screen Management */}
@@ -588,9 +563,7 @@ function AdminAppInner() {
 
   useAdminStateSync(!!auth?.admin_logged_in, pollMsRef, refreshAdmin);
 
-  const { debugOn, serviceMode, lowPowerWebPaused, viewerHref } = deriveHeaderStatus(state, auth);
-
-  const openLocalPreview = () => openLocalPreviewWindow(state, lowPowerWebPaused, showToast);
+  const { debugOn, serviceMode, lowPowerWebPaused } = deriveHeaderStatus(state, auth);
 
   const quickToggleInput = async () => {
     if (!state) return;
@@ -659,8 +632,6 @@ function AdminAppInner() {
         debugOn={debugOn}
         serviceMode={serviceMode}
         lowPowerWebPaused={lowPowerWebPaused}
-        viewerHref={viewerHref}
-        onOpenLocalPreview={openLocalPreview}
       />
 
       <main>
@@ -724,6 +695,7 @@ function AdminAppInner() {
               diagRunTrigger={diagRunTrigger}
               configCardOpen={configCardOpen}
               onConfigCardToggle={setConfigCardOpen}
+              onSelectTab={selectTab}
               onRefresh={refreshAdmin}
               onRefreshAndSync={refreshAndSync}
             />

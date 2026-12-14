@@ -756,6 +756,7 @@ impl SessionRegistry {
                 screen_label: String::new(),
                 annotation_color: s.annotation_color.clone(),
                 annotation_draw_mode: s.annotation_draw_mode.load(Ordering::Acquire),
+                annotation_strokes: 0,
             },
             display_id,
             handle_bounds,
@@ -832,6 +833,14 @@ impl SessionRegistry {
         // can NEVER self-deadlock when iPad A mirrors iPad B.
         for entry in &mut entries {
             self.reconcile_session_snapshot_entry(entry, default_ipad_label);
+        }
+        let now_ms = crate::session::annotation::now_unix_ms();
+        if let Ok(store) = self.annotations.lock() {
+            for entry in &mut entries {
+                let author_id = crate::session::annotation::ipad_author_id(entry.snap.id);
+                entry.snap.annotation_strokes =
+                    store.active_stroke_count_for_author(author_id, now_ms);
+            }
         }
         let mut out: Vec<SessionSnapshot> = entries.into_iter().map(|e| e.snap).collect();
         out.sort_by_key(|s| s.id);
@@ -1089,19 +1098,30 @@ impl SessionRegistry {
                 })
                 .collect()
         };
+        let now_ms = crate::session::annotation::now_unix_ms();
+        let stroke_counts: Vec<usize> = {
+            let store = self.annotations.lock().unwrap();
+            raw.iter()
+                .map(|item| store.active_stroke_count_for_author(item.0, now_ms))
+                .collect()
+        };
         raw.into_iter()
+            .zip(stroke_counts)
             .map(
                 |(
-                    id,
-                    peer,
-                    fingerprint,
-                    label,
-                    annotation_color,
-                    connected_secs,
-                    connected_at_unix,
-                    target_screen,
-                    is_preview_only,
-                    is_admin_pip,
+                    (
+                        id,
+                        peer,
+                        fingerprint,
+                        label,
+                        annotation_color,
+                        connected_secs,
+                        connected_at_unix,
+                        target_screen,
+                        is_preview_only,
+                        is_admin_pip,
+                    ),
+                    annotation_strokes,
                 )| {
                     let screen_label = self
                         .describe_target_screen_with_windows(target_screen.as_deref(), windows);
@@ -1111,6 +1131,7 @@ impl SessionRegistry {
                         fingerprint,
                         label,
                         annotation_color,
+                        annotation_strokes,
                         connected_secs,
                         connected_at_unix,
                         target_screen,
@@ -1124,6 +1145,88 @@ impl SessionRegistry {
                 },
             )
             .collect()
+    }
+
+    fn resolve_ipad_session_view_screen(
+        &self,
+        sess: &crate::session::SessionSnapshot,
+    ) -> String {
+        if let Some(ts) = sess.target_screen.as_deref().map(str::trim) {
+            if !ts.is_empty() && !ts.eq_ignore_ascii_case("extend") {
+                return ts.to_string();
+            }
+        }
+        let key_screen = format!("ipad:{}", sess.key);
+        let name_screen = sess.name.as_deref().map(|n| format!("ipad:{n}"));
+        let screens = self.list_target_screens();
+        if let Some(found) = screens.iter().find(|scr| {
+            scr.kind == "ipad"
+                && (sess
+                    .fingerprint
+                    .as_deref()
+                    .zip(scr.device_fingerprint.as_deref())
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                    || scr.id.eq_ignore_ascii_case(&key_screen)
+                    || name_screen
+                        .as_deref()
+                        .is_some_and(|ns| scr.id.eq_ignore_ascii_case(ns)))
+        }) {
+            return found.id.clone();
+        }
+        "main".to_string()
+    }
+
+    fn resolve_web_viewer_view_screen(
+        &self,
+        viewer: &crate::session::WebViewerSnapshot,
+    ) -> String {
+        if let Some(ts) = viewer.target_screen.as_deref().map(str::trim) {
+            if !ts.is_empty() {
+                return ts.to_string();
+            }
+        }
+        match self.web_screen_mode() {
+            crate::config::WebScreenMode::Independent => "independent".to_string(),
+            crate::config::WebScreenMode::Main => {
+                let mirror = self.web_mirror_screen();
+                if mirror.trim().is_empty() {
+                    "main".to_string()
+                } else {
+                    mirror
+                }
+            }
+            crate::config::WebScreenMode::FollowIpad => "main".to_string(),
+        }
+    }
+
+    /// Resolve the default target screen when Admin opens `GET /view` without `?id=` / `?screen=`.
+    /// Priority order:
+    /// 1. Active streaming iPad sessions (top-to-bottom in `list_sessions()`)
+    /// 2. Active Web controller (`!is_preview_only && !is_admin_pip && can_control`)
+    /// 3. Active Web viewers (top-to-bottom in `list_web_viewers()`)
+    /// 4. Host primary screen (`"main"`)
+    pub fn resolve_default_admin_view_screen(&self) -> String {
+        if let Some(sess) = self
+            .list_sessions()
+            .into_iter()
+            .find(|s| s.authorized && s.streaming)
+        {
+            return self.resolve_ipad_session_view_screen(&sess);
+        }
+        let viewers = self.list_web_viewers();
+        if let Some(ctrl) = viewers
+            .iter()
+            .find(|v| !v.is_preview_only && !v.is_admin_pip && v.can_control)
+        {
+            return self.resolve_web_viewer_view_screen(ctrl);
+        }
+        if let Some(viewer) = viewers
+            .iter()
+            .find(|v| !v.is_preview_only && !v.is_admin_pip)
+        {
+            return self.resolve_web_viewer_view_screen(viewer);
+        }
+        "main".to_string()
     }
 
     // ==================== Screen Annotations ====================
@@ -2574,6 +2677,8 @@ impl SessionRegistry {
         let privacy_blur_enabled = self.is_privacy_blur_enabled();
         let privacy_window_ids = self.privacy_blurred_windows();
         let privacy_mask_label = self.window_mask_label();
+        let privacy_mask_style = self.window_mask_style();
+        let privacy_mask_color = self.window_mask_color();
         let privacy_window_rules = build_privacy_window_rules_json(&self.window_mask_groups());
         let low_power = self.is_low_power();
         let locked = self.is_host_screen_locked();
@@ -2610,6 +2715,8 @@ impl SessionRegistry {
                 "privacy_blur_enabled": privacy_blur_enabled,
                 "privacy_window_ids": privacy_window_ids,
                 "privacy_mask_label": privacy_mask_label,
+                "privacy_mask_style": privacy_mask_style,
+                "privacy_mask_color": privacy_mask_color,
                 "privacy_window_rules": privacy_window_rules,
                 "low_power": low_power,
             })
@@ -2994,6 +3101,51 @@ impl SessionRegistry {
         }
     }
 
+    fn clear_annotations_for_author_id(&self, author_id: u64) -> (usize, AnnotationAdminView) {
+        let now_ms = crate::session::annotation::now_unix_ms();
+        let (removed, affected) = {
+            let mut store = self.annotations.lock().unwrap();
+            let (removed, affected) = store.clear_by_author(author_id);
+            if removed > 0 {
+                self.annotation_version
+                    .store(store.version(), Ordering::Release);
+                sync_annotation_active_strokes_metric(&store, now_ms);
+            }
+            (removed, affected)
+        };
+        if removed > 0 {
+            for sid in &affected {
+                self.push_native_overlay_for_screen(sid, None);
+            }
+            self.wake_web_annotation_subscribers();
+            self.notify_lifecycle_wakeup();
+        }
+        (removed, self.annotation_admin_snapshot())
+    }
+
+    pub fn admin_clear_annotations_by_session(
+        &self,
+        session_key: &str,
+    ) -> Result<(usize, AnnotationAdminView)> {
+        let key = session_key.trim();
+        let session_id = {
+            let map = self.sessions.lock().unwrap();
+            map.get(key).map(|s| s.id)
+        };
+        let Some(sid) = session_id else {
+            anyhow::bail!("未找到活跃的 iPad 会话: {key}");
+        };
+        let author_id = crate::session::annotation::ipad_author_id(sid);
+        Ok(self.clear_annotations_for_author_id(author_id))
+    }
+
+    pub fn admin_clear_annotations_by_viewer(
+        &self,
+        viewer_id: u64,
+    ) -> (usize, AnnotationAdminView) {
+        self.clear_annotations_for_author_id(viewer_id)
+    }
+
     pub fn annotation_state_for_viewer(&self, viewer_id: u64) -> serde_json::Value {
         let screen_id = self.viewer_effective_annotation_screen(viewer_id);
         let my_color = self.viewer_annotation_color(viewer_id);
@@ -3255,6 +3407,8 @@ pub struct WindowMaskUpdate {
     pub enabled: Option<bool>,
     pub clear_all: bool,
     pub window_mask_label: Option<String>,
+    pub window_mask_style: Option<String>,
+    pub window_mask_color: Option<String>,
     pub window_mask_groups: Option<Vec<crate::user_config::WindowMaskGroup>>,
     pub toggle_group_id: Option<String>,
     pub group_enabled: Option<bool>,
@@ -3265,6 +3419,8 @@ pub struct WindowMaskUpdateResult {
     pub enabled: bool,
     pub blurred_windows: Vec<u32>,
     pub window_mask_label: String,
+    pub window_mask_style: String,
+    pub window_mask_color: String,
     pub window_mask_groups: Vec<crate::user_config::WindowMaskGroup>,
     pub evicted_viewers: usize,
 }
@@ -3569,19 +3725,35 @@ impl SessionRegistry {
                 sanitize_window_mask_label_allow_empty(&raw_label);
             persist_needed = true;
         }
+        if let Some(raw_style) = req.window_mask_style {
+            *self.window_mask_style.lock().unwrap() =
+                crate::user_config::normalize_window_mask_style(&raw_style);
+            persist_needed = true;
+        }
+        if let Some(raw_color) = req.window_mask_color {
+            *self.window_mask_color.lock().unwrap() =
+                crate::user_config::normalize_window_mask_color(&raw_color);
+            persist_needed = true;
+        }
         self.apply_adhoc_window_mask_update(req.window_id, req.blurred, req.clear_all);
 
         let is_enabled = self.is_privacy_blur_enabled();
         let window_ids = self.privacy_blurred_windows();
         let mask_label = self.window_mask_label();
+        let mask_style = self.window_mask_style();
+        let mask_color = self.window_mask_color();
         let mask_groups = self.window_mask_groups();
         if persist_needed {
             let en_snap = is_enabled;
             let lbl_snap = mask_label.clone();
+            let style_snap = mask_style.clone();
+            let color_snap = mask_color.clone();
             let grp_snap = mask_groups.clone();
             self.persist_config_patch(|c| {
                 c.window_mask_enabled = en_snap;
                 c.window_mask_label = lbl_snap;
+                c.window_mask_style = style_snap;
+                c.window_mask_color = color_snap;
                 c.window_mask_groups = grp_snap;
             });
         }
@@ -3592,7 +3764,7 @@ impl SessionRegistry {
         } else {
             0
         };
-        self.push_all_collaboration_overlays();
+        self.refresh_all_privacy_blur_overlays();
         let (active_groups, matched) = self.window_mask_summary_counts();
         let toast = if is_enabled {
             format!("窗口遮罩已开启（{active_groups} 组 / {matched} 窗口）")
@@ -3609,9 +3781,43 @@ impl SessionRegistry {
             enabled: is_enabled,
             blurred_windows: window_ids,
             window_mask_label: mask_label,
+            window_mask_style: mask_style,
+            window_mask_color: mask_color,
             window_mask_groups: mask_groups,
             evicted_viewers,
         })
+    }
+
+    pub fn refresh_all_privacy_blur_overlays(&self) {
+        self.push_all_collaboration_overlays();
+    }
+
+    pub fn set_window_mask_style(&self, raw: &str, persist: bool) -> String {
+        let norm = crate::user_config::normalize_window_mask_style(raw);
+        *self.window_mask_style.lock().unwrap() = norm.clone();
+        if persist {
+            let snap = norm.clone();
+            self.persist_config_patch(|c| {
+                c.window_mask_style = snap;
+            });
+        }
+        self.refresh_all_privacy_blur_overlays();
+        self.notify_lifecycle_wakeup();
+        norm
+    }
+
+    pub fn set_window_mask_color(&self, raw: &str, persist: bool) -> String {
+        let norm = crate::user_config::normalize_window_mask_color(raw);
+        *self.window_mask_color.lock().unwrap() = norm.clone();
+        if persist {
+            let snap = norm.clone();
+            self.persist_config_patch(|c| {
+                c.window_mask_color = snap;
+            });
+        }
+        self.refresh_all_privacy_blur_overlays();
+        self.notify_lifecycle_wakeup();
+        norm
     }
 
     /// Backwards-compatible wrapper around [`update_window_mask`] for ad-hoc window masking and global toggle.

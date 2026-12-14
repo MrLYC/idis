@@ -531,3 +531,97 @@ export function AutoScreenshotCard({ state, syncGen = 0, onRefresh }: AutoScreen
     </CollapsibleCard>
   );
 }
+
+interface OverviewAutoScreenshotCardProps {
+  state: AdminState;
+  onRefresh: () => Promise<void>;
+  onOpenConfig: () => void;
+}
+
+function buildOverviewAutoShotMeta(a: AutoScreenshotStatus, screens: ScreenOption[]): string {
+  const sid = a.screen_id || 'main';
+  const matched = screens.find((s) => s.id === sid);
+  const screenLabel = matched ? formatScreenTargetLabel(matched) : sid === 'main' ? '电脑主屏幕' : sid;
+  const modeLabel = a.mode === 'interval' ? '定时轮询' : '画面变化触发';
+  const saved = a.saved_count ?? a.captured_count ?? 0;
+  const parts = [screenLabel, `${modeLabel} · 每 ${a.interval_secs || 5} 秒`];
+  if (a.running || saved > 0) parts.push(`已保存 ${saved} 张`);
+  if (a.running && typeof a.remaining_secs === 'number' && a.remaining_secs > 0) {
+    parts.push(`剩余 ${a.remaining_secs} 秒`);
+  } else if (!a.running && a.stop_reason) {
+    parts.push(`上次结束：${STOP_REASON_ZH[a.stop_reason] || a.stop_reason}`);
+  }
+  return parts.join(' · ');
+}
+
+export function OverviewAutoScreenshotCard({
+  state,
+  onRefresh,
+  onOpenConfig,
+}: OverviewAutoScreenshotCardProps) {
+  const showToast = useToast();
+  const [busy, setBusy] = useState(false);
+  const a = state.auto_screenshot || DEFAULT_AUTO_SHOT;
+  const screens = state.screens || [];
+  const metaText = buildOverviewAutoShotMeta(a, screens);
+  const badgeCls = a.running ? 'ok' : a.last_error ? 'err' : 'info';
+  const badgeText = a.running ? '运行中' : a.last_error ? '异常' : '未运行';
+
+  const toggleRun = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const r = a.running
+        ? await apiPost('/api/admin/auto-screenshot/stop', {})
+        : await apiPost('/api/admin/auto-screenshot/start', {
+            screen_id: a.screen_id || 'main',
+            mode: a.mode || 'on_change',
+            interval_secs: a.interval_secs || 5,
+            min_change_percent: a.min_change_percent ?? 0,
+            duration_secs: a.duration_secs || 0,
+            max_count: a.max_count || 0,
+            stop_on_lock: a.stop_on_lock !== false,
+            stop_on_screen_gone: a.stop_on_screen_gone !== false,
+          });
+      if (!r.ok) {
+        showToast(r.data?.error || (a.running ? '停止持续截屏失败' : '启动持续截屏失败'), 'err');
+        return;
+      }
+      showToast(a.running ? '已停止持续截屏' : '已启动持续截屏', 'ok');
+      await onRefresh();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div class="card" id="overviewAutoScreenshotCard">
+      <div class="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+        <div class="row" style={{ gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+          <strong style={{ fontSize: '14px' }}>持续截屏</strong>
+          <span class={`badge ${badgeCls}`} id="overviewAutoShotBadge">{badgeText}</span>
+          <span style={{ color: 'var(--muted)', fontSize: '12px' }} id="overviewAutoShotMeta">
+            {metaText}
+          </span>
+          {a.last_error && (
+            <span style={{ color: 'var(--danger)', fontSize: '12px' }}>{a.last_error}</span>
+          )}
+        </div>
+        <div class="row" style={{ gap: '6px' }}>
+          <button
+            type="button"
+            class={a.running ? 'danger' : 'ok'}
+            id="btnOverviewAutoShotToggle"
+            disabled={busy}
+            onClick={() => void toggleRun()}
+          >
+            {a.running ? '停止' : '开始'}
+          </button>
+          <button type="button" id="btnOverviewAutoShotConfig" onClick={onOpenConfig}>
+            配置
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

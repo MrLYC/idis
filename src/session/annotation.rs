@@ -51,6 +51,11 @@ pub fn annotation_color_name(hex: &str) -> Option<&'static str> {
 /// Host (`0`) or Web viewer IDs (`1..`).
 pub const IPAD_ANNOTATION_AUTHOR_BASE: u64 = 1_000_000_000;
 
+/// Compute the canonical annotation author ID for an iPad session ID.
+pub fn ipad_author_id(session_id: u64) -> u64 {
+    IPAD_ANNOTATION_AUTHOR_BASE.saturating_add(session_id)
+}
+
 pub const HOST_ANNOTATION_COLOR: &str = ANNOTATION_PALETTE[0];
 pub const MAX_ANNOTATION_SCREENS: usize = 16;
 pub const MAX_PERSISTENT_STROKES_PER_SCREEN: usize = 200;
@@ -414,6 +419,49 @@ impl AnnotationStore {
         affected
     }
 
+    /// Remove all strokes belonging to `author_id` across all screens, also clearing any
+    /// in-progress stroke for that author. Bumps `version` if any stroke was removed and
+    /// returns `(removed_count, affected_screen_ids)`.
+    pub fn clear_by_author(&mut self, author_id: u64) -> (usize, Vec<String>) {
+        let mut removed = 0usize;
+        let mut affected = Vec::new();
+        for (sid, list) in self.strokes_by_screen.iter_mut() {
+            let before = list.len();
+            list.retain(|st| st.author_id != author_id);
+            let diff = before - list.len();
+            if diff > 0 {
+                removed += diff;
+                affected.push(sid.clone());
+            }
+        }
+        self.strokes_by_screen.retain(|_, v| !v.is_empty());
+        self.active_by_author.retain(|(_, a), _| *a != author_id);
+        if author_id == 0 {
+            if let Some(ref mut hd) = self.host_draw {
+                hd.active_stroke_id = None;
+            }
+        }
+        affected.sort();
+        if removed > 0 {
+            self.bump_version();
+        }
+        (removed, affected)
+    }
+
+    /// Count active (non-expired) strokes belonging to `author_id` across all screens.
+    pub fn active_stroke_count_for_author(&self, author_id: u64, now_ms: u64) -> usize {
+        self.strokes_by_screen
+            .values()
+            .flat_map(|list| list.iter())
+            .filter(|st| {
+                st.author_id == author_id
+                    && (!st.laser
+                        || !st.finished
+                        || now_ms.saturating_sub(st.updated_ms) <= LASER_STROKE_TTL_MS)
+            })
+            .count()
+    }
+
     pub fn strokes_for_screen(&self, screen_id: &str, now_ms: u64) -> Vec<AnnotationStroke> {
         self.strokes_by_screen
             .get(screen_id.trim())
@@ -542,5 +590,50 @@ mod tests {
         // Laser expires after TTL while persistent stroke stays
         assert!(store.strokes_for_screen("vd:1", t0 + 60 + LASER_STROKE_TTL_MS + 10).is_empty());
         assert_eq!(store.strokes_for_screen("main", t0 + 60 + LASER_STROKE_TTL_MS + 10).len(), 1);
+    }
+
+    #[test]
+    fn clear_by_author_and_active_stroke_count_isolate_clients_across_screens() {
+        let mut store = AnnotationStore::default();
+        let t0 = 20_000u64;
+        let ipad_author = ipad_author_id(7);
+        let viewer_author = 42u64;
+
+        // Author A (iPad) draws 1 finished + 1 in-progress stroke across 2 screens
+        store.start_stroke("main", ipad_author, "Pad", "#5286B8", 4.0, false, 0.1, 0.1, t0);
+        store.finish_stroke("main", ipad_author, t0 + 10);
+        store.start_stroke("ipad:p1", ipad_author, "Pad", "#5286B8", 4.0, false, 0.2, 0.2, t0 + 20);
+
+        // Author B (Viewer) draws 1 persistent + 1 finished laser stroke
+        store.start_stroke("main", viewer_author, "Web", "#5CA684", 4.0, false, 0.5, 0.5, t0 + 30);
+        store.finish_stroke("main", viewer_author, t0 + 40);
+        store.start_stroke("main", viewer_author, "Web", "#5CA684", 4.0, true, 0.6, 0.6, t0 + 50);
+        store.finish_stroke("main", viewer_author, t0 + 60);
+
+        assert_eq!(store.active_stroke_count_for_author(ipad_author, t0 + 100), 2);
+        assert_eq!(store.active_stroke_count_for_author(viewer_author, t0 + 100), 2);
+        // After laser TTL expires, viewer's active count drops to 1
+        assert_eq!(
+            store.active_stroke_count_for_author(viewer_author, t0 + 60 + LASER_STROKE_TTL_MS + 5),
+            1
+        );
+
+        let v_before = store.version();
+        let (removed, affected) = store.clear_by_author(ipad_author);
+        assert_eq!(removed, 2);
+        assert_eq!(affected, vec!["ipad:p1".to_string(), "main".to_string()]);
+        assert!(store.version() > v_before);
+        assert_eq!(store.active_stroke_count_for_author(ipad_author, t0 + 100), 0);
+        // In-progress append for cleared author must fail
+        assert!(!store.append_points("ipad:p1", ipad_author, &[[0.3, 0.3]], t0 + 110));
+        // Viewer's strokes remain completely untouched
+        assert_eq!(store.active_stroke_count_for_author(viewer_author, t0 + 100), 2);
+
+        // Clearing an author with no remaining strokes is a no-op and does not bump version
+        let v_after = store.version();
+        let (removed_again, aff_again) = store.clear_by_author(ipad_author);
+        assert_eq!(removed_again, 0);
+        assert!(aff_again.is_empty());
+        assert_eq!(store.version(), v_after);
     }
 }

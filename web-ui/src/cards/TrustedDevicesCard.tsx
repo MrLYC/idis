@@ -1,8 +1,8 @@
 import { useState } from 'preact/hooks';
 import { apiPost } from '../api';
 import { CollapsibleCard } from '../components/CollapsibleCard';
-import { ConfirmButton } from '../components/ConfirmButton';
 import { InlineRename } from '../components/InlineRename';
+import { RowActionMenu, type RowActionItem } from '../components/RowActionMenu';
 import { SkuChips } from '../components/SkuChips';
 import { useToast } from '../components/Toast';
 import { useServerDraft } from '../hooks/useServerDraft';
@@ -320,6 +320,32 @@ function TrustedDeviceRow({
   const prefTxt = formatDevPrefs(t);
   const isWeb = t.is_web === true || String(t.model || '').toLowerCase() === 'web browser';
   const isAutoCtrl = isWeb && !!t.auto_web_control;
+  const menuItems: RowActionItem[] = [];
+  if (isWeb) {
+    menuItems.push({
+      id: 'toggle-auto-ctrl',
+      label: isAutoCtrl ? '取消固定主控' : '设为固定主控',
+      active: isAutoCtrl,
+      title: '开启后该授信网页设备连接即自动获得主控，并可在观看页面开关控制权',
+      onSelect: () => onToggleAutoCtrl(t.fingerprint, !isAutoCtrl),
+    });
+  }
+  if (prefTxt) {
+    menuItems.push({
+      id: 'clear-prefs',
+      label: '重置偏好',
+      title: '重置该设备的独立偏好，恢复跟随全局设置',
+      onSelect: () => onClearPrefs(t.fingerprint),
+    });
+  }
+  menuItems.push({
+    id: 'revoke',
+    label: '移除授信',
+    confirmLabel: '确认移除？',
+    danger: true,
+    dividerBefore: true,
+    onSelect: () => onRevoke(t.fingerprint),
+  });
   return (
     <tr data-trusted-fp={t.fingerprint}>
       <td class="col-nowrap">
@@ -362,32 +388,9 @@ function TrustedDeviceRow({
           <span style={{ color: 'var(--muted)', fontSize: '12px' }}>跟随全局</span>
         ) : null}
       </td>
-      <td class="col-nowrap">
+      <td class="col-nowrap" style={{ textAlign: 'right' }}>
         <div class="trusted-actions">
-          {isWeb && (
-            <button
-              type="button"
-              class={`${isAutoCtrl ? 'ok' : ''} btn-toggle-auto-ctrl`}
-              title="开启后该授信网页设备连接即自动获得主控，并可在观看页面开关控制权"
-              onClick={() => void onToggleAutoCtrl(t.fingerprint, !isAutoCtrl)}
-            >
-              {isAutoCtrl ? '取消主控' : '固定主控'}
-            </button>
-          )}
-          {prefTxt && (
-            <button
-              type="button"
-              title="重置该设备的独立偏好，恢复跟随全局设置"
-              onClick={() => void onClearPrefs(t.fingerprint)}
-            >
-              重置偏好
-            </button>
-          )}
-          <ConfirmButton
-            label="移除"
-            confirmLabel="确认移除？"
-            onConfirm={() => onRevoke(t.fingerprint)}
-          />
+          <RowActionMenu ariaLabel={`${t.name} 更多操作`} items={menuItems} />
         </div>
       </td>
     </tr>
@@ -571,7 +574,7 @@ export function TrustedDevicesCard({ state, syncGen = 0, onRefresh }: TrustedDev
               <th>最后接入</th>
               <th>有效期</th>
               <th>独立偏好</th>
-              <th>操作</th>
+              <th style={{ textAlign: 'right' }}>操作</th>
             </tr>
           </thead>
           <tbody id="trustedBody">

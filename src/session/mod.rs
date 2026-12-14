@@ -139,6 +139,7 @@ pub struct SessionSnapshot {
     pub screen_label: String,
     pub annotation_color: String,
     pub annotation_draw_mode: bool,
+    pub annotation_strokes: usize,
 }
 
 /// Serializable snapshot of an active browser WebSocket viewer.
@@ -149,6 +150,7 @@ pub struct WebViewerSnapshot {
     pub fingerprint: Option<String>,
     pub label: Option<String>,
     pub annotation_color: String,
+    pub annotation_strokes: usize,
     pub connected_secs: u64,
     pub connected_at_unix: u64,
     pub target_screen: Option<String>,
@@ -452,6 +454,8 @@ pub struct SessionRegistry {
     privacy_blur_enabled: Arc<AtomicBool>,
     privacy_blurred_windows: Arc<Mutex<HashSet<u32>>>,
     window_mask_label: Arc<Mutex<String>>,
+    window_mask_style: Arc<Mutex<String>>,
+    window_mask_color: Arc<Mutex<String>>,
     window_mask_groups: Arc<Mutex<Vec<crate::user_config::WindowMaskGroup>>>,
     window_mask_overlay_warned: AtomicBool,
     click_ripples: Arc<Mutex<HashMap<String, Vec<ClickRipple>>>>,
@@ -618,6 +622,8 @@ struct ResolvedPathsAndPresets {
     hotkey_record_cancel_key: String,
     window_mask_enabled: bool,
     window_mask_label: String,
+    window_mask_style: String,
+    window_mask_color: String,
     window_mask_groups: Vec<crate::user_config::WindowMaskGroup>,
     global_hotkeys: Vec<crate::user_config::GlobalHotkeyEntry>,
 }
@@ -1350,6 +1356,12 @@ fn resolve_paths_and_presets(
     let window_mask_label = loaded_yaml
         .map(|y| y.window_mask_label.clone())
         .unwrap_or_else(crate::user_config::default_window_mask_label);
+    let window_mask_style = loaded_yaml
+        .map(|y| y.window_mask_style.clone())
+        .unwrap_or_else(crate::user_config::default_window_mask_style);
+    let window_mask_color = loaded_yaml
+        .map(|y| y.window_mask_color.clone())
+        .unwrap_or_else(crate::user_config::default_window_mask_color);
     let window_mask_groups = loaded_yaml
         .map(|y| y.window_mask_groups.clone())
         .unwrap_or_default();
@@ -1373,6 +1385,8 @@ fn resolve_paths_and_presets(
         hotkey_record_cancel_key,
         window_mask_enabled,
         window_mask_label,
+        window_mask_style,
+        window_mask_color,
         window_mask_groups,
         global_hotkeys,
     }
@@ -1466,6 +1480,8 @@ struct HostAnnotCbCtx {
     privacy_blur_enabled: Arc<AtomicBool>,
     privacy_blurred_windows: Arc<Mutex<HashSet<u32>>>,
     window_mask_label: Arc<Mutex<String>>,
+    window_mask_style: Arc<Mutex<String>>,
+    window_mask_color: Arc<Mutex<String>>,
     window_mask_groups: Arc<Mutex<Vec<crate::user_config::WindowMaskGroup>>>,
     click_ripples: Arc<Mutex<HashMap<String, Vec<ClickRipple>>>>,
     activity_signal: Arc<(Mutex<u64>, Condvar)>,
@@ -1639,6 +1655,16 @@ fn install_host_annotation_callback(ctx: HostAnnotCbCtx) {
             .lock()
             .map(|s| s.clone())
             .unwrap_or_else(|_| crate::user_config::default_window_mask_label());
+        let privacy_mask_style = ctx
+            .window_mask_style
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| crate::user_config::default_window_mask_style());
+        let privacy_mask_color = ctx
+            .window_mask_color
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| crate::user_config::default_window_mask_color());
         let privacy_window_rules = ctx
             .window_mask_groups
             .lock()
@@ -1690,6 +1716,8 @@ fn install_host_annotation_callback(ctx: HostAnnotCbCtx) {
                     "privacy_blur_enabled": privacy_blur_enabled,
                     "privacy_window_ids": privacy_window_ids,
                     "privacy_mask_label": privacy_mask_label,
+                    "privacy_mask_style": privacy_mask_style,
+                    "privacy_mask_color": privacy_mask_color,
                     "privacy_window_rules": privacy_window_rules,
                     "low_power": low_power,
                 })
@@ -1761,6 +1789,8 @@ impl SessionRegistry {
         let privacy_blur_enabled = Arc::new(AtomicBool::new(extra.window_mask_enabled));
         let privacy_blurred_windows = Arc::new(Mutex::new(HashSet::new()));
         let window_mask_label = Arc::new(Mutex::new(extra.window_mask_label));
+        let window_mask_style = Arc::new(Mutex::new(extra.window_mask_style));
+        let window_mask_color = Arc::new(Mutex::new(extra.window_mask_color));
         let window_mask_groups = Arc::new(Mutex::new(extra.window_mask_groups));
         let click_ripples: Arc<Mutex<HashMap<String, Vec<ClickRipple>>>> =
             Arc::new(Mutex::new(HashMap::new()));
@@ -1792,6 +1822,8 @@ impl SessionRegistry {
             privacy_blur_enabled: privacy_blur_enabled.clone(),
             privacy_blurred_windows: privacy_blurred_windows.clone(),
             window_mask_label: window_mask_label.clone(),
+            window_mask_style: window_mask_style.clone(),
+            window_mask_color: window_mask_color.clone(),
             window_mask_groups: window_mask_groups.clone(),
             click_ripples: click_ripples.clone(),
             activity_signal: activity_signal.clone(),
@@ -1838,6 +1870,8 @@ impl SessionRegistry {
             privacy_blur_enabled,
             privacy_blurred_windows,
             window_mask_label,
+            window_mask_style,
+            window_mask_color,
             window_mask_groups,
             window_mask_overlay_warned: AtomicBool::new(false),
             click_ripples,
@@ -2669,6 +2703,14 @@ impl SessionRegistry {
 
     pub fn window_mask_label(&self) -> String {
         self.window_mask_label.lock().unwrap().clone()
+    }
+
+    pub fn window_mask_style(&self) -> String {
+        self.window_mask_style.lock().unwrap().clone()
+    }
+
+    pub fn window_mask_color(&self) -> String {
+        self.window_mask_color.lock().unwrap().clone()
     }
 
     pub fn window_mask_groups(&self) -> Vec<crate::user_config::WindowMaskGroup> {

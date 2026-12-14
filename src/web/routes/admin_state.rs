@@ -297,6 +297,14 @@ pub(super) fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Re
             serde_json::json!(state.registry.window_mask_label()),
         );
         obj.insert(
+            "window_mask_style".to_string(),
+            serde_json::json!(state.registry.window_mask_style()),
+        );
+        obj.insert(
+            "window_mask_color".to_string(),
+            serde_json::json!(state.registry.window_mask_color()),
+        );
+        obj.insert(
             "window_mask_groups".to_string(),
             serde_json::json!(state.registry.window_mask_groups()),
         );
@@ -629,6 +637,8 @@ fn apply_window_mask_settings(
 ) -> std::result::Result<(), SettingsError> {
     if payload.window_mask_enabled.is_some()
         || payload.window_mask_label.is_some()
+        || payload.window_mask_style.is_some()
+        || payload.window_mask_color.is_some()
         || payload.window_mask_groups.is_some()
     {
         if let Err(e) = state
@@ -636,6 +646,8 @@ fn apply_window_mask_settings(
             .update_window_mask(crate::session::WindowMaskUpdate {
                 enabled: payload.window_mask_enabled,
                 window_mask_label: payload.window_mask_label.take(),
+                window_mask_style: payload.window_mask_style.take(),
+                window_mask_color: payload.window_mask_color.take(),
                 window_mask_groups: payload.window_mask_groups.take(),
                 ..Default::default()
             })
@@ -1107,6 +1119,14 @@ fn build_settings_response(
         obj.insert(
             "window_mask_label".to_string(),
             serde_json::json!(state.registry.window_mask_label()),
+        );
+        obj.insert(
+            "window_mask_style".to_string(),
+            serde_json::json!(state.registry.window_mask_style()),
+        );
+        obj.insert(
+            "window_mask_color".to_string(),
+            serde_json::json!(state.registry.window_mask_color()),
         );
         obj.insert(
             "window_mask_groups".to_string(),

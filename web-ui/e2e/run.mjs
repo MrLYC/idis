@@ -151,6 +151,8 @@ async function main() {
     assert.equal(screenShortcut.href, '/view', '#linkAdminScreenDirect must point to /view');
     assert.equal(screenShortcut.linkText, '直达副屏', '#linkAdminScreenDirect must render clean label with zero emojis');
     assert.equal(screenShortcut.copyText, '复制直达', '#btnCopyAdminScreenUrl must render clean label with zero emojis');
+    assert.equal(await page.locator('#tabView').getAttribute('href'), '/view', 'header #tabView must unify 本机预览 with /view');
+    assert.equal((await page.locator('#tabView').innerText()).trim(), '本机预览', 'header #tabView must render clean 本机预览 label');
 
     // Verify computed CSS of .sku-chip.selected vs unselected .sku-chip on display tab
     await switchTab(page, 'display');
@@ -323,8 +325,33 @@ async function main() {
     await page.waitForTimeout(150);
     assert.equal(await page.locator('#btnPushWindowToViewers').isDisabled(), false, 'removing privacy blur must re-enable #btnPushWindowToViewers');
 
-    // Window Mask custom display label + persistent multi-window mask groups
+    // Window Mask custom display label + style chips + color swatches + persistent multi-window mask groups
     assert.equal(await page.locator('#windowMaskLabelInput').inputValue(), '🔒', 'default #windowMaskLabelInput must be 🔒');
+    assert.equal(
+      await page.locator('#windowMaskStyleChips .sku-chip.selected').innerText(),
+      '标准磨砂',
+      'default #windowMaskStyleChips selection must be 标准磨砂',
+    );
+    srv.requests.length = 0;
+    await page.locator('#windowMaskStyleChips .sku-chip:has-text("纯色遮挡")').click();
+    await page.waitForFunction(() => {
+      const sel = document.querySelector('#windowMaskStyleChips .sku-chip.selected');
+      return !!sel && sel.textContent?.trim() === '纯色遮挡';
+    }, undefined, { timeout: 3000 });
+    assert.ok(
+      srv.requests.some((r) => r.path === '/api/admin/windows/privacy-blur' && r.body.style === 'solid'),
+      'clicking 纯色遮挡 chip must POST { style: "solid" } to /api/admin/windows/privacy-blur',
+    );
+    srv.requests.length = 0;
+    await page.locator('#windowMaskColorSwatches button[data-mask-color="#1B3A4B"]').click();
+    await page.waitForFunction(() => {
+      const btn = document.querySelector('#windowMaskColorSwatches button[data-mask-color="#1B3A4B"]');
+      return btn?.getAttribute('aria-pressed') === 'true';
+    }, undefined, { timeout: 3000 });
+    assert.ok(
+      srv.requests.some((r) => r.path === '/api/admin/windows/privacy-blur' && r.body.color === '#1B3A4B'),
+      'clicking 黛青 color swatch must POST { color: "#1B3A4B" } to /api/admin/windows/privacy-blur',
+    );
     srv.requests.length = 0;
     await page.locator('#windowMaskLabelInput').fill('机密');
     await page.locator('#btnSaveWindowMaskLabel').click();
@@ -415,6 +442,26 @@ async function main() {
     await trInput.fill('书房 iPad');
     await trInput.press('Enter');
     await page.waitForFunction(() => document.querySelector('#trustedBody')?.textContent?.includes('书房 iPad'));
+
+    // RowActionMenu on Trusted Device row: 移除授信 -> 1st click arms 确认移除？ while staying open -> Escape closes menu
+    srv.requests.length = 0;
+    const trustedRow = page.locator('#trustedBody tr[data-trusted-fp="fp:11223344556677889900aabb"]');
+    await trustedRow.locator('.row-menu-trigger').click();
+    const trustedMenu = trustedRow.locator('.row-menu-popup');
+    await trustedMenu.waitFor({ state: 'visible', timeout: 3000 });
+    const revokeItem = trustedMenu.locator('button[data-action-id="revoke"]');
+    assert.equal((await revokeItem.innerText()).trim(), '移除授信');
+    await revokeItem.click();
+    assert.equal(await trustedMenu.isVisible(), true, 'first click on 移除授信 must keep RowActionMenu open');
+    assert.equal(await revokeItem.getAttribute('data-armed'), '1', 'first click on 移除授信 must arm confirm state');
+    assert.equal((await revokeItem.innerText()).trim(), '确认移除？', 'armed revoke item must display 确认移除？');
+    assert.equal(
+      srv.requests.filter((r) => r.path === '/api/admin/trusted/revoke').length,
+      0,
+      'first click on 移除授信 must NOT immediately POST /api/admin/trusted/revoke',
+    );
+    await page.keyboard.press('Escape');
+    await trustedMenu.waitFor({ state: 'detached', timeout: 3000 });
 
     if (strictPostMigration) {
       assert.ok((await page.locator('#trustTtlChips .sku-chip.selected').count()) === 1, 'trustTtlChips must have 1 selected chip');
@@ -1345,8 +1392,13 @@ async function main() {
     console.log('PASS [E2E 13/14]: Browser tab_crash sentinel, quantitative tuning apply & one-click undo verified');
 
     // 14. Screen annotation UI polish: crisp color swatch tooltips, 2-mode chips, simplified buttons,
-    //     and top-level #pendingAnnotCard approval banner across all tabs
+    //     overview auto-screenshot status card, and top-level #pendingAnnotCard approval banner across all tabs
     await switchTab(page, 'overview');
+    await page.locator('#overviewAutoScreenshotCard').waitFor({ state: 'visible', timeout: 3000 });
+    assert.ok(
+      (await page.locator('#overviewAutoScreenshotCard').innerText()).includes('持续截屏'),
+      'overview tab must render continuous screenshot status card (#overviewAutoScreenshotCard)',
+    );
     const annotChipTexts = await page.locator('#annotModeChips .sku-chip').allInnerTexts();
     assert.deepEqual(annotChipTexts, ['需审批', '自由涂鸦'], 'annotModeChips must expose 2 clean modes');
     const firstSwatchTitle = await page.locator('#annotationControlSection button[aria-label="茜红"]').getAttribute('title');
@@ -1354,6 +1406,26 @@ async function main() {
     assert.equal(await page.locator('#btnAnnotAdminUndo').innerText(), '撤销');
     assert.equal(await page.locator('#btnAnnotAdminClear').innerText(), '清屏');
     assert.equal(await page.locator('#btnAnnotAdminClearAll').innerText(), '退出');
+
+    // Web Viewer RowActionMenu: 清除涂鸦 shows badge 2 & clicking POSTs { viewer_id: 42 } to /api/admin/annotations/clear
+    srv.requests.length = 0;
+    const viewerRow42 = page.locator('#viewersBody tr[data-viewer-id="42"]');
+    await viewerRow42.locator('.row-menu-trigger').click();
+    const viewerMenu42 = viewerRow42.locator('.row-menu-popup');
+    await viewerMenu42.waitFor({ state: 'visible', timeout: 3000 });
+    const clearAnnotItem = viewerMenu42.locator('button[data-action-id="clear-annot"]');
+    assert.ok(
+      (await clearAnnotItem.innerText()).includes('清除涂鸦') &&
+        (await clearAnnotItem.locator('.row-menu-badge').innerText()).trim() === '2',
+      'Web Viewer RowActionMenu must display 清除涂鸦 with badge 2',
+    );
+    await clearAnnotItem.click();
+    await viewerMenu42.waitFor({ state: 'detached', timeout: 3000 });
+    await page.waitForTimeout(150);
+    assert.ok(
+      srv.requests.some((r) => r.path === '/api/admin/annotations/clear' && r.body.viewer_id === 42),
+      'clicking 清除涂鸦 must POST { viewer_id: 42 } to /api/admin/annotations/clear',
+    );
 
     // Live host brush color & laser pen updates POST immediately to /api/admin/annotations/host-draw
     srv.requests.length = 0;

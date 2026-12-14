@@ -13952,8 +13952,8 @@ fn v082_window_mask_rules_ipad_draw_status_card_metrics_and_diagnostics_e2e() {
         .unwrap()
         .to_string();
 
-    // 1) Persistent window_mask_groups + window_mask_label saved to YAML, rule-matches SecretChat
-    //    without any ad-hoc window_id blur, hard-blocks browse, and pushes rules+label to overlay!
+    // 1) Persistent window_mask_groups + window_mask_label + style/color saved to YAML,
+    //    rule-matches SecretChat without any ad-hoc window_id blur, hard-blocks browse, and pushes rules+style+color to overlay!
     mock.recorded_annotation_updates.lock().unwrap().clear();
     let (cm, _, bm) = phase2_http_call(
         admin_addr,
@@ -13961,10 +13961,12 @@ fn v082_window_mask_rules_ipad_draw_status_card_metrics_and_diagnostics_e2e() {
         "/api/admin/windows/privacy-blur",
         Some(&admin_cookie),
         Some(
-            r#"{"enabled":true,"window_mask_label":"机密遮罩","window_mask_groups":[{"id":"g-secret","name":"机密通讯","enabled":true,"label":"请勿偷窥","targets":[{"app":"SecretChat"}]}]}"#,
+            r##"{"enabled":true,"window_mask_label":"机密遮罩","style":"solid","color":"#1B3A4B","window_mask_groups":[{"id":"g-secret","name":"机密通讯","enabled":true,"label":"请勿偷窥","targets":[{"app":"SecretChat"}]}]}"##,
         ),
     );
     assert_eq!(cm, 200, "window mask rules POST failed: {bm}");
+    assert_eq!(reg.window_mask_style(), "solid");
+    assert_eq!(reg.window_mask_color(), "#1B3A4B");
     assert!(reg.privacy_blurred_windows().is_empty());
     assert!(reg.is_window_privacy_protected(888));
     let has_overlay_rules = mock
@@ -13974,11 +13976,13 @@ fn v082_window_mask_rules_ipad_draw_status_card_metrics_and_diagnostics_e2e() {
         .iter()
         .any(|(_, j)| {
             j.contains(r#""privacy_mask_label":"机密遮罩""#)
+                && j.contains(r#""privacy_mask_style":"solid""#)
+                && j.contains(r##""privacy_mask_color":"#1B3A4B""##)
                 && j.contains(r#""privacy_window_rules":[{"app":"SecretChat","label":"请勿偷窥"}]"#)
         });
     assert!(
         has_overlay_rules,
-        "overlay payload must contain privacy_mask_label and privacy_window_rules"
+        "overlay payload must contain privacy_mask_label, style, color and privacy_window_rules"
     );
 
     let (cbr, _, bbr) = phase2_http_call(
@@ -14051,6 +14055,39 @@ fn v082_window_mask_rules_ipad_draw_status_card_metrics_and_diagnostics_e2e() {
     write_canal_block(&mut data_ch, &make_touch_event_bytes(1, 720.0, 154.0)).unwrap();
     write_canal_block(&mut data_ch, &make_touch_event_bytes(3, 720.0, 154.0)).unwrap();
     thread::sleep(Duration::from_millis(80));
+
+    // 3b) Per-client annotation clear (`session_key` clears ONLY that iPad's strokes, leaving host/other strokes intact)
+    reg.set_allow_annotations(true);
+    assert!(reg.ipad_annotation_start(&ipad_key, 0.2, 0.2));
+    assert!(reg.ipad_annotation_append(&ipad_key, 0.4, 0.4));
+    assert!(reg.ipad_annotation_finish(&ipad_key));
+    let sess_before_clear = reg
+        .list_sessions()
+        .into_iter()
+        .find(|s| s.key == ipad_key)
+        .expect("iPad session listed");
+    assert!(
+        sess_before_clear.annotation_strokes >= 1,
+        "iPad session must report active annotation_strokes >= 1"
+    );
+    let clear_body = serde_json::json!({ "session_key": ipad_key }).to_string();
+    let (cc, _, bc) = phase2_http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/annotations/clear",
+        Some(&admin_cookie),
+        Some(&clear_body),
+    );
+    assert_eq!(cc, 200, "per-session annotation clear failed: {bc}");
+    let sess_after_clear = reg
+        .list_sessions()
+        .into_iter()
+        .find(|s| s.key == ipad_key)
+        .expect("iPad session still listed");
+    assert_eq!(
+        sess_after_clear.annotation_strokes, 0,
+        "per-session clear must zero that iPad's annotation_strokes"
+    );
 
     // 4) Host draw ON emits transient OSD and NEVER emits persistent draw_pill;
     //    live brush color & laser updates via POST /api/admin/annotations/host-draw (without `enabled`)
@@ -14442,7 +14479,7 @@ fn admin_screen_direct_redirect_auto_opens_viewer_and_sets_controller_e2e() {
         !loc_screen.contains("fs="),
         "GET /view redirect must NEVER emit fs= parameter: {loc_screen}"
     );
-    let expected_prefix = format!("http://demo-host.ts.net:{viewer_port}/view#token=");
+    let expected_prefix = format!("http://demo-host.ts.net:{viewer_port}/view?screen=main#token=");
     let view_token = loc_screen
         .strip_prefix(&expected_prefix)
         .unwrap_or_else(|| panic!("unexpected /view Location: {loc_screen}"))
@@ -14700,7 +14737,7 @@ fn admin_screen_direct_redirect_auto_opens_viewer_and_sets_controller_e2e() {
     let loc_bad_host = header_value(&h_bad_host, "location").unwrap();
     assert_eq!(
         loc_bad_host,
-        format!("http://127.0.0.1:{viewer_port}/view#token={view_token}"),
+        format!("http://127.0.0.1:{viewer_port}/view?screen=main#token={view_token}"),
         "invalid Host header must fall back safely to listen_ip"
     );
 
@@ -14716,7 +14753,7 @@ fn admin_screen_direct_redirect_auto_opens_viewer_and_sets_controller_e2e() {
     assert_eq!(st_v6_host, 302);
     assert_eq!(
         header_value(&h_v6_host, "location").as_deref(),
-        Some(format!("http://[::1]:{viewer_port}/view#token={view_token}").as_str())
+        Some(format!("http://[::1]:{viewer_port}/view?screen=main#token={view_token}").as_str())
     );
 
     // 7) When low_power=true (pause_web_sharing=true), GET /view returns 503 HTML with return link.

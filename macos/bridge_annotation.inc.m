@@ -17,6 +17,7 @@
 #define ID_PRIVACY_MAX_BLUR_RECTS 24u
 static NSString *const kIDPrivacyBadgeIdentifier = @"idis.privacy.badge";
 static NSString *const kIDPrivacyBadgeLabelIdentifier = @"idis.privacy.badge.label";
+static NSString *const kIDPrivacyTintIdentifier = @"idis.privacy.tint";
 
 typedef void (*id_annotation_host_cb_t)(uint32_t display_id, int32_t kind, float x, float y);
 typedef void (*id_global_hotkey_cb_t)(int32_t slot_id, uint32_t cursor_display_id);
@@ -823,6 +824,8 @@ static void id_annotation_draw_stroke(
 @property (nonatomic, assign) BOOL privacyBlurEnabled;
 @property (nonatomic, copy) NSSet<NSNumber *> *privacyWindowIDs;
 @property (nonatomic, copy) NSString *privacyMaskLabel;
+@property (nonatomic, copy) NSString *privacyMaskStyle;
+@property (nonatomic, copy) NSString *privacyMaskColor;
 @property (nonatomic, copy) NSArray<NSDictionary *> *privacyWindowRules;
 @property (nonatomic, assign) BOOL lowPowerMode;
 @property (nonatomic, strong) NSTimer *privacyTimer;
@@ -885,6 +888,7 @@ static NSVisualEffectView *id_annotation_make_blur_view(NSRect frame) {
     vev.layer.borderColor = [NSColor colorWithWhite:1.0 alpha:0.18].CGColor;
 
     NSView *tint = [[NSView alloc] initWithFrame:vev.bounds];
+    tint.identifier = kIDPrivacyTintIdentifier;
     tint.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     tint.wantsLayer = YES;
     tint.layer.backgroundColor = [NSColor colorWithRed:0.08 green:0.11 blue:0.18 alpha:0.32].CGColor;
@@ -892,6 +896,72 @@ static NSVisualEffectView *id_annotation_make_blur_view(NSRect frame) {
 
     [vev addSubview:id_annotation_make_blur_badge()];
     return vev;
+}
+
+static NSView *id_annotation_find_blur_tint(NSVisualEffectView *vev) {
+    for (NSView *sub in vev.subviews) {
+        if ([sub.identifier isEqualToString:kIDPrivacyTintIdentifier]) {
+            return sub;
+        }
+    }
+    return nil;
+}
+
+static void id_annotation_parse_privacy_hex(NSString *hex, CGFloat *r, CGFloat *g, CGFloat *b) {
+    *r = (CGFloat)0x14 / 255.0;
+    *g = (CGFloat)0x1C / 255.0;
+    *b = (CGFloat)0x2E / 255.0;
+    if (![hex isKindOfClass:[NSString class]]) return;
+    NSString *s = [hex stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (s.length == 7 && [s hasPrefix:@"#"]) {
+        unsigned int val = 0;
+        NSScanner *sc = [NSScanner scannerWithString:[s substringFromIndex:1]];
+        if ([sc scanHexInt:&val] && sc.atEnd) {
+            *r = ((val >> 16) & 0xFFu) / 255.0;
+            *g = ((val >> 8) & 0xFFu) / 255.0;
+            *b = (val & 0xFFu) / 255.0;
+        }
+    }
+}
+
+static void id_annotation_apply_blur_style(
+    NSVisualEffectView *vev,
+    NSString *style,
+    NSString *colorHex
+) {
+    if (!vev) return;
+    CGFloat r = 0.0, g = 0.0, b = 0.0;
+    id_annotation_parse_privacy_hex(colorHex, &r, &g, &b);
+    CGFloat lum = 0.299 * r + 0.587 * g + 0.114 * b;
+
+    NSString *effStyle = [style isKindOfClass:[NSString class]] ? style : @"frosted";
+    CGFloat tintAlpha = 0.42;
+    if ([effStyle isEqualToString:@"solid"]) {
+        vev.state = NSVisualEffectStateInactive;
+        tintAlpha = 1.0;
+    } else if ([effStyle isEqualToString:@"frosted_light"]) {
+        vev.material = NSVisualEffectMaterialLight;
+        vev.state = NSVisualEffectStateActive;
+        tintAlpha = 0.28;
+    } else if ([effStyle isEqualToString:@"frosted_heavy"]) {
+        vev.material = NSVisualEffectMaterialFullScreenUI;
+        vev.state = NSVisualEffectStateActive;
+        tintAlpha = 0.72;
+    } else {
+        vev.material = NSVisualEffectMaterialHUDWindow;
+        vev.state = NSVisualEffectStateActive;
+        tintAlpha = 0.42;
+    }
+
+    NSColor *borderColor = (lum > 0.62)
+        ? [NSColor colorWithWhite:0.0 alpha:0.16]
+        : [NSColor colorWithWhite:1.0 alpha:0.18];
+    vev.layer.borderColor = borderColor.CGColor;
+
+    NSView *tint = id_annotation_find_blur_tint(vev);
+    if (tint) {
+        tint.layer.backgroundColor = [NSColor colorWithRed:r green:g blue:b alpha:tintAlpha].CGColor;
+    }
 }
 
 static NSView *id_annotation_find_blur_badge(NSVisualEffectView *vev) {
@@ -994,6 +1064,7 @@ static void id_annotation_apply_blur_views(IDAnnotationPanel *panel, NSArray<NSD
             [panel.blurContainerView addSubview:vev];
             [panel.blurViews addObject:vev];
         }
+        id_annotation_apply_blur_style(vev, panel.privacyMaskStyle, panel.privacyMaskColor);
         id_annotation_layout_blur_badge(vev, showBadge, labelText);
         [vev setNeedsDisplay:YES];
     }
@@ -1152,6 +1223,8 @@ static IDAnnotationPanel *id_annotation_create_panel(uint32_t displayID, NSRect 
     panel.blurViews = [NSMutableArray array];
     panel.privacyWindowIDs = [NSSet set];
     panel.privacyMaskLabel = @"🔒";
+    panel.privacyMaskStyle = @"frosted";
+    panel.privacyMaskColor = @"#141C2E";
     panel.privacyWindowRules = @[];
 
     NSRect bounds = NSMakeRect(0.0, 0.0, frame.size.width, frame.size.height);
@@ -1182,6 +1255,8 @@ static void id_annotation_reset_and_hide_panel(IDAnnotationPanel *panel) {
     panel.privacyBlurEnabled = NO;
     panel.privacyWindowIDs = [NSSet set];
     panel.privacyMaskLabel = @"🔒";
+    panel.privacyMaskStyle = @"frosted";
+    panel.privacyMaskColor = @"#141C2E";
     panel.privacyWindowRules = @[];
     panel.lowPowerMode = NO;
     id_annotation_sync_privacy_timer(panel);
@@ -1278,6 +1353,8 @@ static void id_annotation_apply_on_main(uint32_t displayID, NSString *jsonStr) {
     panel.privacyBlurEnabled = privacyBlurEnabled;
     panel.privacyWindowIDs = privacyWindowIDs;
     panel.privacyMaskLabel = privacyMaskLabel;
+    panel.privacyMaskStyle = id_annotation_dict_string(obj, @"privacy_mask_style", @"frosted");
+    panel.privacyMaskColor = id_annotation_dict_string(obj, @"privacy_mask_color", @"#141C2E");
     panel.privacyWindowRules = privacyWindowRules;
     panel.lowPowerMode = lowPower;
     id_annotation_refresh_privacy_blur(panel);

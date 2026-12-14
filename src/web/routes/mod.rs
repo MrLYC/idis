@@ -246,6 +246,10 @@ pub(super) struct UpdateSettingsReq {
     #[serde(default)]
     window_mask_label: Option<String>,
     #[serde(default)]
+    window_mask_style: Option<String>,
+    #[serde(default)]
+    window_mask_color: Option<String>,
+    #[serde(default)]
     window_mask_groups: Option<Vec<crate::user_config::WindowMaskGroup>>,
     #[serde(default)]
     global_hotkeys: Option<Vec<crate::user_config::GlobalHotkeyEntry>>,
@@ -1241,11 +1245,15 @@ fn handle_admin_screen_redirect(ctx: &mut RouteCtx) -> Result<()> {
     } else {
         "http"
     };
+    let resolved_screen = match screen_id {
+        Some(explicit) => explicit,
+        None => ctx.state.registry.resolve_default_admin_view_screen(),
+    };
     let loc = build_screen_viewer_location(
         scheme,
         &target_host,
         viewer_port,
-        screen_id.as_deref(),
+        Some(resolved_screen.as_str()),
         &view_token,
     );
     let mut extra = vec![format!("Location: {loc}")];
@@ -2437,6 +2445,8 @@ fn handle_admin_windows_list(ctx: &mut RouteCtx) -> Result<()> {
     let blurred = ctx.state.registry.privacy_blurred_windows();
     let mask_enabled = ctx.state.registry.is_privacy_blur_enabled();
     let mask_label = ctx.state.registry.window_mask_label();
+    let mask_style = ctx.state.registry.window_mask_style();
+    let mask_color = ctx.state.registry.window_mask_color();
     let mask_groups = ctx.state.registry.window_mask_groups();
     let windows_json = enrich_shareable_windows_with_privacy_blur(&windows, &blurred, &mask_groups);
     send_json(
@@ -2449,6 +2459,8 @@ fn handle_admin_windows_list(ctx: &mut RouteCtx) -> Result<()> {
             "window_mask_enabled": mask_enabled,
             "privacy_blurred_windows": blurred,
             "window_mask_label": mask_label,
+            "window_mask_style": mask_style,
+            "window_mask_color": mask_color,
             "window_mask_groups": mask_groups,
             "windows": windows_json,
         }),
@@ -2570,12 +2582,54 @@ fn handle_admin_annotations_clear(ctx: &mut RouteCtx) -> Result<()> {
     struct Req {
         #[serde(default)]
         screen_id: Option<String>,
+        #[serde(default)]
+        session_key: Option<String>,
+        #[serde(default)]
+        viewer_id: Option<u64>,
     }
     let p: Req = if ctx.req.body.is_empty() {
         Req::default()
     } else {
         serde_json::from_slice(&ctx.req.body).unwrap_or_default()
     };
+    if let Some(key) = p
+        .session_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return match ctx.state.registry.admin_clear_annotations_by_session(key) {
+            Ok((removed, annotations)) => send_json(
+                &mut ctx.stream,
+                "200 OK",
+                &[],
+                &serde_json::json!({
+                    "ok": true,
+                    "removed": removed,
+                    "annotations": annotations,
+                }),
+            ),
+            Err(e) => send_json(
+                &mut ctx.stream,
+                "400 Bad Request",
+                &[],
+                &serde_json::json!({ "error": format!("{e:#}") }),
+            ),
+        };
+    }
+    if let Some(vid) = p.viewer_id {
+        let (removed, annotations) = ctx.state.registry.admin_clear_annotations_by_viewer(vid);
+        return send_json(
+            &mut ctx.stream,
+            "200 OK",
+            &[],
+            &serde_json::json!({
+                "ok": true,
+                "removed": removed,
+                "annotations": annotations,
+            }),
+        );
+    }
     ctx.state
         .registry
         .admin_clear_annotations(p.screen_id.as_deref());
@@ -2674,6 +2728,10 @@ fn handle_admin_windows_privacy_blur(ctx: &mut RouteCtx) -> Result<()> {
         clear_all: bool,
         #[serde(default, alias = "label")]
         window_mask_label: Option<String>,
+        #[serde(default, alias = "style")]
+        window_mask_style: Option<String>,
+        #[serde(default, alias = "color")]
+        window_mask_color: Option<String>,
         #[serde(default, alias = "groups")]
         window_mask_groups: Option<Vec<crate::user_config::WindowMaskGroup>>,
         #[serde(default)]
@@ -2698,6 +2756,8 @@ fn handle_admin_windows_privacy_blur(ctx: &mut RouteCtx) -> Result<()> {
             enabled: parsed.enabled,
             clear_all: parsed.clear_all,
             window_mask_label: parsed.window_mask_label,
+            window_mask_style: parsed.window_mask_style,
+            window_mask_color: parsed.window_mask_color,
             window_mask_groups: parsed.window_mask_groups,
             toggle_group_id: parsed.toggle_group_id,
             group_enabled: parsed.group_enabled,
@@ -2712,6 +2772,8 @@ fn handle_admin_windows_privacy_blur(ctx: &mut RouteCtx) -> Result<()> {
                 "window_mask_enabled": res.enabled,
                 "privacy_blurred_windows": res.blurred_windows,
                 "window_mask_label": res.window_mask_label,
+                "window_mask_style": res.window_mask_style,
+                "window_mask_color": res.window_mask_color,
                 "window_mask_groups": res.window_mask_groups,
                 "evicted_viewers": res.evicted_viewers,
             }),

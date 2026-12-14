@@ -20,8 +20,10 @@ use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 /// Kernel TCP TX unsent-byte threshold above which Wi-Fi video frame commits pause cleanly
-/// before byte 0 so stale frames can be dropped without framing desync.
-const WIFI_TX_CONGESTED_UNSENT_BYTES: usize = 64 * 1024;
+/// before byte 0 so stale frames can be dropped without framing desync. Sized above a single
+/// 2048x1536 Retina IDR keyframe (~150-250 KiB) so normal keyframes never false-trigger stalls,
+/// while `!POLLOUT` still immediately catches full kernel TX buffers of any size.
+const WIFI_TX_CONGESTED_UNSENT_BYTES: usize = 512 * 1024;
 
 /// `MSMCanalSocket` TCP writer (`[u32_le len][payload]`).
 /// Uses a separate write serializer lock so `close()` can invoke `TcpStream::shutdown` lock-free
@@ -905,6 +907,7 @@ pub fn start_wifi_server_with_listeners(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::io::{Read, Write};
 
     #[test]
@@ -913,6 +916,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let client_t = thread::spawn(move || TcpStream::connect(addr).unwrap());
         let (server, _) = listener.accept().unwrap();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut client = client_t.join().unwrap();
         let writer_fill = server.try_clone().unwrap();
         let writer = TcpCanalWriter::new(server);

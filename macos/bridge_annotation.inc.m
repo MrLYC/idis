@@ -701,11 +701,52 @@ static void id_annotation_draw_stroke(
     id_annotation_emit_host_event(self.displayID, 2, [self normalizedPointForEvent:event]);
 }
 
-- (void)rightMouseDown:(NSEvent *)event {
-    (void)event;
-    if (!self.drawMode) return;
-    // Right-click: clear host's own strokes on this screen.
+- (void)otherMouseDown:(NSEvent *)event {
+    if (self.drawMode && event.buttonNumber == 2) {
+        // Middle-click: pause host drawing immediately (keep strokes on screen, restore normal mouse).
+        id_annotation_emit_host_event(self.displayID, 3, CGPointZero);
+        return;
+    }
+    [super otherMouseDown:event];
+}
+
+- (void)onHostMenuPause:(id)sender {
+    (void)sender;
+    id_annotation_emit_host_event(self.displayID, 3, CGPointZero);
+}
+
+- (void)onHostMenuUndo:(id)sender {
+    (void)sender;
+    id_annotation_emit_host_event(self.displayID, 4, CGPointZero);
+}
+
+- (void)onHostMenuClearScreen:(id)sender {
+    (void)sender;
     id_annotation_emit_host_event(self.displayID, 5, CGPointZero);
+}
+
+- (void)onHostMenuExitAndClear:(id)sender {
+    (void)sender;
+    id_annotation_emit_host_event(self.displayID, 6, CGPointZero);
+}
+
+- (NSMenuItem *)hostDrawMenuItemWithTitle:(NSString *)title action:(SEL)action {
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:action keyEquivalent:@""];
+    item.target = self;
+    return item;
+}
+
+- (void)rightMouseDown:(NSEvent *)event {
+    if (!self.drawMode) return;
+    NSPoint pt = [self convertPoint:event.locationInWindow fromView:nil];
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
+    menu.autoenablesItems = NO;
+    [menu addItem:[self hostDrawMenuItemWithTitle:@"暂停涂鸦（保留笔迹）" action:@selector(onHostMenuPause:)]];
+    [menu addItem:[self hostDrawMenuItemWithTitle:@"撤销上一笔" action:@selector(onHostMenuUndo:)]];
+    [menu addItem:[self hostDrawMenuItemWithTitle:@"清空本屏" action:@selector(onHostMenuClearScreen:)]];
+    [menu addItem:[NSMenuItem separatorItem]];
+    [menu addItem:[self hostDrawMenuItemWithTitle:@"退出并清屏" action:@selector(onHostMenuExitAndClear:)]];
+    [menu popUpMenuPositioningItem:nil atLocation:pt inView:self];
 }
 
 - (void)keyDown:(NSEvent *)event {
@@ -1203,13 +1244,14 @@ static void id_annotation_apply_on_main(uint32_t displayID, NSString *jsonStr) {
     NSNumber *key = @(displayID);
     IDAnnotationPanel *panel = gAnnotationPanels[key];
 
-    if (!drawMode && strokes.count == 0 && activeRipples == 0 && !privacyActive) {
+    NSRect frame = id_annotation_cocoa_frame_for_display(displayID);
+    if (frame.size.width < 64.0 || frame.size.height < 64.0) {
         id_annotation_reset_and_hide_panel(panel);
+        [gAnnotationPanels removeObjectForKey:key];
         return;
     }
 
-    NSRect frame = id_annotation_cocoa_frame_for_display(displayID);
-    if (frame.size.width < 64.0 || frame.size.height < 64.0) {
+    if (!drawMode && strokes.count == 0 && activeRipples == 0 && !privacyActive) {
         id_annotation_reset_and_hide_panel(panel);
         return;
     }
@@ -1741,13 +1783,14 @@ static void id_host_hud_apply_on_main(uint32_t displayID, NSString *jsonStr) {
     NSNumber *key = @(displayID);
     IDHostHudPanel *panel = gHostHudPanels[key];
 
-    if (!shareBadge && !statusCard && !osd && !identify) {
+    NSRect frame = id_annotation_cocoa_frame_for_display(displayID);
+    if (frame.size.width < 64.0 || frame.size.height < 64.0) {
         id_host_hud_reset_and_hide_panel(panel);
+        [gHostHudPanels removeObjectForKey:key];
         return;
     }
 
-    NSRect frame = id_annotation_cocoa_frame_for_display(displayID);
-    if (frame.size.width < 64.0 || frame.size.height < 64.0) {
+    if (!shareBadge && !statusCard && !osd && !identify) {
         id_host_hud_reset_and_hide_panel(panel);
         return;
     }

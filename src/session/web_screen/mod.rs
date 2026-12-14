@@ -1374,7 +1374,7 @@ impl SessionRegistry {
         }
     }
 
-    fn wake_web_annotation_subscribers(&self) {
+    pub(in crate::session) fn wake_web_annotation_subscribers(&self) {
         let wakers: Vec<_> = self
             .web_subscribers
             .lock()
@@ -1531,6 +1531,9 @@ impl SessionRegistry {
     /// (macOS Carbon `RegisterEventHotKey`) return to the main RunLoop in <2us and execute
     /// any annotation or edge-gesture action safely off the main thread.
     pub fn attach_global_hotkey_dispatcher(this: &std::sync::Arc<Self>) {
+        if let Ok(mut guard) = this.host_annot_weak_reg.lock() {
+            *guard = Some(std::sync::Arc::downgrade(this));
+        }
         if !this.backend.supports_global_hotkeys() {
             return;
         }
@@ -2177,7 +2180,7 @@ impl SessionRegistry {
             .unwrap_or_else(|| format!("观众 #{viewer_id}"))
     }
 
-    fn canonical_ipad_screen_id(key: &str, fingerprint: Option<&str>) -> String {
+    pub(in crate::session) fn canonical_ipad_screen_id(key: &str, fingerprint: Option<&str>) -> String {
         if let Some(fp) = fingerprint {
             format!("ipad:{}", fp.to_ascii_lowercase())
         } else {
@@ -2459,6 +2462,63 @@ impl SessionRegistry {
         changed
     }
 
+    pub(in crate::session) fn ipad_annotation_screen_id(
+        key: &str,
+        target_screen: Option<&str>,
+        fingerprint: Option<&str>,
+    ) -> String {
+        match target_screen {
+            Some(ts) if !ts.eq_ignore_ascii_case("extend") => ts.to_string(),
+            _ => Self::canonical_ipad_screen_id(key, fingerprint),
+        }
+    }
+
+    pub(in crate::session) fn finish_ipad_annotation_for_screen(
+        &self,
+        screen_id: &str,
+        author_id: u64,
+    ) -> bool {
+        let now_ms = crate::session::annotation::now_unix_ms();
+        let mut store = self.annotations.lock().unwrap();
+        let ok = store.finish_stroke(screen_id, author_id, now_ms);
+        if ok {
+            self.annotation_version
+                .store(store.version(), Ordering::Release);
+            sync_annotation_active_strokes_metric(&store, now_ms);
+        }
+        ok
+    }
+
+    pub(in crate::session) fn cleanup_ipad_overlays_after_teardown(
+        &self,
+        old_screen: &str,
+        old_display_id: Option<u32>,
+        was_annot_draw: bool,
+    ) {
+        self.refresh_all_host_huds();
+        let old_did_gone = old_display_id.filter(|&did| {
+            !self
+                .list_target_screens()
+                .iter()
+                .any(|s| s.display_id == did)
+        });
+        if let Some(did) = old_did_gone {
+            self.push_host_hud_for_display(did);
+        }
+        if was_annot_draw {
+            let ver = {
+                let mut store = self.annotations.lock().unwrap();
+                store.touch()
+            };
+            self.annotation_version.store(ver, Ordering::Release);
+            if let Some(did) = old_did_gone {
+                self.push_native_overlay_for_screen(old_screen, Some(did));
+            }
+            self.push_all_collaboration_overlays();
+            self.wake_web_annotation_subscribers();
+        }
+    }
+
     fn active_ipad_draw_for_screen(&self, screen_id: &str) -> Option<String> {
         if self.is_host_screen_locked() {
             return None;
@@ -2500,7 +2560,7 @@ impl SessionRegistry {
         .filter(|&did| did != 0)
     }
 
-    fn push_native_overlay_for_screen(&self, screen_id: &str, display_id_override: Option<u32>) {
+    pub(in crate::session) fn push_native_overlay_for_screen(&self, screen_id: &str, display_id_override: Option<u32>) {
         if !self.backend.supports_native_annotation_overlay() {
             return;
         }

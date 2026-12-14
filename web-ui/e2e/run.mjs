@@ -1280,7 +1280,51 @@ async function main() {
       ),
       'clicking #btnUndoTuning must restore prior web_max_pixel_edge=1920 via /api/admin/settings'
     );
-    console.log('PASS [E2E 13/13]: Browser tab_crash sentinel, quantitative tuning apply & one-click undo verified');
+    console.log('PASS [E2E 13/14]: Browser tab_crash sentinel, quantitative tuning apply & one-click undo verified');
+
+    // 14. Screen annotation UI polish: crisp color swatch tooltips, 2-mode chips, simplified buttons,
+    //     and top-level #pendingAnnotCard approval banner across all tabs
+    await switchTab(page, 'overview');
+    const annotChipTexts = await page.locator('#annotModeChips .sku-chip').allInnerTexts();
+    assert.deepEqual(annotChipTexts, ['需审批', '自由涂鸦'], 'annotModeChips must expose 2 clean modes');
+    const firstSwatchTitle = await page.locator('#annotationControlSection button[aria-label="茜红"]').getAttribute('title');
+    assert.equal(firstSwatchTitle, '茜红', 'Admin annotation color swatch tooltip must be crisp Chinese color name');
+    assert.equal(await page.locator('#btnAnnotAdminUndo').innerText(), '撤销');
+    assert.equal(await page.locator('#btnAnnotAdminClear').innerText(), '清屏');
+    assert.equal(await page.locator('#btnAnnotAdminClearAll').innerText(), '退出');
+
+    srv.requests.length = 0;
+    await page.locator('#annotModeChips .sku-chip:has-text("需审批")').click();
+    await page.waitForFunction(() => {
+      const sel = document.querySelector('#annotModeChips .sku-chip.selected');
+      return sel && sel.textContent?.trim() === '需审批';
+    }, undefined, { timeout: 3000 });
+    assert.ok(
+      srv.requests.some(
+        (r) =>
+          r.path === '/api/admin/settings' &&
+          r.body.allow_annotations === true &&
+          r.body.annotation_require_approval === true
+      ),
+      'clicking 需审批 must POST allow_annotations=true, annotation_require_approval=true'
+    );
+
+    // Inject pending viewer annotation request and verify #pendingAnnotCard appears even on system tab
+    srv.state.web_viewers[0].annotation_requested = true;
+    srv.state.web_viewers[0].can_annotate = false;
+    await switchTab(page, 'system');
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.locator('#pendingAnnotCard').waitFor({ state: 'visible', timeout: 4000 });
+    const pendingAnnotText = (await page.locator('#pendingAnnotCard').textContent()) || '';
+    assert.ok(pendingAnnotText.includes('#42') && pendingAnnotText.includes('Safari / macOS'), 'pendingAnnotCard must list requesting viewer');
+    srv.requests.length = 0;
+    await page.locator('#pendingAnnotCard button.ok:has-text("允许")').click();
+    await page.locator('#pendingAnnotCard').waitFor({ state: 'detached', timeout: 4000 });
+    assert.ok(
+      srv.requests.some((r) => r.path === '/api/admin/viewers/annotate' && r.body.id === 42 && r.body.action === 'grant'),
+      'clicking 允许 on #pendingAnnotCard must POST { id: 42, action: "grant" } to /api/admin/viewers/annotate'
+    );
+    console.log('PASS [E2E 14/14]: Annotation tooltips, 2-mode chips, simplified buttons & cross-tab #pendingAnnotCard verified');
   } finally {
     await browser.close();
     await srv.close();

@@ -1,7 +1,7 @@
 import { useState } from 'preact/hooks';
 import { apiPost } from '../api';
 import { useToast } from '../components/Toast';
-import type { AdminState, CaptureErrorInfo, PendingApproval } from '../types';
+import type { AdminState, CaptureErrorInfo, PendingApproval, WebViewerInfo } from '../types';
 
 interface BannersAndPendingProps {
   state: AdminState;
@@ -10,6 +10,7 @@ interface BannersAndPendingProps {
 }
 
 type PendingDecision = 'allow_once' | 'allow_and_trust' | 'deny';
+type AnnotRequestAction = 'grant' | 'deny';
 
 interface ToastFeedback {
   text: string;
@@ -270,9 +271,85 @@ function PendingApprovalsCard({
   );
 }
 
+function PendingAnnotRequestRow({
+  viewer: v,
+  busy,
+  onDecide,
+}: {
+  viewer: WebViewerInfo;
+  busy: boolean;
+  onDecide: (id: number, action: AnnotRequestAction) => Promise<void>;
+}) {
+  const screenLabel = v.screen_label || '默认屏幕';
+  return (
+    <div
+      class="row"
+      style={{
+        justifyContent: 'space-between',
+        padding: '8px 10px',
+        background: 'var(--panel)',
+        border: '1px solid var(--border)',
+        borderRadius: '8px',
+      }}
+    >
+      <div>
+        <strong>#{v.id}</strong>{' · '}
+        <span>{v.label || v.peer}</span>{' · '}
+        <span class="badge info">{screenLabel}</span>
+        <div style={{ color: 'var(--muted)', fontSize: '12px', marginTop: '2px' }}>
+          申请在 <strong>{screenLabel}</strong> 上进行涂鸦标注
+        </div>
+      </div>
+      <div class="row">
+        <button
+          type="button"
+          class="ok"
+          disabled={busy}
+          onClick={() => void onDecide(v.id, 'grant')}
+        >
+          允许
+        </button>
+        <button
+          type="button"
+          class="danger"
+          disabled={busy}
+          onClick={() => void onDecide(v.id, 'deny')}
+        >
+          拒绝
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function PendingAnnotRequestsCard({
+  requests,
+  inFlight,
+  onDecide,
+}: {
+  requests: WebViewerInfo[];
+  inFlight: Set<number>;
+  onDecide: (id: number, action: AnnotRequestAction) => Promise<void>;
+}) {
+  return (
+    <div class="card pending-box" id="pendingAnnotCard">
+      <h2>
+        <span>待审批涂鸦申请</span>
+        <span class="badge warn" id="pendingAnnotCount">{requests.length}</span>
+      </h2>
+      <div id="pendingAnnotList" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+        {requests.map((v) => (
+          <PendingAnnotRequestRow key={v.id} viewer={v} busy={inFlight.has(v.id)} onDecide={onDecide} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
 export function BannersAndPending({ state, onRefresh, onOpenConfigCard }: BannersAndPendingProps) {
   const showToast = useToast();
   const [inFlight, setInFlight] = useState<Set<number>>(new Set());
+  const [annotInFlight, setAnnotInFlight] = useState<Set<number>>(new Set());
   const { lastCapErr, isWin, needScreenRec, needAccessibility, showCapErr } = computeBannerFlags(state);
 
   const requestOsPermission = async (kind: string) => {
@@ -306,7 +383,31 @@ export function BannersAndPending({ state, onRefresh, onOpenConfigCard }: Banner
     }
   };
 
+  const decideAnnotRequest = async (id: number, action: AnnotRequestAction) => {
+    if (annotInFlight.has(id)) return;
+    setAnnotInFlight((prev) => new Set(prev).add(id));
+    try {
+      const r = await apiPost<{ ok?: boolean }>('/api/admin/viewers/annotate', { id, action });
+      if (!r.ok || r.data?.ok === false) {
+        showToast(r.data?.error || '处理涂鸦申请失败', 'err');
+      } else {
+        showToast(
+          action === 'grant' ? `已允许观众 #${id} 涂鸦` : `已拒绝观众 #${id} 的涂鸦申请`,
+          action === 'grant' ? 'ok' : 'warn',
+        );
+      }
+      await onRefresh();
+    } finally {
+      setAnnotInFlight((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+    }
+  };
+
   const pending = state.pending_approvals || [];
+  const annotRequests = (state.web_viewers || []).filter((v) => v.annotation_requested && !v.can_annotate);
 
   return (
     <>
@@ -328,6 +429,14 @@ export function BannersAndPending({ state, onRefresh, onOpenConfigCard }: Banner
 
       {pending.length > 0 && (
         <PendingApprovalsCard pending={pending} inFlight={inFlight} onDecide={decidePending} />
+      )}
+
+      {annotRequests.length > 0 && (
+        <PendingAnnotRequestsCard
+          requests={annotRequests}
+          inFlight={annotInFlight}
+          onDecide={decideAnnotRequest}
+        />
       )}
     </>
   );

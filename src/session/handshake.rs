@@ -934,6 +934,7 @@ impl SessionRegistry {
                 .filter(|s| s.id == sess_id)
                 .map(|s| s.telemetry_writer.clone());
             drop(map);
+            drop(standalone_guard);
             if let Some(tw) = tw {
                 let _ = tw.send_frame(&build_access_declined_packet(4).encode()?);
             }
@@ -1021,6 +1022,7 @@ impl SessionRegistry {
                 .filter(|s| s.id == sess_id)
                 .map(|s| s.telemetry_writer.clone());
             drop(map);
+            drop(standalone_guard);
             if let Some(tw) = tw {
                 let _ = tw.send_frame(&build_access_declined_packet(4).encode()?);
             }
@@ -1568,11 +1570,33 @@ impl SessionRegistry {
             sess.telemetry_writer.close();
             let stuck_mouse = sess.mouse_left_down.take();
             sess.suppress_right_click_tail = false;
+            let was_annot_draw = sess.annotation_draw_mode.swap(false, Ordering::AcqRel);
+            let old_annot_screen = Self::ipad_annotation_screen_id(
+                key,
+                sess.target_screen.as_deref(),
+                sess.fingerprint.as_deref(),
+            );
+            let old_display_id = sess
+                .capture
+                .as_ref()
+                .and_then(|c| c.handle.lock().ok().and_then(|h| h.display_id()))
+                .filter(|&d| d != 0);
+            if was_annot_draw {
+                let _ = self.ipad_annotation_finish(key);
+                let author_id = crate::session::annotation::IPAD_ANNOTATION_AUTHOR_BASE
+                    .saturating_add(sid);
+                let _ = self.finish_ipad_annotation_for_screen(&old_annot_screen, author_id);
+            }
             if let Some(mut cap) = sess.capture.take() {
                 Self::release_stuck_mouse_handle(&cap.handle, stuck_mouse);
                 cap.shutdown();
             }
             self.backend.restore_sidecar_cursor();
+            self.cleanup_ipad_overlays_after_teardown(
+                &old_annot_screen,
+                old_display_id,
+                was_annot_draw,
+            );
             let was_follow_owner = self
                 .web_follow_ipad_session_id
                 .compare_exchange(sid, 0, Ordering::AcqRel, Ordering::Acquire)

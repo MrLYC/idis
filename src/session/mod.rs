@@ -42,7 +42,7 @@ use std::collections::{HashMap, HashSet};
 use window_routing::StandaloneVirtualDisplayEntry;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Instant;
 use tracing::{info, warn};
 
@@ -444,17 +444,18 @@ pub struct SessionRegistry {
     annotations: Arc<Mutex<annotation::AnnotationStore>>,
     annotation_version: Arc<AtomicU64>,
     host_draw_lock_epoch: Arc<AtomicU64>,
+    host_annot_weak_reg: Arc<Mutex<Option<Weak<SessionRegistry>>>>,
     global_hotkeys: Mutex<Vec<crate::user_config::GlobalHotkeyEntry>>,
     global_hotkey_failures: Mutex<Vec<String>>,
     last_hotkey: Mutex<Option<annotation::LastHotkeySnapshot>>,
-    host_hud: Mutex<crate::user_config::HostHudConfig>,
+    host_hud: Arc<Mutex<crate::user_config::HostHudConfig>>,
     privacy_blur_enabled: Arc<AtomicBool>,
     privacy_blurred_windows: Arc<Mutex<HashSet<u32>>>,
     window_mask_label: Arc<Mutex<String>>,
     window_mask_groups: Arc<Mutex<Vec<crate::user_config::WindowMaskGroup>>>,
     window_mask_overlay_warned: AtomicBool,
     click_ripples: Arc<Mutex<HashMap<String, Vec<ClickRipple>>>>,
-    host_hud_osd: Mutex<Option<HostHudOsdState>>,
+    host_hud_osd: Arc<Mutex<Option<HostHudOsdState>>>,
     host_hud_identify: Mutex<Option<HostHudIdentifyState>>,
     host_hud_status_card: Mutex<Option<HostHudStatusCardState>>,
     client_cursor: Arc<AtomicBool>,
@@ -1442,6 +1443,13 @@ fn apply_host_annotation_kind(
             let _ = store.finish_stroke(&hd.screen_id, 0, now_ms);
             !store.clear(Some(&hd.screen_id), Some(0)).is_empty()
         }
+        6 => {
+            let _ = store.finish_stroke(&hd.screen_id, 0, now_ms);
+            store.host_draw = None;
+            let _ = store.clear(None, None);
+            store.touch();
+            true
+        }
         _ => false,
     }
 }
@@ -1462,6 +1470,88 @@ struct HostAnnotCbCtx {
     click_ripples: Arc<Mutex<HashMap<String, Vec<ClickRipple>>>>,
     activity_signal: Arc<(Mutex<u64>, Condvar)>,
     web_subscribers: Arc<Mutex<Vec<WebSubscriberEntry>>>,
+    sessions: Arc<Mutex<HashMap<String, ClientSession>>>,
+    host_hud: Arc<Mutex<crate::user_config::HostHudConfig>>,
+    host_hud_osd: Arc<Mutex<Option<HostHudOsdState>>>,
+    weak_reg: Arc<Mutex<Option<Weak<SessionRegistry>>>>,
+}
+
+fn emit_host_annot_osd(ctx: &HostAnnotCbCtx, display_id: u32, text: &str, now_ms: u64) {
+    if let Some(reg) = ctx
+        .weak_reg
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(Weak::upgrade))
+    {
+        reg.emit_host_hud_osd_with_duration(display_id, text, "annotation", 1_600);
+        return;
+    }
+    let expires_ms = now_ms.saturating_add(1_600);
+    if let Ok(mut guard) = ctx.host_hud_osd.lock() {
+        *guard = Some(HostHudOsdState {
+            display_id,
+            text: text.to_string(),
+            kind: "annotation".to_string(),
+            expires_ms,
+        });
+    }
+    let show_osd = ctx.host_hud.lock().map(|c| c.show_osd).unwrap_or(true);
+    if !show_osd || display_id == 0 {
+        return;
+    }
+    let payload = serde_json::json!({
+        "osd": {
+            "text": text,
+            "kind": "annotation",
+            "expires_ms": expires_ms,
+        }
+    })
+    .to_string();
+    ctx.backend.update_host_hud(display_id, &payload);
+}
+
+fn try_handle_host_annot_exit_and_clear(ctx: &HostAnnotCbCtx, display_id: u32) -> bool {
+    let matches_hd = ctx
+        .annotations
+        .lock()
+        .ok()
+        .is_some_and(|s| s.host_draw.as_ref().is_some_and(|h| h.display_id == display_id));
+    if !matches_hd {
+        return true;
+    }
+    let Some(reg) = ctx
+        .weak_reg
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(Weak::upgrade))
+    else {
+        return false;
+    };
+    reg.admin_clear_annotations(None);
+    reg.emit_host_hud_osd_with_duration(display_id, "已退出涂鸦并清屏", "annotation", 1_600);
+    true
+}
+
+fn wake_host_annot_subscribers(ctx: &HostAnnotCbCtx) {
+    let wakers: Vec<_> = ctx
+        .web_subscribers
+        .lock()
+        .ok()
+        .map(|subs| {
+            subs.iter()
+                .filter(|s| !s.is_preview_only)
+                .map(|s| s.tx.waker())
+                .collect()
+        })
+        .unwrap_or_default();
+    for w in wakers {
+        w.wake();
+    }
+    let (ref lk, ref cv) = *ctx.activity_signal;
+    if let Ok(mut g) = lk.lock() {
+        *g = g.wrapping_add(1);
+    }
+    cv.notify_all();
 }
 
 fn snapshot_sorted_privacy_windows(set: &Mutex<HashSet<u32>>) -> Vec<u32> {
@@ -1496,6 +1586,34 @@ fn snapshot_active_ripples(
     out
 }
 
+fn finish_host_annot_update(
+    ctx: &HostAnnotCbCtx,
+    did: u32,
+    json: &str,
+    locked: bool,
+    kind: i32,
+    privacy_blur_enabled: bool,
+    now_ms: u64,
+) {
+    if !locked && kind == 6 {
+        if let Ok(map) = ctx.sessions.lock() {
+            for s in map.values() {
+                s.annotation_draw_mode.store(false, Ordering::Release);
+            }
+        }
+    }
+    ctx.backend.update_screen_annotations(did, json);
+    if !locked && kind == 6 && !privacy_blur_enabled {
+        ctx.backend.clear_all_screen_annotations();
+    }
+    if !locked && kind == 3 {
+        emit_host_annot_osd(ctx, did, "已暂停涂鸦（笔迹已保留）", now_ms);
+    } else if !locked && kind == 6 {
+        emit_host_annot_osd(ctx, did, "已退出涂鸦并清屏", now_ms);
+    }
+    wake_host_annot_subscribers(ctx);
+}
+
 fn install_host_annotation_callback(ctx: HostAnnotCbCtx) {
     let backend = ctx.backend.clone();
     backend.install_host_annotation_callback(Arc::new(move |display_id, kind, x, y| {
@@ -1510,6 +1628,9 @@ fn install_host_annotation_callback(ctx: HostAnnotCbCtx) {
         let locked = ctx.host_screen_locked.load(Ordering::Acquire)
             || ctx.lock_state_epoch.load(Ordering::Acquire)
                 != ctx.host_draw_lock_epoch.load(Ordering::Acquire);
+        if !locked && kind == 6 && try_handle_host_annot_exit_and_clear(&ctx, display_id) {
+            return;
+        }
         let low_power = ctx.low_power.load(Ordering::Acquire);
         let privacy_blur_enabled = ctx.privacy_blur_enabled.load(Ordering::Acquire);
         let privacy_window_ids = snapshot_sorted_privacy_windows(&ctx.privacy_blurred_windows);
@@ -1579,26 +1700,7 @@ fn install_host_annotation_callback(ctx: HostAnnotCbCtx) {
             }
         };
         if let Some((did, json)) = payload_opt {
-            ctx.backend.update_screen_annotations(did, &json);
-            let wakers: Vec<_> = ctx
-                .web_subscribers
-                .lock()
-                .ok()
-                .map(|subs| {
-                    subs.iter()
-                        .filter(|s| !s.is_preview_only)
-                        .map(|s| s.tx.waker())
-                        .collect()
-                })
-                .unwrap_or_default();
-            for w in wakers {
-                w.wake();
-            }
-            let (ref lk, ref cv) = *ctx.activity_signal;
-            if let Ok(mut g) = lk.lock() {
-                *g = g.wrapping_add(1);
-            }
-            cv.notify_all();
+            finish_host_annot_update(&ctx, did, &json, locked, kind, privacy_blur_enabled, now_ms);
         }
     }));
 }
@@ -1671,6 +1773,10 @@ impl SessionRegistry {
             Arc::new(Mutex::new(HashMap::new()));
         let web_subscribers: Arc<Mutex<Vec<WebSubscriberEntry>>> =
             Arc::new(Mutex::new(Vec::new()));
+        let host_hud = Arc::new(Mutex::new(init_host_hud));
+        let host_hud_osd: Arc<Mutex<Option<HostHudOsdState>>> = Arc::new(Mutex::new(None));
+        let host_annot_weak_reg: Arc<Mutex<Option<Weak<SessionRegistry>>>> =
+            Arc::new(Mutex::new(None));
         let activity_signal = Arc::new((Mutex::new(0u64), Condvar::new()));
         let power_events_active =
             install_power_source_wakeup_callback(backend.as_ref(), activity_signal.clone());
@@ -1690,6 +1796,10 @@ impl SessionRegistry {
             click_ripples: click_ripples.clone(),
             activity_signal: activity_signal.clone(),
             web_subscribers: web_subscribers.clone(),
+            sessions: sessions.clone(),
+            host_hud: host_hud.clone(),
+            host_hud_osd: host_hud_osd.clone(),
+            weak_reg: host_annot_weak_reg.clone(),
         });
         let reg = Self {
             config,
@@ -1720,17 +1830,18 @@ impl SessionRegistry {
             annotations,
             annotation_version,
             host_draw_lock_epoch,
+            host_annot_weak_reg,
             global_hotkeys: Mutex::new(extra.global_hotkeys),
             global_hotkey_failures: Mutex::new(Vec::new()),
             last_hotkey: Mutex::new(None),
-            host_hud: Mutex::new(init_host_hud),
+            host_hud,
             privacy_blur_enabled,
             privacy_blurred_windows,
             window_mask_label,
             window_mask_groups,
             window_mask_overlay_warned: AtomicBool::new(false),
             click_ripples,
-            host_hud_osd: Mutex::new(None),
+            host_hud_osd,
             host_hud_identify: Mutex::new(None),
             host_hud_status_card: Mutex::new(None),
             client_cursor: Arc::new(AtomicBool::new(ctrl.client_cursor)),

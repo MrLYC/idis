@@ -14595,3 +14595,124 @@ fn admin_screen_direct_redirect_auto_opens_viewer_and_sets_controller_e2e() {
     reg.close_all();
     web.stop();
 }
+
+#[test]
+fn ipad_disconnect_clears_annotation_draw_mode_and_refreshes_hud_e2e() {
+    let mut cfg = test_config();
+    cfg.allow_input = true;
+    let mock = Arc::new(MockBackend::default());
+    let reg = Arc::new(SessionRegistry::new(cfg.clone(), mock.clone()));
+    SessionRegistry::attach_global_hotkey_dispatcher(&reg);
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut wifi = start_wifi_server(cfg, mock.clone(), reg.clone(), stop.clone())
+        .expect("start wifi for ipad disconnect annotation test");
+
+    // 1) Connect simulated iPad -> enable direct iPad annotation draw mode.
+    let mut tel = TcpStream::connect(wifi.telemetry_addr).expect("connect ipad telemetry");
+    tel.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write_canal_block(
+        &mut tel,
+        &make_handshake_packet_custom("uid-annot-disc", "AnnotDiscPad", 1024, 768, "5"),
+    )
+    .expect("send handshake");
+    let _ = read_canal_block(&mut tel).unwrap().unwrap();
+    let _ = read_canal_block(&mut tel).unwrap().unwrap();
+    let _data_ch = TcpStream::connect(wifi.data_addr).expect("connect ipad data");
+
+    let mut ipad_key = String::new();
+    for _ in 0..40 {
+        if let Some(s) = reg.list_sessions().into_iter().find(|s| s.authorized && s.streaming) {
+            ipad_key = s.key;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!ipad_key.is_empty(), "simulated iPad must authorize and stream");
+
+    mock.recorded_annotation_updates.lock().unwrap().clear();
+    let enabled = reg
+        .set_ipad_annotation_draw(&ipad_key, true)
+        .expect("enable ipad draw");
+    assert!(enabled);
+    assert!(reg.is_ipad_annotation_drawing(&ipad_key));
+    assert!(
+        mock.recorded_annotation_updates
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, j)| j.contains(r#""ipad_draw_mode":true"#)),
+        "overlay must record ipad_draw_mode:true when enabled"
+    );
+    // Leave an active stroke unfinished to verify teardown finishes it cleanly.
+    assert!(reg.ipad_annotation_start(&ipad_key, 0.25, 0.35));
+
+    // 2) Disconnect iPad -> overlay must receive ipad_draw_mode:false and Host HUD must refresh!
+    mock.recorded_annotation_updates.lock().unwrap().clear();
+    mock.recorded_host_hud_updates.lock().unwrap().clear();
+    reg.close_session(&ipad_key);
+    assert!(!reg.is_ipad_annotation_drawing(&ipad_key));
+    {
+        let annots = mock.recorded_annotation_updates.lock().unwrap();
+        assert!(
+            annots.iter().any(|(_, j)| j.contains(r#""ipad_draw_mode":false"#)),
+            "overlay must receive ipad_draw_mode:false on iPad disconnect: {:?}",
+            *annots
+        );
+    }
+    {
+        let huds = mock.recorded_host_hud_updates.lock().unwrap();
+        assert!(
+            !huds.is_empty(),
+            "host HUD must be refreshed on iPad disconnect"
+        );
+    }
+
+    // 3) Host mouse-only pause (kind=3) keeps strokes & emits pause OSD; exit-and-clear (kind=6) wipes all strokes & emits clear OSD.
+    reg.admin_set_host_draw("main", true, None, None, None)
+        .expect("enable host draw");
+    mock.emit_host_annotation_event(1, 0, 0.2, 0.2);
+    mock.emit_host_annotation_event(1, 1, 0.4, 0.4);
+    mock.emit_host_annotation_event(1, 2, 0.4, 0.4);
+    assert!(reg.is_host_draw_active());
+    assert!(reg.annotation_admin_snapshot().total_strokes >= 1);
+
+    mock.recorded_annotation_updates.lock().unwrap().clear();
+    mock.recorded_host_hud_updates.lock().unwrap().clear();
+    mock.emit_host_annotation_event(1, 3, 0.0, 0.0);
+    assert!(!reg.is_host_draw_active(), "kind=3 must pause host draw mode");
+    assert!(
+        reg.annotation_admin_snapshot().total_strokes >= 1,
+        "kind=3 pause must keep existing strokes on screen"
+    );
+    assert!(
+        mock.recorded_host_hud_updates
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, j)| j.contains("已暂停涂鸦（笔迹已保留）")),
+        "kind=3 pause must emit brief pause OSD"
+    );
+
+    reg.admin_set_host_draw("main", true, None, None, None)
+        .expect("re-enable host draw");
+    mock.recorded_host_hud_updates.lock().unwrap().clear();
+    mock.emit_host_annotation_event(1, 6, 0.0, 0.0);
+    assert!(!reg.is_host_draw_active(), "kind=6 must exit host draw mode");
+    assert_eq!(
+        reg.annotation_admin_snapshot().total_strokes,
+        0,
+        "kind=6 exit-and-clear must wipe all strokes"
+    );
+    assert!(
+        mock.recorded_host_hud_updates
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, j)| j.contains("已退出涂鸦并清屏")),
+        "kind=6 exit-and-clear must emit brief exit+clear OSD"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    wifi.stop();
+}

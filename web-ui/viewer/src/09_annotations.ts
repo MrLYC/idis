@@ -176,7 +176,7 @@ function syncAnnotTriggerButtons(active: boolean) {
   const needsApproval = annotRequireApproval && !annotCanAnnotate;
   const pendingApproval = needsApproval && annotRequested;
   const labelText = pendingApproval
-    ? '已申请涂鸦…'
+    ? '等待审批…'
     : (needsApproval ? '申请涂鸦' : (active ? '退出涂鸦' : '涂鸦'));
   const titleText = pendingApproval
     ? '已发送涂鸦申请，等待主机管理员批准'
@@ -245,13 +245,13 @@ function renderAnnotSwatches() {
   for (let i = 0; i < colors.length; i++) {
     const hex = colors[i];
     const cnName = annotPaletteNames[i] || '';
-    const desc = cnName ? `${cnName} (${hex})` : hex;
+    const colorLabel = cnName || hex;
     const b = document.createElement('button');
     b.type = 'button';
     b.className = `annot-swatch${hex.toUpperCase() === annotMyColor.toUpperCase() ? ' selected' : ''}`;
     b.style.background = hex;
-    b.title = hex.toUpperCase() === annotAssignedColor.toUpperCase() ? `你的专属色：${desc}` : `切换颜色：${desc}`;
-    b.setAttribute('aria-label', `画笔颜色 ${desc}`);
+    b.title = hex.toUpperCase() === annotAssignedColor.toUpperCase() ? `${colorLabel}（默认）` : colorLabel;
+    b.setAttribute('aria-label', colorLabel);
     b.onclick = (e) => {
       e.stopPropagation();
       setAnnotateColor(hex);
@@ -260,19 +260,33 @@ function renderAnnotSwatches() {
   }
 }
 
+function resolveAnnotRequestedFlag(meta: Record<string, any>, canAnnotate: boolean): boolean {
+  if (typeof meta.annotation_requested === 'boolean') return meta.annotation_requested;
+  if (typeof meta.annotate_requested === 'boolean') return meta.annotate_requested;
+  if (typeof meta.requested === 'boolean') return meta.requested;
+  return canAnnotate ? false : annotRequested;
+}
+
+function enterAnnotateModeOnApproval() {
+  annotRequested = false;
+  if (isRemoteControlActive()) {
+    toggleRemoteControlActive();
+    remoteControlActive = false;
+  }
+  annotActive = true;
+  bindAnnotCanvasEvents();
+  syncAnnotCanvasLayout();
+  updateControlUi();
+  showToast('管理员已批准，已进入涂鸦模式', 'ok');
+}
+
 function syncAnnotStatePermissions(meta: Record<string, any>) {
   const prevCanAnnotate = annotCanAnnotate;
   const wasRequested = annotRequested;
   annotEnabled = meta.enabled !== false;
   annotRequireApproval = !!meta.require_approval;
   annotCanAnnotate = typeof meta.can_annotate === 'boolean' ? meta.can_annotate : !annotRequireApproval;
-  if (typeof meta.annotate_requested === 'boolean') {
-    annotRequested = meta.annotate_requested;
-  } else if (typeof meta.requested === 'boolean') {
-    annotRequested = meta.requested;
-  } else if (annotCanAnnotate) {
-    annotRequested = false;
-  }
+  annotRequested = resolveAnnotRequestedFlag(meta, annotCanAnnotate);
   annotCanClearAll = typeof meta.can_clear_all === 'boolean' ? meta.can_clear_all : false;
   if (!annotEnabled && annotActive) {
     closeAnnotateMode();
@@ -280,9 +294,8 @@ function syncAnnotStatePermissions(meta: Record<string, any>) {
   } else if (annotRequireApproval && !annotCanAnnotate && annotActive) {
     closeAnnotateMode();
     showToast('涂鸦权限已被收回，已切回观看模式', 'warn');
-  } else if (annotRequireApproval && !prevCanAnnotate && annotCanAnnotate && wasRequested) {
-    annotRequested = false;
-    showToast('主机已批准你的涂鸦申请，点击「涂鸦」即可开始标注', 'ok');
+  } else if (annotEnabled && annotRequireApproval && !prevCanAnnotate && annotCanAnnotate && wasRequested) {
+    enterAnnotateModeOnApproval();
   }
 }
 
@@ -437,13 +450,13 @@ function toggleAnnotateMode() {
   }
   if (annotRequireApproval && !annotCanAnnotate) {
     if (annotRequested) {
-      showToast('已申请涂鸦，正在等待主机管理员批准…', 'info');
+      showToast('已向管理员发送涂鸦申请，等待批准…', 'info');
       return;
     }
     annotRequested = true;
     sendAnnotWs({ type: 'annotate_request' });
     updateAnnotUi();
-    showToast('已向主机发送涂鸦申请，等待管理员批准…', 'info');
+    showToast('已向管理员发送涂鸦申请，等待批准…', 'info');
     return;
   }
   if (!annotActive) {

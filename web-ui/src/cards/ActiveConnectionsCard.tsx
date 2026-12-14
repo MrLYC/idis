@@ -26,12 +26,11 @@ interface ActiveConnectionsCardProps {
   onRefresh: () => Promise<void>;
 }
 
-type AnnotPermissionMode = 'off' | 'approval' | 'free';
+type AnnotPermissionMode = 'approval' | 'free';
 type ViewerAnnotateAction = 'grant' | 'deny' | 'revoke';
 
 const ANNOT_MODE_OPTIONS: { value: AnnotPermissionMode; label: string; okStyle?: boolean }[] = [
-  { value: 'off', label: '关闭' },
-  { value: 'approval', label: '需申请' },
+  { value: 'approval', label: '需审批' },
   { value: 'free', label: '自由涂鸦', okStyle: true },
 ];
 
@@ -924,13 +923,13 @@ function AnnotationColorSwatches({ palette, paletteNames, selectedColor, onSelec
     <span class="row" style={{ gap: '4px', flexWrap: 'wrap' }}>
       {palette.map((hex: string, idx: number) => {
         const cnName = paletteNames[idx] || '';
-        const colorDesc = cnName ? `${cnName} (${hex})` : hex;
+        const colorLabel = cnName || hex;
         return (
           <button
             key={hex}
             type="button"
-            aria-label={`本机画笔颜色 ${colorDesc}`}
-            title={`本机画笔颜色：${colorDesc}`}
+            aria-label={colorLabel}
+            title={colorLabel}
             onClick={() => onSelect(hex)}
             style={{
               width: '18px',
@@ -956,7 +955,7 @@ function AnnotationsControlHeader({
   exitHotkeyLabel,
   onSelectMode,
 }: {
-  annotMode: AnnotPermissionMode;
+  annotMode: AnnotPermissionMode | null;
   totalStrokes: number;
   activeHostDrawScreenId: string | null;
   exitHotkeyLabel: string;
@@ -964,7 +963,7 @@ function AnnotationsControlHeader({
 }) {
   const statusCls = annotMode === 'free' ? 'ok' : annotMode === 'approval' ? 'warn' : 'info';
   const statusText =
-    annotMode === 'free' ? '自由涂鸦' : annotMode === 'approval' ? '需申请批准' : '已关闭';
+    annotMode === 'free' ? '自由涂鸦' : annotMode === 'approval' ? '需审批' : '已暂停';
 
   return (
     <div class="row" style={{ justifyContent: 'space-between', gap: '8px', marginBottom: '8px', flexWrap: 'wrap' }}>
@@ -976,7 +975,7 @@ function AnnotationsControlHeader({
         )}
         {activeHostDrawScreenId && (
           <span class="badge warn">
-            本机涂鸦中 ({activeHostDrawScreenId}) · {exitHotkeyLabel} 退出
+            本机涂鸦中 ({activeHostDrawScreenId}) · {exitHotkeyLabel} 暂停
           </span>
         )}
       </div>
@@ -1019,15 +1018,15 @@ function AnnotationsControlSection({
   const [annotLaser, setAnnotLaser] = useState(false);
   const [annotBusy, setAnnotBusy] = useState(false);
 
-  const annotMode: AnnotPermissionMode = !allowAnnotations
-    ? 'off'
+  const annotMode: AnnotPermissionMode | null = !allowAnnotations
+    ? null
     : annotationRequireApproval
       ? 'approval'
       : 'free';
 
   const selectAnnotMode = async (mode: AnnotPermissionMode) => {
     const payload = {
-      allow_annotations: mode !== 'off',
+      allow_annotations: true,
       annotation_require_approval: mode === 'approval',
     };
     const r = await apiPost('/api/admin/settings', payload);
@@ -1035,12 +1034,7 @@ function AnnotationsControlSection({
       showToast(r.data?.error || '切换屏幕涂鸦权限失败', 'err');
       return;
     }
-    const msg =
-      mode === 'off'
-        ? '已关闭屏幕涂鸦'
-        : mode === 'approval'
-          ? '已设为需申请批准后涂鸦'
-          : '已设为观众可自由涂鸦';
+    const msg = mode === 'approval' ? '已设为观众涂鸦需审批' : '已设为观众可自由涂鸦';
     showToast(msg, 'ok');
     await onRefresh();
   };
@@ -1062,7 +1056,7 @@ function AnnotationsControlSection({
         return;
       }
       showToast(
-        nextEnabled ? `已开启本机屏幕涂鸦（按 ${exitHotkeyLabel} 可随时退出）` : '已退出本机屏幕涂鸦',
+        nextEnabled ? `已开启本机屏幕涂鸦（按 ${exitHotkeyLabel} 可随时暂停）` : '已暂停本机屏幕涂鸦',
         'ok',
       );
       await onRefresh();
@@ -1080,7 +1074,7 @@ function AnnotationsControlSection({
   const clearScreenAnnotations = async (allScreens: boolean) => {
     const r = await apiPost('/api/admin/annotations/clear', allScreens ? {} : { screen_id: annotScreen });
     if (!r.ok) { showToast(r.data?.error || '清屏失败', 'err'); return; }
-    showToast(allScreens ? '已清空全部屏幕涂鸦' : '已清空该屏幕涂鸦', 'ok');
+    showToast(allScreens ? '已退出涂鸦并清空全部屏幕笔迹' : '已清空该屏幕涂鸦', 'ok');
     await onRefresh();
   };
 
@@ -1145,17 +1139,18 @@ function AnnotationsControlSection({
             disabled={annotBusy}
             title={
               activeHostDraw?.screen_id === annotScreen
-                ? `退出本机屏幕涂鸦（也可按 ${exitHotkeyLabel}）`
-                : '在本机屏幕上直接涂鸦'
+                ? '暂停本机鼠标绘制（保留屏幕上已有笔迹，恢复正常点击；也可用右键菜单、中键或快捷键暂停）'
+                : '在本机屏幕上直接涂鸦（右键菜单、中键或快捷键可暂停并保留笔迹）'
             }
             onClick={() => void toggleHostDraw()}
           >
-            {activeHostDraw?.screen_id === annotScreen ? '退出涂鸦' : '涂鸦'}
+            {activeHostDraw?.screen_id === annotScreen ? '暂停涂鸦' : '涂鸦'}
           </button>
         )}
         <button
           type="button"
           id="btnAnnotAdminUndo"
+          title="撤销当前屏幕上一笔涂鸦"
           style={{ padding: '4px 10px', fontSize: '12px' }}
           onClick={() => void undoScreenAnnotation()}
         >
@@ -1164,6 +1159,7 @@ function AnnotationsControlSection({
         <button
           type="button"
           id="btnAnnotAdminClear"
+          title="清空当前屏幕涂鸦（不退出涂鸦模式）"
           style={{ padding: '4px 10px', fontSize: '12px' }}
           onClick={() => void clearScreenAnnotations(false)}
         >
@@ -1172,10 +1168,11 @@ function AnnotationsControlSection({
         <button
           type="button"
           id="btnAnnotAdminClearAll"
+          title="退出涂鸦模式并清空全部屏幕涂鸦"
           style={{ padding: '4px 10px', fontSize: '12px' }}
           onClick={() => void clearScreenAnnotations(true)}
         >
-          清全部
+          退出
         </button>
       </div>
       {activeAnnotHotkeys.length > 0 && (

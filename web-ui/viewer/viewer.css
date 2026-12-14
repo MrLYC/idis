@@ -344,7 +344,7 @@ a.btn-link:hover { border-color: #6e7681; }
   align-items: stretch;
   row-gap: 0;
   width: max-content;
-  max-width: min(820px, calc(100vw - max(16px, env(safe-area-inset-left, 0px) + env(safe-area-inset-right, 0px) + 12px)));
+  max-width: calc(100vw - max(20px, env(safe-area-inset-left, 0px) + env(safe-area-inset-right, 0px) + 16px));
   background: rgba(18, 22, 30, 0.88);
   backdrop-filter: blur(18px);
   -webkit-backdrop-filter: blur(18px);
@@ -369,6 +369,23 @@ a.btn-link:hover { border-color: #6e7681; }
   -webkit-overflow-scrolling: touch;
 }
 .fs-hud-main::-webkit-scrollbar { display: none; }
+.fs-hud-main > * {
+  flex-shrink: 0;
+}
+.fs-hud .badge {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+#fsStreamSourceBadge {
+  display: inline-block;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+}
+@media (max-width: 1120px) {
+  #fsStreamMeta { display: none !important; }
+}
 .fs-hud button, .fs-hud select {
   padding: 5px 8px;
   font-size: 12px;

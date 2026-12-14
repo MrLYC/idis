@@ -926,6 +926,40 @@ async function main() {
     await viewPage.waitForFunction(() => !document.body.classList.contains('annotate-active'), undefined, { timeout: 3000 });
     await viewPage.locator('#fsBtnFullscreen').click();
     await viewPage.waitForFunction(() => !document.body.classList.contains('page-fullscreen'), undefined, { timeout: 3000 });
+    // Desktop 1280x800 fullscreen #fsHud: #fsStreamSourceBadge must stay single-line (never vertical wrap)
+    // and #fsBtnFullscreen must never be clipped past #fsHud's right edge when all badges + Ctrl+Alt+Del are visible!
+    await viewPage.setViewportSize({ width: 1280, height: 800 });
+    await viewPage.evaluate(() => {
+      document.body.classList.add('page-fullscreen');
+      const hud = document.getElementById('fsHud');
+      if (hud) hud.classList.remove('idle');
+      const src = document.getElementById('fsStreamSourceBadge');
+      if (src) { src.textContent = '电脑主屏幕'; src.className = 'badge ok'; }
+      const meta = document.getElementById('fsStreamMeta');
+      if (meta) meta.textContent = '1280×720 @ 30fps (avc1.4d4029)';
+      for (const id of ['fsBtnToggleControl', 'fsControlHotkeyBadge', 'fsBtnMobileKeyboard', 'fsBtnClipboardSync', 'fsBtnToggleLocalCursor', 'fsBtnSendSas']) {
+        document.getElementById(id)?.classList.remove('hidden');
+      }
+    });
+    const desktopFsGeom = await viewPage.evaluate(() => {
+      const hud = document.getElementById('fsHud');
+      const src = document.getElementById('fsStreamSourceBadge');
+      const exitBtn = document.getElementById('fsBtnFullscreen');
+      const hudRect = hud.getBoundingClientRect();
+      const srcRect = src.getBoundingClientRect();
+      const exitRect = exitBtn.getBoundingClientRect();
+      return {
+        hudH: hudRect.height,
+        srcH: srcRect.height,
+        hudRight: hudRect.right,
+        exitRight: exitRect.right,
+        hudScrollOverflow: hud.querySelector('.fs-hud-main').scrollWidth - hud.querySelector('.fs-hud-main').clientWidth,
+      };
+    });
+    assert.ok(desktopFsGeom.srcH <= 28, `desktop #fsStreamSourceBadge must stay single-line (<=28px), got ${JSON.stringify(desktopFsGeom)}`);
+    assert.ok(desktopFsGeom.hudH <= 54, `desktop single-row #fsHud must stay compact (<=54px), got ${JSON.stringify(desktopFsGeom)}`);
+    assert.ok(desktopFsGeom.exitRight <= desktopFsGeom.hudRight + 1, `desktop #fsBtnFullscreen must not be clipped at right edge: ${JSON.stringify(desktopFsGeom)}`);
+    assert.ok(desktopFsGeom.hudScrollOverflow <= 1, `desktop 1280px #fsHud must not clip horizontally: ${JSON.stringify(desktopFsGeom)}`);
     assert.deepEqual(viewPageErrors, [], `unexpected /view pageerror: ${viewPageErrors.join('; ')}`);
     assert.deepEqual(viewConsoleErrors, [], `unexpected /view console.error: ${viewConsoleErrors.join('; ')}`);
     await viewPage.close();

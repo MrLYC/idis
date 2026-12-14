@@ -481,10 +481,8 @@ async function main() {
       assert.equal(await page.locator('#portIdleCloseInput').inputValue(), '600', '2s poll MUST NOT clobber #portIdleCloseInput draft');
 
       srv.requests.length = 0;
-      const advDetails = page.locator('#globalAdvSection');
-      if (!(await advDetails.evaluate((el) => el.open))) {
-        await advDetails.locator('summary').click();
-      }
+      assert.equal(await page.locator('#globalAdvSection').count(), 0, 'GlobalConfigCard must not render collapsed Advanced section');
+      assert.equal(await page.locator('#pollingPresetChips').isVisible(), true, 'polling presets must be directly visible in scenario group');
       await page.locator('#adminCookieTtlChips .sku-chip:has-text("7 天")').click();
       assert.equal(await page.locator('#adminCookieTtlInput').inputValue(), '168', 'clicking 7 天 chip must sync #adminCookieTtlInput to 168');
       await page.locator('#wifiSendTimeoutChips .sku-chip:has-text("12 秒")').click();

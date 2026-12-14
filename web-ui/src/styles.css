@@ -55,6 +55,20 @@ details.card > summary .summary-actions {
 details.card[open] > summary .summary-title::before { transform: rotate(90deg); }
 details.card[open] > summary { margin-bottom: 12px; }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+.global-config-grid { grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 12px; align-items: stretch; }
+.config-group {
+  background: var(--panel-alt); border: 1px solid var(--border); border-radius: 8px;
+  padding: 13px 14px; min-width: 0; display: flex; flex-direction: column; gap: 10px;
+}
+.config-group-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  padding-bottom: 8px; border-bottom: 1px solid var(--border);
+}
+.config-group-title { font-size: 13.5px; font-weight: 600; color: var(--text); }
+.config-item { display: flex; flex-direction: column; gap: 6px; }
+.config-item + .config-item { padding-top: 10px; border-top: 1px dashed var(--border); }
+.config-sub-label { color: var(--muted); font-size: 12px; font-weight: 500; }
+.config-hint { color: var(--muted); font-size: 11px; line-height: 1.45; }
 .stat { background: var(--panel-alt); border: 1px solid var(--border); border-radius: 8px; padding: 12px; min-width: 0; }
 #hostStats .stat { min-height: 78px; display: flex; flex-direction: column; justify-content: space-between; }
 .stat .label { color: var(--muted); font-size: 12px; }

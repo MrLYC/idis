@@ -394,7 +394,7 @@ function formatPollPresetLabel(activePollPreset: string | undefined): string {
   return '自定义轮询';
 }
 
-interface SessionAndPathsColumnProps {
+interface ConnectionSecurityGroupProps {
   state: AdminState;
   draft: GlobalConfigDraft;
   patchDraft: (partial: Partial<GlobalConfigDraft>) => void;
@@ -402,15 +402,19 @@ interface SessionAndPathsColumnProps {
   onRefresh: () => Promise<void>;
 }
 
-function SessionAndPathsColumn({ state, draft, patchDraft, onSave, onRefresh }: SessionAndPathsColumnProps) {
+function ConnectionSecurityGroup({
+  state,
+  draft,
+  patchDraft,
+  onSave,
+  onRefresh,
+}: ConnectionSecurityGroupProps) {
   const showToast = useToast();
   const s = state.settings;
   const c = state.connection || {};
-  const caps = state.host.capabilities || {};
   const activeCookieTtlChip = findActiveNumericChip(draft.adminCookieTtlHours, ADMIN_COOKIE_TTL_PRESETS);
-  const inputDiagHint = getInputDiagHint(caps, s);
-  const todayStr = new Date().toISOString().slice(0, 10);
-  const effectiveShotBase = draft.shotDir.trim() || s.default_screenshot_dir || '~/Pictures/idis';
+  const activeIdleChip = findActiveNumericChip(draft.portIdleSecs, IDLE_PRESETS);
+  const activeWifiTimeoutChip = findActiveNumericChip(draft.wifiSendTimeoutSecs, WIFI_SEND_TIMEOUT_PRESETS);
 
   const toggleTlsAllowHttp = async () => {
     const next = !s.tls_allow_http;
@@ -428,74 +432,39 @@ function SessionAndPathsColumn({ state, draft, patchDraft, onSave, onRefresh }: 
   };
 
   return (
-    <div class="stat">
-      <div class="label">扩展屏与会话设置</div>
-      {inputDiagHint && (
-        <div id="inputDiagHint" style={{ color: 'var(--warn)', fontSize: '12px', marginTop: '6px' }}>
-          {inputDiagHint}
-        </div>
-      )}
+    <div class="config-group" id="globalConnSecuritySection">
+      <div class="config-group-head">
+        <span class="config-group-title">连接与访问安全</span>
+        <ConfirmButton
+          label="注销其他浏览器"
+          confirmLabel="确认使其他已登录浏览器失效？"
+          className="warn"
+          style={{ padding: '2px 8px', fontSize: '11px' }}
+          onConfirm={revokeOtherAdminSessions}
+        />
+      </div>
+
       {c.tls_enabled && (
-        <>
-          <div class="row" style={{ marginTop: '10px' }}>
-            <span>管理端允许 HTTP：</span>
+        <div class="config-item">
+          <div class="row">
+            <span style={{ fontSize: '12px' }}>管理端允许 HTTP：</span>
             <span id="tlsAllowHttpBadge" class={`badge ${s.tls_allow_http ? 'warn' : 'ok'}`}>
               {s.tls_allow_http ? '已允许' : '仅 HTTPS'}
             </span>
-            <button type="button" id="toggleTlsAllowHttpBtn" onClick={() => void toggleTlsAllowHttp()}>
+            <button type="button" id="toggleTlsAllowHttpBtn" style={{ padding: '3px 9px', fontSize: '12px' }} onClick={() => void toggleTlsAllowHttp()}>
               {s.tls_allow_http ? '关闭' : '开启'}
             </button>
           </div>
-          <div id="tlsAllowHttpHint" style={{ color: 'var(--muted)', fontSize: '11px', marginTop: '4px' }}>
+          <div id="tlsAllowHttpHint" class="config-hint">
             {c.tls_dns_name
-              ? `默认关闭（用 IP 访问管理端将自动跳转 https://${c.tls_dns_name}）；开启后允许用 IP 或自定义域名经明文 HTTP 访问，局域网网页观看端口默认支持明文 HTTP。`
-              : '默认关闭（明文 HTTP 访问将自动跳转 HTTPS）；开启后允许同端口回退明文 HTTP。'}
+              ? `默认关闭（IP 访问自动跳转 https://${c.tls_dns_name}）；开启后允许 IP 或自定义域名经明文 HTTP 访问管理端。`
+              : '默认关闭（明文 HTTP 自动跳转 HTTPS）；开启后允许同端口回退明文 HTTP。'}
           </div>
-        </>
+        </div>
       )}
 
-      <div class="row" style={{ marginTop: '12px' }}>
-        <span>iPad 扩展屏上限：</span>
-        <input
-          id="maxExtInput"
-          type="number"
-          min={0}
-          max={32}
-          style={{ width: '74px', minWidth: '74px' }}
-          value={draft.maxExt}
-          onInput={(e) => patchDraft({ maxExt: (e.currentTarget as HTMLInputElement).value })}
-          onKeyDown={(e) => { if (e.key === 'Enter') onSave(); }}
-        />
-        <span style={{ color: 'var(--muted)', fontSize: '12px' }}>0 表示不限</span>
-      </div>
-
-      <div class="row" style={{ marginTop: '10px' }}>
-        <span>截屏保存路径：</span>
-        <input
-          id="globalScreenshotDirInput"
-          type="text"
-          placeholder={s.default_screenshot_dir || '留空使用系统默认图片目录'}
-          style={{ width: '190px', minWidth: '120px', flex: 1 }}
-          value={draft.shotDir}
-          onInput={(e) => patchDraft({ shotDir: (e.currentTarget as HTMLInputElement).value })}
-          onKeyDown={(e) => { if (e.key === 'Enter') onSave(); }}
-        />
-      </div>
-      <div id="globalScreenshotDirHint" style={{ color: 'var(--muted)', fontSize: '12px', marginTop: '4px' }}>
-        保存示例：<code>{`${effectiveShotBase}/idis-${todayStr}`}</code>
-      </div>
-
-      <div style={{ marginTop: '12px', paddingTop: '10px', borderTop: '1px dashed var(--border)' }}>
-        <div class="row" style={{ justifyContent: 'space-between', marginBottom: '6px' }}>
-          <span class="label">保持登录时长（重启后免重新登录）</span>
-          <ConfirmButton
-            label="注销其他浏览器"
-            confirmLabel="确认使其他已登录浏览器失效？"
-            className="warn"
-            style={{ padding: '2px 8px', fontSize: '11px' }}
-            onConfirm={revokeOtherAdminSessions}
-          />
-        </div>
+      <div class="config-item">
+        <span class="config-sub-label">保持登录时长（重启后免重新登录）</span>
         <div class="row" style={{ gap: '6px' }}>
           <SkuChips
             id="adminCookieTtlChips"
@@ -516,8 +485,56 @@ function SessionAndPathsColumn({ state, draft, patchDraft, onSave, onRefresh }: 
           />
           <span style={{ color: 'var(--muted)', fontSize: '12px' }}>小时</span>
         </div>
-        <div style={{ color: 'var(--muted)', fontSize: '11px', marginTop: '4px' }}>
-          重启服务或空闲唤醒后仍保持登录；修改管理员口令或点击右上角退出登录会立即失效。
+      </div>
+
+      <div class="config-item">
+        <span class="config-sub-label">无连接超时自动关闭对外端口</span>
+        <div class="row" style={{ gap: '6px' }}>
+          <SkuChips
+            id="portIdleChips"
+            options={IDLE_PRESETS}
+            selected={activeIdleChip}
+            onSelect={(v) => patchDraft({ portIdleSecs: String(v) })}
+          />
+          <input
+            id="portIdleCloseInput"
+            type="number"
+            min={0}
+            max={86400}
+            style={{ width: '74px', minWidth: '72px', padding: '4px 8px', fontSize: '12px' }}
+            title="无活跃连接超时秒数，0 表示不自动关闭"
+            value={draft.portIdleSecs}
+            onInput={(e) => patchDraft({ portIdleSecs: (e.currentTarget as HTMLInputElement).value })}
+            onKeyDown={(e) => { if (e.key === 'Enter') onSave(); }}
+          />
+          <span style={{ color: 'var(--muted)', fontSize: '12px' }}>秒</span>
+        </div>
+      </div>
+
+      <div class="config-item">
+        <span class="config-sub-label">Wi-Fi 写超时断连容忍（防瞬断踢下线）</span>
+        <div class="row" style={{ gap: '6px' }}>
+          <SkuChips
+            id="wifiSendTimeoutChips"
+            options={WIFI_SEND_TIMEOUT_PRESETS}
+            selected={activeWifiTimeoutChip}
+            onSelect={(v) => patchDraft({ wifiSendTimeoutSecs: String(v) })}
+          />
+          <input
+            id="wifiSendTimeoutInput"
+            type="number"
+            min={3}
+            max={30}
+            style={{ width: '68px', minWidth: '64px', padding: '4px 8px', fontSize: '12px' }}
+            title="Wi-Fi iPad 单帧 TCP 写出超时（SO_SNDTIMEO），3 ~ 30 秒，立即生效于活跃连接"
+            value={draft.wifiSendTimeoutSecs}
+            onInput={(e) => patchDraft({ wifiSendTimeoutSecs: (e.currentTarget as HTMLInputElement).value })}
+            onKeyDown={(e) => { if (e.key === 'Enter') onSave(); }}
+          />
+          <span style={{ color: 'var(--muted)', fontSize: '12px' }}>秒</span>
+        </div>
+        <div class="config-hint">
+          单帧写出阻塞超过该阈值时主动断开重连以防半帧卡死；偶发网络抖动断连可适当调高（即时生效）。
         </div>
       </div>
     </div>
@@ -562,12 +579,9 @@ function PowerPolicySection({ settings, powerStatus, onRefresh }: PowerPolicySec
   const subOptionOpacity = powerPolicy.enabled ? 1 : 0.65;
 
   return (
-    <div
-      id="powerPolicySection"
-      style={{ marginTop: '10px', paddingTop: '10px', borderTop: '1px dashed var(--border)' }}
-    >
-      <div class="row" style={{ justifyContent: 'space-between', marginBottom: '6px', gap: '6px' }}>
-        <span class="label">电源状态联动（拔电省电/关端口 · 充电恢复）</span>
+    <div id="powerPolicySection" class="config-item">
+      <div class="row" style={{ justifyContent: 'space-between', gap: '6px' }}>
+        <span class="config-sub-label">电源状态联动（拔电省电/关端口 · 充电恢复）</span>
         {badge && (
           <span id="powerSourceBadge" class={`badge ${badge.cls}`}>
             {badge.text}
@@ -967,18 +981,15 @@ function LowPowerPolicySection({ settings, syncGen, isMac, onRefresh }: LowPower
   };
 
   return (
-    <div
-      id="lowPowerPolicySection"
-      style={{ marginTop: '10px', paddingTop: '10px', borderTop: '1px dashed var(--border)' }}
-    >
-      <div class="row" style={{ justifyContent: 'space-between', marginBottom: '4px', gap: '6px' }}>
-        <span class="label">省电模式自定义策略</span>
+    <div class="config-group" id="lowPowerPolicySection">
+      <div class="config-group-head">
+        <span class="config-group-title">省电模式策略</span>
         <span class={`badge ${settings.low_power ? 'ok' : 'info'}`}>
-          {settings.low_power ? '当前省电中 · 修改即时生效' : '待机 · 开启省电时生效'}
+          {settings.low_power ? '省电中 · 修改即时生效' : '待机 · 开启省电时生效'}
         </span>
       </div>
-      <div style={{ color: 'var(--muted)', fontSize: '11px', marginBottom: '6px' }}>
-        以下策略仅在开启「省电模式」时生效，正常模式保持全速编码与完整交互。
+      <div class="config-hint" style={{ marginTop: '-2px' }}>
+        仅在开启「省电模式」时生效，正常模式保持全速编码与完整交互。
       </div>
 
       <LowPowerPolicyToggles lpDraft={lpDraft} lpBusy={lpBusy} isMac={isMac} patchLpDraft={patchLpDraft} />
@@ -995,30 +1006,26 @@ function LowPowerPolicySection({ settings, syncGen, isMac, onRefresh }: LowPower
   );
 }
 
-interface LockAndIdlePolicyColumnProps {
+interface LockAndPowerGroupProps {
   state: AdminState;
-  syncGen: number;
   draft: GlobalConfigDraft;
   patchDraft: (partial: Partial<GlobalConfigDraft>) => void;
   onSave: () => void;
   onRefresh: () => Promise<void>;
 }
 
-function LockAndIdlePolicyColumn({
+function LockAndPowerGroup({
   state,
-  syncGen,
   draft,
   patchDraft,
   onSave,
   onRefresh,
-}: LockAndIdlePolicyColumnProps) {
+}: LockAndPowerGroupProps) {
   const showToast = useToast();
   const s = state.settings;
   const caps = state.host.capabilities || {};
   const lockIpad = (s.lock_action_ipad || 'pause') as LockAction;
   const lockWeb = (s.lock_action_web || 'pause') as LockAction;
-  const activeIdleChip = findActiveNumericChip(draft.portIdleSecs, IDLE_PRESETS);
-  const activeWifiTimeoutChip = findActiveNumericChip(draft.wifiSendTimeoutSecs, WIFI_SEND_TIMEOUT_PRESETS);
 
   const saveLockActions = async (ipad: LockAction, web: LockAction, selectEl?: HTMLSelectElement, prevVal?: string) => {
     const r = await apiPost('/api/admin/settings', { lock_action_ipad: ipad, lock_action_web: web });
@@ -1032,139 +1039,98 @@ function LockAndIdlePolicyColumn({
   };
 
   return (
-    <div class="stat" id="lockPolicyStat">
-      <div class="label">锁屏与端口空闲安全策略</div>
-      {caps.screen_lock_detection === false && (
-        <div id="lockPolicyUnsupportedHint" style={{ color: 'var(--warn)', fontSize: '12px', marginTop: '6px' }}>
-          当前系统暂不支持自动检测锁屏状态。
-        </div>
-      )}
-      <div id="lockPolicyControls" class={caps.screen_lock_detection === false ? 'hidden' : undefined}>
-        <div class="row" style={{ marginTop: '10px' }}>
-          <span>锁屏时 iPad：</span>
-          <select
-            id="lockActionIpadSel"
-            style={{ minWidth: '175px' }}
-            value={lockIpad}
-            onChange={(e) => {
-              const el = e.currentTarget as HTMLSelectElement;
-              void saveLockActions(el.value as LockAction, lockWeb, el, lockIpad);
-            }}
-          >
-            <option value="pause">暂停投屏，解锁恢复</option>
-            <option value="disconnect">断开连接并释放虚拟屏</option>
-            <option value="keep">保持不变</option>
-          </select>
-        </div>
-        <div class="row" style={{ marginTop: '8px' }}>
-          <span>锁屏时网页：</span>
-          <select
-            id="lockActionWebSel"
-            style={{ minWidth: '175px' }}
-            value={lockWeb}
-            onChange={(e) => {
-              const el = e.currentTarget as HTMLSelectElement;
-              void saveLockActions(lockIpad, el.value as LockAction, el, lockWeb);
-            }}
-          >
-            <option value="pause">暂停推流，解锁恢复</option>
-            <option value="disconnect">断开观众并释放独立屏</option>
-            <option value="keep">保持不变</option>
-          </select>
-        </div>
-        {(lockIpad !== 'keep' || lockWeb !== 'keep') && (
-          <div class="row" id="lockDelayWrap" style={{ marginTop: '8px' }}>
-            <span>延迟执行：</span>
-            <input
-              id="lockDelayInput"
-              type="number"
-              min={0}
-              max={3600}
-              style={{ width: '68px', minWidth: '68px' }}
-              title="锁屏后延迟多少秒执行，0 为立即"
-              value={draft.lockDelay}
-              onInput={(e) => patchDraft({ lockDelay: (e.currentTarget as HTMLInputElement).value })}
-              onKeyDown={(e) => { if (e.key === 'Enter') onSave(); }}
-            />
-            <span style={{ color: 'var(--muted)', fontSize: '12px' }}>秒（0 立即执行）</span>
+    <div class="config-group" id="lockPolicyStat">
+      <div class="config-group-head">
+        <span class="config-group-title">锁屏与离席保护</span>
+      </div>
+
+      <div class="config-item">
+        {caps.screen_lock_detection === false && (
+          <div id="lockPolicyUnsupportedHint" style={{ color: 'var(--warn)', fontSize: '12px' }}>
+            当前系统暂不支持自动检测锁屏状态。
           </div>
         )}
-      </div>
-      <div class="row" style={{ marginTop: '8px', paddingTop: '8px', borderTop: '1px dashed var(--border)' }}>
-        <span>全部退出后自动锁屏：</span>
-        <input
-          id="autoLockDisconnectInput"
-          type="number"
-          min={0}
-          max={3600}
-          style={{ width: '68px', minWidth: '68px' }}
-          title="网页键鼠模式和 iPad 全部退出后延迟多少秒自动锁屏，0 为关闭"
-          value={draft.autoLock}
-          onInput={(e) => patchDraft({ autoLock: (e.currentTarget as HTMLInputElement).value })}
-          onKeyDown={(e) => { if (e.key === 'Enter') onSave(); }}
-        />
-        <span style={{ color: 'var(--muted)', fontSize: '12px' }}>秒（0 关闭）</span>
-        {typeof s.auto_lock_remaining_secs === 'number' && s.auto_lock_remaining_secs > 0 && (
-          <span class="badge warn" id="autoLockCountdownBadge">
-            将在 {s.auto_lock_remaining_secs}s 后锁屏
-          </span>
-        )}
+        <div
+          id="lockPolicyControls"
+          class={caps.screen_lock_detection === false ? 'hidden' : undefined}
+          style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}
+        >
+          <div class="row">
+            <span style={{ fontSize: '12px', minWidth: '84px' }}>锁屏时 iPad：</span>
+            <select
+              id="lockActionIpadSel"
+              style={{ flex: 1, minWidth: '175px', padding: '5px 8px', fontSize: '12px' }}
+              value={lockIpad}
+              onChange={(e) => {
+                const el = e.currentTarget as HTMLSelectElement;
+                void saveLockActions(el.value as LockAction, lockWeb, el, lockIpad);
+              }}
+            >
+              <option value="pause">暂停投屏，解锁恢复</option>
+              <option value="disconnect">断开连接并释放虚拟屏</option>
+              <option value="keep">保持不变</option>
+            </select>
+          </div>
+          <div class="row">
+            <span style={{ fontSize: '12px', minWidth: '84px' }}>锁屏时网页：</span>
+            <select
+              id="lockActionWebSel"
+              style={{ flex: 1, minWidth: '175px', padding: '5px 8px', fontSize: '12px' }}
+              value={lockWeb}
+              onChange={(e) => {
+                const el = e.currentTarget as HTMLSelectElement;
+                void saveLockActions(lockIpad, el.value as LockAction, el, lockWeb);
+              }}
+            >
+              <option value="pause">暂停推流，解锁恢复</option>
+              <option value="disconnect">断开观众并释放独立屏</option>
+              <option value="keep">保持不变</option>
+            </select>
+          </div>
+          {(lockIpad !== 'keep' || lockWeb !== 'keep') && (
+            <div class="row" id="lockDelayWrap">
+              <span style={{ fontSize: '12px', minWidth: '84px' }}>延迟执行：</span>
+              <input
+                id="lockDelayInput"
+                type="number"
+                min={0}
+                max={3600}
+                style={{ width: '68px', minWidth: '68px', padding: '4px 8px', fontSize: '12px' }}
+                title="锁屏后延迟多少秒执行，0 为立即"
+                value={draft.lockDelay}
+                onInput={(e) => patchDraft({ lockDelay: (e.currentTarget as HTMLInputElement).value })}
+                onKeyDown={(e) => { if (e.key === 'Enter') onSave(); }}
+              />
+              <span style={{ color: 'var(--muted)', fontSize: '12px' }}>秒（0 立即执行）</span>
+            </div>
+          )}
+        </div>
       </div>
 
-      <div style={{ marginTop: '10px', paddingTop: '10px', borderTop: '1px dashed var(--border)' }}>
-        <div class="label" style={{ marginBottom: '6px' }}>无连接超时自动关闭对外端口</div>
-        <div class="row" style={{ gap: '6px' }}>
-          <SkuChips
-            id="portIdleChips"
-            options={IDLE_PRESETS}
-            selected={activeIdleChip}
-            onSelect={(v) => patchDraft({ portIdleSecs: String(v) })}
-          />
+      <div class="config-item">
+        <div class="row">
+          <span style={{ fontSize: '12px' }}>全部退出后自动锁屏：</span>
           <input
-            id="portIdleCloseInput"
+            id="autoLockDisconnectInput"
             type="number"
             min={0}
-            max={86400}
-            style={{ width: '74px', minWidth: '72px', padding: '4px 8px', fontSize: '12px' }}
-            title="无活跃连接超时秒数，0 表示不自动关闭"
-            value={draft.portIdleSecs}
-            onInput={(e) => patchDraft({ portIdleSecs: (e.currentTarget as HTMLInputElement).value })}
+            max={3600}
+            style={{ width: '68px', minWidth: '68px', padding: '4px 8px', fontSize: '12px' }}
+            title="网页键鼠模式和 iPad 全部退出后延迟多少秒自动锁屏，0 为关闭"
+            value={draft.autoLock}
+            onInput={(e) => patchDraft({ autoLock: (e.currentTarget as HTMLInputElement).value })}
             onKeyDown={(e) => { if (e.key === 'Enter') onSave(); }}
           />
-          <span style={{ color: 'var(--muted)', fontSize: '12px' }}>秒</span>
-        </div>
-      </div>
-
-      <div style={{ marginTop: '10px', paddingTop: '10px', borderTop: '1px dashed var(--border)' }}>
-        <div class="label" style={{ marginBottom: '6px' }}>Wi-Fi 写超时断连容忍（防瞬断踢下线）</div>
-        <div class="row" style={{ gap: '6px' }}>
-          <SkuChips
-            id="wifiSendTimeoutChips"
-            options={WIFI_SEND_TIMEOUT_PRESETS}
-            selected={activeWifiTimeoutChip}
-            onSelect={(v) => patchDraft({ wifiSendTimeoutSecs: String(v) })}
-          />
-          <input
-            id="wifiSendTimeoutInput"
-            type="number"
-            min={3}
-            max={30}
-            style={{ width: '68px', minWidth: '64px', padding: '4px 8px', fontSize: '12px' }}
-            title="Wi-Fi iPad 单帧 TCP 写出超时（SO_SNDTIMEO），3 ~ 30 秒，立即生效于活跃连接"
-            value={draft.wifiSendTimeoutSecs}
-            onInput={(e) => patchDraft({ wifiSendTimeoutSecs: (e.currentTarget as HTMLInputElement).value })}
-            onKeyDown={(e) => { if (e.key === 'Enter') onSave(); }}
-          />
-          <span style={{ color: 'var(--muted)', fontSize: '12px' }}>秒</span>
-        </div>
-        <div style={{ color: 'var(--muted)', fontSize: '11px', marginTop: '4px' }}>
-          单帧写出阻塞超过该阈值时主动断开重连以防半帧卡死；若偶发 5~10 秒 Wi-Fi 抖动断连可适当调高（即时生效）。
+          <span style={{ color: 'var(--muted)', fontSize: '12px' }}>秒（0 关闭）</span>
+          {typeof s.auto_lock_remaining_secs === 'number' && s.auto_lock_remaining_secs > 0 && (
+            <span class="badge warn" id="autoLockCountdownBadge">
+              将在 {s.auto_lock_remaining_secs}s 后锁屏
+            </span>
+          )}
         </div>
       </div>
 
       <PowerPolicySection settings={s} powerStatus={state.power_status} onRefresh={onRefresh} />
-
-      <LowPowerPolicySection settings={s} syncGen={syncGen} isMac={state.host.os === 'macos'} onRefresh={onRefresh} />
     </div>
   );
 }
@@ -1176,9 +1142,11 @@ interface HostHudSectionProps {
 
 function HostHudSection({ draft, patchDraft }: HostHudSectionProps) {
   return (
-    <div id="hostHudSection" class="stat" style={{ marginTop: 0, marginBottom: '12px' }}>
-      <div class="label" style={{ marginBottom: '6px' }}>主机提示与视觉反馈</div>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+    <div id="hostHudSection" class="config-group" style={{ marginBottom: '12px' }}>
+      <div class="config-group-head">
+        <span class="config-group-title">本机提示与视觉反馈</span>
+      </div>
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '8px 16px' }}>
         <label class="row" style={{ gap: '6px', fontSize: '12px', cursor: 'pointer', alignItems: 'center' }}>
           <input
             id="hostHudOsdChk"
@@ -1186,7 +1154,7 @@ function HostHudSection({ draft, patchDraft }: HostHudSectionProps) {
             checked={draft.hostHudShowOsd}
             onChange={(e) => patchDraft({ hostHudShowOsd: (e.currentTarget as HTMLInputElement).checked })}
           />
-          <span>操作回执 OSD（快捷键、边缘折滑、涂鸦申请提示，仅本机可见）</span>
+          <span>操作回执 OSD（快捷键、边缘折滑、涂鸦申请，仅本机可见）</span>
         </label>
         <label class="row" style={{ gap: '6px', fontSize: '12px', cursor: 'pointer', alignItems: 'center' }}>
           <input
@@ -1195,7 +1163,7 @@ function HostHudSection({ draft, patchDraft }: HostHudSectionProps) {
             checked={draft.hostHudShowShareBadge}
             onChange={(e) => patchDraft({ hostHudShowShareBadge: (e.currentTarget as HTMLInputElement).checked })}
           />
-          <span>共享状态角标（有观众观看或键鼠控制时在角落提醒，仅本机可见）</span>
+          <span>共享状态角标（有观众观看或键鼠控制时角落提醒）</span>
         </label>
         <label class="row" style={{ gap: '6px', fontSize: '12px', cursor: 'pointer', alignItems: 'center' }}>
           <input
@@ -1204,26 +1172,34 @@ function HostHudSection({ draft, patchDraft }: HostHudSectionProps) {
             checked={draft.hostHudShowClickRipples}
             onChange={(e) => patchDraft({ hostHudShowClickRipples: (e.currentTarget as HTMLInputElement).checked })}
           />
-          <span>键鼠点击涟漪（远程点击时显示柔和涟漪，省电模式下自动关闭）</span>
+          <span>键鼠点击涟漪（远程点击显示涟漪，省电自动关闭）</span>
         </label>
       </div>
     </div>
   );
 }
 
-interface GlobalAdvancedPollingSectionProps {
+interface RuntimeAndPathsGroupProps {
+  state: AdminState;
   isMac: boolean;
   caps: HostCapabilities;
   draft: GlobalConfigDraft;
   patchDraft: (partial: Partial<GlobalConfigDraft>) => void;
+  onSave: () => void;
 }
 
-function GlobalAdvancedPollingSection({
+function RuntimeAndPathsGroup({
+  state,
   isMac,
   caps,
   draft,
   patchDraft,
-}: GlobalAdvancedPollingSectionProps) {
+  onSave,
+}: RuntimeAndPathsGroupProps) {
+  const s = state.settings;
+  const inputDiagHint = getInputDiagHint(caps, s);
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const effectiveShotBase = draft.shotDir.trim() || s.default_screenshot_dir || '~/Pictures/idis';
   const activePollPreset = POLLING_PRESETS.find(
     (pr) =>
       String(pr.main) === draft.pollMain &&
@@ -1233,14 +1209,75 @@ function GlobalAdvancedPollingSection({
   )?.key;
 
   return (
-    <details class="adv-section" id="globalAdvSection" style={{ marginTop: '12px' }}>
-      <summary>
-        <span>进阶参数（活跃轮询策略{!isMac ? ' / FFmpeg 路径' : ''}）</span>
-        <span style={{ fontWeight: 400, fontSize: '11px' }}>
-          {formatPollPresetLabel(activePollPreset)}
-        </span>
-      </summary>
-      <div class="adv-section-body">
+    <div class="config-group" id="globalRuntimeEnvSection">
+      <div class="config-group-head">
+        <span class="config-group-title">扩展、路径与运行轮询</span>
+        <span class="badge info">{formatPollPresetLabel(activePollPreset)}</span>
+      </div>
+
+      {inputDiagHint && (
+        <div id="inputDiagHint" style={{ color: 'var(--warn)', fontSize: '12px' }}>
+          {inputDiagHint}
+        </div>
+      )}
+
+      <div class="config-item">
+        <div class="row">
+          <span style={{ fontSize: '12px', minWidth: '96px' }}>iPad 扩展屏上限：</span>
+          <input
+            id="maxExtInput"
+            type="number"
+            min={0}
+            max={32}
+            style={{ width: '74px', minWidth: '74px', padding: '4px 8px', fontSize: '12px' }}
+            value={draft.maxExt}
+            onInput={(e) => patchDraft({ maxExt: (e.currentTarget as HTMLInputElement).value })}
+            onKeyDown={(e) => { if (e.key === 'Enter') onSave(); }}
+          />
+          <span style={{ color: 'var(--muted)', fontSize: '12px' }}>0 表示不限</span>
+        </div>
+
+        <div class="row">
+          <span style={{ fontSize: '12px', minWidth: '96px' }}>截屏保存路径：</span>
+          <input
+            id="globalScreenshotDirInput"
+            type="text"
+            placeholder={s.default_screenshot_dir || '留空使用系统默认图片目录'}
+            style={{ width: '190px', minWidth: '120px', flex: 1, padding: '4px 8px', fontSize: '12px' }}
+            value={draft.shotDir}
+            onInput={(e) => patchDraft({ shotDir: (e.currentTarget as HTMLInputElement).value })}
+            onKeyDown={(e) => { if (e.key === 'Enter') onSave(); }}
+          />
+        </div>
+        <div id="globalScreenshotDirHint" class="config-hint">
+          保存示例：<code>{`${effectiveShotBase}/idis-${todayStr}`}</code>
+        </div>
+
+        {!isMac && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', marginTop: '4px' }}>
+            <div class="row">
+              <span style={{ fontSize: '12px', minWidth: '96px' }}>FFmpeg 路径：</span>
+              <input
+                id="ffmpegPathInput"
+                type="text"
+                placeholder="ffmpeg（留空自动查找）"
+                style={{ width: '190px', minWidth: '120px', flex: 1, padding: '4px 8px', fontSize: '12px' }}
+                value={draft.ffmpegPath}
+                onInput={(e) => patchDraft({ ffmpegPath: (e.currentTarget as HTMLInputElement).value })}
+                onKeyDown={(e) => { if (e.key === 'Enter') onSave(); }}
+              />
+            </div>
+            {caps.ffmpeg_resolved_path && (
+              <div class="config-hint">
+                当前解析：<code>{String(caps.ffmpeg_resolved_path)}</code>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      <div class="config-item">
+        <span class="config-sub-label">活跃轮询频率</span>
         <div class="row" style={{ gap: '8px' }}>
           <SkuChips
             id="pollingPresetChips"
@@ -1259,80 +1296,70 @@ function GlobalAdvancedPollingSection({
             }}
           />
         </div>
-        <div class="row" style={{ gap: '12px' }}>
-          <label class="row" style={{ gap: '4px', fontSize: '12px' }}>
-            <span>主循环：</span>
-            <input
-              id="pollMainLoopInput"
-              type="number"
-              min={100}
-              max={5000}
-              style={{ width: '74px', minWidth: '72px' }}
-              value={draft.pollMain}
-              onInput={(e) => patchDraft({ pollMain: (e.currentTarget as HTMLInputElement).value })}
-            />
-            <span style={{ color: 'var(--muted)' }}>ms</span>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(140px, 1fr))', gap: '6px 12px', marginTop: '2px' }}>
+          <label class="row" style={{ gap: '4px', fontSize: '12px', justifyContent: 'space-between' }}>
+            <span style={{ color: 'var(--muted)' }}>主循环</span>
+            <span class="row" style={{ gap: '4px' }}>
+              <input
+                id="pollMainLoopInput"
+                type="number"
+                min={100}
+                max={5000}
+                style={{ width: '68px', minWidth: '64px', padding: '3px 6px', fontSize: '12px' }}
+                value={draft.pollMain}
+                onInput={(e) => patchDraft({ pollMain: (e.currentTarget as HTMLInputElement).value })}
+              />
+              <span style={{ color: 'var(--muted)' }}>ms</span>
+            </span>
           </label>
-          <label class="row" style={{ gap: '4px', fontSize: '12px' }}>
-            <span>光标采样：</span>
-            <input
-              id="pollCursorInput"
-              type="number"
-              min={8}
-              max={200}
-              style={{ width: '74px', minWidth: '72px' }}
-              value={draft.pollCursor}
-              onInput={(e) => patchDraft({ pollCursor: (e.currentTarget as HTMLInputElement).value })}
-            />
-            <span style={{ color: 'var(--muted)' }}>ms</span>
+          <label class="row" style={{ gap: '4px', fontSize: '12px', justifyContent: 'space-between' }}>
+            <span style={{ color: 'var(--muted)' }}>光标采样</span>
+            <span class="row" style={{ gap: '4px' }}>
+              <input
+                id="pollCursorInput"
+                type="number"
+                min={8}
+                max={200}
+                style={{ width: '68px', minWidth: '64px', padding: '3px 6px', fontSize: '12px' }}
+                value={draft.pollCursor}
+                onInput={(e) => patchDraft({ pollCursor: (e.currentTarget as HTMLInputElement).value })}
+              />
+              <span style={{ color: 'var(--muted)' }}>ms</span>
+            </span>
           </label>
-          <label class="row" style={{ gap: '4px', fontSize: '12px' }}>
-            <span>USB 重试：</span>
-            <input
-              id="pollUsbRetryInput"
-              type="number"
-              min={250}
-              max={30000}
-              style={{ width: '74px', minWidth: '72px' }}
-              value={draft.pollUsb}
-              onInput={(e) => patchDraft({ pollUsb: (e.currentTarget as HTMLInputElement).value })}
-            />
-            <span style={{ color: 'var(--muted)' }}>ms</span>
+          <label class="row" style={{ gap: '4px', fontSize: '12px', justifyContent: 'space-between' }}>
+            <span style={{ color: 'var(--muted)' }}>USB 重试</span>
+            <span class="row" style={{ gap: '4px' }}>
+              <input
+                id="pollUsbRetryInput"
+                type="number"
+                min={250}
+                max={30000}
+                style={{ width: '68px', minWidth: '64px', padding: '3px 6px', fontSize: '12px' }}
+                value={draft.pollUsb}
+                onInput={(e) => patchDraft({ pollUsb: (e.currentTarget as HTMLInputElement).value })}
+              />
+              <span style={{ color: 'var(--muted)' }}>ms</span>
+            </span>
           </label>
-          <label class="row" style={{ gap: '4px', fontSize: '12px' }}>
-            <span>后台刷新：</span>
-            <input
-              id="pollAdminInput"
-              type="number"
-              min={500}
-              max={30000}
-              style={{ width: '74px', minWidth: '72px' }}
-              value={draft.pollAdmin}
-              onInput={(e) => patchDraft({ pollAdmin: (e.currentTarget as HTMLInputElement).value })}
-            />
-            <span style={{ color: 'var(--muted)' }}>ms</span>
+          <label class="row" style={{ gap: '4px', fontSize: '12px', justifyContent: 'space-between' }}>
+            <span style={{ color: 'var(--muted)' }}>后台刷新</span>
+            <span class="row" style={{ gap: '4px' }}>
+              <input
+                id="pollAdminInput"
+                type="number"
+                min={500}
+                max={30000}
+                style={{ width: '68px', minWidth: '64px', padding: '3px 6px', fontSize: '12px' }}
+                value={draft.pollAdmin}
+                onInput={(e) => patchDraft({ pollAdmin: (e.currentTarget as HTMLInputElement).value })}
+              />
+              <span style={{ color: 'var(--muted)' }}>ms</span>
+            </span>
           </label>
         </div>
-        {!isMac && (
-          <div class="row" style={{ gap: '8px' }}>
-            <span style={{ fontSize: '12px' }}>FFmpeg 路径：</span>
-            <input
-              id="ffmpegPathInput"
-              type="text"
-              placeholder="ffmpeg（留空自动查找）"
-              style={{ width: '220px', minWidth: '140px', flex: 1 }}
-              value={draft.ffmpegPath}
-              onInput={(e) => patchDraft({ ffmpegPath: (e.currentTarget as HTMLInputElement).value })}
-            />
-            {caps.ffmpeg_resolved_path && (
-              <span style={{ color: 'var(--muted)', fontSize: '11px' }}>
-                当前：<code>{String(caps.ffmpeg_resolved_path)}</code>
-              </span>
-            )}
-          </div>
-        )}
       </div>
-    </details>
+    </div>
   );
 }
 
@@ -1420,9 +1447,9 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
       {/* Host-Only HUD Preferences (prominently placed at top when native overlay is supported) */}
       {nativeOverlaySupported && <HostHudSection draft={draft} patchDraft={patchDraft} />}
 
-      <div class="grid">
-        {/* Column 1: Paths, limits & session */}
-        <SessionAndPathsColumn
+      {/* Scenario-grouped 2x2 configuration layout (no collapsed Advanced section) */}
+      <div class="grid global-config-grid">
+        <ConnectionSecurityGroup
           state={state}
           draft={draft}
           patchDraft={patchDraft}
@@ -1430,24 +1457,30 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
           onRefresh={onRefresh}
         />
 
-        {/* Column 2: Lock & Idle Auto-Close Policy */}
-        <LockAndIdlePolicyColumn
+        <LockAndPowerGroup
           state={state}
-          syncGen={syncGen}
           draft={draft}
           patchDraft={patchDraft}
           onSave={() => void saveAllGlobalConfig()}
+          onRefresh={onRefresh}
+        />
+
+        <RuntimeAndPathsGroup
+          state={state}
+          isMac={isMac}
+          caps={caps}
+          draft={draft}
+          patchDraft={patchDraft}
+          onSave={() => void saveAllGlobalConfig()}
+        />
+
+        <LowPowerPolicySection
+          settings={s}
+          syncGen={syncGen}
+          isMac={isMac}
           onRefresh={onRefresh}
         />
       </div>
-
-      {/* Collapsible Advanced / Expert Settings (Active Polling + FFmpeg Path) */}
-      <GlobalAdvancedPollingSection
-        isMac={isMac}
-        caps={caps}
-        draft={draft}
-        patchDraft={patchDraft}
-      />
 
       {/* Single unified Save / Discard footer for GlobalConfigCard */}
       <div class="sku-actions" style={{ marginTop: '12px' }}>

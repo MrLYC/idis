@@ -127,14 +127,15 @@ fn join_path_segments(base: &Path, segments: &[&str]) -> PathBuf {
 }
 
 fn join_path_segments_for_target(base: &Path, segments: &[&str], is_windows: bool) -> PathBuf {
-    if is_windows && !cfg!(windows) {
+    if is_windows != cfg!(windows) {
+        let sep = if is_windows { '\\' } else { '/' };
         let mut out = base
             .to_string_lossy()
             .trim_end_matches(['\\', '/'])
             .to_string();
         for seg in segments {
             if !out.is_empty() {
-                out.push('\\');
+                out.push(sep);
             }
             out.push_str(seg);
         }

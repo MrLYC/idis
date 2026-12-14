@@ -932,13 +932,25 @@ mod tests {
             let chunk = vec![0xA5u8; 32 * 1024];
             let mut total_written: usize = 0;
             let mut filled_stream = &writer_fill;
-            while total_written < 32 * 1024 * 1024 {
-                match filled_stream.write(&chunk) {
-                    Ok(0) => break,
-                    Ok(n) => total_written += n,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) => panic!("unexpected fill write error: {e}"),
+            // On macOS XNU `lo0`, loopback delivery runs asynchronously and auto-tunes SO_RCVBUF;
+            // run two fill passes separated by a short settle so both peer RCVBUF and local SNDBUF
+            // are truly saturated before probing `send_readiness()`.
+            for pass in 0..3 {
+                while total_written < 64 * 1024 * 1024 {
+                    match filled_stream.write(&chunk) {
+                        Ok(0) => break,
+                        Ok(n) => total_written += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => panic!("unexpected fill write error: {e}"),
+                    }
+                }
+                if matches!(writer.send_readiness(), SendReadiness::Congested { unsent_bytes } if unsent_bytes > 0)
+                {
+                    break;
+                }
+                if pass < 2 {
+                    thread::sleep(Duration::from_millis(15));
                 }
             }
             writer_fill.set_nonblocking(false).unwrap();

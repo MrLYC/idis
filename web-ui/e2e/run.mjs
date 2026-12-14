@@ -793,9 +793,37 @@ async function main() {
       );
       const usbBadgeText = await page.locator('#metricsUsbStatusBadge').innerText();
       assert.ok(usbBadgeText.includes('USB：在线'), `USB status badge mismatch: ${usbBadgeText}`);
-      // Wait briefly and refresh metrics to verify real-time delta FPS calculation
+      assert.ok(
+        (await page.locator('#metricsFirewallStatusBadge').innerText()).includes('防火墙：正常'),
+        'firewall badge must report 正常 when unblocked'
+      );
+      assert.ok(
+        (await page.locator('#metricsWifiStatusBadge').innerText()).includes('Wi-Fi：监听中'),
+        'Wi-Fi listener badge must reflect idis_wifi_enabled=1'
+      );
+      assert.ok(
+        (await page.locator('#metricsWebListenerBadge').innerText()).includes('网页副屏：监听中'),
+        'Web viewer listener badge must reflect idis_web_viewer_listening=1'
+      );
+      assert.equal(await page.locator('#metricsFirewallAlert').count(), 0);
+      // Inject firewall block + degraded capture via mock server and refresh metrics
+      srv.state.hostFirewallBlocked = true;
+      srv.state.captureDegraded = true;
       await page.waitForTimeout(300);
       await page.locator('#btnRefreshMetrics').click();
+      await page.waitForSelector('#metricsFirewallAlert', { timeout: 3000 });
+      assert.ok(
+        (await page.locator('#metricsFirewallStatusBadge').innerText()).includes('防火墙：已拦截'),
+        'firewall badge must escalate to 已拦截 when idis_host_firewall_blocked=1'
+      );
+      assert.ok(
+        (await page.locator('#metricsCaptureStatusBadge').innerText()).includes('降级'),
+        'capture badge must reflect idis_capture_degraded=1'
+      );
+      srv.state.hostFirewallBlocked = false;
+      srv.state.captureDegraded = false;
+      await page.locator('#btnRefreshMetrics').click();
+      await page.waitForFunction(() => !document.getElementById('metricsFirewallAlert'), undefined, { timeout: 3000 });
       await page.waitForFunction(() => {
         const el = document.getElementById('metricKpiIpadStream');
         return !!el && /\d+\.\d+\s+fps/.test(el.textContent || '');

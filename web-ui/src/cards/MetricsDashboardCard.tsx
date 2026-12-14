@@ -94,7 +94,14 @@ function fmtRssMiB(mb: number): string {
   return `${mb.toFixed(1)} MiB`;
 }
 
-function extractCoreMetrics(parsed: ParsedPrometheus, hostUptimeSecs: number) {
+function extractCoreMetrics(
+  parsed: ParsedPrometheus,
+  hostUptimeSecs: number,
+  fallbackWifiEnabled: boolean,
+  fallbackWebListening: boolean,
+) {
+  const wifiMetric = getScalar(parsed, 'idis_wifi_enabled');
+  const webMetric = getScalar(parsed, 'idis_web_viewer_listening');
   return {
     uptime: getScalar(parsed, 'idis_uptime_seconds') ?? hostUptimeSecs,
     rssBytes: getScalar(parsed, 'idis_process_resident_memory_bytes'),
@@ -108,7 +115,15 @@ function extractCoreMetrics(parsed: ParsedPrometheus, hostUptimeSecs: number) {
     hostLocked: (getScalar(parsed, 'idis_host_locked') ?? 0) >= 1,
     lowPower: (getScalar(parsed, 'idis_low_power_enabled') ?? 0) >= 1,
     captureErr: (getScalar(parsed, 'idis_capture_error_active') ?? 0) >= 1,
+    captureDegraded: (getScalar(parsed, 'idis_capture_degraded') ?? 0) >= 1,
     hasCrash: (getScalar(parsed, 'idis_has_crash_record') ?? 0) >= 1,
+    hostFirewallBlocked:
+      (getScalar(parsed, 'idis_host_firewall_blocked') ??
+        getScalar(parsed, 'idis_windows_firewall_blocked') ??
+        0) >= 1,
+    hostFirewallUnverified: (getScalar(parsed, 'idis_host_firewall_unverified') ?? 0) >= 1,
+    wifiEnabled: wifiMetric !== null ? wifiMetric >= 1 : fallbackWifiEnabled,
+    webViewerListening: webMetric !== null ? webMetric >= 1 : fallbackWebListening,
   };
 }
 
@@ -274,9 +289,15 @@ function extractFeatureMetrics(parsed: ParsedPrometheus) {
   };
 }
 
-function buildMetricsKpis(parsed: ParsedPrometheus, hostUptimeSecs: number, hostUsb: boolean | undefined) {
+function buildMetricsKpis(
+  parsed: ParsedPrometheus,
+  hostUptimeSecs: number,
+  hostUsb: boolean | undefined,
+  fallbackWifiEnabled: boolean,
+  fallbackWebListening: boolean,
+) {
   return {
-    ...extractCoreMetrics(parsed, hostUptimeSecs),
+    ...extractCoreMetrics(parsed, hostUptimeSecs, fallbackWifiEnabled, fallbackWebListening),
     ...extractStreamMetrics(parsed),
     ...extractAuthMetrics(parsed),
     ...extractFaultAndDiagMetrics(parsed),
@@ -621,29 +642,53 @@ function MetricsStatusStrip({ kpis }: { kpis: MetricsKpis }) {
     : !kpis.usbUsbmuxdUp
       ? 'usbmuxd 离线'
       : `在线 (${fmtInt(kpis.usbAttached)} 设备)`;
+  const captureBadgeCls = kpis.captureErr ? 'err' : kpis.captureDegraded ? 'warn' : 'ok';
+  const captureLabel = kpis.captureErr ? '异常' : kpis.captureDegraded ? '降级 (gdigrab)' : '正常';
+  const fwBadgeCls = kpis.hostFirewallBlocked ? 'err' : kpis.hostFirewallUnverified ? 'warn' : 'ok';
+  const fwLabel = kpis.hostFirewallBlocked
+    ? '已拦截'
+    : kpis.hostFirewallUnverified
+      ? '待确认放行'
+      : '正常';
 
   return (
-    <div class="metrics-status-strip" id="metricsStatusStrip">
-      <span class={`badge ${kpis.captureErr ? 'err' : 'ok'}`}>
-        采集：{kpis.captureErr ? '异常' : '正常'}
-      </span>
-      <span class={`badge ${kpis.hasCrash ? 'err' : 'ok'}`}>
-        崩溃记录：{kpis.hasCrash ? '存在未处理崩溃' : '无'}
-      </span>
-      <span class={`badge ${kpis.hostLocked ? 'warn' : 'info'}`}>
-        主机锁屏：{kpis.hostLocked ? '已锁屏' : '已解锁'}
-      </span>
-      <span class={`badge ${kpis.lowPower ? 'warn' : 'info'}`}>
-        省电模式：{kpis.lowPower ? '开启' : '关闭'}
-      </span>
-      <span class={`badge ${kpis.totalBlockedIps > 0 ? 'err' : kpis.totalAuthInvalid > 0 ? 'warn' : 'ok'}`}>
-        防爆破拦截：{kpis.totalBlockedIps > 0 ? `${kpis.totalBlockedIps} IP 限流中` : '正常'}
-      </span>
-      <span id="metricsUsbStatusBadge" class={`badge ${usbBadgeCls}`}>
-        USB：{usbLabel}
-      </span>
-      <span class="badge info">已运行 {fmtUptime(kpis.uptime)}</span>
-    </div>
+    <>
+      <div class="metrics-status-strip" id="metricsStatusStrip">
+        <span id="metricsCaptureStatusBadge" class={`badge ${captureBadgeCls}`}>
+          采集：{captureLabel}
+        </span>
+        <span id="metricsFirewallStatusBadge" class={`badge ${fwBadgeCls}`}>
+          防火墙：{fwLabel}
+        </span>
+        <span id="metricsWifiStatusBadge" class={`badge ${kpis.wifiEnabled ? 'ok' : ''}`}>
+          Wi-Fi：{kpis.wifiEnabled ? '监听中' : '未开启'}
+        </span>
+        <span id="metricsWebListenerBadge" class={`badge ${kpis.webViewerListening ? 'ok' : ''}`}>
+          网页副屏：{kpis.webViewerListening ? '监听中' : '未开启'}
+        </span>
+        <span class={`badge ${kpis.hasCrash ? 'err' : 'ok'}`}>
+          崩溃记录：{kpis.hasCrash ? '存在未处理崩溃' : '无'}
+        </span>
+        <span class={`badge ${kpis.hostLocked ? 'warn' : 'info'}`}>
+          主机锁屏：{kpis.hostLocked ? '已锁屏' : '已解锁'}
+        </span>
+        <span class={`badge ${kpis.lowPower ? 'warn' : 'info'}`}>
+          省电模式：{kpis.lowPower ? '开启' : '关闭'}
+        </span>
+        <span class={`badge ${kpis.totalBlockedIps > 0 ? 'err' : kpis.totalAuthInvalid > 0 ? 'warn' : 'ok'}`}>
+          防爆破拦截：{kpis.totalBlockedIps > 0 ? `${kpis.totalBlockedIps} IP 限流中` : '正常'}
+        </span>
+        <span id="metricsUsbStatusBadge" class={`badge ${usbBadgeCls}`}>
+          USB：{usbLabel}
+        </span>
+        <span class="badge info">已运行 {fmtUptime(kpis.uptime)}</span>
+      </div>
+      {kpis.hostFirewallBlocked && (
+        <div class="msg err" id="metricsFirewallAlert" style={{ marginTop: '8px' }}>
+          检测到本机防火墙拦截入站 TCP 连接，iPad Wi-Fi 与局域网网页副屏可能卡在「连接中」；请查看下方「一键诊断」获取对应平台的放行命令。
+        </div>
+      )}
+    </>
   );
 }
 
@@ -1155,8 +1200,23 @@ export function MetricsDashboardCard({ state, active }: MetricsDashboardCardProp
   const parsed = snapshot?.parsed ?? null;
 
   const kpis = useMemo(
-    () => (parsed ? buildMetricsKpis(parsed, state.host.uptime_secs, state.host.usb) : null),
-    [parsed, state.host.uptime_secs, state.host.usb],
+    () =>
+      parsed
+        ? buildMetricsKpis(
+            parsed,
+            state.host.uptime_secs,
+            state.host.usb,
+            Boolean(state.connection.wifi_enabled),
+            Boolean(state.connection.web_viewer_listening),
+          )
+        : null,
+    [
+      parsed,
+      state.host.uptime_secs,
+      state.host.usb,
+      state.connection.wifi_enabled,
+      state.connection.web_viewer_listening,
+    ],
   );
 
   const rssPoints = useMemo(

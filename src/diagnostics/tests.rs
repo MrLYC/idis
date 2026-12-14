@@ -2032,4 +2032,219 @@ fn windows_firewall_blocking_surfaces_wifi_transport_error_root_cause_and_clears
     let rep_ok = analyze_at(now, DiagnosticSymptom::Auto, &rt_allowed, &[], &[]);
     assert_eq!(rep_ok.overall_status, Severity::Ok);
     assert!(rep_ok.root_cause_ids.is_empty());
+
+    // 4) CannotConnect still surfaces Windows firewall blocking even when Wi-Fi is currently idle-closed
+    let rt_idle_closed = RuntimeDiagnosticInput {
+        version: "0.8.4".into(),
+        os: "windows".into(),
+        arch: "x86_64".into(),
+        wifi_enabled: false,
+        max_web_viewers: 0,
+        windows_firewall_status: WindowsFirewallInboundStatus::MissingAllowRule,
+        ..Default::default()
+    };
+    let rep_idle = analyze_at(
+        now,
+        DiagnosticSymptom::CannotConnect,
+        &rt_idle_closed,
+        &[],
+        &[],
+    );
+    assert_eq!(rep_idle.overall_status, Severity::Error);
+    assert!(rep_idle
+        .root_cause_ids
+        .contains(&"wifi_transport".to_string()));
+    let wifi_node = rep_idle
+        .nodes
+        .iter()
+        .find(|n| n.id == "wifi_transport")
+        .unwrap();
+    assert!(wifi_node
+        .evidence
+        .iter()
+        .any(|e| e.summary.contains("Windows 防火墙未放行")));
+    assert!(wifi_node
+        .evidence
+        .iter()
+        .any(|e| e.summary.contains("iPad Wi-Fi 无线连接当前未开启")));
+}
+
+#[test]
+fn linux_firewall_capture_env_degraded_and_config_scrub_diagnostics() {
+    use crate::platform::{LinuxCaptureEnvStatus, LinuxFirewallInboundStatus};
+
+    let now = 1_710_010_000u64;
+    let base_linux = RuntimeDiagnosticInput {
+        version: "0.8.4".into(),
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        wifi_enabled: true,
+        lan_ip_count: 1,
+        view_token_enabled: true,
+        max_web_viewers: 4,
+        viewer_listener_active: true,
+        dynamic_port_min: 54000,
+        dynamic_port_max: 55000,
+        ..Default::default()
+    };
+
+    // 1) Linux UFW confirmed blocked -> Error on wifi_transport referencing actual dynamic port range
+    let rep_ufw_err = analyze_at(
+        now,
+        DiagnosticSymptom::Auto,
+        &RuntimeDiagnosticInput {
+            linux_firewall_status: LinuxFirewallInboundStatus::UfwConfirmedBlocked,
+            ..base_linux.clone()
+        },
+        &[],
+        &[],
+    );
+    assert_eq!(rep_ufw_err.overall_status, Severity::Error);
+    assert!(rep_ufw_err
+        .root_cause_ids
+        .contains(&"wifi_transport".to_string()));
+    let ufw_node = rep_ufw_err
+        .nodes
+        .iter()
+        .find(|n| n.id == "wifi_transport")
+        .unwrap();
+    assert!(ufw_node
+        .evidence
+        .iter()
+        .any(|e| e.severity == Severity::Error
+            && e.remediation.contains("sudo ufw allow 54000:55000/tcp")));
+
+    // 2) Linux UFW unverified default-DROP: Info on auto, Warn on CannotConnect, suppressed when LAN session active
+    let rt_unverified = RuntimeDiagnosticInput {
+        linux_firewall_status: LinuxFirewallInboundStatus::UfwUnverifiedDefaultDrop,
+        ..base_linux.clone()
+    };
+    let rep_auto = analyze_at(now, DiagnosticSymptom::Auto, &rt_unverified, &[], &[]);
+    assert_eq!(rep_auto.overall_status, Severity::Info);
+    let rep_conn = analyze_at(
+        now,
+        DiagnosticSymptom::CannotConnect,
+        &rt_unverified,
+        &[],
+        &[],
+    );
+    assert_eq!(rep_conn.overall_status, Severity::Warn);
+    assert!(rep_conn
+        .root_cause_ids
+        .contains(&"wifi_transport".to_string()));
+    let rep_active = analyze_at(
+        now,
+        DiagnosticSymptom::CannotConnect,
+        &RuntimeDiagnosticInput {
+            active_web_viewers: 1,
+            ..rt_unverified
+        },
+        &[],
+        &[],
+    );
+    assert_eq!(rep_active.overall_status, Severity::Ok);
+
+    // 3) Linux firewalld active -> Warn on CannotConnect with firewall-cmd port range
+    let rep_fwd = analyze_at(
+        now,
+        DiagnosticSymptom::CannotConnect,
+        &RuntimeDiagnosticInput {
+            linux_firewall_status: LinuxFirewallInboundStatus::FirewalldActive,
+            ..base_linux.clone()
+        },
+        &[],
+        &[],
+    );
+    assert_eq!(rep_fwd.overall_status, Severity::Warn);
+    let fwd_node = rep_fwd
+        .nodes
+        .iter()
+        .find(|n| n.id == "wifi_transport")
+        .unwrap();
+    assert!(fwd_node
+        .evidence
+        .iter()
+        .any(|e| e.remediation.contains("--add-port=54000-55000/tcp")));
+
+    // 4) Linux proactive capture env (missing ffmpeg + missing DISPLAY + Wayland)
+    let rep_env = analyze_at(
+        now,
+        DiagnosticSymptom::BlackScreen,
+        &RuntimeDiagnosticInput {
+            linux_capture_env: LinuxCaptureEnvStatus {
+                checked: true,
+                ffmpeg_available: false,
+                display_missing: true,
+                is_wayland: true,
+            },
+            ..base_linux.clone()
+        },
+        &[],
+        &[],
+    );
+    assert_eq!(rep_env.overall_status, Severity::Error);
+    let cap_node = rep_env
+        .nodes
+        .iter()
+        .find(|n| n.id == "capture_ffmpeg")
+        .unwrap();
+    assert!(cap_node
+        .evidence
+        .iter()
+        .any(|e| e.severity == Severity::Error && e.summary.contains("ffmpeg")));
+    assert!(cap_node
+        .evidence
+        .iter()
+        .any(|e| e.severity == Severity::Error && e.summary.contains("DISPLAY")));
+    assert!(cap_node
+        .evidence
+        .iter()
+        .any(|e| e.severity == Severity::Warn && e.summary.contains("Wayland")));
+
+    // 5) Capture degraded (gdigrab fallback) surfaces Warn on capture_ffmpeg
+    let rep_deg = analyze_at(
+        now,
+        DiagnosticSymptom::LagStutter,
+        &RuntimeDiagnosticInput {
+            os: "windows".into(),
+            capture_degraded: true,
+            ..base_linux.clone()
+        },
+        &[],
+        &[],
+    );
+    assert_eq!(rep_deg.overall_status, Severity::Warn);
+    let deg_node = rep_deg
+        .nodes
+        .iter()
+        .find(|n| n.id == "capture_ffmpeg")
+        .unwrap();
+    assert!(deg_node
+        .evidence
+        .iter()
+        .any(|e| e.severity == Severity::Warn && e.summary.contains("gdigrab")));
+
+    // 6) config_parse_error scrubs home usernames across Unix/macOS/Windows paths
+    let rep_cfg = analyze_at(
+        now,
+        DiagnosticSymptom::Auto,
+        &RuntimeDiagnosticInput {
+            config_corrupt: true,
+            config_parse_error: Some(
+                "failed to parse /home/alice/.config/idis/config.yaml and C:\\Users\\bob\\idis.yaml"
+                    .into(),
+            ),
+            ..base_linux
+        },
+        &[],
+        &[],
+    );
+    let cfg_node = rep_cfg
+        .nodes
+        .iter()
+        .find(|n| n.id == "config_lifecycle")
+        .unwrap();
+    let cfg_detail = &cfg_node.evidence[0].detail;
+    assert!(!cfg_detail.contains("alice"), "must scrub Unix home username: {cfg_detail}");
+    assert!(!cfg_detail.contains("bob"), "must scrub Windows home username: {cfg_detail}");
 }

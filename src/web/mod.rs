@@ -1874,7 +1874,7 @@ fn run_watchdog_maintenance_tick(
     next_wait
 }
 
-fn check_idle_port_closures(st_watch: &WebState, limit: u64, next_wait: &mut Option<Duration>) {
+fn check_idle_port_closures(st_watch: &Arc<WebState>, limit: u64, next_wait: &mut Option<Duration>) {
     let limit_dur = Duration::from_secs(limit);
     if let Some(v_idle) = st_watch.viewer_idle_duration() {
         if v_idle >= limit_dur {
@@ -1884,6 +1884,7 @@ fn check_idle_port_closures(st_watch: &WebState, limit: u64, next_wait: &mut Opt
                 limit
             );
             st_watch.registry.set_max_web_viewers_runtime(0);
+            st_watch.sync_viewer_listener();
         } else {
             merge_min_wait(next_wait, limit_dur.saturating_sub(v_idle));
         }

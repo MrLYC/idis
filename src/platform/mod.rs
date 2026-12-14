@@ -749,6 +749,182 @@ pub fn evaluate_windows_firewall_rules_for_exe(
     }
 }
 
+/// Live Linux host firewall (UFW / firewalld) inbound rule assessment for `idis` dynamic TCP ports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LinuxFirewallInboundStatus {
+    /// Not on Linux, or probe unavailable.
+    #[default]
+    NotApplicable,
+    /// Firewall is inactive, default-ACCEPT, or readable UFW rules cover the configured TCP range.
+    Allowed,
+    /// UFW is enabled with default DROP/REJECT and readable `/etc/ufw/user.rules` lacks a covering rule.
+    UfwConfirmedBlocked,
+    /// UFW is enabled with default DROP/REJECT, but `/etc/ufw/user.rules` is unreadable (non-root).
+    UfwUnverifiedDefaultDrop,
+    /// `firewalld` is running and rules cannot be verified without elevated privileges.
+    FirewalldActive,
+}
+
+impl LinuxFirewallInboundStatus {
+    pub fn is_confirmed_blocking(self) -> bool {
+        matches!(self, Self::UfwConfirmedBlocked)
+    }
+
+    pub fn is_unverified_blocking(self) -> bool {
+        matches!(self, Self::UfwUnverifiedDefaultDrop | Self::FirewalldActive)
+    }
+
+    pub(crate) fn as_u8(self) -> u8 {
+        match self {
+            Self::NotApplicable => 0,
+            Self::Allowed => 1,
+            Self::UfwConfirmedBlocked => 2,
+            Self::UfwUnverifiedDefaultDrop => 3,
+            Self::FirewalldActive => 4,
+        }
+    }
+
+    pub(crate) fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Allowed,
+            2 => Self::UfwConfirmedBlocked,
+            3 => Self::UfwUnverifiedDefaultDrop,
+            4 => Self::FirewalldActive,
+            _ => Self::NotApplicable,
+        }
+    }
+}
+
+fn parse_shell_kv<'a>(content: &'a str, key: &str) -> Option<&'a str> {
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim().eq_ignore_ascii_case(key) {
+                let val = v.split('#').next().unwrap_or(v).trim();
+                return Some(val.trim_matches(|c| c == '"' || c == '\''));
+            }
+        }
+    }
+    None
+}
+
+fn parse_port_spec_covers(spec: &str, port_min: u16, port_max: u16) -> bool {
+    for part in spec.split(',') {
+        let p = part.trim();
+        if let Some((lo_s, hi_s)) = p.split_once(':') {
+            if let (Ok(lo), Ok(hi)) = (lo_s.trim().parse::<u16>(), hi_s.trim().parse::<u16>()) {
+                if lo <= port_min && hi >= port_max {
+                    return true;
+                }
+            }
+        } else if let Ok(single) = p.parse::<u16>() {
+            if single == port_min && single == port_max {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn ufw_rule_allows_tcp_range(line: &str, port_min: u16, port_max: u16) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.starts_with("-A ufw-user-input ") {
+        return false;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let has_accept = tokens
+        .windows(2)
+        .any(|w| w[0] == "-j" && w[1].eq_ignore_ascii_case("ACCEPT"));
+    if !has_accept {
+        return false;
+    }
+    let proto_is_non_tcp = tokens
+        .windows(2)
+        .any(|w| w[0] == "-p" && !w[1].eq_ignore_ascii_case("tcp") && !w[1].eq_ignore_ascii_case("all"));
+    if proto_is_non_tcp {
+        return false;
+    }
+    let mut saw_dport = false;
+    for w in tokens.windows(2) {
+        if w[0] == "--dport" || w[0] == "--dports" {
+            saw_dport = true;
+            if parse_port_spec_covers(w[1], port_min, port_max) {
+                return true;
+            }
+        }
+    }
+    // Blanket `-A ufw-user-input -j ACCEPT` (or `-p tcp -j ACCEPT`) without port restriction.
+    !saw_dport
+}
+
+/// Pure-Rust evaluator for Linux UFW / firewalld state against the configured dynamic TCP port range.
+pub fn evaluate_linux_firewall_state(
+    ufw_conf: Option<&str>,
+    default_ufw: Option<&str>,
+    ufw_user_rules: Option<&str>,
+    firewalld_running: bool,
+    port_min: u16,
+    port_max: u16,
+) -> LinuxFirewallInboundStatus {
+    let ufw_enabled = ufw_conf
+        .and_then(|c| parse_shell_kv(c, "ENABLED"))
+        .is_some_and(|v| v.eq_ignore_ascii_case("yes"));
+    if ufw_enabled {
+        let default_accept = default_ufw
+            .and_then(|c| parse_shell_kv(c, "DEFAULT_INPUT_POLICY"))
+            .is_some_and(|v| v.eq_ignore_ascii_case("ACCEPT"));
+        if default_accept {
+            return LinuxFirewallInboundStatus::Allowed;
+        }
+        if let Some(rules) = ufw_user_rules {
+            let covered = rules
+                .lines()
+                .any(|line| ufw_rule_allows_tcp_range(line, port_min, port_max));
+            return if covered {
+                LinuxFirewallInboundStatus::Allowed
+            } else {
+                LinuxFirewallInboundStatus::UfwConfirmedBlocked
+            };
+        }
+        return LinuxFirewallInboundStatus::UfwUnverifiedDefaultDrop;
+    }
+    if firewalld_running {
+        return LinuxFirewallInboundStatus::FirewalldActive;
+    }
+    LinuxFirewallInboundStatus::Allowed
+}
+
+/// Proactive Linux capture environment probe (FFmpeg binary, X11 DISPLAY, Wayland session).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LinuxCaptureEnvStatus {
+    pub checked: bool,
+    pub ffmpeg_available: bool,
+    pub display_missing: bool,
+    pub is_wayland: bool,
+}
+
+/// Pure-Rust evaluator for Linux X11/Wayland/FFmpeg capture prerequisites.
+pub fn evaluate_linux_capture_env(
+    ffmpeg_available: bool,
+    display_env: Option<&str>,
+    xdg_session_type: Option<&str>,
+    wayland_display: Option<&str>,
+) -> LinuxCaptureEnvStatus {
+    let display_missing = display_env.map(|s| s.trim().is_empty()).unwrap_or(true);
+    let is_wayland = xdg_session_type
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("wayland"))
+        || wayland_display.is_some_and(|s| !s.trim().is_empty());
+    LinuxCaptureEnvStatus {
+        checked: true,
+        ffmpeg_available,
+        display_missing,
+        is_wayland,
+    }
+}
+
 /// Runtime platform capability matrix advertised by the active [`DisplayBackend`].
 /// Eliminates scattered `#[cfg(target_os = ...)]` checks across session, main, and Web UI layers.
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -981,6 +1157,25 @@ pub trait DisplayBackend: Send + Sync {
     /// (`NotApplicable` on non-Windows platforms or when the registry probe is indeterminate).
     fn windows_firewall_inbound_status(&self) -> WindowsFirewallInboundStatus {
         WindowsFirewallInboundStatus::NotApplicable
+    }
+
+    /// Live Linux host firewall (UFW / firewalld) inbound assessment for the dynamic TCP port range.
+    fn linux_firewall_inbound_status(
+        &self,
+        _port_min: u16,
+        _port_max: u16,
+    ) -> LinuxFirewallInboundStatus {
+        LinuxFirewallInboundStatus::NotApplicable
+    }
+
+    /// Proactive Linux capture environment status (`ffmpeg`, `DISPLAY`, Wayland).
+    fn linux_capture_env_status(&self, _ffmpeg_path: &str) -> LinuxCaptureEnvStatus {
+        LinuxCaptureEnvStatus::default()
+    }
+
+    /// Whether host capture is currently running in a degraded fallback mode (e.g. Windows `gdigrab`).
+    fn is_capture_degraded(&self) -> bool {
+        false
     }
 
     fn start_capture(
@@ -1554,5 +1749,89 @@ mod tests {
             evaluate_windows_firewall_rules_for_exe(false, &stale_mise_rules, current_exe),
             WindowsFirewallInboundStatus::Allowed
         );
+    }
+
+    #[test]
+    fn linux_firewall_evaluator_handles_ufw_rules_permissions_and_firewalld() {
+        let ufw_on = Some("# comment\nENABLED=yes\nLOGLEVEL=low\n");
+        let ufw_off = Some("ENABLED=no\n");
+        let default_drop = Some("DEFAULT_INPUT_POLICY=\"DROP\"\n");
+        let default_accept = Some("DEFAULT_INPUT_POLICY=\"ACCEPT\"\n");
+
+        // UFW disabled & no firewalld -> Allowed.
+        assert_eq!(
+            evaluate_linux_firewall_state(ufw_off, default_drop, None, false, 53434, 59898),
+            LinuxFirewallInboundStatus::Allowed
+        );
+        // UFW enabled + DROP + unreadable user.rules -> UfwUnverifiedDefaultDrop.
+        assert_eq!(
+            evaluate_linux_firewall_state(ufw_on, default_drop, None, false, 53434, 59898),
+            LinuxFirewallInboundStatus::UfwUnverifiedDefaultDrop
+        );
+        assert!(LinuxFirewallInboundStatus::UfwUnverifiedDefaultDrop.is_unverified_blocking());
+        assert!(!LinuxFirewallInboundStatus::UfwUnverifiedDefaultDrop.is_confirmed_blocking());
+
+        // Readable user.rules missing port range -> UfwConfirmedBlocked.
+        let rules_missing = "-A ufw-user-input -p tcp --dport 22 -j ACCEPT\n\
+                             -A ufw-user-input -p udp --dport 53434:59898 -j ACCEPT\n\
+                             -A ufw-user-input -p tcp --dport 53434:54000 -j ACCEPT\n";
+        assert_eq!(
+            evaluate_linux_firewall_state(
+                ufw_on,
+                default_drop,
+                Some(rules_missing),
+                false,
+                53434,
+                59898
+            ),
+            LinuxFirewallInboundStatus::UfwConfirmedBlocked
+        );
+        assert!(LinuxFirewallInboundStatus::UfwConfirmedBlocked.is_confirmed_blocking());
+
+        // Readable user.rules covering the full dynamic TCP port range -> Allowed.
+        let rules_covered = "-A ufw-user-input -p tcp --dport 22 -j ACCEPT\n\
+                             -A ufw-user-input -p tcp -m multiport --dports 50000:60000 -j ACCEPT\n";
+        assert_eq!(
+            evaluate_linux_firewall_state(
+                ufw_on,
+                default_drop,
+                Some(rules_covered),
+                false,
+                53434,
+                59898
+            ),
+            LinuxFirewallInboundStatus::Allowed
+        );
+
+        // UFW enabled + default ACCEPT -> Allowed.
+        assert_eq!(
+            evaluate_linux_firewall_state(ufw_on, default_accept, None, false, 53434, 59898),
+            LinuxFirewallInboundStatus::Allowed
+        );
+
+        // UFW off + firewalld running -> FirewalldActive.
+        assert_eq!(
+            evaluate_linux_firewall_state(ufw_off, None, None, true, 53434, 59898),
+            LinuxFirewallInboundStatus::FirewalldActive
+        );
+    }
+
+    #[test]
+    fn linux_capture_env_evaluator_detects_missing_ffmpeg_display_and_wayland() {
+        let ok = evaluate_linux_capture_env(true, Some(":0"), Some("x11"), None);
+        assert!(ok.checked);
+        assert!(ok.ffmpeg_available);
+        assert!(!ok.display_missing);
+        assert!(!ok.is_wayland);
+
+        let missing = evaluate_linux_capture_env(false, Some("  "), None, None);
+        assert!(!missing.ffmpeg_available);
+        assert!(missing.display_missing);
+        assert!(!missing.is_wayland);
+
+        let wl1 = evaluate_linux_capture_env(true, Some(":0"), Some("wayland"), None);
+        assert!(wl1.is_wayland);
+        let wl2 = evaluate_linux_capture_env(true, Some(":0"), Some("x11"), Some("wayland-0"));
+        assert!(wl2.is_wayland);
     }
 }

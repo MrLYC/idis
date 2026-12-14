@@ -300,6 +300,22 @@ fn probe_capture_crash_and_config(
             },
         );
     }
+    if rt.capture_degraded && rt.last_capture_error_code.is_none() {
+        push_evidence(
+            evidence_map,
+            "capture_ffmpeg",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Warn,
+                event_id: None,
+                summary: "画面采集已降级为 GDI gdigrab（DXGI ddagrab 不可用）".into(),
+                detail: "当前主机未能启用高性能 DXGI Desktop Duplication，已自动回退到 GDI 采集，帧率或 CPU 占用可能受影响。".into(),
+                remediation: "检查显卡驱动、确认未处于无头/RDP 虚拟会话，并确认本地 FFmpeg 包含 ddagrab 滤镜。".into(),
+                source_hint: "src/platform/windows.rs".into(),
+                count: 1,
+            },
+        );
+    }
     if let Some(ref crash) = rt.last_crash {
         let target_node = classify_crash_node(crash);
         let crash_label = if crash.kind == "macos_ips" {
@@ -387,7 +403,11 @@ fn probe_capture_crash_and_config(
     }
 }
 
-fn probe_auth_and_wifi_lan(rt: &RuntimeDiagnosticInput, evidence_map: &mut EvidenceMap) {
+fn probe_auth_and_wifi_lan(
+    symptom: DiagnosticSymptom,
+    rt: &RuntimeDiagnosticInput,
+    evidence_map: &mut EvidenceMap,
+) {
     if rt.host_screen_locked {
         let (sev, summary) = if rt.host_lock_enforced {
             (Severity::Warn, "主机当前已锁屏，锁屏保护策略已生效")
@@ -425,6 +445,22 @@ fn probe_auth_and_wifi_lan(rt: &RuntimeDiagnosticInput, evidence_map: &mut Evide
             },
         );
     }
+    if !rt.wifi_enabled && !rt.low_power && symptom == DiagnosticSymptom::CannotConnect {
+        push_evidence(
+            evidence_map,
+            "wifi_transport",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Warn,
+                event_id: None,
+                summary: "iPad Wi-Fi 无线连接当前未开启（或已空闲自动关闭）".into(),
+                detail: "主机当前未监听 iPad Wi-Fi 端口，iPad 无法通过局域网搜索或连接此电脑；若开启了空闲自动关闭端口，长时间无连接会自动暂停监听。".into(),
+                remediation: "前往「实时中控 → 连接入口」重新开启无线连接；如需常开，可在「全局配置」将空闲自动关闭端口设为「永不关闭」。".into(),
+                source_hint: "src/web/mod.rs".into(),
+                count: 1,
+            },
+        );
+    }
     if rt.wifi_enabled && rt.lan_ip_count == 0 {
         push_evidence(
             evidence_map,
@@ -443,10 +479,14 @@ fn probe_auth_and_wifi_lan(rt: &RuntimeDiagnosticInput, evidence_map: &mut Evide
     }
 }
 
-fn probe_windows_firewall(rt: &RuntimeDiagnosticInput, evidence_map: &mut EvidenceMap) {
-    if !rt.windows_firewall_status.is_blocking()
-        || (!rt.wifi_enabled && rt.max_web_viewers == 0)
-    {
+fn probe_windows_firewall(
+    symptom: DiagnosticSymptom,
+    rt: &RuntimeDiagnosticInput,
+    evidence_map: &mut EvidenceMap,
+) {
+    let relevant =
+        rt.wifi_enabled || rt.max_web_viewers > 0 || symptom == DiagnosticSymptom::CannotConnect;
+    if !rt.windows_firewall_status.is_blocking() || !relevant {
         return;
     }
     let summary = match rt.windows_firewall_status {
@@ -469,6 +509,162 @@ fn probe_windows_firewall(rt: &RuntimeDiagnosticInput, evidence_map: &mut Eviden
             count: 1,
         },
     );
+}
+
+fn resolved_dynamic_port_range(rt: &RuntimeDiagnosticInput) -> (u16, u16) {
+    let min_p = if rt.dynamic_port_min > 0 {
+        rt.dynamic_port_min
+    } else {
+        crate::user_config::DEFAULT_DYNAMIC_PORT_MIN
+    };
+    let max_p = if rt.dynamic_port_max >= min_p {
+        rt.dynamic_port_max
+    } else {
+        crate::user_config::DEFAULT_DYNAMIC_PORT_MAX.max(min_p)
+    };
+    (min_p, max_p)
+}
+
+fn probe_linux_firewall(
+    symptom: DiagnosticSymptom,
+    rt: &RuntimeDiagnosticInput,
+    evidence_map: &mut EvidenceMap,
+) {
+    use crate::platform::LinuxFirewallInboundStatus as Lfw;
+    let relevant =
+        rt.wifi_enabled || rt.max_web_viewers > 0 || symptom == DiagnosticSymptom::CannotConnect;
+    if !relevant || matches!(rt.linux_firewall_status, Lfw::NotApplicable | Lfw::Allowed) {
+        return;
+    }
+    let has_lan_passthrough =
+        rt.active_ipad_sessions > rt.active_usb_sessions || rt.active_web_viewers > 0;
+    let (pmin, pmax) = resolved_dynamic_port_range(rt);
+    match rt.linux_firewall_status {
+        Lfw::UfwConfirmedBlocked => push_evidence(
+            evidence_map,
+            "wifi_transport",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Error,
+                event_id: None,
+                summary: format!(
+                    "Linux UFW 防火墙默认拦截入站且未放行随机 TCP 端口范围 {pmin}-{pmax}"
+                ),
+                detail: "mDNS（UDP 5353）可能仍可发现本机，但 iPad Wi-Fi 与网页副屏随机 TCP 端口会被 UFW 静默丢弃导致一直卡在「连接中」。".into(),
+                remediation: format!(
+                    "执行 `sudo ufw allow {pmin}:{pmax}/tcp` 放行 idis 动态端口范围（若修改了端口范围请同步放行新范围）。"
+                ),
+                source_hint: "src/platform/linux.rs".into(),
+                count: 1,
+            },
+        ),
+        Lfw::UfwUnverifiedDefaultDrop if !has_lan_passthrough => {
+            let sev = if symptom == DiagnosticSymptom::CannotConnect {
+                Severity::Warn
+            } else {
+                Severity::Info
+            };
+            push_evidence(
+                evidence_map,
+                "wifi_transport",
+                DiagnosticEvidence {
+                    kind: "live_state",
+                    severity: sev,
+                    event_id: None,
+                    summary: "检测到 Linux UFW 已启用且默认策略为 DROP（非 root 无法读取已放行规则）".into(),
+                    detail: format!(
+                        "若尚未放行动态 TCP 端口范围 {pmin}-{pmax}，iPad Wi-Fi 或局域网网页副屏会被防火墙拦截并卡在「连接中」。"
+                    ),
+                    remediation: format!(
+                        "执行 `sudo ufw status` 核对规则，若未放行请运行：`sudo ufw allow {pmin}:{pmax}/tcp`。"
+                    ),
+                    source_hint: "src/platform/linux.rs".into(),
+                    count: 1,
+                },
+            );
+        }
+        Lfw::FirewalldActive if !has_lan_passthrough => {
+            let sev = if symptom == DiagnosticSymptom::CannotConnect {
+                Severity::Warn
+            } else {
+                Severity::Info
+            };
+            push_evidence(
+                evidence_map,
+                "wifi_transport",
+                DiagnosticEvidence {
+                    kind: "live_state",
+                    severity: sev,
+                    event_id: None,
+                    summary: "检测到 Linux firewalld 正在运行（需确认已放行随机 TCP 端口范围）".into(),
+                    detail: format!(
+                        "若 firewalld 未放行 TCP 端口 {pmin}-{pmax}，iPad Wi-Fi 与局域网网页副屏可能无法建立连接。"
+                    ),
+                    remediation: format!(
+                        "执行 `sudo firewall-cmd --permanent --add-port={pmin}-{pmax}/tcp && sudo firewall-cmd --reload` 放行端口。"
+                    ),
+                    source_hint: "src/platform/linux.rs".into(),
+                    count: 1,
+                },
+            );
+        }
+        _ => {}
+    }
+}
+
+fn probe_linux_capture_env(rt: &RuntimeDiagnosticInput, evidence_map: &mut EvidenceMap) {
+    let env = rt.linux_capture_env;
+    if !env.checked {
+        return;
+    }
+    if !env.ffmpeg_available {
+        push_evidence(
+            evidence_map,
+            "capture_ffmpeg",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Error,
+                event_id: None,
+                summary: "未检测到可用的 ffmpeg 可执行文件".into(),
+                detail: "Linux 画面采集与 H.264 编码依赖 ffmpeg，当前配置路径与系统 PATH 中均未找到可执行文件。".into(),
+                remediation: "请安装 FFmpeg（如 `sudo apt install ffmpeg`）或通过 `--ffmpeg` 指定正确的可执行路径。".into(),
+                source_hint: "src/platform/linux.rs".into(),
+                count: 1,
+            },
+        );
+    }
+    if env.display_missing {
+        push_evidence(
+            evidence_map,
+            "capture_ffmpeg",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Error,
+                event_id: None,
+                summary: "未检测到 X11 DISPLAY 环境变量，Linux 画面采集无法启动".into(),
+                detail: "进程运行环境缺少 DISPLAY（常见于无桌面会话的 SSH 或未注入环境的 systemd 服务），x11grab 将无法连接 X Server。".into(),
+                remediation: "在桌面会话中启动，或为 systemd 服务配置 `DISPLAY=:0` 与对应用户的 `XAUTHORITY`。".into(),
+                source_hint: "src/platform/linux.rs".into(),
+                count: 1,
+            },
+        );
+    }
+    if env.is_wayland {
+        push_evidence(
+            evidence_map,
+            "capture_ffmpeg",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Warn,
+                event_id: None,
+                summary: "当前检测到 Wayland 桌面会话，x11grab 可能出现黑屏或无法采集".into(),
+                detail: "Linux x11grab 依赖 Xorg/X11 显示服务，在纯 Wayland 会话下可能只能采到黑屏或 XWayland 窗口。".into(),
+                remediation: "建议在系统登录界面切换至 Xorg / X11 会话以获得完整的画面采集与键鼠控制支持。".into(),
+                source_hint: "src/platform/linux.rs".into(),
+                count: 1,
+            },
+        );
+    }
 }
 
 fn usb_usbmuxd_os_hint(os: &str) -> &'static str {
@@ -922,8 +1118,10 @@ fn collect_live_runtime_probes(
     probe_permissions(symptom, rt, evidence_map);
     probe_display_and_sidecar(symptom, rt, evidence_map);
     probe_capture_crash_and_config(symptom, rt, evidence_map);
-    probe_auth_and_wifi_lan(rt, evidence_map);
-    probe_windows_firewall(rt, evidence_map);
+    probe_linux_capture_env(rt, evidence_map);
+    probe_auth_and_wifi_lan(symptom, rt, evidence_map);
+    probe_windows_firewall(symptom, rt, evidence_map);
+    probe_linux_firewall(symptom, rt, evidence_map);
     probe_usb_transport(symptom, rt, evidence_map);
     probe_web_stream(symptom, rt, evidence_map);
     probe_congestion_and_pause(symptom, rt, evidence_map);

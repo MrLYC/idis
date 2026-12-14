@@ -4,15 +4,17 @@ use crate::platform::ffmpeg_capture::{
 };
 use crate::platform::mdns::publish_mdns;
 use crate::platform::{
-    bounded_frame_channel, clamp_pixel_dimensions, latest_frame_channel, BonjourHandle,
-    CaptureHandle, CaptureParams,
-    CursorState, DisplayBackend, FrameReceiver, FrameSender, HostSystemInfo,
+    bounded_frame_channel, clamp_pixel_dimensions, evaluate_linux_capture_env,
+    evaluate_linux_firewall_state, latest_frame_channel, BonjourHandle, CaptureHandle,
+    CaptureParams, CursorState, DisplayBackend, FrameReceiver, FrameSender, HostSystemInfo,
+    LinuxCaptureEnvStatus, LinuxFirewallInboundStatus,
 };
 use crate::protocol::messages::{
     InputEvent, KEY_MOD_ALT, KEY_MOD_CTRL, KEY_MOD_META, KEY_MOD_SHIFT,
 };
 use anyhow::Result;
 use std::fs;
+use std::path::Path;
 use std::sync::Mutex;
 use tracing::info;
 use x11rb::connection::Connection;
@@ -756,6 +758,18 @@ impl DisplayBackend for LinuxBackend {
         publish_mdns(service_name, &host, telemetry_port, data_port)
     }
 
+    fn linux_firewall_inbound_status(
+        &self,
+        port_min: u16,
+        port_max: u16,
+    ) -> LinuxFirewallInboundStatus {
+        query_linux_firewall_inbound_status(port_min, port_max)
+    }
+
+    fn linux_capture_env_status(&self, ffmpeg_path: &str) -> LinuxCaptureEnvStatus {
+        query_linux_capture_env_status(ffmpeg_path)
+    }
+
     fn start_capture(
         &self,
         params: &CaptureParams,
@@ -827,4 +841,76 @@ impl DisplayBackend for LinuxBackend {
         handle.proc = Some(FfmpegProcess::spawn(&spec, tx)?);
         Ok((Box::new(handle), rx))
     }
+}
+
+fn is_executable_in_path(bin: &str) -> bool {
+    let trimmed = bin.trim();
+    let target = if trimmed.is_empty() { "ffmpeg" } else { trimmed };
+    let path = Path::new(target);
+    if target.contains('/') {
+        return path.is_file();
+    }
+    let Some(path_env) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_env).any(|dir| dir.join(target).is_file())
+}
+
+fn query_linux_firewall_inbound_status(port_min: u16, port_max: u16) -> LinuxFirewallInboundStatus {
+    type CacheSlot = Option<(std::time::Instant, u16, u16, LinuxFirewallInboundStatus)>;
+    static CACHE: std::sync::OnceLock<Mutex<CacheSlot>> = std::sync::OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = lock.lock() {
+        if let Some((ts, min_p, max_p, status)) = *g {
+            if min_p == port_min
+                && max_p == port_max
+                && ts.elapsed() < std::time::Duration::from_secs(30)
+            {
+                return status;
+            }
+        }
+    }
+    let ufw_conf = std::fs::read_to_string("/etc/ufw/ufw.conf").ok();
+    let default_ufw = std::fs::read_to_string("/etc/default/ufw").ok();
+    let ufw_rules = std::fs::read_to_string("/etc/ufw/user.rules").ok();
+    let firewalld_running = Path::new("/run/firewalld/firewalld.pid").exists()
+        || Path::new("/var/run/firewalld/firewalld.pid").exists();
+    let status = evaluate_linux_firewall_state(
+        ufw_conf.as_deref(),
+        default_ufw.as_deref(),
+        ufw_rules.as_deref(),
+        firewalld_running,
+        port_min,
+        port_max,
+    );
+    if let Ok(mut g) = lock.lock() {
+        *g = Some((std::time::Instant::now(), port_min, port_max, status));
+    }
+    status
+}
+
+fn query_linux_capture_env_status(ffmpeg_path: &str) -> LinuxCaptureEnvStatus {
+    type CacheSlot = Option<(std::time::Instant, String, LinuxCaptureEnvStatus)>;
+    static CACHE: std::sync::OnceLock<Mutex<CacheSlot>> = std::sync::OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = lock.lock() {
+        if let Some((ts, ref cached_path, status)) = *g {
+            if cached_path == ffmpeg_path && ts.elapsed() < std::time::Duration::from_secs(30) {
+                return status;
+            }
+        }
+    }
+    let display = std::env::var("DISPLAY").ok();
+    let xdg_type = std::env::var("XDG_SESSION_TYPE").ok();
+    let wl_display = std::env::var("WAYLAND_DISPLAY").ok();
+    let status = evaluate_linux_capture_env(
+        is_executable_in_path(ffmpeg_path),
+        display.as_deref(),
+        xdg_type.as_deref(),
+        wl_display.as_deref(),
+    );
+    if let Ok(mut g) = lock.lock() {
+        *g = Some((std::time::Instant::now(), ffmpeg_path.to_string(), status));
+    }
+    status
 }

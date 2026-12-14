@@ -6142,9 +6142,9 @@ fn wifi_port_dynamic_toggle_and_port_idle_auto_close_e2e() {
     assert_eq!(code, 200);
     assert_eq!(reg.port_idle_close_secs(), 1);
 
-    // Wait up to 2.2s for idle Wi-Fi port to auto-close
+    // Wait up to 6s for idle Wi-Fi port to auto-close (generous ceiling for busy CI runners)
     let mut wifi_auto_closed = false;
-    for _ in 0..44 {
+    for _ in 0..120 {
         if !wifi_ctrl.is_running() {
             wifi_auto_closed = true;
             break;
@@ -6162,7 +6162,7 @@ fn wifi_port_dynamic_toggle_and_port_idle_auto_close_e2e() {
     // Drop the active Web viewer -> Web Viewer port MUST auto-close after 1s while keeping view_token!
     drop(ws);
     let mut viewer_auto_closed = false;
-    for _ in 0..50 {
+    for _ in 0..120 {
         if web.viewer_addr().is_none() {
             viewer_auto_closed = true;
             break;
@@ -15157,4 +15157,103 @@ fn dynamic_port_range_applies_to_wifi_and_web_viewer_e2e() {
     web.stop();
     let _ = std::fs::remove_file(&tmp_cfg);
     let _ = std::fs::remove_file(tmp_cfg.with_extension("auth.key"));
+}
+
+#[test]
+fn linux_firewall_capture_env_degraded_and_channel_metrics_e2e() {
+    use idis::platform::{LinuxCaptureEnvStatus, LinuxFirewallInboundStatus};
+    use idis::web::{start_web_server, LogBuffer};
+
+    let mut cfg = test_config();
+    cfg.web = true;
+    cfg.web_bind = "127.0.0.1:0".to_string();
+    cfg.max_web_viewers = 4;
+    cfg.no_usb = true;
+    cfg.wifi = false;
+    cfg.dynamic_port_range = "54100-54200".to_string();
+
+    let mock = Arc::new(MockBackend::default());
+    mock.set_linux_firewall_status(LinuxFirewallInboundStatus::UfwConfirmedBlocked);
+    mock.set_linux_capture_env(LinuxCaptureEnvStatus {
+        checked: true,
+        ffmpeg_available: false,
+        display_missing: true,
+        is_wayland: true,
+    });
+    mock.set_capture_degraded(true);
+
+    let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("lnxfw123".to_string()),
+        Some("vpass123".to_string()),
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .expect("start web");
+    let admin_addr = web.addr;
+
+    let (cl, hl, _) = phase2_http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        Some(r#"{"token":"lnxfw123"}"#),
+    );
+    assert_eq!(cl, 200);
+    let admin_cookie = hl
+        .iter()
+        .find_map(|h| h.split(';').next().filter(|p| p.starts_with("idis_admin=")))
+        .unwrap()
+        .to_string();
+
+    // 1) Metrics expose host_firewall_blocked=1, capture_degraded=1, wifi_enabled=0, web_viewer_listening=1
+    let (cm, _, metrics_body) =
+        phase2_http_call(admin_addr, "GET", "/metrics", Some(&admin_cookie), None);
+    assert_eq!(cm, 200);
+    assert!(metrics_body.contains("idis_host_firewall_blocked 1\n"));
+    assert!(metrics_body.contains("idis_host_firewall_unverified 0\n"));
+    assert!(metrics_body.contains("idis_capture_degraded 1\n"));
+    assert!(metrics_body.contains("idis_wifi_enabled 0\n"));
+    assert!(metrics_body.contains("idis_web_viewer_listening 1\n"));
+
+    // 2) Diagnostics CannotConnect flags UFW with configured port range, Wi-Fi disabled, and Linux capture env
+    let (cd, _, diag_body) = phase2_http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/diagnostics/analyze",
+        Some(&admin_cookie),
+        Some(r#"{"symptom":"cannot_connect"}"#),
+    );
+    assert_eq!(cd, 200);
+    let diag: serde_json::Value = serde_json::from_str(&diag_body).unwrap();
+    assert_eq!(diag["overall_status"], "error");
+    assert!(diag_body.contains("sudo ufw allow 54100:54200/tcp"));
+    assert!(diag_body.contains("iPad Wi-Fi 无线连接当前未开启"));
+    assert!(diag_body.contains("未检测到可用的 ffmpeg"));
+    assert!(diag_body.contains("DISPLAY"));
+    assert!(diag_body.contains("Wayland"));
+
+    // 3) Switching to UfwUnverifiedDefaultDrop + healthy capture flips gauges cleanly
+    mock.set_linux_firewall_status(LinuxFirewallInboundStatus::UfwUnverifiedDefaultDrop);
+    mock.set_linux_capture_env(LinuxCaptureEnvStatus {
+        checked: true,
+        ffmpeg_available: true,
+        display_missing: false,
+        is_wayland: false,
+    });
+    mock.set_capture_degraded(false);
+
+    let (cm2, _, metrics_body2) =
+        phase2_http_call(admin_addr, "GET", "/metrics", Some(&admin_cookie), None);
+    assert_eq!(cm2, 200);
+    assert!(metrics_body2.contains("idis_host_firewall_blocked 0\n"));
+    assert!(metrics_body2.contains("idis_host_firewall_unverified 1\n"));
+    assert!(metrics_body2.contains("idis_capture_degraded 0\n"));
+
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
 }

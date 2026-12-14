@@ -696,8 +696,12 @@ fn select_initial_capture_source(
         return (WindowsCaptureSource::Gdigrab, preferred_idx, None);
     }
     match select_ddagrab_output_idx(ffmpeg_path, preferred_idx, expected_dims, monitor_count) {
-        Ok(idx) => (WindowsCaptureSource::Ddagrab { output_idx: idx }, idx, None),
+        Ok(idx) => {
+            crate::metrics::set_capture_degraded(false);
+            (WindowsCaptureSource::Ddagrab { output_idx: idx }, idx, None)
+        }
         Err(failure) => {
+            crate::metrics::set_capture_degraded(true);
             crate::log_events::emit(crate::log_events::LogEvent::WinDdagrabFallbackGdigrab {
                 output_idx: crate::log_events::Public(preferred_idx),
             });
@@ -1116,6 +1120,7 @@ impl WindowsCaptureInner {
                     self.ddagrab_retry_after = None;
                     self.preferred_output_idx = idx;
                     self.capture_source = WindowsCaptureSource::Ddagrab { output_idx: idx };
+                    crate::metrics::set_capture_degraded(false);
                     info!(
                         "Windows capture upgraded from GDI gdigrab back to DXGI ddagrab (output_idx={idx}, display_id={})",
                         self.os_display_id
@@ -1904,6 +1909,10 @@ impl DisplayBackend for WindowsBackend {
 
     fn windows_firewall_inbound_status(&self) -> WindowsFirewallInboundStatus {
         query_windows_firewall_inbound_status()
+    }
+
+    fn is_capture_degraded(&self) -> bool {
+        crate::metrics::is_capture_degraded()
     }
 
     fn start_capture(

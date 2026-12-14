@@ -63,18 +63,27 @@ pub(super) fn handle_admin_metrics(stream: &mut WebStream, state: &WebState) -> 
     )
     .is_some();
 
+    let win_fw_blocked = state.registry.windows_firewall_inbound_status().is_blocking();
+    let linux_fw_status = state.registry.linux_firewall_inbound_status();
+    let active_web_count = web_viewers.iter().filter(|v| !v.is_admin_pip).count();
+    let has_lan_passthrough = ipad_sessions_wifi > 0 || active_web_count > 0;
     let snap = crate::metrics::MetricsRuntimeSnapshot {
         uptime_secs: state.started_at.elapsed().as_secs(),
         usb_enabled: !state.registry.config().no_usb,
         ipad_sessions_usb,
         ipad_sessions_wifi,
-        web_viewers: web_viewers.iter().filter(|v| !v.is_admin_pip).count(),
+        web_viewers: active_web_count,
         virtual_displays: vds.iter().filter(|v| v.active).count(),
         host_locked: state.registry.is_host_screen_locked(),
         low_power: state.registry.is_low_power(),
         capture_error_active: state.registry.last_capture_error().is_some(),
+        capture_degraded: state.registry.is_capture_degraded(),
         has_crash_record,
-        windows_firewall_blocked: state.registry.windows_firewall_inbound_status().is_blocking(),
+        windows_firewall_blocked: win_fw_blocked,
+        host_firewall_blocked: win_fw_blocked || linux_fw_status.is_confirmed_blocking(),
+        host_firewall_unverified: linux_fw_status.is_unverified_blocking() && !has_lan_passthrough,
+        wifi_enabled: state.effective_wifi_addrs().is_some(),
+        web_viewer_listening: state.viewer_addr().is_some(),
         min_actual_fps,
         max_rtt_ms,
         max_in_flight,
@@ -195,6 +204,11 @@ pub(super) fn build_diagnostic_report(
         wifi_enabled,
         lan_ip_count,
         windows_firewall_status: state.registry.windows_firewall_inbound_status(),
+        linux_firewall_status: state.registry.linux_firewall_inbound_status(),
+        linux_capture_env: state.registry.linux_capture_env_status(),
+        capture_degraded: state.registry.is_capture_degraded(),
+        dynamic_port_min: state.registry.dynamic_port_range().0,
+        dynamic_port_max: state.registry.dynamic_port_range().1,
         usb_enabled,
         usb_usbmuxd_up: usb_metrics.usbmuxd_up,
         usb_usbmuxd_reconnects: usb_metrics.usbmuxd_reconnects_total,

@@ -196,6 +196,7 @@ static DIAG_TUNING_APPLIED_TOTAL: [AtomicU64; 6] = [ZERO_U64; 6];
 static DIAG_TUNING_UNDONE_TOTAL: [AtomicU64; 6] = [ZERO_U64; 6];
 
 // ==================== Lock-Free USB / usbmuxd Metrics ====================
+static CAPTURE_DEGRADED: AtomicBool = AtomicBool::new(false);
 static USB_USBMUXD_UP: AtomicBool = AtomicBool::new(false);
 static USB_ATTACHED_DEVICES: AtomicU64 = AtomicU64::new(0);
 static USB_USBMUXD_RECONNECTS_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -629,6 +630,16 @@ pub fn inc_diagnostics_tuning_action(category: &str, action: &str) {
     }
 }
 
+/// Update whether host capture is currently running in a degraded fallback mode (e.g. Windows `gdigrab`).
+pub fn set_capture_degraded(degraded: bool) {
+    CAPTURE_DEGRADED.store(degraded, Ordering::Release);
+}
+
+/// Read whether host capture is currently running in a degraded fallback mode.
+pub fn is_capture_degraded() -> bool {
+    CAPTURE_DEGRADED.load(Ordering::Acquire)
+}
+
 /// Observe a single iPad frame-to-ACK RTT sample (milliseconds).
 #[inline]
 pub fn observe_ack_rtt_ms(rtt_ms: f64) {
@@ -746,8 +757,13 @@ pub struct MetricsRuntimeSnapshot {
     pub host_locked: bool,
     pub low_power: bool,
     pub capture_error_active: bool,
+    pub capture_degraded: bool,
     pub has_crash_record: bool,
     pub windows_firewall_blocked: bool,
+    pub host_firewall_blocked: bool,
+    pub host_firewall_unverified: bool,
+    pub wifi_enabled: bool,
+    pub web_viewer_listening: bool,
     pub min_actual_fps: Option<f32>,
     pub max_rtt_ms: Option<u32>,
     pub max_in_flight: u32,
@@ -760,6 +776,71 @@ pub struct MetricsRuntimeSnapshot {
     /// Current number of peer IPs actively blocked by 429 login rate limiting, grouped by `(listen_ip, scope)`.
     pub auth_rate_limited_ips: Vec<(String, &'static str, usize)>,
     pub process: ProcessResourceSnapshot,
+}
+
+fn render_diagnostics_metrics(out: &mut String) {
+    let _ = writeln!(
+        out,
+        "# HELP idis_diagnostics_runs_total Process-lifetime self-check runs by overall status."
+    );
+    let _ = writeln!(out, "# TYPE idis_diagnostics_runs_total counter");
+    for (idx, overall) in DIAG_OVERALL_STATUSES.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "idis_diagnostics_runs_total{{overall=\"{overall}\"}} {}",
+            DIAG_RUNS_TOTAL[idx].load(Ordering::Relaxed)
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_diagnostics_root_causes_total Process-lifetime self-check root-cause hits by subsystem node."
+    );
+    let _ = writeln!(out, "# TYPE idis_diagnostics_root_causes_total counter");
+    for (idx, node) in DIAG_NODE_IDS.iter().enumerate() {
+        let count = DIAG_ROOT_CAUSES_TOTAL[idx].load(Ordering::Relaxed);
+        if !cfg!(target_os = "macos") && *node == "capture_macos" && count == 0 {
+            continue;
+        }
+        let _ = writeln!(
+            out,
+            "idis_diagnostics_root_causes_total{{node=\"{node}\"}} {count}"
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_diagnostics_tuning_recommendations_total Process-lifetime quantitative tuning recommendations by category."
+    );
+    let _ = writeln!(
+        out,
+        "# TYPE idis_diagnostics_tuning_recommendations_total counter"
+    );
+    for (idx, cat) in DIAG_TUNING_CATEGORIES.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "idis_diagnostics_tuning_recommendations_total{{category=\"{cat}\"}} {}",
+            DIAG_TUNING_TOTAL[idx].load(Ordering::Relaxed)
+        );
+    }
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_diagnostics_tuning_actions_total Process-lifetime user apply/undo actions on self-check tuning recommendations."
+    );
+    let _ = writeln!(out, "# TYPE idis_diagnostics_tuning_actions_total counter");
+    for (idx, cat) in DIAG_TUNING_CATEGORIES.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "idis_diagnostics_tuning_actions_total{{category=\"{cat}\",action=\"apply\"}} {}",
+            DIAG_TUNING_APPLIED_TOTAL[idx].load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "idis_diagnostics_tuning_actions_total{{category=\"{cat}\",action=\"undo\"}} {}",
+            DIAG_TUNING_UNDONE_TOTAL[idx].load(Ordering::Relaxed)
+        );
+    }
 }
 
 /// Render all gauges, counters, and lock-free histograms in Prometheus `0.0.4` text format.
@@ -839,6 +920,17 @@ pub fn render_prometheus(snap: &MetricsRuntimeSnapshot) -> String {
 
     let _ = writeln!(
         out,
+        "# HELP idis_capture_degraded Whether host capture is running in a degraded fallback path (e.g. Windows gdigrab instead of DXGI ddagrab)."
+    );
+    let _ = writeln!(out, "# TYPE idis_capture_degraded gauge");
+    let _ = writeln!(
+        out,
+        "idis_capture_degraded {}",
+        u8::from(snap.capture_degraded)
+    );
+
+    let _ = writeln!(
+        out,
         "# HELP idis_has_crash_record Whether an undismissed crash report is present."
     );
     let _ = writeln!(out, "# TYPE idis_has_crash_record gauge");
@@ -857,6 +949,46 @@ pub fn render_prometheus(snap: &MetricsRuntimeSnapshot) -> String {
         out,
         "idis_windows_firewall_blocked {}",
         u8::from(snap.windows_firewall_blocked)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_host_firewall_blocked Whether the host OS firewall (Windows Defender or Linux UFW) is confirmed blocking inbound idis TCP connections (1=blocked, 0=ok)."
+    );
+    let _ = writeln!(out, "# TYPE idis_host_firewall_blocked gauge");
+    let _ = writeln!(
+        out,
+        "idis_host_firewall_blocked {}",
+        u8::from(snap.host_firewall_blocked || snap.windows_firewall_blocked)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_host_firewall_unverified Whether a Linux host firewall (UFW default DROP or firewalld) is active and rules cannot be verified without root while no LAN session proves pass-through (1=warn, 0=ok)."
+    );
+    let _ = writeln!(out, "# TYPE idis_host_firewall_unverified gauge");
+    let _ = writeln!(
+        out,
+        "idis_host_firewall_unverified {}",
+        u8::from(snap.host_firewall_unverified)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_wifi_enabled Whether the iPad Wi-Fi listener is currently enabled and listening (1=on, 0=off)."
+    );
+    let _ = writeln!(out, "# TYPE idis_wifi_enabled gauge");
+    let _ = writeln!(out, "idis_wifi_enabled {}", u8::from(snap.wifi_enabled));
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_web_viewer_listening Whether the dedicated Web secondary-screen viewer TCP port is currently open (1=listening, 0=closed)."
+    );
+    let _ = writeln!(out, "# TYPE idis_web_viewer_listening gauge");
+    let _ = writeln!(
+        out,
+        "idis_web_viewer_listening {}",
+        u8::from(snap.web_viewer_listening)
     );
 
     // 3. Stream quality counters (strictly process-lifetime monotonic) & gauges
@@ -1000,65 +1132,7 @@ pub fn render_prometheus(snap: &MetricsRuntimeSnapshot) -> String {
         );
     }
 
-    let _ = writeln!(
-        out,
-        "# HELP idis_diagnostics_runs_total Process-lifetime self-check runs by overall status."
-    );
-    let _ = writeln!(out, "# TYPE idis_diagnostics_runs_total counter");
-    for (idx, overall) in DIAG_OVERALL_STATUSES.iter().enumerate() {
-        let _ = writeln!(
-            out,
-            "idis_diagnostics_runs_total{{overall=\"{overall}\"}} {}",
-            DIAG_RUNS_TOTAL[idx].load(Ordering::Relaxed)
-        );
-    }
-
-    let _ = writeln!(
-        out,
-        "# HELP idis_diagnostics_root_causes_total Process-lifetime self-check root-cause hits by subsystem node."
-    );
-    let _ = writeln!(out, "# TYPE idis_diagnostics_root_causes_total counter");
-    for (idx, node) in DIAG_NODE_IDS.iter().enumerate() {
-        let _ = writeln!(
-            out,
-            "idis_diagnostics_root_causes_total{{node=\"{node}\"}} {}",
-            DIAG_ROOT_CAUSES_TOTAL[idx].load(Ordering::Relaxed)
-        );
-    }
-
-    let _ = writeln!(
-        out,
-        "# HELP idis_diagnostics_tuning_recommendations_total Process-lifetime quantitative tuning recommendations by category."
-    );
-    let _ = writeln!(
-        out,
-        "# TYPE idis_diagnostics_tuning_recommendations_total counter"
-    );
-    for (idx, cat) in DIAG_TUNING_CATEGORIES.iter().enumerate() {
-        let _ = writeln!(
-            out,
-            "idis_diagnostics_tuning_recommendations_total{{category=\"{cat}\"}} {}",
-            DIAG_TUNING_TOTAL[idx].load(Ordering::Relaxed)
-        );
-    }
-
-    let _ = writeln!(
-        out,
-        "# HELP idis_diagnostics_tuning_actions_total Process-lifetime user apply/undo actions on self-check tuning recommendations."
-    );
-    let _ = writeln!(out, "# TYPE idis_diagnostics_tuning_actions_total counter");
-    for (idx, cat) in DIAG_TUNING_CATEGORIES.iter().enumerate() {
-        let _ = writeln!(
-            out,
-            "idis_diagnostics_tuning_actions_total{{category=\"{cat}\",action=\"apply\"}} {}",
-            DIAG_TUNING_APPLIED_TOTAL[idx].load(Ordering::Relaxed)
-        );
-        let _ = writeln!(
-            out,
-            "idis_diagnostics_tuning_actions_total{{category=\"{cat}\",action=\"undo\"}} {}",
-            DIAG_TUNING_UNDONE_TOTAL[idx].load(Ordering::Relaxed)
-        );
-    }
+    render_diagnostics_metrics(&mut out);
 
     // 4b. Authentication & brute-force defense counters / gauges (segmented by local host listen_ip; zero remote peer PII)
     let _ = writeln!(
@@ -1733,5 +1807,38 @@ mod tests {
             ..Default::default()
         });
         assert!(blocked_body.contains("idis_windows_firewall_blocked 1\n"));
+        assert!(blocked_body.contains("idis_host_firewall_blocked 1\n"));
+    }
+
+    #[test]
+    fn host_health_channel_and_capture_degraded_gauges_render_accurately() {
+        let body = render_prometheus(&MetricsRuntimeSnapshot {
+            capture_degraded: true,
+            host_firewall_blocked: false,
+            host_firewall_unverified: true,
+            wifi_enabled: true,
+            web_viewer_listening: true,
+            ..Default::default()
+        });
+        assert!(body.contains("# TYPE idis_capture_degraded gauge\n"));
+        assert!(body.contains("idis_capture_degraded 1\n"));
+        assert!(body.contains("# TYPE idis_host_firewall_blocked gauge\n"));
+        assert!(body.contains("idis_host_firewall_blocked 0\n"));
+        assert!(body.contains("# TYPE idis_host_firewall_unverified gauge\n"));
+        assert!(body.contains("idis_host_firewall_unverified 1\n"));
+        assert!(body.contains("# TYPE idis_wifi_enabled gauge\n"));
+        assert!(body.contains("idis_wifi_enabled 1\n"));
+        assert!(body.contains("# TYPE idis_web_viewer_listening gauge\n"));
+        assert!(body.contains("idis_web_viewer_listening 1\n"));
+        #[cfg(not(target_os = "macos"))]
+        {
+            let macos_idx = DIAG_NODE_IDS.iter().position(|&id| id == "capture_macos").unwrap();
+            if DIAG_ROOT_CAUSES_TOTAL[macos_idx].load(Ordering::Relaxed) == 0 {
+                assert!(
+                    !body.contains("idis_diagnostics_root_causes_total{node=\"capture_macos\"}"),
+                    "non-macOS hosts should omit zero-count capture_macos root-cause series"
+                );
+            }
+        }
     }
 }

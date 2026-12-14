@@ -2142,6 +2142,23 @@ impl SessionRegistry {
         self.backend.windows_firewall_inbound_status()
     }
 
+    /// Live Linux UFW / firewalld inbound assessment for the configured dynamic TCP port range.
+    pub fn linux_firewall_inbound_status(&self) -> crate::platform::LinuxFirewallInboundStatus {
+        let (min_p, max_p) = self.dynamic_port_range();
+        self.backend.linux_firewall_inbound_status(min_p, max_p)
+    }
+
+    /// Proactive Linux capture environment status (`ffmpeg`, `DISPLAY`, Wayland).
+    pub fn linux_capture_env_status(&self) -> crate::platform::LinuxCaptureEnvStatus {
+        self.backend
+            .linux_capture_env_status(&self.config.ffmpeg_path)
+    }
+
+    /// Whether host capture is currently running in a degraded fallback mode (e.g. Windows `gdigrab`).
+    pub fn is_capture_degraded(&self) -> bool {
+        self.backend.is_capture_degraded()
+    }
+
     /// Current monotonic Web video source epoch (bumped on every mode switch, owner failover,
     /// standalone capture start/stop, or lock pause).
     pub fn web_source_epoch(&self) -> u64 {

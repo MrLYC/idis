@@ -1,7 +1,8 @@
 use crate::platform::{
     bounded_frame_channel, latest_frame_channel, BonjourHandle, CaptureHandle, CaptureParams,
     CursorState, DisplayBackend, EncodedFrame, FrameReceiver, FrameSender, HostPowerStatus,
-    HostSystemInfo, PowerSourceKind, StandaloneVirtualDisplayHandle, WindowsFirewallInboundStatus,
+    HostSystemInfo, LinuxCaptureEnvStatus, LinuxFirewallInboundStatus, PowerSourceKind,
+    StandaloneVirtualDisplayHandle, WindowsFirewallInboundStatus,
 };
 use crate::protocol::messages::InputEvent;
 use anyhow::{anyhow, Result};
@@ -94,6 +95,9 @@ pub struct MockBackend {
     pub recorded_global_hotkeys: GlobalHotkeysLog,
     pub global_hotkey_cb: GlobalHotkeyCallbackSlot,
     pub windows_firewall_status: Arc<AtomicU8>,
+    pub linux_firewall_status: Arc<AtomicU8>,
+    pub linux_capture_env: Arc<Mutex<LinuxCaptureEnvStatus>>,
+    pub capture_degraded: Arc<AtomicBool>,
 }
 
 impl Default for MockBackend {
@@ -165,6 +169,11 @@ impl Default for MockBackend {
             windows_firewall_status: Arc::new(AtomicU8::new(
                 WindowsFirewallInboundStatus::NotApplicable.as_u8(),
             )),
+            linux_firewall_status: Arc::new(AtomicU8::new(
+                LinuxFirewallInboundStatus::NotApplicable.as_u8(),
+            )),
+            linux_capture_env: Arc::new(Mutex::new(LinuxCaptureEnvStatus::default())),
+            capture_degraded: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -241,6 +250,22 @@ impl MockBackend {
         self.windows_firewall_status
             .store(status.as_u8(), Ordering::Release);
     }
+
+    /// Set simulated Linux UFW / firewalld inbound status for deterministic self-check & metrics tests.
+    pub fn set_linux_firewall_status(&self, status: LinuxFirewallInboundStatus) {
+        self.linux_firewall_status
+            .store(status.as_u8(), Ordering::Release);
+    }
+
+    /// Set simulated Linux capture environment status (`ffmpeg`, `DISPLAY`, Wayland).
+    pub fn set_linux_capture_env(&self, status: LinuxCaptureEnvStatus) {
+        *self.linux_capture_env.lock().unwrap() = status;
+    }
+
+    /// Set simulated capture degraded fallback flag (e.g. Windows `gdigrab` fallback).
+    pub fn set_capture_degraded(&self, degraded: bool) {
+        self.capture_degraded.store(degraded, Ordering::Release);
+    }
 }
 
 struct MockBonjour;
@@ -281,6 +306,7 @@ struct MockCapture {
     recorded_sidecar_inputs: Arc<Mutex<Vec<(InputEvent, bool)>>>,
     recorded_resizes: Arc<Mutex<Vec<(u32, u32)>>>,
     recorded_reconfigures: Arc<Mutex<Vec<ReconfigureRecord>>>,
+    show_cursor: bool,
     recorded_show_cursor: Arc<Mutex<Vec<bool>>>,
     recorded_quality_updates: Arc<Mutex<Vec<(u32, u32, u32)>>>,
     recorded_pauses: Arc<Mutex<Vec<bool>>>,
@@ -324,6 +350,10 @@ impl CaptureHandle for MockCapture {
     }
 
     fn set_show_cursor(&mut self, show_cursor: bool) -> Result<()> {
+        if self.show_cursor == show_cursor {
+            return Ok(());
+        }
+        self.show_cursor = show_cursor;
         self.recorded_show_cursor.lock().unwrap().push(show_cursor);
         Ok(())
     }
@@ -769,6 +799,7 @@ impl DisplayBackend for MockBackend {
                 recorded_sidecar_inputs: self.recorded_sidecar_inputs.clone(),
                 recorded_resizes: self.recorded_resizes.clone(),
                 recorded_reconfigures: self.recorded_reconfigures.clone(),
+                show_cursor: params.show_cursor,
                 recorded_show_cursor: self.recorded_show_cursor.clone(),
                 recorded_quality_updates: self.recorded_quality_updates.clone(),
                 recorded_pauses: self.recorded_pauses.clone(),
@@ -856,5 +887,21 @@ impl DisplayBackend for MockBackend {
 
     fn windows_firewall_inbound_status(&self) -> WindowsFirewallInboundStatus {
         WindowsFirewallInboundStatus::from_u8(self.windows_firewall_status.load(Ordering::Acquire))
+    }
+
+    fn linux_firewall_inbound_status(
+        &self,
+        _port_min: u16,
+        _port_max: u16,
+    ) -> LinuxFirewallInboundStatus {
+        LinuxFirewallInboundStatus::from_u8(self.linux_firewall_status.load(Ordering::Acquire))
+    }
+
+    fn linux_capture_env_status(&self, _ffmpeg_path: &str) -> LinuxCaptureEnvStatus {
+        *self.linux_capture_env.lock().unwrap()
+    }
+
+    fn is_capture_degraded(&self) -> bool {
+        self.capture_degraded.load(Ordering::Acquire)
     }
 }

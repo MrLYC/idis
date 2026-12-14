@@ -217,11 +217,11 @@ fn build_mise_candidate_paths(candidate_homes: &[PathBuf], is_windows: bool) -> 
     out
 }
 
-fn paths_differ(a: &Path, b: Option<&Path>) -> bool {
+fn paths_differ_for_target(a: &Path, b: Option<&Path>, is_windows: bool) -> bool {
     let Some(b) = b else {
         return true;
     };
-    if cfg!(windows) {
+    if is_windows {
         let na = a
             .to_string_lossy()
             .replace('\\', "/")
@@ -238,29 +238,103 @@ fn paths_differ(a: &Path, b: Option<&Path>) -> bool {
     }
 }
 
+fn paths_differ(a: &Path, b: Option<&Path>) -> bool {
+    paths_differ_for_target(a, b, cfg!(windows))
+}
+
+fn merge_trusted_config_paths(
+    config_dir: &Path,
+    existing: Option<&str>,
+    is_windows: bool,
+) -> String {
+    let sep = if is_windows { ';' } else { ':' };
+    let config_str = config_dir.to_string_lossy().to_string();
+    let mut parts: Vec<String> = vec![config_str.clone()];
+    if let Some(prev) = existing {
+        for raw in prev.split(sep) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !parts
+                .iter()
+                .any(|p| !paths_differ_for_target(Path::new(p), Some(Path::new(trimmed)), is_windows))
+            {
+                parts.push(trimmed.to_string());
+            }
+        }
+    }
+    parts.join(&sep.to_string())
+}
+
+fn build_mise_owner_env_pairs(
+    owner_home: Option<&Path>,
+    current_home: Option<&Path>,
+    existing_trusted: Option<&str>,
+    is_windows: bool,
+) -> Vec<(&'static str, String)> {
+    let mut envs = Vec::new();
+    let owner_clean = owner_home.map(strip_windows_verbatim_prefix);
+    let current_clean = current_home.map(strip_windows_verbatim_prefix);
+    let effective_home = owner_clean.as_ref().or(current_clean.as_ref());
+
+    if let Some(owner) = owner_clean.as_ref() {
+        if paths_differ_for_target(owner, current_clean.as_deref(), is_windows) {
+            if is_windows {
+                let local_app_data = join_path_segments_for_target(owner, &["AppData", "Local"], true);
+                let roaming_app_data =
+                    join_path_segments_for_target(owner, &["AppData", "Roaming"], true);
+                let mise_data = join_path_segments_for_target(&local_app_data, &["mise"], true);
+                let mise_cache = join_path_segments_for_target(&mise_data, &["cache"], true);
+                let mise_cfg = join_path_segments_for_target(owner, &[".config", "mise"], true);
+                envs.push(("USERPROFILE", owner.to_string_lossy().into_owned()));
+                envs.push(("HOME", owner.to_string_lossy().into_owned()));
+                envs.push(("LOCALAPPDATA", local_app_data.to_string_lossy().into_owned()));
+                envs.push(("APPDATA", roaming_app_data.to_string_lossy().into_owned()));
+                envs.push(("MISE_DATA_DIR", mise_data.to_string_lossy().into_owned()));
+                envs.push(("MISE_STATE_DIR", mise_data.to_string_lossy().into_owned()));
+                envs.push(("MISE_CACHE_DIR", mise_cache.to_string_lossy().into_owned()));
+                envs.push(("MISE_CONFIG_DIR", mise_cfg.to_string_lossy().into_owned()));
+            } else {
+                let mise_data =
+                    join_path_segments_for_target(owner, &[".local", "share", "mise"], false);
+                let mise_state =
+                    join_path_segments_for_target(owner, &[".local", "state", "mise"], false);
+                let mise_cache = join_path_segments_for_target(owner, &[".cache", "mise"], false);
+                let mise_cfg = join_path_segments_for_target(owner, &[".config", "mise"], false);
+                envs.push(("HOME", owner.to_string_lossy().into_owned()));
+                envs.push(("MISE_DATA_DIR", mise_data.to_string_lossy().into_owned()));
+                envs.push(("MISE_STATE_DIR", mise_state.to_string_lossy().into_owned()));
+                envs.push(("MISE_CACHE_DIR", mise_cache.to_string_lossy().into_owned()));
+                envs.push(("MISE_CONFIG_DIR", mise_cfg.to_string_lossy().into_owned()));
+            }
+        }
+    }
+
+    // Always trust the owning user's global `~/.config/mise` directory and run non-interactively
+    // so Windows LocalSystem / Unix service upgrades never fail with:
+    // `Config files in ~/.config/mise/config.toml are not trusted`.
+    if let Some(home) = effective_home {
+        let cfg_dir = join_path_segments_for_target(home, &[".config", "mise"], is_windows);
+        let merged = merge_trusted_config_paths(&cfg_dir, existing_trusted, is_windows);
+        envs.push(("MISE_TRUSTED_CONFIG_PATHS", merged));
+    }
+    envs.push(("MISE_YES", "1".to_string()));
+    envs
+}
+
 fn apply_mise_owner_env(cmd: &mut Command, owner_home: Option<&Path>) {
-    let Some(owner_raw) = owner_home else {
-        return;
-    };
-    let owner = strip_windows_verbatim_prefix(owner_raw);
     let current_home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .map(|p| strip_windows_verbatim_prefix(&p));
-    if !paths_differ(&owner, current_home.as_deref()) {
-        return;
-    }
-    if cfg!(windows) {
-        let local_app_data = join_path_segments(&owner, &["AppData", "Local"]);
-        cmd.env("USERPROFILE", &owner)
-            .env("LOCALAPPDATA", &local_app_data)
-            .env("MISE_DATA_DIR", local_app_data.join("mise"));
-    } else {
-        cmd.env("HOME", &owner)
-            .env(
-                "MISE_DATA_DIR",
-                join_path_segments(&owner, &[".local", "share", "mise"]),
-            );
+        .map(PathBuf::from);
+    let existing_trusted = std::env::var("MISE_TRUSTED_CONFIG_PATHS").ok();
+    for (k, v) in build_mise_owner_env_pairs(
+        owner_home,
+        current_home.as_deref(),
+        existing_trusted.as_deref(),
+        cfg!(windows),
+    ) {
+        cmd.env(k, v);
     }
 }
 
@@ -2038,5 +2112,49 @@ fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *idis-windows-x
         assert!(candidates.contains(&PathBuf::from(
             r"C:\Program Files\mise\bin\mise.exe"
         )));
+    }
+
+    #[test]
+    fn build_mise_owner_env_pairs_trusts_owner_config_under_windows_localsystem_and_unix() {
+        let win_envs = build_mise_owner_env_pairs(
+            Some(Path::new(r"\\?\C:\Users\alice")),
+            Some(Path::new(r"C:\Windows\System32\config\systemprofile")),
+            Some(r"C:\Tools\mise"),
+            true,
+        );
+        let win_map: std::collections::HashMap<&str, String> = win_envs.into_iter().collect();
+        assert_eq!(win_map["USERPROFILE"], r"C:\Users\alice");
+        assert_eq!(win_map["LOCALAPPDATA"], r"C:\Users\alice\AppData\Local");
+        assert_eq!(win_map["APPDATA"], r"C:\Users\alice\AppData\Roaming");
+        assert_eq!(win_map["MISE_DATA_DIR"], r"C:\Users\alice\AppData\Local\mise");
+        assert_eq!(win_map["MISE_STATE_DIR"], r"C:\Users\alice\AppData\Local\mise");
+        assert_eq!(
+            win_map["MISE_CACHE_DIR"],
+            r"C:\Users\alice\AppData\Local\mise\cache"
+        );
+        assert_eq!(win_map["MISE_CONFIG_DIR"], r"C:\Users\alice\.config\mise");
+        assert_eq!(
+            win_map["MISE_TRUSTED_CONFIG_PATHS"],
+            r"C:\Users\alice\.config\mise;C:\Tools\mise"
+        );
+        assert_eq!(win_map["MISE_YES"], "1");
+        for val in win_map.values() {
+            assert!(!val.contains('/'), "Windows mise env must not contain '/': {val}");
+        }
+
+        // Same-user invocation still trusts global ~/.config/mise without overriding HOME/DATA_DIR.
+        let unix_same = build_mise_owner_env_pairs(
+            Some(Path::new("/home/alice")),
+            Some(Path::new("/home/alice")),
+            Some("/home/alice/.config/mise:/opt/mise"),
+            false,
+        );
+        let unix_map: std::collections::HashMap<&str, String> = unix_same.into_iter().collect();
+        assert!(!unix_map.contains_key("HOME"));
+        assert_eq!(
+            unix_map["MISE_TRUSTED_CONFIG_PATHS"],
+            "/home/alice/.config/mise:/opt/mise"
+        );
+        assert_eq!(unix_map["MISE_YES"], "1");
     }
 }

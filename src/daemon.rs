@@ -150,6 +150,44 @@ pub fn extract_web_bind(args: &[String]) -> (String, u16) {
     ("127.0.0.1".to_string(), 8787)
 }
 
+/// Return `true` only for loopback/wildcard hosts that are guaranteed bindable at boot before
+/// VPN/Tailscale/Wi-Fi interfaces come up. macOS `launchd` Socket Activation lacks `IP_FREEBIND`
+/// and permanently fails with `0x31` (`EADDRNOTAVAIL`) when binding specific non-loopback IPs.
+pub fn is_static_socket_activation_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_matches(|c| c == '[' || c == ']');
+    if trimmed.is_empty() || trimmed == "*" || trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+}
+
+/// Ensure `--idle-exit-secs 0` is present in daemon args so `KeepAlive` services never exit
+/// periodically when idle and trigger launchd/systemd restart churn.
+fn ensure_keep_alive_idle_exit_zero(args: &mut Vec<String>) {
+    let mut i = 0;
+    let mut found = false;
+    while i < args.len() {
+        if args[i] == "--idle-exit-secs" {
+            if let Some(next) = args.get_mut(i + 1) {
+                *next = "0".to_string();
+                found = true;
+                i += 2;
+                continue;
+            }
+        } else if args[i].starts_with("--idle-exit-secs=") {
+            args[i] = "--idle-exit-secs=0".to_string();
+            found = true;
+        }
+        i += 1;
+    }
+    if !found {
+        args.push("--idle-exit-secs".to_string());
+        args.push("0".to_string());
+    }
+}
+
 /// Detect whether daemon args explicitly disable idle exit (`--idle-exit-secs 0`) or enable
 /// continuous services (`--wifi` / `--tls-tailscale`) where always-on mode is preferred.
 pub fn should_use_keep_alive(explicit_keep_alive: bool, args: &[String]) -> bool {
@@ -527,6 +565,7 @@ pub fn render_linux_systemd_units_with_bind(
              ListenStream={listen}\n\
              FileDescriptorName=web\n\
              ReusePort=true\n\
+             FreeBind=true\n\
              \n\
              [Install]\n\
              WantedBy=sockets.target\n"
@@ -573,6 +612,9 @@ pub struct MigrationSummary {
     pub kept_args: Vec<String>,
     /// Set when an invalid interface name in socket activation config was repaired to its IP.
     pub socket_bind_repaired: Option<(String, String)>,
+    /// Set when a macOS launchd Socket Activation plist binding a non-loopback/VPN IP was
+    /// upgraded to `KeepAlive` to prevent post-reboot `0x31 (EADDRNOTAVAIL)` failures.
+    pub switched_to_keep_alive: Option<String>,
 }
 
 const KNOWN_DEPRECATED_VALUE_FLAGS: &[&str] = &[
@@ -743,30 +785,38 @@ where
     }
     let old_exe = old_prog[0].clone();
     let old_args = &old_prog[1..];
-    let (kept_args, removed_args) = sanitize_migrated_cli_args(old_args);
+    let (mut kept_args, removed_args) = sanitize_migrated_cli_args(old_args);
 
-    let new_exe_str = new_exe.display().to_string();
-    let mut new_prog = Vec::with_capacity(1 + kept_args.len());
-    new_prog.push(plist::Value::String(new_exe_str.clone()));
-    for a in &kept_args {
-        new_prog.push(plist::Value::String(a.clone()));
-    }
-    dict.insert("ProgramArguments".to_string(), plist::Value::Array(new_prog));
-
-    // Repair Sockets.web.SockNodeName if a previous version wrote a raw interface name (e.g. `utun4`),
-    // which launchd rejects with bind error = 3.
+    // macOS launchd lacks FreeBind: any Socket Activation plist binding a non-loopback/non-wildcard
+    // host (Tailscale/VPN IP, LAN DHCP IP, or raw interface name like `utun4`) fails permanently
+    // with `0x31` (`EADDRNOTAVAIL`) on reboot whenever the interface comes up after login.
+    // Automatically upgrade those plists to KeepAlive + `--idle-exit-secs 0` so `idis` starts cleanly
+    // and retries binding until the interface is ready.
     let mut socket_bind_repaired = None;
+    let mut switched_to_keep_alive = None;
     let default_port = extract_web_bind(&kept_args).1;
-    if let Some(web_sock) = dict
-        .get_mut("Sockets")
-        .and_then(|v| v.as_dictionary_mut())
-        .and_then(|s| s.get_mut("web"))
-        .and_then(|v| v.as_dictionary_mut())
-    {
-        if let Some(node_name) = web_sock
-            .get("SockNodeName")
-            .and_then(|v| v.as_string())
-            .map(str::to_string)
+    let existing_sock_node = dict
+        .get("Sockets")
+        .and_then(|v| v.as_dictionary())
+        .and_then(|s| s.get("web"))
+        .and_then(|v| v.as_dictionary())
+        .and_then(|w| w.get("SockNodeName"))
+        .and_then(|v| v.as_string())
+        .map(str::to_string);
+    if let Some(node_name) = existing_sock_node {
+        if !is_static_socket_activation_host(&node_name) {
+            dict.remove("Sockets");
+            dict.insert("RunAtLoad".to_string(), plist::Value::Boolean(true));
+            dict.insert("KeepAlive".to_string(), plist::Value::Boolean(true));
+            ensure_keep_alive_idle_exit_zero(&mut kept_args);
+            switched_to_keep_alive = Some(format!(
+                "SockNodeName={node_name} -> KeepAlive（避免 macOS 重启后 launchd 0x31 EADDRNOTAVAIL）"
+            ));
+        } else if let Some(web_sock) = dict
+            .get_mut("Sockets")
+            .and_then(|v| v.as_dictionary_mut())
+            .and_then(|s| s.get_mut("web"))
+            .and_then(|v| v.as_dictionary_mut())
         {
             let sock_port = web_sock
                 .get("SockServiceName")
@@ -792,6 +842,14 @@ where
             }
         }
     }
+
+    let new_exe_str = new_exe.display().to_string();
+    let mut new_prog = Vec::with_capacity(1 + kept_args.len());
+    new_prog.push(plist::Value::String(new_exe_str.clone()));
+    for a in &kept_args {
+        new_prog.push(plist::Value::String(a.clone()));
+    }
+    dict.insert("ProgramArguments".to_string(), plist::Value::Array(new_prog));
 
     // Ensure EnvironmentVariables includes TERM (prevents Tailscale.app CLIError 3 under launchd)
     // and standard PATH entries without clobbering user-defined env vars.
@@ -834,6 +892,7 @@ where
             removed_args,
             kept_args,
             socket_bind_repaired,
+            switched_to_keep_alive,
         },
     ))
 }
@@ -960,6 +1019,7 @@ where
             removed_args,
             kept_args,
             socket_bind_repaired,
+            switched_to_keep_alive: None,
         },
     ))
 }
@@ -1113,6 +1173,9 @@ fn print_migration_summary(summary: &MigrationSummary, dry_run: bool) {
     }
     if let Some((ref old_iface, ref new_ip)) = summary.socket_bind_repaired {
         println!("{prefix}已修复 Socket 监听地址: {old_iface} -> {new_ip}");
+    }
+    if let Some(ref reason) = summary.switched_to_keep_alive {
+        println!("{prefix}已切换为常驻模式: {reason}");
     }
     println!("{prefix}保留参数: {}", summary.kept_args.join(" "));
 }
@@ -1334,6 +1397,22 @@ fn linux_systemd_user_dir() -> Result<PathBuf> {
         .join("user"))
 }
 
+#[cfg(target_os = "macos")]
+fn resolve_macos_install_keep_alive(keep_alive: bool, mut args: Vec<String>) -> (bool, Vec<String>) {
+    if keep_alive {
+        return (true, args);
+    }
+    let (bind_host, _) = extract_web_bind(&args);
+    if !is_static_socket_activation_host(&bind_host) {
+        ensure_keep_alive_idle_exit_zero(&mut args);
+        println!(
+            "提示: macOS launchd 按需拉起不支持 FreeBind，绑定非回环/Tailscale 地址 ({bind_host}) 在重启后网卡未就绪时会报 0x31 (EADDRNOTAVAIL) 永久失效，已自动切换为常驻模式 (KeepAlive)"
+        );
+        return (true, args);
+    }
+    (false, args)
+}
+
 fn run_install(args: DaemonInstallArgs) -> Result<()> {
     let exe = current_exe_resolved()?;
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1350,6 +1429,8 @@ fn run_install(args: DaemonInstallArgs) -> Result<()> {
         let label = validate_label(args.label.as_deref().unwrap_or(DEFAULT_MACOS_LABEL))?;
         let plist_path = macos_plist_path(&label)?;
         let log_dir = macos_log_dir();
+        let (keep_alive, effective_args) =
+            resolve_macos_install_keep_alive(keep_alive, effective_args);
         let effective_exe = if !args.dry_run {
             match crate::macos_codesign::ensure_macos_stable_bundle_if_configured(
                 &exe,
@@ -2389,6 +2470,7 @@ fn run_migrate(args: DaemonMigrateArgs) -> Result<()> {
             removed_args,
             kept_args: kept_args.clone(),
             socket_bind_repaired: None,
+            switched_to_keep_alive: None,
         };
         print_migration_summary(&summary, args.dry_run);
         let default_cfg = crate::user_config::default_config_path().map(|p| p.display().to_string());
@@ -2824,31 +2906,42 @@ ExecStart=\"/opt/old/idis\" --web --sentry-env prod --web-bind 127.0.0.1:9000\n"
 </dict>
 </plist>"#;
 
+        // macOS launchd lacks FreeBind: migrating a plist with `SockNodeName=utun4` (or any
+        // non-loopback/Tailscale IP) must upgrade it to KeepAlive + `--idle-exit-secs 0` instead
+        // of leaving a Socket Activation binding that permanently breaks with 0x31 on reboot.
         let (xml, summary) = migrate_macos_plist_bytes_with(
             broken_plist.as_bytes(),
             Path::new("/new/path/idis"),
-            |iface| {
-                assert_eq!(iface, "utun4");
-                Ok("100.64.0.1".parse().unwrap())
-            },
+            |_| anyhow::bail!("offline interface must not block KeepAlive upgrade"),
         )
         .unwrap();
-        assert_eq!(
-            summary.socket_bind_repaired,
-            Some(("utun4".to_string(), "100.64.0.1".to_string()))
-        );
-        assert!(xml.contains("<string>100.64.0.1</string>"));
-        assert!(!xml.contains("<key>SockNodeName</key>\n\t\t\t<string>utun4</string>"));
+        assert!(summary.switched_to_keep_alive.is_some());
+        assert!(!xml.contains("<key>Sockets</key>"));
+        assert!(xml.contains("<key>KeepAlive</key>\n\t<true/>"));
+        assert!(xml.contains("<key>RunAtLoad</key>\n\t<true/>"));
+        assert!(xml.contains("<string>--idle-exit-secs</string>"));
+        assert!(xml.contains("<string>0</string>"));
         assert!(xml.contains("<string>utun4:8787</string>"));
 
-        let offline_err = migrate_macos_plist_bytes_with(
-            broken_plist.as_bytes(),
-            Path::new("/new/path/idis"),
-            |_| anyhow::bail!("down"),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(offline_err.contains("utun4"));
+        // Static Tailscale IP in macOS LaunchAgent Sockets must also migrate to KeepAlive,
+        // while loopback `127.0.0.1` Socket Activation remains intact.
+        let tailscale_ip_plist = broken_plist.replace("<string>utun4</string>", "<string>100.64.0.1</string>");
+        let (ts_xml, ts_summary) =
+            migrate_macos_plist_bytes(tailscale_ip_plist.as_bytes(), Path::new("/new/path/idis"))
+                .unwrap();
+        assert!(ts_summary.switched_to_keep_alive.is_some());
+        assert!(!ts_xml.contains("<key>Sockets</key>"));
+        assert!(ts_xml.contains("<key>KeepAlive</key>\n\t<true/>"));
+
+        let loopback_plist = broken_plist
+            .replace("<string>utun4</string>", "<string>127.0.0.1</string>")
+            .replace("<string>utun4:8787</string>", "<string>127.0.0.1:8787</string>");
+        let (lo_xml, lo_summary) =
+            migrate_macos_plist_bytes(loopback_plist.as_bytes(), Path::new("/new/path/idis"))
+                .unwrap();
+        assert!(lo_summary.switched_to_keep_alive.is_none());
+        assert!(lo_xml.contains("<key>Sockets</key>"));
+        assert!(lo_xml.contains("<string>127.0.0.1</string>"));
 
         let old_svc = "\
 [Unit]\n\
@@ -2870,7 +2963,9 @@ ExecStart=\"/opt/old/idis\" --web --web-bind tailscale0:8787\n";
             lsum.socket_bind_repaired,
             Some(("tailscale0".to_string(), "100.64.0.2".to_string()))
         );
-        assert!(sock.unwrap().contains("ListenStream=100.64.0.2:8787"));
+        let sock_str = sock.unwrap();
+        assert!(sock_str.contains("ListenStream=100.64.0.2:8787"));
+        assert!(sock_str.contains("FreeBind=true"));
     }
 
     #[test]

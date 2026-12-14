@@ -1608,21 +1608,107 @@ pub fn start_web_server_with_listener(
     )
 }
 
+fn bind_host_from_addr(bind_addr: &str) -> &str {
+    let trimmed = bind_addr.trim();
+    match trimmed.rsplit_once(':') {
+        Some((h, _)) => h.trim_matches(|c| c == '[' || c == ']'),
+        None => trimmed,
+    }
+}
+
+fn is_transient_bind_not_ready(bind_addr: &str, err: &anyhow::Error) -> bool {
+    let host = bind_host_from_addr(bind_addr);
+    if crate::daemon::is_static_socket_activation_host(host) {
+        return false;
+    }
+    if err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::AddrNotAvailable)
+    }) {
+        return true;
+    }
+    // Dynamic VPN/Tailscale interface names (e.g. `utun4:8787`, `tailscale0:8787`) may not exist
+    // yet for several seconds after OS boot/login.
+    host.parse::<std::net::IpAddr>().is_err()
+        && err
+            .chain()
+            .all(|cause| cause.downcast_ref::<std::io::Error>().is_none())
+}
+
+fn bind_web_admin_with_retry<T, F>(
+    bind_addr: &str,
+    global_stop: &AtomicBool,
+    retry_budget: Duration,
+    retry_interval: Duration,
+    mut try_bind: F,
+) -> Result<T>
+where
+    F: FnMut() -> Result<T>,
+{
+    let start = Instant::now();
+    let mut attempts = 0u32;
+    loop {
+        match try_bind() {
+            Ok(v) => {
+                if attempts > 0 {
+                    info!(
+                        "Web admin listener bound to {bind_addr} after {attempts} startup retries ({:.1}s)",
+                        start.elapsed().as_secs_f32()
+                    );
+                }
+                return Ok(v);
+            }
+            Err(err) => {
+                let elapsed = start.elapsed();
+                if !is_transient_bind_not_ready(bind_addr, &err)
+                    || elapsed >= retry_budget
+                    || global_stop.load(Ordering::SeqCst)
+                {
+                    return Err(err);
+                }
+                if attempts == 0 {
+                    warn!(
+                        "Web admin bind address {bind_addr} not ready yet ({err:#}); waiting up to {}s for VPN/network interface...",
+                        retry_budget.as_secs()
+                    );
+                }
+                attempts += 1;
+                let remaining = retry_budget.saturating_sub(elapsed);
+                let sleep_for = retry_interval.min(remaining);
+                let mut slept = Duration::ZERO;
+                while slept < sleep_for && !global_stop.load(Ordering::SeqCst) {
+                    let step = Duration::from_millis(100).min(sleep_for.saturating_sub(slept));
+                    thread::sleep(step);
+                    slept += step;
+                }
+            }
+        }
+    }
+}
+
 fn bind_web_admin_listener(
     bind_addr: &str,
     prebound_listener: Option<TcpListener>,
+    global_stop: &AtomicBool,
 ) -> Result<(TcpListener, SocketAddr)> {
     let listener = match prebound_listener {
         Some(l) => l,
-        None => {
-            let resolved_bind = crate::netinfo::resolve_bind_socket_addr(bind_addr, None)
-                .with_context(|| format!("failed to resolve Web bind address {bind_addr:?}"))?;
-            TcpListener::bind(resolved_bind).with_context(|| {
-                format!(
-                    "failed to bind Web control server on {resolved_bind} (from {bind_addr:?})"
-                )
-            })?
-        }
+        None => bind_web_admin_with_retry(
+            bind_addr,
+            global_stop,
+            Duration::from_secs(30),
+            Duration::from_secs(1),
+            || {
+                let resolved_bind = crate::netinfo::resolve_bind_socket_addr(bind_addr, None)
+                    .with_context(|| format!("failed to resolve Web bind address {bind_addr:?}"))?;
+                TcpListener::bind(resolved_bind).with_context(|| {
+                    format!(
+                        "failed to bind Web control server on {resolved_bind} (from {bind_addr:?})"
+                    )
+                })
+            },
+        )?,
     };
     #[cfg(unix)]
     listener.set_nonblocking(true)?;
@@ -1941,7 +2027,7 @@ pub fn start_web_server_with_options(
     prebound_listener: Option<TcpListener>,
     tls_runtime: Option<tls::TlsRuntime>,
 ) -> Result<WebServerHandle> {
-    let (listener, addr) = bind_web_admin_listener(bind_addr, prebound_listener)?;
+    let (listener, addr) = bind_web_admin_listener(bind_addr, prebound_listener, &global_stop)?;
     let (admin_token, admin_token_generated, view_token) =
         resolve_startup_tokens(addr, admin_token_opt, view_token_opt);
 
@@ -2262,5 +2348,72 @@ mod tests {
 
         stop.store(true, Ordering::SeqCst);
         web.stop();
+    }
+
+    #[test]
+    fn bind_web_admin_with_retry_recovers_from_boot_addr_not_available_and_fast_fails_addr_in_use() {
+        use super::bind_web_admin_with_retry;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let stop = AtomicBool::new(false);
+        let mut attempts = 0u32;
+        let ok = bind_web_admin_with_retry(
+            "100.64.0.1:8787",
+            &stop,
+            Duration::from_secs(2),
+            Duration::from_millis(10),
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(anyhow::Error::new(std::io::Error::new(
+                        std::io::ErrorKind::AddrNotAvailable,
+                        "utun4 not ready",
+                    )))
+                } else {
+                    Ok("bound")
+                }
+            },
+        )
+        .expect("transient AddrNotAvailable on VPN IP must retry and succeed");
+        assert_eq!(ok, "bound");
+        assert_eq!(attempts, 3);
+
+        // AddrInUse must fail immediately without waiting.
+        let mut in_use_attempts = 0u32;
+        let err = bind_web_admin_with_retry::<(), _>(
+            "100.64.0.1:8787",
+            &stop,
+            Duration::from_secs(2),
+            Duration::from_millis(50),
+            || {
+                in_use_attempts += 1;
+                Err(anyhow::Error::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrInUse,
+                    "port busy",
+                )))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(in_use_attempts, 1, "AddrInUse must not retry: {err:#}");
+
+        // Loopback AddrNotAvailable does not retry either; global_stop aborts immediately.
+        stop.store(true, Ordering::SeqCst);
+        let mut stopped_attempts = 0u32;
+        assert!(bind_web_admin_with_retry::<(), _>(
+            "100.64.0.1:8787",
+            &stop,
+            Duration::from_secs(2),
+            Duration::from_millis(50),
+            || {
+                stopped_attempts += 1;
+                Err(anyhow::Error::new(std::io::Error::new(
+                    std::io::ErrorKind::AddrNotAvailable,
+                    "not ready",
+                )))
+            },
+        )
+        .is_err());
+        assert_eq!(stopped_attempts, 1);
     }
 }

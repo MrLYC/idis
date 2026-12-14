@@ -156,6 +156,7 @@ interface BuiltinHotkeysSectionProps {
   draft: BuiltinHotkeysDraft;
   dirty: boolean;
   saving: boolean;
+  nativeOverlaySupported: boolean;
   recordingField: BuiltinHotkeyField | null;
   onPatch: (partial: Partial<BuiltinHotkeysDraft>) => void;
   onToggleRecord: (field: BuiltinHotkeyField) => void;
@@ -166,6 +167,7 @@ function BuiltinHotkeysSection({
   draft,
   dirty,
   saving,
+  nativeOverlaySupported,
   recordingField,
   onPatch,
   onToggleRecord,
@@ -265,54 +267,56 @@ function BuiltinHotkeysSection({
                 </div>
               </td>
             </tr>
-            <tr>
-              <td>
-                <strong>退出本机屏幕涂鸦</strong>
-              </td>
-              <td>
-                <div class="row" style={{ gap: '4px', flexWrap: 'nowrap' }}>
-                  <input
-                    id="exitAnnotationHotkeyInput"
-                    type="text"
-                    value={isRecAnnot ? '' : draft.exitAnnotation}
-                    placeholder={isRecAnnot ? '请按单键或组合键…' : '默认 esc'}
-                    readOnly={isRecAnnot}
-                    style={{
-                      width: '156px',
-                      padding: '4px 7px',
-                      fontSize: '12px',
-                      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
-                      borderColor: isRecAnnot ? 'var(--accent)' : undefined,
-                    }}
-                    onInput={(e) => onPatch({ exitAnnotation: (e.currentTarget as HTMLInputElement).value })}
-                  />
-                  <button
-                    type="button"
-                    id="btnRecordExitAnnotationHotkey"
-                    class={isRecAnnot ? 'primary' : undefined}
-                    style={{ padding: '4px 8px', fontSize: '12px', whiteSpace: 'nowrap' }}
-                    onClick={() => onToggleRecord('exitAnnotation')}
-                  >
-                    {isRecAnnot ? '取消录入' : '录制'}
-                  </button>
-                </div>
-              </td>
-              <td style={{ color: 'var(--muted)', fontSize: '12px' }}>
-                本机直画涂鸦时快速退出，支持单键（如 <code>esc</code>）或组合键（默认 <code>esc</code>）
-              </td>
-              <td style={{ textAlign: 'right' }}>
-                <div class="row-actions">
-                  <button
-                    type="button"
-                    id="btnResetExitAnnotationHotkey"
-                    style={{ padding: '3px 7px', fontSize: '12px' }}
-                    onClick={() => onPatch({ exitAnnotation: DEFAULT_EXIT_ANNOTATION_HOTKEY })}
-                  >
-                    默认
-                  </button>
-                </div>
-              </td>
-            </tr>
+            {nativeOverlaySupported && (
+              <tr>
+                <td>
+                  <strong>退出本机屏幕涂鸦</strong>
+                </td>
+                <td>
+                  <div class="row" style={{ gap: '4px', flexWrap: 'nowrap' }}>
+                    <input
+                      id="exitAnnotationHotkeyInput"
+                      type="text"
+                      value={isRecAnnot ? '' : draft.exitAnnotation}
+                      placeholder={isRecAnnot ? '请按单键或组合键…' : '默认 esc'}
+                      readOnly={isRecAnnot}
+                      style={{
+                        width: '156px',
+                        padding: '4px 7px',
+                        fontSize: '12px',
+                        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                        borderColor: isRecAnnot ? 'var(--accent)' : undefined,
+                      }}
+                      onInput={(e) => onPatch({ exitAnnotation: (e.currentTarget as HTMLInputElement).value })}
+                    />
+                    <button
+                      type="button"
+                      id="btnRecordExitAnnotationHotkey"
+                      class={isRecAnnot ? 'primary' : undefined}
+                      style={{ padding: '4px 8px', fontSize: '12px', whiteSpace: 'nowrap' }}
+                      onClick={() => onToggleRecord('exitAnnotation')}
+                    >
+                      {isRecAnnot ? '取消录入' : '录制'}
+                    </button>
+                  </div>
+                </td>
+                <td style={{ color: 'var(--muted)', fontSize: '12px' }}>
+                  本机直画涂鸦时快速退出，支持单键（如 <code>esc</code>）或组合键（默认 <code>esc</code>）
+                </td>
+                <td style={{ textAlign: 'right' }}>
+                  <div class="row-actions">
+                    <button
+                      type="button"
+                      id="btnResetExitAnnotationHotkey"
+                      style={{ padding: '3px 7px', fontSize: '12px' }}
+                      onClick={() => onPatch({ exitAnnotation: DEFAULT_EXIT_ANNOTATION_HOTKEY })}
+                    >
+                      默认
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            )}
             <tr>
               <td>
                 <strong>取消快捷键录制</strong>
@@ -655,6 +659,7 @@ export function HotkeysCard({ state, syncGen = 0, onRefresh }: HotkeysCardProps)
   const s = state.settings;
   const serverHotkeys = s.global_hotkeys || DEFAULT_HOTKEYS;
   const supported = !!(s.global_hotkeys_supported ?? state.annotations?.host_hotkeys_supported);
+  const nativeOverlaySupported = Boolean(state.annotations?.native_overlay_supported ?? (state.host.os === 'macos'));
   const lastHk = s.last_hotkey || null;
   const presets = state.presets || [];
   const firstPreset = presets[0]?.name || '日常均衡';
@@ -825,13 +830,15 @@ export function HotkeysCard({ state, syncGen = 0, onRefresh }: HotkeysCardProps)
       title={
         <>
           <span>快捷键管理</span>
-          <span class={`badge ${enabledCount > 0 ? 'ok' : 'info'}`}>
-            已启用 {enabledCount}/{draft.length}
+          {supported && (
+            <span class={`badge ${enabledCount > 0 ? 'ok' : 'info'}`}>
+              已启用 {enabledCount}/{draft.length}
+            </span>
+          )}
+          <span class={`badge ${supported ? 'ok' : 'info'}`}>
+            {supported ? '系统全局热键可用' : '仅内置交互快捷键'}
           </span>
-          <span class={`badge ${supported ? 'ok' : 'warn'}`}>
-            {supported ? '系统全局热键可用' : '当前平台仅支持页内测试'}
-          </span>
-          {(dirty || builtinDirty) && <span class="badge warn">未保存</span>}
+          {((supported && dirty) || builtinDirty) && <span class="badge warn">未保存</span>}
         </>
       }
     >
@@ -839,6 +846,7 @@ export function HotkeysCard({ state, syncGen = 0, onRefresh }: HotkeysCardProps)
         draft={builtinDraft}
         dirty={builtinDirty}
         saving={savingBuiltin}
+        nativeOverlaySupported={nativeOverlaySupported}
         recordingField={recordingBuiltinField}
         onPatch={patchBuiltinDraft}
         onToggleRecord={(field) =>
@@ -849,100 +857,108 @@ export function HotkeysCard({ state, syncGen = 0, onRefresh }: HotkeysCardProps)
         onSave={saveBuiltinHotkeys}
       />
 
-      <p style={{ color: 'var(--muted)', fontSize: '12px', marginTop: 0, marginBottom: '10px' }}>
-        统一管理电脑端全局快捷键，支持一键触发屏幕涂鸦与 iPad 边缘手势的全部动作（涂鸦控制、投屏启停、预设切换、截屏、持续截屏、锁屏、暂停网页观看、键鼠模式开关等）。快捷键须包含修饰键（如 <code>ctrl+alt+a</code>、<code>cmd+shift+s</code>），点击「录制」可直接按键盘录入。
-      </p>
-
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th style={{ width: '48px' }}>启用</th>
-              <th style={{ width: '220px' }}>快捷键组合</th>
-              <th>触发动作与参数</th>
-              <th style={{ textAlign: 'right', width: '130px' }}>操作</th>
-            </tr>
-          </thead>
-          <tbody id="hotkeysTableBody">
-            {draft.length === 0 ? (
-              <tr>
-                <td colSpan={4} style={{ color: 'var(--muted)' }}>
-                  暂未配置任何全局快捷键，点击下方「+ 新增快捷键」添加
-                </td>
-              </tr>
-            ) : (
-              draft.map((item, idx) => {
-                const isRec = recordingTarget?.kind === 'global' && recordingTarget.idx === idx;
-                return (
-                  <GlobalHotkeyRow
-                    key={item.id}
-                    item={item}
-                    idx={idx}
-                    isRec={isRec}
-                    recordCancelKey={activeRecordCancelKey}
-                    isTesting={testingId === item.id}
-                    presets={presets}
-                    firstPreset={firstPreset}
-                    onToggleRecord={() =>
-                      setRecordingTarget(isRec ? null : { kind: 'global', idx })
-                    }
-                    onUpdateRow={(patch) => updateRow(idx, patch)}
-                    onUpdateAction={(patch) => updateAction(idx, patch)}
-                    onChangeKind={(kind) =>
-                      updateRow(idx, { action: defaultActionForKind(kind, firstPreset) })
-                    }
-                    onTest={() => void testRow(item)}
-                    onRemove={() => removeRow(idx)}
-                  />
-                );
-              })
-            )}
-          </tbody>
-        </table>
-      </div>
-
-      <div class="row" style={{ justifyContent: 'space-between', marginTop: '10px', gap: '8px', flexWrap: 'wrap' }}>
-        <div class="row" style={{ gap: '8px' }}>
-          <button type="button" id="btnAddGlobalHotkey" onClick={addRow}>
-            + 新增快捷键
-          </button>
-          <button type="button" id="btnResetGlobalHotkeys" onClick={resetDefaults}>
-            恢复默认
-          </button>
+      {!supported ? (
+        <div id="globalHotkeysUnsupportedNote" style={{ color: 'var(--muted)', fontSize: '12px' }}>
+          当前系统暂不支持电脑端全局快捷键注册，上方内置交互快捷键可正常使用。
         </div>
-        <button
-          type="button"
-          id="btnSaveGlobalHotkeys"
-          class={dirty ? 'primary' : undefined}
-          disabled={saving}
-          onClick={() => void saveHotkeys()}
-        >
-          {saving ? '保存中…' : '保存快捷键'}
-        </button>
-      </div>
+      ) : (
+        <>
+          <p style={{ color: 'var(--muted)', fontSize: '12px', marginTop: 0, marginBottom: '10px' }}>
+            统一管理电脑端全局快捷键，支持一键触发屏幕涂鸦与 iPad 边缘手势的全部动作（涂鸦控制、投屏启停、预设切换、截屏、持续截屏、锁屏、暂停网页观看、键鼠模式开关等）。快捷键须包含修饰键（如 <code>ctrl+alt+a</code>、<code>cmd+shift+s</code>），点击「录制」可直接按键盘录入。
+          </p>
 
-      {lastHk && (
-        <div
-          id="lastHotkeyBanner"
-          style={{
-            marginTop: '10px',
-            padding: '6px 10px',
-            borderRadius: '8px',
-            border: '1px solid var(--border)',
-            fontSize: '12px',
-            color: 'var(--muted)',
-          }}
-        >
-          <span>最近触发：</span>
-          <code>{lastHk.keys || lastHk.id}</code>
-          <span> → </span>
-          <strong>{describeAction(lastHk.action)}</strong>
-          {lastHk.blocked_reason ? (
-            <span class="badge warn" style={{ marginLeft: '6px' }}>{lastHk.blocked_reason}</span>
-          ) : lastHk.detail ? (
-            <span class="badge ok" style={{ marginLeft: '6px' }}>{lastHk.detail}</span>
-          ) : null}
-        </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th style={{ width: '48px' }}>启用</th>
+                  <th style={{ width: '220px' }}>快捷键组合</th>
+                  <th>触发动作与参数</th>
+                  <th style={{ textAlign: 'right', width: '130px' }}>操作</th>
+                </tr>
+              </thead>
+              <tbody id="hotkeysTableBody">
+                {draft.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} style={{ color: 'var(--muted)' }}>
+                      暂未配置任何全局快捷键，点击下方「+ 新增快捷键」添加
+                    </td>
+                  </tr>
+                ) : (
+                  draft.map((item, idx) => {
+                    const isRec = recordingTarget?.kind === 'global' && recordingTarget.idx === idx;
+                    return (
+                      <GlobalHotkeyRow
+                        key={item.id}
+                        item={item}
+                        idx={idx}
+                        isRec={isRec}
+                        recordCancelKey={activeRecordCancelKey}
+                        isTesting={testingId === item.id}
+                        presets={presets}
+                        firstPreset={firstPreset}
+                        onToggleRecord={() =>
+                          setRecordingTarget(isRec ? null : { kind: 'global', idx })
+                        }
+                        onUpdateRow={(patch) => updateRow(idx, patch)}
+                        onUpdateAction={(patch) => updateAction(idx, patch)}
+                        onChangeKind={(kind) =>
+                          updateRow(idx, { action: defaultActionForKind(kind, firstPreset) })
+                        }
+                        onTest={() => void testRow(item)}
+                        onRemove={() => removeRow(idx)}
+                      />
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <div class="row" style={{ justifyContent: 'space-between', marginTop: '10px', gap: '8px', flexWrap: 'wrap' }}>
+            <div class="row" style={{ gap: '8px' }}>
+              <button type="button" id="btnAddGlobalHotkey" onClick={addRow}>
+                + 新增快捷键
+              </button>
+              <button type="button" id="btnResetGlobalHotkeys" onClick={resetDefaults}>
+                恢复默认
+              </button>
+            </div>
+            <button
+              type="button"
+              id="btnSaveGlobalHotkeys"
+              class={dirty ? 'primary' : undefined}
+              disabled={saving}
+              onClick={() => void saveHotkeys()}
+            >
+              {saving ? '保存中…' : '保存快捷键'}
+            </button>
+          </div>
+
+          {lastHk && (
+            <div
+              id="lastHotkeyBanner"
+              style={{
+                marginTop: '10px',
+                padding: '6px 10px',
+                borderRadius: '8px',
+                border: '1px solid var(--border)',
+                fontSize: '12px',
+                color: 'var(--muted)',
+              }}
+            >
+              <span>最近触发：</span>
+              <code>{lastHk.keys || lastHk.id}</code>
+              <span> → </span>
+              <strong>{describeAction(lastHk.action)}</strong>
+              {lastHk.blocked_reason ? (
+                <span class="badge warn" style={{ marginLeft: '6px' }}>{lastHk.blocked_reason}</span>
+              ) : lastHk.detail ? (
+                <span class="badge ok" style={{ marginLeft: '6px' }}>{lastHk.detail}</span>
+              ) : null}
+            </div>
+          )}
+        </>
       )}
     </CollapsibleCard>
   );

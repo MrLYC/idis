@@ -359,12 +359,13 @@ async function sendScreenToViewers(viewerIds: number[], screenId: string): Promi
 function computeVdSupportFlags(state: AdminState) {
   const supportsVd = state.host.supports_virtual_display !== false && state.host.capabilities?.virtual_display !== false;
   const lowPower = !!(state.settings.low_power && (state.settings.low_power_policy?.pause_web_sharing ?? true));
-  return { supportsVd, lowPower };
+  const nativeOverlaySupported = Boolean(state.annotations?.native_overlay_supported ?? (state.host.os === 'macos'));
+  return { supportsVd, lowPower, nativeOverlaySupported };
 }
 
 export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardProps) {
   const showToast = useToast();
-  const { supportsVd, lowPower } = computeVdSupportFlags(state);
+  const { supportsVd, lowPower, nativeOverlaySupported } = computeVdSupportFlags(state);
   const vds = state.virtual_displays || [];
   const sessions = state.sessions || [];
   const webViewers = state.web_viewers || [];
@@ -513,15 +514,17 @@ export function VirtualDisplaysCard({ state, onRefresh }: VirtualDisplaysCardPro
         </>
       }
       actions={
-        <button
-          type="button"
-          id="btnIdentifyDisplays"
-          disabled={identifying}
-          title="在所有物理屏与虚拟屏上叠加显示屏幕编号与名称（2.5 秒后自动消失）"
-          onClick={() => void identifyDisplays()}
-        >
-          {identifying ? '识别中…' : '识别屏幕'}
-        </button>
+        nativeOverlaySupported ? (
+          <button
+            type="button"
+            id="btnIdentifyDisplays"
+            disabled={identifying}
+            title="在所有物理屏与虚拟屏上叠加显示屏幕编号与名称（2.5 秒后自动消失）"
+            onClick={() => void identifyDisplays()}
+          >
+            {identifying ? '识别中…' : '识别屏幕'}
+          </button>
+        ) : undefined
       }
     >
       <div style={{ borderTop: '1px solid var(--border)', paddingTop: '10px' }}>

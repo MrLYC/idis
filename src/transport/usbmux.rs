@@ -664,9 +664,9 @@ pub fn start_usbmux_watcher(
                         && !wake_t.is_woken()
                     {
                         crate::metrics::inc_usb_usbmuxd_reconnect();
-                        let base_secs = (2u64 << fail_streak.min(3)).min(15);
+                        let base_secs = (2u64 << fail_streak.min(5)).min(60);
                         let wait_secs = if registry.is_low_power() {
-                            base_secs.clamp(15, 30)
+                            base_secs.clamp(30, 60)
                         } else {
                             base_secs
                         };

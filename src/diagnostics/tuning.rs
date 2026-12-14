@@ -596,6 +596,46 @@ fn recommend_network_congestion(
     })
 }
 
+pub(super) fn is_admin_trace_event(ev: &Value) -> bool {
+    let Some(data) = ev.get("data") else {
+        return false;
+    };
+    let detail = data.get("detail");
+    let page = data
+        .get("page")
+        .or_else(|| detail.and_then(|d| d.get("page")))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if page.eq_ignore_ascii_case("viewer") {
+        return false;
+    }
+    let src = data
+        .get("source")
+        .or_else(|| detail.and_then(|d| d.get("source")))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if src.eq_ignore_ascii_case("admin_ui") {
+        return true;
+    }
+    let summary = data
+        .get("summary")
+        .or_else(|| detail.and_then(|d| d.get("summary")))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    summary.contains("管理端")
+}
+
+pub(super) fn is_admin_client_event(cev: &ClientDiagnosticEvent) -> bool {
+    let sum_low = cev.summary.to_ascii_lowercase();
+    let det_low = cev.detail.to_ascii_lowercase();
+    cev.summary.contains("管理端")
+        || cev.detail.contains("管理端")
+        || sum_low.contains("admin_ui")
+        || det_low.contains("admin_ui")
+        || det_low.contains("source=admin")
+        || det_low.contains("role=admin")
+}
+
 fn detect_browser_decode_pressure(
     trace_events: &[Value],
     client_events: &[ClientDiagnosticEvent],
@@ -618,7 +658,7 @@ fn detect_browser_decode_pressure(
         if has_admin_ce && is_admin_mirror {
             continue;
         }
-        if matches!(name, "quota_exceeded" | "tab_crash") {
+        if name == "quota_exceeded" || (name == "tab_crash" && !is_admin_trace_event(ev)) {
             has_browser_mem_pressure = true;
         } else if name == "mse_stall" {
             recent_mse_stalls += 1;
@@ -628,7 +668,9 @@ fn detect_browser_decode_pressure(
         if cev.ts_ms > 0 && cev.ts_ms < recent_cutoff_ms {
             continue;
         }
-        if matches!(cev.kind.as_str(), "quota_exceeded" | "tab_crash") {
+        if cev.kind == "quota_exceeded"
+            || (cev.kind == "tab_crash" && !is_admin_client_event(cev))
+        {
             has_browser_mem_pressure = true;
         } else if cev.kind == "mse_stall" {
             recent_mse_stalls += 1;
@@ -1001,6 +1043,21 @@ pub(super) fn classify_browser_fault(kind: &str) -> (Severity, &'static str, &'s
             "src/web/viewer.html",
         ),
     }
+}
+
+pub(super) fn classify_browser_fault_for_role(
+    kind: &str,
+    is_admin: bool,
+) -> (Severity, &'static str, &'static str, &'static str) {
+    if is_admin && kind == "tab_crash" {
+        return (
+            Severity::Warn,
+            "管理端标签页曾异常退出或重载",
+            "刷新页面即可恢复；如频繁出现，建议适当增大仪表盘刷新周期或关闭多余后台标签页。",
+            "web-ui/src/utils/clientDiagnostics.ts",
+        );
+    }
+    classify_browser_fault(kind)
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -558,6 +558,7 @@ function PowerPolicySection({ settings, powerStatus, onRefresh }: PowerPolicySec
   };
 
   const badge = powerStatus ? getPowerSourceBadgeInfo(powerStatus) : null;
+  const isAcOnlyDesktop = powerStatus?.supported === true && powerStatus?.has_battery === false;
   const subOptionOpacity = powerPolicy.enabled ? 1 : 0.65;
 
   return (
@@ -573,86 +574,94 @@ function PowerPolicySection({ settings, powerStatus, onRefresh }: PowerPolicySec
           </span>
         )}
       </div>
-      <div class="row" style={{ gap: '12px', flexWrap: 'wrap' }}>
-        <label class="row" style={{ gap: '5px', fontSize: '12px', cursor: 'pointer' }}>
-          <input
-            id="powerPolicyEnabledChk"
-            type="checkbox"
-            disabled={powerBusy}
-            checked={powerPolicy.enabled}
-            onChange={(e) => {
-              const checked = (e.currentTarget as HTMLInputElement).checked;
-              const autoBoth =
-                checked &&
-                !powerPolicy.toggle_ipad_wifi &&
-                !powerPolicy.toggle_web_sharing &&
-                !powerPolicy.auto_low_power;
-              void savePowerPolicy(
-                {
-                  enabled: checked,
-                  toggle_ipad_wifi: autoBoth ? true : powerPolicy.toggle_ipad_wifi,
-                  toggle_web_sharing: autoBoth ? true : powerPolicy.toggle_web_sharing,
-                  auto_low_power: !!powerPolicy.auto_low_power,
-                },
-                checked ? '已开启电源状态联动' : '已关闭电源状态联动',
-              );
-            }}
-          />
-          <strong>开启电源联动</strong>
-        </label>
-        <label class="row" style={{ gap: '5px', fontSize: '12px', cursor: 'pointer', opacity: subOptionOpacity }}>
-          <input
-            id="powerPolicyIpadChk"
-            type="checkbox"
-            disabled={powerBusy}
-            checked={powerPolicy.toggle_ipad_wifi}
-            onChange={(e) => {
-              const checked = (e.currentTarget as HTMLInputElement).checked;
-              void savePowerPolicy(
-                { ...powerPolicy, toggle_ipad_wifi: checked },
-                checked ? '已开启 iPad Wi-Fi 端口电源联动' : '已取消 iPad Wi-Fi 端口电源联动',
-              );
-            }}
-          />
-          <span>iPad Wi-Fi 端口</span>
-        </label>
-        <label class="row" style={{ gap: '5px', fontSize: '12px', cursor: 'pointer', opacity: subOptionOpacity }}>
-          <input
-            id="powerPolicyWebChk"
-            type="checkbox"
-            disabled={powerBusy}
-            checked={powerPolicy.toggle_web_sharing}
-            onChange={(e) => {
-              const checked = (e.currentTarget as HTMLInputElement).checked;
-              void savePowerPolicy(
-                { ...powerPolicy, toggle_web_sharing: checked },
-                checked ? '已开启网页分享端口电源联动' : '已取消网页分享端口电源联动',
-              );
-            }}
-          />
-          <span>网页分享端口</span>
-        </label>
-        <label class="row" style={{ gap: '5px', fontSize: '12px', cursor: 'pointer', opacity: subOptionOpacity }}>
-          <input
-            id="powerPolicyLowPowerChk"
-            type="checkbox"
-            disabled={powerBusy}
-            checked={!!powerPolicy.auto_low_power}
-            onChange={(e) => {
-              const checked = (e.currentTarget as HTMLInputElement).checked;
-              void savePowerPolicy(
-                { ...powerPolicy, auto_low_power: checked },
-                checked ? '已开启拔电自动进入省电模式' : '已取消拔电自动省电联动',
-              );
-            }}
-          />
-          <span>自动省电模式</span>
-        </label>
-      </div>
-      <div style={{ color: 'var(--muted)', fontSize: '11px', marginTop: '4px' }}>
-        拔掉电源时自动关闭勾选的端口或进入省电模式，插电充电时自动恢复；仅在电源切换瞬间触发，不干扰平时手动开关。
-        {powerStatus?.last_action ? ` 最近联动：${powerStatus.last_action}。` : ''}
-      </div>
+      {isAcOnlyDesktop ? (
+        <div id="powerPolicyNoBatteryHint" style={{ color: 'var(--muted)', fontSize: '11px', marginTop: '2px' }}>
+          当前主机为交流供电台式机（无电池），无需配置拔电/充电自动切换策略
+        </div>
+      ) : (
+        <>
+          <div class="row" style={{ gap: '12px', flexWrap: 'wrap' }}>
+            <label class="row" style={{ gap: '5px', fontSize: '12px', cursor: 'pointer' }}>
+              <input
+                id="powerPolicyEnabledChk"
+                type="checkbox"
+                disabled={powerBusy}
+                checked={powerPolicy.enabled}
+                onChange={(e) => {
+                  const checked = (e.currentTarget as HTMLInputElement).checked;
+                  const autoBoth =
+                    checked &&
+                    !powerPolicy.toggle_ipad_wifi &&
+                    !powerPolicy.toggle_web_sharing &&
+                    !powerPolicy.auto_low_power;
+                  void savePowerPolicy(
+                    {
+                      enabled: checked,
+                      toggle_ipad_wifi: autoBoth ? true : powerPolicy.toggle_ipad_wifi,
+                      toggle_web_sharing: autoBoth ? true : powerPolicy.toggle_web_sharing,
+                      auto_low_power: !!powerPolicy.auto_low_power,
+                    },
+                    checked ? '已开启电源状态联动' : '已关闭电源状态联动',
+                  );
+                }}
+              />
+              <strong>开启电源联动</strong>
+            </label>
+            <label class="row" style={{ gap: '5px', fontSize: '12px', cursor: 'pointer', opacity: subOptionOpacity }}>
+              <input
+                id="powerPolicyIpadChk"
+                type="checkbox"
+                disabled={powerBusy}
+                checked={powerPolicy.toggle_ipad_wifi}
+                onChange={(e) => {
+                  const checked = (e.currentTarget as HTMLInputElement).checked;
+                  void savePowerPolicy(
+                    { ...powerPolicy, toggle_ipad_wifi: checked },
+                    checked ? '已开启 iPad Wi-Fi 端口电源联动' : '已取消 iPad Wi-Fi 端口电源联动',
+                  );
+                }}
+              />
+              <span>iPad Wi-Fi 端口</span>
+            </label>
+            <label class="row" style={{ gap: '5px', fontSize: '12px', cursor: 'pointer', opacity: subOptionOpacity }}>
+              <input
+                id="powerPolicyWebChk"
+                type="checkbox"
+                disabled={powerBusy}
+                checked={powerPolicy.toggle_web_sharing}
+                onChange={(e) => {
+                  const checked = (e.currentTarget as HTMLInputElement).checked;
+                  void savePowerPolicy(
+                    { ...powerPolicy, toggle_web_sharing: checked },
+                    checked ? '已开启网页分享端口电源联动' : '已取消网页分享端口电源联动',
+                  );
+                }}
+              />
+              <span>网页分享端口</span>
+            </label>
+            <label class="row" style={{ gap: '5px', fontSize: '12px', cursor: 'pointer', opacity: subOptionOpacity }}>
+              <input
+                id="powerPolicyLowPowerChk"
+                type="checkbox"
+                disabled={powerBusy}
+                checked={!!powerPolicy.auto_low_power}
+                onChange={(e) => {
+                  const checked = (e.currentTarget as HTMLInputElement).checked;
+                  void savePowerPolicy(
+                    { ...powerPolicy, auto_low_power: checked },
+                    checked ? '已开启拔电自动进入省电模式' : '已取消拔电自动省电联动',
+                  );
+                }}
+              />
+              <span>自动省电模式</span>
+            </label>
+          </div>
+          <div style={{ color: 'var(--muted)', fontSize: '11px', marginTop: '4px' }}>
+            拔掉电源时自动关闭勾选的端口或进入省电模式，插电充电时自动恢复；仅在电源切换瞬间触发，不干扰平时手动开关。
+            {powerStatus?.last_action ? ` 最近联动：${powerStatus.last_action}。` : ''}
+          </div>
+        </>
+      )}
     </div>
   );
 }
@@ -660,10 +669,11 @@ function PowerPolicySection({ settings, powerStatus, onRefresh }: PowerPolicySec
 interface LowPowerPolicyTogglesProps {
   lpDraft: LowPowerDraft;
   lpBusy: boolean;
+  isMac: boolean;
   patchLpDraft: (partial: Partial<LowPowerDraft>) => void;
 }
 
-function LowPowerPolicyToggles({ lpDraft, lpBusy, patchLpDraft }: LowPowerPolicyTogglesProps) {
+function LowPowerPolicyToggles({ lpDraft, lpBusy, isMac, patchLpDraft }: LowPowerPolicyTogglesProps) {
   return (
     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '6px 12px', marginBottom: '8px' }}>
       <label class="row" style={{ gap: '5px', fontSize: '12px', cursor: 'pointer' }}>
@@ -716,16 +726,18 @@ function LowPowerPolicyToggles({ lpDraft, lpBusy, patchLpDraft }: LowPowerPolicy
         />
         <span>允许主机自动息屏（释放防息屏锁）</span>
       </label>
-      <label class="row" style={{ gap: '5px', fontSize: '12px', cursor: 'pointer' }}>
-        <input
-          id="lpHwEffChk"
-          type="checkbox"
-          disabled={lpBusy}
-          checked={lpDraft.hardwarePowerEfficiency}
-          onChange={(e) => patchLpDraft({ hardwarePowerEfficiency: (e.currentTarget as HTMLInputElement).checked })}
-        />
-        <span>硬件编码省电优先（VideoToolbox）</span>
-      </label>
+      {isMac && (
+        <label class="row" style={{ gap: '5px', fontSize: '12px', cursor: 'pointer' }}>
+          <input
+            id="lpHwEffChk"
+            type="checkbox"
+            disabled={lpBusy}
+            checked={lpDraft.hardwarePowerEfficiency}
+            onChange={(e) => patchLpDraft({ hardwarePowerEfficiency: (e.currentTarget as HTMLInputElement).checked })}
+          />
+          <span>硬件编码省电优先（VideoToolbox）</span>
+        </label>
+      )}
       <label class="row" style={{ gap: '5px', fontSize: '12px', cursor: 'pointer' }}>
         <input
           id="lpCursorBackoffChk"
@@ -907,10 +919,11 @@ function LowPowerPolicyOverrides({
 interface LowPowerPolicySectionProps {
   settings: AdminSettings;
   syncGen: number;
+  isMac: boolean;
   onRefresh: () => Promise<void>;
 }
 
-function LowPowerPolicySection({ settings, syncGen, onRefresh }: LowPowerPolicySectionProps) {
+function LowPowerPolicySection({ settings, syncGen, isMac, onRefresh }: LowPowerPolicySectionProps) {
   const showToast = useToast();
   const [lpBusy, setLpBusy] = useState(false);
 
@@ -968,7 +981,7 @@ function LowPowerPolicySection({ settings, syncGen, onRefresh }: LowPowerPolicyS
         以下策略仅在开启「省电模式」时生效，正常模式保持全速编码与完整交互。
       </div>
 
-      <LowPowerPolicyToggles lpDraft={lpDraft} lpBusy={lpBusy} patchLpDraft={patchLpDraft} />
+      <LowPowerPolicyToggles lpDraft={lpDraft} lpBusy={lpBusy} isMac={isMac} patchLpDraft={patchLpDraft} />
 
       <LowPowerPolicyOverrides
         lpDraft={lpDraft}
@@ -1151,7 +1164,7 @@ function LockAndIdlePolicyColumn({
 
       <PowerPolicySection settings={s} powerStatus={state.power_status} onRefresh={onRefresh} />
 
-      <LowPowerPolicySection settings={s} syncGen={syncGen} onRefresh={onRefresh} />
+      <LowPowerPolicySection settings={s} syncGen={syncGen} isMac={state.host.os === 'macos'} onRefresh={onRefresh} />
     </div>
   );
 }
@@ -1329,6 +1342,7 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
   const s = state.settings;
   const caps = state.host.capabilities || {};
   const isMac = state.host.os === 'macos';
+  const nativeOverlaySupported = Boolean(state.annotations?.native_overlay_supported ?? isMac);
   const serverDraft = buildGlobalServerDraft(state);
 
   // Single unified draft for all editable fields in Global Config (eliminates 6 scattered Save buttons!)
@@ -1403,8 +1417,8 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
         ) : undefined
       }
     >
-      {/* Host-Only HUD Preferences (prominently placed at top for immediate visibility) */}
-      <HostHudSection draft={draft} patchDraft={patchDraft} />
+      {/* Host-Only HUD Preferences (prominently placed at top when native overlay is supported) */}
+      {nativeOverlaySupported && <HostHudSection draft={draft} patchDraft={patchDraft} />}
 
       <div class="grid">
         {/* Column 1: Paths, limits & session */}

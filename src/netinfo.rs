@@ -63,7 +63,7 @@ impl HostConnectionInfo {
 
         let (web_viewer_bind, web_viewer_port, web_viewer_listening, web_viewer_urls) =
             if let Some(addr) = web_viewer_addr {
-                let hosts = resolve_host_list(Some(addr.ip()), &lan_ips);
+                let hosts = resolve_viewer_host_list(addr, web_admin_addr, &lan_ips);
                 let port = addr.port();
                 let viewer_urls: Vec<String> = hosts
                     .iter()
@@ -159,6 +159,24 @@ fn resolve_host_list(bind_ip: Option<IpAddr>, lan_ips: &[String]) -> Vec<String>
             }
         }
     }
+}
+
+fn resolve_viewer_host_list(
+    viewer_addr: SocketAddr,
+    admin_addr: Option<SocketAddr>,
+    lan_ips: &[String],
+) -> Vec<String> {
+    let mut hosts = resolve_host_list(Some(viewer_addr.ip()), lan_ips);
+    if viewer_addr.ip().is_unspecified() {
+        if let Some(a_addr) = admin_addr {
+            if !a_addr.ip().is_unspecified() && !a_addr.ip().is_loopback() {
+                let admin_host = format_url_host(a_addr.ip());
+                hosts.retain(|h| h != &admin_host);
+                hosts.insert(0, admin_host);
+            }
+        }
+    }
+    hosts
 }
 
 fn format_url_host(ip: IpAddr) -> String {
@@ -1006,6 +1024,44 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
         assert!(!split_closed.web_viewer_listening);
         assert_eq!(split_closed.web_viewer_port, None);
         assert!(split_closed.web_viewer_urls.is_empty());
+    }
+
+    #[test]
+    fn viewer_urls_prepend_specific_admin_bind_ip_when_viewer_is_unspecified() {
+        let info = HostConnectionInfo::build_with_viewer(
+            vec!["192.0.2.10".to_string()],
+            None,
+            None,
+            Some(SocketAddr::from(([100, 64, 0, 10], 8787))),
+            Some(SocketAddr::from(([0, 0, 0, 0], 65100))),
+        );
+        assert_eq!(
+            info.web_viewer_urls,
+            vec![
+                "http://100.64.0.10:65100/view",
+                "http://192.0.2.10:65100/view",
+            ]
+        );
+        assert_eq!(
+            info.primary_web_viewer_url(),
+            Some("http://100.64.0.10:65100/view")
+        );
+
+        // Deduplicates if the admin bind IP is already in `lan_ips`.
+        let dedup = HostConnectionInfo::build_with_viewer(
+            vec!["192.0.2.10".to_string(), "100.64.0.10".to_string()],
+            None,
+            None,
+            Some(SocketAddr::from(([100, 64, 0, 10], 8787))),
+            Some(SocketAddr::from(([0, 0, 0, 0], 65100))),
+        );
+        assert_eq!(
+            dedup.web_viewer_urls,
+            vec![
+                "http://100.64.0.10:65100/view",
+                "http://192.0.2.10:65100/view",
+            ]
+        );
     }
 
     #[test]

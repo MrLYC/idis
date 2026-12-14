@@ -167,7 +167,11 @@ pub(super) fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Re
         "input_stats": state.registry.input_stats(),
         "gestures": state.registry.gestures_config(),
         "screenshot_dir": state.registry.screenshot_dir(),
-        "default_screenshot_dir": crate::user_config::default_screenshot_base_dir().to_string_lossy().into_owned(),
+        "default_screenshot_dir": crate::user_config::default_screenshot_base_dir_for_config(
+            state.registry.config_path(),
+        )
+        .to_string_lossy()
+        .into_owned(),
         "last_gesture": state.registry.last_gesture(),
         "wifi_enabled": wifi_addrs.is_some(),
         "port_idle_close_secs": state.registry.port_idle_close_secs(),

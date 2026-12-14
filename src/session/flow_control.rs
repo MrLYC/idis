@@ -872,8 +872,10 @@ impl WebStreamSubscription {
             any_stopped = true;
             if cap.owns_virtual_display {
                 stopped_independent = true;
+                info!("Last default Web viewer disconnected — releasing standalone extended virtual display");
+            } else {
+                info!("Last default Web viewer disconnected — stopping standalone host screen capture");
             }
-            info!("Last default Web viewer disconnected — releasing standalone extended virtual display");
             cap.shutdown();
         }
         for (screen_id, mut cap) in unused_custom {

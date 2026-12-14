@@ -5,6 +5,7 @@ const DEDUP_WINDOW_MS = 2000;
 const SERVER_MIRROR_COOLDOWN_MS = 5000;
 const STORAGE_KEY = 'idis_client_diag_v1';
 const CRASH_SENTINEL_KEY = 'idis_admin_alive_v1';
+const CRASH_SENTINEL_MIN_AGE_MS = 15_000;
 const CRASH_SENTINEL_MAX_AGE_MS = 5 * 60 * 1000;
 const PERSIST_TTL_MS = 5 * 60 * 1000;
 
@@ -212,6 +213,32 @@ export function clearClientDiagnosticEvents(): void {
   }
 }
 
+function isReloadNavigation(): boolean {
+  try {
+    if (typeof performance === 'undefined' || typeof performance.getEntriesByType !== 'function') {
+      return false;
+    }
+    const nav = performance.getEntriesByType('navigation')?.[0] as PerformanceNavigationTiming | undefined;
+    return nav?.type === 'reload';
+  } catch {
+    return false;
+  }
+}
+
+function checkCrashSentinel(): void {
+  const prevRaw = sessionStorage.getItem(CRASH_SENTINEL_KEY);
+  if (!prevRaw || window.opener) return;
+  const prevTs = Number(prevRaw);
+  const ageMs = Number.isFinite(prevTs) ? Date.now() - prevTs : 0;
+  if (!isReloadNavigation() && ageMs >= CRASH_SENTINEL_MIN_AGE_MS && ageMs <= CRASH_SENTINEL_MAX_AGE_MS) {
+    recordClientFault(
+      'tab_crash',
+      '管理端标签页上次疑似异常崩溃或内存溢出重载',
+      `prev_alive_age=${Math.round(ageMs / 1000)}s`,
+    );
+  }
+}
+
 export function installClientDiagnostics(): void {
   if (installed || typeof window === 'undefined') return;
   installed = true;
@@ -249,22 +276,11 @@ export function installClientDiagnostics(): void {
   });
 
   // Session-crash sentinel: normal close/reload clears the key on pagehide/beforeunload,
-  // and closing the whole browser wipes sessionStorage. A leftover key on startup strongly
-  // indicates the previous tab renderer crashed or was OOM-reloaded by the OS.
+  // and closing the whole browser wipes sessionStorage. A leftover key on a non-reload
+  // navigation older than 15s indicates the previous tab renderer crashed or was OOM-reloaded.
   if (typeof sessionStorage !== 'undefined') {
     try {
-      const prevRaw = sessionStorage.getItem(CRASH_SENTINEL_KEY);
-      if (prevRaw && !window.opener) {
-        const prevTs = Number(prevRaw);
-        const ageMs = Number.isFinite(prevTs) ? Date.now() - prevTs : 0;
-        if (ageMs >= 0 && ageMs <= CRASH_SENTINEL_MAX_AGE_MS) {
-          recordClientFault(
-            'tab_crash',
-            '管理端标签页上次疑似异常崩溃或内存溢出重载',
-            `prev_alive_age=${Math.round(ageMs / 1000)}s`,
-          );
-        }
-      }
+      checkCrashSentinel();
       const touchSentinel = () => {
         if (typeof document !== 'undefined' && document.hidden) return;
         try {

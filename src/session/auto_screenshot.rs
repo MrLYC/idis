@@ -8,6 +8,7 @@ use crate::user_config::{AutoScreenshotConfig, AutoScreenshotMode};
 use anyhow::{anyhow, Result};
 use serde::Serialize;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -183,6 +184,7 @@ struct AutoScreenshotWorkerCtx {
     standalone_web_capture: Arc<Mutex<Option<ActiveCapture>>>,
     custom_web_captures: Arc<Mutex<HashMap<String, ActiveCapture>>>,
     screenshot_dir: Arc<Mutex<String>>,
+    config_path: Option<PathBuf>,
     ffmpeg_path: Arc<Mutex<String>>,
     host_screen_locked: Arc<AtomicBool>,
     last_global_activity: Arc<Mutex<Instant>>,
@@ -333,6 +335,7 @@ impl SessionRegistry {
                 standalone_web_capture: self.standalone_web_capture.clone(),
                 custom_web_captures: self.custom_web_captures.clone(),
                 screenshot_dir: self.screenshot_dir.clone(),
+                config_path: self.config_path.clone(),
                 ffmpeg_path: self.ffmpeg_path.clone(),
                 host_screen_locked: self.host_screen_locked.clone(),
                 last_global_activity: self.last_global_activity.clone(),
@@ -675,7 +678,10 @@ fn capture_temp_screenshot(
     target: &ResolvedScreenTarget,
     state: &mut AutoScreenshotWorkerState,
 ) -> Option<CapturedTempPng> {
-    let base_dir = crate::user_config::resolve_screenshot_base_dir(&ctx.screenshot_dir());
+    let base_dir = crate::user_config::resolve_screenshot_base_dir_for_config(
+        &ctx.screenshot_dir(),
+        ctx.config_path.as_deref(),
+    );
     let parts = super::gestures::local_date_time_now();
     let dated_dir = super::gestures::dated_screenshot_dir(&base_dir, parts);
     if let Err(e) = super::gestures::ensure_dated_screenshot_dir(&dated_dir) {

@@ -1685,3 +1685,120 @@ fn v082_live_probes_and_log_code_bindings_cover_hotkeys_mask_and_annotations() {
         .iter()
         .any(|e| e.event_id.as_deref() == Some("IDIS-2105")));
 }
+
+#[test]
+fn non_macos_uninstalled_usbmuxd_is_info_in_auto_but_warn_for_cannot_connect_or_macos() {
+    let now = 1_710_005_000u64;
+    let win_rt = RuntimeDiagnosticInput {
+        version: "0.7.2".into(),
+        os: "windows".into(),
+        arch: "x86_64".into(),
+        uptime_secs: 120,
+        usb_enabled: true,
+        usb_usbmuxd_up: false,
+        usb_usbmuxd_reconnects: 5,
+        ..Default::default()
+    };
+
+    // Pure-web Windows PC under `auto` stays clean (Info, not a root-cause Warn).
+    let r_win_auto = analyze_at(now, DiagnosticSymptom::Auto, &win_rt, &[], &[]);
+    assert_eq!(r_win_auto.overall_status, Severity::Info);
+    assert!(r_win_auto.root_cause_ids.is_empty());
+    assert!(!r_win_auto.root_cause_ids.contains(&"usb_transport".to_string()));
+    let usb_auto = r_win_auto.nodes.iter().find(|n| n.id == "usb_transport").unwrap();
+    assert_eq!(usb_auto.status, Severity::Info);
+    assert!(usb_auto
+        .evidence
+        .iter()
+        .any(|e| e.summary.contains("未安装 Apple USB 驱动") && e.remediation.contains("--no-usb")));
+
+    // Explicit `cannot_connect` on Windows still raises Warn root cause.
+    let r_win_conn = analyze_at(now, DiagnosticSymptom::CannotConnect, &win_rt, &[], &[]);
+    assert_eq!(r_win_conn.overall_status, Severity::Warn);
+    assert!(r_win_conn.root_cause_ids.contains(&"usb_transport".to_string()));
+
+    // Non-macOS with prior USB activity keeps Warn root cause even in `auto`.
+    let win_prior_usb = RuntimeDiagnosticInput {
+        usb_connect_refused: 1,
+        ..win_rt.clone()
+    };
+    let r_win_prior = analyze_at(now, DiagnosticSymptom::Auto, &win_prior_usb, &[], &[]);
+    assert_eq!(r_win_prior.overall_status, Severity::Warn);
+    assert!(r_win_prior.root_cause_ids.contains(&"usb_transport".to_string()));
+
+    // macOS keeps Warn root cause in `auto`.
+    let mac_rt = RuntimeDiagnosticInput {
+        os: "macos".into(),
+        screen_recording_required: true,
+        screen_recording_granted: true,
+        accessibility_required: true,
+        accessibility_granted: true,
+        ..win_rt
+    };
+    let r_mac_auto = analyze_at(now, DiagnosticSymptom::Auto, &mac_rt, &[], &[]);
+    assert_eq!(r_mac_auto.overall_status, Severity::Warn);
+    assert!(r_mac_auto.root_cause_ids.contains(&"usb_transport".to_string()));
+}
+
+#[test]
+fn admin_ui_tab_crash_uses_admin_remediation_and_never_downgrades_web_viewer_bitrate() {
+    let now = 1_710_006_000u64;
+    let rt = RuntimeDiagnosticInput {
+        version: "0.7.2".into(),
+        os: "windows".into(),
+        arch: "x86_64".into(),
+        cfg_web_fps: 60,
+        cfg_web_bitrate_mbps: 16,
+        cfg_web_hidpi: 2,
+        cfg_web_max_pixel_edge: 0,
+        ..Default::default()
+    };
+
+    // 1) Admin UI `tab_crash` via mirrored trace event (`data.source = "admin_ui"`)
+    let trace = vec![serde_json::json!({
+        "ts_unix_ms": (now - 10) * 1000,
+        "cat": "browser_fault",
+        "event": "tab_crash",
+        "data": {
+            "source": "admin_ui",
+            "summary": "管理端标签页上次疑似异常崩溃或内存溢出重载",
+            "detail": "prev_alive_age=18s"
+        }
+    })];
+    let r_trace = analyze_at_with_client_events(now, DiagnosticSymptom::Auto, &rt, &[], &trace, &[]);
+    assert!(
+        !r_trace
+            .recommended_tuning
+            .iter()
+            .any(|rec| rec.category == "browser_decode_pressure"),
+        "admin_ui tab_crash trace event must NOT recommend lowering web viewer bitrate"
+    );
+    let bp_trace = r_trace.nodes.iter().find(|n| n.id == "browser_player").unwrap();
+    assert!(bp_trace.evidence.iter().any(|e| {
+        e.summary == "管理端标签页曾异常退出或重载"
+            && e.remediation.contains("仪表盘刷新周期")
+            && !e.remediation.contains("码率")
+    }));
+
+    // 2) Admin UI `tab_crash` via live client_events ring
+    let ce = vec![ClientDiagnosticEvent {
+        ts_ms: (now - 8) * 1000,
+        kind: "tab_crash".into(),
+        summary: "管理端标签页上次疑似异常崩溃或内存溢出重载".into(),
+        detail: "prev_alive_age=15s".into(),
+    }];
+    let r_ce = analyze_at_with_client_events(now, DiagnosticSymptom::Auto, &rt, &[], &[], &ce);
+    assert!(
+        !r_ce
+            .recommended_tuning
+            .iter()
+            .any(|rec| rec.category == "browser_decode_pressure"),
+        "admin_ui tab_crash client event must NOT recommend lowering web viewer bitrate"
+    );
+    let bp_ce = r_ce.nodes.iter().find(|n| n.id == "browser_player").unwrap();
+    assert!(bp_ce.evidence.iter().any(|e| {
+        e.summary == "管理端标签页曾异常退出或重载"
+            && e.remediation.contains("仪表盘刷新周期")
+            && !e.remediation.contains("码率")
+    }));
+}

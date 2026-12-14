@@ -298,10 +298,40 @@ fn resolve_windows_encoder(ffmpeg_path: &str, requested: &str) -> String {
     chosen
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DdagrabProbeFailure {
+    PermissionDenied,
+    Transient,
+}
+
+fn classify_ddagrab_failure(stderr: &str) -> DdagrabProbeFailure {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("operation not permitted")
+        || lower.contains("access is denied")
+        || lower.contains("e_accessdenied")
+        || lower.contains("0x80070005")
+        || lower.contains("dxgi_error_unsupported")
+    {
+        DdagrabProbeFailure::PermissionDenied
+    } else {
+        DdagrabProbeFailure::Transient
+    }
+}
+
+fn ddagrab_retry_cooldown(failure: DdagrabProbeFailure) -> Duration {
+    match failure {
+        DdagrabProbeFailure::PermissionDenied => Duration::from_secs(600),
+        DdagrabProbeFailure::Transient => Duration::from_secs(30),
+    }
+}
+
 /// Fast one-shot probe verifying that the local FFmpeg build supports `ddagrab` AND DXGI Desktop
 /// Duplication can acquire a frame for `output_idx` in the active desktop session, returning
-/// `Some(probed_dims_opt)` on success.
-fn probe_ddagrab(ffmpeg_path: &str, output_idx: u32) -> Option<Option<(u32, u32)>> {
+/// `Ok(probed_dims_opt)` on success or a classified `DdagrabProbeFailure` on failure.
+fn probe_ddagrab(
+    ffmpeg_path: &str,
+    output_idx: u32,
+) -> std::result::Result<Option<(u32, u32)>, DdagrabProbeFailure> {
     let mut cmd = Command::new(ffmpeg_path);
     crate::proxy::strip_proxy_env_on_command(&mut cmd);
     cmd.creation_flags(CREATE_NO_WINDOW);
@@ -325,7 +355,7 @@ fn probe_ddagrab(ffmpeg_path: &str, output_idx: u32) -> Option<Option<(u32, u32)
     .stderr(Stdio::piped());
 
     let Ok(mut child) = cmd.spawn() else {
-        return None;
+        return Err(DdagrabProbeFailure::Transient);
     };
     let err_pipe = child.stderr.take();
     // Drain stderr concurrently while polling `try_wait()` so Windows's 4 KiB pipe buffer can
@@ -362,7 +392,7 @@ fn probe_ddagrab(ffmpeg_path: &str, output_idx: u32) -> Option<Option<(u32, u32)
                             output_idx: crate::log_events::Public(output_idx),
                         },
                     );
-                    return None;
+                    return Err(DdagrabProbeFailure::Transient);
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -372,7 +402,7 @@ fn probe_ddagrab(ffmpeg_path: &str, output_idx: u32) -> Option<Option<(u32, u32)
                 if let Some(h) = stderr_handle {
                     let _ = h.join();
                 }
-                return None;
+                return Err(DdagrabProbeFailure::Transient);
             }
         }
     };
@@ -390,9 +420,9 @@ fn probe_ddagrab(ffmpeg_path: &str, output_idx: u32) -> Option<Option<(u32, u32)
         if !reason.is_empty() {
             info!("Windows ddagrab probe failed for output_idx={output_idx}: {reason}");
         }
-        return None;
+        return Err(classify_ddagrab_failure(&stderr_text));
     }
-    Some(parse_ddagrab_probed_dimensions(&stderr_text))
+    Ok(parse_ddagrab_probed_dimensions(&stderr_text))
 }
 
 /// Select the DXGI `output_idx` matching `expected_dims` when possible (guards against DXGI
@@ -402,15 +432,21 @@ fn select_ddagrab_output_idx(
     preferred_idx: u32,
     expected_dims: (u32, u32),
     monitor_count: usize,
-) -> Option<u32> {
-    if let Some(dims) = probe_ddagrab(ffmpeg_path, preferred_idx) {
-        if preferred_idx == 0 || dims.is_none_or(|d| d == expected_dims) {
-            return Some(preferred_idx);
+) -> std::result::Result<u32, DdagrabProbeFailure> {
+    match probe_ddagrab(ffmpeg_path, preferred_idx) {
+        Ok(dims) => {
+            if preferred_idx == 0 || dims.is_none_or(|d| d == expected_dims) {
+                return Ok(preferred_idx);
+            }
+            info!(
+                "Windows ddagrab output_idx={preferred_idx} reported {:?} != target {:?}; scanning alternate DXGI outputs",
+                dims, expected_dims
+            );
         }
-        info!(
-            "Windows ddagrab output_idx={preferred_idx} reported {:?} != target {:?}; scanning alternate DXGI outputs",
-            dims, expected_dims
-        );
+        Err(DdagrabProbeFailure::PermissionDenied) => {
+            return Err(DdagrabProbeFailure::PermissionDenied);
+        }
+        Err(DdagrabProbeFailure::Transient) => {}
     }
     if preferred_idx > 0 && monitor_count > 1 {
         let max_scan = monitor_count.min(4) as u32;
@@ -418,18 +454,47 @@ fn select_ddagrab_output_idx(
             if alt == preferred_idx {
                 continue;
             }
-            if let Some(Some(dims)) = probe_ddagrab(ffmpeg_path, alt) {
-                if dims == expected_dims {
+            match probe_ddagrab(ffmpeg_path, alt) {
+                Ok(Some(dims)) if dims == expected_dims => {
                     info!(
                         "Windows ddagrab matched target {:?} at DXGI output_idx={alt}",
                         expected_dims
                     );
-                    return Some(alt);
+                    return Ok(alt);
                 }
+                Err(DdagrabProbeFailure::PermissionDenied) => {
+                    return Err(DdagrabProbeFailure::PermissionDenied);
+                }
+                _ => {}
             }
         }
     }
-    None
+    Err(DdagrabProbeFailure::Transient)
+}
+
+fn select_initial_capture_source(
+    ffmpeg_path: &str,
+    preferred_idx: u32,
+    expected_dims: (u32, u32),
+    monitor_count: usize,
+    probe_ddagrab_now: bool,
+) -> (WindowsCaptureSource, u32, Option<Instant>) {
+    if !probe_ddagrab_now {
+        return (WindowsCaptureSource::Gdigrab, preferred_idx, None);
+    }
+    match select_ddagrab_output_idx(ffmpeg_path, preferred_idx, expected_dims, monitor_count) {
+        Ok(idx) => (WindowsCaptureSource::Ddagrab { output_idx: idx }, idx, None),
+        Err(failure) => {
+            crate::log_events::emit(crate::log_events::LogEvent::WinDdagrabFallbackGdigrab {
+                output_idx: crate::log_events::Public(preferred_idx),
+            });
+            (
+                WindowsCaptureSource::Gdigrab,
+                preferred_idx,
+                Some(Instant::now() + ddagrab_retry_cooldown(failure)),
+            )
+        }
+    }
 }
 
 fn map_monitor_point_to_win32_abs(
@@ -738,6 +803,7 @@ struct WindowsCaptureInner {
     os_display_id: u32,
     preferred_output_idx: u32,
     allow_ddagrab: bool,
+    ddagrab_retry_after: Option<Instant>,
     capture_source: WindowsCaptureSource,
     src_rect: CaptureRect,
     custom_capture_rect: Option<CaptureRect>,
@@ -800,6 +866,9 @@ impl WindowsCaptureInner {
         if !self.allow_ddagrab {
             return;
         }
+        if self.ddagrab_retry_after.is_some_and(|t| Instant::now() < t) {
+            return;
+        }
         if self.service_mode && !self.active_desktop.eq_ignore_ascii_case("Default") {
             self.capture_source = WindowsCaptureSource::Gdigrab;
             return;
@@ -809,18 +878,25 @@ impl WindowsCaptureInner {
         }
         if matches!(self.capture_source, WindowsCaptureSource::Gdigrab) {
             let mon_count = enumerate_monitors().len().max(1);
-            if let Some(idx) = select_ddagrab_output_idx(
+            match select_ddagrab_output_idx(
                 &self.ffmpeg_path,
                 self.preferred_output_idx,
                 (self.src_rect.width, self.src_rect.height),
                 mon_count,
             ) {
-                self.preferred_output_idx = idx;
-                self.capture_source = WindowsCaptureSource::Ddagrab { output_idx: idx };
-                info!(
-                    "Windows capture upgraded from GDI gdigrab back to DXGI ddagrab (output_idx={idx}, display_id={})",
-                    self.os_display_id
-                );
+                Ok(idx) => {
+                    self.ddagrab_retry_after = None;
+                    self.preferred_output_idx = idx;
+                    self.capture_source = WindowsCaptureSource::Ddagrab { output_idx: idx };
+                    info!(
+                        "Windows capture upgraded from GDI gdigrab back to DXGI ddagrab (output_idx={idx}, display_id={})",
+                        self.os_display_id
+                    );
+                }
+                Err(failure) => {
+                    self.ddagrab_retry_after =
+                        Some(Instant::now() + ddagrab_retry_cooldown(failure));
+                }
             }
         }
     }
@@ -1638,7 +1714,6 @@ impl DisplayBackend for WindowsBackend {
         let (out_w, out_h) =
             clamp_pixel_dimensions(params.width, params.height, params.max_pixel_edge);
         let allow_ddagrab = params.capture_rect.is_none();
-        let mut preferred_output_idx = mon_idx as u32;
         let viewport = compute_letterbox_viewport(src_rect.width, src_rect.height, out_w, out_h);
         let encoder = resolve_windows_encoder(&params.ffmpeg_path, &params.encoder);
 
@@ -1651,28 +1726,16 @@ impl DisplayBackend for WindowsBackend {
         let on_secure_desktop =
             service_mode && !active_desktop.eq_ignore_ascii_case("Default");
         let start_paused = params.start_paused || (is_screen_locked() && !service_mode);
-        let capture_source = if !allow_ddagrab || on_secure_desktop {
-            WindowsCaptureSource::Gdigrab
-        } else if start_paused {
-            // Defer DXGI probing until unlock/resume so a lock-screen reconnect never poisons
-            // `capture_source` into a permanent `gdigrab` downgrade!
-            WindowsCaptureSource::Gdigrab
-        } else if let Some(idx) = select_ddagrab_output_idx(
-            &params.ffmpeg_path,
-            preferred_output_idx,
-            (src_rect.width, src_rect.height),
-            monitors.len(),
-        ) {
-            preferred_output_idx = idx;
-            WindowsCaptureSource::Ddagrab { output_idx: idx }
-        } else {
-            crate::log_events::emit(
-                crate::log_events::LogEvent::WinDdagrabFallbackGdigrab {
-                    output_idx: crate::log_events::Public(preferred_output_idx),
-                },
+        // Defer DXGI probing when disabled, on secure desktop, or starting paused so a
+        // lock-screen reconnect never poisons `capture_source` into a permanent `gdigrab` downgrade.
+        let (capture_source, preferred_output_idx, ddagrab_retry_after) =
+            select_initial_capture_source(
+                &params.ffmpeg_path,
+                mon_idx as u32,
+                (src_rect.width, src_rect.height),
+                monitors.len(),
+                allow_ddagrab && !on_secure_desktop && !start_paused,
             );
-            WindowsCaptureSource::Gdigrab
-        };
 
         let (tx, rx) = if params.all_intra {
             latest_frame_channel()
@@ -1683,6 +1746,7 @@ impl DisplayBackend for WindowsBackend {
             os_display_id: chosen_mon.display_id,
             preferred_output_idx,
             allow_ddagrab,
+            ddagrab_retry_after,
             capture_source,
             src_rect,
             custom_capture_rect: params.capture_rect,
@@ -1743,5 +1807,46 @@ impl DisplayBackend for WindowsBackend {
             watcher_thread,
         };
         Ok((Box::new(handle), rx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_ddagrab_failure_distinguishes_permission_denied_and_transient() {
+        assert_eq!(
+            classify_ddagrab_failure("ddagrab: Operation not permitted"),
+            DdagrabProbeFailure::PermissionDenied
+        );
+        assert_eq!(
+            classify_ddagrab_failure("DXGI error: E_ACCESSDENIED (0x80070005)"),
+            DdagrabProbeFailure::PermissionDenied
+        );
+        assert_eq!(
+            classify_ddagrab_failure("Failed to open desktop: Access is denied."),
+            DdagrabProbeFailure::PermissionDenied
+        );
+        assert_eq!(
+            classify_ddagrab_failure("DuplicateOutput failed: DXGI_ERROR_UNSUPPORTED"),
+            DdagrabProbeFailure::PermissionDenied
+        );
+        assert_eq!(
+            classify_ddagrab_failure("DXGI_ERROR_WAIT_TIMEOUT"),
+            DdagrabProbeFailure::Transient
+        );
+        assert_eq!(
+            classify_ddagrab_failure(""),
+            DdagrabProbeFailure::Transient
+        );
+        assert_eq!(
+            ddagrab_retry_cooldown(DdagrabProbeFailure::PermissionDenied),
+            Duration::from_secs(600)
+        );
+        assert_eq!(
+            ddagrab_retry_cooldown(DdagrabProbeFailure::Transient),
+            Duration::from_secs(30)
+        );
     }
 }

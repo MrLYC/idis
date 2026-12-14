@@ -54,8 +54,9 @@ mod tests;
 pub use crash::*;
 pub use graph::*;
 use tuning::{
-    build_feedback_and_issue_url, classify_browser_fault, compute_causal_attribution,
-    compute_drop_congestion, compute_tuning_recommendations, edge_dominates, truncate_chars,
+    build_feedback_and_issue_url, classify_browser_fault_for_role, compute_causal_attribution,
+    compute_drop_congestion, compute_tuning_recommendations, edge_dominates, is_admin_client_event,
+    is_admin_trace_event, truncate_chars,
 };
 
 fn scrub_text(input: &str) -> String {
@@ -449,6 +450,20 @@ fn usb_usbmuxd_os_hint(os: &str) -> &'static str {
     }
 }
 
+fn is_uninstalled_usbmuxd_on_non_macos(
+    symptom: DiagnosticSymptom,
+    rt: &RuntimeDiagnosticInput,
+) -> bool {
+    rt.os != "macos"
+        && rt.active_usb_sessions == 0
+        && rt.usb_attached_devices == 0
+        && rt.usb_detach_events == 0
+        && rt.usb_connect_refused == 0
+        && rt.usb_connect_io_errors == 0
+        && rt.usb_disconnect_errors == 0
+        && symptom != DiagnosticSymptom::CannotConnect
+}
+
 fn probe_usb_transport(
     symptom: DiagnosticSymptom,
     rt: &RuntimeDiagnosticInput,
@@ -461,19 +476,33 @@ fn probe_usb_transport(
         && (rt.usb_usbmuxd_reconnects > 0
             || (rt.uptime_secs >= 5 && symptom == DiagnosticSymptom::CannotConnect))
     {
+        let never_seen_usb_on_non_macos = is_uninstalled_usbmuxd_on_non_macos(symptom, rt);
+        let (severity, summary, remediation) = if never_seen_usb_on_non_macos {
+            (
+                Severity::Info,
+                "未检测到本地 usbmuxd 服务（未安装 Apple USB 驱动）".to_string(),
+                "如仅使用网页副屏或 Wi-Fi 投屏可忽略此提示，或启动时添加 --no-usb 关闭监听；若需有线连接 iPad，请安装并启动 Apple Mobile Device Service / usbmuxd。".to_string(),
+            )
+        } else {
+            (
+                Severity::Warn,
+                "USB 有线监听服务（usbmuxd）当前离线".to_string(),
+                usb_usbmuxd_os_hint(rt.os.as_str()).to_string(),
+            )
+        };
         push_evidence(
             evidence_map,
             "usb_transport",
             DiagnosticEvidence {
                 kind: "live_state",
-                severity: Severity::Warn,
+                severity,
                 event_id: None,
-                summary: "USB 有线监听服务（usbmuxd）当前离线".into(),
+                summary,
                 detail: format!(
                     "已启用 USB 模式但未能连接到 usbmuxd（累计重连尝试 {} 次）。",
                     rt.usb_usbmuxd_reconnects
                 ),
-                remediation: usb_usbmuxd_os_hint(rt.os.as_str()).into(),
+                remediation,
                 source_hint: "src/transport/usbmux.rs".into(),
                 count: rt.usb_usbmuxd_reconnects.max(1) as usize,
             },
@@ -1040,7 +1069,8 @@ fn ingest_trace_events(
                 // Already submitted in `client_events` by the live Admin tab — avoid double counting.
                 continue;
             }
-            let (sev, sum, rem, hint) = classify_browser_fault(name);
+            let (sev, sum, rem, hint) =
+                classify_browser_fault_for_role(name, is_admin_trace_event(ev));
             let effective_sev = if !is_recent || (name == "mse_stall" && recent_mse_stall_count < 3)
             {
                 Severity::Info
@@ -1102,8 +1132,9 @@ fn ingest_client_events(
     // Read newest 40 events (frontend ring appends newest at tail).
     for cev in client_events.iter().rev().take(40) {
         let is_recent = cev.ts_ms == 0 || cev.ts_ms >= recent_cutoff_ms;
-        let (sev, default_sum, rem, hint) = classify_browser_fault(&cev.kind);
-        let clean_sum = if cev.summary.trim().is_empty() {
+        let is_admin = is_admin_client_event(cev);
+        let (sev, default_sum, rem, hint) = classify_browser_fault_for_role(&cev.kind, is_admin);
+        let clean_sum = if cev.summary.trim().is_empty() || (is_admin && cev.kind == "tab_crash") {
             default_sum.to_string()
         } else {
             truncate_chars(&scrub_text(cev.summary.trim()), 100)

@@ -52,6 +52,7 @@ pub struct MiseManagedInfo {
     pub mise_bin: PathBuf,
     pub tool_spec: String,
     pub reason: String,
+    pub owner_home: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,8 +99,107 @@ pub fn platform_asset_for(os: &str, arch: &str) -> Result<PlatformAsset> {
     }
 }
 
-/// Find the `mise` executable in PATH or common user install paths.
-fn find_mise_cli() -> Option<PathBuf> {
+/// Infer the owning user's home directory from a `mise` install or shim path on either
+/// Windows (`C:\Users\<user>\AppData\Local\mise\...`) or Unix (`/Users/<user>/.local/share/mise/...`).
+pub fn infer_owner_home_from_mise_path(exe_path: &Path) -> Option<PathBuf> {
+    let raw = exe_path.to_string_lossy();
+    let norm = raw.replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    for marker in ["/appdata/local/mise/", "/.local/share/mise/"] {
+        if let Some(idx) = lower.find(marker) {
+            let rest = &lower[idx + marker.len()..];
+            if !rest.is_empty() {
+                let prefix = raw[..idx].trim_end_matches(['/', '\\']);
+                if !prefix.is_empty() && !(prefix.len() == 2 && prefix.ends_with(':')) {
+                    return Some(PathBuf::from(prefix));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn mise_candidate_rel_paths() -> &'static [&'static str] {
+    if cfg!(windows) {
+        &[
+            "AppData/Local/mise/bin/mise.exe",
+            "AppData/Local/Microsoft/WinGet/Links/mise.exe",
+            "scoop/shims/mise.exe",
+            ".local/bin/mise.exe",
+            ".local/share/mise/bin/mise.exe",
+            ".cargo/bin/mise.exe",
+        ]
+    } else {
+        &[
+            ".local/bin/mise",
+            ".local/share/mise/bin/mise",
+            ".cargo/bin/mise",
+            ".cmdr/bin/mise",
+            ".asdf/shims/mise",
+        ]
+    }
+}
+
+fn mise_system_paths() -> &'static [&'static str] {
+    if cfg!(windows) {
+        &[
+            "C:/ProgramData/chocolatey/bin/mise.exe",
+            "C:/Program Files/mise/bin/mise.exe",
+        ]
+    } else {
+        &[
+            "/opt/homebrew/bin/mise",
+            "/usr/local/bin/mise",
+            "/usr/bin/mise",
+        ]
+    }
+}
+
+fn paths_differ(a: &Path, b: Option<&Path>) -> bool {
+    let Some(b) = b else {
+        return true;
+    };
+    if cfg!(windows) {
+        let na = a
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        let nb = b
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        na != nb
+    } else {
+        a != b
+    }
+}
+
+fn apply_mise_owner_env(cmd: &mut Command, owner_home: Option<&Path>) {
+    let Some(owner) = owner_home else {
+        return;
+    };
+    let current_home = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from);
+    if !paths_differ(owner, current_home.as_deref()) {
+        return;
+    }
+    if cfg!(windows) {
+        let local_app_data = owner.join("AppData").join("Local");
+        cmd.env("USERPROFILE", owner)
+            .env("LOCALAPPDATA", &local_app_data)
+            .env("MISE_DATA_DIR", local_app_data.join("mise"));
+    } else {
+        cmd.env("HOME", owner)
+            .env("MISE_DATA_DIR", owner.join(".local/share/mise"));
+    }
+}
+
+/// Find the `mise` executable in PATH, current user's home, or the owning user's home inferred
+/// from `exe_path` (essential when running under Windows LocalSystem service).
+pub fn find_mise_cli_for_exe(exe_path: Option<&Path>) -> Option<PathBuf> {
     let bin_name = if cfg!(windows) { "mise.exe" } else { "mise" };
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
@@ -109,29 +209,41 @@ fn find_mise_cli() -> Option<PathBuf> {
             }
         }
     }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    if let Some(h) = home {
+    let mut candidate_homes: Vec<PathBuf> = Vec::new();
+    if let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         let hp = PathBuf::from(h);
-        for rel in [
-            ".local/bin/mise",
-            ".local/share/mise/bin/mise",
-            ".cargo/bin/mise",
-            ".cmdr/bin/mise",
-            ".asdf/shims/mise",
-        ] {
+        if !hp.as_os_str().is_empty() {
+            candidate_homes.push(hp);
+        }
+    }
+    if let Some(owner) = exe_path.and_then(infer_owner_home_from_mise_path) {
+        if !candidate_homes
+            .iter()
+            .any(|existing| !paths_differ(existing, Some(&owner)))
+        {
+            candidate_homes.push(owner);
+        }
+    }
+    for hp in candidate_homes {
+        for rel in mise_candidate_rel_paths() {
             let cand = hp.join(rel);
             if cand.is_file() {
                 return Some(cand);
             }
         }
     }
-    for sys in ["/opt/homebrew/bin/mise", "/usr/local/bin/mise", "/usr/bin/mise"] {
+    for sys in mise_system_paths() {
         let cand = PathBuf::from(sys);
         if cand.is_file() {
             return Some(cand);
         }
     }
     None
+}
+
+/// Find the `mise` executable in PATH or common user install paths.
+pub fn find_mise_cli() -> Option<PathBuf> {
+    find_mise_cli_for_exe(std::env::current_exe().ok().as_deref())
 }
 
 /// Infer a mise tool name from an install path under `.../mise/installs/<dir>/...` or `.../mise/shims/...`.
@@ -181,7 +293,7 @@ fn is_idis_mise_cache_name(name: &str) -> bool {
     compact == "idis" || compact.contains("mrlycidis") || compact == "cargoidis"
 }
 
-fn collect_mise_cache_dirs(mise_bin: &Path) -> Vec<PathBuf> {
+fn collect_mise_cache_dirs(mise_bin: &Path, owner_home: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut push_unique = |pb: PathBuf| {
         if pb.is_dir() {
@@ -191,7 +303,9 @@ fn collect_mise_cache_dirs(mise_bin: &Path) -> Vec<PathBuf> {
             }
         }
     };
-    if let Ok(out) = Command::new(mise_bin).args(["cache", "path"]).output() {
+    let mut cache_cmd = Command::new(mise_bin);
+    apply_mise_owner_env(&mut cache_cmd, owner_home);
+    if let Ok(out) = cache_cmd.args(["cache", "path"]).output() {
         if out.status.success() {
             let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !p.is_empty() {
@@ -201,6 +315,14 @@ fn collect_mise_cache_dirs(mise_bin: &Path) -> Vec<PathBuf> {
     }
     if let Some(env_dir) = std::env::var_os("MISE_CACHE_DIR") {
         push_unique(PathBuf::from(env_dir));
+    }
+    if let Some(owner) = owner_home {
+        if cfg!(windows) {
+            push_unique(owner.join("AppData").join("Local").join("mise").join("cache"));
+        } else {
+            push_unique(owner.join("Library/Caches/mise"));
+            push_unique(owner.join(".cache/mise"));
+        }
     }
     #[cfg(target_os = "macos")]
     if let Some(home) = std::env::var_os("HOME") {
@@ -274,8 +396,8 @@ pub fn purge_mise_idis_cache_in_dir(cache_dir: &Path) -> usize {
     removed
 }
 
-fn purge_mise_idis_cache(mise_bin: &Path) -> usize {
-    collect_mise_cache_dirs(mise_bin)
+fn purge_mise_idis_cache(mise_bin: &Path, owner_home: Option<&Path>) -> usize {
+    collect_mise_cache_dirs(mise_bin, owner_home)
         .into_iter()
         .map(|dir| purge_mise_idis_cache_in_dir(&dir))
         .sum()
@@ -288,21 +410,32 @@ fn home_dir() -> Option<PathBuf> {
         .filter(|p| p.is_dir())
 }
 
-fn apply_mise_fresh_env(cmd: &mut Command) {
+fn apply_mise_fresh_env(cmd: &mut Command, owner_home: Option<&Path>) {
+    apply_mise_owner_env(cmd, owner_home);
     cmd.env("MISE_FETCH_REMOTE_VERSIONS_CACHE", "0s")
         .env("MISE_USE_VERSIONS_HOST", "0");
-    if let Some(home) = home_dir() {
+    if let Some(home) = owner_home
+        .filter(|p| p.is_dir())
+        .map(Path::to_path_buf)
+        .or_else(home_dir)
+    {
         cmd.current_dir(home);
     }
 }
 
 fn resolve_mise_idis_exe(
     mise_bin: &Path,
+    owner_home: Option<&Path>,
     expected_version: Option<&str>,
     fallback: &Path,
 ) -> PathBuf {
     let mut cmd = Command::new(mise_bin);
-    if let Some(home) = home_dir() {
+    apply_mise_owner_env(&mut cmd, owner_home);
+    if let Some(home) = owner_home
+        .filter(|p| p.is_dir())
+        .map(Path::to_path_buf)
+        .or_else(home_dir)
+    {
         cmd.current_dir(home);
     }
     if let Some(found) = cmd
@@ -656,10 +789,18 @@ pub fn detect_mise_management(exe_path: &Path) -> Option<MiseManagedInfo> {
     let effective_exe = resolve_effective_source_exe(exe_path);
     let path_hint = infer_mise_tool_from_path(&effective_exe)
         .or_else(|| infer_mise_tool_from_path(exe_path));
-    let mise_bin = find_mise_cli()?;
+    let owner_home = infer_owner_home_from_mise_path(&effective_exe)
+        .or_else(|| infer_owner_home_from_mise_path(exe_path));
+    let mise_bin = find_mise_cli_for_exe(Some(&effective_exe)).or_else(|| {
+        (effective_exe != exe_path)
+            .then(|| find_mise_cli_for_exe(Some(exe_path)))
+            .flatten()
+    })?;
 
     // Query `mise ls --json` to retrieve the exact tool spec (`github:MrLYC/idis`, `ubi:...`, etc.).
-    let ls_tool = Command::new(&mise_bin)
+    let mut ls_cmd = Command::new(&mise_bin);
+    apply_mise_owner_env(&mut ls_cmd, owner_home.as_deref());
+    let ls_tool = ls_cmd
         .args(["ls", "--json"])
         .output()
         .ok()
@@ -675,11 +816,14 @@ pub fn detect_mise_management(exe_path: &Path) -> Option<MiseManagedInfo> {
             mise_bin,
             tool_spec: ls_tool.unwrap_or(hint),
             reason: format!("当前二进制位于 mise 目录 ({})", effective_exe.display()),
+            owner_home,
         });
     }
 
     // Also check if `mise which idis` resolves directly to our current executable (e.g. custom MISE_DATA_DIR).
-    if let Ok(out) = Command::new(&mise_bin).args(["which", "idis"]).output() {
+    let mut which_cmd = Command::new(&mise_bin);
+    apply_mise_owner_env(&mut which_cmd, owner_home.as_deref());
+    if let Ok(out) = which_cmd.args(["which", "idis"]).output() {
         if out.status.success() {
             let which_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !which_str.is_empty() {
@@ -693,6 +837,7 @@ pub fn detect_mise_management(exe_path: &Path) -> Option<MiseManagedInfo> {
                         mise_bin,
                         tool_spec: ls_tool.unwrap_or_else(|| "idis".to_string()),
                         reason: format!("`mise which idis` 指向当前二进制 ({})", canon_exe.display()),
+                        owner_home,
                     });
                 }
             }
@@ -1149,9 +1294,9 @@ pub fn perform_self_update_structured_with_version<F: FnMut(&str)>(
 }
 
 fn run_mise_use_global(mise_info: &MiseManagedInfo, resolved_ver: &str) -> Result<()> {
-    let _ = purge_mise_idis_cache(&mise_info.mise_bin);
+    let _ = purge_mise_idis_cache(&mise_info.mise_bin, mise_info.owner_home.as_deref());
     let mut use_cmd = Command::new(&mise_info.mise_bin);
-    apply_mise_fresh_env(&mut use_cmd);
+    apply_mise_fresh_env(&mut use_cmd, mise_info.owner_home.as_deref());
     let use_out = use_cmd
         .args(["use", "-g", &format!("{}@{resolved_ver}", mise_info.tool_spec)])
         .output()
@@ -1215,7 +1360,12 @@ fn perform_mise_self_update<F: FnMut(&str)>(
         mise_info.tool_spec, mise_info.tool_spec
     ));
     run_mise_use_global(mise_info, &resolved_ver)?;
-    let next_exe = resolve_mise_idis_exe(&mise_info.mise_bin, Some(&resolved_ver), exe_canon);
+    let next_exe = resolve_mise_idis_exe(
+        &mise_info.mise_bin,
+        mise_info.owner_home.as_deref(),
+        Some(&resolved_ver),
+        exe_canon,
+    );
     let probed_ver = probe_binary_version(&next_exe).unwrap_or_else(|| resolved_ver.clone());
     if probed_ver != resolved_ver {
         anyhow::bail!(
@@ -1735,5 +1885,37 @@ fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *idis-windows-x
             Some("github:MrLYC/idis")
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn infer_owner_home_from_mise_path_supports_windows_and_unix() {
+        assert_eq!(
+            infer_owner_home_from_mise_path(Path::new(
+                r"C:\Users\example\AppData\Local\mise\installs\github-mr-lyc-idis\0.7.2\idis.exe"
+            )),
+            Some(PathBuf::from(r"C:\Users\example"))
+        );
+        assert_eq!(
+            infer_owner_home_from_mise_path(Path::new(
+                r"C:\Users\example\AppData\Local\mise\shims\idis.exe"
+            )),
+            Some(PathBuf::from(r"C:\Users\example"))
+        );
+        assert_eq!(
+            infer_owner_home_from_mise_path(Path::new(
+                "/Users/alice/.local/share/mise/installs/github-mr-lyc-idis/0.7.2/idis"
+            )),
+            Some(PathBuf::from("/Users/alice"))
+        );
+        assert_eq!(
+            infer_owner_home_from_mise_path(Path::new(
+                "/home/alice/.local/share/mise/shims/idis"
+            )),
+            Some(PathBuf::from("/home/alice"))
+        );
+        assert_eq!(
+            infer_owner_home_from_mise_path(Path::new("/usr/local/bin/idis")),
+            None
+        );
     }
 }

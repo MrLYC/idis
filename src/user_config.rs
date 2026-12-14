@@ -956,40 +956,102 @@ impl EdgeGesturesConfig {
     }
 }
 
-/// Resolve the default base directory for saved screenshots (`~/Pictures`, or home/current dir fallback).
-pub fn default_screenshot_base_dir() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        let home_path = PathBuf::from(home);
-        if !home_path.as_os_str().is_empty() {
-            return home_path.join("Pictures");
-        }
+fn is_windows_service_profile_home(path: &Path) -> bool {
+    let norm = path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let trimmed = norm.trim_end_matches('/');
+    let leaf = trimmed.rsplit('/').next().unwrap_or("");
+    matches!(leaf, "systemprofile" | "localservice" | "networkservice")
+        || trimmed.ends_with("/system32/config/systemprofile")
+        || trimmed.ends_with("/syswow64/config/systemprofile")
+}
+
+/// Infer the owning user's home directory from a config file path ending in `.config/<file>`
+/// (supporting both Windows `\` and Unix `/` separators), ignoring Windows service profiles.
+pub fn infer_home_from_config_path(config_path: &Path) -> Option<PathBuf> {
+    let raw = config_path.to_string_lossy();
+    let norm = raw.replace('\\', "/");
+    let trimmed = norm.trim_end_matches('/');
+    let (parent_norm, _file) = trimmed.rsplit_once('/')?;
+    let parent_trimmed = parent_norm.trim_end_matches('/');
+    let (grandparent_norm, parent_name) = parent_trimmed.rsplit_once('/')?;
+    if !parent_name.eq_ignore_ascii_case(".config") {
+        return None;
+    }
+    let gp_raw = raw[..grandparent_norm.len()].trim_end_matches(['/', '\\']);
+    if gp_raw.is_empty() || (gp_raw.len() == 2 && gp_raw.ends_with(':')) {
+        return None;
+    }
+    let gp = PathBuf::from(gp_raw);
+    if is_windows_service_profile_home(&gp) {
+        return None;
+    }
+    Some(gp)
+}
+
+fn resolve_effective_home_for_config(
+    env_home: Option<PathBuf>,
+    config_path: Option<&Path>,
+) -> Option<PathBuf> {
+    let env_home = env_home.filter(|p| !p.as_os_str().is_empty());
+    match env_home {
+        Some(h) if !is_windows_service_profile_home(&h) => Some(h),
+        fallback_service_home => config_path
+            .and_then(infer_home_from_config_path)
+            .or(fallback_service_home),
+    }
+}
+
+/// Resolve the default base directory for saved screenshots (`~/Pictures`, or owner home inferred
+/// from `config_path` when running under a Windows service account such as `systemprofile`).
+pub fn default_screenshot_base_dir_for_config(config_path: Option<&Path>) -> PathBuf {
+    let env_home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    if let Some(home_path) = resolve_effective_home_for_config(env_home, config_path) {
+        return home_path.join("Pictures");
     }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// Resolve a user-configured screenshot base directory (empty -> default, leading `~` expanded).
-pub fn resolve_screenshot_base_dir(configured: &str) -> PathBuf {
+/// Resolve the default base directory for saved screenshots (`~/Pictures`, or home/current dir fallback).
+pub fn default_screenshot_base_dir() -> PathBuf {
+    default_screenshot_base_dir_for_config(None)
+}
+
+/// Resolve a user-configured screenshot base directory (empty -> default, leading `~` expanded),
+/// deriving the owning user's home directory from `config_path` when running as a Windows service.
+pub fn resolve_screenshot_base_dir_for_config(
+    configured: &str,
+    config_path: Option<&Path>,
+) -> PathBuf {
     let trimmed = configured.trim();
     if trimmed.is_empty() {
-        return default_screenshot_base_dir();
+        return default_screenshot_base_dir_for_config(config_path);
     }
+    let env_home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
     if trimmed == "~" {
-        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-            if !home.is_empty() {
-                return PathBuf::from(home);
-            }
+        if let Some(home) = resolve_effective_home_for_config(env_home, config_path) {
+            return home;
         }
     } else if let Some(rest) = trimmed
         .strip_prefix("~/")
         .or_else(|| trimmed.strip_prefix("~\\"))
     {
-        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-            if !home.is_empty() {
-                return PathBuf::from(home).join(rest);
-            }
+        if let Some(home) = resolve_effective_home_for_config(env_home, config_path) {
+            return home.join(rest);
         }
     }
     PathBuf::from(trimmed)
+}
+
+/// Resolve a user-configured screenshot base directory (empty -> default, leading `~` expanded).
+pub fn resolve_screenshot_base_dir(configured: &str) -> PathBuf {
+    resolve_screenshot_base_dir_for_config(configured, None)
 }
 
 /// A named reusable configuration preset stored inside `~/.config/idis.yaml`.
@@ -2958,6 +3020,48 @@ gestures:
     keys: ctrl+notakey
 ";
         assert!(UserConfigFile::from_yaml_str(bad_hotkey_yaml).is_err());
+    }
+
+    #[test]
+    fn infer_home_from_config_path_and_windows_service_screenshot_dir_derivation() {
+        assert_eq!(
+            infer_home_from_config_path(Path::new(r"C:\Users\example\.config\idis.yaml")),
+            Some(PathBuf::from(r"C:\Users\example"))
+        );
+        assert_eq!(
+            infer_home_from_config_path(Path::new("/home/alice/.config/idis.yaml")),
+            Some(PathBuf::from("/home/alice"))
+        );
+        assert_eq!(
+            infer_home_from_config_path(Path::new(
+                r"C:\Windows\System32\config\systemprofile\.config\idis.yaml"
+            )),
+            None
+        );
+        assert_eq!(
+            infer_home_from_config_path(Path::new("/etc/idis/idis.yaml")),
+            None
+        );
+
+        let sys_profile = PathBuf::from(r"C:\Windows\System32\config\systemprofile");
+        let cfg = Path::new(r"C:\Users\example\.config\idis.yaml");
+        let resolved = resolve_effective_home_for_config(Some(sys_profile.clone()), Some(cfg));
+        assert_eq!(resolved, Some(PathBuf::from(r"C:\Users\example")));
+        assert_eq!(
+            resolved.unwrap().join("Pictures"),
+            PathBuf::from(r"C:\Users\example").join("Pictures")
+        );
+
+        // Without a user config path, service profile remains the fallback instead of empty.
+        assert_eq!(
+            resolve_effective_home_for_config(Some(sys_profile.clone()), None),
+            Some(sys_profile)
+        );
+        // Normal user HOME/USERPROFILE takes precedence over config path.
+        assert_eq!(
+            resolve_effective_home_for_config(Some(PathBuf::from("/Users/alice")), Some(cfg)),
+            Some(PathBuf::from("/Users/alice"))
+        );
     }
 
     #[test]

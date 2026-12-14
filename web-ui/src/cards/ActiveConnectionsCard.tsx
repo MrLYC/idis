@@ -1,4 +1,4 @@
-import { useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { apiPost } from '../api';
 import { CollapsibleCard } from '../components/CollapsibleCard';
 import { ConfirmButton } from '../components/ConfirmButton';
@@ -1001,6 +1001,58 @@ interface AnnotationsControlSectionProps {
   onRefresh: () => Promise<void>;
 }
 
+function useHostBrushSync(
+  annotations: AnnotationAdminSnapshot | undefined,
+  annotScreen: string,
+  onRefresh: () => Promise<void>,
+) {
+  const showToast = useToast();
+  const [annotColor, setAnnotColor] = useState(
+    () => annotations?.host_draw?.color || annotations?.host_brush_color || '#C85C5C',
+  );
+  const [annotLaser, setAnnotLaser] = useState(
+    () => Boolean(annotations?.host_draw?.laser ?? annotations?.host_brush_laser ?? false),
+  );
+  const brushSyncSeqRef = useRef(0);
+
+  const serverBrushColor = annotations?.host_draw?.color || annotations?.host_brush_color;
+  const serverBrushLaser = annotations?.host_draw?.laser ?? annotations?.host_brush_laser;
+  useEffect(() => {
+    if (serverBrushColor) setAnnotColor(serverBrushColor);
+  }, [serverBrushColor]);
+  useEffect(() => {
+    if (typeof serverBrushLaser === 'boolean') setAnnotLaser(serverBrushLaser);
+  }, [serverBrushLaser]);
+
+  const syncHostBrush = async (nextColor: string, nextLaser: boolean) => {
+    const seq = ++brushSyncSeqRef.current;
+    const r = await apiPost('/api/admin/annotations/host-draw', {
+      screen_id: annotations?.host_draw?.screen_id || annotScreen,
+      color: nextColor,
+      laser: nextLaser,
+    });
+    if (seq !== brushSyncSeqRef.current) return;
+    if (!r.ok) {
+      showToast(r.data?.error || '更新本机画笔样式失败', 'err');
+      return;
+    }
+    await onRefresh();
+  };
+
+  return {
+    annotColor,
+    annotLaser,
+    selectHostColor: (hex: string) => {
+      setAnnotColor(hex);
+      void syncHostBrush(hex, annotLaser);
+    },
+    toggleHostLaser: (checked: boolean) => {
+      setAnnotLaser(checked);
+      void syncHostBrush(annotColor, checked);
+    },
+  };
+}
+
 function AnnotationsControlSection({
   allowAnnotations,
   annotationRequireApproval,
@@ -1014,9 +1066,12 @@ function AnnotationsControlSection({
 }: AnnotationsControlSectionProps) {
   const showToast = useToast();
   const [annotScreen, setAnnotScreen] = useState('main');
-  const [annotColor, setAnnotColor] = useState('#C85C5C');
-  const [annotLaser, setAnnotLaser] = useState(false);
   const [annotBusy, setAnnotBusy] = useState(false);
+  const { annotColor, annotLaser, selectHostColor, toggleHostLaser } = useHostBrushSync(
+    annotations,
+    annotScreen,
+    onRefresh,
+  );
 
   const annotMode: AnnotPermissionMode | null = !allowAnnotations
     ? null
@@ -1119,14 +1174,14 @@ function AnnotationsControlSection({
           palette={annotPalette}
           paletteNames={annotPaletteNames}
           selectedColor={annotColor}
-          onSelect={setAnnotColor}
+          onSelect={selectHostColor}
         />
         <label class="row" style={{ gap: '4px', fontSize: '12px', cursor: 'pointer' }}>
           <input
             id="annotHostLaserChk"
             type="checkbox"
             checked={annotLaser}
-            onChange={(e) => setAnnotLaser((e.currentTarget as HTMLInputElement).checked)}
+            onChange={(e) => toggleHostLaser((e.currentTarget as HTMLInputElement).checked)}
           />
           <span>激光笔</span>
         </label>

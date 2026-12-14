@@ -171,6 +171,9 @@ pub struct AnnotationStore {
     /// Maps `(screen_id, author_id)` -> currently active in-progress stroke ID.
     active_by_author: HashMap<(String, u64), u64>,
     pub host_draw: Option<HostDrawState>,
+    pub host_brush_color: String,
+    pub host_brush_width: f32,
+    pub host_brush_laser: bool,
 }
 
 impl Default for AnnotationStore {
@@ -181,6 +184,9 @@ impl Default for AnnotationStore {
             strokes_by_screen: HashMap::new(),
             active_by_author: HashMap::new(),
             host_draw: None,
+            host_brush_color: HOST_ANNOTATION_COLOR.to_string(),
+            host_brush_width: 4.5,
+            host_brush_laser: false,
         }
     }
 }

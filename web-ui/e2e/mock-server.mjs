@@ -212,6 +212,20 @@ export function createInitialMockState() {
       mux_misses: 0,
       inactive_reason: null,
     },
+    annotations: {
+      enabled: true,
+      require_approval: false,
+      exit_hotkey: 'esc',
+      native_overlay_supported: true,
+      host_hotkeys_supported: true,
+      host_brush_color: '#C85C5C',
+      host_brush_laser: false,
+      host_draw: null,
+      screens: [],
+      total_strokes: 0,
+      palette: ['#C85C5C', '#5286B8', '#689373', '#C49A48', '#8F76AA', '#4E9A96'],
+      palette_names: ['茜红', '霁蓝', '竹青', '秋香', '紫棠', '天青'],
+    },
     screens: [
       { id: 'main', kind: 'main', name: '电脑主屏幕', width: 1440, height: 900, x: 0, y: 0, display_id: 1, is_main: true },
       { id: 'display:2', kind: 'display', name: '外接显示器 1', width: 2560, height: 1440, x: -2560, y: 0, display_id: 2, is_main: false },
@@ -1117,6 +1131,28 @@ export async function startMockAdminServer() {
     }
     if (p === '/api/admin/displays/identify') {
       return sendJson(res, 200, { ok: true, count: 1 + state.virtual_displays.length, displays: [] });
+    }
+    if (p === '/api/admin/annotations/host-draw') {
+      const a = state.annotations;
+      if (typeof body.color === 'string' && body.color) a.host_brush_color = body.color;
+      if (typeof body.laser === 'boolean') a.host_brush_laser = body.laser;
+      if (typeof body.enabled === 'boolean') {
+        if (body.enabled) {
+          a.host_draw = {
+            screen_id: body.screen_id || 'main',
+            display_id: 1,
+            color: a.host_brush_color,
+            width: typeof body.width === 'number' ? body.width : 4.5,
+            laser: a.host_brush_laser,
+          };
+        } else {
+          a.host_draw = null;
+        }
+      } else if (a.host_draw) {
+        a.host_draw.color = a.host_brush_color;
+        a.host_draw.laser = a.host_brush_laser;
+      }
+      return sendJson(res, 200, { ok: true, annotations: a });
     }
     if (p === '/api/admin/windows/privacy-blur') {
       const set = new Set(state.settings.privacy_blurred_windows || []);

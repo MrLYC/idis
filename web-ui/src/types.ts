@@ -651,6 +651,8 @@ export interface AnnotationAdminSnapshot {
   exit_hotkey?: string;
   native_overlay_supported: boolean;
   host_hotkeys_supported?: boolean;
+  host_brush_color?: string;
+  host_brush_laser?: boolean;
   host_draw?: AnnotationHostDrawState | null;
   screens: AnnotationScreenSummary[];
   total_strokes: number;

@@ -13969,6 +13969,9 @@ fn v082_window_mask_rules_ipad_draw_status_card_metrics_and_diagnostics_e2e() {
     thread::sleep(Duration::from_millis(80));
 
     // 4) Host draw ON emits transient OSD and NEVER emits persistent draw_pill;
+    //    live brush color & laser updates via POST /api/admin/annotations/host-draw (without `enabled`)
+    //    take effect immediately on active host_draw + native overlay without re-emitting OSD,
+    //    and are remembered for subsequent ToggleHostDraw re-entry;
     //    GlobalHotkeyAction::ShowScreenStatus pushes status_card to Host HUD!
     mock.recorded_host_hud_updates.lock().unwrap().clear();
     let (chd, _, bhd) = phase2_http_call(
@@ -13990,6 +13993,59 @@ fn v082_window_mask_rules_ipad_draw_status_card_metrics_and_diagnostics_e2e() {
             "Host HUD must never emit persistent draw_pill"
         );
     }
+
+    mock.recorded_annotation_updates.lock().unwrap().clear();
+    mock.recorded_host_hud_updates.lock().unwrap().clear();
+    let (cbu, _, bbu) = phase2_http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/annotations/host-draw",
+        Some(&admin_cookie),
+        Some(r##"{"screen_id":"main","color":"#5286B8","laser":true}"##),
+    );
+    assert_eq!(cbu, 200, "live host brush update failed: {bbu}");
+    let snap_after_brush = reg.annotation_admin_snapshot();
+    assert_eq!(snap_after_brush.host_brush_color, "#5286B8");
+    assert!(snap_after_brush.host_brush_laser);
+    let hd_after_brush = snap_after_brush.host_draw.as_ref().expect("host_draw stays active");
+    assert_eq!(hd_after_brush.color, "#5286B8");
+    assert!(hd_after_brush.laser);
+    assert!(
+        mock.recorded_annotation_updates
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, j)| j.contains(r##""draw_color":"#5286B8""##) && j.contains(r#""draw_laser":true"#)),
+        "live brush update must push updated draw_color & draw_laser to native overlay immediately"
+    );
+    assert!(
+        mock.recorded_host_hud_updates
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, j)| !j.contains("已开启本机涂鸦")),
+        "live brush update must not spam start-draw OSD"
+    );
+    // Pause and re-enable without color/laser (as ToggleHostDraw hotkey does) -> preserves chosen color & laser
+    let (cpause, _, _) = phase2_http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/annotations/host-draw",
+        Some(&admin_cookie),
+        Some(r#"{"screen_id":"main","enabled":false}"#),
+    );
+    assert_eq!(cpause, 200);
+    let (cresume, _, _) = phase2_http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/annotations/host-draw",
+        Some(&admin_cookie),
+        Some(r#"{"screen_id":"main","enabled":true}"#),
+    );
+    assert_eq!(cresume, 200);
+    let hd_resumed = reg.annotation_admin_snapshot().host_draw.expect("host_draw resumed");
+    assert_eq!(hd_resumed.color, "#5286B8", "resumed host_draw must remember chosen color");
+    assert!(hd_resumed.laser, "resumed host_draw must remember laser pen state");
 
     mock.recorded_host_hud_updates.lock().unwrap().clear();
     let (ct, _, bt) = phase2_http_call(

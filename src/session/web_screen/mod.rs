@@ -16,6 +16,8 @@ pub struct AnnotationAdminView {
     pub exit_hotkey: String,
     pub native_overlay_supported: bool,
     pub host_hotkeys_supported: bool,
+    pub host_brush_color: String,
+    pub host_brush_laser: bool,
     pub host_draw: Option<crate::session::annotation::HostDrawState>,
     pub screens: Vec<crate::session::annotation::AnnotationScreenSummary>,
     pub total_strokes: usize,
@@ -2777,6 +2779,49 @@ impl SessionRegistry {
         }
     }
 
+    pub fn admin_update_host_brush(
+        &self,
+        color: Option<&str>,
+        width: Option<f32>,
+        laser: Option<bool>,
+    ) -> AnnotationAdminView {
+        let active_target = {
+            let mut store = self.annotations.lock().unwrap();
+            if let Some(raw_c) = color {
+                store.host_brush_color = crate::session::annotation::sanitize_hex_color(
+                    Some(raw_c),
+                    &store.host_brush_color,
+                );
+            }
+            if let Some(w) = width {
+                store.host_brush_width = crate::session::annotation::clamp_stroke_width(w);
+            }
+            if let Some(l) = laser {
+                store.host_brush_laser = l;
+            }
+            let next_color = store.host_brush_color.clone();
+            let next_width = store.host_brush_width;
+            let next_laser = store.host_brush_laser;
+            if let Some(ref mut hd) = store.host_draw {
+                hd.color = next_color;
+                hd.width = next_width;
+                hd.laser = next_laser;
+                let target = (hd.screen_id.clone(), hd.display_id);
+                let ver = store.touch();
+                self.annotation_version.store(ver, Ordering::Release);
+                Some(target)
+            } else {
+                None
+            }
+        };
+        if let Some((sid, did)) = active_target {
+            self.push_native_overlay_for_screen(&sid, Some(did));
+            self.wake_web_annotation_subscribers();
+            self.notify_lifecycle_wakeup();
+        }
+        self.annotation_admin_snapshot()
+    }
+
     pub fn admin_set_host_draw(
         &self,
         screen_id: &str,
@@ -2801,14 +2846,23 @@ impl SessionRegistry {
                 .ok_or_else(|| anyhow!("目标屏幕当前未在线或未激活: {sid}"))?;
             // Release any held remote mouse drag when host enters local drawing mode.
             self.release_web_controller_stuck_mouse();
-            let eff_color = crate::session::annotation::sanitize_hex_color(
-                color,
-                crate::session::annotation::HOST_ANNOTATION_COLOR,
-            );
-            let eff_width = crate::session::annotation::clamp_stroke_width(width.unwrap_or(4.5));
-            let eff_laser = laser.unwrap_or(false);
             let prev_hd = {
                 let mut store = self.annotations.lock().unwrap();
+                if let Some(raw_c) = color {
+                    store.host_brush_color = crate::session::annotation::sanitize_hex_color(
+                        Some(raw_c),
+                        &store.host_brush_color,
+                    );
+                }
+                if let Some(w) = width {
+                    store.host_brush_width = crate::session::annotation::clamp_stroke_width(w);
+                }
+                if let Some(l) = laser {
+                    store.host_brush_laser = l;
+                }
+                let eff_color = store.host_brush_color.clone();
+                let eff_width = store.host_brush_width;
+                let eff_laser = store.host_brush_laser;
                 let prev = store.host_draw.take();
                 self.host_draw_lock_epoch
                     .store(self.lock_state_epoch.load(Ordering::Acquire), Ordering::Release);
@@ -2824,20 +2878,25 @@ impl SessionRegistry {
                 self.annotation_version.store(ver, Ordering::Release);
                 prev
             };
+            let was_same_display = prev_hd
+                .as_ref()
+                .is_some_and(|prev| prev.display_id == display_id);
             if let Some(prev) = prev_hd {
                 if prev.display_id != display_id {
                     self.push_native_overlay_for_screen(&prev.screen_id, Some(prev.display_id));
                 }
             }
             self.push_native_overlay_for_screen(&sid, Some(display_id));
-            let (_, _, exit_label) =
-                resolve_exit_hotkey_overlay_fields(&self.exit_annotation_hotkey());
-            self.emit_host_hud_osd_with_duration(
-                display_id,
-                format!("已开启本机涂鸦（按 {exit_label} 退出）"),
-                "annotation",
-                1_600,
-            );
+            if !was_same_display {
+                let (_, _, exit_label) =
+                    resolve_exit_hotkey_overlay_fields(&self.exit_annotation_hotkey());
+                self.emit_host_hud_osd_with_duration(
+                    display_id,
+                    format!("已开启本机涂鸦（按 {exit_label} 退出）"),
+                    "annotation",
+                    1_600,
+                );
+            }
             self.refresh_all_host_huds();
             self.wake_web_annotation_subscribers();
             self.notify_lifecycle_wakeup();
@@ -2983,6 +3042,8 @@ impl SessionRegistry {
         store.prune_expired_lasers(now_ms);
         let (screens, total_strokes) = store.screen_summaries(now_ms);
         let host_draw = store.host_draw.clone();
+        let host_brush_color = store.host_brush_color.clone();
+        let host_brush_laser = store.host_brush_laser;
         drop(store);
         AnnotationAdminView {
             enabled: self.is_annotations_allowed(),
@@ -2990,6 +3051,8 @@ impl SessionRegistry {
             exit_hotkey: self.exit_annotation_hotkey(),
             native_overlay_supported: self.backend.supports_native_annotation_overlay(),
             host_hotkeys_supported: self.backend.supports_global_hotkeys(),
+            host_brush_color,
+            host_brush_laser,
             host_draw,
             screens,
             total_strokes,

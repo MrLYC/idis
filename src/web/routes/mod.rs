@@ -2461,7 +2461,8 @@ fn handle_admin_annotations_host_draw(ctx: &mut RouteCtx) -> Result<()> {
     struct Req {
         #[serde(default)]
         screen_id: Option<String>,
-        enabled: bool,
+        #[serde(default)]
+        enabled: Option<bool>,
         #[serde(default)]
         color: Option<String>,
         #[serde(default)]
@@ -2471,14 +2472,24 @@ fn handle_admin_annotations_host_draw(ctx: &mut RouteCtx) -> Result<()> {
     }
     match serde_json::from_slice::<Req>(&ctx.req.body) {
         Ok(p) => {
-            let sid = p.screen_id.as_deref().unwrap_or("main");
-            match ctx.state.registry.admin_set_host_draw(
-                sid,
-                p.enabled,
-                p.color.as_deref(),
-                p.width,
-                p.laser,
-            ) {
+            let res = match p.enabled {
+                Some(enabled) => {
+                    let sid = p.screen_id.as_deref().unwrap_or("main");
+                    ctx.state.registry.admin_set_host_draw(
+                        sid,
+                        enabled,
+                        p.color.as_deref(),
+                        p.width,
+                        p.laser,
+                    )
+                }
+                None => Ok(ctx.state.registry.admin_update_host_brush(
+                    p.color.as_deref(),
+                    p.width,
+                    p.laser,
+                )),
+            };
+            match res {
                 Ok(snap) => send_json(
                     &mut ctx.stream,
                     "200 OK",

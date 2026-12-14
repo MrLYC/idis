@@ -1293,6 +1293,41 @@ async function main() {
     assert.equal(await page.locator('#btnAnnotAdminClear').innerText(), '清屏');
     assert.equal(await page.locator('#btnAnnotAdminClearAll').innerText(), '退出');
 
+    // Live host brush color & laser pen updates POST immediately to /api/admin/annotations/host-draw
+    srv.requests.length = 0;
+    await page.locator('#annotationControlSection button[aria-label="霁蓝"]').click();
+    await page.waitForFunction(
+      () => document.querySelector('#annotationControlSection button[aria-label="霁蓝"]')?.getAttribute('aria-pressed') === 'true',
+      undefined,
+      { timeout: 3000 }
+    );
+    await page.locator('#annotHostLaserChk').check();
+    await page.waitForFunction(
+      () => Boolean(document.querySelector('#annotHostLaserChk')?.checked),
+      undefined,
+      { timeout: 3000 }
+    );
+    assert.ok(
+      srv.requests.some(
+        (r) =>
+          r.path === '/api/admin/annotations/host-draw' &&
+          r.body.enabled === undefined &&
+          r.body.color === '#5286B8'
+      ),
+      'clicking host color swatch must immediately POST live brush color to /api/admin/annotations/host-draw'
+    );
+    assert.ok(
+      srv.requests.some(
+        (r) =>
+          r.path === '/api/admin/annotations/host-draw' &&
+          r.body.enabled === undefined &&
+          r.body.laser === true
+      ),
+      'toggling host laser checkbox must immediately POST live laser flag to /api/admin/annotations/host-draw'
+    );
+    assert.equal(srv.state.annotations.host_brush_color, '#5286B8');
+    assert.equal(srv.state.annotations.host_brush_laser, true);
+
     srv.requests.length = 0;
     await page.locator('#annotModeChips .sku-chip:has-text("需审批")').click();
     await page.waitForFunction(() => {

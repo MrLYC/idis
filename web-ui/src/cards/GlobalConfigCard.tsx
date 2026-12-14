@@ -25,6 +25,8 @@ interface GlobalConfigCardProps {
 
 interface GlobalConfigDraft {
   portIdleSecs: string;
+  dynamicPortMin: string;
+  dynamicPortMax: string;
   wifiSendTimeoutSecs: string;
   adminCookieTtlHours: string;
   maxExt: string;
@@ -43,6 +45,8 @@ interface GlobalConfigDraft {
 
 interface ParsedGlobalConfigValues {
   portIdle: number;
+  dynamicPortMin: number;
+  dynamicPortMax: number;
   wifiSendTimeout: number;
   adminCookieTtl: number;
   maxExt: number;
@@ -121,6 +125,9 @@ const DEFAULT_LOW_POWER_POLICY: LowPowerConfig = {
   polling: { main_loop_ms: 500, cursor_poll_ms: 50, usb_retry_ms: 3000, admin_poll_ms: 5000 },
 };
 
+const DEFAULT_DYNAMIC_PORT_MIN = 53434;
+const DEFAULT_DYNAMIC_PORT_MAX = 59898;
+
 function findActiveNumericChip(raw: string, presets: { value: number }[]): number {
   const parsed = Number(raw);
   return Number.isInteger(parsed) && presets.some((pr) => pr.value === parsed) ? parsed : -1;
@@ -133,6 +140,8 @@ function buildGlobalServerDraft(state: AdminState): GlobalConfigDraft {
   const hud = s.host_hud;
   return {
     portIdleSecs: String(s.port_idle_close_secs ?? c.port_idle_close_secs ?? 0),
+    dynamicPortMin: String(s.dynamic_port_min ?? DEFAULT_DYNAMIC_PORT_MIN),
+    dynamicPortMax: String(s.dynamic_port_max ?? DEFAULT_DYNAMIC_PORT_MAX),
     wifiSendTimeoutSecs: String(s.wifi_send_timeout_secs ?? 8),
     adminCookieTtlHours: String(s.admin_cookie_ttl_hours ?? 720),
     maxExt: String(s.max_extended_screens ?? 2),
@@ -264,10 +273,22 @@ function validateGlobalPolling(main: number, cursor: number, usb: number, admin:
   );
 }
 
+function validateDynamicPortBounds(minPort: number, maxPort: number): string | null {
+  if (!validateIntRange(minPort, 1024, 65535) || !validateIntRange(maxPort, 1024, 65535)) {
+    return '随机端口范围需在 1024 ~ 65535 之间';
+  }
+  if (maxPort < minPort || maxPort - minPort + 1 < 3) {
+    return '随机端口范围至少需要包含 3 个端口（起始值 ≤ 结束值 - 2）';
+  }
+  return null;
+}
+
 function validateGlobalConfigDraft(
   draft: GlobalConfigDraft,
 ): { ok: true; values: ParsedGlobalConfigValues } | { ok: false; error: string } {
   const portIdle = Number(draft.portIdleSecs);
+  const dynamicPortMin = Number(draft.dynamicPortMin);
+  const dynamicPortMax = Number(draft.dynamicPortMax);
   const wifiSendTimeout = Number(draft.wifiSendTimeoutSecs);
   const adminCookieTtl = Number(draft.adminCookieTtlHours);
   const maxExt = Number(draft.maxExt);
@@ -280,6 +301,10 @@ function validateGlobalConfigDraft(
 
   if (!validateIntRange(portIdle, 0, 86400)) {
     return { ok: false, error: '端口空闲自动关闭需在 0 ~ 86400 秒之间' };
+  }
+  const portRangeErr = validateDynamicPortBounds(dynamicPortMin, dynamicPortMax);
+  if (portRangeErr) {
+    return { ok: false, error: portRangeErr };
   }
   if (!validateIntRange(wifiSendTimeout, 3, 30)) {
     return { ok: false, error: 'Wi-Fi 写超时断连容忍需在 3 ~ 30 秒之间' };
@@ -301,7 +326,20 @@ function validateGlobalConfigDraft(
   }
   return {
     ok: true,
-    values: { portIdle, wifiSendTimeout, adminCookieTtl, maxExt, lockDelay, autoLock, main, cursor, usb, admin },
+    values: {
+      portIdle,
+      dynamicPortMin,
+      dynamicPortMax,
+      wifiSendTimeout,
+      adminCookieTtl,
+      maxExt,
+      lockDelay,
+      autoLock,
+      main,
+      cursor,
+      usb,
+      admin,
+    },
   };
 }
 
@@ -328,6 +366,13 @@ function buildGlobalConfigPayload(
 ): Record<string, unknown> {
   const payload: Record<string, unknown> = {};
   if (v.portIdle !== Number(serverDraft.portIdleSecs)) payload.port_idle_close_secs = v.portIdle;
+  if (
+    v.dynamicPortMin !== Number(serverDraft.dynamicPortMin) ||
+    v.dynamicPortMax !== Number(serverDraft.dynamicPortMax)
+  ) {
+    payload.dynamic_port_min = v.dynamicPortMin;
+    payload.dynamic_port_max = v.dynamicPortMax;
+  }
   if (v.wifiSendTimeout !== Number(serverDraft.wifiSendTimeoutSecs)) {
     payload.wifi_send_timeout_secs = v.wifiSendTimeout;
   }
@@ -508,6 +553,57 @@ function ConnectionSecurityGroup({
             onKeyDown={(e) => { if (e.key === 'Enter') onSave(); }}
           />
           <span style={{ color: 'var(--muted)', fontSize: '12px' }}>秒</span>
+        </div>
+      </div>
+
+      <div class="config-item">
+        <div class="row" style={{ justifyContent: 'space-between', gap: '6px' }}>
+          <span class="config-sub-label">iPad 与网页随机端口范围</span>
+          {(draft.dynamicPortMin !== String(DEFAULT_DYNAMIC_PORT_MIN) ||
+            draft.dynamicPortMax !== String(DEFAULT_DYNAMIC_PORT_MAX)) && (
+            <button
+              type="button"
+              id="btnResetDynamicPortRange"
+              style={{ padding: '2px 7px', fontSize: '11px' }}
+              onClick={() =>
+                patchDraft({
+                  dynamicPortMin: String(DEFAULT_DYNAMIC_PORT_MIN),
+                  dynamicPortMax: String(DEFAULT_DYNAMIC_PORT_MAX),
+                })
+              }
+            >
+              恢复默认
+            </button>
+          )}
+        </div>
+        <div class="row" style={{ gap: '6px', alignItems: 'center' }}>
+          <input
+            id="dynamicPortMinInput"
+            type="number"
+            min={1024}
+            max={65533}
+            style={{ width: '88px', minWidth: '84px', padding: '4px 8px', fontSize: '12px' }}
+            title="随机端口起始值（1024 ~ 65533）"
+            value={draft.dynamicPortMin}
+            onInput={(e) => patchDraft({ dynamicPortMin: (e.currentTarget as HTMLInputElement).value })}
+            onKeyDown={(e) => { if (e.key === 'Enter') onSave(); }}
+          />
+          <span style={{ color: 'var(--muted)', fontSize: '12px' }}>–</span>
+          <input
+            id="dynamicPortMaxInput"
+            type="number"
+            min={1026}
+            max={65535}
+            style={{ width: '88px', minWidth: '84px', padding: '4px 8px', fontSize: '12px' }}
+            title="随机端口结束值（至少大于起始值 2）"
+            value={draft.dynamicPortMax}
+            onInput={(e) => patchDraft({ dynamicPortMax: (e.currentTarget as HTMLInputElement).value })}
+            onKeyDown={(e) => { if (e.key === 'Enter') onSave(); }}
+          />
+          <span style={{ color: 'var(--muted)', fontSize: '12px' }}>默认 53434–59898</span>
+        </div>
+        <div class="config-hint">
+          iPad Wi-Fi 与外部网页副屏均在此范围内随机分配 TCP 端口（至少 3 个端口），方便系统防火墙按段放行；保存后空闲端口自动重绑。
         </div>
       </div>
 
@@ -1401,6 +1497,8 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
       markSaved({
         ...draft,
         portIdleSecs: String(v.portIdle),
+        dynamicPortMin: String(v.dynamicPortMin),
+        dynamicPortMax: String(v.dynamicPortMax),
         wifiSendTimeoutSecs: String(v.wifiSendTimeout),
         adminCookieTtlHours: String(v.adminCookieTtl),
         maxExt: String(v.maxExt),

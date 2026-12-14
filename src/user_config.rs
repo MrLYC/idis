@@ -41,6 +41,68 @@ pub const DEFAULT_WIFI_SEND_TIMEOUT_SECS: u64 = 8;
 pub const MIN_WIFI_SEND_TIMEOUT_SECS: u64 = 3;
 pub const MAX_WIFI_SEND_TIMEOUT_SECS: u64 = 30;
 
+pub const DEFAULT_DYNAMIC_PORT_MIN: u16 = 53434;
+pub const DEFAULT_DYNAMIC_PORT_MAX: u16 = 59898;
+pub const MIN_DYNAMIC_PORT: u16 = 1024;
+pub const MIN_DYNAMIC_PORT_SPAN: u16 = 3;
+
+pub fn default_dynamic_port_min() -> u16 {
+    DEFAULT_DYNAMIC_PORT_MIN
+}
+
+pub fn default_dynamic_port_max() -> u16 {
+    DEFAULT_DYNAMIC_PORT_MAX
+}
+
+fn is_default_dynamic_port_min(v: &u16) -> bool {
+    *v == DEFAULT_DYNAMIC_PORT_MIN
+}
+
+fn is_default_dynamic_port_max(v: &u16) -> bool {
+    *v == DEFAULT_DYNAMIC_PORT_MAX
+}
+
+/// Validate a dynamic random TCP port range `(min, max)` shared by iPad Wi-Fi and Web Viewer listeners.
+/// Requires non-privileged ports (`>= 1024`) and at least 3 ports (`max - min + 1 >= 3`) so telemetry,
+/// data, and Web Viewer listeners can all bind simultaneously.
+pub fn normalize_dynamic_port_range(min: u16, max: u16) -> Result<(u16, u16)> {
+    if min < MIN_DYNAMIC_PORT {
+        return Err(anyhow!(
+            "随机端口起始值不能小于 {MIN_DYNAMIC_PORT}（避免占用系统特权端口），当前: {min}"
+        ));
+    }
+    if max < min {
+        return Err(anyhow!(
+            "随机端口结束值（{max}）不能小于起始值（{min}）"
+        ));
+    }
+    if u32::from(max) - u32::from(min) + 1 < u32::from(MIN_DYNAMIC_PORT_SPAN) {
+        return Err(anyhow!(
+            "随机端口范围至少需要包含 {MIN_DYNAMIC_PORT_SPAN} 个端口（供 iPad 控制/数据与网页副屏同时监听），当前: {min}-{max}"
+        ));
+    }
+    Ok((min, max))
+}
+
+/// Parse `"MIN-MAX"` (e.g. `"53434-59898"`) into a validated `(min, max)` port range.
+pub fn parse_dynamic_port_range(raw: &str) -> Result<(u16, u16)> {
+    let trimmed = raw.trim();
+    let Some((lhs, rhs)) = trimmed.split_once('-') else {
+        return Err(anyhow!(
+            "随机端口范围格式无效: {trimmed:?}（应为 起始端口-结束端口，如 53434-59898）"
+        ));
+    };
+    let min: u16 = lhs
+        .trim()
+        .parse()
+        .with_context(|| format!("随机端口起始值无效: {:?}", lhs.trim()))?;
+    let max: u16 = rhs
+        .trim()
+        .parse()
+        .with_context(|| format!("随机端口结束值无效: {:?}", rhs.trim()))?;
+    normalize_dynamic_port_range(min, max)
+}
+
 fn default_wifi_send_timeout_secs() -> u64 {
     DEFAULT_WIFI_SEND_TIMEOUT_SECS
 }
@@ -2380,6 +2442,18 @@ pub struct UserConfigFile {
     pub auto_lock_on_disconnect_secs: u64,
     #[serde(default = "default_port_idle_close_secs")]
     pub port_idle_close_secs: u64,
+    /// Dynamic random TCP port range lower bound for iPad Wi-Fi & Web Viewer (default: 53434).
+    #[serde(
+        default = "default_dynamic_port_min",
+        skip_serializing_if = "is_default_dynamic_port_min"
+    )]
+    pub dynamic_port_min: u16,
+    /// Dynamic random TCP port range upper bound for iPad Wi-Fi & Web Viewer (default: 59898).
+    #[serde(
+        default = "default_dynamic_port_max",
+        skip_serializing_if = "is_default_dynamic_port_max"
+    )]
+    pub dynamic_port_max: u16,
     /// Per-frame Wi-Fi TCP write timeout (`SO_SNDTIMEO`) in seconds before disconnecting a stalled
     /// data channel to avoid half-frame desync (default: 8s; range: 3..=30s).
     #[serde(default = "default_wifi_send_timeout_secs")]
@@ -2475,6 +2549,8 @@ impl Default for UserConfigFile {
             lock_delay_secs: default_lock_delay_secs(),
             auto_lock_on_disconnect_secs: 0,
             port_idle_close_secs: default_port_idle_close_secs(),
+            dynamic_port_min: default_dynamic_port_min(),
+            dynamic_port_max: default_dynamic_port_max(),
             wifi_send_timeout_secs: default_wifi_send_timeout_secs(),
             power_policy: PowerPolicyConfig::default(),
             web_independent_screen: false,
@@ -2595,6 +2671,10 @@ impl UserConfigFile {
         self.lock_delay_secs = self.lock_delay_secs.min(3600);
         self.auto_lock_on_disconnect_secs = self.auto_lock_on_disconnect_secs.min(3600);
         self.port_idle_close_secs = self.port_idle_close_secs.min(86_400);
+        let (dp_min, dp_max) =
+            normalize_dynamic_port_range(self.dynamic_port_min, self.dynamic_port_max)?;
+        self.dynamic_port_min = dp_min;
+        self.dynamic_port_max = dp_max;
         self.wifi_send_timeout_secs = self
             .wifi_send_timeout_secs
             .clamp(MIN_WIFI_SEND_TIMEOUT_SECS, MAX_WIFI_SEND_TIMEOUT_SECS);
@@ -3364,6 +3444,26 @@ gestures:
         assert_eq!(def.window_mask_color, DEFAULT_WINDOW_MASK_COLOR);
         assert!(def.window_mask_groups.is_empty());
         assert_eq!(def.hotkey_record_cancel_key, "esc");
+        assert_eq!(def.dynamic_port_min, 53434);
+        assert_eq!(def.dynamic_port_max, 59898);
+
+        // Dynamic random TCP port range validation & YAML round-trip
+        assert_eq!(parse_dynamic_port_range("53434-59898").unwrap(), (53434, 59898));
+        assert_eq!(parse_dynamic_port_range(" 54000 - 54002 ").unwrap(), (54000, 54002));
+        assert!(normalize_dynamic_port_range(80, 59898).is_err());
+        assert!(normalize_dynamic_port_range(55000, 54999).is_err());
+        assert!(normalize_dynamic_port_range(55000, 55001).is_err());
+        assert!(parse_dynamic_port_range("55000").is_err());
+        let custom_pr = UserConfigFile {
+            dynamic_port_min: 54000,
+            dynamic_port_max: 54500,
+            ..Default::default()
+        };
+        let pr_yaml = custom_pr.to_yaml_string().unwrap();
+        assert!(pr_yaml.contains("dynamic_port_min: 54000"));
+        assert!(pr_yaml.contains("dynamic_port_max: 54500"));
+        let pr_back = UserConfigFile::from_yaml_str(&pr_yaml).unwrap();
+        assert_eq!((pr_back.dynamic_port_min, pr_back.dynamic_port_max), (54000, 54500));
 
         // Window mask style & color normalization
         for style in VALID_WINDOW_MASK_STYLES {

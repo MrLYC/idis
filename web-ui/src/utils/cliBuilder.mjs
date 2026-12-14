@@ -98,6 +98,11 @@ function appendLockAndTimeoutFlags(ctx) {
   pushIfNotDefault(ctx, '--ping-timeout-secs', c.ping_timeout_secs, 20);
   pushIfNotDefault(ctx, '--idle-exit-secs', c.idle_exit_secs, 300);
   pushIfNotDefault(ctx, '--port-idle-close-secs', pickSetting(s.port_idle_close_secs, c.port_idle_close_secs), 300);
+  const dpMin = pickSetting(s.dynamic_port_min, c.dynamic_port_min) ?? 53434;
+  const dpMax = pickSetting(s.dynamic_port_max, c.dynamic_port_max) ?? 59898;
+  if (dpMin !== 53434 || dpMax !== 59898) {
+    ctx.pushFlag('--dynamic-port-range', `${dpMin}-${dpMax}`);
+  }
   pushIfNotDefault(ctx, '--wifi-send-timeout-secs', pickSetting(s.wifi_send_timeout_secs, c.wifi_send_timeout_secs), 8);
 }
 

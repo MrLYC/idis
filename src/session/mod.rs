@@ -529,6 +529,7 @@ pub struct SessionRegistry {
     auto_lock_on_disconnect_secs: Arc<AtomicU64>,
     auto_lock_deadline: Arc<Mutex<Option<Instant>>>,
     port_idle_close_secs: AtomicU64,
+    dynamic_port_range: Mutex<(u16, u16)>,
     wifi_send_timeout_secs: Arc<AtomicU64>,
     power_policy: Mutex<crate::user_config::PowerPolicyConfig>,
     last_observed_power_source: Mutex<Option<crate::platform::PowerSourceKind>>,
@@ -598,6 +599,7 @@ struct ResolvedPolicySettings {
     lock_delay_secs: u64,
     auto_lock_on_disconnect_secs: u64,
     port_idle_close_secs: u64,
+    dynamic_port_range: (u16, u16),
     wifi_send_timeout_secs: u64,
     power_policy: crate::user_config::PowerPolicyConfig,
     trust_ttl_hours: u64,
@@ -1228,6 +1230,21 @@ fn resolve_policy_settings(
         config.port_idle_close_secs,
     )
     .min(86_400);
+    let cli_dynamic_ports = config.dynamic_port_bounds();
+    let default_dynamic_ports = (
+        crate::user_config::DEFAULT_DYNAMIC_PORT_MIN,
+        crate::user_config::DEFAULT_DYNAMIC_PORT_MAX,
+    );
+    let dynamic_port_range = resolve_cli_or_saved(
+        "--dynamic-port-range",
+        cli_dynamic_ports,
+        default_dynamic_ports,
+        loaded_yaml.map(|y| (y.dynamic_port_min, y.dynamic_port_max)),
+        cli_dynamic_ports,
+    );
+    let dynamic_port_range =
+        crate::user_config::normalize_dynamic_port_range(dynamic_port_range.0, dynamic_port_range.1)
+            .unwrap_or(default_dynamic_ports);
     let wifi_send_timeout_secs = resolve_cli_or_saved(
         "--wifi-send-timeout-secs",
         config.wifi_send_timeout_secs,
@@ -1275,6 +1292,7 @@ fn resolve_policy_settings(
         lock_delay_secs,
         auto_lock_on_disconnect_secs,
         port_idle_close_secs,
+        dynamic_port_range,
         wifi_send_timeout_secs,
         power_policy,
         trust_ttl_hours,
@@ -1941,6 +1959,7 @@ impl SessionRegistry {
             )),
             auto_lock_deadline: Arc::new(Mutex::new(None)),
             port_idle_close_secs: AtomicU64::new(policies.port_idle_close_secs),
+            dynamic_port_range: Mutex::new(policies.dynamic_port_range),
             wifi_send_timeout_secs: Arc::new(AtomicU64::new(policies.wifi_send_timeout_secs)),
             power_policy: Mutex::new(policies.power_policy),
             last_observed_power_source: Mutex::new(init_power_source),
@@ -2210,6 +2229,34 @@ impl SessionRegistry {
             self.persist_config_patch(|c| c.port_idle_close_secs = clamped);
         }
         self.notify_lifecycle_wakeup();
+    }
+
+    pub fn dynamic_port_range(&self) -> (u16, u16) {
+        *self.dynamic_port_range.lock().unwrap()
+    }
+
+    pub fn set_dynamic_port_range(&self, min: u16, max: u16) -> anyhow::Result<(u16, u16)> {
+        let normalized = crate::user_config::normalize_dynamic_port_range(min, max)?;
+        let changed = {
+            let mut guard = self.dynamic_port_range.lock().unwrap();
+            if *guard != normalized {
+                *guard = normalized;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            info!(
+                "Dynamic random TCP port range updated: {}-{}",
+                normalized.0, normalized.1
+            );
+            self.persist_config_patch(|c| {
+                c.dynamic_port_min = normalized.0;
+                c.dynamic_port_max = normalized.1;
+            });
+        }
+        Ok(normalized)
     }
 
     pub fn wifi_send_timeout_secs(&self) -> u64 {

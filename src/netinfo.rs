@@ -896,6 +896,57 @@ fn parse_ipconfig_ipv4s(text: &str) -> Vec<Ipv4Addr> {
     parse_ipconfig_entries(text).into_iter().map(|(ip, _)| ip).collect()
 }
 
+/// Bind a TCP listener on `ip` choosing a randomized free port inside the inclusive range
+/// `[min_port, max_port]`. Scans from a fresh random offset and wraps around the full range
+/// so even a tight 3-port range succeeds deterministically whenever any port is free.
+pub fn bind_tcp_listener_in_range(
+    ip: IpAddr,
+    min_port: u16,
+    max_port: u16,
+) -> std::io::Result<std::net::TcpListener> {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static ATTEMPT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if max_port < min_port {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid dynamic port range {min_port}-{max_port}"),
+        ));
+    }
+    let span = u32::from(max_port) - u32::from(min_port) + 1;
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(ATTEMPT_SEQ.fetch_add(1, Ordering::Relaxed));
+    if let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        hasher.write_u128(dur.as_nanos());
+    }
+    let start_offset = (hasher.finish() % u64::from(span)) as u32;
+    let mut last_err = None;
+    for step in 0..span {
+        let port = min_port + ((start_offset + step) % span) as u16;
+        match std::net::TcpListener::bind(SocketAddr::new(ip, port)) {
+            Ok(listener) => return Ok(listener),
+            Err(err) => {
+                if err.kind() == std::io::ErrorKind::AddrInUse
+                    || err.kind() == std::io::ErrorKind::PermissionDenied
+                {
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            format!("端口范围 {min_port}-{max_port} 内没有可用的空闲 TCP 端口"),
+        )
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1173,5 +1224,35 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
                 (IpAddr::V4(Ipv4Addr::LOCALHOST), 56845)
             );
         }
+    }
+
+    #[test]
+    fn bind_tcp_listener_in_range_respects_bounds_and_handles_collisions() {
+        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        // Find a free 3-port contiguous window in the high ephemeral band
+        let (min_p, max_p) = (58_100u16..59_500u16)
+            .step_by(3)
+            .find_map(|base| {
+                let a = std::net::TcpListener::bind(SocketAddr::new(lo, base)).ok()?;
+                let b = std::net::TcpListener::bind(SocketAddr::new(lo, base + 1)).ok()?;
+                let c = std::net::TcpListener::bind(SocketAddr::new(lo, base + 2)).ok()?;
+                drop((a, b, c));
+                Some((base, base + 2))
+            })
+            .expect("must find 3 contiguous free loopback ports");
+
+        let l1 = bind_tcp_listener_in_range(lo, min_p, max_p).unwrap();
+        let l2 = bind_tcp_listener_in_range(lo, min_p, max_p).unwrap();
+        let l3 = bind_tcp_listener_in_range(lo, min_p, max_p).unwrap();
+        let mut ports = [
+            l1.local_addr().unwrap().port(),
+            l2.local_addr().unwrap().port(),
+            l3.local_addr().unwrap().port(),
+        ];
+        ports.sort();
+        assert_eq!(ports, [min_p, min_p + 1, max_p]);
+
+        let err = bind_tcp_listener_in_range(lo, min_p, max_p).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
     }
 }

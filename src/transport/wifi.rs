@@ -499,8 +499,30 @@ fn configure_accepted_stream(stream: &TcpStream, reg: &SessionRegistry) {
     enable_tcp_keepalive(stream);
 }
 
+fn bind_wifi_tcp_port(
+    bind_ip: std::net::IpAddr,
+    port: u16,
+    dynamic_range: (u16, u16),
+    role: &str,
+) -> Result<TcpListener> {
+    if port == 0 {
+        crate::netinfo::bind_tcp_listener_in_range(bind_ip, dynamic_range.0, dynamic_range.1)
+            .with_context(|| {
+                format!(
+                    "failed to bind {role} TCP listener on {bind_ip} within dynamic port range {}-{}",
+                    dynamic_range.0, dynamic_range.1
+                )
+            })
+    } else {
+        let addr = SocketAddr::new(bind_ip, port);
+        TcpListener::bind(addr)
+            .with_context(|| format!("failed to bind {role} TCP listener on {addr}"))
+    }
+}
+
 fn bind_wifi_listeners(
     config: &AppConfig,
+    dynamic_range: (u16, u16),
     prebound_tel: Option<TcpListener>,
     prebound_data: Option<TcpListener>,
 ) -> Result<(TcpListener, TcpListener)> {
@@ -519,9 +541,7 @@ fn bind_wifi_listeners(
         Some(l) => l,
         None => {
             let (bind_ip, effective_tel_port) = resolved.unwrap();
-            let tel_bind = SocketAddr::new(bind_ip, effective_tel_port);
-            TcpListener::bind(tel_bind)
-                .with_context(|| format!("failed to bind telemetry TCP listener on {tel_bind}"))?
+            bind_wifi_tcp_port(bind_ip, effective_tel_port, dynamic_range, "telemetry")?
         }
     };
     let data_listener = match prebound_data {
@@ -533,9 +553,7 @@ fn bind_wifi_listeners(
                     .map(|a| a.ip())
                     .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
             });
-            let data_bind = SocketAddr::new(bind_ip, config.data_port);
-            TcpListener::bind(data_bind)
-                .with_context(|| format!("failed to bind data TCP listener on {data_bind}"))?
+            bind_wifi_tcp_port(bind_ip, config.data_port, dynamic_range, "data")?
         }
     };
 
@@ -853,7 +871,12 @@ pub fn start_wifi_server_with_listeners(
     prebound_tel: Option<TcpListener>,
     prebound_data: Option<TcpListener>,
 ) -> Result<WifiServerHandle> {
-    let (tel_listener, data_listener) = bind_wifi_listeners(&config, prebound_tel, prebound_data)?;
+    let (tel_listener, data_listener) = bind_wifi_listeners(
+        &config,
+        registry.dynamic_port_range(),
+        prebound_tel,
+        prebound_data,
+    )?;
     let telemetry_addr = tel_listener.local_addr()?;
     let data_addr = data_listener.local_addr()?;
 

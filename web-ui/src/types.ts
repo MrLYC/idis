@@ -156,6 +156,8 @@ export interface ConnectionInfo {
   web_viewer_token_urls?: string[];
   web_viewer_token_qr_svg?: string | null;
   port_idle_close_secs?: number;
+  dynamic_port_min?: number;
+  dynamic_port_max?: number;
   wifi_idle_remaining_secs?: number | null;
   web_viewer_idle_remaining_secs?: number | null;
   tls_enabled?: boolean;
@@ -276,6 +278,8 @@ export interface AdminSettings {
   last_gesture?: LastGestureInfo | null;
   wifi_enabled?: boolean;
   port_idle_close_secs: number;
+  dynamic_port_min?: number;
+  dynamic_port_max?: number;
   wifi_send_timeout_secs?: number;
   trust_ttl_hours: number;
   trust_cleanup_mins: number;
@@ -565,6 +569,8 @@ export interface CliConfigInfo {
   ping_timeout_secs?: number;
   idle_exit_secs?: number;
   port_idle_close_secs?: number;
+  dynamic_port_min?: number;
+  dynamic_port_max?: number;
   wifi_send_timeout_secs?: number;
   require_usb_confirm?: boolean;
   low_power?: boolean;

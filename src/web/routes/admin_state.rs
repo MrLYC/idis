@@ -231,6 +231,9 @@ pub(super) fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Re
             "tls_allow_http".to_string(),
             serde_json::json!(state.registry.is_tls_allow_http()),
         );
+        let (dp_min, dp_max) = state.registry.dynamic_port_range();
+        obj.insert("dynamic_port_min".to_string(), serde_json::json!(dp_min));
+        obj.insert("dynamic_port_max".to_string(), serde_json::json!(dp_max));
         obj.insert(
             "wifi_send_timeout_secs".to_string(),
             serde_json::json!(state.registry.wifi_send_timeout_secs()),
@@ -243,6 +246,9 @@ pub(super) fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Re
             "low_power_policy".to_string(),
             serde_json::json!(state.registry.low_power_policy()),
         );
+        let (dp_min, dp_max) = state.registry.dynamic_port_range();
+        obj.insert("dynamic_port_min".to_string(), serde_json::json!(dp_min));
+        obj.insert("dynamic_port_max".to_string(), serde_json::json!(dp_max));
         obj.insert(
             "allow_annotations".to_string(),
             serde_json::json!(state.registry.is_annotations_allowed()),
@@ -360,6 +366,9 @@ pub(super) fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Re
             "tls_allow_http".to_string(),
             serde_json::json!(state.registry.is_tls_allow_http()),
         );
+        let (dp_min, dp_max) = state.registry.dynamic_port_range();
+        obj.insert("dynamic_port_min".to_string(), serde_json::json!(dp_min));
+        obj.insert("dynamic_port_max".to_string(), serde_json::json!(dp_max));
         obj.insert(
             "wifi_send_timeout_secs".to_string(),
             serde_json::json!(state.registry.wifi_send_timeout_secs()),
@@ -610,8 +619,24 @@ fn validate_settings_request(
             message: "配置文件存在语法错误，当前处于只读保护模式；请先在「配置文件」修复并保存有效 YAML 后再重置视频设置".to_string(),
         });
     }
+    validate_dynamic_port_range_req(state, payload)?;
     validate_mirror_screens_not_privacy_blocked(state, payload)?;
     validate_fallible_paths_and_gestures(payload)
+}
+
+fn validate_dynamic_port_range_req(
+    state: &WebState,
+    payload: &UpdateSettingsReq,
+) -> std::result::Result<(), SettingsError> {
+    if payload.dynamic_port_min.is_some() || payload.dynamic_port_max.is_some() {
+        let (cur_min, cur_max) = state.registry.dynamic_port_range();
+        let next_min = payload.dynamic_port_min.unwrap_or(cur_min);
+        let next_max = payload.dynamic_port_max.unwrap_or(cur_max);
+        if let Err(e) = crate::user_config::normalize_dynamic_port_range(next_min, next_max) {
+            return Err(SettingsError::bad_request(format!("{e:#}")));
+        }
+    }
+    Ok(())
 }
 
 fn validate_mirror_screens_not_privacy_blocked(
@@ -812,11 +837,23 @@ fn apply_lock_power_and_polling_settings(state: &WebState, payload: &mut UpdateS
 
 fn apply_security_and_wifi_settings(
     peer: SocketAddr,
-    state: &WebState,
+    state: &Arc<WebState>,
     payload: &mut UpdateSettingsReq,
 ) -> std::result::Result<bool, SettingsError> {
     if let Some(secs) = payload.port_idle_close_secs {
         state.registry.set_port_idle_close_secs(secs);
+    }
+    let mut port_range_changed = false;
+    if payload.dynamic_port_min.is_some() || payload.dynamic_port_max.is_some() {
+        let (cur_min, cur_max) = state.registry.dynamic_port_range();
+        let next_min = payload.dynamic_port_min.unwrap_or(cur_min);
+        let next_max = payload.dynamic_port_max.unwrap_or(cur_max);
+        let prev = (cur_min, cur_max);
+        let next = state
+            .registry
+            .set_dynamic_port_range(next_min, next_max)
+            .map_err(|e| SettingsError::bad_request(format!("{e:#}")))?;
+        port_range_changed = next != prev;
     }
     if let Some(secs) = payload.wifi_send_timeout_secs {
         state.registry.set_wifi_send_timeout_secs(secs);
@@ -864,6 +901,9 @@ fn apply_security_and_wifi_settings(
             state.wifi_controller.stop();
             info!("[web {peer}] Admin disabled iPad Wi-Fi listener");
         }
+    }
+    if port_range_changed && payload.wifi_enabled.is_none() {
+        state.rebind_idle_listeners_for_port_range();
     }
     Ok(refresh_admin_cookie)
 }
@@ -1075,6 +1115,9 @@ fn build_settings_response(
         "video": state.registry.video_settings(),
     });
     if let Some(obj) = resp.as_object_mut() {
+        let (dp_min, dp_max) = state.registry.dynamic_port_range();
+        obj.insert("dynamic_port_min".to_string(), serde_json::json!(dp_min));
+        obj.insert("dynamic_port_max".to_string(), serde_json::json!(dp_max));
         obj.insert(
             "allow_annotations".to_string(),
             serde_json::json!(state.registry.is_annotations_allowed()),

@@ -971,8 +971,13 @@ impl WebState {
             if already_open {
                 return;
             }
-            let bind_addr = SocketAddr::from(([0, 0, 0, 0], 0));
-            let listener = match TcpListener::bind(bind_addr) {
+            let (port_min, port_max) = self.registry.dynamic_port_range();
+            let bind_addr = SocketAddr::from(([0, 0, 0, 0], port_min));
+            let listener = match crate::netinfo::bind_tcp_listener_in_range(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+                port_min,
+                port_max,
+            ) {
                 Ok(l) => l,
                 Err(e) => {
                     crate::log_events::emit(
@@ -1067,6 +1072,65 @@ impl WebState {
                     "web_viewer_listener_closed",
                     serde_json::json!({ "addr": closed_addr.to_string(), "port": closed_addr.port() }),
                 );
+            }
+        }
+    }
+
+    /// When the dynamic random port range changes, seamlessly rebind any currently idle
+    /// Web Viewer / iPad Wi-Fi listener whose active port falls outside `[min, max]`.
+    /// Never disrupts active viewers or iPad sessions (those pick up the new range on next reopen).
+    pub(super) fn rebind_idle_listeners_for_port_range(self: &Arc<Self>) {
+        let (min_port, max_port) = self.registry.dynamic_port_range();
+        let in_range = |p: u16| p >= min_port && p <= max_port;
+
+        let rebind_viewer = {
+            let _op = self.viewer_listener_op_lock.lock().unwrap();
+            let should_bounce = self
+                .viewer_listener
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|rt| !in_range(rt.addr.port()))
+                && self.registry.list_web_viewers().is_empty()
+                && !self.has_active_preview_access();
+            if should_bounce {
+                if let Some(mut rt) = self.viewer_listener.lock().unwrap().take() {
+                    let _closed_addr = rt.addr;
+                    rt.stop.store(true, Ordering::SeqCst);
+                    rt.wake.wake();
+                    #[cfg(not(unix))]
+                    crate::transport::wake_blocking_listener_addr(_closed_addr);
+                    if let Some(t) = rt.thread.take() {
+                        let _ = t.join();
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if rebind_viewer {
+            self.sync_viewer_listener();
+        }
+
+        let cfg = self.registry.config();
+        let has_wifi_sessions = self
+            .registry
+            .list_sessions()
+            .iter()
+            .any(|s| s.transport == "wifi");
+        if !has_wifi_sessions {
+            if let Some((tel_addr, data_addr)) = self.wifi_controller.addrs() {
+                let tel_bad = cfg.telemetry_port == 0 && !in_range(tel_addr.port());
+                let data_bad = cfg.data_port == 0 && !in_range(data_addr.port());
+                if tel_bad || data_bad {
+                    self.wifi_controller.stop();
+                    if let Err(e) = self.wifi_controller.start() {
+                        warn!("Failed to rebind idle Wi-Fi listener into {min_port}-{max_port}: {e:#}");
+                    }
+                }
             }
         }
     }

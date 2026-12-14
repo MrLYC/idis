@@ -475,6 +475,15 @@ pub struct AppConfig {
     #[arg(long, default_value_t = 300, help_heading = "Diagnostics & Runtime")]
     pub port_idle_close_secs: u64,
 
+    /// Random TCP port range (`MIN-MAX`) used by iPad Wi-Fi and external Web Viewer listeners (default: 53434-59898)
+    #[arg(
+        long,
+        default_value = "53434-59898",
+        value_parser = parse_dynamic_port_range_cli,
+        help_heading = "Diagnostics & Runtime"
+    )]
+    pub dynamic_port_range: String,
+
     /// Wi-Fi iPad video frame TCP write timeout in seconds before closing a stalled data channel (default: 8s; range: 3..=30)
     #[arg(
         long,
@@ -645,7 +654,18 @@ pub struct AppConfig {
     pub windows_service_stop_event: Option<String>,
 }
 
+fn parse_dynamic_port_range_cli(raw: &str) -> Result<String, String> {
+    let (min, max) = crate::user_config::parse_dynamic_port_range(raw).map_err(|e| format!("{e:#}"))?;
+    Ok(format!("{min}-{max}"))
+}
+
 impl AppConfig {
+    pub fn dynamic_port_bounds(&self) -> (u16, u16) {
+        crate::user_config::parse_dynamic_port_range(&self.dynamic_port_range).unwrap_or((
+            crate::user_config::DEFAULT_DYNAMIC_PORT_MIN,
+            crate::user_config::DEFAULT_DYNAMIC_PORT_MAX,
+        ))
+    }
     /// Physically connected USB devices are trusted automatically unless `--require-usb-confirm` is set.
     pub fn is_usb_auto_trusted(&self) -> bool {
         !self.require_usb_confirm

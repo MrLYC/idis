@@ -81,6 +81,7 @@ fn base_config() -> AppConfig {
         max_web_viewers: 4,
         idle_exit_secs: 300,
         port_idle_close_secs: 300,
+        dynamic_port_range: "53434-59898".to_string(),
         wifi_send_timeout_secs: 8,
         trust_ttl_hours: 72,
         trust_cleanup_mins: 120,

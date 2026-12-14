@@ -65,6 +65,7 @@ fn test_config() -> AppConfig {
         max_web_viewers: 0,
         idle_exit_secs: 300,
         port_idle_close_secs: 300,
+        dynamic_port_range: "53434-59898".to_string(),
         wifi_send_timeout_secs: 8,
         trust_ttl_hours: 72,
         trust_cleanup_mins: 120,
@@ -15035,4 +15036,125 @@ fn windows_firewall_blocked_self_check_and_metrics_e2e() {
     stop.store(true, Ordering::SeqCst);
     reg.close_all();
     web.stop();
+}
+
+#[test]
+fn dynamic_port_range_applies_to_wifi_and_web_viewer_e2e() {
+    use idis::web::{start_web_server, LogBuffer};
+
+    let tmp_cfg = std::env::temp_dir().join(format!(
+        "idis_dyn_port_e2e_{}_{}.yaml",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut cfg = test_config();
+    cfg.config_file = Some(tmp_cfg.to_string_lossy().to_string());
+    cfg.web = true;
+    cfg.web_bind = "127.0.0.1:0".to_string();
+    cfg.max_web_viewers = 4;
+    cfg.no_usb = true;
+    cfg.wifi = true;
+    cfg.telemetry_port = 0;
+    cfg.data_port = 0;
+
+    let mock = Arc::new(MockBackend::default());
+    let reg = Arc::new(SessionRegistry::new(cfg.clone(), mock.clone()));
+    assert_eq!(reg.dynamic_port_range(), (53434, 59898));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("portadm1".to_string()),
+        Some("viewpass1".to_string()),
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .expect("start web");
+    let admin_addr = web.addr;
+
+    // 1) Default Web Viewer port and Wi-Fi telemetry/data ports must bind inside 53434..=59898
+    let v_port_default = web.viewer_addr().expect("viewer listener open").port();
+    assert!(
+        (53434..=59898).contains(&v_port_default),
+        "default Web Viewer port {v_port_default} must be inside 53434..=59898"
+    );
+    let mut wifi1 = start_wifi_server(cfg.clone(), mock.clone(), reg.clone(), stop.clone())
+        .expect("start wifi with default range");
+    let tel1 = wifi1.telemetry_addr.port();
+    let data1 = wifi1.data_addr.port();
+    assert!(
+        (53434..=59898).contains(&tel1) && (53434..=59898).contains(&data1),
+        "default Wi-Fi ports ({tel1}, {data1}) must be inside 53434..=59898"
+    );
+    wifi1.stop();
+
+    let (cl, hl, _) = phase2_http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        Some(r#"{"token":"portadm1"}"#),
+    );
+    assert_eq!(cl, 200);
+    let admin_cookie = hl
+        .iter()
+        .find_map(|h| h.split(';').next().filter(|p| p.starts_with("idis_admin=")))
+        .unwrap()
+        .to_string();
+
+    // 2) Invalid range rejected atomically with 400
+    let (cb, _, _) = phase2_http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(r#"{"dynamic_port_min":55000,"dynamic_port_max":55001}"#),
+    );
+    assert_eq!(cb, 400, "range with fewer than 3 ports must be rejected");
+    assert_eq!(reg.dynamic_port_range(), (53434, 59898));
+
+    // 3) Custom range persisted to YAML, rebinds idle Web Viewer listener & applies to Wi-Fi
+    let (cs, _, bs) = phase2_http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(r#"{"dynamic_port_min":56100,"dynamic_port_max":56140}"#),
+    );
+    assert_eq!(cs, 200, "saving valid custom port range failed: {bs}");
+    assert_eq!(reg.dynamic_port_range(), (56100, 56140));
+    let parsed_yaml = idis::user_config::UserConfigFile::from_yaml_str(
+        &std::fs::read_to_string(&tmp_cfg).expect("read persisted yaml"),
+    )
+    .expect("parse yaml");
+    assert_eq!(
+        (parsed_yaml.dynamic_port_min, parsed_yaml.dynamic_port_max),
+        (56100, 56140)
+    );
+
+    let v_port_custom = web.viewer_addr().expect("rebound viewer listener").port();
+    assert!(
+        (56100..=56140).contains(&v_port_custom),
+        "idle Web Viewer must seamlessly rebind inside 56100..=56140, got {v_port_custom}"
+    );
+    let mut wifi2 = start_wifi_server(cfg, mock, reg.clone(), stop.clone())
+        .expect("start wifi with custom range");
+    assert!(
+        (56100..=56140).contains(&wifi2.telemetry_addr.port())
+            && (56100..=56140).contains(&wifi2.data_addr.port()),
+        "custom Wi-Fi ports ({}, {}) must be inside 56100..=56140",
+        wifi2.telemetry_addr.port(),
+        wifi2.data_addr.port()
+    );
+    wifi2.stop();
+
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+    let _ = std::fs::remove_file(&tmp_cfg);
+    let _ = std::fs::remove_file(tmp_cfg.with_extension("auth.key"));
 }

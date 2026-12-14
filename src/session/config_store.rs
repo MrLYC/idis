@@ -223,6 +223,8 @@ impl SessionRegistry {
             lock_delay_secs: self.lock_delay_secs(),
             auto_lock_on_disconnect_secs: self.auto_lock_on_disconnect_secs(),
             port_idle_close_secs: self.port_idle_close_secs(),
+            dynamic_port_min: self.dynamic_port_range().0,
+            dynamic_port_max: self.dynamic_port_range().1,
             wifi_send_timeout_secs: self.wifi_send_timeout_secs(),
             power_policy: self.power_policy(),
             web_independent_screen: self.is_web_independent_screen(),
@@ -600,6 +602,12 @@ impl SessionRegistry {
         }
         self.port_idle_close_secs
             .store(eff_cfg.port_idle_close_secs.min(86_400), Ordering::Release);
+        if let Ok(range) = crate::user_config::normalize_dynamic_port_range(
+            eff_cfg.dynamic_port_min,
+            eff_cfg.dynamic_port_max,
+        ) {
+            *self.dynamic_port_range.lock().unwrap() = range;
+        }
         self.wifi_send_timeout_secs.store(
             eff_cfg.wifi_send_timeout_secs.clamp(
                 crate::user_config::MIN_WIFI_SEND_TIMEOUT_SECS,

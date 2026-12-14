@@ -140,6 +140,8 @@ export function createInitialMockState() {
       lock_delay_secs: 10,
       auto_lock_on_disconnect_secs: 0,
       port_idle_close_secs: 0,
+      dynamic_port_min: 53434,
+      dynamic_port_max: 59898,
       wifi_send_timeout_secs: 8,
       power_policy: { enabled: false, toggle_ipad_wifi: false, toggle_web_sharing: false },
       trust_ttl_hours: 72,
@@ -960,6 +962,16 @@ export async function startMockAdminServer() {
           return sendJson(res, 400, { error: '管理员登录 Cookie 有效期需在 1 ~ 8760 小时之间' });
         }
         state.settings.admin_cookie_ttl_hours = h;
+      }
+      if ('dynamic_port_min' in body) {
+        const mn = Number(body.dynamic_port_min);
+        state.settings.dynamic_port_min = mn;
+        state.cli_config.dynamic_port_min = mn;
+      }
+      if ('dynamic_port_max' in body) {
+        const mx = Number(body.dynamic_port_max);
+        state.settings.dynamic_port_max = mx;
+        state.cli_config.dynamic_port_max = mx;
       }
       if ('wifi_send_timeout_secs' in body) {
         const w = Number(body.wifi_send_timeout_secs);

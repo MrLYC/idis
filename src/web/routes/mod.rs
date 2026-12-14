@@ -298,6 +298,8 @@ pub(super) struct UpdateSettingsReq {
     lock_delay_secs: Option<u64>,
     auto_lock_on_disconnect_secs: Option<u64>,
     port_idle_close_secs: Option<u64>,
+    dynamic_port_min: Option<u16>,
+    dynamic_port_max: Option<u16>,
     wifi_send_timeout_secs: Option<u64>,
     power_policy: Option<crate::user_config::PowerPolicyConfig>,
     low_power_policy: Option<crate::user_config::LowPowerConfig>,

@@ -483,6 +483,10 @@ async function main() {
       srv.requests.length = 0;
       assert.equal(await page.locator('#globalAdvSection').count(), 0, 'GlobalConfigCard must not render collapsed Advanced section');
       assert.equal(await page.locator('#pollingPresetChips').isVisible(), true, 'polling presets must be directly visible in scenario group');
+      assert.equal(await page.locator('#dynamicPortMinInput').inputValue(), '53434', 'default dynamic port min must be 53434');
+      assert.equal(await page.locator('#dynamicPortMaxInput').inputValue(), '59898', 'default dynamic port max must be 59898');
+      await page.locator('#dynamicPortMinInput').fill('54000');
+      await page.locator('#dynamicPortMaxInput').fill('54500');
       await page.locator('#adminCookieTtlChips .sku-chip:has-text("7 天")').click();
       assert.equal(await page.locator('#adminCookieTtlInput').inputValue(), '168', 'clicking 7 天 chip must sync #adminCookieTtlInput to 168');
       await page.locator('#wifiSendTimeoutChips .sku-chip:has-text("12 秒")').click();
@@ -491,8 +495,8 @@ async function main() {
       await page.locator('#btnSaveGlobalConfig').click();
       await page.waitForTimeout(150);
       assert.ok(
-        srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.main_loop_ms === 100 && r.body.port_idle_close_secs === 600 && r.body.admin_cookie_ttl_hours === 168 && r.body.wifi_send_timeout_secs === 12 && !('polling' in r.body)),
-        'unified GlobalConfig save must POST port_idle_close_secs, admin_cookie_ttl_hours, wifi_send_timeout_secs, and flat main_loop_ms in one request'
+        srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.main_loop_ms === 100 && r.body.port_idle_close_secs === 600 && r.body.dynamic_port_min === 54000 && r.body.dynamic_port_max === 54500 && r.body.admin_cookie_ttl_hours === 168 && r.body.wifi_send_timeout_secs === 12 && !('polling' in r.body)),
+        'unified GlobalConfig save must POST port_idle_close_secs, dynamic_port_min/max, admin_cookie_ttl_hours, wifi_send_timeout_secs, and flat main_loop_ms in one request'
       );
       // Phase 2: Host HUD preferences section prominently placed at TOP of GlobalConfigCard
       assert.equal(await page.locator('#hostHudSection').isVisible(), true, 'GlobalConfigCard must render #hostHudSection');

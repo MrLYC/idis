@@ -2,6 +2,28 @@
 
 All notable changes to `idis` are documented in this file.
 
+## [v0.8.3] - 2026-12-14
+
+### 新增功能
+- **iPad 与网页随机端口范围可配置（默认 `53434–59898`）**：
+  - 新增 `dynamic_port_min` / `dynamic_port_max` 配置项与 `--dynamic-port-range <MIN-MAX>` 命令行参数，iPad Wi-Fi 控制/数据端口与外部网页副屏均在设定范围内随机分配 TCP 端口，方便 Linux UFW / Windows 防火墙 / 路由器按段放行；管理端修改保存后，空闲端口自动无缝重绑到新范围。
+- **快捷键全链路支持 `F1–F12` 与全局生效的自定义停止录制键**：
+  - 后端解析、内置/全局快捷键（含 macOS Carbon 独立 `F1–F12` 注册）、Windows/Linux/网页控屏键码映射全面补齐 `F1–F12`。
+  - 「停止快捷键录制」支持在所有内置与全局快捷键录制时生效（不再局限于全局热键或仅用 `Esc`），并改用 `useLayoutEffect` 同步挂载键盘监听消除快速按键丢事件。
+- **管理端「实时中控」与「全局配置」体验升级**：
+  - 原「连接概览」页签更名为 **「实时中控」**，新增「窗口遮罩分组」快捷启停卡片（支持分组一键开关、总开关与配置直达）。
+  - 「连接入口 → 网页副屏」移除多余端口标签，多网卡「选择网络」仅保留下拉框与操作按钮，不再重复显示网址。
+  - 「全局配置」重构为 2×2 均衡场景分组卡片（连接与访问安全、锁屏与离席保护、扩展/路径与运行轮询、省电模式策略），移除「进阶参数」折叠块。
+
+### 修复与跨平台加固
+- **Windows 自升级、mise 探测与防火墙专项修复**：
+  - Windows Session 0 服务 Job Object 增加 `JOB_OBJECT_LIMIT_BREAKAWAY_OK`，`daemon migrate` 脱离父 Job 运行，彻底修复自升级停服务时误杀自身迁移子进程导致服务停在 `STOPPED` 的问题。
+  - 统一剥离 `canonicalize()` 产生的 `\\?\` / `\\?\UNC\` 前缀并改用原生路径分段拼接，修复 LocalSystem 服务下 `mise.exe` 探测失效导致原地覆盖旧版本目录的问题。
+  - `daemon install` 与 `daemon migrate` 自动维护 Windows 防火墙 `idis (Inbound)` 入站规则；新增零子进程、语言无关的 Win32 注册表防火墙探针，接入自检图谱（`wifi_transport` 根因定位）与 `idis_windows_firewall_blocked` 指标。
+- **macOS 窗口遮罩无缝裁剪与网页全屏细节修复**：
+  - 窗口遮罩自动显示窗口名称（移除手动遮罩文字输入），并将多矩形遮挡裁剪改为单 `NSVisualEffectView` + `maskImage` + 外轮廓 `CAShapeLayer`，消除被遮挡时的矩形割裂感与多余圆角边框。
+  - 移动端全屏开启涂鸦时支持悬浮控制栏自动贴边隐藏；修复桌面端全屏顶部 HUD 徽标竖排换行与右侧裁切。
+
 ## [v0.8.2] - 2026-12-14
 
 ### 新增功能

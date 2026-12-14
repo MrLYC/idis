@@ -343,17 +343,44 @@ pub fn is_unix_peer_closed(stream: &std::os::unix::net::UnixStream) -> bool {
 
 #[cfg(unix)]
 fn unix_tcp_unsent_bytes(fd: i32) -> usize {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn getsockopt(
+                socket: i32,
+                level: i32,
+                name: i32,
+                value: *mut std::ffi::c_void,
+                option_len: *mut u32,
+            ) -> i32;
+        }
+        const SOL_SOCKET: i32 = 0xffff;
+        const SO_NWRITE: i32 = 0x1024;
+        let mut outq: i32 = 0;
+        let mut len: u32 = std::mem::size_of::<i32>() as u32;
+        let rc = unsafe {
+            getsockopt(
+                fd,
+                SOL_SOCKET,
+                SO_NWRITE,
+                (&mut outq as *mut i32).cast(),
+                &mut len,
+            )
+        };
+        if rc == 0 && outq > 0 {
+            outq as usize
+        } else {
+            0
+        }
+    }
+    #[cfg(target_os = "linux")]
     {
         extern "C" {
             fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
         }
-        #[cfg(target_os = "macos")]
-        const REQ: std::ffi::c_ulong = 0x4004_6677; // FIONWRITE
-        #[cfg(target_os = "linux")]
-        const REQ: std::ffi::c_ulong = 0x5411; // TIOCOUTQ
+        const TIOCOUTQ: std::ffi::c_ulong = 0x5411;
         let mut outq: i32 = 0;
-        let rc = unsafe { ioctl(fd, REQ, &mut outq as *mut i32) };
+        let rc = unsafe { ioctl(fd, TIOCOUTQ, &mut outq as *mut i32) };
         if rc == 0 && outq > 0 {
             outq as usize
         } else {

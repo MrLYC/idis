@@ -122,12 +122,35 @@ async function main() {
     assert.ok(allTabText.includes('应用窗口'), 'screens tab must render 应用窗口');
     assert.ok(!allTabText.includes('仅 macOS · 仅观看'), 'App Window card must omit 仅 macOS badge');
     assert.ok(!allTabText.includes('GitHub Releases RSS'), 'release notes must not emphasize GitHub Releases RSS');
+    assert.ok(allTabText.includes('连接入口'), 'overview tab must render 连接入口');
+    assert.ok(!allTabText.includes('设备连接与二维码'), 'overview tab must use concise 连接入口 title');
+    assert.ok(allTabText.includes('无线设备'), 'overview tab must render 无线设备');
+    assert.ok(!allTabText.includes('iPad 无线连接（Wi-Fi）'), 'overview tab must use concise 无线设备 title');
+    assert.ok(!allTabText.includes('浏览器观看（网页副屏）'), 'overview tab must use concise 网页副屏 title');
     assert.ok(allTabText.includes('网页副屏'), 'must use 网页副屏 copy');
     assert.ok(allTabText.includes('全局配置'), 'must use 全局配置 copy');
     assert.ok(allTabText.includes('持续截屏'), 'must use 持续截屏 copy');
     assert.ok(!allTabText.includes('网页扩展屏'), 'must never use 网页扩展屏');
     assert.ok(!allTabText.includes('安全与策略'), 'must never use 安全与策略');
     assert.ok(!allTabText.includes('定时 / 变化持续截屏'), 'must never use 定时 / 变化持续截屏');
+
+    // Verify bookmarkable /watch direct shortcut on overview tab (zero emojis)
+    await switchTab(page, 'overview');
+    const watchShortcut = await page.evaluate(() => {
+      const link = document.getElementById('linkAdminWatchDirect');
+      const copyBtn = document.getElementById('btnCopyAdminWatchUrl');
+      const row = document.getElementById('adminWatchShortcutRow');
+      return {
+        hasRow: !!row,
+        href: link ? link.getAttribute('href') : null,
+        linkText: link ? (link.textContent || '').trim() : '',
+        copyText: copyBtn ? (copyBtn.textContent || '').trim() : '',
+      };
+    });
+    assert.equal(watchShortcut.hasRow, true, 'overview tab must render #adminWatchShortcutRow');
+    assert.equal(watchShortcut.href, '/watch', '#linkAdminWatchDirect must point to /watch');
+    assert.equal(watchShortcut.linkText, '直达副屏', '#linkAdminWatchDirect must render clean label with zero emojis');
+    assert.equal(watchShortcut.copyText, '复制直达', '#btnCopyAdminWatchUrl must render clean label with zero emojis');
 
     // Verify computed CSS of .sku-chip.selected vs unselected .sku-chip on display tab
     await switchTab(page, 'display');

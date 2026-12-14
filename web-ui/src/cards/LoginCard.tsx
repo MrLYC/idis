@@ -5,6 +5,15 @@ interface LoginCardProps {
   onLoggedIn: () => Promise<void>;
 }
 
+const SAFE_NEXT_PATH_RE = /^\/watch(\?[A-Za-z0-9=&:_%.-]*)?$/;
+
+function resolveSafeNextPath(): string | null {
+  if (typeof window === 'undefined') return null;
+  const raw = new URLSearchParams(window.location.search).get('next');
+  if (!raw || !SAFE_NEXT_PATH_RE.test(raw)) return null;
+  return raw;
+}
+
 export function LoginCard({ onLoggedIn }: LoginCardProps) {
   const [token, setToken] = useState('');
   const [msg, setMsg] = useState('');
@@ -18,6 +27,11 @@ export function LoginCard({ onLoggedIn }: LoginCardProps) {
       const r = await apiPost('/api/admin/login', { token });
       if (r.ok) {
         setToken('');
+        const nextPath = resolveSafeNextPath();
+        if (nextPath) {
+          window.location.replace(nextPath);
+          return;
+        }
         await onLoggedIn();
       } else {
         setMsg(r.data?.error || '登录失败');

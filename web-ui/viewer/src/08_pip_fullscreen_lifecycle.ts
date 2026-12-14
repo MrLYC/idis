@@ -198,13 +198,87 @@ async function toggleVideoPip() {
   }
 })();
 
-function enterPageFullscreen() {
-  debugTrace('fullscreen_enter', {});
+let nativeFsUpgradeHandler: ((ev: Event) => void) | null = null;
+
+function disarmNativeFullscreenUpgrade() {
+  if (!nativeFsUpgradeHandler) return;
+  window.removeEventListener('pointerdown', nativeFsUpgradeHandler, true);
+  window.removeEventListener('keydown', nativeFsUpgradeHandler, true);
+  nativeFsUpgradeHandler = null;
+}
+
+function isFullscreenUpgradeSkipEvent(ev: Event): boolean {
+  if (ev.type === 'keydown') {
+    const key = (ev as KeyboardEvent).key;
+    return key === 'Escape' || key === 'f' || key === 'F';
+  }
+  const el = ev.target as HTMLElement | null;
+  if (!el || typeof el.closest !== 'function') return false;
+  return !!el.closest('#fsBtnFullscreen, #btnFullscreen, [onclick*="viewerLogout"], #fsBtnVideoPip');
+}
+
+function armNativeFullscreenUpgrade() {
+  if (nativeFsUpgradeHandler) return;
+  if (!document.body.classList.contains('page-fullscreen')) return;
+  if (document.fullscreenElement || document.webkitFullscreenElement) return;
+  const handler = (ev: Event) => {
+    disarmNativeFullscreenUpgrade();
+    if (!document.body.classList.contains('page-fullscreen')) return;
+    if (document.fullscreenElement || document.webkitFullscreenElement) return;
+    if (isFullscreenUpgradeSkipEvent(ev)) return;
+    const root = document.documentElement;
+    if (root.requestFullscreen) {
+      root.requestFullscreen().catch(() => {});
+    } else if (root.webkitRequestFullscreen) {
+      try { root.webkitRequestFullscreen(); } catch (_) {}
+    }
+  };
+  nativeFsUpgradeHandler = handler;
+  window.addEventListener('pointerdown', handler, true);
+  window.addEventListener('keydown', handler, true);
+  showToast('已进入网页全屏，点击画面任意处可进入系统全屏', 'info');
+}
+
+function applyPageFullscreenLayout() {
   document.body.classList.add('page-fullscreen');
   updateFullscreenButton();
   wakeFsHud(true);
   syncFsHudCustomPosition();
   setTimeout(() => { syncFillScaleIfActive(); syncFsHudCustomPosition(); }, 60);
+}
+
+function triggerAutoFullscreenOnEntry() {
+  if (isDocPipFrame) return;
+  debugTrace('fullscreen_auto_entry', {});
+  applyPageFullscreenLayout();
+  const root = document.documentElement;
+  if (!root || (!root.requestFullscreen && !root.webkitRequestFullscreen)) return;
+  if (document.fullscreenElement || document.webkitFullscreenElement) return;
+  const fallbackArm = () => {
+    if (document.body.classList.contains('page-fullscreen')
+      && !document.fullscreenElement
+      && !document.webkitFullscreenElement) {
+      armNativeFullscreenUpgrade();
+    }
+  };
+  try {
+    const req = root.requestFullscreen
+      ? root.requestFullscreen()
+      : root.webkitRequestFullscreen();
+    if (req && typeof (req as Promise<void>).then === 'function') {
+      (req as Promise<void>).then(fallbackArm, fallbackArm);
+    } else {
+      setTimeout(fallbackArm, 80);
+    }
+  } catch (_) {
+    fallbackArm();
+  }
+}
+
+function enterPageFullscreen() {
+  disarmNativeFullscreenUpgrade();
+  debugTrace('fullscreen_enter', {});
+  applyPageFullscreenLayout();
   const root = document.documentElement;
   if (root.requestFullscreen) {
     root.requestFullscreen().catch(() => {});
@@ -214,6 +288,7 @@ function enterPageFullscreen() {
 }
 
 function exitPageFullscreen() {
+  disarmNativeFullscreenUpgrade();
   document.body.classList.remove('page-fullscreen');
   if (fsHudTimer) { clearTimeout(fsHudTimer); fsHudTimer = null; }
   const hud = document.getElementById('fsHud');
@@ -280,6 +355,7 @@ function onNativeFullscreenChange() {
       positionMobileKeyboardDock();
     }
   } else if (nativeFs && currentTab === 'view' && authStatus.viewer_logged_in) {
+    disarmNativeFullscreenUpgrade();
     document.body.classList.add('page-fullscreen');
     wakeFsHud(true);
   }
@@ -436,6 +512,7 @@ document.addEventListener('visibilitychange', syncViewerVisibilityState);
 window.addEventListener('online', onViewerForegroundOrOnline);
 window.addEventListener('pageshow', onViewerForegroundOrOnline);
 window.addEventListener('pagehide', () => {
+  disarmNativeFullscreenUpgrade();
   releaseViewerWakeLock();
   teardownP2p();
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }

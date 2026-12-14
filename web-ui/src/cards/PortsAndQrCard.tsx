@@ -176,7 +176,7 @@ async function submitRotateViewToken(
   }
   const openedNow = autoOpen && (r.data?.max_web_viewers ?? 0) > 0;
   const msg = openedNow
-    ? `已开启浏览器观看并生成新口令（上限 ${r.data?.max_web_viewers} 人）`
+    ? `已开启网页副屏并生成新口令（上限 ${r.data?.max_web_viewers} 人）`
     : '已更换新口令（旧口令已失效）';
   setTokenMsg({ text: msg, kind: 'ok' });
   showToast(msg, 'ok');
@@ -197,12 +197,12 @@ async function submitEnableWebViewingQuick(
   if (!viewTokenEnabled) payload.rotate_view_token = true;
   const r = await apiPost<{ max_web_viewers?: number }>('/api/admin/settings', payload);
   if (!r.ok) {
-    showToast(r.data?.error || '开启浏览器观看失败', 'err');
+    showToast(r.data?.error || '开启网页副屏失败', 'err');
     return;
   }
   const limit = r.data?.max_web_viewers ?? 1;
   showToast(
-    viewTokenEnabled ? `已恢复浏览器观看（沿用原口令，上限 ${limit} 人）` : `已开启浏览器观看并生成口令（上限 ${limit} 人）`,
+    viewTokenEnabled ? `已恢复网页副屏（沿用原口令，上限 ${limit} 人）` : `已开启网页副屏并生成口令（上限 ${limit} 人）`,
     'ok',
   );
   await onRefresh();
@@ -269,7 +269,7 @@ function WebViewerLinksBox({
       ) : (
         <div style={{ color: 'var(--muted)', fontSize: '12px' }}>
           {lpWebPaused
-            ? '省电模式已暂停外部浏览器观看；退出省电或在全局配置放行后即可恢复。'
+            ? '省电模式已暂停外部网页副屏；退出省电或在全局配置放行后即可恢复。'
             : hasPublicWebToken
               ? '当前已暂停对外开放，原口令已保留；点「恢复观看」即可重新生成扫码链接。'
               : '点击「开启观看」或在下方自定义口令，即可用手机或电脑浏览器扫码看屏。'}
@@ -384,7 +384,7 @@ function WebViewerQrSlot({
           <span>
             {hasPublicWebToken
               ? (<>对外观看已暂停<br />点击左侧「恢复观看」恢复</>)
-              : (<>未开启浏览器观看<br />点击左侧「开启观看」生成扫码链接</>)}
+              : (<>未开启网页副屏<br />点击左侧「开启观看」生成扫码链接</>)}
           </span>
         </div>
       )}
@@ -416,7 +416,7 @@ function WebViewerCardHeader({
   return (
     <div class="conn-head">
       <div class="row" style={{ gap: '6px' }}>
-        <span class="conn-title">浏览器观看（网页副屏）</span>
+        <span class="conn-title">网页副屏</span>
         <span id="viewTokenBadge" class={webStatusBadge.cls}>{webStatusBadge.text}</span>
         {showPublicWebQr && webPortNum && (
           <span class="badge info" title="与管理后台隔离的独立观看端口">端口 :{webPortNum}</span>
@@ -463,6 +463,41 @@ function WebViewerCardHeader({
   );
 }
 
+function AdminWatchShortcutRow({ onCopyWatchUrl }: { onCopyWatchUrl: (url: string) => void }) {
+  const watchUrl = `${typeof window !== 'undefined' ? window.location.origin : ''}/watch`;
+  return (
+    <div class="conn-subbox" id="adminWatchShortcutRow">
+      <div class="row" style={{ justifyContent: 'space-between', gap: '6px' }}>
+        <span style={{ fontSize: '12px', color: 'var(--muted)' }}>
+          管理员直达（可加入书签，自动按当前地址开启端口并全屏进入）
+        </span>
+      </div>
+      <div class="conn-ep">
+        <code>{watchUrl}</code>
+        <a
+          id="linkAdminWatchDirect"
+          class="btn btn-link"
+          href="/watch"
+          target="_blank"
+          rel="noopener"
+          style={{ padding: '4px 9px', fontSize: '12px' }}
+        >
+          直达副屏
+        </a>
+        <button
+          type="button"
+          id="btnCopyAdminWatchUrl"
+          class="primary"
+          style={{ padding: '4px 9px', fontSize: '12px' }}
+          onClick={() => onCopyWatchUrl(watchUrl)}
+        >
+          复制直达
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function WebViewerCard({ state, onRefresh }: PortsAndQrCardProps) {
   const showToast = useToast();
   const c = state.connection || {};
@@ -490,11 +525,11 @@ function WebViewerCard({ state, onRefresh }: PortsAndQrCardProps) {
   const pauseWebViewing = async () => {
     const r = await apiPost('/api/admin/settings', { pause_web_viewers: true });
     if (!r.ok) {
-      setTokenMsg({ text: r.data?.error || '暂停浏览器观看失败', kind: 'err' });
+      setTokenMsg({ text: r.data?.error || '暂停网页副屏失败', kind: 'err' });
       return;
     }
-    setTokenMsg({ text: '已暂停对外浏览器观看（原口令已保留，下次一键恢复）', kind: 'ok' });
-    showToast('已暂停浏览器观看（口令已保留）', 'warn');
+    setTokenMsg({ text: '已暂停对外网页副屏（原口令已保留，下次一键恢复）', kind: 'ok' });
+    showToast('已暂停网页副屏（口令已保留）', 'warn');
     await onRefresh();
   };
 
@@ -573,6 +608,10 @@ function WebViewerCard({ state, onRefresh }: PortsAndQrCardProps) {
           onCopyUrl={(url) => copyText(url, () => showToast('已复制网页观看链接', 'ok'))}
         />
 
+        <AdminWatchShortcutRow
+          onCopyWatchUrl={(url) => copyText(url, () => showToast('已复制管理员直达链接', 'ok'))}
+        />
+
         <WebViewerTokenBox
           hasPublicWebToken={hasPublicWebToken}
           viewToken={s.view_token}
@@ -627,7 +666,7 @@ function WifiConnCard({ state, onRefresh }: PortsAndQrCardProps) {
       <div class="conn-meta">
         <div class="conn-head">
           <div class="row" style={{ gap: '6px' }}>
-            <span class="conn-title">iPad 无线连接（Wi-Fi）</span>
+            <span class="conn-title">无线设备</span>
             <span class={`badge ${c.wifi_enabled ? 'ok' : 'info'}`}>
               {c.wifi_enabled ? '已开启' : '仅 USB'}
             </span>
@@ -726,7 +765,7 @@ export function PortsAndQrCard({ state, onRefresh }: PortsAndQrCardProps) {
 
   return (
     <CollapsibleCard
-      title="设备连接与二维码"
+      title="连接入口"
       actions={
         <span style={{ color: 'var(--muted)', fontSize: '12px' }} id="lanIpsSummary">
           {lanIps.length > 0 ? `局域网地址：${lanIps.join(' / ')}` : '仅本机与 USB 可用（未检测到局域网 IP）'}

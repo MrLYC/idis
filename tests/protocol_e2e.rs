@@ -14064,3 +14064,325 @@ fn v082_window_mask_rules_ipad_draw_status_card_metrics_and_diagnostics_e2e() {
     web.stop();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn admin_watch_direct_redirect_auto_opens_viewer_and_preserves_host_e2e() {
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+
+    const TEST_UA: &str =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0 Safari/537.36";
+
+    fn raw_http(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        host_header: Option<&str>,
+        cookie: Option<&str>,
+        json_body: Option<&str>,
+    ) -> (u16, String, Vec<String>, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let host_val = host_header
+            .map(str::to_string)
+            .unwrap_or_else(|| addr.to_string());
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host_val}\r\nUser-Agent: {TEST_UA}\r\nConnection: close\r\n"
+        );
+        if let Some(c) = cookie {
+            req.push_str(&format!("Cookie: {c}\r\n"));
+        }
+        if let Some(body) = json_body {
+            req.push_str(&format!(
+                "Origin: http://{host_val}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ));
+        } else {
+            req.push_str("\r\n");
+        }
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        let set_cookies: Vec<String> = head
+            .lines()
+            .filter_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("set-cookie")
+                    .then(|| v.trim().to_string())
+            })
+            .collect();
+        (code, head.to_string(), set_cookies, body.to_string())
+    }
+
+    fn header_value(head: &str, name: &str) -> Option<String> {
+        head.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+        })
+    }
+
+    let mut cfg = test_config();
+    cfg.wifi = false;
+    cfg.max_web_viewers = 0;
+    cfg.web_require_approval = true;
+    cfg.port_idle_close_secs = 0;
+
+    let reg = Arc::new(SessionRegistry::new(cfg, Arc::new(MockBackend::new())));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("watch-admin-secret".to_string()),
+        None,
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .unwrap();
+    let admin_addr = web.addr;
+
+    assert!(
+        web.viewer_addr().is_none(),
+        "viewer listener must start closed when view_token=None and max_web_viewers=0"
+    );
+
+    // 1) Unauthenticated GET /watch?screen=main&fs=0 redirects to /?next=... without opening viewer port.
+    let (st_unauth, h_unauth, sc_unauth, _) = raw_http(
+        admin_addr,
+        "GET",
+        "/watch?screen=main&fs=0",
+        None,
+        None,
+        None,
+    );
+    assert_eq!(st_unauth, 302);
+    let loc_unauth = header_value(&h_unauth, "location").expect("missing Location on unauth /watch");
+    assert_eq!(loc_unauth, "/?next=%2Fwatch%3Ffs%3D0%26screen%3Dmain");
+    assert_eq!(
+        header_value(&h_unauth, "cache-control").as_deref(),
+        Some("no-store")
+    );
+    assert!(
+        !sc_unauth.iter().any(|c| c.starts_with("idis_vid=")),
+        "unauthenticated /watch redirect must not mint idis_vid: {sc_unauth:?}"
+    );
+    assert!(
+        web.viewer_addr().is_none(),
+        "unauthenticated /watch must NOT open the viewer listener"
+    );
+    assert_eq!(reg.max_web_viewers(), 0);
+
+    // 2) Login as Admin.
+    let (st_login, _, sc_login, _) = raw_http(
+        admin_addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        None,
+        Some(r#"{"token":"watch-admin-secret"}"#),
+    );
+    assert_eq!(st_login, 200);
+    let admin_cookie = sc_login
+        .iter()
+        .find(|c| c.starts_with("idis_admin="))
+        .expect("admin login must set idis_admin cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // 3) Authenticated GET /watch with MagicDNS Host opens dynamic viewer port, preserves host,
+    //    sets no-store + no-referrer, mints idis_vid, and auto-approves the admin's idis_vid.
+    let (st_watch, h_watch, sc_watch, _) = raw_http(
+        admin_addr,
+        "GET",
+        "/watch",
+        Some("demo-host.ts.net:8787"),
+        Some(&admin_cookie),
+        None,
+    );
+    assert_eq!(st_watch, 302);
+    let raw_vaddr = web
+        .viewer_addr()
+        .expect("authenticated GET /watch must auto-open the dynamic viewer listener");
+    assert!(reg.max_web_viewers() >= 1);
+    let viewer_port = raw_vaddr.port();
+    let viewer_addr = SocketAddr::from(([127, 0, 0, 1], viewer_port));
+
+    let loc_watch = header_value(&h_watch, "location").expect("missing Location on /watch");
+    let expected_prefix = format!("http://demo-host.ts.net:{viewer_port}/view?fs=1#token=");
+    let view_token = loc_watch
+        .strip_prefix(&expected_prefix)
+        .unwrap_or_else(|| panic!("unexpected /watch Location: {loc_watch}"))
+        .to_string();
+    assert_eq!(
+        view_token.len(),
+        16,
+        "auto-generated view_token must be 16 hex chars, got: {view_token}"
+    );
+    assert!(
+        view_token.bytes().all(|b| b.is_ascii_hexdigit()),
+        "auto-generated view_token must be hex, got: {view_token}"
+    );
+    assert_eq!(
+        header_value(&h_watch, "cache-control").as_deref(),
+        Some("no-store")
+    );
+    assert_eq!(
+        header_value(&h_watch, "referrer-policy").as_deref(),
+        Some("no-referrer")
+    );
+
+    let vid_hdr = sc_watch
+        .iter()
+        .find(|c| c.starts_with("idis_vid="))
+        .expect("authenticated GET /watch without existing idis_vid must mint idis_vid");
+    assert!(
+        vid_hdr.contains("SameSite=Lax"),
+        "minted idis_vid must be SameSite=Lax: {vid_hdr}"
+    );
+    let vid_cookie = vid_hdr.split(';').next().unwrap().to_string();
+
+    // Verify the viewer port accepts the minted view_token and already sees this browser as approved!
+    let login_payload = format!(r#"{{"token":"{view_token}"}}"#);
+    let (st_vlogin, _, sc_vlogin, _) = raw_http(
+        viewer_addr,
+        "POST",
+        "/api/view/login",
+        None,
+        Some(&vid_cookie),
+        Some(&login_payload),
+    );
+    assert_eq!(st_vlogin, 200);
+    let view_cookie = sc_vlogin
+        .iter()
+        .find(|c| c.starts_with("idis_view="))
+        .expect("viewer login must set idis_view cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let viewer_cookies = format!("{view_cookie}; {vid_cookie}");
+    let (st_status, _, _, b_status) = raw_http(
+        viewer_addr,
+        "GET",
+        "/api/auth/status",
+        None,
+        Some(&viewer_cookies),
+        None,
+    );
+    assert_eq!(st_status, 200);
+    let status_json: serde_json::Value = serde_json::from_str(&b_status).unwrap();
+    assert_eq!(status_json["viewer_logged_in"], true);
+    assert_eq!(
+        status_json["viewer_approved"], true,
+        "GET /watch must auto-approve the admin browser's idis_vid fingerprint: {status_json}"
+    );
+
+    // Repeat GET /watch with existing idis_vid + fs=0 + screen: must NOT clobber idis_vid and must reuse token.
+    let admin_with_vid = format!("{admin_cookie}; {vid_cookie}");
+    let (st_watch2, h_watch2, sc_watch2, _) = raw_http(
+        admin_addr,
+        "GET",
+        "/watch?fs=0&screen=display:1",
+        Some("demo-host.ts.net:8787"),
+        Some(&admin_with_vid),
+        None,
+    );
+    assert_eq!(st_watch2, 302);
+    assert!(
+        !sc_watch2.iter().any(|c| c.starts_with("idis_vid=")),
+        "GET /watch must not clobber an existing idis_vid cookie: {sc_watch2:?}"
+    );
+    assert_eq!(
+        header_value(&h_watch2, "location").as_deref(),
+        Some(
+            format!(
+                "http://demo-host.ts.net:{viewer_port}/view?fs=0&screen=display%3A1#token={view_token}"
+            )
+            .as_str()
+        )
+    );
+
+    // 4) Viewer port MUST strictly reject GET /watch with 404 (scope isolation).
+    let (st_viewer_watch, _, _, _) = raw_http(
+        viewer_addr,
+        "GET",
+        "/watch",
+        None,
+        Some(&viewer_cookies),
+        None,
+    );
+    assert_eq!(st_viewer_watch, 404, "Viewer port must return 404 for GET /watch");
+
+    // 5) Invalid Host header (`evil.com/foo`) falls back safely to 127.0.0.1 without reflecting injected path.
+    let (st_bad_host, h_bad_host, _, _) = raw_http(
+        admin_addr,
+        "GET",
+        "/watch",
+        Some("evil.com/foo"),
+        Some(&admin_with_vid),
+        None,
+    );
+    assert_eq!(st_bad_host, 302);
+    let loc_bad_host = header_value(&h_bad_host, "location").unwrap();
+    assert_eq!(
+        loc_bad_host,
+        format!("http://127.0.0.1:{viewer_port}/view?fs=1#token={view_token}"),
+        "invalid Host header must fall back safely to listen_ip"
+    );
+
+    // Bracketed IPv6 Host header is preserved cleanly.
+    let (st_v6_host, h_v6_host, _, _) = raw_http(
+        admin_addr,
+        "GET",
+        "/watch",
+        Some("[::1]:8787"),
+        Some(&admin_with_vid),
+        None,
+    );
+    assert_eq!(st_v6_host, 302);
+    assert_eq!(
+        header_value(&h_v6_host, "location").as_deref(),
+        Some(format!("http://[::1]:{viewer_port}/view?fs=1#token={view_token}").as_str())
+    );
+
+    // 6) When low_power=true (pause_web_sharing=true), GET /watch returns 503 HTML with return link.
+    reg.set_low_power(true);
+    assert!(reg.is_low_power_web_paused());
+    let (st_lp, h_lp, _, body_lp) = raw_http(
+        admin_addr,
+        "GET",
+        "/watch",
+        Some("demo-host.ts.net:8787"),
+        Some(&admin_with_vid),
+        None,
+    );
+    assert_eq!(st_lp, 503);
+    assert_eq!(
+        header_value(&h_lp, "cache-control").as_deref(),
+        Some("no-store")
+    );
+    assert!(
+        header_value(&h_lp, "content-type")
+            .unwrap_or_default()
+            .contains("text/html"),
+        "503 response must be text/html"
+    );
+    assert!(
+        body_lp.contains(r#"<a href="/">返回管理端</a>"#),
+        "503 response must include link back to admin console: {body_lp}"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+}

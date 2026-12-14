@@ -849,7 +849,7 @@ impl WebState {
         }
     }
 
-    fn set_view_token(self: &Arc<Self>, new_token: Option<String>) {
+    pub(super) fn set_view_token(self: &Arc<Self>, new_token: Option<String>) {
         let cleaned = new_token
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -868,6 +868,21 @@ impl WebState {
         self.cancel_pending_web_approvals(None);
         self.registry.kick_external_web_viewers();
         self.sync_viewer_listener();
+    }
+
+    pub(super) fn ensure_view_token(self: &Arc<Self>) -> String {
+        if let Some(existing) = self
+            .view_token
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|s| !s.is_empty())
+        {
+            return existing;
+        }
+        let tok = generate_random_hex(8);
+        self.set_view_token(Some(tok.clone()));
+        tok
     }
 
     pub(super) fn viewer_addr(&self) -> Option<SocketAddr> {
@@ -1101,7 +1116,7 @@ impl WebState {
         map.contains_key(&fp)
     }
 
-    fn approve_web_viewer_once(&self, fingerprint: &str) {
+    pub(super) fn approve_web_viewer_once(&self, fingerprint: &str) {
         let Some(fp) = crate::trust::normalize_fingerprint(fingerprint) else {
             return;
         };

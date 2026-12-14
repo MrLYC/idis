@@ -368,9 +368,10 @@ fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
         ("GET", "/") | ("GET", "/api/auth/status") | ("POST", "/api/debug/event") => {
             Some(BOTH_PUBLIC)
         }
-        ("GET", "/admin") | ("POST", "/api/admin/login") | ("POST", "/api/admin/logout") => {
-            Some(ADMIN_PUBLIC)
-        }
+        ("GET", "/admin")
+        | ("GET", "/watch")
+        | ("POST", "/api/admin/login")
+        | ("POST", "/api/admin/logout") => Some(ADMIN_PUBLIC),
         ("GET", "/view")
         | ("GET", "/ws/stream")
         | ("POST", "/api/view/login")
@@ -600,10 +601,15 @@ fn handle_tls_or_http_redirect(
     Ok(true)
 }
 
+fn should_mint_viewer_id(scope: ListenerScope, req: &HttpRequest) -> bool {
+    scope == ListenerScope::Viewer
+        || (scope == ListenerScope::Admin && req.method == "GET" && req.path == "/watch")
+}
+
 fn resolve_viewer_identity(
     cookies: &HashMap<String, String>,
     headers: &HashMap<String, String>,
-    scope: ListenerScope,
+    mint_vid: bool,
     secure_attr: &str,
 ) -> (Option<String>, String, String) {
     let existing_vid = cookies
@@ -612,7 +618,7 @@ fn resolve_viewer_identity(
         .filter(|s| s.len() >= 16 && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_hexdigit()));
     let (viewer_id, vid_set_cookie) = if let Some(v) = existing_vid {
         (v.to_string(), None)
-    } else if scope == ListenerScope::Viewer {
+    } else if mint_vid {
         let v = generate_random_hex(16);
         // Use `SameSite=Lax` (not `Strict`) for the non-auth device identity cookie `idis_vid`
         // so top-level navigations from external apps / cross-host share links keep sending
@@ -709,8 +715,12 @@ fn build_route_ctx(
         .map(|a| a.ip())
         .unwrap_or(fallback_ip);
     let mut cookies = parse_cookies(&req.headers);
-    let (vid_set_cookie, viewer_label, viewer_fp) =
-        resolve_viewer_identity(&cookies, &req.headers, scope, secure_attr);
+    let (vid_set_cookie, viewer_label, viewer_fp) = resolve_viewer_identity(
+        &cookies,
+        &req.headers,
+        should_mint_viewer_id(scope, &req),
+        secure_attr,
+    );
     let admin_cookie = cookies.remove("idis_admin");
     let viewer_cookie = cookies.remove("idis_view");
     let preview_cookie = cookies.remove("idis_preview");
@@ -1045,6 +1055,198 @@ fn handle_viewer_page(ctx: &mut RouteCtx) -> Result<()> {
         body,
         popup_frame_ancestors.as_deref(),
         &connect_src,
+    )
+}
+
+const WATCH_LOW_POWER_PAUSED_HTML: &str = r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>网页副屏已暂停</title>
+<style>
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#f5f7fa;color:#1f2937;padding:24px;box-sizing:border-box}
+.card{max-width:420px;width:100%;background:#fff;border:1px solid #e5e7eb;border-radius:14px;padding:28px 24px;box-shadow:0 8px 24px rgba(15,23,42,.08);text-align:center}
+h1{margin:0 0 10px;font-size:18px;font-weight:600}
+p{margin:0 0 20px;font-size:14px;line-height:1.6;color:#4b5563}
+a{display:inline-block;padding:10px 18px;border-radius:8px;background:#2563eb;color:#fff;text-decoration:none;font-size:14px;font-weight:500}
+</style>
+</head>
+<body>
+<main class="card">
+<h1>网页副屏观看已暂停</h1>
+<p>当前主机处于极简省电模式，已自动暂停网页副屏分享。请在管理端关闭省电暂停策略后再试。</p>
+<a href="/">返回管理端</a>
+</main>
+</body>
+</html>"#;
+
+fn format_url_host(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("[{v6}]"),
+    }
+}
+
+fn is_valid_dns_or_ipv4_host(host: &str) -> bool {
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return false;
+    }
+    trimmed.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn parse_safe_watch_host(raw: &str) -> Option<String> {
+    let safe = sanitize_http_host(raw)?;
+    if let Some(rest) = safe.strip_prefix('[') {
+        let (v6, after) = rest.split_once(']')?;
+        if v6.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        if !after.is_empty()
+            && after
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .is_none()
+        {
+            return None;
+        }
+        return Some(format!("[{v6}]"));
+    }
+    let host = match safe.split_once(':') {
+        Some((h, port)) => {
+            port.parse::<u16>().ok()?;
+            h
+        }
+        None => safe,
+    };
+    is_valid_dns_or_ipv4_host(host).then(|| host.to_string())
+}
+
+fn resolve_watch_target_host(headers: &HashMap<String, String>, listen_ip: IpAddr) -> String {
+    headers
+        .get("host")
+        .and_then(|raw| parse_safe_watch_host(raw))
+        .unwrap_or_else(|| format_url_host(listen_ip))
+}
+
+fn parse_watch_query_options(query: Option<&str>) -> (&'static str, Option<String>) {
+    let fs = match parse_query_param(query, "fs").as_deref().map(str::trim) {
+        Some("0") => "0",
+        _ => "1",
+    };
+    let screen = parse_query_param(query, "screen")
+        .map(|s| s.trim().to_string())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
+        });
+    (fs, screen)
+}
+
+fn build_watch_next_path(fs: &str, screen: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if fs == "0" {
+        parts.push("fs=0".to_string());
+    }
+    if let Some(scr) = screen {
+        parts.push(format!("screen={}", percent_encode_query_val(scr)));
+    }
+    if parts.is_empty() {
+        "/watch".to_string()
+    } else {
+        format!("/watch?{}", parts.join("&"))
+    }
+}
+
+fn build_watch_viewer_location(
+    scheme: &str,
+    target_host: &str,
+    viewer_port: u16,
+    fs: &str,
+    screen: Option<&str>,
+    view_token: &str,
+) -> String {
+    let mut loc = format!("{scheme}://{target_host}:{viewer_port}/view?fs={fs}");
+    if let Some(scr) = screen {
+        loc.push_str("&screen=");
+        loc.push_str(&percent_encode_query_val(scr));
+    }
+    loc.push_str("#token=");
+    loc.push_str(&percent_encode_query_val(view_token));
+    loc
+}
+
+fn handle_admin_watch_redirect(ctx: &mut RouteCtx) -> Result<()> {
+    let (fs, screen) = parse_watch_query_options(ctx.req.query.as_deref());
+    if !ctx.is_admin {
+        let next = build_watch_next_path(fs, screen.as_deref());
+        let loc = format!("Location: /?next={}", percent_encode_query_val(&next));
+        return send_response(
+            &mut ctx.stream,
+            "302 Found",
+            "text/plain; charset=utf-8",
+            &[loc],
+            b"Redirecting to Admin login",
+        );
+    }
+    if ctx.state.registry.is_low_power_web_paused() {
+        return send_response(
+            &mut ctx.stream,
+            "503 Service Unavailable",
+            "text/html; charset=utf-8",
+            &[],
+            WATCH_LOW_POWER_PAUSED_HTML.as_bytes(),
+        );
+    }
+    if ctx.state.registry.max_web_viewers() == 0 {
+        ctx.state.registry.auto_open_web_viewers_runtime();
+    }
+    let view_token = ctx.state.ensure_view_token();
+    ctx.state.sync_viewer_listener();
+    ctx.state.registry.record_external_activity();
+    ctx.state.registry.record_web_activity();
+    ctx.state.approve_web_viewer_once(&ctx.viewer_fp);
+
+    let viewer_port = ctx
+        .state
+        .viewer_addr()
+        .map(|a| a.port())
+        .unwrap_or_else(|| ctx.state.web_addr.port());
+    let target_host = resolve_watch_target_host(&ctx.req.headers, ctx.listen_ip);
+    let scheme = if !ctx.secure_attr.is_empty() {
+        "https"
+    } else {
+        "http"
+    };
+    let loc = build_watch_viewer_location(
+        scheme,
+        &target_host,
+        viewer_port,
+        fs,
+        screen.as_deref(),
+        &view_token,
+    );
+    let mut extra = vec![format!("Location: {loc}")];
+    if let Some(vc) = ctx.vid_set_cookie.take() {
+        extra.push(vc);
+    }
+    send_response(
+        &mut ctx.stream,
+        "302 Found",
+        "text/plain; charset=utf-8",
+        &extra,
+        b"Redirecting to Web Viewer",
     )
 }
 
@@ -2839,6 +3041,7 @@ fn dispatch_route(mut ctx: RouteCtx) -> Result<()> {
         ("GET", "/view") => handle_viewer_page(&mut ctx),
         ("GET", "/") => handle_root_page(&mut ctx),
         ("GET", "/admin") => handle_admin_page(&mut ctx),
+        ("GET", "/watch") => handle_admin_watch_redirect(&mut ctx),
         ("GET", "/api/auth/status") => handle_auth_status(&mut ctx),
         ("POST", "/api/debug/event") => handle_debug_event(&mut ctx),
         ("GET", "/ws/stream") => handle_viewer_ws_stream(ctx),
@@ -2908,6 +3111,12 @@ mod route_policy_tests {
         assert!(p_login.allows_scope(ListenerScope::Admin));
         assert!(!p_login.allows_scope(ListenerScope::Viewer));
         assert!(!p_login.require_admin);
+
+        let p_watch = route_policy("GET", "/watch").unwrap();
+        assert!(p_watch.allows_scope(ListenerScope::Admin));
+        assert!(!p_watch.allows_scope(ListenerScope::Viewer));
+        assert!(!p_watch.require_admin);
+        assert!(route_policy("POST", "/watch").is_none());
 
         let p_view = route_policy("GET", "/view").unwrap();
         assert!(!p_view.allows_scope(ListenerScope::Admin));

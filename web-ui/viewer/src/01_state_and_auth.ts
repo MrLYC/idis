@@ -47,6 +47,7 @@ let urlTokenFailed = false;
 const initSearchParams = new URLSearchParams(location.search);
 const isPopupMode = initSearchParams.get('popup') === '1';
 const isDocPipFrame = initSearchParams.get('doc_pip') === '1';
+let pendingAutoFullscreen = initSearchParams.get('fs') === '1';
 let currentTargetScreen = initSearchParams.get('screen') || '';
 if (isPopupMode) {
   document.body.classList.add('popup-mode');
@@ -65,7 +66,7 @@ if (location.hash && location.hash.length > 1) {
 if (initSearchParams.has('token')) {
   urlTokenFailed = true;
   history.replaceState(null, '', '/view');
-} else if (initSearchParams.has('ticket')) {
+} else if (initSearchParams.has('ticket') || initSearchParams.has('fs')) {
   const keep = new URLSearchParams();
   if (isPopupMode) keep.set('popup', '1');
   if (initSearchParams.get('doc_pip') === '1') keep.set('doc_pip', '1');
@@ -302,6 +303,10 @@ function renderView() {
       return;
     }
     startStream();
+    if (pendingAutoFullscreen) {
+      pendingAutoFullscreen = false;
+      triggerAutoFullscreenOnEntry();
+    }
   } else {
     viewerApprovalDenied = false;
     exitPageFullscreen();
@@ -310,7 +315,7 @@ function renderView() {
     const msg = document.getElementById('viewLoginMsg');
     if (!authStatus.viewer_enabled) {
       msg.className = 'msg err';
-      msg.textContent = '管理员尚未开启浏览器观看，请在管理后台「连接与总览」中开启观看并生成口令。';
+      msg.textContent = '管理员尚未开启网页副屏，请在管理后台「连接概览」中开启观看并生成口令。';
     } else if (urlTokenFailed) {
       urlTokenFailed = false;
       msg.className = 'msg err';

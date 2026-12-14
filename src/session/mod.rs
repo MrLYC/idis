@@ -2118,6 +2118,11 @@ impl SessionRegistry {
         self.backend.capabilities()
     }
 
+    /// Live Windows Defender Firewall inbound rule status for the active executable path.
+    pub fn windows_firewall_inbound_status(&self) -> crate::platform::WindowsFirewallInboundStatus {
+        self.backend.windows_firewall_inbound_status()
+    }
+
     /// Current monotonic Web video source epoch (bumped on every mode switch, owner failover,
     /// standalone capture start/stop, or lock pause).
     pub fn web_source_epoch(&self) -> u64 {

@@ -606,6 +606,149 @@ impl HostPowerStatus {
     }
 }
 
+/// Windows Defender Firewall inbound rule health for the currently running `idis.exe` path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WindowsFirewallInboundStatus {
+    /// Not on Windows, or probe unavailable/indeterminate.
+    #[default]
+    NotApplicable,
+    /// Firewall is disabled across active profiles, or an active inbound TCP/any allow rule
+    /// matches the current executable path (without an overriding block rule).
+    Allowed,
+    /// Firewall is enabled and no active inbound TCP/any allow rule matches the current exe path.
+    MissingAllowRule,
+    /// An explicit active inbound TCP/any block rule matches the current exe path.
+    ExplicitlyBlocked,
+}
+
+impl WindowsFirewallInboundStatus {
+    pub fn is_blocking(self) -> bool {
+        matches!(self, Self::MissingAllowRule | Self::ExplicitlyBlocked)
+    }
+
+    pub(crate) fn as_u8(self) -> u8 {
+        match self {
+            Self::NotApplicable => 0,
+            Self::Allowed => 1,
+            Self::MissingAllowRule => 2,
+            Self::ExplicitlyBlocked => 3,
+        }
+    }
+
+    pub(crate) fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Allowed,
+            2 => Self::MissingAllowRule,
+            3 => Self::ExplicitlyBlocked,
+            _ => Self::NotApplicable,
+        }
+    }
+}
+
+fn normalize_windows_exe_path(path: &str) -> String {
+    let replaced = path.trim().replace('/', "\\");
+    let stripped = if let Some(rest) = replaced.strip_prefix("\\\\?\\") {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("UNC\\") {
+            format!("\\\\{}", &rest[4..])
+        } else {
+            rest.to_string()
+        }
+    } else {
+        replaced
+    };
+    stripped.to_lowercase()
+}
+
+#[derive(Default)]
+struct ParsedFwRule {
+    active: bool,
+    dir_in: bool,
+    protocol_ok: bool,
+    has_lport: bool,
+    app_matches: bool,
+    action: Option<bool>,
+}
+
+fn is_tcp_or_any_protocol(val: &str) -> bool {
+    val == "6" || val == "*" || val.eq_ignore_ascii_case("any")
+}
+
+fn apply_fw_rule_field(parsed: &mut ParsedFwRule, key: &str, val: &str, normalized_exe: &str) {
+    if key.eq_ignore_ascii_case("Active") {
+        parsed.active = val.eq_ignore_ascii_case("TRUE");
+    } else if key.eq_ignore_ascii_case("Dir") {
+        parsed.dir_in = val.eq_ignore_ascii_case("In");
+    } else if key.eq_ignore_ascii_case("Protocol") {
+        parsed.protocol_ok = is_tcp_or_any_protocol(val);
+    } else if key.eq_ignore_ascii_case("LPort") {
+        parsed.has_lport = true;
+    } else if key.eq_ignore_ascii_case("App") {
+        parsed.app_matches = !val.is_empty() && normalize_windows_exe_path(val) == normalized_exe;
+    } else if key.eq_ignore_ascii_case("Action") {
+        parsed.action = if val.eq_ignore_ascii_case("Allow") {
+            Some(true)
+        } else if val.eq_ignore_ascii_case("Block") {
+            Some(false)
+        } else {
+            None
+        };
+    }
+}
+
+fn classify_windows_firewall_rule(rule: &str, normalized_exe: &str) -> Option<bool> {
+    let mut parsed = ParsedFwRule {
+        protocol_ok: true,
+        ..Default::default()
+    };
+    for part in rule.split('|') {
+        if let Some((k, v)) = part.split_once('=') {
+            apply_fw_rule_field(&mut parsed, k.trim(), v.trim(), normalized_exe);
+        }
+    }
+    if parsed.active
+        && parsed.dir_in
+        && parsed.protocol_ok
+        && !parsed.has_lport
+        && parsed.app_matches
+    {
+        parsed.action
+    } else {
+        None
+    }
+}
+
+/// Pure-Rust, locale-independent evaluator for Windows Defender Firewall registry rules
+/// (`HKLM\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules`).
+pub fn evaluate_windows_firewall_rules_for_exe(
+    firewall_enabled: bool,
+    rules: &[&str],
+    exe_path: &str,
+) -> WindowsFirewallInboundStatus {
+    if !firewall_enabled {
+        return WindowsFirewallInboundStatus::Allowed;
+    }
+    let normalized_exe = normalize_windows_exe_path(exe_path);
+    if normalized_exe.is_empty() {
+        return WindowsFirewallInboundStatus::MissingAllowRule;
+    }
+    let mut has_allow = false;
+    let mut explicit_block = false;
+    for &rule in rules {
+        match classify_windows_firewall_rule(rule, &normalized_exe) {
+            Some(true) => has_allow = true,
+            Some(false) => explicit_block = true,
+            None => {}
+        }
+    }
+    if explicit_block {
+        WindowsFirewallInboundStatus::ExplicitlyBlocked
+    } else if has_allow {
+        WindowsFirewallInboundStatus::Allowed
+    } else {
+        WindowsFirewallInboundStatus::MissingAllowRule
+    }
+}
+
 /// Runtime platform capability matrix advertised by the active [`DisplayBackend`].
 /// Eliminates scattered `#[cfg(target_os = ...)]` checks across session, main, and Web UI layers.
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -833,6 +976,12 @@ pub trait DisplayBackend: Send + Sync {
 
     /// Register active host global hotkey bindings: `(slot_index, macos_vk, modifiers_mask)`.
     fn set_global_hotkeys(&self, _bindings: &[(usize, u32, u8)]) {}
+
+    /// Live Windows Defender Firewall inbound rule status for the current executable path
+    /// (`NotApplicable` on non-Windows platforms or when the registry probe is indeterminate).
+    fn windows_firewall_inbound_status(&self) -> WindowsFirewallInboundStatus {
+        WindowsFirewallInboundStatus::NotApplicable
+    }
 
     fn start_capture(
         &self,
@@ -1317,6 +1466,93 @@ mod tests {
         assert_eq!(
             compute_integer_scaled_logical(1920, 1080, Some((1920, 1080)), 2, WEB_MAX_PIXEL_EDGE),
             (1920, 1080)
+        );
+    }
+
+    #[test]
+    fn windows_firewall_evaluator_detects_stale_mise_path_protocols_lport_and_block_override() {
+        let current_exe = r"C:\Users\alice\AppData\Local\mise\installs\idis\0.7.2\idis.exe";
+        let stale_mise_rules = [
+            r"v2.10|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Private|Profile=Public|App=C:\users\alice\appdata\local\mise\installs\idis\0.3.11\idis.exe|Name=idis.exe|",
+            r"v2.10|Action=Allow|Active=TRUE|Dir=In|Protocol=17|Profile=Private|Profile=Public|App=C:\users\alice\appdata\local\mise\installs\idis\0.3.11\idis.exe|Name=idis.exe|",
+        ];
+        // Real Windows 11 mise upgrade scenario: rules still point to old 0.3.11 path while running 0.7.2.
+        assert_eq!(
+            evaluate_windows_firewall_rules_for_exe(true, &stale_mise_rules, current_exe),
+            WindowsFirewallInboundStatus::MissingAllowRule
+        );
+        assert!(WindowsFirewallInboundStatus::MissingAllowRule.is_blocking());
+
+        // Matching TCP (Protocol=6) rule with case-insensitive path & `\\?\` extended prefix -> Allowed!
+        let matching_tcp = [
+            r"v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Private|Profile=Public|App=c:\users\ALICE\appdata\local\mise\installs\idis\0.7.2\idis.exe|Name=idis (Inbound)|",
+        ];
+        assert_eq!(
+            evaluate_windows_firewall_rules_for_exe(
+                true,
+                &matching_tcp,
+                r"\\?\C:\Users\alice\AppData\Local\mise\installs\idis\0.7.2\idis.exe"
+            ),
+            WindowsFirewallInboundStatus::Allowed
+        );
+        // Forward-slash and \\?\UNC\ normalization also match cleanly.
+        let unc_rule = [
+            r"v2.31|Action=Allow|Active=TRUE|Dir=In|App=\\demo-host\share\idis.exe|Name=idis|",
+        ];
+        assert_eq!(
+            evaluate_windows_firewall_rules_for_exe(
+                true,
+                &unc_rule,
+                r"\\?\UNC\DEMO-HOST/share/idis.exe"
+            ),
+            WindowsFirewallInboundStatus::Allowed
+        );
+        assert!(!WindowsFirewallInboundStatus::Allowed.is_blocking());
+        assert!(!WindowsFirewallInboundStatus::NotApplicable.is_blocking());
+
+        // UDP-only (Protocol=17) rule does NOT allow TCP connections -> MissingAllowRule.
+        let udp_only = [
+            r"v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=17|App=C:\Users\alice\AppData\Local\mise\installs\idis\0.7.2\idis.exe|Name=idis UDP|",
+        ];
+        assert_eq!(
+            evaluate_windows_firewall_rules_for_exe(true, &udp_only, current_exe),
+            WindowsFirewallInboundStatus::MissingAllowRule
+        );
+
+        // Single-port (LPort=8787) rule does NOT allow ephemeral Wi-Fi telemetry/data ports -> MissingAllowRule.
+        let single_port = [
+            r"v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=6|LPort=8787|App=C:\Users\alice\AppData\Local\mise\installs\idis\0.7.2\idis.exe|Name=idis Web|",
+        ];
+        assert_eq!(
+            evaluate_windows_firewall_rules_for_exe(true, &single_port, current_exe),
+            WindowsFirewallInboundStatus::MissingAllowRule
+        );
+
+        // Inactive or outbound rules must not count as an inbound allow rule.
+        let inactive_and_outbound = [
+            r"v2.31|Action=Allow|Active=FALSE|Dir=In|Protocol=6|App=C:\Users\alice\AppData\Local\mise\installs\idis\0.7.2\idis.exe|Name=idis disabled|",
+            r"v2.31|Action=Allow|Active=TRUE|Dir=Out|Protocol=6|App=C:\Users\alice\AppData\Local\mise\installs\idis\0.7.2\idis.exe|Name=idis out|",
+        ];
+        assert_eq!(
+            evaluate_windows_firewall_rules_for_exe(true, &inactive_and_outbound, current_exe),
+            WindowsFirewallInboundStatus::MissingAllowRule
+        );
+
+        // Explicit Action=Block overrides Action=Allow -> ExplicitlyBlocked.
+        let allow_and_block = [
+            r"v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=6|App=C:\Users\alice\AppData\Local\mise\installs\idis\0.7.2\idis.exe|Name=idis allow|",
+            r"v2.31|Action=Block|Active=TRUE|Dir=In|Protocol=any|App=C:\Users\alice\AppData\Local\mise\installs\idis\0.7.2\idis.exe|Name=idis block|",
+        ];
+        assert_eq!(
+            evaluate_windows_firewall_rules_for_exe(true, &allow_and_block, current_exe),
+            WindowsFirewallInboundStatus::ExplicitlyBlocked
+        );
+        assert!(WindowsFirewallInboundStatus::ExplicitlyBlocked.is_blocking());
+
+        // Firewall disabled across active profiles -> Allowed even with no matching allow rule.
+        assert_eq!(
+            evaluate_windows_firewall_rules_for_exe(false, &stale_mise_rules, current_exe),
+            WindowsFirewallInboundStatus::Allowed
         );
     }
 }

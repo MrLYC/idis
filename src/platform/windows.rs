@@ -5,9 +5,9 @@ use crate::platform::ffmpeg_capture::{
 };
 use crate::platform::mdns::publish_mdns;
 use crate::platform::{
-    bounded_frame_channel, clamp_pixel_dimensions, latest_frame_channel, BonjourHandle,
-    CaptureHandle, CaptureParams, CursorState, DisplayBackend, FrameReceiver, FrameSender,
-    HostSystemInfo,
+    bounded_frame_channel, clamp_pixel_dimensions, evaluate_windows_firewall_rules_for_exe,
+    latest_frame_channel, BonjourHandle, CaptureHandle, CaptureParams, CursorState, DisplayBackend,
+    FrameReceiver, FrameSender, HostSystemInfo, WindowsFirewallInboundStatus,
 };
 use crate::protocol::messages::{
     InputEvent, KEY_MOD_ALT, KEY_MOD_CTRL, KEY_MOD_META, KEY_MOD_SHIFT,
@@ -23,9 +23,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
-use windows_sys::Win32::Foundation::{BOOL, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{
+    BOOL, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, LPARAM, POINT, RECT,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE,
+    KEY_QUERY_VALUE, REG_DWORD, REG_SZ,
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::UI::HiDpi::{
@@ -72,6 +78,210 @@ pub fn init_process_dpi_awareness() {
 ///   whenever the active desktop is `Winlogon` / `Screen-saver` / UAC or inaccessible.
 pub fn is_screen_locked() -> bool {
     windows_service::is_console_desktop_locked()
+}
+
+struct RegKeyGuard(HKEY);
+
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn read_hklm_dword(subkey: &str, value_name: &str) -> Option<u32> {
+    let subkey_w = to_wide_null(subkey);
+    let value_w = to_wide_null(value_name);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let open_rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey_w.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+    };
+    if open_rc != ERROR_SUCCESS {
+        return None;
+    }
+    let _guard = RegKeyGuard(hkey);
+    let mut val_type: u32 = 0;
+    let mut data: u32 = 0;
+    let mut data_len: u32 = size_of::<u32>() as u32;
+    let query_rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_w.as_ptr(),
+            std::ptr::null(),
+            &mut val_type,
+            (&mut data as *mut u32).cast::<u8>(),
+            &mut data_len,
+        )
+    };
+    if query_rc == ERROR_SUCCESS && val_type == REG_DWORD && data_len as usize == size_of::<u32>() {
+        Some(data)
+    } else {
+        None
+    }
+}
+
+fn query_windows_firewall_enabled() -> Option<bool> {
+    const PROFILES: &[&str] = &[
+        r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\DomainProfile",
+        r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\StandardProfile",
+        r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\PublicProfile",
+    ];
+    let mut any_readable = false;
+    for subkey in PROFILES {
+        if let Some(enabled) = read_hklm_dword(subkey, "EnableFirewall") {
+            any_readable = true;
+            if enabled != 0 {
+                return Some(true);
+            }
+        }
+    }
+    any_readable.then_some(false)
+}
+
+enum RegEnumStep {
+    Value(String),
+    Skip,
+    Done,
+}
+
+fn decode_reg_sz_bytes(bytes: &[u8]) -> String {
+    let mut units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    while units.last() == Some(&0) {
+        units.pop();
+    }
+    String::from_utf16_lossy(&units)
+}
+
+fn enum_reg_sz_at(
+    hkey: HKEY,
+    index: u32,
+    name_buf: &mut Vec<u16>,
+    data_buf: &mut Vec<u8>,
+) -> RegEnumStep {
+    for _ in 0..2 {
+        let mut name_len = name_buf.len() as u32;
+        let mut data_len = data_buf.len() as u32;
+        let mut val_type: u32 = 0;
+        let rc = unsafe {
+            RegEnumValueW(
+                hkey,
+                index,
+                name_buf.as_mut_ptr(),
+                &mut name_len,
+                std::ptr::null(),
+                &mut val_type,
+                data_buf.as_mut_ptr(),
+                &mut data_len,
+            )
+        };
+        if rc == ERROR_MORE_DATA {
+            let need_data = (data_len as usize).saturating_add(2);
+            if need_data > data_buf.len() && need_data <= 65_536 {
+                data_buf.resize(need_data, 0);
+            } else if name_buf.len() < 16_384 {
+                name_buf.resize(name_buf.len() * 2, 0);
+            } else {
+                return RegEnumStep::Skip;
+            }
+            continue;
+        }
+        if rc == ERROR_NO_MORE_ITEMS {
+            return RegEnumStep::Done;
+        }
+        if rc != ERROR_SUCCESS || val_type != REG_SZ {
+            return RegEnumStep::Skip;
+        }
+        let used = (data_len as usize).min(data_buf.len());
+        return RegEnumStep::Value(decode_reg_sz_bytes(&data_buf[..used]));
+    }
+    RegEnumStep::Skip
+}
+
+fn read_windows_firewall_rule_strings() -> Option<Vec<String>> {
+    const RULES_SUBKEY: &str =
+        r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules";
+    let subkey_w = to_wide_null(RULES_SUBKEY);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let open_rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey_w.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut hkey,
+        )
+    };
+    if open_rc != ERROR_SUCCESS {
+        return None;
+    }
+    let _guard = RegKeyGuard(hkey);
+    let mut name_buf = vec![0u16; 512];
+    let mut data_buf = vec![0u8; 4096];
+    let mut rules = Vec::new();
+    for index in 0..65_536u32 {
+        match enum_reg_sz_at(hkey, index, &mut name_buf, &mut data_buf) {
+            RegEnumStep::Value(s) => rules.push(s),
+            RegEnumStep::Skip => {}
+            RegEnumStep::Done => break,
+        }
+    }
+    Some(rules)
+}
+
+static FIREWALL_PROBE_CACHE: Mutex<Option<(Instant, WindowsFirewallInboundStatus)>> =
+    Mutex::new(None);
+const FIREWALL_PROBE_CACHE_TTL: Duration = Duration::from_secs(30);
+
+fn probe_windows_firewall_inbound_live() -> WindowsFirewallInboundStatus {
+    let Some(firewall_enabled) = query_windows_firewall_enabled() else {
+        return WindowsFirewallInboundStatus::NotApplicable;
+    };
+    if !firewall_enabled {
+        return WindowsFirewallInboundStatus::Allowed;
+    }
+    let Ok(exe_path) = std::env::current_exe() else {
+        return WindowsFirewallInboundStatus::NotApplicable;
+    };
+    let Some(exe_str) = exe_path.to_str() else {
+        return WindowsFirewallInboundStatus::NotApplicable;
+    };
+    let Some(rules) = read_windows_firewall_rule_strings() else {
+        return WindowsFirewallInboundStatus::NotApplicable;
+    };
+    let rule_refs: Vec<&str> = rules.iter().map(String::as_str).collect();
+    evaluate_windows_firewall_rules_for_exe(firewall_enabled, &rule_refs, exe_str)
+}
+
+/// Zero-subprocess, locale-independent Windows Defender Firewall inbound rule probe (cached 30s).
+pub fn query_windows_firewall_inbound_status() -> WindowsFirewallInboundStatus {
+    if let Ok(guard) = FIREWALL_PROBE_CACHE.lock() {
+        if let Some((ts, status)) = *guard {
+            if ts.elapsed() < FIREWALL_PROBE_CACHE_TTL {
+                return status;
+            }
+        }
+    }
+    let status = probe_windows_firewall_inbound_live();
+    if let Ok(mut guard) = FIREWALL_PROBE_CACHE.lock() {
+        *guard = Some((Instant::now(), status));
+    }
+    status
 }
 
 impl WindowsBackend {
@@ -1672,6 +1882,10 @@ impl DisplayBackend for WindowsBackend {
     ) -> Result<Box<dyn BonjourHandle>> {
         let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "WindowsHost".to_string());
         publish_mdns(service_name, &host, telemetry_port, data_port)
+    }
+
+    fn windows_firewall_inbound_status(&self) -> WindowsFirewallInboundStatus {
+        query_windows_firewall_inbound_status()
     }
 
     fn start_capture(

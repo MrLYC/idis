@@ -351,6 +351,7 @@ pub struct RuntimeDiagnosticInput {
     pub viewer_listener_active: bool,
     pub wifi_enabled: bool,
     pub lan_ip_count: usize,
+    pub windows_firewall_status: crate::platform::WindowsFirewallInboundStatus,
     pub usb_enabled: bool,
     pub usb_usbmuxd_up: bool,
     pub usb_usbmuxd_reconnects: u64,

@@ -14908,3 +14908,120 @@ fn ipad_disconnect_clears_annotation_draw_mode_and_refreshes_hud_e2e() {
     reg.close_all();
     wifi.stop();
 }
+
+#[test]
+fn windows_firewall_blocked_self_check_and_metrics_e2e() {
+    use idis::platform::WindowsFirewallInboundStatus;
+    use idis::web::{start_web_server, LogBuffer};
+
+    let mut cfg = test_config();
+    cfg.web = true;
+    cfg.web_bind = "127.0.0.1:0".to_string();
+    cfg.max_web_viewers = 4;
+    cfg.no_usb = true;
+
+    let mock = Arc::new(MockBackend::default());
+    mock.set_windows_firewall_status(WindowsFirewallInboundStatus::MissingAllowRule);
+    let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("fwadm123".to_string()),
+        None,
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .expect("start web");
+    let admin_addr = web.addr;
+
+    let (cl, hl, _) = phase2_http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        Some(r#"{"token":"fwadm123"}"#),
+    );
+    assert_eq!(cl, 200);
+    let admin_cookie = hl
+        .iter()
+        .find_map(|h| h.split(';').next().filter(|p| p.starts_with("idis_admin=")))
+        .unwrap()
+        .to_string();
+
+    // 1) MissingAllowRule -> diagnostics surfaces wifi_transport Error root cause & /metrics reports 1
+    let (cd1, _, bd1) = phase2_http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/diagnostics/analyze",
+        Some(&admin_cookie),
+        Some(r#"{"symptom":"auto"}"#),
+    );
+    assert_eq!(cd1, 200, "diagnostics analyze failed: {bd1}");
+    let j1: serde_json::Value = serde_json::from_str(&bd1).expect("valid diagnostics json");
+    assert_eq!(j1["overall_status"], "error");
+    assert!(
+        j1["root_cause_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "wifi_transport"),
+        "expected wifi_transport root cause, got: {bd1}"
+    );
+    assert!(bd1.contains("Windows 防火墙未放行当前路径的 idis.exe 入站连接"));
+    assert!(bd1.contains("idis daemon migrate"));
+
+    let (cm1, _, bm1) = phase2_http_call(admin_addr, "GET", "/metrics", Some(&admin_cookie), None);
+    assert_eq!(cm1, 200, "/metrics failed");
+    assert!(
+        bm1.contains("# TYPE idis_windows_firewall_blocked gauge\nidis_windows_firewall_blocked 1\n"),
+        "/metrics must expose idis_windows_firewall_blocked 1, got: {bm1}"
+    );
+
+    // 2) Flip mock firewall status to Allowed -> wifi_transport converges to ok & /metrics reports 0
+    // (Note: inspect wifi_transport specifically rather than global overall_status because sibling
+    // parallel tests in protocol_e2e share the process-wide debug_trace ring buffer.)
+    mock.set_windows_firewall_status(WindowsFirewallInboundStatus::Allowed);
+    let (cd2, _, bd2) = phase2_http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/diagnostics/analyze",
+        Some(&admin_cookie),
+        Some(r#"{"symptom":"auto"}"#),
+    );
+    assert_eq!(cd2, 200, "diagnostics analyze after fix failed: {bd2}");
+    let j2: serde_json::Value = serde_json::from_str(&bd2).expect("valid diagnostics json");
+    assert!(
+        !j2["root_cause_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "wifi_transport"),
+        "wifi_transport must clear from root_cause_ids after fix, got: {bd2}"
+    );
+    let wifi_node_after = j2["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == "wifi_transport")
+        .expect("wifi_transport node present");
+    assert_eq!(
+        wifi_node_after["status"], "ok",
+        "wifi_transport must converge to ok after fix, got: {wifi_node_after}"
+    );
+    assert!(
+        !bd2.contains("Windows 防火墙未放行当前路径的 idis.exe 入站连接"),
+        "firewall evidence must clear after fix, got: {bd2}"
+    );
+
+    let (cm2, _, bm2) = phase2_http_call(admin_addr, "GET", "/metrics", Some(&admin_cookie), None);
+    assert_eq!(cm2, 200, "/metrics after fix failed");
+    assert!(
+        bm2.contains("# TYPE idis_windows_firewall_blocked gauge\nidis_windows_firewall_blocked 0\n"),
+        "/metrics must expose idis_windows_firewall_blocked 0 after fix, got: {bm2}"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+}

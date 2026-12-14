@@ -1960,3 +1960,76 @@ fn admin_ui_tab_crash_uses_admin_remediation_and_never_downgrades_web_viewer_bit
             && !e.remediation.contains("码率")
     }));
 }
+
+#[test]
+fn windows_firewall_blocking_surfaces_wifi_transport_error_root_cause_and_clears_when_allowed() {
+    use crate::platform::WindowsFirewallInboundStatus;
+
+    let now = 1_710_009_000u64;
+    let base_rt = RuntimeDiagnosticInput {
+        version: "0.8.2".into(),
+        os: "windows".into(),
+        arch: "x86_64".into(),
+        wifi_enabled: true,
+        lan_ip_count: 1,
+        max_web_viewers: 4,
+        ..Default::default()
+    };
+
+    // 1) MissingAllowRule -> Severity::Error root cause on wifi_transport across auto/cannot_connect/black_screen
+    let rt_missing = RuntimeDiagnosticInput {
+        windows_firewall_status: WindowsFirewallInboundStatus::MissingAllowRule,
+        ..base_rt.clone()
+    };
+    for symptom in [
+        DiagnosticSymptom::Auto,
+        DiagnosticSymptom::CannotConnect,
+        DiagnosticSymptom::BlackScreen,
+    ] {
+        let rep = analyze_at(now, symptom, &rt_missing, &[], &[]);
+        assert_eq!(rep.overall_status, Severity::Error);
+        assert!(
+            rep.root_cause_ids.contains(&"wifi_transport".to_string()),
+            "symptom={symptom:?} must flag wifi_transport root cause: {:?}",
+            rep.root_cause_ids
+        );
+        let node = rep.nodes.iter().find(|n| n.id == "wifi_transport").unwrap();
+        assert_eq!(node.status, Severity::Error);
+        assert!(node.evidence.iter().any(|e| {
+            e.severity == Severity::Error
+                && e.summary.contains("Windows 防火墙未放行当前路径的 idis.exe 入站连接")
+                && e.remediation.contains("idis daemon migrate")
+                && e.source_hint == "src/platform/windows.rs"
+        }));
+    }
+
+    // 2) ExplicitlyBlocked -> Severity::Error with explicit block summary
+    let rt_blocked = RuntimeDiagnosticInput {
+        windows_firewall_status: WindowsFirewallInboundStatus::ExplicitlyBlocked,
+        ..base_rt.clone()
+    };
+    let rep_blocked = analyze_at(now, DiagnosticSymptom::Auto, &rt_blocked, &[], &[]);
+    assert_eq!(rep_blocked.overall_status, Severity::Error);
+    assert!(rep_blocked
+        .root_cause_ids
+        .contains(&"wifi_transport".to_string()));
+    let node_blocked = rep_blocked
+        .nodes
+        .iter()
+        .find(|n| n.id == "wifi_transport")
+        .unwrap();
+    assert!(node_blocked.evidence.iter().any(|e| {
+        e.severity == Severity::Error
+            && e.summary
+                .contains("Windows 防火墙存在明确拦截规则，已阻断当前 idis.exe 入站连接")
+    }));
+
+    // 3) Allowed -> clears completely to Severity::Ok with zero root causes
+    let rt_allowed = RuntimeDiagnosticInput {
+        windows_firewall_status: WindowsFirewallInboundStatus::Allowed,
+        ..base_rt
+    };
+    let rep_ok = analyze_at(now, DiagnosticSymptom::Auto, &rt_allowed, &[], &[]);
+    assert_eq!(rep_ok.overall_status, Severity::Ok);
+    assert!(rep_ok.root_cause_ids.is_empty());
+}

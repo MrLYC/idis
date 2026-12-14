@@ -747,6 +747,7 @@ pub struct MetricsRuntimeSnapshot {
     pub low_power: bool,
     pub capture_error_active: bool,
     pub has_crash_record: bool,
+    pub windows_firewall_blocked: bool,
     pub min_actual_fps: Option<f32>,
     pub max_rtt_ms: Option<u32>,
     pub max_in_flight: u32,
@@ -845,6 +846,17 @@ pub fn render_prometheus(snap: &MetricsRuntimeSnapshot) -> String {
         out,
         "idis_has_crash_record {}",
         u8::from(snap.has_crash_record)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_windows_firewall_blocked Whether Windows Defender Firewall currently lacks an inbound TCP allow rule for the active idis.exe path (1=blocked, 0=ok/non-Windows)."
+    );
+    let _ = writeln!(out, "# TYPE idis_windows_firewall_blocked gauge");
+    let _ = writeln!(
+        out,
+        "idis_windows_firewall_blocked {}",
+        u8::from(snap.windows_firewall_blocked)
     );
 
     // 3. Stream quality counters (strictly process-lifetime monotonic) & gauges
@@ -1705,5 +1717,21 @@ mod tests {
         assert!(body.contains("# TYPE idis_abr_downgrades_total counter\n"));
         assert!(body.contains("idis_abr_downgrades_total "));
         assert!(!body.contains("untrusted_wifi_reason"));
+    }
+
+    #[test]
+    fn windows_firewall_blocked_gauge_renders_zero_and_one() {
+        let ok_body = render_prometheus(&MetricsRuntimeSnapshot {
+            windows_firewall_blocked: false,
+            ..Default::default()
+        });
+        assert!(ok_body.contains("# TYPE idis_windows_firewall_blocked gauge\n"));
+        assert!(ok_body.contains("idis_windows_firewall_blocked 0\n"));
+
+        let blocked_body = render_prometheus(&MetricsRuntimeSnapshot {
+            windows_firewall_blocked: true,
+            ..Default::default()
+        });
+        assert!(blocked_body.contains("idis_windows_firewall_blocked 1\n"));
     }
 }

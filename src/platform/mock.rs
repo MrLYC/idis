@@ -1,12 +1,12 @@
 use crate::platform::{
     bounded_frame_channel, latest_frame_channel, BonjourHandle, CaptureHandle, CaptureParams,
     CursorState, DisplayBackend, EncodedFrame, FrameReceiver, FrameSender, HostPowerStatus,
-    HostSystemInfo, PowerSourceKind, StandaloneVirtualDisplayHandle,
+    HostSystemInfo, PowerSourceKind, StandaloneVirtualDisplayHandle, WindowsFirewallInboundStatus,
 };
 use crate::protocol::messages::InputEvent;
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -93,6 +93,7 @@ pub struct MockBackend {
     pub host_annotation_cb: HostAnnotationCallbackSlot,
     pub recorded_global_hotkeys: GlobalHotkeysLog,
     pub global_hotkey_cb: GlobalHotkeyCallbackSlot,
+    pub windows_firewall_status: Arc<AtomicU8>,
 }
 
 impl Default for MockBackend {
@@ -161,6 +162,9 @@ impl Default for MockBackend {
             host_annotation_cb: Arc::new(Mutex::new(None)),
             recorded_global_hotkeys: Arc::new(Mutex::new(Vec::new())),
             global_hotkey_cb: Arc::new(Mutex::new(None)),
+            windows_firewall_status: Arc::new(AtomicU8::new(
+                WindowsFirewallInboundStatus::NotApplicable.as_u8(),
+            )),
         }
     }
 }
@@ -230,6 +234,12 @@ impl MockBackend {
     /// Set simulated host AC / battery power status for deterministic power-policy tests.
     pub fn set_power_status(&self, status: HostPowerStatus) {
         *self.power_status_state.lock().unwrap() = status;
+    }
+
+    /// Set simulated Windows Firewall inbound status for deterministic self-check & metrics tests.
+    pub fn set_windows_firewall_status(&self, status: WindowsFirewallInboundStatus) {
+        self.windows_firewall_status
+            .store(status.as_u8(), Ordering::Release);
     }
 }
 
@@ -842,5 +852,9 @@ impl DisplayBackend for MockBackend {
             .lock()
             .unwrap()
             .push(bindings.to_vec());
+    }
+
+    fn windows_firewall_inbound_status(&self) -> WindowsFirewallInboundStatus {
+        WindowsFirewallInboundStatus::from_u8(self.windows_firewall_status.load(Ordering::Acquire))
     }
 }

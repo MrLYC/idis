@@ -99,10 +99,56 @@ pub fn platform_asset_for(os: &str, arch: &str) -> Result<PlatformAsset> {
     }
 }
 
+/// Strip Windows extended-length verbatim path prefixes (`\\?\` / `\\?\UNC\`) returned by
+/// `std::fs::canonicalize()` so downstream Win32 APIs and external tools (`mise`, `netsh`)
+/// never encounter `\\?\` paths mixed with separators or rejected by CLI parsers.
+pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"UNC\")) {
+            return PathBuf::from(format!(r"\\{}", &rest[4..]));
+        }
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+fn canonicalize_clean(path: &Path) -> PathBuf {
+    let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    strip_windows_verbatim_prefix(&resolved)
+}
+
+fn join_path_segments(base: &Path, segments: &[&str]) -> PathBuf {
+    segments
+        .iter()
+        .fold(base.to_path_buf(), |acc, seg| acc.join(seg))
+}
+
+fn join_path_segments_for_target(base: &Path, segments: &[&str], is_windows: bool) -> PathBuf {
+    if is_windows && !cfg!(windows) {
+        let mut out = base
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_string();
+        for seg in segments {
+            if !out.is_empty() {
+                out.push('\\');
+            }
+            out.push_str(seg);
+        }
+        PathBuf::from(out)
+    } else {
+        join_path_segments(base, segments)
+    }
+}
+
 /// Infer the owning user's home directory from a `mise` install or shim path on either
 /// Windows (`C:\Users\<user>\AppData\Local\mise\...`) or Unix (`/Users/<user>/.local/share/mise/...`).
 pub fn infer_owner_home_from_mise_path(exe_path: &Path) -> Option<PathBuf> {
-    let raw = exe_path.to_string_lossy();
+    let clean = strip_windows_verbatim_prefix(exe_path);
+    let raw = clean.to_string_lossy();
     let norm = raw.replace('\\', "/");
     let lower = norm.to_ascii_lowercase();
     for marker in ["/appdata/local/mise/", "/.local/share/mise/"] {
@@ -119,40 +165,56 @@ pub fn infer_owner_home_from_mise_path(exe_path: &Path) -> Option<PathBuf> {
     None
 }
 
-fn mise_candidate_rel_paths() -> &'static [&'static str] {
-    if cfg!(windows) {
-        &[
-            "AppData/Local/mise/bin/mise.exe",
-            "AppData/Local/Microsoft/WinGet/Links/mise.exe",
-            "scoop/shims/mise.exe",
-            ".local/bin/mise.exe",
-            ".local/share/mise/bin/mise.exe",
-            ".cargo/bin/mise.exe",
-        ]
-    } else {
-        &[
-            ".local/bin/mise",
-            ".local/share/mise/bin/mise",
-            ".cargo/bin/mise",
-            ".cmdr/bin/mise",
-            ".asdf/shims/mise",
-        ]
-    }
-}
+const WINDOWS_MISE_CANDIDATE_SEGMENTS: &[&[&str]] = &[
+    &["AppData", "Local", "mise", "bin", "mise.exe"],
+    &["AppData", "Local", "Microsoft", "WinGet", "Links", "mise.exe"],
+    &["scoop", "shims", "mise.exe"],
+    &[".local", "bin", "mise.exe"],
+    &[".local", "share", "mise", "bin", "mise.exe"],
+    &[".cargo", "bin", "mise.exe"],
+];
 
-fn mise_system_paths() -> &'static [&'static str] {
-    if cfg!(windows) {
-        &[
-            "C:/ProgramData/chocolatey/bin/mise.exe",
-            "C:/Program Files/mise/bin/mise.exe",
-        ]
+const UNIX_MISE_CANDIDATE_SEGMENTS: &[&[&str]] = &[
+    &[".local", "bin", "mise"],
+    &[".local", "share", "mise", "bin", "mise"],
+    &[".cargo", "bin", "mise"],
+    &[".cmdr", "bin", "mise"],
+    &[".asdf", "shims", "mise"],
+];
+
+const WINDOWS_MISE_SYSTEM_PATHS: &[&str] = &[
+    r"C:\ProgramData\chocolatey\bin\mise.exe",
+    r"C:\Program Files\mise\bin\mise.exe",
+];
+
+const UNIX_MISE_SYSTEM_PATHS: &[&str] = &[
+    "/opt/homebrew/bin/mise",
+    "/usr/local/bin/mise",
+    "/usr/bin/mise",
+];
+
+fn build_mise_candidate_paths(candidate_homes: &[PathBuf], is_windows: bool) -> Vec<PathBuf> {
+    let rel_segments = if is_windows {
+        WINDOWS_MISE_CANDIDATE_SEGMENTS
     } else {
-        &[
-            "/opt/homebrew/bin/mise",
-            "/usr/local/bin/mise",
-            "/usr/bin/mise",
-        ]
+        UNIX_MISE_CANDIDATE_SEGMENTS
+    };
+    let sys_paths = if is_windows {
+        WINDOWS_MISE_SYSTEM_PATHS
+    } else {
+        UNIX_MISE_SYSTEM_PATHS
+    };
+    let mut out = Vec::new();
+    for home in candidate_homes {
+        let clean_home = strip_windows_verbatim_prefix(home);
+        for segs in rel_segments {
+            out.push(join_path_segments_for_target(&clean_home, segs, is_windows));
+        }
     }
+    for sys in sys_paths {
+        out.push(PathBuf::from(sys));
+    }
+    out
 }
 
 fn paths_differ(a: &Path, b: Option<&Path>) -> bool {
@@ -177,23 +239,28 @@ fn paths_differ(a: &Path, b: Option<&Path>) -> bool {
 }
 
 fn apply_mise_owner_env(cmd: &mut Command, owner_home: Option<&Path>) {
-    let Some(owner) = owner_home else {
+    let Some(owner_raw) = owner_home else {
         return;
     };
+    let owner = strip_windows_verbatim_prefix(owner_raw);
     let current_home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from);
-    if !paths_differ(owner, current_home.as_deref()) {
+        .map(PathBuf::from)
+        .map(|p| strip_windows_verbatim_prefix(&p));
+    if !paths_differ(&owner, current_home.as_deref()) {
         return;
     }
     if cfg!(windows) {
-        let local_app_data = owner.join("AppData").join("Local");
-        cmd.env("USERPROFILE", owner)
+        let local_app_data = join_path_segments(&owner, &["AppData", "Local"]);
+        cmd.env("USERPROFILE", &owner)
             .env("LOCALAPPDATA", &local_app_data)
             .env("MISE_DATA_DIR", local_app_data.join("mise"));
     } else {
-        cmd.env("HOME", owner)
-            .env("MISE_DATA_DIR", owner.join(".local/share/mise"));
+        cmd.env("HOME", &owner)
+            .env(
+                "MISE_DATA_DIR",
+                join_path_segments(&owner, &[".local", "share", "mise"]),
+            );
     }
 }
 
@@ -203,7 +270,7 @@ pub fn find_mise_cli_for_exe(exe_path: Option<&Path>) -> Option<PathBuf> {
     let bin_name = if cfg!(windows) { "mise.exe" } else { "mise" };
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join(bin_name);
+            let cand = strip_windows_verbatim_prefix(&dir.join(bin_name));
             if cand.is_file() {
                 return Some(cand);
             }
@@ -211,7 +278,7 @@ pub fn find_mise_cli_for_exe(exe_path: Option<&Path>) -> Option<PathBuf> {
     }
     let mut candidate_homes: Vec<PathBuf> = Vec::new();
     if let Some(h) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        let hp = PathBuf::from(h);
+        let hp = strip_windows_verbatim_prefix(&PathBuf::from(h));
         if !hp.as_os_str().is_empty() {
             candidate_homes.push(hp);
         }
@@ -224,21 +291,9 @@ pub fn find_mise_cli_for_exe(exe_path: Option<&Path>) -> Option<PathBuf> {
             candidate_homes.push(owner);
         }
     }
-    for hp in candidate_homes {
-        for rel in mise_candidate_rel_paths() {
-            let cand = hp.join(rel);
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    for sys in mise_system_paths() {
-        let cand = PathBuf::from(sys);
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    None
+    build_mise_candidate_paths(&candidate_homes, cfg!(windows))
+        .into_iter()
+        .find(|cand| cand.is_file())
 }
 
 /// Find the `mise` executable in PATH or common user install paths.
@@ -296,10 +351,11 @@ fn is_idis_mise_cache_name(name: &str) -> bool {
 fn collect_mise_cache_dirs(mise_bin: &Path, owner_home: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut push_unique = |pb: PathBuf| {
-        if pb.is_dir() {
-            let key = pb.canonicalize().unwrap_or_else(|_| pb.clone());
-            if !dirs.iter().any(|d| d.canonicalize().unwrap_or_else(|_| d.clone()) == key) {
-                dirs.push(pb);
+        let clean = strip_windows_verbatim_prefix(&pb);
+        if clean.is_dir() {
+            let key = canonicalize_clean(&clean);
+            if !dirs.iter().any(|d| canonicalize_clean(d) == key) {
+                dirs.push(clean);
             }
         }
     };
@@ -445,7 +501,7 @@ fn resolve_mise_idis_exe(
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
+        .map(|s| strip_windows_verbatim_prefix(Path::new(&s)))
         .filter(|p| p.is_file())
     {
         if expected_version.is_none()
@@ -463,14 +519,14 @@ fn resolve_mise_idis_exe(
                 PathBuf::from(ver).join(bin_name),
                 PathBuf::from(ver).join("bin").join(bin_name),
             ] {
-                let cand = tool_dir.join(rel);
+                let cand = strip_windows_verbatim_prefix(&tool_dir.join(rel));
                 if cand.is_file() {
                     return cand;
                 }
             }
         }
     }
-    fallback.to_path_buf()
+    strip_windows_verbatim_prefix(fallback)
 }
 
 fn probe_binary_version(exe: &Path) -> Option<String> {
@@ -738,9 +794,7 @@ pub fn version_is_newer(candidate: &str, current: &str) -> bool {
 pub fn find_mise_tool_in_ls_json(json_str: &str, exe_path: &Path) -> Option<String> {
     let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
     let map = val.as_object()?;
-    let exe_norm = exe_path
-        .canonicalize()
-        .unwrap_or_else(|_| exe_path.to_path_buf())
+    let exe_norm = canonicalize_clean(exe_path)
         .to_string_lossy()
         .replace('\\', "/")
         .to_ascii_lowercase();
@@ -780,8 +834,9 @@ pub fn find_mise_tool_in_ls_json(json_str: &str, exe_path: &Path) -> Option<Stri
 /// when running inside the macOS persistent `.app` wrapper (`idis.app/Contents/MacOS/idis`),
 /// follows the sibling `bundle-source.txt` breadcrumb back to the upstream `mise` binary.
 pub fn resolve_effective_source_exe(exe_path: &Path) -> PathBuf {
-    crate::macos_codesign::read_bundle_source_binary(exe_path)
-        .unwrap_or_else(|| exe_path.to_path_buf())
+    let resolved = crate::macos_codesign::read_bundle_source_binary(exe_path)
+        .unwrap_or_else(|| exe_path.to_path_buf());
+    strip_windows_verbatim_prefix(&resolved)
 }
 
 /// Detect whether the currently running `idis` binary is managed by `mise`.
@@ -828,10 +883,8 @@ pub fn detect_mise_management(exe_path: &Path) -> Option<MiseManagedInfo> {
             let which_str = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !which_str.is_empty() {
                 let which_path = PathBuf::from(&which_str);
-                let canon_which = which_path.canonicalize().unwrap_or(which_path);
-                let canon_exe = effective_exe
-                    .canonicalize()
-                    .unwrap_or_else(|_| effective_exe.clone());
+                let canon_which = canonicalize_clean(&which_path);
+                let canon_exe = canonicalize_clean(&effective_exe);
                 if canon_which == canon_exe {
                     return Some(MiseManagedInfo {
                         mise_bin,
@@ -1114,7 +1167,7 @@ fn detect_mise_management_cached() -> Option<MiseManagedInfo> {
     CACHED_MISE_INFO
         .get_or_init(|| {
             let exe_raw = std::env::current_exe().ok()?;
-            let exe_canon = exe_raw.canonicalize().unwrap_or_else(|_| exe_raw.clone());
+            let exe_canon = canonicalize_clean(&exe_raw);
             detect_mise_management(&exe_canon).or_else(|| detect_mise_management(&exe_raw))
         })
         .clone()
@@ -1492,7 +1545,7 @@ fn perform_self_update_structured_with_options<F: FnMut(&str)>(
 ) -> Result<UpdateApplyResult> {
     let current_ver = env!("CARGO_PKG_VERSION").to_string();
     let exe_raw = std::env::current_exe().context("无法获取当前 idis 可执行文件路径")?;
-    let exe_canon = exe_raw.canonicalize().unwrap_or_else(|_| exe_raw.clone());
+    let exe_canon = canonicalize_clean(&exe_raw);
 
     if !no_mise {
         if let Some(mise_info) = detect_mise_management_cached() {
@@ -1592,7 +1645,7 @@ fn perform_self_update_structured_with_options<F: FnMut(&str)>(
 pub fn run_update_command(args: UpdateArgs) -> Result<()> {
     if args.check {
         let exe_raw = std::env::current_exe().context("无法获取当前 idis 可执行文件路径")?;
-        let exe_canon = exe_raw.canonicalize().unwrap_or_else(|_| exe_raw.clone());
+        let exe_canon = canonicalize_clean(&exe_raw);
         let current_ver = env!("CARGO_PKG_VERSION");
         println!("正在查询最新版本（当前版本 v{current_ver}）...");
         let chk = check_release_info(args.version.as_deref())?;
@@ -1888,12 +1941,38 @@ fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *idis-windows-x
     }
 
     #[test]
+    fn strip_windows_verbatim_prefix_handles_drive_unc_and_unix_paths() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(
+                r"\\?\C:\Users\alice\AppData\Local\mise\installs\github-mr-lyc-idis\0.8.2\idis.exe"
+            )),
+            PathBuf::from(
+                r"C:\Users\alice\AppData\Local\mise\installs\github-mr-lyc-idis\0.8.2\idis.exe"
+            )
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\filesrv\share\idis\idis.exe")),
+            PathBuf::from(r"\\filesrv\share\idis\idis.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(Path::new("/home/alice/.local/share/mise/bin/idis")),
+            PathBuf::from("/home/alice/.local/share/mise/bin/idis")
+        );
+    }
+
+    #[test]
     fn infer_owner_home_from_mise_path_supports_windows_and_unix() {
         assert_eq!(
             infer_owner_home_from_mise_path(Path::new(
                 r"C:\Users\example\AppData\Local\mise\installs\github-mr-lyc-idis\0.7.2\idis.exe"
             )),
             Some(PathBuf::from(r"C:\Users\example"))
+        );
+        assert_eq!(
+            infer_owner_home_from_mise_path(Path::new(
+                r"\\?\C:\Users\alice\AppData\Local\mise\installs\github-mr-lyc-idis\0.7.2\idis.exe"
+            )),
+            Some(PathBuf::from(r"C:\Users\alice"))
         );
         assert_eq!(
             infer_owner_home_from_mise_path(Path::new(
@@ -1917,5 +1996,47 @@ fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *idis-windows-x
             infer_owner_home_from_mise_path(Path::new("/usr/local/bin/idis")),
             None
         );
+    }
+
+    #[test]
+    fn build_mise_candidate_paths_windows_has_no_forward_slashes_or_verbatim_prefix() {
+        let candidates =
+            build_mise_candidate_paths(&[PathBuf::from(r"\\?\C:\Users\alice")], true);
+        assert!(!candidates.is_empty());
+        for cand in &candidates {
+            let s = cand.to_string_lossy();
+            assert!(
+                !s.contains('/'),
+                "Windows mise candidate unexpectedly contained '/': {s}"
+            );
+            assert!(
+                !s.starts_with(r"\\?\"),
+                "Windows mise candidate unexpectedly retained verbatim prefix: {s}"
+            );
+        }
+        assert!(candidates.contains(&PathBuf::from(
+            r"C:\Users\alice\AppData\Local\mise\bin\mise.exe"
+        )));
+        assert!(candidates.contains(&PathBuf::from(
+            r"C:\Users\alice\AppData\Local\Microsoft\WinGet\Links\mise.exe"
+        )));
+        assert!(candidates.contains(&PathBuf::from(
+            r"C:\Users\alice\scoop\shims\mise.exe"
+        )));
+        assert!(candidates.contains(&PathBuf::from(
+            r"C:\Users\alice\.local\bin\mise.exe"
+        )));
+        assert!(candidates.contains(&PathBuf::from(
+            r"C:\Users\alice\.local\share\mise\bin\mise.exe"
+        )));
+        assert!(candidates.contains(&PathBuf::from(
+            r"C:\Users\alice\.cargo\bin\mise.exe"
+        )));
+        assert!(candidates.contains(&PathBuf::from(
+            r"C:\ProgramData\chocolatey\bin\mise.exe"
+        )));
+        assert!(candidates.contains(&PathBuf::from(
+            r"C:\Program Files\mise\bin\mise.exe"
+        )));
     }
 }

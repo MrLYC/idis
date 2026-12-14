@@ -1119,7 +1119,75 @@ fn print_migration_summary(summary: &MigrationSummary, dry_run: bool) {
 
 fn current_exe_resolved() -> Result<PathBuf> {
     let exe = std::env::current_exe().context("无法获取当前 idis 可执行文件路径")?;
-    Ok(exe.canonicalize().unwrap_or(exe))
+    let canon = exe.canonicalize().unwrap_or(exe);
+    Ok(crate::update::strip_windows_verbatim_prefix(&canon))
+}
+
+const WINDOWS_FIREWALL_RULE_NAME: &str = "idis (Inbound)";
+
+/// Build the `netsh advfirewall firewall` `(delete_args, add_args)` argument lists for registering
+/// an inbound allow rule for `exe`. Strips any Windows `\\?\` verbatim prefix from `exe`.
+pub fn build_windows_firewall_rule_args(exe: &Path) -> (Vec<String>, Vec<String>) {
+    let clean_exe = crate::update::strip_windows_verbatim_prefix(exe);
+    let name_arg = format!("name={WINDOWS_FIREWALL_RULE_NAME}");
+    let delete_args = vec![
+        "advfirewall".to_string(),
+        "firewall".to_string(),
+        "delete".to_string(),
+        "rule".to_string(),
+        name_arg.clone(),
+    ];
+    let add_args = vec![
+        "advfirewall".to_string(),
+        "firewall".to_string(),
+        "add".to_string(),
+        "rule".to_string(),
+        name_arg,
+        "dir=in".to_string(),
+        "action=allow".to_string(),
+        format!("program={}", clean_exe.display()),
+        "enable=yes".to_string(),
+        "profile=any".to_string(),
+    ];
+    (delete_args, add_args)
+}
+
+#[cfg(windows)]
+fn ensure_windows_firewall_inbound_rule(exe: &Path) {
+    let (delete_args, add_args) = build_windows_firewall_rule_args(exe);
+    let _ = Command::new("netsh").args(&delete_args).output();
+    match Command::new("netsh").args(&add_args).output() {
+        Ok(out) if out.status.success() => {
+            let clean_exe = crate::update::strip_windows_verbatim_prefix(exe);
+            tracing::info!(
+                rule = WINDOWS_FIREWALL_RULE_NAME,
+                program = %clean_exe.display(),
+                "Windows Firewall inbound rule configured"
+            );
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let detail = if !stderr.trim().is_empty() {
+                stderr.trim()
+            } else {
+                stdout.trim()
+            };
+            tracing::warn!(
+                rule = WINDOWS_FIREWALL_RULE_NAME,
+                status = ?out.status.code(),
+                detail,
+                "failed to configure Windows Firewall inbound rule (best-effort; continuing)"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                rule = WINDOWS_FIREWALL_RULE_NAME,
+                error = %err,
+                "failed to invoke netsh for Windows Firewall inbound rule (best-effort; continuing)"
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1481,7 +1549,9 @@ fn run_install(args: DaemonInstallArgs) -> Result<()> {
             &win_args,
             default_cfg,
             yaml_ffmpeg,
-        )
+        )?;
+        ensure_windows_firewall_inbound_rule(&exe);
+        Ok(())
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -2070,14 +2140,7 @@ pub fn default_daemon_label() -> &'static str {
     }
 }
 
-/// Spawn `<exe> daemon <reload|migrate>` in a detached process group so that when the OS
-/// service manager stops the currently running `idis` daemon (e.g. `launchctl bootout` or
-/// `systemctl --user restart`), the helper survives and finishes bootstrapping/starting the
-/// updated service cleanly.
-pub fn spawn_detached_daemon_subcommand(exe: &Path, subcommand: &str) -> Result<()> {
-    if !matches!(subcommand, "reload" | "migrate" | "start" | "stop") {
-        anyhow::bail!("不支持的后台服务操作: {subcommand}");
-    }
+fn build_detached_daemon_command(exe: &Path, subcommand: &str) -> Command {
     let mut cmd = Command::new(exe);
     cmd.args(["daemon", subcommand])
         .stdin(std::process::Stdio::null())
@@ -2088,16 +2151,56 @@ pub fn spawn_detached_daemon_subcommand(exe: &Path, subcommand: &str) -> Result<
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    cmd
+}
+
+#[cfg(windows)]
+fn spawn_detached_windows_daemon(exe: &Path, subcommand: &str) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+    let mut cmd = build_detached_daemon_command(exe, subcommand);
+    cmd.creation_flags(
+        CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB,
+    );
+    match cmd.spawn() {
+        Ok(child) => Ok(child),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                subcommand,
+                "spawn with CREATE_BREAKAWAY_FROM_JOB failed; falling back to detached spawn without breakaway"
+            );
+            let mut fallback = build_detached_daemon_command(exe, subcommand);
+            fallback.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+            fallback.spawn()
+        }
+    }
+}
+
+/// Spawn `<exe> daemon <reload|migrate>` in a detached process group so that when the OS
+/// service manager stops the currently running `idis` daemon (e.g. `launchctl bootout` or
+/// `systemctl --user restart`), the helper survives and finishes bootstrapping/starting the
+/// updated service cleanly.
+pub fn spawn_detached_daemon_subcommand(exe: &Path, subcommand: &str) -> Result<()> {
+    if !matches!(subcommand, "reload" | "migrate" | "start" | "stop") {
+        anyhow::bail!("不支持的后台服务操作: {subcommand}");
+    }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+        spawn_detached_windows_daemon(exe, subcommand)
+            .with_context(|| format!("启动后台服务命令 `daemon {subcommand}` 失败"))?;
+        Ok(())
     }
-    cmd.spawn()
-        .with_context(|| format!("启动后台服务命令 `daemon {subcommand}` 失败"))?;
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        let mut cmd = build_detached_daemon_command(exe, subcommand);
+        cmd.spawn()
+            .with_context(|| format!("启动后台服务命令 `daemon {subcommand}` 失败"))?;
+        Ok(())
+    }
 }
 
 /// Returns `true` if a registered OS daemon exists for the default (or given) label.
@@ -2309,7 +2412,9 @@ fn run_migrate(args: DaemonMigrateArgs) -> Result<()> {
             &kept_args,
             default_cfg,
             yaml_ffmpeg,
-        )
+        )?;
+        ensure_windows_firewall_inbound_rule(&new_exe);
+        Ok(())
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -2816,5 +2921,37 @@ gui/501/com.idis.agent = {
             "tokExecStart=/bin/sh"
         );
         assert_eq!(systemd_quote_arg("a \"b\" $1\r\n"), "\"a \\\"b\\\" $$1\"");
+    }
+
+    #[test]
+    fn build_windows_firewall_rule_args_strips_verbatim_prefix_and_builds_exact_netsh_args() {
+        let (delete_args, add_args) = build_windows_firewall_rule_args(Path::new(
+            r"\\?\C:\Users\alice\AppData\Local\mise\installs\github-mr-lyc-idis\0.8.2\idis.exe",
+        ));
+        assert_eq!(
+            delete_args,
+            vec![
+                "advfirewall",
+                "firewall",
+                "delete",
+                "rule",
+                "name=idis (Inbound)",
+            ]
+        );
+        assert_eq!(
+            add_args,
+            vec![
+                "advfirewall",
+                "firewall",
+                "add",
+                "rule",
+                "name=idis (Inbound)",
+                "dir=in",
+                "action=allow",
+                r"program=C:\Users\alice\AppData\Local\mise\installs\github-mr-lyc-idis\0.8.2\idis.exe",
+                "enable=yes",
+                "profile=any",
+            ]
+        );
     }
 }

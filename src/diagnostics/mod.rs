@@ -443,6 +443,34 @@ fn probe_auth_and_wifi_lan(rt: &RuntimeDiagnosticInput, evidence_map: &mut Evide
     }
 }
 
+fn probe_windows_firewall(rt: &RuntimeDiagnosticInput, evidence_map: &mut EvidenceMap) {
+    if !rt.windows_firewall_status.is_blocking()
+        || (!rt.wifi_enabled && rt.max_web_viewers == 0)
+    {
+        return;
+    }
+    let summary = match rt.windows_firewall_status {
+        crate::platform::WindowsFirewallInboundStatus::ExplicitlyBlocked => {
+            "Windows 防火墙存在明确拦截规则，已阻断当前 idis.exe 入站连接"
+        }
+        _ => "Windows 防火墙未放行当前路径的 idis.exe 入站连接",
+    };
+    push_evidence(
+        evidence_map,
+        "wifi_transport",
+        DiagnosticEvidence {
+            kind: "live_state",
+            severity: Severity::Error,
+            event_id: None,
+            summary: summary.into(),
+            detail: "Bonjour/mDNS（UDP 5353）可能仍能搜到本机，但当前运行的 idis.exe 路径缺少入站 TCP 放行规则（常见于 mise 升级到新版本目录后），iPad Wi-Fi 或局域网网页副屏会被系统静默拦截并卡在「连接中」。".into(),
+            remediation: "请以管理员权限执行 `idis daemon migrate`（会自动刷新 Windows 防火墙放行规则），或手动运行：`netsh advfirewall firewall add rule name=\"idis (Inbound)\" dir=in action=allow program=\"<当前idis.exe路径>\" enable=yes profile=any`。".into(),
+            source_hint: "src/platform/windows.rs".into(),
+            count: 1,
+        },
+    );
+}
+
 fn usb_usbmuxd_os_hint(os: &str) -> &'static str {
     match os {
         "windows" => "Windows 请安装并启动 Apple Mobile Device Service（Apple Devices / iTunes），确保 127.0.0.1:27015 监听正常。",
@@ -895,6 +923,7 @@ fn collect_live_runtime_probes(
     probe_display_and_sidecar(symptom, rt, evidence_map);
     probe_capture_crash_and_config(symptom, rt, evidence_map);
     probe_auth_and_wifi_lan(rt, evidence_map);
+    probe_windows_firewall(rt, evidence_map);
     probe_usb_transport(symptom, rt, evidence_map);
     probe_web_stream(symptom, rt, evidence_map);
     probe_congestion_and_pause(symptom, rt, evidence_map);

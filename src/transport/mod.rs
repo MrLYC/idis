@@ -11,6 +11,20 @@ use std::os::unix::io::AsRawFd;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Pre-send TCP TX buffer readiness classification so callers can pause & drop stale frames
+/// BEFORE committing byte 0 of the next length-framed payload (zero framing desync).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendReadiness {
+    /// Socket TX buffer has room; safe to commit a framed write.
+    Ready,
+    /// Kernel TX buffer is congested (`!POLLOUT` or unsent bytes above threshold).
+    /// Zero bytes of the next frame have been committed -> caller can safely drop frames
+    /// and auto-recover once the socket drains without framing desync!
+    Congested { unsent_bytes: usize },
+    /// Remote peer has closed or reset the socket -> disconnect immediately.
+    Closed,
+}
+
 /// Thread-safe sender for writing length-framed payloads to a Telemetry or Data channel.
 pub trait FrameWriter: Send + Sync {
     fn send_frame(&self, payload: &[u8]) -> Result<()>;
@@ -29,6 +43,11 @@ pub trait FrameWriter: Send + Sync {
     /// (used to immediately cancel pending approval prompts when a client disconnects mid-handshake).
     fn is_peer_closed(&self) -> bool {
         false
+    }
+    /// Non-blocking pre-send readiness check for detecting kernel TX queue saturation
+    /// BEFORE committing byte 0 of the next length-framed payload.
+    fn send_readiness(&self) -> SendReadiness {
+        SendReadiness::Ready
     }
 }
 
@@ -320,6 +339,114 @@ pub fn is_tcp_peer_closed(stream: &TcpStream) -> bool {
 pub fn is_unix_peer_closed(stream: &std::os::unix::net::UnixStream) -> bool {
     use std::os::unix::io::AsRawFd;
     is_raw_fd_peer_closed(stream.as_raw_fd())
+}
+
+#[cfg(unix)]
+fn unix_tcp_unsent_bytes(fd: i32) -> usize {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        extern "C" {
+            fn ioctl(fd: i32, request: std::ffi::c_ulong, ...) -> i32;
+        }
+        #[cfg(target_os = "macos")]
+        const REQ: std::ffi::c_ulong = 0x4004_6677; // FIONWRITE
+        #[cfg(target_os = "linux")]
+        const REQ: std::ffi::c_ulong = 0x5411; // TIOCOUTQ
+        let mut outq: i32 = 0;
+        let rc = unsafe { ioctl(fd, REQ, &mut outq as *mut i32) };
+        if rc == 0 && outq > 0 {
+            outq as usize
+        } else {
+            0
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = fd;
+        0
+    }
+}
+
+/// Non-blocking TCP TX readiness check: detects closed peer, `!POLLOUT`, or unsent kernel TX
+/// queue bytes exceeding `max_unsent_bytes` BEFORE committing byte 0 of the next framed write.
+pub fn tcp_send_readiness(stream: &TcpStream, max_unsent_bytes: usize) -> SendReadiness {
+    if is_tcp_peer_closed(stream) {
+        return SendReadiness::Closed;
+    }
+    #[cfg(unix)]
+    {
+        const POLLOUT: i16 = 0x0004;
+        const POLLERR: i16 = 0x0008;
+        const POLLHUP: i16 = 0x0010;
+        const POLLNVAL: i16 = 0x0020;
+
+        let fd = stream.as_raw_fd();
+        let mut pfd = UnixPollFd {
+            fd,
+            events: POLLOUT | POLLHUP | POLLERR,
+            revents: 0,
+        };
+        let prc = loop {
+            let rc = unsafe { poll(&mut pfd, 1, 0) };
+            if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break rc;
+        };
+        if prc < 0 {
+            return SendReadiness::Ready;
+        }
+        if prc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
+            return SendReadiness::Closed;
+        }
+        let unsent_bytes = unix_tcp_unsent_bytes(fd);
+        if prc == 0 || (pfd.revents & POLLOUT) == 0 || unsent_bytes > max_unsent_bytes {
+            return SendReadiness::Congested { unsent_bytes };
+        }
+        SendReadiness::Ready
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+
+        #[repr(C)]
+        struct WsaPollFd {
+            fd: usize,
+            events: i16,
+            revents: i16,
+        }
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn WSAPoll(fd_array: *mut WsaPollFd, fds: u32, timeout: i32) -> i32;
+        }
+        const POLLERR: i16 = 0x0001;
+        const POLLHUP: i16 = 0x0002;
+        const POLLNVAL: i16 = 0x0004;
+        const POLLWRNORM: i16 = 0x0010;
+
+        let _ = max_unsent_bytes;
+        let mut pfd = WsaPollFd {
+            fd: stream.as_raw_socket() as usize,
+            events: POLLWRNORM,
+            revents: 0,
+        };
+        let rc = unsafe { WSAPoll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            return SendReadiness::Ready;
+        }
+        if rc > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
+            return SendReadiness::Closed;
+        }
+        if rc == 0 || (pfd.revents & POLLWRNORM) == 0 {
+            return SendReadiness::Congested { unsent_bytes: 0 };
+        }
+        SendReadiness::Ready
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = max_unsent_bytes;
+        SendReadiness::Ready
+    }
 }
 
 /// Result of waiting for readability on a raw OS descriptor or an explicit wake signal.

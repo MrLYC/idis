@@ -295,15 +295,17 @@ const WIFI_DISCONNECT_REASONS: [&str; 4] = [
     "telemetry_eof",
 ];
 static WIFI_DISCONNECTS_TOTAL: [AtomicU64; 4] = [ZERO_U64; 4];
+static WIFI_STALL_RECOVERIES_TOTAL: AtomicU64 = AtomicU64::new(0);
 static ABR_DOWNGRADES_TOTAL: AtomicU64 = AtomicU64::new(0);
 
-/// Lock-free snapshot of Wi-Fi transport disconnect & ABR downgrade counters.
+/// Lock-free snapshot of Wi-Fi transport disconnect, stall auto-recovery & ABR downgrade counters.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct WifiAbrMetricsSnapshot {
     pub wifi_send_timeouts_total: u64,
     pub wifi_write_errors_total: u64,
     pub wifi_data_eof_total: u64,
     pub wifi_telemetry_eof_total: u64,
+    pub wifi_stall_recoveries_total: u64,
     pub abr_downgrades_total: u64,
 }
 
@@ -312,6 +314,11 @@ pub fn inc_wifi_disconnect(reason: &str) {
     if let Some(idx) = WIFI_DISCONNECT_REASONS.iter().position(|&r| r == reason) {
         WIFI_DISCONNECTS_TOTAL[idx].fetch_add(1, Ordering::Relaxed);
     }
+}
+
+#[inline]
+pub fn inc_wifi_stall_recovery() {
+    WIFI_STALL_RECOVERIES_TOTAL.fetch_add(1, Ordering::Relaxed);
 }
 
 #[inline]
@@ -325,6 +332,7 @@ pub fn wifi_abr_metrics_snapshot() -> WifiAbrMetricsSnapshot {
         wifi_write_errors_total: WIFI_DISCONNECTS_TOTAL[1].load(Ordering::Relaxed),
         wifi_data_eof_total: WIFI_DISCONNECTS_TOTAL[2].load(Ordering::Relaxed),
         wifi_telemetry_eof_total: WIFI_DISCONNECTS_TOTAL[3].load(Ordering::Relaxed),
+        wifi_stall_recoveries_total: WIFI_STALL_RECOVERIES_TOTAL.load(Ordering::Relaxed),
         abr_downgrades_total: ABR_DOWNGRADES_TOTAL.load(Ordering::Relaxed),
     }
 }
@@ -1248,6 +1256,17 @@ fn render_wifi_and_abr_metrics(out: &mut String) {
 
     let _ = writeln!(
         out,
+        "# HELP idis_wifi_stall_recoveries_total Process-lifetime Wi-Fi TX congestion stalls automatically recovered without disconnecting."
+    );
+    let _ = writeln!(out, "# TYPE idis_wifi_stall_recoveries_total counter");
+    let _ = writeln!(
+        out,
+        "idis_wifi_stall_recoveries_total {}",
+        WIFI_STALL_RECOVERIES_TOTAL.load(Ordering::Relaxed)
+    );
+
+    let _ = writeln!(
+        out,
         "# HELP idis_abr_downgrades_total Process-lifetime adaptive bitrate (ABR) tier step-downs."
     );
     let _ = writeln!(out, "# TYPE idis_abr_downgrades_total counter");
@@ -1660,6 +1679,7 @@ mod tests {
         inc_wifi_disconnect("data_eof");
         inc_wifi_disconnect("telemetry_eof");
         inc_wifi_disconnect("untrusted_wifi_reason");
+        inc_wifi_stall_recovery();
         inc_abr_downgrade();
         inc_abr_downgrade();
 
@@ -1668,6 +1688,10 @@ mod tests {
         assert_eq!(after.wifi_write_errors_total, before.wifi_write_errors_total + 1);
         assert_eq!(after.wifi_data_eof_total, before.wifi_data_eof_total + 1);
         assert_eq!(after.wifi_telemetry_eof_total, before.wifi_telemetry_eof_total + 1);
+        assert_eq!(
+            after.wifi_stall_recoveries_total,
+            before.wifi_stall_recoveries_total + 1
+        );
         assert_eq!(after.abr_downgrades_total, before.abr_downgrades_total + 2);
 
         let body = render_prometheus(&MetricsRuntimeSnapshot::default());
@@ -1676,6 +1700,8 @@ mod tests {
         assert!(body.contains("idis_wifi_disconnects_total{reason=\"write_error\"} "));
         assert!(body.contains("idis_wifi_disconnects_total{reason=\"data_eof\"} "));
         assert!(body.contains("idis_wifi_disconnects_total{reason=\"telemetry_eof\"} "));
+        assert!(body.contains("# TYPE idis_wifi_stall_recoveries_total counter\n"));
+        assert!(body.contains("idis_wifi_stall_recoveries_total "));
         assert!(body.contains("# TYPE idis_abr_downgrades_total counter\n"));
         assert!(body.contains("idis_abr_downgrades_total "));
         assert!(!body.contains("untrusted_wifi_reason"));

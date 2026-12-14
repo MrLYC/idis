@@ -21,7 +21,7 @@ use crate::protocol::messages::{
     ClientHandshake, InputEvent,
 };
 use crate::protocol::video::{build_video_header, COMPRESSION_H264};
-use crate::transport::SharedFrameWriter;
+use crate::transport::{SendReadiness, SharedFrameWriter};
 use crate::trust::TrustStore;
 use crate::user_config::{
     EdgeGestureSlot, EdgeGesturesConfig, GestureAction, LowPowerConfig, PollingConfigSection,
@@ -652,6 +652,7 @@ impl SessionRegistry {
             trust_store: self.trust_store.clone(),
             low_power: self.low_power.clone(),
             auto_mif: self.auto_max_in_flight.clone(),
+            wifi_send_timeout_secs: self.wifi_send_timeout_secs.clone(),
         };
         // Video frame streaming thread with ACK backpressure, Web viewer fan-out, tiered ABR,
         // and optional cursor-focus half-FPS power saving.
@@ -2140,6 +2141,14 @@ struct IpadStreamConfig {
     trust_store: Arc<TrustStore>,
     low_power: Arc<AtomicBool>,
     auto_mif: Arc<AtomicBool>,
+    wifi_send_timeout_secs: Arc<AtomicU64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WifiTxGate {
+    Proceed,
+    Hold,
+    Disconnect,
 }
 
 struct IpadStreamState {
@@ -2177,6 +2186,8 @@ struct IpadStreamState {
     last_applied_stream: Option<(u32, u32, u32)>,
     web_follow_needs_idr: bool,
     last_web_source_epoch: u64,
+    tx_stall_since: Option<Instant>,
+    tx_stall_dropped_frames: u64,
 }
 
 struct IpadStreamLoop {
@@ -2239,6 +2250,8 @@ impl IpadStreamLoop {
                 last_applied_stream: None,
                 web_follow_needs_idr: true,
                 last_web_source_epoch,
+                tx_stall_since: None,
+                tx_stall_dropped_frames: 0,
             },
         }
     }
@@ -2246,7 +2259,9 @@ impl IpadStreamLoop {
     fn run(mut self) {
         while !self.cfg.stop.load(Ordering::SeqCst) {
             let is_paused = self.is_ipad_paused();
-            let wait = if !is_paused && !self.st.pending_queue.is_empty() {
+            let wait = if !is_paused && self.st.tx_stall_since.is_some() {
+                Duration::from_millis(20)
+            } else if !is_paused && !self.st.pending_queue.is_empty() {
                 Duration::from_millis(2)
             } else {
                 Duration::from_millis(120)
@@ -2334,6 +2349,8 @@ impl IpadStreamLoop {
         if ipad_locked_pause && (web_locked_pause || web_locked_disc) {
             self.st.was_paused = true;
             self.st.pending_queue.clear();
+            self.st.tx_stall_since = None;
+            self.st.tx_stall_dropped_frames = 0;
             self.st.last_sent_idr = None;
             self.st.slot_awaiting_idr = true;
             self.st.ipad_awaiting_idr = true;
@@ -2597,11 +2614,21 @@ impl IpadStreamLoop {
         if ipad_locked_pause || self.cfg.paused.load(Ordering::Acquire) {
             self.st.was_paused = true;
             self.st.pending_queue.clear();
+            self.st.tx_stall_since = None;
+            self.st.tx_stall_dropped_frames = 0;
             if ipad_locked_pause {
                 self.st.last_sent_idr = None;
             }
             self.st.ipad_awaiting_idr = true;
             return true;
+        }
+        if self.st.tx_stall_since.is_some() && !frame.is_keyframe {
+            // While Wi-Fi TX is stalled, drop incoming P-frames cleanly before committing
+            // without spamming keyframe requests; `drain_pending_frames()` probes readiness right after.
+            self.cfg.flow.record_drops(1);
+            self.st.stats_non_idr_drops += 1;
+            self.st.tx_stall_dropped_frames = self.st.tx_stall_dropped_frames.saturating_add(1);
+            return false;
         }
         if !self.cfg.all_intra && !frame.is_keyframe && self.st.ipad_awaiting_idr {
             self.st.stats_non_idr_drops += 1;
@@ -2660,8 +2687,9 @@ impl IpadStreamLoop {
             && in_follow_mode
             && !web_locked
             && self.has_visible_web_subscriber();
-        let ipad_needs_kf =
-            !is_paused && (self.st.ipad_awaiting_idr || self.st.slot_awaiting_idr);
+        let ipad_needs_kf = !is_paused
+            && self.st.tx_stall_since.is_none()
+            && (self.st.ipad_awaiting_idr || self.st.slot_awaiting_idr);
         if !self.cfg.all_intra && (ipad_needs_kf || shared_web_needs_kf) {
             self.request_keyframe_throttled(Duration::from_millis(500));
         }
@@ -2707,6 +2735,8 @@ impl IpadStreamLoop {
         if is_paused {
             self.st.was_paused = true;
             self.st.pending_queue.clear();
+            self.st.tx_stall_since = None;
+            self.st.tx_stall_dropped_frames = 0;
             if self.cfg.host_lock_paused_ipad.load(Ordering::Acquire) {
                 // Clear cached pre-lock IDR even on the quiet/Timeout path (when hardware
                 // SCStream pause prevents any frames from arriving) so unlock never flashes
@@ -2763,12 +2793,173 @@ impl IpadStreamLoop {
         }
     }
 
+    fn check_wifi_tx_readiness_before_send(&mut self) -> WifiTxGate {
+        if self.cfg.is_usb {
+            return WifiTxGate::Proceed;
+        }
+        match self.cfg.dw.send_readiness() {
+            SendReadiness::Closed => {
+                self.cfg.dw.close();
+                crate::metrics::inc_wifi_disconnect("data_eof");
+                info!(
+                    "[{}] Wi-Fi data peer closed before frame commit; disconnecting",
+                    self.cfg.key
+                );
+                WifiTxGate::Disconnect
+            }
+            SendReadiness::Congested { unsent_bytes } => {
+                self.handle_wifi_tx_congested(unsent_bytes)
+            }
+            SendReadiness::Ready => {
+                if let Some(since) = self.st.tx_stall_since.take() {
+                    let dur_ms = since.elapsed().as_millis() as u64;
+                    let dropped = std::mem::take(&mut self.st.tx_stall_dropped_frames);
+                    crate::metrics::inc_wifi_stall_recovery();
+                    info!(
+                        "[{}] Wi-Fi TX congestion auto-recovered after {}ms (dropped {} queued frames); requesting fresh IDR",
+                        self.cfg.key, dur_ms, dropped
+                    );
+                    crate::debug_trace::record(
+                        "abr",
+                        "wifi_stall_recovered",
+                        serde_json::json!({
+                            "key": self.cfg.key,
+                            "duration_ms": dur_ms,
+                            "dropped_frames": dropped,
+                            "abr_tier": self.st.abr.tier(),
+                            "max_in_flight": self.cfg.flow.max_in_flight(),
+                        }),
+                    );
+                    let has_fresh_idr = self
+                        .st
+                        .pending_queue
+                        .front()
+                        .is_some_and(|(_, f)| f.is_keyframe);
+                    if !has_fresh_idr {
+                        self.st.pending_queue.clear();
+                        self.st.ipad_awaiting_idr = true;
+                    }
+                    self.request_keyframe_throttled(Duration::ZERO);
+                }
+                WifiTxGate::Proceed
+            }
+        }
+    }
+
+    fn handle_wifi_tx_congested(&mut self, unsent_bytes: usize) -> WifiTxGate {
+        let since = match self.st.tx_stall_since {
+            Some(ts) => ts,
+            None => {
+                let now = Instant::now();
+                self.st.tx_stall_since = Some(now);
+                self.st.tx_stall_dropped_frames = 0;
+                self.trigger_wifi_stall_emergency_step_down(unsent_bytes);
+                warn!(
+                    "[{}] Wi-Fi TX queue congested (unsent={}B) — holding new frames and stepping down ABR for automatic recovery",
+                    self.cfg.key, unsent_bytes
+                );
+                crate::debug_trace::record(
+                    "abr",
+                    "wifi_stall_entered",
+                    serde_json::json!({
+                        "key": self.cfg.key,
+                        "unsent_bytes": unsent_bytes,
+                        "abr_tier": self.st.abr.tier(),
+                        "max_in_flight": self.cfg.flow.max_in_flight(),
+                    }),
+                );
+                now
+            }
+        };
+        let dropped_now = self.st.pending_queue.len() as u64;
+        if dropped_now > 0 {
+            self.cfg.flow.record_drops(dropped_now);
+            self.st.stats_non_idr_drops += dropped_now;
+            self.st.tx_stall_dropped_frames =
+                self.st.tx_stall_dropped_frames.saturating_add(dropped_now);
+            self.st.pending_queue.clear();
+        }
+        self.st.ipad_awaiting_idr = true;
+        let timeout_secs = self
+            .cfg
+            .wifi_send_timeout_secs
+            .load(Ordering::Acquire)
+            .clamp(
+                crate::user_config::MIN_WIFI_SEND_TIMEOUT_SECS,
+                crate::user_config::MAX_WIFI_SEND_TIMEOUT_SECS,
+            );
+        let dead_link_ceiling = Duration::from_secs(timeout_secs.saturating_mul(2).max(20));
+        if since.elapsed() >= dead_link_ceiling {
+            let err_msg = format!(
+                "TX queue remained congested for {}ms (unsent={}B, deadline={}s, SO_SNDTIMEO={}s) — write timeout",
+                since.elapsed().as_millis(),
+                unsent_bytes,
+                dead_link_ceiling.as_secs(),
+                timeout_secs,
+            );
+            crate::metrics::inc_wifi_disconnect("send_timeout");
+            crate::log_events::emit(crate::log_events::LogEvent::WifiVideoSendFailed {
+                session: crate::log_events::Sensitive(&self.cfg.key),
+                sent_frames: crate::log_events::Public(self.st.sent_frames),
+                err: crate::log_events::Scrubbed(&err_msg),
+            });
+            self.cfg.dw.close();
+            return WifiTxGate::Disconnect;
+        }
+        WifiTxGate::Hold
+    }
+
+    fn trigger_wifi_stall_emergency_step_down(&mut self, unsent_bytes: usize) {
+        let now = Instant::now();
+        let (cur_vs, base_edge) = self.resolve_effective_video_and_edge();
+        let abr_active = self.cfg.supports_live_abr && cur_vs.adaptive_quality;
+        if abr_active {
+            if let Some((old_t, new_t)) = self.st.abr.emergency_step_down(2, now) {
+                let targets = AbrTargets::compute(
+                    new_t,
+                    cur_vs.fps.max(5),
+                    cur_vs.bitrate_mbps.max(2),
+                    base_edge,
+                );
+                self.st.pending_abr_apply = Some((old_t, new_t, targets));
+                let sample = AbrWindowSample::default();
+                let rtt_ms = self.cfg.flow.ewma_rtt_ms();
+                self.maybe_apply_pending_abr(&sample, rtt_ms);
+            }
+        }
+        if self.cfg.auto_mif.load(Ordering::Acquire) {
+            if let Some((old_limit, new_limit)) = self.st.inflight_ctrl.emergency_shrink(1, now) {
+                self.cfg.flow.set_max_in_flight(new_limit);
+                info!(
+                    "[{}] Emergency auto max_in_flight {old_limit} -> {new_limit} (Wi-Fi TX stall, unsent={}B)",
+                    self.cfg.key, unsent_bytes
+                );
+            } else if self.cfg.flow.max_in_flight() != self.st.inflight_ctrl.limit() {
+                self.cfg.flow.set_max_in_flight(self.st.inflight_ctrl.limit());
+            }
+        }
+    }
+
     fn drain_pending_frames(&mut self) -> bool {
+        if self.st.pending_queue.is_empty() {
+            if self.st.tx_stall_since.is_some() {
+                return self.check_wifi_tx_readiness_before_send() != WifiTxGate::Disconnect;
+            }
+            return true;
+        }
         // Drain at most 2 queued frames per loop iteration so `frame_rx` is polled promptly
         // and shared-mode Web viewers never suffer `slot_overwritten > 0` during catch-up bursts.
         let mut drained_this_tick: usize = 0;
         let mut prev_drained_bytes: usize = 0;
         while drained_this_tick < 2 {
+            if self.st.pending_queue.is_empty() {
+                break;
+            }
+            match self.check_wifi_tx_readiness_before_send() {
+                WifiTxGate::Proceed => {}
+                WifiTxGate::Hold => return true,
+                WifiTxGate::Disconnect => return false,
+            }
             let Some((_, frame)) = self.st.pending_queue.front().cloned() else {
                 break;
             };
@@ -3246,6 +3437,9 @@ impl IpadStreamLoop {
             self.st.applied_unfocused_halved = self.st.desired_unfocused_halved;
             self.st.pending_abr_apply = None;
             if let Ok(mut st) = self.cfg.abr_status.lock() {
+                st.enabled = true;
+                st.tier = apply_t.tier;
+                st.scale_pct = apply_t.scale_pct;
                 st.target_fps = apply_fps;
                 st.target_bitrate_mbps = apply_t.bitrate_mbps;
                 st.unfocused_fps_halved = apply_fps < apply_t.fps;
@@ -3351,4 +3545,324 @@ fn is_wifi_send_timeout_err(err: &anyhow::Error, err_msg: &str) -> bool {
                 )
             })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AbrSensitivity, QualityPreset};
+    use crate::platform::{bounded_frame_channel, CaptureHandle};
+    use crate::transport::FrameWriter;
+
+    struct StallableMockWriter {
+        readiness: Mutex<SendReadiness>,
+        sent_frames: AtomicU64,
+        closed: AtomicBool,
+    }
+
+    impl StallableMockWriter {
+        fn new() -> Self {
+            Self {
+                readiness: Mutex::new(SendReadiness::Ready),
+                sent_frames: AtomicU64::new(0),
+                closed: AtomicBool::new(false),
+            }
+        }
+
+        fn set_readiness(&self, state: SendReadiness) {
+            *self.readiness.lock().unwrap() = state;
+        }
+    }
+
+    impl FrameWriter for StallableMockWriter {
+        fn send_frame(&self, _payload: &[u8]) -> Result<()> {
+            if self.closed.load(Ordering::Acquire) {
+                anyhow::bail!("mock writer closed");
+            }
+            self.sent_frames.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+
+        fn send_frame_parts(&self, _parts: &[&[u8]]) -> Result<()> {
+            if self.closed.load(Ordering::Acquire) {
+                anyhow::bail!("mock writer closed");
+            }
+            self.sent_frames.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+
+        fn close(&self) {
+            self.closed.store(true, Ordering::Release);
+        }
+
+        fn send_readiness(&self) -> SendReadiness {
+            if self.closed.load(Ordering::Acquire) {
+                SendReadiness::Closed
+            } else {
+                *self.readiness.lock().unwrap()
+            }
+        }
+    }
+
+    struct MockCaptureHandle {
+        kf_requests: Arc<AtomicU64>,
+        quality_updates: Arc<Mutex<Vec<(u32, u32, u32)>>>,
+    }
+
+    impl CaptureHandle for MockCaptureHandle {
+        fn resize(&mut self, _width: u32, _height: u32) -> Result<()> {
+            Ok(())
+        }
+        fn request_keyframe(&self) {
+            self.kf_requests.fetch_add(1, Ordering::AcqRel);
+        }
+        fn update_stream_quality(
+            &mut self,
+            fps: u32,
+            bitrate_mbps: u32,
+            max_pixel_edge: u32,
+        ) -> Result<()> {
+            self.quality_updates
+                .lock()
+                .unwrap()
+                .push((fps, bitrate_mbps, max_pixel_edge));
+            Ok(())
+        }
+        fn inject_input(&self, _event: &InputEvent) -> Result<()> {
+            Ok(())
+        }
+        fn query_cursor(&self) -> Option<CursorState> {
+            None
+        }
+        fn stop(&mut self) {}
+    }
+
+    fn make_idr_frame() -> Arc<EncodedFrame> {
+        // Valid Annex-B SPS (type 7, len >= 4) + PPS (type 8) + IDR slice (type 5, len >= 2)
+        Arc::new(EncodedFrame {
+            width: 1024,
+            height: 768,
+            bytes_per_row: 1024 * 4,
+            is_keyframe: true,
+            annex_b: vec![
+                0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E, 0x88, // SPS
+                0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, // PPS
+                0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, // IDR
+            ],
+        })
+    }
+
+    fn make_p_frame() -> Arc<EncodedFrame> {
+        Arc::new(EncodedFrame {
+            width: 1024,
+            height: 768,
+            bytes_per_row: 1024 * 4,
+            is_keyframe: false,
+            annex_b: vec![0, 0, 0, 1, 0x41, 0x9A, 0x24, 0x6C],
+        })
+    }
+
+    fn test_video_settings() -> VideoSettings {
+        VideoSettings {
+            width: 0,
+            height: 0,
+            fps: 60,
+            bitrate_mbps: 16,
+            hidpi: 2,
+            integer_scale: false,
+            max_pixel_edge: 0,
+            adaptive_quality: true,
+            abr_sensitivity: AbrSensitivity::Balanced,
+            half_fps_when_unfocused: false,
+            quality: QualityPreset::Balanced,
+            web_width: 1280,
+            web_height: 720,
+            web_fps: 30,
+            web_bitrate_mbps: 16,
+            web_hidpi: 1,
+            web_max_pixel_edge: 0,
+            web_quality: QualityPreset::Balanced,
+        }
+    }
+
+    fn test_handshake() -> ClientHandshake {
+        ClientHandshake {
+            uid: "test-ipad-uid".into(),
+            name: "Test iPad".into(),
+            model: "iPad".into(),
+            system_name: "iPadOS".into(),
+            system_version: "17.0".into(),
+            client_version: "2.0".into(),
+            data_protocol_version: 5,
+            orientation: 0,
+            screen_width: 1024,
+            screen_height: 768,
+            udp_port: 0,
+            supports_telemetry_cursor: false,
+            supports_mirror_mode: true,
+            supports_shared_main_mode: true,
+            max_compression: None,
+            preferred_compression: None,
+            preferred_fps: Some(60),
+        }
+    }
+
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if pred() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        pred()
+    }
+
+    #[test]
+    fn wifi_tx_stall_auto_recovers_without_disconnect_and_requests_idr() {
+        let before = crate::metrics::wifi_abr_metrics_snapshot();
+        let (frame_tx, frame_rx) = bounded_frame_channel(8);
+        let writer = Arc::new(StallableMockWriter::new());
+        let flow = Arc::new(FlowControl::new(4));
+        let stop = Arc::new(AtomicBool::new(false));
+        let kf_requests = Arc::new(AtomicU64::new(0));
+        let quality_updates = Arc::new(Mutex::new(Vec::new()));
+        let hdl: SharedCaptureHandle = Arc::new(Mutex::new(Box::new(MockCaptureHandle {
+            kf_requests: kf_requests.clone(),
+            quality_updates: quality_updates.clone(),
+        })));
+        let abr_status = Arc::new(Mutex::new(AbrStatusSnapshot::default()));
+
+        let cfg = IpadStreamConfig {
+            key: "192.168.1.99".into(),
+            session_id: 1,
+            capture_gen: 1,
+            proto_ver: 5,
+            is_usb: false,
+            all_intra: false,
+            supports_live_abr: true,
+            my_ipad_screen_id: "ipad:test".into(),
+            fingerprint: None,
+            hs: test_handshake(),
+            stop: stop.clone(),
+            dw: writer.clone(),
+            flow: flow.clone(),
+            hdl,
+            frame_rx,
+            paused: Arc::new(AtomicBool::new(false)),
+            host_lock_paused_ipad: Arc::new(AtomicBool::new(false)),
+            host_lock_paused_web: Arc::new(AtomicBool::new(false)),
+            web_lock_disconnecting: Arc::new(AtomicBool::new(false)),
+            web_subs: Arc::new(Mutex::new(Vec::new())),
+            last_ipad_web_frame: Arc::new(Mutex::new(None)),
+            custom_web_last_frames: Arc::new(Mutex::new(HashMap::new())),
+            web_screen_mode: Arc::new(AtomicU8::new(WebScreenMode::FollowIpad.as_u8())),
+            web_follow_sid: Arc::new(AtomicU64::new(0)),
+            web_source_epoch: Arc::new(AtomicU64::new(1)),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            actual_size: Arc::new(Mutex::new((0, 0))),
+            frame_seq: Arc::new(AtomicU64::new(0)),
+            auto_shot: Arc::new(super::super::auto_screenshot::AutoScreenshotManager::new(
+                crate::user_config::AutoScreenshotConfig::default(),
+            )),
+            telemetry: Arc::new(StreamTelemetry::default()),
+            last_capture_err: Arc::new(Mutex::new(None)),
+            abr_status: abr_status.clone(),
+            video: Arc::new(Mutex::new(test_video_settings())),
+            video_gen: Arc::new(AtomicU64::new(1)),
+            trust_store: Arc::new(TrustStore::load(None)),
+            low_power: Arc::new(AtomicBool::new(false)),
+            auto_mif: Arc::new(AtomicBool::new(true)),
+            wifi_send_timeout_secs: Arc::new(AtomicU64::new(8)),
+        };
+
+        let handle = thread::spawn(move || IpadStreamLoop::new(cfg).run());
+
+        // 1. Send initial IDR + P-frame while socket is Ready.
+        frame_tx.send_latest_shared(1, make_idr_frame());
+        frame_tx.send_latest_shared(2, make_p_frame());
+        assert!(
+            wait_until(Duration::from_secs(1), || {
+                writer.sent_frames.load(Ordering::Acquire) >= 2
+            }),
+            "initial IDR + P-frame should be sent when Ready"
+        );
+        let sent_before_stall = writer.sent_frames.load(Ordering::Acquire);
+
+        // 2. Simulate Wi-Fi TX queue saturation (128 KiB unsent) and push several frames.
+        writer.set_readiness(SendReadiness::Congested {
+            unsent_bytes: 128 * 1024,
+        });
+        for seq in 3..=7 {
+            let f = if seq == 3 { make_idr_frame() } else { make_p_frame() };
+            frame_tx.send_latest_shared(seq, f);
+            thread::sleep(Duration::from_millis(8));
+        }
+
+        // Wait until the loop drops the queued frames & triggers emergency ABR step-down.
+        assert!(
+            wait_until(Duration::from_secs(1), || flow.dropped_frames() >= 3),
+            "congested TX queue must drop stale frames cleanly before committing byte 0"
+        );
+        assert!(
+            !writer.closed.load(Ordering::Acquire),
+            "Wi-Fi TX stall must NOT disconnect the session"
+        );
+        assert_eq!(
+            writer.sent_frames.load(Ordering::Acquire),
+            sent_before_stall,
+            "zero frames may be committed to writer while TX queue is congested"
+        );
+        assert_eq!(
+            flow.max_in_flight(),
+            1,
+            "auto_mif must shrink max_in_flight to 1 on Wi-Fi TX stall"
+        );
+        assert!(
+            abr_status.lock().unwrap().tier >= 2,
+            "emergency ABR step-down must advance tier >= 2 on Wi-Fi TX stall"
+        );
+        assert!(
+            !quality_updates.lock().unwrap().is_empty(),
+            "emergency ABR step-down must invoke update_stream_quality"
+        );
+
+        // 3. Socket drains back to Ready -> auto-recovery triggers without disconnecting!
+        let kf_before_recovery = kf_requests.load(Ordering::Acquire);
+        writer.set_readiness(SendReadiness::Ready);
+        assert!(
+            wait_until(Duration::from_secs(1), || {
+                crate::metrics::wifi_abr_metrics_snapshot().wifi_stall_recoveries_total
+                    > before.wifi_stall_recoveries_total
+            }),
+            "idis_wifi_stall_recoveries_total must increment upon auto-recovery"
+        );
+        assert!(
+            kf_requests.load(Ordering::Acquire) > kf_before_recovery,
+            "auto-recovery must request a fresh IDR keyframe"
+        );
+
+        // 4. Stale P-frame before fresh IDR must be dropped; fresh IDR + P-frame must resume cleanly.
+        frame_tx.send_latest_shared(8, make_p_frame());
+        thread::sleep(Duration::from_millis(25));
+        assert_eq!(
+            writer.sent_frames.load(Ordering::Acquire),
+            sent_before_stall,
+            "P-frame prior to recovery IDR must be gated until fresh IDR arrives"
+        );
+
+        frame_tx.send_latest_shared(9, make_idr_frame());
+        frame_tx.send_latest_shared(10, make_p_frame());
+        assert!(
+            wait_until(Duration::from_secs(1), || {
+                writer.sent_frames.load(Ordering::Acquire) >= sent_before_stall + 2
+            }),
+            "stream must resume smoothly once fresh recovery IDR arrives"
+        );
+        assert!(!writer.closed.load(Ordering::Acquire));
+
+        stop.store(true, Ordering::SeqCst);
+        frame_tx.close();
+        handle.join().unwrap();
+    }
 }

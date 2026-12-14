@@ -5778,18 +5778,22 @@ fn web_admin_and_dynamic_viewer_port_separation_e2e() {
     use std::io::{Read, Write};
     use std::net::SocketAddr;
 
-    fn http_call(
+    fn http_call_with_host(
         addr: SocketAddr,
         method: &str,
         path: &str,
+        host: Option<&str>,
         cookie: Option<&str>,
         body: Option<&str>,
     ) -> (u16, String, String) {
         let mut s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let b = body.unwrap_or("");
+        let host_val = host
+            .map(ToString::to_string)
+            .unwrap_or_else(|| addr.to_string());
         let mut req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nConnection: close\r\n"
+            "{method} {path} HTTP/1.1\r\nHost: {host_val}\r\nOrigin: http://{host_val}\r\nConnection: close\r\n"
         );
         if let Some(c) = cookie {
             req.push_str(&format!("Cookie: {c}\r\n"));
@@ -5814,6 +5818,16 @@ fn web_admin_and_dynamic_viewer_port_separation_e2e() {
         (code, head.to_string(), resp_body.to_string())
     }
 
+    fn http_call(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, String, String) {
+        http_call_with_host(addr, method, path, None, cookie, body)
+    }
+
     let mock = Arc::new(MockBackend::new());
     let mut cfg = test_config();
     cfg.max_web_viewers = 0;
@@ -5834,7 +5848,30 @@ fn web_admin_and_dynamic_viewer_port_separation_e2e() {
     assert!(admin_addr.ip().is_loopback());
     assert!(web.viewer_addr().is_none());
     assert_eq!(http_call(admin_addr, "GET", "/", None, None).0, 200);
-    assert_eq!(http_call(admin_addr, "GET", "/view", None, None).0, 404);
+    // Unauthenticated GET /view on Admin port (non-loopback Host bypasses loopback auto-admin)
+    // redirects to login (`/?next=%2Fview`) without serving viewer.html or opening the viewer port.
+    let (v_unauth_code, v_unauth_head, v_unauth_body) = http_call_with_host(
+        admin_addr,
+        "GET",
+        "/view",
+        Some("remote.example.com"),
+        None,
+        None,
+    );
+    assert_eq!(v_unauth_code, 302);
+    assert!(
+        v_unauth_head.contains("Location: /?next=%2Fview"),
+        "unauthenticated Admin /view must redirect to login, got headers:\n{v_unauth_head}"
+    );
+    assert!(
+        !v_unauth_body.contains("screenVideo"),
+        "Admin /view must never serve viewer.html"
+    );
+    assert!(
+        web.viewer_addr().is_none(),
+        "unauthenticated Admin /view must NOT open dynamic viewer listener"
+    );
+    assert_eq!(http_call(admin_addr, "GET", "/screen", None, None).0, 404);
     assert_eq!(
         http_call(admin_addr, "POST", "/api/view/login", None, Some(r#"{"token":"abcd"}"#)).0,
         404
@@ -12157,8 +12194,9 @@ fn wifi_send_timeout_global_config_and_diagnostics_closed_loop_e2e() {
     );
     assert!(
         metrics_body.contains("idis_wifi_disconnects_total{reason=\"send_timeout\"} ")
+            && metrics_body.contains("idis_wifi_stall_recoveries_total ")
             && metrics_body.contains("idis_abr_downgrades_total "),
-        "expected Wi-Fi disconnect & ABR downgrade counters in /metrics"
+        "expected Wi-Fi disconnect, stall recovery & ABR downgrade counters in /metrics"
     );
 
     stop.store(true, Ordering::SeqCst);
@@ -12290,6 +12328,30 @@ fn power_policy_unplug_closes_and_charge_opens_ipad_and_web_independently_e2e() 
     assert!(yaml_text.contains("power_policy:"));
     assert!(yaml_text.contains("toggle_ipad_wifi: true"));
 
+    fn wait_power_policy_action<F: Fn(&str) -> bool>(
+        reg: &SessionRegistry,
+        pred: F,
+    ) -> Option<String> {
+        if let Some(act) = reg.tick_power_policy() {
+            return Some(act);
+        }
+        // Background web watcher (`src/web/mod.rs`) may consume the power-source edge right
+        // between `mock.set_power_status(...)` and `reg.tick_power_policy()`; wait briefly
+        // for the in-flight transition to finish writing `last_action`.
+        for _ in 0..80 {
+            if let Some(last) = reg.power_policy_snapshot().last_action {
+                if pred(&last) {
+                    return Some(last);
+                }
+            }
+            thread::sleep(Duration::from_millis(25));
+            if let Some(act) = reg.tick_power_policy() {
+                return Some(act);
+            }
+        }
+        reg.power_policy_snapshot().last_action
+    }
+
     // Simulate unplug (AC -> Battery): ONLY iPad Wi-Fi closes; Web sharing stays open!
     mock.set_power_status(HostPowerStatus {
         supported: true,
@@ -12298,9 +12360,12 @@ fn power_policy_unplug_closes_and_charge_opens_ipad_and_web_independently_e2e() 
         is_charging: false,
         battery_percent: Some(88),
     });
-    let act1 = reg.tick_power_policy();
+    let act1 = wait_power_policy_action(&reg, |s| {
+        s.contains("拔掉电源") && s.contains("iPad Wi-Fi")
+    });
     assert!(
-        act1.as_deref().is_some_and(|s| s.contains("iPad Wi-Fi")),
+        act1.as_deref()
+            .is_some_and(|s| s.contains("拔掉电源") && s.contains("iPad Wi-Fi")),
         "expected iPad Wi-Fi close summary, got {act1:?}"
     );
     assert!(!wifi_ctrl.is_running(), "iPad Wi-Fi must close when unplugged");
@@ -12317,9 +12382,12 @@ fn power_policy_unplug_closes_and_charge_opens_ipad_and_web_independently_e2e() 
         is_charging: true,
         battery_percent: Some(89),
     });
-    let act2 = reg.tick_power_policy();
+    let act2 = wait_power_policy_action(&reg, |s| {
+        s.contains("开始充电") && s.contains("iPad Wi-Fi")
+    });
     assert!(
-        act2.as_deref().is_some_and(|s| s.contains("iPad Wi-Fi")),
+        act2.as_deref()
+            .is_some_and(|s| s.contains("开始充电") && s.contains("iPad Wi-Fi")),
         "expected iPad Wi-Fi reopen summary, got {act2:?}"
     );
     assert!(wifi_ctrl.is_running(), "iPad Wi-Fi must reopen when charging starts");
@@ -12342,10 +12410,12 @@ fn power_policy_unplug_closes_and_charge_opens_ipad_and_web_independently_e2e() 
         is_charging: false,
         battery_percent: Some(85),
     });
-    let act3 = reg.tick_power_policy();
+    let act3 = wait_power_policy_action(&reg, |s| {
+        s.contains("拔掉电源") && s.contains("iPad Wi-Fi") && s.contains("网页分享")
+    });
     assert!(
         act3.as_deref()
-            .is_some_and(|s| s.contains("iPad Wi-Fi") && s.contains("网页分享")),
+            .is_some_and(|s| s.contains("拔掉电源") && s.contains("iPad Wi-Fi") && s.contains("网页分享")),
         "expected both ports closed, got {act3:?}"
     );
     assert!(!wifi_ctrl.is_running(), "iPad Wi-Fi must close on battery");
@@ -12379,10 +12449,12 @@ fn power_policy_unplug_closes_and_charge_opens_ipad_and_web_independently_e2e() 
         is_charging: true,
         battery_percent: Some(86),
     });
-    let act4 = reg.tick_power_policy();
+    let act4 = wait_power_policy_action(&reg, |s| {
+        s.contains("开始充电") && s.contains("iPad Wi-Fi") && s.contains("网页分享")
+    });
     assert!(
         act4.as_deref()
-            .is_some_and(|s| s.contains("iPad Wi-Fi") && s.contains("网页分享")),
+            .is_some_and(|s| s.contains("开始充电") && s.contains("iPad Wi-Fi") && s.contains("网页分享")),
         "expected both ports reopened on charging, got {act4:?}"
     );
     assert!(wifi_ctrl.is_running(), "iPad Wi-Fi must reopen on charging");
@@ -12448,9 +12520,12 @@ fn power_policy_unplug_closes_and_charge_opens_ipad_and_web_independently_e2e() 
         is_charging: false,
         battery_percent: Some(80),
     });
-    let act5 = reg.tick_power_policy();
+    let act5 = wait_power_policy_action(&reg, |s| {
+        s.contains("拔掉电源") && s.contains("省电模式")
+    });
     assert!(
-        act5.as_deref().is_some_and(|s| s.contains("省电模式")),
+        act5.as_deref()
+            .is_some_and(|s| s.contains("拔掉电源") && s.contains("省电模式")),
         "expected auto_low_power summary on unplug, got {act5:?}"
     );
     assert!(reg.is_low_power(), "unplug must auto-enable runtime low_power");
@@ -12474,9 +12549,12 @@ fn power_policy_unplug_closes_and_charge_opens_ipad_and_web_independently_e2e() 
         is_charging: true,
         battery_percent: Some(81),
     });
-    let act6 = reg.tick_power_policy();
+    let act6 = wait_power_policy_action(&reg, |s| {
+        s.contains("开始充电") && s.contains("标准模式")
+    });
     assert!(
-        act6.as_deref().is_some_and(|s| s.contains("标准模式")),
+        act6.as_deref()
+            .is_some_and(|s| s.contains("开始充电") && s.contains("标准模式")),
         "expected standard mode restore summary on charging, got {act6:?}"
     );
     assert!(!reg.is_low_power(), "charging must exit auto-enabled low_power");
@@ -14237,40 +14315,46 @@ fn admin_screen_direct_redirect_auto_opens_viewer_and_sets_controller_e2e() {
         "viewer listener must start closed when view_token=None and max_web_viewers=0"
     );
 
-    // 0) Legacy GET /watch is removed and MUST return 404.
+    // 0) Legacy GET /watch and GET /screen are removed and MUST return 404.
     let (st_legacy_watch, _, _, _) = raw_http(admin_addr, "GET", "/watch", None, None, None);
     assert_eq!(st_legacy_watch, 404, "removed GET /watch must return 404");
+    let (st_legacy_screen, _, _, _) = raw_http(admin_addr, "GET", "/screen", None, None, None);
+    assert_eq!(st_legacy_screen, 404, "removed GET /screen must return 404");
 
-    // 1) Unauthenticated GET /screen?id=main (and /screen?id=vd:1, /screen) redirects to /?next=... without opening viewer port.
-    let (st_unauth, h_unauth, sc_unauth, _) = raw_http(
+    // 1) Unauthenticated GET /view?id=main (and /view?id=vd:1, /view) redirects to /?next=... without opening viewer port.
+    let (st_unauth, h_unauth, sc_unauth, body_unauth) = raw_http(
         admin_addr,
         "GET",
-        "/screen?id=main",
+        "/view?id=main",
         None,
         None,
         None,
     );
     assert_eq!(st_unauth, 302);
-    let loc_unauth = header_value(&h_unauth, "location").expect("missing Location on unauth /screen");
-    assert_eq!(loc_unauth, "/?next=%2Fscreen%3Fid%3Dmain");
+    let loc_unauth = header_value(&h_unauth, "location").expect("missing Location on unauth /view");
+    assert_eq!(loc_unauth, "/?next=%2Fview%3Fid%3Dmain");
     assert_eq!(
         header_value(&h_unauth, "cache-control").as_deref(),
         Some("no-store")
     );
     assert!(
+        !body_unauth.contains("screenVideo"),
+        "unauthenticated Admin /view must never serve viewer.html"
+    );
+    assert!(
         !sc_unauth.iter().any(|c| c.starts_with("idis_vid=")),
-        "unauthenticated /screen redirect must not mint idis_vid: {sc_unauth:?}"
+        "unauthenticated /view redirect must not mint idis_vid: {sc_unauth:?}"
     );
     assert!(
         web.viewer_addr().is_none(),
-        "unauthenticated /screen must NOT open the viewer listener"
+        "unauthenticated /view must NOT open the viewer listener"
     );
     assert_eq!(reg.max_web_viewers(), 0);
 
     let (st_unauth_vd, h_unauth_vd, _, _) = raw_http(
         admin_addr,
         "GET",
-        "/screen?id=vd:1",
+        "/view?id=vd:1",
         None,
         None,
         None,
@@ -14278,13 +14362,13 @@ fn admin_screen_direct_redirect_auto_opens_viewer_and_sets_controller_e2e() {
     assert_eq!(st_unauth_vd, 302);
     assert_eq!(
         header_value(&h_unauth_vd, "location").as_deref(),
-        Some("/?next=%2Fscreen%3Fid%3Dvd%3A1")
+        Some("/?next=%2Fview%3Fid%3Dvd%3A1")
     );
 
     let (st_unauth_plain, h_unauth_plain, _, _) = raw_http(
         admin_addr,
         "GET",
-        "/screen",
+        "/view",
         None,
         None,
         None,
@@ -14292,7 +14376,7 @@ fn admin_screen_direct_redirect_auto_opens_viewer_and_sets_controller_e2e() {
     assert_eq!(st_unauth_plain, 302);
     assert_eq!(
         header_value(&h_unauth_plain, "location").as_deref(),
-        Some("/?next=%2Fscreen")
+        Some("/?next=%2Fview")
     );
 
     // 2) Login as Admin.
@@ -14314,7 +14398,7 @@ fn admin_screen_direct_redirect_auto_opens_viewer_and_sets_controller_e2e() {
         .unwrap()
         .to_string();
 
-    // Even authenticated GET /watch must return 404.
+    // Even authenticated GET /watch and GET /screen must return 404.
     let (st_legacy_watch_authed, _, _, _) = raw_http(
         admin_addr,
         "GET",
@@ -14324,14 +14408,23 @@ fn admin_screen_direct_redirect_auto_opens_viewer_and_sets_controller_e2e() {
         None,
     );
     assert_eq!(st_legacy_watch_authed, 404);
+    let (st_legacy_screen_authed, _, _, _) = raw_http(
+        admin_addr,
+        "GET",
+        "/screen",
+        None,
+        Some(&admin_cookie),
+        None,
+    );
+    assert_eq!(st_legacy_screen_authed, 404);
 
-    // 3) Authenticated GET /screen with MagicDNS Host opens dynamic viewer port, preserves host,
+    // 3) Authenticated GET /view with MagicDNS Host opens dynamic viewer port, preserves host,
     //    emits clean /view#token=... (NO fs=1!), sets no-store + no-referrer, mints idis_vid,
     //    trusts browser fingerprint, pins auto_web_control=true, and auto-approves on Viewer port.
     let (st_screen, h_screen, sc_screen, _) = raw_http(
         admin_addr,
         "GET",
-        "/screen",
+        "/view",
         Some("demo-host.ts.net:8787"),
         Some(&admin_cookie),
         None,
@@ -14339,20 +14432,20 @@ fn admin_screen_direct_redirect_auto_opens_viewer_and_sets_controller_e2e() {
     assert_eq!(st_screen, 302);
     let raw_vaddr = web
         .viewer_addr()
-        .expect("authenticated GET /screen must auto-open the dynamic viewer listener");
+        .expect("authenticated GET /view must auto-open the dynamic viewer listener");
     assert!(reg.max_web_viewers() >= 1);
     let viewer_port = raw_vaddr.port();
     let viewer_addr = SocketAddr::from(([127, 0, 0, 1], viewer_port));
 
-    let loc_screen = header_value(&h_screen, "location").expect("missing Location on /screen");
+    let loc_screen = header_value(&h_screen, "location").expect("missing Location on /view");
     assert!(
         !loc_screen.contains("fs="),
-        "GET /screen redirect must NEVER emit fs= parameter: {loc_screen}"
+        "GET /view redirect must NEVER emit fs= parameter: {loc_screen}"
     );
     let expected_prefix = format!("http://demo-host.ts.net:{viewer_port}/view#token=");
     let view_token = loc_screen
         .strip_prefix(&expected_prefix)
-        .unwrap_or_else(|| panic!("unexpected /screen Location: {loc_screen}"))
+        .unwrap_or_else(|| panic!("unexpected /view Location: {loc_screen}"))
         .to_string();
     assert_eq!(
         view_token.len(),
@@ -14375,7 +14468,7 @@ fn admin_screen_direct_redirect_auto_opens_viewer_and_sets_controller_e2e() {
     let vid_hdr = sc_screen
         .iter()
         .find(|c| c.starts_with("idis_vid="))
-        .expect("authenticated GET /screen without existing idis_vid must mint idis_vid");
+        .expect("authenticated GET /view without existing idis_vid must mint idis_vid");
     assert!(
         vid_hdr.contains("SameSite=Lax"),
         "minted idis_vid must be SameSite=Lax: {vid_hdr}"
@@ -14416,7 +14509,7 @@ fn admin_screen_direct_redirect_auto_opens_viewer_and_sets_controller_e2e() {
     assert_eq!(status_json["viewer_logged_in"], true);
     assert_eq!(
         status_json["viewer_approved"], true,
-        "GET /screen must auto-approve the admin browser's idis_vid fingerprint: {status_json}"
+        "GET /view must auto-approve the admin browser's idis_vid fingerprint: {status_json}"
     );
     let admin_fp = status_json["viewer_fingerprint"]
         .as_str()
@@ -14424,20 +14517,20 @@ fn admin_screen_direct_redirect_auto_opens_viewer_and_sets_controller_e2e() {
         .to_string();
     assert!(
         reg.trust_store().is_trusted(Some(&admin_fp)),
-        "GET /screen must trust the admin browser fingerprint {admin_fp}"
+        "GET /view must trust the admin browser fingerprint {admin_fp}"
     );
     assert!(
         reg.trust_store().is_auto_web_control(&admin_fp),
-        "GET /screen must set auto_web_control=true for the admin browser fingerprint {admin_fp}"
+        "GET /view must set auto_web_control=true for the admin browser fingerprint {admin_fp}"
     );
 
-    // Repeat GET /screen with existing idis_vid + ?id=display:1: must NOT clobber idis_vid,
+    // Repeat GET /view with existing idis_vid + ?id=display:1: must NOT clobber idis_vid,
     // must reuse token, and must redirect to /view?screen=display:1#token=... (NO fs=).
     let admin_with_vid = format!("{admin_cookie}; {vid_cookie}");
     let (st_screen2, h_screen2, sc_screen2, _) = raw_http(
         admin_addr,
         "GET",
-        "/screen?id=display:1&fs=0",
+        "/view?id=display:1&fs=0",
         Some("demo-host.ts.net:8787"),
         Some(&admin_with_vid),
         None,
@@ -14445,7 +14538,7 @@ fn admin_screen_direct_redirect_auto_opens_viewer_and_sets_controller_e2e() {
     assert_eq!(st_screen2, 302);
     assert!(
         !sc_screen2.iter().any(|c| c.starts_with("idis_vid=")),
-        "GET /screen must not clobber an existing idis_vid cookie: {sc_screen2:?}"
+        "GET /view must not clobber an existing idis_vid cookie: {sc_screen2:?}"
     );
     assert_eq!(
         header_value(&h_screen2, "location").as_deref(),
@@ -14461,7 +14554,7 @@ fn admin_screen_direct_redirect_auto_opens_viewer_and_sets_controller_e2e() {
     let (st_screen_fb, h_screen_fb, _, _) = raw_http(
         admin_addr,
         "GET",
-        "/screen?screen=display:2",
+        "/view?screen=display:2",
         Some("demo-host.ts.net:8787"),
         Some(&admin_with_vid),
         None,
@@ -14478,7 +14571,7 @@ fn admin_screen_direct_redirect_auto_opens_viewer_and_sets_controller_e2e() {
     );
 
     // 4) Controller handoff: even when another viewer already holds remote control,
-    //    the /screen-launched Admin browser immediately receives remote control on WS connect!
+    //    the /view-launched Admin browser immediately receives remote control on WS connect!
     let (st_cfg, _, _, _) = raw_http(
         admin_addr,
         "POST",
@@ -14539,11 +14632,11 @@ fn admin_screen_direct_redirect_auto_opens_viewer_and_sets_controller_e2e() {
     assert!(reg.set_web_viewer_control(other_id, true).unwrap());
     assert_eq!(reg.web_controller_id(), other_id);
 
-    // Admin browser hits GET /screen (grants one-time immediate control) and connects to /ws/stream.
+    // Admin browser hits GET /view (grants one-time immediate control) and connects to /ws/stream.
     let (st_re_screen, _, _, _) = raw_http(
         admin_addr,
         "GET",
-        "/screen",
+        "/view",
         Some("demo-host.ts.net:8787"),
         Some(&admin_with_vid),
         None,
@@ -14567,14 +14660,14 @@ fn admin_screen_direct_redirect_auto_opens_viewer_and_sets_controller_e2e() {
     assert_eq!(
         reg.web_controller_id(),
         admin_viewer_id,
-        "/screen-launched Admin browser must immediately take over remote control from existing controller"
+        "/view-launched Admin browser must immediately take over remote control from existing controller"
     );
     assert!(reg.is_web_viewer_controller(admin_viewer_id));
     assert!(!reg.is_web_viewer_controller(other_id));
     drop(ws_admin);
     drop(ws_other);
 
-    // 5) Viewer port MUST strictly reject GET /screen and GET /watch with 404 (scope isolation).
+    // 5) Viewer port MUST strictly reject removed GET /screen and GET /watch with 404.
     let (st_viewer_screen, _, _, _) = raw_http(
         viewer_addr,
         "GET",
@@ -14598,7 +14691,7 @@ fn admin_screen_direct_redirect_auto_opens_viewer_and_sets_controller_e2e() {
     let (st_bad_host, h_bad_host, _, _) = raw_http(
         admin_addr,
         "GET",
-        "/screen",
+        "/view",
         Some("evil.com/foo"),
         Some(&admin_with_vid),
         None,
@@ -14615,7 +14708,7 @@ fn admin_screen_direct_redirect_auto_opens_viewer_and_sets_controller_e2e() {
     let (st_v6_host, h_v6_host, _, _) = raw_http(
         admin_addr,
         "GET",
-        "/screen",
+        "/view",
         Some("[::1]:8787"),
         Some(&admin_with_vid),
         None,
@@ -14626,13 +14719,13 @@ fn admin_screen_direct_redirect_auto_opens_viewer_and_sets_controller_e2e() {
         Some(format!("http://[::1]:{viewer_port}/view#token={view_token}").as_str())
     );
 
-    // 7) When low_power=true (pause_web_sharing=true), GET /screen returns 503 HTML with return link.
+    // 7) When low_power=true (pause_web_sharing=true), GET /view returns 503 HTML with return link.
     reg.set_low_power(true);
     assert!(reg.is_low_power_web_paused());
     let (st_lp, h_lp, _, body_lp) = raw_http(
         admin_addr,
         "GET",
-        "/screen",
+        "/view",
         Some("demo-host.ts.net:8787"),
         Some(&admin_with_vid),
         None,

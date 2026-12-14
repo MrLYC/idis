@@ -261,6 +261,24 @@ impl AbrController {
         changed
     }
 
+    /// Immediately step down ABR by up to `steps` tiers (capped at max tier) upon severe
+    /// transport congestion (e.g. Wi-Fi TX queue stall). Returns `Some((old_tier, new_tier))`
+    /// if the tier increased.
+    pub fn emergency_step_down(&mut self, steps: u8, now: Instant) -> Option<(u8, u8)> {
+        let max_tier = (ABR_LADDER.len() - 1) as u8;
+        let old_tier = self.tier;
+        let new_tier = old_tier.saturating_add(steps).min(max_tier);
+        self.healthy_streak = 0;
+        self.congested_streak = 0;
+        if new_tier == old_tier {
+            return None;
+        }
+        self.last_up_at = None;
+        self.tier = new_tier;
+        self.last_change = now;
+        Some((old_tier, new_tier))
+    }
+
     /// Evaluate a 1-second network/streaming window. Returns `Some(new_tier)` if the tier changed.
     pub fn evaluate(&mut self, sample: &AbrWindowSample, now: Instant) -> Option<u8> {
         let total = sample.sent_frames + sample.dropped_frames;
@@ -466,6 +484,22 @@ impl InFlightController {
 
     pub fn limit(&self) -> u32 {
         self.limit
+    }
+
+    /// Immediately shrink `max_in_flight` down to `floor` (e.g. `1`) on Wi-Fi TX queue saturation
+    /// so post-stall recovery starts conservatively without immediately refilling the AP queue.
+    pub fn emergency_shrink(&mut self, floor: u32, now: Instant) -> Option<(u32, u32)> {
+        let target = floor.max(1).min(Self::max_window_for_transport(self.is_usb));
+        let old = self.limit;
+        self.expand_streak = 0;
+        self.trim_streak = 0;
+        self.congested_streak = 0;
+        if old <= target {
+            return None;
+        }
+        self.limit = target;
+        self.last_change = now;
+        Some((old, target))
     }
 
     /// Keep internal state aligned while manual fixed mode is active.

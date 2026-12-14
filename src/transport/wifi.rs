@@ -8,8 +8,8 @@ use crate::protocol::framing::{
 };
 use crate::session::SessionRegistry;
 use crate::transport::{
-    accept_interruptible, enable_tcp_keepalive, is_tcp_peer_closed, FrameWriter, PollOutcome,
-    SharedFrameWriter, WakePipe,
+    accept_interruptible, enable_tcp_keepalive, is_tcp_peer_closed, tcp_send_readiness,
+    FrameWriter, PollOutcome, SendReadiness, SharedFrameWriter, WakePipe,
 };
 use anyhow::{Context, Result};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -18,6 +18,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
+
+/// Kernel TCP TX unsent-byte threshold above which Wi-Fi video frame commits pause cleanly
+/// before byte 0 so stale frames can be dropped without framing desync.
+const WIFI_TX_CONGESTED_UNSENT_BYTES: usize = 64 * 1024;
 
 /// `MSMCanalSocket` TCP writer (`[u32_le len][payload]`).
 /// Uses a separate write serializer lock so `close()` can invoke `TcpStream::shutdown` lock-free
@@ -212,6 +216,13 @@ impl FrameWriter for TcpCanalWriter {
 
     fn is_peer_closed(&self) -> bool {
         is_tcp_peer_closed(&self.stream)
+    }
+
+    fn send_readiness(&self) -> SendReadiness {
+        if self.closed.load(Ordering::Acquire) {
+            return SendReadiness::Closed;
+        }
+        tcp_send_readiness(&self.stream, WIFI_TX_CONGESTED_UNSENT_BYTES)
     }
 }
 
@@ -889,4 +900,106 @@ pub fn start_wifi_server_with_listeners(
         _bonjour: bonjour,
         threads,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn tcp_canal_writer_send_readiness_detects_congestion_recovery_and_close() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_t = thread::spawn(move || TcpStream::connect(addr).unwrap());
+        let (server, _) = listener.accept().unwrap();
+        let mut client = client_t.join().unwrap();
+        let writer_fill = server.try_clone().unwrap();
+        let writer = TcpCanalWriter::new(server);
+
+        // 1. Idle connected socket is immediately Ready.
+        assert_eq!(writer.send_readiness(), SendReadiness::Ready);
+
+        // 2. On Unix, saturating the kernel TX buffer while the peer pauses reading reports
+        //    Congested { unsent_bytes > 0 }, then draining on the peer returns to Ready.
+        #[cfg(unix)]
+        {
+            writer_fill.set_nonblocking(true).unwrap();
+            let chunk = vec![0xA5u8; 32 * 1024];
+            let mut total_written: usize = 0;
+            let mut filled_stream = &writer_fill;
+            while total_written < 32 * 1024 * 1024 {
+                match filled_stream.write(&chunk) {
+                    Ok(0) => break,
+                    Ok(n) => total_written += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => panic!("unexpected fill write error: {e}"),
+                }
+            }
+            writer_fill.set_nonblocking(false).unwrap();
+            assert!(
+                total_written > 0,
+                "expected to fill kernel socket buffers before WouldBlock"
+            );
+
+            match writer.send_readiness() {
+                SendReadiness::Congested { unsent_bytes } => {
+                    assert!(
+                        unsent_bytes > 0,
+                        "expected unsent_bytes > 0 when TX queue is saturated"
+                    );
+                }
+                other => panic!("expected SendReadiness::Congested, got {other:?}"),
+            }
+
+            // Drain all bytes on the peer so the server kernel TX queue empties.
+            let mut drained: usize = 0;
+            let mut buf = vec![0u8; 64 * 1024];
+            client
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            while drained < total_written {
+                let n = client.read(&mut buf).unwrap();
+                assert!(n > 0, "unexpected EOF while draining loopback peer");
+                drained += n;
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if writer.send_readiness() == SendReadiness::Ready {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                writer.send_readiness(),
+                SendReadiness::Ready,
+                "socket must return to Ready after peer drains kernel TX buffer"
+            );
+        }
+
+        // 3. Peer closing connection transitions send_readiness() to Closed.
+        drop(client);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            if writer.send_readiness() == SendReadiness::Closed {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(writer.send_readiness(), SendReadiness::Closed);
+
+        // 4. Local close() immediately forces Closed.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let c2_t = thread::spawn(move || TcpStream::connect(addr2).unwrap());
+        let (s2, _) = listener2.accept().unwrap();
+        let _c2 = c2_t.join().unwrap();
+        let w2 = TcpCanalWriter::new(s2);
+        assert_eq!(w2.send_readiness(), SendReadiness::Ready);
+        w2.close();
+        assert_eq!(w2.send_readiness(), SendReadiness::Closed);
+        drop(writer_fill);
+    }
 }

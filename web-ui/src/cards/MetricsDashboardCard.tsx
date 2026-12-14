@@ -1,3 +1,4 @@
+import type { JSX } from 'preact';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { CollapsibleCard } from '../components/CollapsibleCard';
 import { SkuChips } from '../components/SkuChips';
@@ -83,6 +84,16 @@ function fmtInt(v: number | null): string {
   return Math.round(v).toLocaleString();
 }
 
+function fmtTimeHms(tsMs: number | undefined): string {
+  if (tsMs === undefined || !Number.isFinite(tsMs)) return '';
+  return new Date(tsMs).toLocaleTimeString('zh-CN', { hour12: false });
+}
+
+function fmtRssMiB(mb: number): string {
+  if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GiB`;
+  return `${mb.toFixed(1)} MiB`;
+}
+
 function extractCoreMetrics(parsed: ParsedPrometheus, hostUptimeSecs: number) {
   return {
     uptime: getScalar(parsed, 'idis_uptime_seconds') ?? hostUptimeSecs,
@@ -118,6 +129,9 @@ function extractStreamMetrics(parsed: ParsedPrometheus) {
     maxRtt: getScalar(parsed, 'idis_session_max_rtt_ms') ?? 0,
     maxInFlight: getScalar(parsed, 'idis_session_max_in_flight') ?? 0,
     maxAbrTier: getScalar(parsed, 'idis_session_max_abr_tier') ?? 0,
+    wifiStallRecoveries: getScalar(parsed, 'idis_wifi_stall_recoveries_total') ?? 0,
+    abrDowngrades: getScalar(parsed, 'idis_abr_downgrades_total') ?? 0,
+    wifiSendTimeouts: getScalar(parsed, 'idis_wifi_disconnects_total', { reason: 'send_timeout' }) ?? 0,
     muxHits: getScalar(parsed, 'idis_mux_cache_hits_total') ?? 0,
     muxMisses: getScalar(parsed, 'idis_mux_cache_misses_total') ?? 0,
     idrBytes: computeHistogramStats(parsed, 'idis_frame_bytes', { kind: 'idr' }),
@@ -280,67 +294,237 @@ function getUsbBadgeVariant(kpis: MetricsKpis): string {
   return 'ok';
 }
 
-function Sparkline({
-  values,
-  color = '#2f81f7',
-  height = 26,
-}: {
+interface SparkPoint {
+  x: number;
+  y: number;
+  value: number;
+}
+
+interface SparklineProps {
   values: number[];
+  timestamps?: number[];
+  unit: string;
+  label: string;
+  formatValue?: (v: number) => string;
   color?: string;
   height?: number;
-}) {
-  if (values.length < 2) {
-    return (
-      <svg class="metrics-sparkline" viewBox={`0 0 120 ${height}`} preserveAspectRatio="none" aria-hidden="true">
-        <line x1="0" y1={height - 4} x2="120" y2={height - 4} stroke="rgba(139,148,158,0.28)" stroke-dasharray="3 3" stroke-width="1" />
-      </svg>
-    );
+}
+
+function computeSparklinePoints(values: number[], height: number): SparkPoint[] {
+  if (values.length === 0) return [];
+  if (values.length === 1) {
+    return [{ x: 60, y: height / 2, value: values[0] }];
   }
   const min = Math.min(...values);
   const max = Math.max(...values);
   const span = max - min > 1e-6 ? max - min : Math.max(1, max);
-  const pts = values.map((v, idx) => {
-    const x = (idx / Math.max(1, values.length - 1)) * 120;
+  return values.map((v, idx) => {
+    const x = (idx / (values.length - 1)) * 120;
     const norm = max === min ? 0.5 : (v - min) / span;
     const y = height - 3 - norm * (height - 6);
-    return `${x.toFixed(1)},${y.toFixed(1)}`;
+    return { x, y, value: v };
   });
-  const areaPts = `0,${height} ${pts.join(' ')} 120,${height}`;
+}
+
+function getSparklineTipAlign(pctX: number): 'left' | 'center' | 'right' {
+  if (pctX <= 28) return 'left';
+  if (pctX >= 72) return 'right';
+  return 'center';
+}
+
+function resolveSparklineIndex(clientX: number, rect: DOMRect, count: number): number | null {
+  if (count <= 0 || rect.width <= 0) return null;
+  if (count === 1) return 0;
+  const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+  return Math.round(ratio * (count - 1));
+}
+
+function stepSparklineIndex(key: string, cur: number | null, count: number): number | null | undefined {
+  if (count <= 0) return undefined;
+  if (key === 'ArrowLeft') return Math.max(0, (cur ?? count - 1) - 1);
+  if (key === 'ArrowRight') return Math.min(count - 1, (cur ?? 0) + 1);
+  if (key === 'Escape') return null;
+  return undefined;
+}
+
+function SparklineHoverOverlay({
+  pt,
+  height,
+  color,
+  label,
+  formattedVal,
+  timeText,
+}: {
+  pt: SparkPoint;
+  height: number;
+  color: string;
+  label: string;
+  formattedVal: string;
+  timeText: string;
+}) {
+  const pctX = (pt.x / 120) * 100;
+  const pctY = (pt.y / height) * 100;
+  const tipAlign = getSparklineTipAlign(pctX);
   return (
-    <svg class="metrics-sparkline" viewBox={`0 0 120 ${height}`} preserveAspectRatio="none" aria-hidden="true">
-      <polygon points={areaPts} fill={color} fill-opacity="0.14" />
-      <polyline points={pts.join(' ')} fill="none" stroke={color} stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" />
-    </svg>
+    <>
+      <span
+        class="metrics-sparkline-dot"
+        style={{
+          left: `${pctX.toFixed(2)}%`,
+          top: `${pctY.toFixed(2)}%`,
+          background: color,
+        }}
+        aria-hidden="true"
+      />
+      <div
+        class={`metrics-hover-tip align-${tipAlign}`}
+        role="tooltip"
+        style={tipAlign === 'center' ? { left: `${pctX.toFixed(2)}%` } : undefined}
+      >
+        <span class="metrics-hover-tip-main">{`${label}：${formattedVal}`}</span>
+        {timeText && <span class="metrics-hover-tip-sub">{timeText}</span>}
+      </div>
+    </>
   );
 }
 
-function HistogramMiniBar({ stats, unit }: { stats: HistogramStats; unit: string }) {
-  if (stats.count <= 0) {
-    return <span style={{ color: 'var(--muted)', fontSize: '11px' }}>暂无样本</span>;
-  }
-  const bars: {
-    label: string;
-    count: number;
-    ratio: number;
-    fromPct: number;
-    toPct: number;
-  }[] = [];
+function Sparkline({
+  values,
+  timestamps,
+  unit,
+  label,
+  formatValue,
+  color = '#2f81f7',
+  height = 26,
+}: SparklineProps) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const points = useMemo(() => computeSparklinePoints(values, height), [values, height]);
+
+  const safeIdx = hoverIdx !== null && hoverIdx >= 0 && hoverIdx < points.length ? hoverIdx : null;
+  const activePt = safeIdx !== null ? points[safeIdx] : null;
+  const linePts = points.length >= 2 ? points.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ') : '';
+  const areaPts = linePts ? `0,${height} ${linePts} 120,${height}` : '';
+
+  const handlePointer = (e: JSX.TargetedMouseEvent<HTMLDivElement>) => {
+    const idx = resolveSparklineIndex(e.clientX, e.currentTarget.getBoundingClientRect(), points.length);
+    if (idx !== null) setHoverIdx(idx);
+  };
+
+  const handleKeyDown = (e: JSX.TargetedKeyboardEvent<HTMLDivElement>) => {
+    const next = stepSparklineIndex(e.key, hoverIdx, points.length);
+    if (next === undefined) return;
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') e.preventDefault();
+    setHoverIdx(next);
+  };
+
+  const formattedVal = activePt
+    ? (formatValue ? formatValue(activePt.value) : `${activePt.value.toFixed(1)} ${unit}`)
+    : '';
+  const activeTs = safeIdx !== null ? fmtTimeHms(timestamps?.[safeIdx]) : '';
+
+  return (
+    <div
+      class="metrics-sparkline-wrap"
+      tabIndex={points.length > 0 ? 0 : undefined}
+      role="img"
+      aria-label={`${label}趋势图`}
+      onMouseEnter={handlePointer}
+      onMouseMove={handlePointer}
+      onMouseLeave={() => setHoverIdx(null)}
+      onFocus={() => {
+        if (points.length > 0) setHoverIdx(points.length - 1);
+      }}
+      onBlur={() => setHoverIdx(null)}
+      onKeyDown={handleKeyDown}
+    >
+      <svg
+        class="metrics-sparkline"
+        style={{ height: `${height}px` }}
+        viewBox={`0 0 120 ${height}`}
+        preserveAspectRatio="none"
+        aria-hidden="true"
+      >
+        {points.length < 2 ? (
+          <line
+            x1="0"
+            y1={height - 4}
+            x2="120"
+            y2={height - 4}
+            stroke="rgba(139,148,158,0.28)"
+            stroke-dasharray="3 3"
+            stroke-width="1"
+            vector-effect="non-scaling-stroke"
+          />
+        ) : (
+          <>
+            <polygon points={areaPts} fill={color} fill-opacity="0.14" />
+            <polyline
+              points={linePts}
+              fill="none"
+              stroke={color}
+              stroke-width="1.6"
+              stroke-linejoin="round"
+              stroke-linecap="round"
+              vector-effect="non-scaling-stroke"
+            />
+          </>
+        )}
+        {activePt && (
+          <line
+            x1={activePt.x.toFixed(1)}
+            y1="1"
+            x2={activePt.x.toFixed(1)}
+            y2={height - 1}
+            stroke={color}
+            stroke-opacity="0.78"
+            stroke-dasharray="2 2"
+            stroke-width="1"
+            vector-effect="non-scaling-stroke"
+          />
+        )}
+      </svg>
+      {activePt && (
+        <SparklineHoverOverlay
+          pt={activePt}
+          height={height}
+          color={color}
+          label={label}
+          formattedVal={formattedVal}
+          timeText={activeTs}
+        />
+      )}
+    </div>
+  );
+}
+
+interface HistogramBarItem {
+  label: string;
+  count: number;
+  ratio: number;
+  heightPct: number;
+  isTail: boolean;
+  shareText: string;
+  rangeText: string;
+  titleText: string;
+}
+
+function buildHistogramBars(stats: HistogramStats, unit: string): HistogramBarItem[] {
+  if (stats.count <= 0) return [];
+  const raw: { label: string; count: number; ratio: number; fromPct: number; toPct: number }[] = [];
   let prevCum = 0;
   for (const b of stats.buckets) {
-    const fromPct = (prevCum / stats.count) * 100;
-    const toPct = (b.cumulative / stats.count) * 100;
-    bars.push({
+    raw.push({
       label: `≤${b.le}${unit}`,
       count: b.count,
       ratio: b.ratio,
-      fromPct,
-      toPct,
+      fromPct: (prevCum / stats.count) * 100,
+      toPct: (b.cumulative / stats.count) * 100,
     });
     prevCum = b.cumulative;
   }
   if (stats.overflowCount > 0) {
     const lastLe = stats.buckets[stats.buckets.length - 1]?.le ?? '';
-    bars.push({
+    raw.push({
       label: `>${lastLe}${unit}`,
       count: stats.overflowCount,
       ratio: stats.overflowCount / stats.count,
@@ -348,25 +532,84 @@ function HistogramMiniBar({ stats, unit }: { stats: HistogramStats; unit: string
       toPct: 100,
     });
   }
-  const maxRatio = Math.max(0.01, ...bars.map((b) => b.ratio));
+  const maxRatio = Math.max(0.01, ...raw.map((b) => b.ratio));
+  return raw.map((b, i) => {
+    const heightPct = Math.max(b.count > 0 ? 14 : 4, Math.round((b.ratio / maxRatio) * 100));
+    const isTail = i >= Math.max(1, raw.length - 2) && b.count > 0;
+    const shareText = `${(b.ratio * 100).toFixed(1)}%`;
+    const rangeText =
+      b.count > 0
+        ? `P${b.fromPct.toFixed(1)}–P${b.toPct.toFixed(1)} · 累计 P${b.toPct.toFixed(1)}`
+        : `累计 P${b.toPct.toFixed(1)}`;
+    const titleText = `${b.label}：${fmtInt(b.count)} 次（占比 ${shareText}）· ${rangeText}`;
+    return {
+      label: b.label,
+      count: b.count,
+      ratio: b.ratio,
+      heightPct,
+      isTail,
+      shareText,
+      rangeText,
+      titleText,
+    };
+  });
+}
+
+function getHistogramTipAlign(index: number, total: number): 'left' | 'center' | 'right' {
+  if (index >= Math.max(0, total - 2)) return 'right';
+  if (index < 2) return 'left';
+  return 'center';
+}
+
+function HistogramMiniBar({ stats, unit }: { stats: HistogramStats; unit: string }) {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const bars = useMemo(() => buildHistogramBars(stats, unit), [stats, unit]);
+
+  if (bars.length === 0) {
+    return <span style={{ color: 'var(--muted)', fontSize: '11px' }}>暂无样本</span>;
+  }
+
+  const safeIdx = hoverIdx !== null && hoverIdx >= 0 && hoverIdx < bars.length ? hoverIdx : null;
+  const activeBar = safeIdx !== null ? bars[safeIdx] : null;
+  const tipAlign = safeIdx !== null ? getHistogramTipAlign(safeIdx, bars.length) : 'center';
+  const tipLeftPct = safeIdx !== null ? (((safeIdx + 0.5) / bars.length) * 100).toFixed(2) : '50';
+
   return (
-    <div class="hist-mini-bars">
-      {bars.map((b, i) => {
-        const pct = Math.max(b.count > 0 ? 12 : 3, Math.round((b.ratio / maxRatio) * 100));
-        const isTail = i >= Math.max(1, bars.length - 2) && b.count > 0;
-        const pRange =
-          b.count > 0
-            ? `分位 P${b.fromPct.toFixed(1)}–P${b.toPct.toFixed(1)}（累计 P${b.toPct.toFixed(1)}）`
-            : `累计分位 P${b.toPct.toFixed(1)}`;
-        return (
+    <div
+      class={`hist-mini-bars${activeBar ? ' has-hover' : ''}`}
+      onMouseLeave={() => setHoverIdx(null)}
+    >
+      {bars.map((b, i) => (
+        <span
+          key={b.label}
+          class={`hist-bar-slot${safeIdx === i ? ' active' : ''}`}
+          tabIndex={0}
+          role="button"
+          data-bucket-label={b.label}
+          aria-label={b.titleText}
+          title={b.titleText}
+          onMouseEnter={() => setHoverIdx(i)}
+          onFocus={() => setHoverIdx(i)}
+          onBlur={() => setHoverIdx((cur) => (cur === i ? null : cur))}
+        >
           <span
-            key={b.label}
-            class={`hist-bar-col${isTail ? ' tail' : ''}${b.count === 0 ? ' empty' : ''}`}
-            style={{ height: `${pct}%` }}
-            title={`${b.label}：${b.count} 次（占比 ${(b.ratio * 100).toFixed(1)}%）· ${pRange}`}
+            class={`hist-bar-col${b.isTail ? ' tail' : ''}${b.count === 0 ? ' empty' : ''}`}
+            style={{ height: `${b.heightPct}%` }}
           />
-        );
-      })}
+        </span>
+      ))}
+      {activeBar && (
+        <div
+          class={`metrics-hover-tip align-${tipAlign}`}
+          role="tooltip"
+          style={tipAlign === 'center' ? { left: `${tipLeftPct}%` } : undefined}
+        >
+          <span class="metrics-hover-tip-main">
+            {activeBar.label} · {fmtInt(activeBar.count)} 次 ({activeBar.shareText})
+          </span>
+          <span class="metrics-hover-tip-sub">{activeBar.rangeText}</span>
+        </div>
+      )}
     </div>
   );
 }
@@ -408,12 +651,16 @@ function MetricsKpiGrid({
   kpis,
   rates,
   rssSeries,
+  rssTsSeries,
+  tsSeries,
   ipadFpsSeries,
   webFpsSeries,
 }: {
   kpis: MetricsKpis;
   rates: CounterRates | null;
   rssSeries: number[];
+  rssTsSeries: number[];
+  tsSeries: number[];
   ipadFpsSeries: number[];
   webFpsSeries: number[];
 }) {
@@ -433,7 +680,14 @@ function MetricsKpiGrid({
           </span>
         </div>
         <div class="metrics-kpi-val">{fmtBytesMiB(kpis.rssBytes)}</div>
-        <Sparkline values={rssSeries} color="#2f81f7" />
+        <Sparkline
+          values={rssSeries}
+          timestamps={rssTsSeries}
+          unit="MiB"
+          label="进程内存"
+          formatValue={fmtRssMiB}
+          color="#2f81f7"
+        />
       </div>
 
       <div class="stat metrics-kpi" id="metricKpiSessions">
@@ -455,9 +709,16 @@ function MetricsKpiGrid({
           <span class="metrics-kpi-sub">累计 {fmtInt(kpis.ipadSent)} 帧</span>
         </div>
         <div class="metrics-kpi-val">{fmtRate(rates?.ipadFpsRate ?? null)}</div>
-        <Sparkline values={ipadFpsSeries} color="#3fb950" />
+        <Sparkline
+          values={ipadFpsSeries}
+          timestamps={tsSeries}
+          unit="fps"
+          label="iPad 推流"
+          color="#3fb950"
+        />
         <div class="metrics-kpi-foot">
           最低 {kpis.minFps.toFixed(1)} fps · RTT {kpis.maxRtt} ms · 丢帧 {fmtInt(kpis.ipadDropped)} · ABR T{kpis.maxAbrTier}
+          {kpis.wifiStallRecoveries > 0 ? ` · Wi-Fi 自愈 ${fmtInt(kpis.wifiStallRecoveries)}` : ''}
         </div>
       </div>
 
@@ -467,7 +728,13 @@ function MetricsKpiGrid({
           <span class="metrics-kpi-sub">累计 {fmtInt(kpis.webSent)} 帧</span>
         </div>
         <div class="metrics-kpi-val">{fmtRate(rates?.webFpsRate ?? null)}</div>
-        <Sparkline values={webFpsSeries} color="#a371f7" />
+        <Sparkline
+          values={webFpsSeries}
+          timestamps={tsSeries}
+          unit="fps"
+          label="网页推流"
+          color="#a371f7"
+        />
         <div class="metrics-kpi-foot">
           fMP4 复用命中 {muxRateText}
           {' · '}IDR {fmtBytesKB(kpis.idrBytes.avg)} / P {fmtBytesKB(kpis.deltaBytes.avg)}
@@ -486,7 +753,7 @@ function MetricsHistogramPanel({ kpis }: { kpis: MetricsKpis }) {
           在途帧峰值 {kpis.maxInFlight} · 仅展示当前进程累计分布
         </span>
       </div>
-      <div class="table-wrap" style={{ marginTop: '8px' }}>
+      <div class="table-wrap metrics-hist-table-wrap">
         <table id="metricsHistogramTable">
           <thead>
             <tr>
@@ -512,7 +779,7 @@ function MetricsHistogramPanel({ kpis }: { kpis: MetricsKpis }) {
                 <td style={{ color: (h.stats.p99 ?? 0) > 250 ? 'var(--danger)' : undefined }}>
                   {fmtMs(h.stats.p99)}
                 </td>
-                <td>
+                <td class="hist-cell">
                   <HistogramMiniBar stats={h.stats} unit={h.unit} />
                 </td>
               </tr>
@@ -603,6 +870,12 @@ function MetricsSecurityAndFaultsSection({ kpis }: { kpis: MetricsKpis }) {
           <div class="metrics-fault-row">
             <span>fMP4 复用缓存（命中 / 未命中）</span>
             <strong>{fmtInt(kpis.muxHits)} / {fmtInt(kpis.muxMisses)}</strong>
+          </div>
+          <div class="metrics-fault-row" id="metricsWifiStallRow">
+            <span>Wi-Fi 卡顿自愈 / ABR 降档 / 发送超时</span>
+            <strong style={{ color: kpis.wifiStallRecoveries > 0 || kpis.wifiSendTimeouts > 0 ? 'var(--warn)' : undefined }}>
+              {fmtInt(kpis.wifiStallRecoveries)} / {fmtInt(kpis.abrDowngrades)} / {fmtInt(kpis.wifiSendTimeouts)}
+            </strong>
           </div>
           <div class="metrics-fault-row">
             <span>自检执行 / 调优采纳 / 撤回</span>
@@ -886,10 +1159,13 @@ export function MetricsDashboardCard({ state, active }: MetricsDashboardCardProp
     [parsed, state.host.uptime_secs, state.host.usb],
   );
 
-  const rssSeries = useMemo(
-    () => history.map((p) => p.rssMb).filter((v): v is number => v !== null),
+  const rssPoints = useMemo(
+    () => history.filter((p): p is HistoryPoint & { rssMb: number } => p.rssMb !== null),
     [history],
   );
+  const rssSeries = useMemo(() => rssPoints.map((p) => p.rssMb), [rssPoints]);
+  const rssTsSeries = useMemo(() => rssPoints.map((p) => p.tsMs), [rssPoints]);
+  const tsSeries = useMemo(() => history.map((p) => p.tsMs), [history]);
   const ipadFpsSeries = useMemo(() => history.map((p) => p.ipadFps), [history]);
   const webFpsSeries = useMemo(() => history.map((p) => p.webFps), [history]);
 
@@ -938,6 +1214,8 @@ export function MetricsDashboardCard({ state, active }: MetricsDashboardCardProp
             kpis={kpis}
             rates={rates}
             rssSeries={rssSeries}
+            rssTsSeries={rssTsSeries}
+            tsSeries={tsSeries}
             ipadFpsSeries={ipadFpsSeries}
             webFpsSeries={webFpsSeries}
           />

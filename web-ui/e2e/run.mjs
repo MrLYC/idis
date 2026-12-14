@@ -134,7 +134,7 @@ async function main() {
     assert.ok(!allTabText.includes('安全与策略'), 'must never use 安全与策略');
     assert.ok(!allTabText.includes('定时 / 变化持续截屏'), 'must never use 定时 / 变化持续截屏');
 
-    // Verify bookmarkable /screen direct shortcut on overview tab (zero emojis)
+    // Verify bookmarkable /view direct shortcut on overview tab (zero emojis)
     await switchTab(page, 'overview');
     const screenShortcut = await page.evaluate(() => {
       const link = document.getElementById('linkAdminScreenDirect');
@@ -148,7 +148,7 @@ async function main() {
       };
     });
     assert.equal(screenShortcut.hasRow, true, 'overview tab must render #adminScreenShortcutRow');
-    assert.equal(screenShortcut.href, '/screen', '#linkAdminScreenDirect must point to /screen');
+    assert.equal(screenShortcut.href, '/view', '#linkAdminScreenDirect must point to /view');
     assert.equal(screenShortcut.linkText, '直达副屏', '#linkAdminScreenDirect must render clean label with zero emojis');
     assert.equal(screenShortcut.copyText, '复制直达', '#btnCopyAdminScreenUrl must render clean label with zero emojis');
 
@@ -676,6 +676,30 @@ async function main() {
         await page.locator('#metricsHistogramTable tbody tr').count(),
         6,
         'metrics dashboard must render all 6 latency/interval histogram rows'
+      );
+      // Verify interactive hover tooltips on Sparkline AND Histogram bars appear immediately
+      const rssSparkWrap = page.locator('#metricKpiRss .metrics-sparkline-wrap');
+      await rssSparkWrap.hover();
+      const sparkTip = page.locator('#metricKpiRss .metrics-hover-tip');
+      await sparkTip.waitFor({ state: 'visible', timeout: 1500 });
+      const sparkTipText = (await sparkTip.innerText()).trim();
+      assert.ok(
+        sparkTipText.includes('进程内存') && /\d+\.\d+\s+(MiB|GiB)/.test(sparkTipText),
+        `sparkline hover tooltip must display exact RSS value, got:\n${sparkTipText}`
+      );
+      const firstHistSlot = page.locator('#metricsHistogramTable tbody tr').first().locator('.hist-bar-slot').first();
+      await firstHistSlot.hover();
+      const histTip = page.locator('#metricsHistogramTable .metrics-hover-tip').first();
+      await histTip.waitFor({ state: 'visible', timeout: 1500 });
+      const histTipText = (await histTip.innerText()).trim();
+      assert.ok(
+        histTipText.includes('次') && histTipText.includes('%') && /P\d+\.\d+/.test(histTipText),
+        `histogram bar hover tooltip must display exact count, share and percentile, got:\n${histTipText}`
+      );
+      const wifiStallText = await page.locator('#metricsWifiStallRow').innerText();
+      assert.ok(
+        wifiStallText.includes('Wi-Fi 卡顿自愈') && wifiStallText.includes('0 / 0 / 0'),
+        `metrics dashboard must surface Wi-Fi stall auto-recovery counter, got:\n${wifiStallText}`
       );
       const authTableText = await page.locator('#metricsAuthTable').innerText();
       assert.ok(authTableText.includes('127.0.0.1'), `metrics auth table must render listen_ip series, got:\n${authTableText}`);

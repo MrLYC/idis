@@ -365,15 +365,14 @@ fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
         require_admin: false,
     };
     match (method, path) {
-        ("GET", "/") | ("GET", "/api/auth/status") | ("POST", "/api/debug/event") => {
-            Some(BOTH_PUBLIC)
-        }
+        ("GET", "/")
+        | ("GET", "/view")
+        | ("GET", "/api/auth/status")
+        | ("POST", "/api/debug/event") => Some(BOTH_PUBLIC),
         ("GET", "/admin")
-        | ("GET", "/screen")
         | ("POST", "/api/admin/login")
         | ("POST", "/api/admin/logout") => Some(ADMIN_PUBLIC),
-        ("GET", "/view")
-        | ("GET", "/ws/stream")
+        ("GET", "/ws/stream")
         | ("POST", "/api/view/login")
         | ("POST", "/api/view/request-approval")
         | ("POST", "/api/view/logout") => Some(VIEWER_PUBLIC),
@@ -603,7 +602,7 @@ fn handle_tls_or_http_redirect(
 
 fn should_mint_viewer_id(scope: ListenerScope, req: &HttpRequest) -> bool {
     scope == ListenerScope::Viewer
-        || (scope == ListenerScope::Admin && req.method == "GET" && req.path == "/screen")
+        || (scope == ListenerScope::Admin && req.method == "GET" && req.path == "/view")
 }
 
 fn resolve_viewer_identity(
@@ -1156,8 +1155,8 @@ fn parse_screen_query_id(query: Option<&str>) -> Option<String> {
 
 fn build_screen_next_path(screen_id: Option<&str>) -> String {
     match screen_id {
-        Some(scr) => format!("/screen?id={scr}"),
-        None => "/screen".to_string(),
+        Some(scr) => format!("/view?id={scr}"),
+        None => "/view".to_string(),
     }
 }
 
@@ -3061,10 +3060,15 @@ fn dispatch_admin_post_route(ctx: &mut RouteCtx) -> Result<()> {
 
 fn dispatch_route(mut ctx: RouteCtx) -> Result<()> {
     match (ctx.req.method.as_str(), ctx.req.path.as_str()) {
-        ("GET", "/view") => handle_viewer_page(&mut ctx),
+        ("GET", "/view") => {
+            if ctx.scope == ListenerScope::Admin {
+                handle_admin_screen_redirect(&mut ctx)
+            } else {
+                handle_viewer_page(&mut ctx)
+            }
+        }
         ("GET", "/") => handle_root_page(&mut ctx),
         ("GET", "/admin") => handle_admin_page(&mut ctx),
-        ("GET", "/screen") => handle_admin_screen_redirect(&mut ctx),
         ("GET", "/api/auth/status") => handle_auth_status(&mut ctx),
         ("POST", "/api/debug/event") => handle_debug_event(&mut ctx),
         ("GET", "/ws/stream") => handle_viewer_ws_stream(ctx),
@@ -3135,18 +3139,28 @@ mod route_policy_tests {
         assert!(!p_login.allows_scope(ListenerScope::Viewer));
         assert!(!p_login.require_admin);
 
-        let p_screen = route_policy("GET", "/screen").unwrap();
-        assert!(p_screen.allows_scope(ListenerScope::Admin));
-        assert!(!p_screen.allows_scope(ListenerScope::Viewer));
-        assert!(!p_screen.require_admin);
+        assert!(route_policy("GET", "/screen").is_none());
         assert!(route_policy("POST", "/screen").is_none());
         assert!(route_policy("GET", "/watch").is_none());
         assert!(route_policy("POST", "/watch").is_none());
 
         let p_view = route_policy("GET", "/view").unwrap();
-        assert!(!p_view.allows_scope(ListenerScope::Admin));
+        assert!(p_view.allows_scope(ListenerScope::Admin));
         assert!(p_view.allows_scope(ListenerScope::Viewer));
         assert!(!p_view.require_admin);
+        assert!(route_policy("POST", "/view").is_none());
+
+        for (m, path) in [
+            ("GET", "/ws/stream"),
+            ("POST", "/api/view/login"),
+            ("POST", "/api/view/request-approval"),
+            ("POST", "/api/view/logout"),
+        ] {
+            let pol = route_policy(m, path).expect("viewer route must be in allowlist");
+            assert!(!pol.allows_scope(ListenerScope::Admin));
+            assert!(pol.allows_scope(ListenerScope::Viewer));
+            assert!(!pol.require_admin);
+        }
 
         let p_auth = route_policy("GET", "/api/auth/status").unwrap();
         assert!(p_auth.allows_scope(ListenerScope::Admin));

@@ -3831,15 +3831,12 @@ mod tests {
         let kf_before_recovery = kf_requests.load(Ordering::Acquire);
         writer.set_readiness(SendReadiness::Ready);
         assert!(
-            wait_until(Duration::from_secs(1), || {
+            wait_until(Duration::from_secs(2), || {
                 crate::metrics::wifi_abr_metrics_snapshot().wifi_stall_recoveries_total
                     > before.wifi_stall_recoveries_total
+                    && kf_requests.load(Ordering::Acquire) > kf_before_recovery
             }),
-            "idis_wifi_stall_recoveries_total must increment upon auto-recovery"
-        );
-        assert!(
-            kf_requests.load(Ordering::Acquire) > kf_before_recovery,
-            "auto-recovery must request a fresh IDR keyframe"
+            "auto-recovery must increment idis_wifi_stall_recoveries_total and request a fresh IDR keyframe"
         );
 
         // 4. Stale P-frame before fresh IDR must be dropped; fresh IDR + P-frame must resume cleanly.

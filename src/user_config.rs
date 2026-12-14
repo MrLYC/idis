@@ -418,9 +418,28 @@ const HOTKEY_SPECIAL_KEYS: &[(&str, Option<u16>, Option<u16>, &str)] = &[
     ("pagedown", Some(0x79), None, "pagedown"),
     ("pgdn", Some(0x79), None, "pagedown"),
     ("space", None, Some(b' ' as u16), "space"),
+    ("f1", Some(0x7A), None, "f1"),
+    ("f2", Some(0x78), None, "f2"),
+    ("f3", Some(0x63), None, "f3"),
+    ("f4", Some(0x76), None, "f4"),
+    ("f5", Some(0x60), None, "f5"),
+    ("f6", Some(0x61), None, "f6"),
+    ("f7", Some(0x62), None, "f7"),
+    ("f8", Some(0x64), None, "f8"),
+    ("f9", Some(0x65), None, "f9"),
+    ("f10", Some(0x6D), None, "f10"),
+    ("f11", Some(0x67), None, "f11"),
+    ("f12", Some(0x6F), None, "f12"),
 ];
 
 const HOTKEY_SINGLE_CHAR_PUNCTUATION: &[u8] = b"-=[];',./\\`";
+
+fn is_fn_hotkey_canonical(canonical: &str) -> bool {
+    canonical
+        .rsplit('+')
+        .next()
+        .is_some_and(|k| k.starts_with('f') && k[1..].parse::<u8>().is_ok_and(|n| (1..=12).contains(&n)))
+}
 
 fn parse_hotkey_primary_key(other: &str) -> Result<(Option<u16>, Option<u16>, String)> {
     if let Some(&(_, kc, ch_val, name)) = HOTKEY_SPECIAL_KEYS.iter().find(|e| e.0 == other) {
@@ -437,7 +456,7 @@ fn parse_hotkey_primary_key(other: &str) -> Result<(Option<u16>, Option<u16>, St
         return Ok((None, Some(b as u16), (b as char).to_string()));
     }
     Err(anyhow!(
-        "不支持的按键名称: {other:?}（支持字母、数字、方向键 left/right/up/down、tab、space、esc、return、backspace、delete、home、end、pageup、pagedown）"
+        "不支持的按键名称: {other:?}（支持字母、数字、F1–F12、方向键 left/right/up/down、tab、space、esc、return、backspace、delete、home、end、pageup、pagedown）"
     ))
 }
 
@@ -1893,7 +1912,7 @@ impl GlobalHotkeyEntry {
             return None;
         }
         let parsed = parse_hotkey_spec(trimmed).ok()?;
-        if parsed.modifiers == 0 {
+        if parsed.modifiers == 0 && !is_fn_hotkey_canonical(&parsed.canonical) {
             return None;
         }
         Some((parsed.macos_virtual_keycode()?, parsed.modifiers))
@@ -1971,9 +1990,9 @@ pub fn validate_global_hotkeys(entries: &mut [GlobalHotkeyEntry]) -> Result<()> 
         }
         let parsed = parse_hotkey_spec(trimmed_keys)
             .with_context(|| format!("第 {} 条快捷键「{}」无效", idx + 1, entry.action.describe()))?;
-        if parsed.modifiers == 0 {
+        if parsed.modifiers == 0 && !is_fn_hotkey_canonical(&parsed.canonical) {
             return Err(anyhow!(
-                "第 {} 条快捷键「{}」必须包含修饰键（如 ctrl+alt+a、cmd+shift+d）",
+                "第 {} 条快捷键「{}」必须包含修饰键（如 ctrl+alt+a、cmd+shift+d）或使用 F1–F12",
                 idx + 1,
                 entry.action.describe()
             ));
@@ -2037,12 +2056,7 @@ pub fn normalize_web_control_toggle_hotkey(raw: &str) -> Result<String> {
         return Ok(String::new());
     }
     let parsed = parse_hotkey_spec(trimmed).context("退出网页键鼠模式快捷键无效")?;
-    let is_fn_key = parsed
-        .canonical
-        .rsplit('+')
-        .next()
-        .is_some_and(|k| k.starts_with('f') && k[1..].parse::<u8>().is_ok_and(|n| (1..=12).contains(&n)));
-    if parsed.modifiers == 0 && !is_fn_key {
+    if parsed.modifiers == 0 && !is_fn_hotkey_canonical(&parsed.canonical) {
         return Err(anyhow!(
             "退出网页键鼠模式快捷键必须包含修饰键（如 ctrl+esc）或使用 F1–F12"
         ));
@@ -3397,11 +3411,69 @@ gestures:
         // hotkey_record_cancel_key: empty allowed, single & combo canonicalized lowercase, invalid rejected
         assert_eq!(normalize_hotkey_record_cancel_key("").unwrap(), "");
         assert_eq!(normalize_hotkey_record_cancel_key("  ESC ").unwrap(), "esc");
+        assert_eq!(normalize_hotkey_record_cancel_key("F1").unwrap(), "f1");
+        assert_eq!(normalize_hotkey_record_cancel_key(" f12 ").unwrap(), "f12");
         assert_eq!(
             normalize_hotkey_record_cancel_key("Ctrl + Shift + Esc").unwrap(),
             "ctrl+shift+esc"
         );
         assert!(normalize_hotkey_record_cancel_key("not_a_real_key").is_err());
+
+        // F1-F12 supported across parse_hotkey_spec, builtin hotkeys, and standalone/modified global hotkeys
+        let expected_fn_vks: &[(&str, u32)] = &[
+            ("f1", 0x7A),
+            ("f2", 0x78),
+            ("f3", 0x63),
+            ("f4", 0x76),
+            ("f5", 0x60),
+            ("f6", 0x61),
+            ("f7", 0x62),
+            ("f8", 0x64),
+            ("f9", 0x65),
+            ("f10", 0x6D),
+            ("f11", 0x67),
+            ("f12", 0x6F),
+        ];
+        for &(name, vk) in expected_fn_vks {
+            let parsed = parse_hotkey_spec(&name.to_uppercase()).unwrap();
+            assert_eq!(parsed.canonical, name);
+            assert_eq!(parsed.macos_virtual_keycode(), Some(vk));
+            assert_eq!(normalize_web_control_toggle_hotkey(name).unwrap(), name);
+            assert_eq!(normalize_exit_annotation_hotkey(name).unwrap(), name);
+        }
+        let ctrl_f1 = parse_hotkey_spec("Ctrl + F1").unwrap();
+        assert_eq!(ctrl_f1.canonical, "ctrl+f1");
+        assert_eq!(ctrl_f1.macos_virtual_keycode(), Some(0x7A));
+        assert_eq!(ctrl_f1.modifiers, KEY_MOD_CTRL);
+
+        let mut fn_globals = vec![
+            GlobalHotkeyEntry {
+                id: "hk-f1".to_string(),
+                enabled: true,
+                keys: "F1".to_string(),
+                action: GlobalHotkeyAction::ToggleHostDraw,
+            },
+            GlobalHotkeyEntry {
+                id: "hk-ctrl-f12".to_string(),
+                enabled: true,
+                keys: "Ctrl+F12".to_string(),
+                action: GlobalHotkeyAction::ShowScreenStatus,
+            },
+        ];
+        validate_global_hotkeys(&mut fn_globals).unwrap();
+        assert_eq!(fn_globals[0].keys, "f1");
+        assert_eq!(fn_globals[0].resolved_binding(), Some((0x7A, 0)));
+        assert_eq!(fn_globals[1].keys, "ctrl+f12");
+        assert_eq!(fn_globals[1].resolved_binding(), Some((0x6F, KEY_MOD_CTRL)));
+
+        // Non-Fn bare key still rejected for global hotkeys
+        let mut bad_bare = vec![GlobalHotkeyEntry {
+            id: "hk-bad".to_string(),
+            enabled: true,
+            keys: "a".to_string(),
+            action: GlobalHotkeyAction::ToggleHostDraw,
+        }];
+        assert!(validate_global_hotkeys(&mut bad_bare).is_err());
 
         // WindowMaskGroup sanitization: trims app/title/name, clamps label <= 32 chars, drops empty apps, dedupes ids
         let long_label = "隐私保护标签".repeat(10);

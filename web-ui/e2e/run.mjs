@@ -587,13 +587,55 @@ async function main() {
       assert.ok(await page.locator('#gesturesCard .gesture-bent-panel [data-gesture-slot]').count() >= 2, 'expanding bend toggle must reveal up/down bend rows');
       assert.equal(await page.locator('#builtinHotkeysSection').isVisible(), true, 'HotkeysCard must render builtin interaction hotkeys section');
       assert.equal(await page.locator('#hotkeyRecordCancelInput').inputValue(), 'esc', '#hotkeyRecordCancelInput must default to esc');
+      // Record F1 into webControlToggle
+      await page.locator('#btnRecordWebControlHotkey').click();
+      await page.keyboard.press('F1');
+      assert.equal(await page.locator('#webControlHotkeyInput').inputValue(), 'f1', 'recording F1 on builtin webControlToggle must capture "f1"');
+      // Record F12 as custom stop-recording key
+      await page.locator('#btnRecordCancelHotkey').click();
+      await page.keyboard.press('F12');
+      assert.equal(await page.locator('#hotkeyRecordCancelInput').inputValue(), 'f12', 'recording F12 on stop-recording key must capture "f12"');
+      // Custom stop-recording key (f12) must stop builtin hotkey recording without overwriting value
+      await page.locator('#btnRecordWebControlHotkey').click();
+      const webRecPlaceholder = await page.locator('#webControlHotkeyInput').getAttribute('placeholder');
+      assert.ok((webRecPlaceholder || '').includes('f12停止'), `builtin recorder placeholder must advertise custom stop key, got: ${webRecPlaceholder}`);
+      await page.keyboard.press('F12');
+      assert.equal(await page.locator('#webControlHotkeyInput').inputValue(), 'f1', 'pressing custom stop key (F12) must cancel builtin recording without changing value');
+      assert.equal(await page.locator('#btnRecordWebControlHotkey').innerText(), '录制', 'pressing F12 must exit builtin recording state');
+      // With stop key changed to f12, recording F2 then Escape on exitAnnotation proves Escape records instead of cancelling
+      if (await page.locator('#btnRecordExitAnnotationHotkey').count() > 0) {
+        await page.locator('#btnRecordExitAnnotationHotkey').click();
+        await page.keyboard.press('F2');
+        assert.equal(await page.locator('#exitAnnotationHotkeyInput').inputValue(), 'f2', 'exitAnnotation recorder must accept F2');
+        await page.locator('#btnRecordExitAnnotationHotkey').click();
+        await page.keyboard.press('Escape');
+        assert.equal(await page.locator('#exitAnnotationHotkeyInput').inputValue(), 'esc', 'Escape must be recordable when stop-recording key is changed to f12');
+        await page.locator('#btnRecordExitAnnotationHotkey').click();
+        await page.keyboard.press('F12');
+        assert.equal(await page.locator('#btnRecordExitAnnotationHotkey').innerText(), '录制', 'pressing custom stop key F12 must stop exitAnnotation recording');
+      }
+      // Global hotkey recorder must also accept standalone F1 and stop on custom F12
+      const firstGlobalRecBtn = page.locator('#hotkeysTableBody tr').first().locator('button', { hasText: '录制' });
+      if (await firstGlobalRecBtn.count() > 0) {
+        const firstGlobalInput = page.locator('#hotkeysTableBody tr').first().locator('input[type="text"]').first();
+        await firstGlobalRecBtn.click();
+        await page.keyboard.press('F1');
+        assert.equal(await firstGlobalInput.inputValue(), 'f1', 'global hotkey recorder must accept standalone F1');
+        await page.locator('#hotkeysTableBody tr').first().locator('button', { hasText: '录制' }).click();
+        await page.keyboard.press('F12');
+        assert.equal(await firstGlobalInput.inputValue(), 'f1', 'custom stop key F12 must cancel global hotkey recording without overwriting f1');
+      }
       srv.requests.length = 0;
-      await page.locator('#hotkeyRecordCancelInput').fill('f12');
       await page.locator('#btnSaveBuiltinHotkeys').click();
       await page.waitForTimeout(150);
       assert.ok(
-        srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.hotkey_record_cancel_key === 'f12'),
-        'saving #hotkeyRecordCancelInput must POST hotkey_record_cancel_key="f12"'
+        srv.requests.some(
+          (r) =>
+            r.path === '/api/admin/settings' &&
+            r.body.hotkey_record_cancel_key === 'f12' &&
+            r.body.web_control_toggle_hotkey === 'f1'
+        ),
+        'saving builtin hotkeys must POST web_control_toggle_hotkey="f1" and hotkey_record_cancel_key="f12"'
       );
     }
     console.log('PASS [E2E 6/11]: Edge gestures layout invariant, toggle_auto_screenshot & clean preview copy');

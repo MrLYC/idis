@@ -42,7 +42,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
     MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_BACK, VK_CONTROL, VK_DELETE,
-    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
+    VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6,
+    VK_F7, VK_F8, VK_F9, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN,
     VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -751,23 +752,38 @@ fn send_mouse_input_raw(dx: i32, dy: i32, flags: u32, mouse_data: u32) {
     }
 }
 
+const SPECIAL_KEY_TO_VK: &[(u16, u16)] = &[
+    (0x33, VK_BACK),
+    (0x24, VK_RETURN),
+    (0x30, VK_TAB),
+    (0x35, VK_ESCAPE),
+    (0x75, VK_DELETE),
+    (0x7E, VK_UP),
+    (0x7D, VK_DOWN),
+    (0x7B, VK_LEFT),
+    (0x7C, VK_RIGHT),
+    (0x73, VK_HOME),
+    (0x77, VK_END),
+    (0x74, VK_PRIOR),
+    (0x79, VK_NEXT),
+    (0x7A, VK_F1),
+    (0x78, VK_F2),
+    (0x63, VK_F3),
+    (0x76, VK_F4),
+    (0x60, VK_F5),
+    (0x61, VK_F6),
+    (0x62, VK_F7),
+    (0x64, VK_F8),
+    (0x65, VK_F9),
+    (0x6D, VK_F10),
+    (0x67, VK_F11),
+    (0x6F, VK_F12),
+];
+
 fn map_special_key_to_vk(key_code: u16) -> Option<u16> {
-    match key_code {
-        0x33 => Some(VK_BACK),
-        0x24 => Some(VK_RETURN),
-        0x30 => Some(VK_TAB),
-        0x35 => Some(VK_ESCAPE),
-        0x75 => Some(VK_DELETE),
-        0x7E => Some(VK_UP),
-        0x7D => Some(VK_DOWN),
-        0x7B => Some(VK_LEFT),
-        0x7C => Some(VK_RIGHT),
-        0x73 => Some(VK_HOME),
-        0x77 => Some(VK_END),
-        0x74 => Some(VK_PRIOR),
-        0x79 => Some(VK_NEXT),
-        _ => None,
-    }
+    SPECIAL_KEY_TO_VK
+        .iter()
+        .find_map(|&(kc, vk)| (kc == key_code).then_some(vk))
 }
 
 fn build_vk_with_mods_inputs(vk: u16, modifiers: u8) -> Vec<INPUT> {

@@ -791,22 +791,35 @@ function clientToNormalizedVideo(clientX, clientY, clampOutside) {
   };
 }
 
-function mapBrowserSpecialKeyCode(key) {
-  switch (key) {
-    case 'Backspace': return 0x33;
-    case 'Enter': return 0x24;
-    case 'Tab': return 0x30;
-    case 'Escape': return 0x35;
-    case 'Delete': return 0x75;
-    case 'ArrowUp': return 0x7E;
-    case 'ArrowDown': return 0x7D;
-    case 'ArrowLeft': return 0x7B;
-    case 'ArrowRight': return 0x7C;
-    case 'Home': return 0x73;
-    case 'End': return 0x77;
-    case 'PageUp': return 0x74;
-    case 'PageDown': return 0x79;
-    default: return null;
-  }
+const BROWSER_SPECIAL_KEY_MAP: Record<string, number> = {
+  Backspace: 0x33,
+  Enter: 0x24,
+  Tab: 0x30,
+  Escape: 0x35,
+  Delete: 0x75,
+  ArrowUp: 0x7E,
+  ArrowDown: 0x7D,
+  ArrowLeft: 0x7B,
+  ArrowRight: 0x7C,
+  Home: 0x73,
+  End: 0x77,
+  PageUp: 0x74,
+  PageDown: 0x79,
+  F1: 0x7A,
+  F2: 0x78,
+  F3: 0x63,
+  F4: 0x76,
+  F5: 0x60,
+  F6: 0x61,
+  F7: 0x62,
+  F8: 0x64,
+  F9: 0x65,
+  F10: 0x6D,
+  F11: 0x67,
+  F12: 0x6F,
+};
+
+function mapBrowserSpecialKeyCode(key: string) {
+  return BROWSER_SPECIAL_KEY_MAP[key] ?? null;
 }
 

@@ -65,10 +65,59 @@ interface KeyComboOptions {
   allowFnWithoutMod?: boolean;
 }
 
+const TEXT_MODIFIER_ALIASES: Record<string, 'ctrl' | 'alt' | 'shift' | 'cmd'> = {
+  ctrl: 'ctrl',
+  control: 'ctrl',
+  alt: 'alt',
+  opt: 'alt',
+  option: 'alt',
+  shift: 'shift',
+  cmd: 'cmd',
+  command: 'cmd',
+  meta: 'cmd',
+  super: 'cmd',
+  win: 'cmd',
+};
+
+const TEXT_KEY_ALIASES: Record<string, string> = {
+  escape: 'esc',
+  enter: 'return',
+  bs: 'backspace',
+  del: 'delete',
+  forwarddelete: 'delete',
+  arrowup: 'up',
+  arrowdown: 'down',
+  arrowleft: 'left',
+  arrowright: 'right',
+  pgup: 'pageup',
+  pgdn: 'pagedown',
+};
+
+function canonicalizeHotkeyText(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return '';
+  const modSet = new Set<'ctrl' | 'alt' | 'shift' | 'cmd'>();
+  let main = '';
+  for (const part of trimmed.split('+')) {
+    const token = part.trim();
+    if (!token) continue;
+    const mod = TEXT_MODIFIER_ALIASES[token];
+    if (mod) {
+      modSet.add(mod);
+    } else {
+      main = TEXT_KEY_ALIASES[token] || token;
+    }
+  }
+  if (!main) return trimmed;
+  const ordered = (['ctrl', 'alt', 'shift', 'cmd'] as const).filter((m) => modSet.has(m));
+  return ordered.length > 0 ? `${ordered.join('+')}+${main}` : main;
+}
+
 function resolveMainKey(e: KeyboardEvent): string {
   const k = e.key;
   if (SPECIAL_KEY_MAP[k]) return SPECIAL_KEY_MAP[k];
   if (/^F([1-9]|1[0-2])$/i.test(k)) return k.toLowerCase();
+  if (/^F([1-9]|1[0-2])$/i.test(e.code)) return e.code.toLowerCase();
   if (e.code.startsWith('Key') && e.code.length === 4) {
     return e.code.slice(3).toLowerCase();
   }
@@ -158,6 +207,7 @@ interface BuiltinHotkeysSectionProps {
   saving: boolean;
   nativeOverlaySupported: boolean;
   recordingField: BuiltinHotkeyField | null;
+  recordCancelKey: string;
   onPatch: (partial: Partial<BuiltinHotkeysDraft>) => void;
   onToggleRecord: (field: BuiltinHotkeyField) => void;
   onSave: () => Promise<void>;
@@ -169,6 +219,7 @@ function BuiltinHotkeysSection({
   saving,
   nativeOverlaySupported,
   recordingField,
+  recordCancelKey,
   onPatch,
   onToggleRecord,
   onSave,
@@ -176,6 +227,7 @@ function BuiltinHotkeysSection({
   const isRecWeb = recordingField === 'webControlToggle';
   const isRecAnnot = recordingField === 'exitAnnotation';
   const isRecCancel = recordingField === 'recordCancel';
+  const stopHint = recordCancelKey ? `${recordCancelKey}停止` : '点击取消';
 
   return (
     <div
@@ -221,7 +273,7 @@ function BuiltinHotkeysSection({
                     id="webControlHotkeyInput"
                     type="text"
                     value={isRecWeb ? '' : draft.webControlToggle}
-                    placeholder={isRecWeb ? '请按组合键或 F1–F12…' : '留空禁用（默认 ctrl+esc）'}
+                    placeholder={isRecWeb ? `请按组合键或 F1–F12…(${stopHint})` : '留空禁用（默认 ctrl+esc）'}
                     readOnly={isRecWeb}
                     style={{
                       width: '156px',
@@ -278,7 +330,7 @@ function BuiltinHotkeysSection({
                       id="exitAnnotationHotkeyInput"
                       type="text"
                       value={isRecAnnot ? '' : draft.exitAnnotation}
-                      placeholder={isRecAnnot ? '请按单键或组合键…' : '默认 esc'}
+                      placeholder={isRecAnnot ? `请按单键或组合键…(${stopHint})` : '默认 esc'}
                       readOnly={isRecAnnot}
                       style={{
                         width: '156px',
@@ -319,7 +371,7 @@ function BuiltinHotkeysSection({
             )}
             <tr>
               <td>
-                <strong>取消快捷键录制</strong>
+                <strong>停止快捷键录制</strong>
               </td>
               <td>
                 <div class="row" style={{ gap: '4px', flexWrap: 'nowrap' }}>
@@ -327,7 +379,7 @@ function BuiltinHotkeysSection({
                     id="hotkeyRecordCancelInput"
                     type="text"
                     value={isRecCancel ? '' : draft.recordCancel}
-                    placeholder={isRecCancel ? '请按任意单键或组合键…' : '留空禁用（默认 esc）'}
+                    placeholder={isRecCancel ? '请按任意单键或组合键…(点击取消)' : '留空禁用（默认 esc）'}
                     readOnly={isRecCancel}
                     style={{
                       width: '156px',
@@ -350,7 +402,7 @@ function BuiltinHotkeysSection({
                 </div>
               </td>
               <td style={{ color: 'var(--muted)', fontSize: '12px' }}>
-                录制全局快捷键时按该键取消录入，支持任意单键或组合键（默认 <code>esc</code>，留空后仅点按钮取消）
+                录制任意快捷键（含内置与全局）时按该键停止录入，支持任意单键（如 <code>esc</code>、<code>f1–f12</code>）或组合键，留空后仅点按钮取消
               </td>
               <td style={{ textAlign: 'right' }}>
                 <div class="row-actions">
@@ -516,8 +568,8 @@ function GlobalHotkeyRow({
             value={isRec ? '' : item.keys}
             placeholder={
               isRec
-                ? (recordCancelKey ? `请按下组合键…(${recordCancelKey}取消)` : '请按下组合键…(点击取消)')
-                : '如 ctrl+alt+a'
+                ? (recordCancelKey ? `请按组合键或 F1–F12…(${recordCancelKey}停止)` : '请按组合键或 F1–F12…(点击取消)')
+                : '如 ctrl+alt+a 或 f1'
             }
             readOnly={isRec}
             style={{
@@ -619,19 +671,30 @@ function useHotkeyRecorder(
 ) {
   useEffect(() => {
     if (!recordingTarget) return;
-    const cancelNorm = recordCancelKey.trim().toLowerCase();
+    const cancelNorm = canonicalizeHotkeyText(recordCancelKey);
+    const stopTip = cancelNorm ? `按 ${cancelNorm} 或点击「取消录入」停止录制` : '点击「取消录入」停止录制';
+    const isEditingCancelKey = recordingTarget.kind === 'builtin' && recordingTarget.field === 'recordCancel';
+
     const onKeyDown = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
 
-      if (recordingTarget.kind === 'global') {
+      if (!isEditingCancelKey && cancelNorm) {
         const pressedAny = keyEventToCanonicalCombo(e, { allowSingleKey: true });
-        if (cancelNorm && pressedAny === cancelNorm) {
+        if (pressedAny === cancelNorm) {
           onCancel();
           return;
         }
-        const combo = keyEventToCanonicalCombo(e);
-        if (!combo) return;
+      }
+
+      if (recordingTarget.kind === 'global') {
+        const combo = keyEventToCanonicalCombo(e, { allowFnWithoutMod: true });
+        if (!combo) {
+          if (!MODIFIER_KEYS.has(e.key)) {
+            onWarn(`全局快捷键须包含修饰键（如 ctrl+alt+a）或使用 F1–F12；${stopTip}`);
+          }
+          return;
+        }
         onGlobalRecorded(recordingTarget.idx, combo);
         return;
       }
@@ -643,7 +706,7 @@ function useHotkeyRecorder(
       const combo = keyEventToCanonicalCombo(e, opts);
       if (!combo) {
         if (recordingTarget.field === 'webControlToggle' && !MODIFIER_KEYS.has(e.key)) {
-          onWarn('退出网页键鼠模式须包含修饰键（如 ctrl+esc）或使用 F1–F12；点击「取消录入」退出录制');
+          onWarn(`退出网页键鼠模式须包含修饰键（如 ctrl+esc）或使用 F1–F12；${stopTip}`);
         }
         return;
       }
@@ -690,7 +753,7 @@ export function HotkeysCard({ state, syncGen = 0, onRefresh }: HotkeysCardProps)
     }
   }, [serverSig, syncGen, dirty]);
 
-  const activeRecordCancelKey = builtinDraft.recordCancel.trim().toLowerCase();
+  const activeRecordCancelKey = canonicalizeHotkeyText(builtinDraft.recordCancel);
 
   useHotkeyRecorder(
     recordingTarget,
@@ -848,6 +911,7 @@ export function HotkeysCard({ state, syncGen = 0, onRefresh }: HotkeysCardProps)
         saving={savingBuiltin}
         nativeOverlaySupported={nativeOverlaySupported}
         recordingField={recordingBuiltinField}
+        recordCancelKey={activeRecordCancelKey}
         onPatch={patchBuiltinDraft}
         onToggleRecord={(field) =>
           setRecordingTarget(
@@ -864,7 +928,7 @@ export function HotkeysCard({ state, syncGen = 0, onRefresh }: HotkeysCardProps)
       ) : (
         <>
           <p style={{ color: 'var(--muted)', fontSize: '12px', marginTop: 0, marginBottom: '10px' }}>
-            统一管理电脑端全局快捷键，支持一键触发屏幕涂鸦与 iPad 边缘手势的全部动作（涂鸦控制、投屏启停、预设切换、截屏、持续截屏、锁屏、暂停网页观看、键鼠模式开关等）。快捷键须包含修饰键（如 <code>ctrl+alt+a</code>、<code>cmd+shift+s</code>），点击「录制」可直接按键盘录入。
+            统一管理电脑端全局快捷键，支持一键触发屏幕涂鸦与 iPad 边缘手势的全部动作（涂鸦控制、投屏启停、预设切换、截屏、持续截屏、锁屏、暂停网页观看、键鼠模式开关等）。快捷键须包含修饰键（如 <code>ctrl+alt+a</code>、<code>cmd+shift+s</code>）或使用 <code>F1–F12</code>，点击「录制」可直接按键盘录入。
           </p>
 
           <div class="table-wrap">

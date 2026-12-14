@@ -2155,6 +2155,18 @@ static UInt32 id_annotation_carbon_modifiers(uint8_t mods) {
     return out;
 }
 
+static BOOL id_is_function_vk(int vk) {
+    static const int kFnVks[12] = {
+        0x7A, 0x78, 0x63, 0x76, // F1-F4
+        0x60, 0x61, 0x62, 0x64, // F5-F8
+        0x65, 0x6D, 0x67, 0x6F, // F9-F12
+    };
+    for (int i = 0; i < 12; i++) {
+        if (kFnVks[i] == vk) return YES;
+    }
+    return NO;
+}
+
 static void id_global_apply_hotkeys_on_main(NSArray<NSDictionary *> *items) {
     if (!id_annotation_has_gui_session()) return;
     id_annotation_ensure_nsapp();
@@ -2181,7 +2193,8 @@ static void id_global_apply_hotkeys_on_main(NSArray<NSDictionary *> *items) {
         int slot = [item[@"slot"] intValue];
         int vk = [item[@"vk"] intValue];
         uint8_t mod = (uint8_t)[item[@"mod"] unsignedIntValue];
-        if (slot < 0 || slot >= ID_MAX_GLOBAL_HOTKEYS || vk < 0 || mod == 0) continue;
+        if (slot < 0 || slot >= ID_MAX_GLOBAL_HOTKEYS || vk < 0) continue;
+        if (mod == 0 && !id_is_function_vk(vk)) continue;
         EventHotKeyID hkId;
         hkId.signature = 0x4944414Eu;
         hkId.id = (UInt32)(slot + 1);

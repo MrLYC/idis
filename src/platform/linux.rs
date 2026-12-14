@@ -25,23 +25,38 @@ use x11rb::rust_connection::RustConnection;
 /// - Pure-Rust `mdns-sd` Bonjour advertisement
 /// - `ffmpeg` `x11grab` -> Baseline CAVLC intra-only H.264 Annex-B
 /// - Pure-Rust `x11rb` (RandR + XTEST) for monitor geometry, cursor query, and touch/mouse/keyboard injection
+const SPECIAL_KEY_TO_X11_KEYSYM: &[(u16, u32)] = &[
+    (0x33, 0xFF08), // XK_BackSpace
+    (0x24, 0xFF0D), // XK_Return
+    (0x30, 0xFF09), // XK_Tab
+    (0x35, 0xFF1B), // XK_Escape
+    (0x75, 0xFFFF), // XK_Delete
+    (0x7E, 0xFF52), // XK_Up
+    (0x7D, 0xFF54), // XK_Down
+    (0x7B, 0xFF51), // XK_Left
+    (0x7C, 0xFF53), // XK_Right
+    (0x73, 0xFF50), // XK_Home
+    (0x77, 0xFF57), // XK_End
+    (0x74, 0xFF55), // XK_Page_Up
+    (0x79, 0xFF56), // XK_Page_Down
+    (0x7A, 0xFFBE), // XK_F1
+    (0x78, 0xFFBF), // XK_F2
+    (0x63, 0xFFC0), // XK_F3
+    (0x76, 0xFFC1), // XK_F4
+    (0x60, 0xFFC2), // XK_F5
+    (0x61, 0xFFC3), // XK_F6
+    (0x62, 0xFFC4), // XK_F7
+    (0x64, 0xFFC5), // XK_F8
+    (0x65, 0xFFC6), // XK_F9
+    (0x6D, 0xFFC7), // XK_F10
+    (0x67, 0xFFC8), // XK_F11
+    (0x6F, 0xFFC9), // XK_F12
+];
+
 fn map_special_key_to_x11_keysym(key_code: u16) -> Option<u32> {
-    match key_code {
-        0x33 => Some(0xFF08), // XK_BackSpace
-        0x24 => Some(0xFF0D), // XK_Return
-        0x30 => Some(0xFF09), // XK_Tab
-        0x35 => Some(0xFF1B), // XK_Escape
-        0x75 => Some(0xFFFF), // XK_Delete
-        0x7E => Some(0xFF52), // XK_Up
-        0x7D => Some(0xFF54), // XK_Down
-        0x7B => Some(0xFF51), // XK_Left
-        0x7C => Some(0xFF53), // XK_Right
-        0x73 => Some(0xFF50), // XK_Home
-        0x77 => Some(0xFF57), // XK_End
-        0x74 => Some(0xFF55), // XK_Page_Up
-        0x79 => Some(0xFF56), // XK_Page_Down
-        _ => None,
-    }
+    SPECIAL_KEY_TO_X11_KEYSYM
+        .iter()
+        .find_map(|&(kc, sym)| (kc == key_code).then_some(sym))
 }
 
 pub struct LinuxBackend;

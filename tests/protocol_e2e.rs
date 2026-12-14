@@ -13995,21 +13995,32 @@ fn v082_window_mask_rules_ipad_draw_status_card_metrics_and_diagnostics_e2e() {
     assert_eq!(cbr, 400, "rule-matched window MUST hard-block single-window browse: {bbr}");
     assert!(bbr.contains("窗口遮罩"), "error message should mention 窗口遮罩: {bbr}");
 
-    // 2) hotkey_record_cancel_key persistence + allow_annotations=false via /api/admin/settings
+    // 2) hotkey_record_cancel_key + F1-F12 across builtin & global hotkeys + allow_annotations=false
     let (cs, _, bs) = phase2_http_call(
         admin_addr,
         "POST",
         "/api/admin/settings",
         Some(&admin_cookie),
         Some(
-            r#"{"hotkey_record_cancel_key":"Ctrl + Shift + Esc","allow_annotations":false,"global_hotkeys":[{"id":"hk-status","enabled":true,"keys":"ctrl+alt+s","action":{"kind":"show_screen_status"}}]}"#,
+            r#"{"web_control_toggle_hotkey":"F1","exit_annotation_hotkey":"F2","hotkey_record_cancel_key":"F12","allow_annotations":false,"global_hotkeys":[{"id":"hk-status","enabled":true,"keys":"F1","action":{"kind":"show_screen_status"}}]}"#,
         ),
     );
-    assert_eq!(cs, 200, "save v0.8.2 settings failed: {bs}");
+    assert_eq!(cs, 200, "save v0.8.2 F1-F12 settings failed: {bs}");
     let parsed_yaml =
         idis::user_config::UserConfigFile::from_yaml_str(&std::fs::read_to_string(&cfg_path).unwrap())
             .unwrap();
-    assert_eq!(parsed_yaml.hotkey_record_cancel_key, "ctrl+shift+esc");
+    assert_eq!(parsed_yaml.web_control_toggle_hotkey, "f1");
+    assert_eq!(parsed_yaml.exit_annotation_hotkey, "f2");
+    assert_eq!(parsed_yaml.hotkey_record_cancel_key, "f12");
+    assert_eq!(parsed_yaml.global_hotkeys[0].keys, "f1");
+    assert!(
+        mock.recorded_global_hotkeys
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|b| b.contains(&(0usize, 0x7A, 0))),
+        "standalone F1 global hotkey must bind HIToolbox VK 0x7A with mods=0"
+    );
     assert_eq!(parsed_yaml.window_mask_label, "机密遮罩");
     assert_eq!(parsed_yaml.window_mask_groups.len(), 1);
 

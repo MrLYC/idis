@@ -97,20 +97,26 @@ export function RowActionMenu({ items, ariaLabel, disabled = false }: RowActionM
         triggerRef.current?.focus();
       }
     };
-    const onScroll = (e: Event) => {
+    const onViewportMove = (e: Event) => {
       const target = e.target as Node | null;
       if (target && menuRef.current?.contains(target)) return;
-      closeMenu();
+      const tr = triggerRef.current?.getBoundingClientRect();
+      const mr = menuRef.current?.getBoundingClientRect();
+      if (!tr || !mr || tr.bottom < 0 || tr.top > window.innerHeight) {
+        closeMenu();
+        return;
+      }
+      setPos(computeMenuPosition(tr, mr.width, mr.height));
     };
     document.addEventListener('pointerdown', onPointerDown, true);
     document.addEventListener('keydown', onKeyDown);
-    window.addEventListener('resize', closeMenu);
-    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('resize', onViewportMove);
+    window.addEventListener('scroll', onViewportMove, true);
     return () => {
       document.removeEventListener('pointerdown', onPointerDown, true);
       document.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('resize', closeMenu);
-      window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('resize', onViewportMove);
+      window.removeEventListener('scroll', onViewportMove, true);
     };
   }, [open]);
 

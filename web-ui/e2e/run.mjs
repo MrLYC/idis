@@ -694,18 +694,18 @@ async function main() {
       assert.equal(await page.locator('#viewerQrSlot img').count(), 0, 'paused web share must hide QR image');
 
       srv.requests.length = 0;
-      await page.locator('#btnEnableWebShare').click();
+      await page.locator('#btnQuickGenWebQr').click();
       await page.waitForSelector('#viewerQrSlot img');
       assert.ok(
         srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.auto_open_web_viewers === true && !('rotate_view_token' in r.body)),
-        'resuming paused web share must POST { auto_open_web_viewers: true } without rotating preserved token'
+        'clicking QR placeholder to resume paused web share must POST { auto_open_web_viewers: true } without rotating preserved token'
       );
 
-      // 7d. Clear token (`清空口令`) -> POST { disable_view_token: true }, hide QR, then quick-gen rotates token!
+      // 7d. Clear token (`清空口令`) -> POST { disable_view_token: true }, hide QR, then clicking QR placeholder rotates token!
       srv.requests.length = 0;
       await page.locator('#btnClearWebToken').click();
       await page.locator('#viewerConnCard button:has-text("确认清空口令？")').click();
-      await page.waitForSelector('#btnEnableWebShare');
+      await page.waitForSelector('#btnQuickGenWebQr');
       assert.ok(
         srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.disable_view_token === true),
         'clearing view token must POST { disable_view_token: true }'
@@ -713,12 +713,26 @@ async function main() {
       assert.equal(await page.locator('#viewerQrSlot img').count(), 0, 'cleared view token must hide QR');
 
       srv.requests.length = 0;
-      await page.locator('#btnEnableWebShare').click();
+      await page.locator('#btnQuickGenWebQr').click();
       await page.waitForSelector('#viewerQrSlot img');
       assert.ok(
         srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.rotate_view_token === true),
-        're-opening after token clear must POST { rotate_view_token: true }'
+        'clicking QR placeholder after token clear must POST { rotate_view_token: true }'
       );
+
+      // 7d2. Wi-Fi QR placeholder click-to-enable parity
+      if (await page.locator('#btnDisableWifi').count()) {
+        await page.locator('#btnDisableWifi').click();
+        await page.locator('#wifiConnCard button:has-text("确认关闭 Wi-Fi？")').click();
+        await page.waitForSelector('#btnQuickEnableWifiQr');
+        srv.requests.length = 0;
+        await page.locator('#btnQuickEnableWifiQr').click();
+        await page.waitForSelector('#wifiQrSlot img');
+        assert.ok(
+          srv.requests.some((r) => r.path === '/api/admin/settings' && r.body.wifi_enabled === true),
+          'clicking Wi-Fi QR placeholder must POST { wifi_enabled: true } and render Wi-Fi QR'
+        );
+      }
 
       // 7e. YAML config editor on system tab
       await switchTab(page, 'system');

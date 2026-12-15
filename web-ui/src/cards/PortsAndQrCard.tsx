@@ -365,6 +365,8 @@ function WebViewerQrSlot({
   lpWebPaused,
   hasPublicWebToken,
   onToggleIncludeToken,
+  onExitLowPower,
+  onQuickWebAction,
 }: {
   showPublicWebQr: boolean;
   activeWebUrl: string;
@@ -373,6 +375,8 @@ function WebViewerQrSlot({
   lpWebPaused: boolean;
   hasPublicWebToken: boolean;
   onToggleIncludeToken: () => void;
+  onExitLowPower: () => Promise<void>;
+  onQuickWebAction: () => void;
 }) {
   return (
     <div id="viewerQrSlot" class="qr-col">
@@ -393,17 +397,31 @@ function WebViewerQrSlot({
           </button>
         </>
       ) : lpWebPaused ? (
-        <div class="qr-box empty">
-          <span>省电模式已暂停<br />外部观看已关闭</span>
-        </div>
+        <button
+          type="button"
+          id="btnQuickExitLowPowerWebQr"
+          class="qr-box empty qr-box-action"
+          onClick={() => void onExitLowPower()}
+          title="点击退出省电模式以恢复外部网页副屏"
+        >
+          <span>省电模式已暂停<br />点击退出省电</span>
+        </button>
       ) : (
-        <div class="qr-box empty">
+        <button
+          type="button"
+          id="btnQuickGenWebQr"
+          class="qr-box empty qr-box-action"
+          onClick={onQuickWebAction}
+          title={hasPublicWebToken
+            ? '点击一键恢复网页副屏端口并显示二维码'
+            : '点击一键生成观看口令并开启网页副屏二维码'}
+        >
           <span>
             {hasPublicWebToken
-              ? (<>对外观看已暂停<br />点击左侧「恢复观看」恢复</>)
-              : (<>未开启网页副屏<br />点击左侧「开启观看」生成扫码链接</>)}
+              ? (<>对外观看已暂停<br />点击一键恢复二维码</>)
+              : (<>未开启网页副屏<br />点击一键生成二维码</>)}
           </span>
-        </div>
+        </button>
       )}
     </div>
   );
@@ -603,6 +621,8 @@ function WebViewerCard({ state, onRefresh }: PortsAndQrCardProps) {
         lpWebPaused={lpWebPaused}
         hasPublicWebToken={hasPublicWebToken}
         onToggleIncludeToken={() => setIncludeTokenInQr((v) => !v)}
+        onExitLowPower={exitLowPower}
+        onQuickWebAction={onQuickWebAction}
       />
     </div>
   );
@@ -669,31 +689,41 @@ function WifiConnCard({ state, onRefresh }: PortsAndQrCardProps) {
 
         {c.wifi_enabled && activeWifiEp ? (
           <>
-            {wifiEndpoints.length > 1 && (
-              <div class="row">
-                <span style={{ color: 'var(--muted)', fontSize: '12px' }}>选择网络：</span>
+            {wifiEndpoints.length > 1 ? (
+              <div class="conn-ep">
+                <span style={{ color: 'var(--muted)', fontSize: '12px', whiteSpace: 'nowrap' }}>选择网络：</span>
                 <select
+                  aria-label="选择无线网络"
                   value={String(selectedWifiIdx)}
-                  style={{ fontSize: '12px', padding: '4px 8px', maxWidth: '100%' }}
+                  style={{ flex: 1, minWidth: '160px', maxWidth: '100%', fontSize: '12px', padding: '4px 8px' }}
                   onChange={(e) => setSelectedWifiIdx(Number((e.currentTarget as HTMLSelectElement).value))}
                 >
                   {wifiEndpoints.map((ep, idx) => (
                     <option key={ep} value={String(idx)}>{ep}</option>
                   ))}
                 </select>
+                <button
+                  type="button"
+                  class="ok"
+                  style={{ padding: '4px 9px', fontSize: '12px', whiteSpace: 'nowrap' }}
+                  onClick={() => copyText(activeWifiEp, () => showToast('已复制 Wi-Fi 地址', 'ok'))}
+                >
+                  复制地址
+                </button>
+              </div>
+            ) : (
+              <div class="conn-ep">
+                <code>{activeWifiEp}</code>
+                <button
+                  type="button"
+                  class="ok"
+                  style={{ padding: '4px 9px', fontSize: '12px', whiteSpace: 'nowrap' }}
+                  onClick={() => copyText(activeWifiEp, () => showToast('已复制 Wi-Fi 地址', 'ok'))}
+                >
+                  复制地址
+                </button>
               </div>
             )}
-            <div class="conn-ep">
-              <code>{activeWifiEp}</code>
-              <button
-                type="button"
-                class="ok"
-                style={{ padding: '4px 9px', fontSize: '12px' }}
-                onClick={() => copyText(activeWifiEp, () => showToast('已复制 Wi-Fi 地址', 'ok'))}
-              >
-                复制地址
-              </button>
-            </div>
             <div style={{ color: 'var(--muted)', fontSize: '12px' }}>
               在 iPad 端选择发现的本机名称，或扫码 / 填入上方地址连接。
             </div>
@@ -704,12 +734,12 @@ function WifiConnCard({ state, onRefresh }: PortsAndQrCardProps) {
           </div>
         ) : (
           <div style={{ color: 'var(--muted)', fontSize: '12px' }}>
-            插入 USB 数据线即可直连 iPad；如需局域网无线连接，点击右侧「开启 Wi-Fi」生成连接码。
+            插入 USB 数据线即可直连 iPad；如需局域网无线连接，点击右侧二维码区或「开启 Wi-Fi」生成连接码。
           </div>
         )}
       </div>
 
-      <div class="qr-col">
+      <div id="wifiQrSlot" class="qr-col">
         {c.wifi_enabled && activeWifiEp ? (
           <>
             <div class="qr-box">
@@ -722,9 +752,15 @@ function WifiConnCard({ state, onRefresh }: PortsAndQrCardProps) {
             <span>Wi-Fi 已开启<br />未检测到局域网 IP</span>
           </div>
         ) : (
-          <div class="qr-box empty">
-            <span>当前仅 USB 直连<br />点击左侧「开启 Wi-Fi」启用无线连接</span>
-          </div>
+          <button
+            type="button"
+            id="btnQuickEnableWifiQr"
+            class="qr-box empty qr-box-action"
+            onClick={() => void toggleWifi(true)}
+            title="点击一键开启无线连接并生成连接二维码"
+          >
+            <span>当前仅 USB 直连<br />点击一键开启 Wi-Fi</span>
+          </button>
         )}
       </div>
     </div>

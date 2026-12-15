@@ -1870,6 +1870,14 @@ console.log('PASS [4/6]: Trust policy draft/confirm, copy discipline & gesture b
     adminHtml.includes('ipadSidecarTouchChips'),
     'admin.html must mount the Sidecar-style touch SkuChips toggle'
   );
+  const portsQrSrc = fs.readFileSync(path.join(repoRoot, 'web-ui/src/cards/PortsAndQrCard.tsx'), 'utf8');
+  assert.ok(
+    portsQrSrc.includes('id="btnQuickGenWebQr"')
+      && portsQrSrc.includes('id="btnQuickExitLowPowerWebQr"')
+      && portsQrSrc.includes('id="btnQuickEnableWifiQr"')
+      && portsQrSrc.includes('qr-box empty qr-box-action'),
+    'PortsAndQrCard.tsx must keep clickable one-tap .qr-box.empty.qr-box-action placeholders for both Web and Wi-Fi QR slots'
+  );
 }
 console.log('PASS [5/6]: macos/bridge.m static Objective-C selector & main RunLoop anti-freeze guardrails verified');
 

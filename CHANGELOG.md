@@ -2,6 +2,32 @@
 
 All notable changes to `idis` are documented in this file.
 
+## [v0.8.5] - 2026-12-15
+
+### 性能与低功耗大幅优化（macOS 空闲内存与输入路径）
+- **macOS 空闲物理内存大幅降低（~129 MB → 预计 ~15–25 MB）**：
+  - `IDAnnotationPanel` 与 `IDHostHudPanel` 在无批注/遮罩/HUD 展示时彻底关闭并销毁（`[panel close]` + 释放 `contentView` 并移出全局表），不再常驻两张全屏透明 `IOSurface`。
+  - `IDHostHudPanel` 按实际激活的 HUD 组件（共享角标 / 状态卡 / 二维码卡 / OSD / 识别卡）计算紧致外接框，活跃态仅占数百 KB 而非全屏 39.6 MB，定时元素消失后自动缩回角标大小。
+  - 显式锁定 Overlay 窗口与绘制层为 8-bit sRGB（`NSColorSpace.sRGB` + `kCAContentsFormatRGBA8Uint`），避免宽色域屏分配 16-bit half-float `RGhA`（单张活跃涂鸦缓冲减半）。
+  - 在进入空闲态、推流断开、Web 混流缓存清空、持续截屏结束及 Overlay 面板销毁后，主动清理缓存帧与空容器（`shrink_to_fit()`）并调用 macOS `malloc_zone_pressure_relief(NULL, 0)` 归还空闲脏页。
+- **空闲时停泊全局 Sidecar `CGEventTap`（零 `MouseMoved` / `ScrollWheel` IPC）**：
+  - 将 Sidecar 触控配置开关与会话活跃需求解耦：无 iPad 会话且无网页观众时彻底卸载 `CGEventTap` 并退出监听线程，不再串在 macOS WindowServer 实时键鼠输入路径上（空闲 CPU 与高回报率鼠标上下文切换大幅下降）；任一设备/观众接入时即时按需拉起，Carbon `RegisterEventHotKey` 全局快捷键不受影响。
+
+### 体验优化与新增能力
+- **快捷键在主屏快速启动并展示网页连接二维码（优先局域网地址）**：
+  - 全局快捷键管理新增「主屏显示网页连接二维码」（`show_web_qr`）：按下后若网页副屏未开启（含省电模式暂停态）则自动开启并生成口令，按 RFC1918 局域网 IP 优先（`192.168.x.x` > `10.x.x.x` > `172.16-31.x.x` > Tailscale/DNS）在主屏居中弹出原生防录屏二维码卡片（含网址与口令，20 秒自动消失，再次按快捷键可立即关闭）。
+- **管理端「连接入口」二维码交互升级**：
+  - 恢复网页副屏与无线设备（iPad Wi-Fi）未开启态二维码占位区的一键点击生成 / 恢复 / 退出省电交互。
+  - 网页副屏与无线设备在存在多个 IP 地址时，支持直接点击已生成的二维码循环切换下一个网络地址，并与左侧「选择网络」下拉框实时联动；无线设备多网络选择器同步去掉下方重复的地址行。
+
+### 修复
+- **CLI `idis web on --qr` 在省电模式下误报成功修复**：
+  - 省电模式暂停对外网页分享时，服务端 `POST /api/admin/settings`（`auto_open_web_viewers: true`）明确返回 `409 Conflict`；修复同请求中 `low_power: false` 与 `auto_open_web_viewers: true` 的应用顺序并同步刷新监听器。
+  - CLI 不再在端口未监听时误打印 `已开启网页分享端口` 或自相矛盾地提示重跑 `idis web on --qr`，新增 `--exit-low-power` 参数可一键退出省电并出码，`idis status` / `idis web status` 明确展示省电暂停状态。
+- **自检降噪与并发测试稳定性**：
+  - 折叠同一错误码重复的 `history_log` 条目；实时网页推流首帧发出后记录 `web_viewer_stream_healthy` 并将更早的 `ws_error` 自动降级为 `Info（已恢复）`。
+  - 串行化共享全局 `debug_trace` 的自检 E2E 用例，消除多平台 CI 并发竞态。
+
 ## [v0.8.4] - 2026-12-15
 
 ### 体验优化与新增能力

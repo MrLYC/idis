@@ -2,6 +2,28 @@
 
 All notable changes to `idis` are documented in this file.
 
+## [v0.8.4] - 2026-12-15
+
+### 体验优化与新增能力
+- **网页副屏默认以客户端鼠标为主（三态覆盖）**：
+  - 网页副屏默认启用低延迟客户端鼠标（`web.client_cursor = true`，支持 `--no-web-client-cursor` 显式关闭，与 iPad 侧配置独立），观看端键鼠模式默认选中「鼠标：客户端」。
+  - 后端将单人控制端鼠标偏好升级为三态（继承全局 / 客户端 / 服务端），观看端切回「鼠标：服务端」时可即时恢复主机画面内嵌鼠标；进入视频画中画、单窗口共享或多人共享虚拟屏时仍自动回退服务端光标。
+- **Linux 防火墙（UFW / firewalld）与主动采集环境自检探针**：
+  - 新增零子进程、30 秒缓存的 Linux 防火墙探针与采集环境探针（`ffmpeg` 可执行性、`DISPLAY` 环境变量、`Wayland` 会话告警），自检自动带出当前配置的动态端口范围放行命令（如 `sudo ufw allow 53434:59898/tcp`）；非 root 无法读取 `user.rules` 且已有局域网会话时自动抑制误报。
+  - 「连不上」自检补齐 iPad Wi-Fi 未开启/空闲自动关闭告警，并在 Wi-Fi 空闲关闭时依然触发 Windows/Linux 防火墙检测。
+- **跨平台自监控指标与「系统概览」健康徽标**：
+  - `/metrics` 新增 `idis_host_firewall_blocked`、`idis_host_firewall_unverified`、`idis_wifi_enabled`、`idis_web_viewer_listening`、`idis_capture_degraded`（实时追踪 Windows DXGI `ddagrab` → `gdigrab` 降级与恢复），非 macOS 主机省略零计数的 `capture_macos` 根因序列。
+  - 「系统概览」顶部状态条新增防火墙（正常 / 待确认放行 / 已拦截告警横幅）、Wi-Fi 监听、网页副屏监听与采集降级状态徽标。
+
+### 修复与稳定性加固
+- **macOS 重启后 `launchd` `0x31 (EADDRNOTAVAIL)` 修复与启动绑定重试**：
+  - macOS `idis daemon install` 与 `idis daemon migrate` 检测到绑定非回环/Tailscale/动态网卡地址时，自动切换为常驻模式（`RunAtLoad=true`、`KeepAlive=true`、`--idle-exit-secs 0`），避免重启登录后 VPN/网卡未就绪导致 `launchd` Socket 绑定永久失效；Linux `systemd` `.socket` 单元同步补齐 `FreeBind=true`。
+  - `bind_web_admin_listener` 新增非回环/VPN 地址启动重试（遇到 `AddrNotAvailable` 或网卡未就绪时每秒重试、最长等待 30 秒，遇到端口冲突或退出信号立即中止）。
+- **Windows `LocalSystem` 服务下 `mise` 自升级信任修复**：
+  - 跨用户调用 `mise` 时补齐 `MISE_TRUSTED_CONFIG_PATHS`、`MISE_CONFIG_DIR`、`MISE_STATE_DIR`、`MISE_CACHE_DIR`、`APPDATA` 与 `MISE_YES=1`，解决 Windows 服务以 `SYSTEM` 运行 `mise use -g` 时报错 `~\.config\mise\config.toml are not trusted` 的问题。
+- **消除 3 处跨平台 CI E2E / 并发单测 Flake**：
+  - `MockCapture::set_show_cursor` 与真实 Linux/Windows 采集句柄对齐幂等去重；空闲端口关闭触发时立即同步回收监听套接字；修复 Wi-Fi 拥塞自愈单测中指标与 IDR 请求的微秒级竞态。
+
 ## [v0.8.3] - 2026-12-14
 
 ### 新增功能

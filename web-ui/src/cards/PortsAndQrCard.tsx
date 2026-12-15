@@ -364,6 +364,9 @@ function WebViewerQrSlot({
   matchedWebSvg,
   lpWebPaused,
   hasPublicWebToken,
+  webUrlCount,
+  webUrlIdx,
+  onCycleWebUrl,
   onToggleIncludeToken,
   onExitLowPower,
   onQuickWebAction,
@@ -374,20 +377,41 @@ function WebViewerQrSlot({
   matchedWebSvg: string | null;
   lpWebPaused: boolean;
   hasPublicWebToken: boolean;
+  webUrlCount: number;
+  webUrlIdx: number;
+  onCycleWebUrl: () => void;
   onToggleIncludeToken: () => void;
   onExitLowPower: () => Promise<void>;
   onQuickWebAction: () => void;
 }) {
+  const canCycle = webUrlCount > 1;
+  const qrTitle = canCycle
+    ? `点击切换下一个 IP 地址（当前 ${webUrlIdx + 1}/${webUrlCount}）`
+    : (includeTokenInQr ? '扫码免输口令直接观看网页副屏' : '扫码打开观看页（需手动输入口令）');
+  const qrCaption = canCycle
+    ? `点击二维码切换 IP（${webUrlIdx + 1}/${webUrlCount}）`
+    : (includeTokenInQr ? '扫码免密直达观看' : '扫码打开（需输入口令）');
   return (
     <div id="viewerQrSlot" class="qr-col">
       {showPublicWebQr && activeWebUrl ? (
         <>
-          <div class="qr-box" title={includeTokenInQr ? '扫码免输口令直接观看网页副屏' : '扫码打开观看页（需手动输入口令）'}>
-            <QrImage text={activeWebUrl} preRenderedSvg={matchedWebSvg} alt="网页观看二维码" />
-          </div>
-          <div class="qr-caption">
-            {includeTokenInQr ? '扫码免密直达观看' : '扫码打开（需输入口令）'}
-          </div>
+          {canCycle ? (
+            <button
+              type="button"
+              id="btnCycleWebQr"
+              class="qr-box qr-box-switchable"
+              title={qrTitle}
+              aria-label={qrTitle}
+              onClick={onCycleWebUrl}
+            >
+              <QrImage text={activeWebUrl} preRenderedSvg={matchedWebSvg} alt="网页观看二维码" />
+            </button>
+          ) : (
+            <div class="qr-box" title={qrTitle}>
+              <QrImage text={activeWebUrl} preRenderedSvg={matchedWebSvg} alt="网页观看二维码" />
+            </div>
+          )}
+          <div class="qr-caption">{qrCaption}</div>
           <button
             type="button"
             style={{ fontSize: '11px', padding: '4px 8px' }}
@@ -563,10 +587,18 @@ function WebViewerCard({ state, onRefresh }: PortsAndQrCardProps) {
     ],
   );
 
-  const activeWebUrl = webBaseUrls[Math.min(selectedWebIdx, Math.max(0, webBaseUrls.length - 1))] || '';
+  const clampedWebIdx = Math.min(selectedWebIdx, Math.max(0, webBaseUrls.length - 1));
+  const activeWebUrl = webBaseUrls[clampedWebIdx] || '';
   const matchedWebSvg = matchWebQrSvg(activeWebUrl, includeTokenInQr, c);
   const webIdleRem = Number(c.web_viewer_idle_remaining_secs || 0);
   const webStatusBadge = getWebStatusBadge(showPublicWebQr, lpWebPaused, hasPublicWebToken);
+
+  const onCycleWebUrl = () => {
+    if (webBaseUrls.length <= 1) return;
+    const next = (clampedWebIdx + 1) % webBaseUrls.length;
+    setSelectedWebIdx(next);
+    showToast(`已切换网页副屏地址（${next + 1}/${webBaseUrls.length}）`, 'info');
+  };
 
   const onQuickWebAction = () => {
     if (hasPublicWebToken && s.max_web_viewers === 0) {
@@ -595,7 +627,7 @@ function WebViewerCard({ state, onRefresh }: PortsAndQrCardProps) {
           lpWebPaused={lpWebPaused}
           hasPublicWebToken={hasPublicWebToken}
           webBaseUrls={webBaseUrls}
-          selectedWebIdx={selectedWebIdx}
+          selectedWebIdx={clampedWebIdx}
           activeWebUrl={activeWebUrl}
           onSelectWebIdx={setSelectedWebIdx}
           onCopyUrl={(url) => copyText(url, () => showToast('已复制网页观看链接', 'ok'))}
@@ -620,6 +652,9 @@ function WebViewerCard({ state, onRefresh }: PortsAndQrCardProps) {
         matchedWebSvg={matchedWebSvg}
         lpWebPaused={lpWebPaused}
         hasPublicWebToken={hasPublicWebToken}
+        webUrlCount={webBaseUrls.length}
+        webUrlIdx={clampedWebIdx}
+        onCycleWebUrl={onCycleWebUrl}
         onToggleIncludeToken={() => setIncludeTokenInQr((v) => !v)}
         onExitLowPower={exitLowPower}
         onQuickWebAction={onQuickWebAction}
@@ -648,9 +683,17 @@ function WifiConnCard({ state, onRefresh }: PortsAndQrCardProps) {
     () => buildWifiEndpoints(c),
     [c.wifi_endpoints, c.wifi_telemetry_port, c.wifi_tcp_port, c.wifi_data_port, c.wifi_udp_port, c.lan_ips],
   );
-  const activeWifiEp = wifiEndpoints[Math.min(selectedWifiIdx, Math.max(0, wifiEndpoints.length - 1))] || '';
+  const clampedWifiIdx = Math.min(selectedWifiIdx, Math.max(0, wifiEndpoints.length - 1));
+  const activeWifiEp = wifiEndpoints[clampedWifiIdx] || '';
   const matchedWifiSvg = activeWifiEp && wifiEndpoints[0] === activeWifiEp ? (c.wifi_qr_svg || null) : null;
   const wifiIdleRem = Number(c.wifi_idle_remaining_secs || 0);
+  const canCycleWifi = wifiEndpoints.length > 1;
+  const onCycleWifiEp = () => {
+    if (wifiEndpoints.length <= 1) return;
+    const next = (clampedWifiIdx + 1) % wifiEndpoints.length;
+    setSelectedWifiIdx(next);
+    showToast(`已切换无线设备地址（${next + 1}/${wifiEndpoints.length}）`, 'info');
+  };
 
   return (
     <div class="conn-card" id="wifiConnCard">
@@ -694,7 +737,7 @@ function WifiConnCard({ state, onRefresh }: PortsAndQrCardProps) {
                 <span style={{ color: 'var(--muted)', fontSize: '12px', whiteSpace: 'nowrap' }}>选择网络：</span>
                 <select
                   aria-label="选择无线网络"
-                  value={String(selectedWifiIdx)}
+                  value={String(clampedWifiIdx)}
                   style={{ flex: 1, minWidth: '160px', maxWidth: '100%', fontSize: '12px', padding: '4px 8px' }}
                   onChange={(e) => setSelectedWifiIdx(Number((e.currentTarget as HTMLSelectElement).value))}
                 >
@@ -742,10 +785,25 @@ function WifiConnCard({ state, onRefresh }: PortsAndQrCardProps) {
       <div id="wifiQrSlot" class="qr-col">
         {c.wifi_enabled && activeWifiEp ? (
           <>
-            <div class="qr-box">
-              <QrImage text={activeWifiEp} preRenderedSvg={matchedWifiSvg} alt="iPad Wi-Fi 连接二维码" />
+            {canCycleWifi ? (
+              <button
+                type="button"
+                id="btnCycleWifiQr"
+                class="qr-box qr-box-switchable"
+                title={`点击切换下一个 IP 地址（当前 ${clampedWifiIdx + 1}/${wifiEndpoints.length}）`}
+                aria-label={`点击切换下一个无线 IP 地址（当前 ${clampedWifiIdx + 1}/${wifiEndpoints.length}）`}
+                onClick={onCycleWifiEp}
+              >
+                <QrImage text={activeWifiEp} preRenderedSvg={matchedWifiSvg} alt="iPad Wi-Fi 连接二维码" />
+              </button>
+            ) : (
+              <div class="qr-box">
+                <QrImage text={activeWifiEp} preRenderedSvg={matchedWifiSvg} alt="iPad Wi-Fi 连接二维码" />
+              </div>
+            )}
+            <div class="qr-caption">
+              {canCycleWifi ? `点击二维码切换 IP（${clampedWifiIdx + 1}/${wifiEndpoints.length}）` : 'iPad Wi-Fi 连接码'}
             </div>
-            <div class="qr-caption">iPad Wi-Fi 连接码</div>
           </>
         ) : c.wifi_enabled ? (
           <div class="qr-box empty">

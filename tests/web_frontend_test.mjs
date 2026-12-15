@@ -1875,8 +1875,11 @@ console.log('PASS [4/6]: Trust policy draft/confirm, copy discipline & gesture b
     portsQrSrc.includes('id="btnQuickGenWebQr"')
       && portsQrSrc.includes('id="btnQuickExitLowPowerWebQr"')
       && portsQrSrc.includes('id="btnQuickEnableWifiQr"')
-      && portsQrSrc.includes('qr-box empty qr-box-action'),
-    'PortsAndQrCard.tsx must keep clickable one-tap .qr-box.empty.qr-box-action placeholders for both Web and Wi-Fi QR slots'
+      && portsQrSrc.includes('id="btnCycleWebQr"')
+      && portsQrSrc.includes('id="btnCycleWifiQr"')
+      && portsQrSrc.includes('qr-box empty qr-box-action')
+      && portsQrSrc.includes('qr-box qr-box-switchable'),
+    'PortsAndQrCard.tsx must keep clickable one-tap placeholders and click-to-cycle IP QR boxes for both Web and Wi-Fi'
   );
 }
 console.log('PASS [5/6]: macos/bridge.m static Objective-C selector & main RunLoop anti-freeze guardrails verified');

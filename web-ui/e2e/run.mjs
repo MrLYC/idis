@@ -734,6 +734,24 @@ async function main() {
         );
       }
 
+      // 7d3. Multi-IP click-to-cycle on both Web and Wi-Fi QR boxes
+      const prevLanIps = [...srv.state.connection.lan_ips];
+      const prevWebUrls = [...srv.state.connection.web_urls];
+      srv.state.connection.lan_ips = ['192.0.2.10', '198.51.100.20'];
+      srv.state.connection.web_urls = ['http://192.0.2.10:8788/view', 'http://198.51.100.20:8788/view'];
+      await page.locator('#slimStatusBar button:has-text("刷新")').click();
+      await page.waitForSelector('#btnCycleWebQr');
+      await page.waitForSelector('#btnCycleWifiQr');
+      assert.equal(await page.locator('#viewerLinksBox select').inputValue(), '0');
+      await page.locator('#btnCycleWebQr').click();
+      assert.equal(await page.locator('#viewerLinksBox select').inputValue(), '1', 'clicking Web QR must cycle to next IP');
+      assert.equal(await page.locator('#wifiConnCard select').inputValue(), '0');
+      await page.locator('#btnCycleWifiQr').click();
+      assert.equal(await page.locator('#wifiConnCard select').inputValue(), '1', 'clicking Wi-Fi QR must cycle to next IP');
+      srv.state.connection.lan_ips = prevLanIps;
+      srv.state.connection.web_urls = prevWebUrls;
+      await page.locator('#slimStatusBar button:has-text("刷新")').click();
+
       // 7e. YAML config editor on system tab
       await switchTab(page, 'system');
       srv.requests.length = 0;

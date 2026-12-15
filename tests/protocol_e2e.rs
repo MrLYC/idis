@@ -8680,8 +8680,13 @@ fn pause_web_viewers_and_non_destructive_reset_web_video_e2e() {
     let _ = std::fs::remove_file(&cfg_path);
 }
 
+/// Serializes E2E tests that inject browser/fault events into the process-global `debug_trace`
+/// ring so parallel test threads cannot race on recovery timestamps or cross-contaminate evidence.
+static DIAG_TRACE_E2E_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn diagnostics_knowledge_graph_analyze_and_bundle_e2e() {
+    let _diag_trace_guard = DIAG_TRACE_E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use idis::web::{start_web_server, LogBuffer};
     use std::io::{Read, Write};
     use std::net::SocketAddr;
@@ -8869,6 +8874,7 @@ fn diagnostics_knowledge_graph_analyze_and_bundle_e2e() {
 
 #[test]
 fn diagnostics_all_13_nodes_fault_injection_matrix_e2e() {
+    let _diag_trace_guard = DIAG_TRACE_E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use idis::diagnostics::{crash_log_path_for, write_crash_record_to};
     use idis::web::{start_web_server, LogBuffer};
     use std::io::{Read, Write};
@@ -10277,6 +10283,7 @@ fn ipad_simulated_usb_slow_decode_tuning_and_apply_e2e() {
 
 #[test]
 fn prometheus_metrics_endpoint_admin_only_and_histograms_e2e() {
+    let _diag_trace_guard = DIAG_TRACE_E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use idis::platform::EncodedFrame;
     use idis::web::{start_web_server, LogBuffer};
     use std::io::{Read, Write};
@@ -15392,6 +15399,7 @@ fn linux_firewall_capture_env_degraded_and_channel_metrics_e2e() {
 
 #[test]
 fn diagnostics_ws_error_recovers_after_live_web_viewer_streams_e2e() {
+    let _diag_trace_guard = DIAG_TRACE_E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use idis::web::{start_web_server, LogBuffer};
     use std::io::{Read, Write};
     use std::net::SocketAddr;

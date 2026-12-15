@@ -15512,16 +15512,32 @@ fn diagnostics_ws_error_recovers_after_live_web_viewer_streams_e2e() {
         resp_buf.push(b[0]);
     }
     assert!(String::from_utf8_lossy(&resp_buf).contains("101"));
-    let mut got_media = false;
-    for _ in 0..20 {
+    let mut media_frames = 0usize;
+    for _ in 0..40 {
         let (op, payload) = read_ws_frame(&mut ws);
         if op == 0x2 && !payload.is_empty() && payload[0] == 0x02 {
-            got_media = true;
-            break;
+            media_frames += 1;
+            if media_frames >= 2 {
+                break;
+            }
         }
     }
-    assert!(got_media, "viewer must receive live fMP4 media frame");
+    assert!(media_frames >= 2, "viewer must receive live fMP4 media frames");
     drop(ws);
+
+    // Wait briefly until server WS thread finishes recording `web_viewer_stream_healthy`
+    // (eliminates the tiny race between socket write completion and post-write metric recording).
+    let healthy_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while std::time::Instant::now() < healthy_deadline {
+        let seen = idis::debug_trace::recent_events().iter().any(|ev| {
+            ev.get("cat").and_then(|v| v.as_str()) == Some("lifecycle")
+                && ev.get("event").and_then(|v| v.as_str()) == Some("web_viewer_stream_healthy")
+        });
+        if seen {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 
     // 3) Diagnostics must now classify the earlier ws_error as Info (已恢复) rather than active Warn
     let (cd, _, diag_body) = phase2_http_call(

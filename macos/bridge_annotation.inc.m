@@ -2028,6 +2028,11 @@ static void id_host_hud_relayout_panel(IDHostHudPanel *panel, uint64_t nowMs);
 - (void)refreshHudTimer;
 @end
 
+@interface IDHostHudPanel : NSPanel
+@property (nonatomic, assign) uint32_t displayID;
+@property (nonatomic, strong) IDHostHudView *hudView;
+@end
+
 @implementation IDHostHudView
 
 - (BOOL)isFlipped {
@@ -2123,11 +2128,6 @@ static void id_host_hud_relayout_panel(IDHostHudPanel *panel, uint64_t nowMs);
     CGContextRestoreGState(ctx);
 }
 
-@end
-
-@interface IDHostHudPanel : NSPanel
-@property (nonatomic, assign) uint32_t displayID;
-@property (nonatomic, strong) IDHostHudView *hudView;
 @end
 
 @implementation IDHostHudPanel

@@ -84,6 +84,7 @@ fn main() {
             for fw in [
                 "Foundation",
                 "AppKit",
+                "QuartzCore",
                 "CoreGraphics",
                 "CoreMedia",
                 "CoreVideo",

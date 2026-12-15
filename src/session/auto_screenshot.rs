@@ -420,6 +420,7 @@ impl SessionRegistry {
         if was_running {
             info!("Stopped continuous screenshot (reason={reason})");
             self.record_external_activity();
+            crate::platform::reclaim_idle_memory();
         }
         self.auto_screenshot_status()
     }
@@ -864,11 +865,21 @@ fn commit_captured_screenshot(
     true
 }
 
+struct ScreenshotWorkerReclaimGuard;
+impl Drop for ScreenshotWorkerReclaimGuard {
+    fn drop(&mut self) {
+        crate::platform::reclaim_idle_memory();
+    }
+}
+
 fn run_auto_screenshot_worker(
     ctx: AutoScreenshotWorkerCtx,
     gen_id: u64,
     cfg: AutoScreenshotConfig,
 ) {
+    // Declare guard BEFORE `state` so `state` (holding previous decoded RGBA frame buffers)
+    // is dropped first and `reclaim_idle_memory()` returns the freed pages on worker exit.
+    let _reclaim_on_exit = ScreenshotWorkerReclaimGuard;
     let mut state = AutoScreenshotWorkerState::new(&cfg);
 
     loop {

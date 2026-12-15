@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -19,6 +20,7 @@
 #include <limits.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
+#include <malloc/malloc.h>
 #include <notify.h>
 #include <os/lock.h>
 #include <poll.h>

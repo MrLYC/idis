@@ -2825,6 +2825,40 @@ impl SessionRegistry {
             .find(|w| w.id == window_id)
             .is_some_and(|w| web_screen::window_matches_mask_group(w, &groups))
     }
+
+    /// Release cached frame buffers and shrink empty collections when no sessions or Web viewers
+    /// are active, then ask the platform allocator to return idle dirty pages to the OS.
+    pub fn reclaim_idle_buffers(&self) {
+        if self.has_any_sessions_or_viewers() {
+            return;
+        }
+        if let Ok(mut f) = self.last_ipad_web_frame.lock() {
+            *f = None;
+        }
+        if let Ok(mut f) = self.last_standalone_web_frame.lock() {
+            *f = None;
+        }
+        if let Ok(mut lf) = self.custom_web_last_frames.lock() {
+            lf.clear();
+            lf.shrink_to_fit();
+        }
+        if let Ok(mut caps) = self.custom_web_captures.lock() {
+            if caps.is_empty() {
+                caps.shrink_to_fit();
+            }
+        }
+        if let Ok(mut subs) = self.web_subscribers.lock() {
+            if subs.is_empty() {
+                subs.shrink_to_fit();
+            }
+        }
+        if let Ok(mut map) = self.sessions.lock() {
+            if map.is_empty() {
+                map.shrink_to_fit();
+            }
+        }
+        crate::platform::reclaim_idle_memory();
+    }
 }
 
 pub(super) fn unix_now_secs() -> u64 {

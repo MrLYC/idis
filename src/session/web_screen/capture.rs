@@ -768,6 +768,9 @@ impl SessionRegistry {
                     for k in &dead_keys {
                         lf.remove(k);
                     }
+                    if lf.is_empty() {
+                        lf.shrink_to_fit();
+                    }
                 }
             }
             (standalone_dead, dead_caps)
@@ -793,6 +796,9 @@ impl SessionRegistry {
             self.on_independent_web_capture_stopped();
         } else if any_stopped {
             self.notify_auto_screenshot_wake();
+        }
+        if any_stopped {
+            crate::platform::reclaim_idle_memory();
         }
     }
 

@@ -4452,3 +4452,43 @@ use std::time::Duration;
         drop(sub1);
         reg.close_all();
     }
+
+    #[test]
+    fn reclaim_idle_buffers_drops_cached_frames_only_when_idle() {
+        use clap::Parser;
+        let mut cfg = AppConfig::try_parse_from(["idis", "--mock"]).unwrap();
+        cfg.max_web_viewers = 2;
+        let mock = Arc::new(crate::platform::mock::MockBackend::new());
+        let reg = Arc::new(SessionRegistry::new(cfg, mock));
+
+        let sample_frame = Arc::new(EncodedFrame {
+            width: 1280,
+            height: 720,
+            bytes_per_row: 1280 * 4,
+            is_keyframe: true,
+            annex_b: vec![0u8; 64 * 1024],
+        });
+        // While a Web viewer is active, reclaim_idle_buffers() MUST be a no-op.
+        let sub = reg
+            .subscribe_web_stream("127.0.0.1:52001".to_string(), None)
+            .unwrap();
+        *reg.last_ipad_web_frame.lock().unwrap() = Some((1, sample_frame.clone()));
+        *reg.last_standalone_web_frame.lock().unwrap() = Some((2, sample_frame.clone()));
+        reg.custom_web_last_frames
+            .lock()
+            .unwrap()
+            .insert("main".to_string(), (3, 1, sample_frame));
+        reg.reclaim_idle_buffers();
+        assert!(reg.last_ipad_web_frame.lock().unwrap().is_some());
+        assert!(reg.last_standalone_web_frame.lock().unwrap().is_some());
+        assert!(!reg.custom_web_last_frames.lock().unwrap().is_empty());
+
+        // Once all viewers disconnect and registry is idle, cached frames are dropped and maps shrink.
+        drop(sub);
+        assert!(!reg.has_any_sessions_or_viewers());
+        reg.reclaim_idle_buffers();
+        assert!(reg.last_ipad_web_frame.lock().unwrap().is_none());
+        assert!(reg.last_standalone_web_frame.lock().unwrap().is_none());
+        assert!(reg.custom_web_last_frames.lock().unwrap().is_empty());
+        assert_eq!(reg.custom_web_last_frames.lock().unwrap().capacity(), 0);
+    }

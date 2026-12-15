@@ -1780,6 +1780,30 @@ console.log('PASS [4/6]: Trust policy draft/confirm, copy discipline & gesture b
       && bridgeSrc.includes('self.modeCheckCounter % 30 == 0'),
     'B2/B3/B4 + 1/4-frame regression: unified single-window scaling, matched captureResolution, scale-change stream rebuild, and single-window padding heal must exist in macos/bridge.m'
   );
+  // 9) macOS idle memory & overlay backing-store guardrails (destroy panels on idle, tight HUD bounds, 8-bit sRGB, malloc pressure relief)
+  assert.ok(
+    bridgeSrc.includes('id_overlay_configure_8bit_srgb')
+      && bridgeSrc.includes('[NSColorSpace sRGBColorSpace]')
+      && bridgeSrc.includes('kCAContentsFormatRGBA8Uint')
+      && bridgeSrc.includes('id_annotation_destroy_panel')
+      && bridgeSrc.includes('id_host_hud_destroy_panel')
+      && bridgeSrc.includes('[panel close];')
+      && bridgeSrc.includes('id_host_hud_content_bounds_flipped')
+      && bridgeSrc.includes('id_host_hud_cocoa_panel_frame')
+      && bridgeSrc.includes('id_macos_reclaim_idle_memory')
+      && bridgeSrc.includes('malloc_zone_pressure_relief(NULL, 0)'),
+    'macos/bridge.m must destroy idle overlay panels, size IDHostHudPanel to active HUD bounds, pin overlays to 8-bit sRGB (RGBA8Uint), and call malloc_zone_pressure_relief(NULL, 0)'
+  );
+  assert.ok(
+    !bridgeSrc.includes('id_annotation_reset_and_hide_panel')
+      && !bridgeSrc.includes('id_host_hud_reset_and_hide_panel'),
+    'macos/bridge.m must not keep legacy orderOut-only overlay hide helpers that leak full-screen IOSurface backing stores'
+  );
+  assert.ok(
+    mainRsSrc.includes('registry.reclaim_idle_buffers()')
+      && mainRsSrc.includes('platform::reclaim_idle_memory()'),
+    'src/main.rs must reclaim idle buffers and allocator pages on active->idle transitions'
+  );
   // Document PiP iframe & popup security guardrails in web-ui/src/utils/format.ts
   const formatTsSrc = fs.readFileSync(path.join(repoRoot, 'web-ui/src/utils/format.ts'), 'utf8');
   assert.ok(

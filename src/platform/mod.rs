@@ -1492,6 +1492,13 @@ pub fn pump_main_runloop() {
     crate::metrics::observe_main_runloop_tick(t0.elapsed());
 }
 
+/// Ask the platform allocator to return cached idle dirty pages to the OS kernel
+/// (macOS `malloc_zone_pressure_relief(NULL, 0)`). Safe no-op on other targets.
+pub fn reclaim_idle_memory() {
+    #[cfg(target_os = "macos")]
+    macos::reclaim_idle_memory();
+}
+
 pub fn default_backend(force_mock: bool) -> Arc<dyn DisplayBackend> {
     if force_mock {
         return Arc::new(mock::MockBackend::new());

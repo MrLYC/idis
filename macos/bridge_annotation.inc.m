@@ -690,6 +690,15 @@ static void id_annotation_draw_stroke(
     return YES;
 }
 
+- (CALayer *)makeBackingLayer {
+    CALayer *layer = [super makeBackingLayer];
+    if (@available(macOS 10.12, *)) {
+        layer.contentsFormat = kCAContentsFormatRGBA8Uint;
+    }
+    layer.opaque = NO;
+    return layer;
+}
+
 - (BOOL)acceptsFirstResponder {
     return self.drawMode;
 }
@@ -874,7 +883,50 @@ static void id_annotation_draw_stroke(
 }
 @end
 
+@class IDHostHudPanel;
 static NSMutableDictionary<NSNumber *, IDAnnotationPanel *> *gAnnotationPanels = nil;
+static NSMutableDictionary<NSNumber *, IDHostHudPanel *> *gHostHudPanels = nil;
+static BOOL gOverlayIdleReclaimPending = NO;
+
+static void id_overlay_configure_8bit_srgb(NSWindow *panel, NSView *view) {
+    if (panel) {
+        // Explicit sRGB + 8-bit RGBA prevents CoreAnimation from allocating 16-bit half-float
+        // RGhA wide-gamut IOSurface backing stores (halves Retina overlay VRAM: 8 B/px -> 4 B/px).
+        panel.colorSpace = [NSColorSpace sRGBColorSpace];
+    }
+    if (view) {
+        view.wantsLayer = YES;
+        if (@available(macOS 10.12, *)) {
+            CALayer *layer = view.layer;
+            if (layer) {
+                layer.contentsFormat = kCAContentsFormatRGBA8Uint;
+                layer.opaque = NO;
+            }
+        }
+    }
+}
+
+static void id_overlay_schedule_idle_reclaim_if_empty(void) {
+    if (gOverlayIdleReclaimPending) return;
+    if ((gAnnotationPanels && gAnnotationPanels.count > 0)
+        || (gHostHudPanels && gHostHudPanels.count > 0)) {
+        return;
+    }
+    gOverlayIdleReclaimPending = YES;
+    // Defer by one runloop turn so AppKit/CA finishes releasing the closed window backing stores
+    // before we ask libmalloc to return freed dirty pages to the OS.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            gOverlayIdleReclaimPending = NO;
+            if ((!gAnnotationPanels || gAnnotationPanels.count == 0)
+                && (!gHostHudPanels || gHostHudPanels.count == 0)) {
+                malloc_zone_pressure_relief(NULL, 0);
+            }
+        }
+    });
+}
+
+static void id_annotation_destroy_panel(NSNumber *key, IDAnnotationPanel *panel);
 
 // =========================================================================
 // Layer 1: Privacy Blur Subview Pool & Live Tracking Timer
@@ -1291,6 +1343,7 @@ static void id_annotation_sync_privacy_timer(IDAnnotationPanel *panel) {
                 strongPanel.privacyTimer = nil;
                 strongPanel.privacyTimerInterval = 0.0;
                 id_annotation_clear_blur_views(strongPanel);
+                id_annotation_hide_panel_if_idle(strongPanel);
             }
             return;
         }
@@ -1308,8 +1361,7 @@ static void id_annotation_hide_panel_if_idle(NSWindow *win) {
         && ov.strokes.count == 0
         && id_annotation_count_active_ripples(ov.ripples, nowMs, 520ULL) == 0
         && !privacyActive) {
-        panel.ignoresMouseEvents = YES;
-        [panel orderOut:nil];
+        id_annotation_destroy_panel(@(panel.displayID), panel);
     }
 }
 
@@ -1414,15 +1466,24 @@ static IDAnnotationPanel *id_annotation_create_panel(uint32_t displayID, NSRect 
     panel.blurContainerView = blurContainer;
     panel.overlayView = view;
     panel.contentView = root;
+    id_overlay_configure_8bit_srgb(panel, root);
+    id_overlay_configure_8bit_srgb(nil, view);
     return panel;
 }
 
-static void id_annotation_reset_and_hide_panel(IDAnnotationPanel *panel) {
+static void id_annotation_destroy_panel(NSNumber *key, IDAnnotationPanel *panel) {
     if (!panel) return;
-    panel.overlayView.strokes = @[];
-    panel.overlayView.ripples = @[];
-    panel.overlayView.drawMode = NO;
-    panel.overlayView.ipadDrawMode = NO;
+    IDAnnotationOverlayView *ov = panel.overlayView;
+    if (ov) {
+        if (ov.animTimer) {
+            [ov.animTimer invalidate];
+            ov.animTimer = nil;
+        }
+        ov.strokes = @[];
+        ov.ripples = @[];
+        ov.drawMode = NO;
+        ov.ipadDrawMode = NO;
+    }
     panel.privacyBlurEnabled = NO;
     panel.privacyWindowIDs = [NSSet set];
     panel.privacyMaskLabel = @"🔒";
@@ -1431,9 +1492,19 @@ static void id_annotation_reset_and_hide_panel(IDAnnotationPanel *panel) {
     panel.privacyWindowRules = @[];
     panel.lowPowerMode = NO;
     id_annotation_sync_privacy_timer(panel);
-    [panel.overlayView refreshAnimTimer];
     panel.ignoresMouseEvents = YES;
+    if (panel.isKeyWindow) {
+        [panel resignKeyWindow];
+    }
     [panel orderOut:nil];
+    panel.contentView = nil;
+    panel.overlayView = nil;
+    panel.blurContainerView = nil;
+    [panel close];
+    if (key && gAnnotationPanels[key] == panel) {
+        [gAnnotationPanels removeObjectForKey:key];
+    }
+    id_overlay_schedule_idle_reclaim_if_empty();
 }
 
 static void id_annotation_apply_exit_hotkey(IDAnnotationOverlayView *view, NSDictionary *obj) {
@@ -1492,13 +1563,12 @@ static void id_annotation_apply_on_main(uint32_t displayID, NSString *jsonStr) {
 
     NSRect frame = id_annotation_cocoa_frame_for_display(displayID);
     if (frame.size.width < 64.0 || frame.size.height < 64.0) {
-        id_annotation_reset_and_hide_panel(panel);
-        [gAnnotationPanels removeObjectForKey:key];
+        id_annotation_destroy_panel(key, panel);
         return;
     }
 
     if (!drawMode && strokes.count == 0 && activeRipples == 0 && !privacyActive) {
-        id_annotation_reset_and_hide_panel(panel);
+        id_annotation_destroy_panel(key, panel);
         return;
     }
 
@@ -1566,7 +1636,7 @@ void id_macos_annotation_clear_all(void) {
         void (^work)(void) = ^{
             if (!gAnnotationPanels) return;
             for (NSNumber *k in [gAnnotationPanels allKeys]) {
-                id_annotation_reset_and_hide_panel(gAnnotationPanels[k]);
+                id_annotation_destroy_panel(k, gAnnotationPanels[k]);
             }
         };
         if ([NSThread isMainThread]) {
@@ -1839,11 +1909,119 @@ static void id_host_hud_draw_identify(NSDictionary *ident, CGFloat w, CGFloat h,
     }
 }
 
+static CGRect id_host_hud_status_card_rect(NSDictionary *card, CGFloat w, uint64_t nowMs) {
+    if (![card isKindOfClass:[NSDictionary class]]) return CGRectNull;
+    uint64_t expiresMs = id_host_hud_status_card_expires_ms(card);
+    CGFloat alpha = id_annotation_fade_alpha(nowMs, expiresMs, 350ULL);
+    if (alpha <= 0.001) return CGRectNull;
+
+    NSString *title = id_annotation_dict_string(card, @"title", @"");
+    NSArray<NSString *> *lines = id_host_hud_status_card_lines(card);
+    if (title.length == 0 && lines.count == 0) return CGRectNull;
+
+    NSDictionary *titleAttrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:13.5 weight:NSFontWeightBold],
+    };
+    NSDictionary *lineAttrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium],
+    };
+    CGFloat padX = 18.0;
+    CGFloat padY = 13.0;
+    CGFloat titleH = title.length > 0 ? 20.0 : 0.0;
+    CGFloat dividerGap = (title.length > 0 && lines.count > 0) ? 9.0 : 0.0;
+    CGFloat lineStride = 20.0;
+    CGFloat linesH = lines.count > 0 ? (CGFloat)lines.count * lineStride : 0.0;
+
+    CGFloat maxTextW = id_host_hud_measure_max_width(title, titleAttrs, lines, lineAttrs);
+    CGFloat maxAllowedW = fmax(80.0, fmin(480.0, w - 48.0));
+    CGFloat cardW = fmin(maxAllowedW, fmax(220.0, maxTextW + padX * 2.0));
+    CGFloat cardH = padY * 2.0 + titleH + dividerGap + linesH;
+    return CGRectMake(floor((w - cardW) * 0.5), 48.0, cardW, cardH);
+}
+
+static CGRect id_host_hud_share_badge_rect(NSDictionary *badge, CGFloat w) {
+    NSString *text = id_annotation_dict_string(badge, @"text", nil);
+    if (!text) return CGRectNull;
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold],
+    };
+    NSSize textSz = [text sizeWithAttributes:attrs];
+    CGFloat pillW = textSz.width + 28.0;
+    CGFloat pillH = 28.0;
+    return CGRectMake(fmax(18.0, w - pillW - 18.0), 36.0, pillW, pillH);
+}
+
+static CGRect id_host_hud_osd_rect(NSDictionary *osd, CGFloat w, CGFloat h, uint64_t nowMs) {
+    NSString *text = id_annotation_dict_string(osd, @"text", nil);
+    if (!text) return CGRectNull;
+    CGFloat alpha = id_annotation_fade_alpha(nowMs, id_annotation_dict_u64(osd, @"expires_ms"), 250ULL);
+    if (alpha <= 0.001) return CGRectNull;
+    NSDictionary *attrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:13.5 weight:NSFontWeightSemibold],
+    };
+    NSSize textSz = [text sizeWithAttributes:attrs];
+    CGFloat pillW = fmax(64.0, fmin(w - 48.0, textSz.width + 32.0));
+    CGFloat pillH = 34.0;
+    return CGRectMake((w - pillW) * 0.5, fmax(24.0, h - 96.0), pillW, pillH);
+}
+
+static CGRect id_host_hud_identify_rect(NSDictionary *ident, CGFloat w, CGFloat h, uint64_t nowMs) {
+    if (![ident isKindOfClass:[NSDictionary class]]) return CGRectNull;
+    CGFloat alpha = id_annotation_fade_alpha(nowMs, id_annotation_dict_u64(ident, @"expires_ms"), 250ULL);
+    if (alpha <= 0.001) return CGRectNull;
+    return CGRectMake((w - 280.0) * 0.5, (h - 140.0) * 0.5, 280.0, 140.0);
+}
+
+static CGRect id_host_hud_union_rect(CGRect acc, CGRect next) {
+    if (CGRectIsNull(next) || next.size.width <= 0.0 || next.size.height <= 0.0) return acc;
+    if (CGRectIsNull(acc)) return next;
+    return CGRectUnion(acc, next);
+}
+
+static CGRect id_host_hud_content_bounds_flipped(
+    NSDictionary *shareBadge,
+    NSDictionary *statusCard,
+    NSDictionary *osd,
+    NSDictionary *identify,
+    CGSize screenSize,
+    uint64_t nowMs
+) {
+    CGFloat w = screenSize.width;
+    CGFloat h = screenSize.height;
+    CGRect bounds = CGRectNull;
+    bounds = id_host_hud_union_rect(bounds, id_host_hud_share_badge_rect(shareBadge, w));
+    bounds = id_host_hud_union_rect(bounds, id_host_hud_status_card_rect(statusCard, w, nowMs));
+    bounds = id_host_hud_union_rect(bounds, id_host_hud_osd_rect(osd, w, h, nowMs));
+    bounds = id_host_hud_union_rect(bounds, id_host_hud_identify_rect(identify, w, h, nowMs));
+    if (CGRectIsNull(bounds)) return CGRectNull;
+
+    CGRect padded = CGRectInset(bounds, -8.0, -8.0);
+    CGRect clipped = CGRectIntersection(padded, CGRectMake(0.0, 0.0, w, h));
+    if (CGRectIsNull(clipped) || clipped.size.width < 2.0 || clipped.size.height < 2.0) {
+        return CGRectNull;
+    }
+    return CGRectIntegral(clipped);
+}
+
+static NSRect id_host_hud_cocoa_panel_frame(NSRect screenFrame, CGRect flippedBounds) {
+    return NSMakeRect(
+        screenFrame.origin.x + flippedBounds.origin.x,
+        screenFrame.origin.y + (screenFrame.size.height - flippedBounds.origin.y - flippedBounds.size.height),
+        flippedBounds.size.width,
+        flippedBounds.size.height
+    );
+}
+
+static void id_host_hud_destroy_panel(NSNumber *key, IDHostHudPanel *panel);
+static void id_host_hud_relayout_panel(IDHostHudPanel *panel, uint64_t nowMs);
+
 @interface IDHostHudView : NSView
 @property (nonatomic, copy) NSDictionary *shareBadge;
 @property (nonatomic, copy) NSDictionary *statusCard;
 @property (nonatomic, copy) NSDictionary *osd;
 @property (nonatomic, copy) NSDictionary *identify;
+@property (nonatomic, assign) CGSize displaySize;
+@property (nonatomic, assign) CGPoint contentOrigin;
 @property (nonatomic, strong) NSTimer *hudTimer;
 - (BOOL)hasActiveTimedContentAt:(uint64_t)nowMs;
 - (BOOL)hasAnyVisibleContentAt:(uint64_t)nowMs;
@@ -1854,6 +2032,15 @@ static void id_host_hud_draw_identify(NSDictionary *ident, CGFloat w, CGFloat h,
 
 - (BOOL)isFlipped {
     return YES;
+}
+
+- (CALayer *)makeBackingLayer {
+    CALayer *layer = [super makeBackingLayer];
+    if (@available(macOS 10.12, *)) {
+        layer.contentsFormat = kCAContentsFormatRGBA8Uint;
+    }
+    layer.opaque = NO;
+    return layer;
 }
 
 - (BOOL)hasActiveTimedContentAt:(uint64_t)nowMs {
@@ -1893,11 +2080,18 @@ static void id_host_hud_draw_identify(NSDictionary *ident, CGFloat w, CGFloat h,
         [self.hudTimer invalidate];
         self.hudTimer = nil;
     }
+    NSWindow *win = self.window;
+    if (![win isKindOfClass:[IDHostHudPanel class]]) return;
+    IDHostHudPanel *panel = (IDHostHudPanel *)win;
     if (![self hasAnyVisibleContentAt:nowMs]) {
-        NSWindow *win = self.window;
-        if (win) {
-            [win orderOut:nil];
-        }
+        id_host_hud_destroy_panel(@(panel.displayID), panel);
+    } else if (self.osd || self.statusCard || self.identify) {
+        // Timed HUD element expired while persistent shareBadge remains: shrink the panel back
+        // down to only the shareBadge pill rect so we do not hold a taller IOSurface backing store.
+        self.osd = nil;
+        self.statusCard = nil;
+        self.identify = nil;
+        id_host_hud_relayout_panel(panel, nowMs);
     }
 }
 
@@ -1907,11 +2101,13 @@ static void id_host_hud_draw_identify(NSDictionary *ident, CGFloat w, CGFloat h,
     if (!ctx) return;
 
     CGContextClearRect(ctx, self.bounds);
-    CGFloat w = self.bounds.size.width;
-    CGFloat h = self.bounds.size.height;
+    CGFloat w = self.displaySize.width > 1.0 ? self.displaySize.width : self.bounds.size.width;
+    CGFloat h = self.displaySize.height > 1.0 ? self.displaySize.height : self.bounds.size.height;
     if (w < 2.0 || h < 2.0) return;
 
     uint64_t nowMs = id_annotation_unix_ms();
+    CGContextSaveGState(ctx);
+    CGContextTranslateCTM(ctx, -self.contentOrigin.x, -self.contentOrigin.y);
     if (self.shareBadge) {
         id_host_hud_draw_share_badge(self.shareBadge, w);
     }
@@ -1924,11 +2120,13 @@ static void id_host_hud_draw_identify(NSDictionary *ident, CGFloat w, CGFloat h,
     if (self.identify) {
         id_host_hud_draw_identify(self.identify, w, h, nowMs);
     }
+    CGContextRestoreGState(ctx);
 }
 
 @end
 
 @interface IDHostHudPanel : NSPanel
+@property (nonatomic, assign) uint32_t displayID;
 @property (nonatomic, strong) IDHostHudView *hudView;
 @end
 
@@ -1941,9 +2139,7 @@ static void id_host_hud_draw_identify(NSDictionary *ident, CGFloat w, CGFloat h,
 }
 @end
 
-static NSMutableDictionary<NSNumber *, IDHostHudPanel *> *gHostHudPanels = nil;
-
-static IDHostHudPanel *id_host_hud_create_panel(NSRect frame) {
+static IDHostHudPanel *id_host_hud_create_panel(uint32_t displayID, NSRect frame) {
     IDHostHudPanel *panel = [[IDHostHudPanel alloc]
         initWithContentRect:frame
                   styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
@@ -1962,22 +2158,61 @@ static IDHostHudPanel *id_host_hud_create_panel(NSRect frame) {
         NSWindowCollectionBehaviorIgnoresCycle;
     panel.hidesOnDeactivate = NO;
     panel.releasedWhenClosed = NO;
+    panel.displayID = displayID;
 
     IDHostHudView *view = [[IDHostHudView alloc] initWithFrame:NSMakeRect(0.0, 0.0, frame.size.width, frame.size.height)];
     view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     panel.hudView = view;
     panel.contentView = view;
+    id_overlay_configure_8bit_srgb(panel, view);
     return panel;
 }
 
-static void id_host_hud_reset_and_hide_panel(IDHostHudPanel *panel) {
+static void id_host_hud_destroy_panel(NSNumber *key, IDHostHudPanel *panel) {
     if (!panel) return;
-    panel.hudView.shareBadge = nil;
-    panel.hudView.statusCard = nil;
-    panel.hudView.osd = nil;
-    panel.hudView.identify = nil;
-    [panel.hudView refreshHudTimer];
+    IDHostHudView *hv = panel.hudView;
+    if (hv) {
+        if (hv.hudTimer) {
+            [hv.hudTimer invalidate];
+            hv.hudTimer = nil;
+        }
+        hv.shareBadge = nil;
+        hv.statusCard = nil;
+        hv.osd = nil;
+        hv.identify = nil;
+    }
     [panel orderOut:nil];
+    panel.contentView = nil;
+    panel.hudView = nil;
+    [panel close];
+    if (key && gHostHudPanels[key] == panel) {
+        [gHostHudPanels removeObjectForKey:key];
+    }
+    id_overlay_schedule_idle_reclaim_if_empty();
+}
+
+static void id_host_hud_relayout_panel(IDHostHudPanel *panel, uint64_t nowMs) {
+    if (!panel || !panel.hudView) return;
+    NSRect screenFrame = id_annotation_cocoa_frame_for_display(panel.displayID);
+    if (screenFrame.size.width < 64.0 || screenFrame.size.height < 64.0) {
+        id_host_hud_destroy_panel(@(panel.displayID), panel);
+        return;
+    }
+    IDHostHudView *hv = panel.hudView;
+    CGRect flippedBounds = id_host_hud_content_bounds_flipped(
+        hv.shareBadge, hv.statusCard, hv.osd, hv.identify, screenFrame.size, nowMs
+    );
+    if (CGRectIsNull(flippedBounds)) {
+        id_host_hud_destroy_panel(@(panel.displayID), panel);
+        return;
+    }
+    NSRect panelFrame = id_host_hud_cocoa_panel_frame(screenFrame, flippedBounds);
+    hv.displaySize = screenFrame.size;
+    hv.contentOrigin = flippedBounds.origin;
+    if (!NSEqualRects(panel.frame, panelFrame)) {
+        [panel setFrame:panelFrame display:NO];
+    }
+    [hv setNeedsDisplay:YES];
 }
 
 static NSDictionary *id_host_hud_opt_dict(NSDictionary *obj, NSString *key) {
@@ -2031,25 +2266,36 @@ static void id_host_hud_apply_on_main(uint32_t displayID, NSString *jsonStr) {
     NSNumber *key = @(displayID);
     IDHostHudPanel *panel = gHostHudPanels[key];
 
-    NSRect frame = id_annotation_cocoa_frame_for_display(displayID);
-    if (frame.size.width < 64.0 || frame.size.height < 64.0) {
-        id_host_hud_reset_and_hide_panel(panel);
-        [gHostHudPanels removeObjectForKey:key];
+    NSRect screenFrame = id_annotation_cocoa_frame_for_display(displayID);
+    if (screenFrame.size.width < 64.0 || screenFrame.size.height < 64.0) {
+        id_host_hud_destroy_panel(key, panel);
         return;
     }
 
     if (!shareBadge && !statusCard && !osd && !identify) {
-        id_host_hud_reset_and_hide_panel(panel);
+        id_host_hud_destroy_panel(key, panel);
         return;
     }
 
+    CGRect flippedBounds = id_host_hud_content_bounds_flipped(
+        shareBadge, statusCard, osd, identify, screenFrame.size, nowMs
+    );
+    if (CGRectIsNull(flippedBounds)) {
+        id_host_hud_destroy_panel(key, panel);
+        return;
+    }
+    NSRect panelFrame = id_host_hud_cocoa_panel_frame(screenFrame, flippedBounds);
+
     if (!panel) {
-        panel = id_host_hud_create_panel(frame);
+        panel = id_host_hud_create_panel(displayID, panelFrame);
         gHostHudPanels[key] = panel;
-    } else if (!NSEqualRects(panel.frame, frame)) {
-        [panel setFrame:frame display:NO];
+    } else if (!NSEqualRects(panel.frame, panelFrame)) {
+        [panel setFrame:panelFrame display:NO];
     }
 
+    panel.displayID = displayID;
+    panel.hudView.displaySize = screenFrame.size;
+    panel.hudView.contentOrigin = flippedBounds.origin;
     panel.hudView.shareBadge = shareBadge;
     panel.hudView.statusCard = statusCard;
     panel.hudView.osd = osd;
@@ -2081,7 +2327,7 @@ void id_macos_host_hud_clear_all(void) {
         void (^work)(void) = ^{
             if (!gHostHudPanels) return;
             for (NSNumber *k in [gHostHudPanels allKeys]) {
-                id_host_hud_reset_and_hide_panel(gHostHudPanels[k]);
+                id_host_hud_destroy_panel(k, gHostHudPanels[k]);
             }
         };
         if ([NSThread isMainThread]) {

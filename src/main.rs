@@ -946,9 +946,14 @@ fn main() -> Result<()> {
     if platform::is_host_screen_locked() {
         registry.on_host_screen_lock_changed_with_grace(true, false);
     }
+    platform::reclaim_idle_memory();
     while !stop.load(Ordering::SeqCst) {
         if !registry.has_any_sessions_or_viewers() && !registry.is_host_annotation_drawing() {
+            let entering_idle = !timers.was_idle;
             timers.was_idle = true;
+            if entering_idle {
+                registry.reclaim_idle_buffers();
+            }
             platform::pump_main_runloop();
             let Some(max_wait) = compute_idle_wait_and_tick(
                 &config,

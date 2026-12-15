@@ -302,16 +302,20 @@ impl SharedWebMuxer {
 
     /// Reset muxer timeline and hit/miss counters when all Web viewers have disconnected.
     pub fn reset(&self) {
-        let mut g = self.inner.lock().unwrap();
-        g.muxer = Fmp4Muxer::new(30);
-        g.source = "";
-        g.source_epoch = 0;
-        g.epoch = g.epoch.saturating_add(1);
-        g.last_init_ws_frame = None;
-        g.recent_packets.clear();
-        g.last_idr_packet = None;
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.muxer = Fmp4Muxer::new(30);
+            g.source = "";
+            g.source_epoch = 0;
+            g.epoch = g.epoch.saturating_add(1);
+            g.last_init_ws_frame = None;
+            g.recent_packets.clear();
+            g.recent_packets.shrink_to_fit();
+            g.last_idr_packet = None;
+        }
         self.hits.store(0, Ordering::Relaxed);
         self.misses.store(0, Ordering::Relaxed);
+        crate::platform::reclaim_idle_memory();
     }
 
     /// Return `(cache_hits, mux_operations)`.

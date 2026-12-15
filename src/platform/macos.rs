@@ -159,6 +159,7 @@ extern "C" {
     fn id_macos_is_screen_locked() -> i32;
     fn id_macos_lock_screen() -> i32;
     fn id_macos_pump_main_runloop();
+    fn id_macos_reclaim_idle_memory();
     fn id_macos_power_status(
         out_source: *mut i32,
         out_has_battery: *mut i32,
@@ -316,6 +317,10 @@ pub fn is_screen_locked() -> bool {
 /// display bounds & display modes across virtual display reconnects/recreates.
 pub fn pump_main_runloop() {
     unsafe { id_macos_pump_main_runloop() };
+}
+
+pub fn reclaim_idle_memory() {
+    unsafe { id_macos_reclaim_idle_memory() };
 }
 
 pub fn query_power_status() -> crate::platform::HostPowerStatus {

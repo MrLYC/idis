@@ -987,6 +987,14 @@ void id_macos_pump_main_runloop(void) {
     }
 }
 
+void id_macos_reclaim_idle_memory(void) {
+    @autoreleasepool {
+        // Release cached free dirty pages (e.g. Malloc Large empty regions left behind after
+        // video frames, PNG screenshots, or transient overlay panels) back to the OS VM.
+        malloc_zone_pressure_relief(NULL, 0);
+    }
+}
+
 int32_t id_macos_resolve_iface_ip(const char *iface_name, uint8_t out_addr[16], int32_t *out_is_v6) {
     if (!iface_name || !iface_name[0] || !out_addr || !out_is_v6) return 0;
     struct ifaddrs *ifap = NULL;

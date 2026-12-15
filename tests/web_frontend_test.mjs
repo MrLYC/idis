@@ -1856,13 +1856,15 @@ console.log('PASS [4/6]: Trust policy draft/confirm, copy discipline & gesture b
   assert.ok(
     bridgeSrc.includes('kIDInjectedEventMagic')
       && bridgeSrc.includes('id_macos_set_sidecar_touch_enabled')
+      && bridgeSrc.includes('id_macos_set_sidecar_tap_active')
+      && bridgeSrc.includes('gSidecarTapDemand')
       && bridgeSrc.includes('id_macos_restore_sidecar_cursor')
       && bridgeSrc.includes('atexit(id_sidecar_atexit_restore)')
       && bridgeSrc.includes('kCGEventTapDisabledByTimeout')
       && bridgeSrc.includes('SetsCursorInBackground')
       && bridgeSrc.includes('id_sidecar_tap_thread_main')
       && bridgeSrc.includes('id_sidecar_show_cursor_locked'),
-    'macos/bridge.m must preserve Sidecar-style touch dedicated CGEventTap thread and zero-stuck-cursor safety invariants'
+    'macos/bridge.m must preserve Sidecar-style touch dedicated CGEventTap thread, idle demand-gating, and zero-stuck-cursor safety invariants'
   );
   assert.ok(
     adminHtml.includes('ipadSidecarTouchChips'),

@@ -217,6 +217,7 @@ impl SessionRegistry {
         // Tear down the replaced session's capture & sockets outside the lock so stale
         // reader threads exit promptly and cannot interfere with the new session.
         self.teardown_session(&key, replaced);
+        self.sync_sidecar_tap_active();
         self.notify_lifecycle_wakeup();
         Some(id)
     }
@@ -295,6 +296,7 @@ impl SessionRegistry {
             (id, replaced)
         };
         self.teardown_session(&key, replaced);
+        self.sync_sidecar_tap_active();
         self.notify_lifecycle_wakeup();
         Some(id)
     }
@@ -1613,6 +1615,7 @@ impl SessionRegistry {
                 self.request_keyframe_for_target(None);
             }
         }
+        self.sync_sidecar_tap_active();
     }
 
     /// True when the session no longer exists, its ID was superseded, or its Telemetry socket
@@ -1678,6 +1681,7 @@ impl SessionRegistry {
         self.kick_all_web_viewers();
         self.close_all_ipad_sessions();
         self.backend.restore_sidecar_cursor();
+        self.sync_sidecar_tap_active();
         self.stop_standalone_web_capture_if_no_viewers();
         self.shutdown_all_virtual_displays();
     }

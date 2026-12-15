@@ -498,6 +498,7 @@ pub struct SessionRegistry {
     next_capture_id: AtomicU64,
     sessions: Arc<Mutex<HashMap<String, ClientSession>>>,
     web_subscribers: Arc<Mutex<Vec<WebSubscriberEntry>>>,
+    sidecar_tap_sync_lock: Arc<Mutex<bool>>,
     last_ipad_web_frame: CachedWebFrameSlot,
     last_standalone_web_frame: CachedWebFrameSlot,
     standalone_web_capture: Arc<Mutex<Option<ActiveCapture>>>,
@@ -1934,6 +1935,7 @@ impl SessionRegistry {
             next_capture_id: AtomicU64::new(1),
             sessions,
             web_subscribers,
+            sidecar_tap_sync_lock: Arc::new(Mutex::new(false)),
             last_ipad_web_frame: Arc::new(Mutex::new(None)),
             last_standalone_web_frame: Arc::new(Mutex::new(None)),
             standalone_web_capture,
@@ -2829,6 +2831,7 @@ impl SessionRegistry {
     /// Release cached frame buffers and shrink empty collections when no sessions or Web viewers
     /// are active, then ask the platform allocator to return idle dirty pages to the OS.
     pub fn reclaim_idle_buffers(&self) {
+        self.sync_sidecar_tap_active();
         if self.has_any_sessions_or_viewers() {
             return;
         }
@@ -2859,6 +2862,38 @@ impl SessionRegistry {
         }
         crate::platform::reclaim_idle_memory();
     }
+
+    /// Synchronize macOS Sidecar `CGEventTap` active state with live iPad/Web viewer demand
+    /// so no global `MouseMoved` / `ScrollWheel` tap stays attached while idle.
+    pub fn sync_sidecar_tap_active(&self) {
+        sync_sidecar_tap_active_inner(
+            &self.backend,
+            &self.sessions,
+            &self.web_subscribers,
+            &self.sidecar_tap_sync_lock,
+        );
+    }
+}
+
+fn sync_sidecar_tap_active_inner(
+    backend: &Arc<dyn DisplayBackend>,
+    sessions: &Mutex<HashMap<String, ClientSession>>,
+    web_subscribers: &Mutex<Vec<WebSubscriberEntry>>,
+    sync_lock: &Mutex<bool>,
+) {
+    let mut last_sent = sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let want = {
+        let has_sess = sessions.lock().map(|m| !m.is_empty()).unwrap_or(false);
+        let has_web = web_subscribers
+            .lock()
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        has_sess || has_web
+    };
+    if *last_sent != want {
+        *last_sent = want;
+        backend.set_sidecar_tap_active(want);
+    }
 }
 
 pub(super) fn unix_now_secs() -> u64 {
@@ -2873,6 +2908,7 @@ impl Drop for SessionRegistry {
         let _ = self.stop_auto_screenshot("shutdown");
         self.admin_clear_annotations(None);
         self.backend.set_global_hotkeys(&[]);
+        self.backend.set_sidecar_tap_active(false);
         self.backend.clear_all_screen_annotations();
         self.backend.clear_all_host_huds();
         self.shutdown_all_virtual_displays();

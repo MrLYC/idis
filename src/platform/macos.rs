@@ -134,6 +134,7 @@ extern "C" {
     fn id_macos_clipboard_write(utf8: *const u8, len: usize) -> i32;
     fn id_macos_move_cursor_to_display(handle: *mut c_void, sidecar_touch: i32) -> i32;
     fn id_macos_set_sidecar_touch_enabled(enabled: i32);
+    fn id_macos_set_sidecar_tap_active(active: i32);
     fn id_macos_sidecar_tap_ready() -> i32;
     fn id_macos_restore_sidecar_cursor();
     fn id_macos_finish_sidecar_hotkey();
@@ -979,6 +980,10 @@ impl DisplayBackend for MacOsBackend {
         unsafe { id_macos_set_sidecar_touch_enabled(if enabled { 1 } else { 0 }) };
     }
 
+    fn set_sidecar_tap_active(&self, active: bool) {
+        unsafe { id_macos_set_sidecar_tap_active(if active { 1 } else { 0 }) };
+    }
+
     fn sidecar_tap_ready(&self) -> Option<bool> {
         Some(unsafe { id_macos_sidecar_tap_ready() != 0 })
     }
@@ -1361,14 +1366,17 @@ mod tests {
 
         // Sidecar lifecycle must be idempotent and safe under headless CI & ASan/TSan.
         backend.set_sidecar_touch_enabled(true);
+        backend.set_sidecar_tap_active(true);
         backend.finish_sidecar_hotkey();
         backend.restore_sidecar_cursor();
+        backend.set_sidecar_tap_active(false);
         backend.set_sidecar_touch_enabled(false);
         backend.finish_sidecar_hotkey();
         backend.restore_sidecar_cursor();
 
-        // Main-thread RunLoop guard must never crash when invoked from a test worker thread.
+        // Main-thread RunLoop & idle memory reclaim guards must never crash on worker threads.
         pump_main_runloop();
+        reclaim_idle_memory();
 
         // Native IOKit power-source query must be safe under headless CI & ASan.
         let pwr = backend.power_status();

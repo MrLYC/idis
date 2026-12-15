@@ -7,6 +7,7 @@ static const int64_t kIDInjectedEventMagic = 0x49444953544F5543LL; // "IDISTOUC"
 static os_unfair_lock gSidecarLock = OS_UNFAIR_LOCK_INIT;
 static pthread_mutex_t gSidecarLifecycleMu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic BOOL gSidecarEnabled = NO;
+static _Atomic BOOL gSidecarTapDemand = NO;
 static _Atomic BOOL gSidecarActive = NO;
 static _Atomic BOOL gSidecarTapReady = NO;
 static _Atomic BOOL gSidecarBgCursorAllowed = NO;
@@ -679,15 +680,37 @@ void id_macos_set_sidecar_touch_enabled(int32_t enabled) {
     BOOL on = (enabled != 0);
     atomic_store_explicit(&gSidecarEnabled, on, memory_order_release);
     if (on) {
-        (void)id_sidecar_ensure_tap_started();
+        if (atomic_load_explicit(&gSidecarTapDemand, memory_order_acquire)) {
+            (void)id_sidecar_ensure_tap_started();
+        }
     } else {
         id_macos_restore_sidecar_cursor();
         id_sidecar_stop_tap();
     }
 }
 
+void id_macos_set_sidecar_tap_active(int32_t active) {
+    BOOL on = (active != 0);
+    atomic_store_explicit(&gSidecarTapDemand, on, memory_order_release);
+    if (on) {
+        if (atomic_load_explicit(&gSidecarEnabled, memory_order_acquire)) {
+            (void)id_sidecar_ensure_tap_started();
+        }
+    } else {
+        // Idle standby (no connected iPad or Web viewer): tear down CGEventTap so idis never
+        // sits in macOS WindowServer's live MouseMoved/ScrollWheel input path while idle.
+        id_macos_restore_sidecar_cursor();
+        id_sidecar_stop_tap();
+    }
+}
+
 int32_t id_macos_sidecar_tap_ready(void) {
-    return atomic_load_explicit(&gSidecarTapReady, memory_order_acquire) ? 1 : 0;
+    if (atomic_load_explicit(&gSidecarTapDemand, memory_order_acquire)) {
+        return atomic_load_explicit(&gSidecarTapReady, memory_order_acquire) ? 1 : 0;
+    }
+    // When idle the CGEventTap is intentionally parked; report readiness based on Accessibility
+    // trust so diagnostics never cries wolf during idle standby while still catching missing TCC.
+    return (!id_sidecar_has_gui_session() || AXIsProcessTrusted()) ? 1 : 0;
 }
 
 static void id_sidecar_clear_for_non_sidecar_input(
@@ -725,7 +748,7 @@ static void id_sidecar_clear_for_non_sidecar_input(
             gSidecarHasLastHostOrigin = YES;
         }
         if (atomic_load_explicit(&gSidecarEnabled, memory_order_acquire) &&
-            atomic_load_explicit(&gSidecarTapReady, memory_order_acquire) &&
+            (atomic_load_explicit(&gSidecarTapReady, memory_order_acquire) || id_sidecar_ensure_tap_started()) &&
             gSidecarHasLastHostOrigin &&
             !CGRectContainsPoint(targetBounds, gSidecarLastHostOrigin)) {
             gSidecarSavedOrigin = gSidecarLastHostOrigin;

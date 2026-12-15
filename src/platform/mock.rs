@@ -43,6 +43,7 @@ pub struct MockBackend {
     pub recorded_sidecar_inputs: Arc<Mutex<Vec<(InputEvent, bool)>>>,
     pub supports_sidecar_touch: Arc<AtomicBool>,
     pub sidecar_touch_enabled_calls: Arc<Mutex<Vec<bool>>>,
+    pub sidecar_tap_active_calls: Arc<Mutex<Vec<bool>>>,
     pub restore_sidecar_cursor_calls: Arc<AtomicUsize>,
     pub finish_sidecar_hotkey_calls: Arc<AtomicUsize>,
     pub recorded_resizes: Arc<Mutex<Vec<(u32, u32)>>>,
@@ -109,6 +110,7 @@ impl Default for MockBackend {
             recorded_sidecar_inputs: Arc::new(Mutex::new(Vec::new())),
             supports_sidecar_touch: Arc::new(AtomicBool::new(true)),
             sidecar_touch_enabled_calls: Arc::new(Mutex::new(Vec::new())),
+            sidecar_tap_active_calls: Arc::new(Mutex::new(Vec::new())),
             restore_sidecar_cursor_calls: Arc::new(AtomicUsize::new(0)),
             finish_sidecar_hotkey_calls: Arc::new(AtomicUsize::new(0)),
             recorded_resizes: Arc::new(Mutex::new(Vec::new())),
@@ -626,6 +628,10 @@ impl DisplayBackend for MockBackend {
             .lock()
             .unwrap()
             .push(enabled);
+    }
+
+    fn set_sidecar_tap_active(&self, active: bool) {
+        self.sidecar_tap_active_calls.lock().unwrap().push(active);
     }
 
     fn restore_sidecar_cursor(&self) {

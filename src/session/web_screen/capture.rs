@@ -1628,8 +1628,10 @@ impl SessionRegistry {
             }
             self.stop_standalone_web_capture_if_no_viewers();
             self.sync_capture_pause_states();
+            self.sync_sidecar_tap_active();
             return Err(e);
         }
+        self.sync_sidecar_tap_active();
         // Always re-sync `show_cursor` on viewer join so per-viewer `prefer_client_cursor`
         // overrides and Admin preview / PiP attachments never leave `showsCursor` stuck at false.
         // Exclude `sub_id` from waker notification so its initial `recv_timeout` never returns early.
@@ -1668,6 +1670,8 @@ impl SessionRegistry {
             auto_lock_deadline: self.auto_lock_deadline.clone(),
             host_screen_locked: self.host_screen_locked.clone(),
             auto_screenshot: self.auto_screenshot.clone(),
+            backend: self.backend.clone(),
+            sidecar_tap_sync_lock: self.sidecar_tap_sync_lock.clone(),
             finished: false,
         })
     }

@@ -522,6 +522,8 @@ pub struct WebStreamSubscription {
     pub(super) auto_lock_deadline: Arc<Mutex<Option<Instant>>>,
     pub(super) host_screen_locked: Arc<AtomicBool>,
     pub(super) auto_screenshot: Arc<super::auto_screenshot::AutoScreenshotManager>,
+    pub(super) backend: Arc<dyn crate::platform::DisplayBackend>,
+    pub(super) sidecar_tap_sync_lock: Arc<Mutex<bool>>,
     pub(super) finished: bool,
 }
 
@@ -904,6 +906,12 @@ impl WebStreamSubscription {
             &self.host_lock_paused_ipad,
             &self.host_lock_paused_web,
             self.web_lock_disconnecting.load(Ordering::Acquire),
+        );
+        super::sync_sidecar_tap_active_inner(
+            &self.backend,
+            &self.sessions,
+            &self.subscribers,
+            &self.sidecar_tap_sync_lock,
         );
         stopped_independent
     }

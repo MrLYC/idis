@@ -4492,3 +4492,49 @@ use std::time::Duration;
         assert!(reg.custom_web_last_frames.lock().unwrap().is_empty());
         assert_eq!(reg.custom_web_last_frames.lock().unwrap().capacity(), 0);
     }
+
+    #[test]
+    fn sidecar_tap_starts_only_while_sessions_or_viewers_active() {
+        use clap::Parser;
+        use crate::transport::FrameWriter;
+        struct OkWriter;
+        impl FrameWriter for OkWriter {
+            fn send_frame(&self, _payload: &[u8]) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn close(&self) {}
+        }
+        let mut cfg = AppConfig::try_parse_from(["idis", "--mock"]).unwrap();
+        cfg.max_web_viewers = 2;
+        let mock = Arc::new(crate::platform::mock::MockBackend::new());
+        let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+
+        // At startup with 0 iPads and 0 Web viewers, CGEventTap MUST remain parked (zero idle IPC).
+        assert!(
+            mock.sidecar_tap_active_calls.lock().unwrap().is_empty(),
+            "idle startup must not activate global CGEventTap"
+        );
+
+        // 1) Web viewer connects -> activates tap
+        let sub = reg
+            .subscribe_web_stream("127.0.0.1:52101".to_string(), None)
+            .unwrap();
+        assert_eq!(*mock.sidecar_tap_active_calls.lock().unwrap(), vec![true]);
+
+        // 2) iPad connects while Web viewer is already active -> idempotent (no duplicate true)
+        let sid = reg
+            .register_telemetry("10.0.0.50".to_string(), Arc::new(OkWriter), 5027, false)
+            .unwrap();
+        assert_eq!(*mock.sidecar_tap_active_calls.lock().unwrap(), vec![true]);
+
+        // 3) Web viewer disconnects while iPad remains connected -> tap stays active
+        drop(sub);
+        assert_eq!(*mock.sidecar_tap_active_calls.lock().unwrap(), vec![true]);
+
+        // 4) Last iPad disconnects -> tap parks immediately back to false
+        reg.close_session_if_id("10.0.0.50", sid);
+        assert_eq!(
+            *mock.sidecar_tap_active_calls.lock().unwrap(),
+            vec![true, false]
+        );
+    }

@@ -12753,10 +12753,136 @@ fn cli_ctl_manages_ipad_web_and_qr_end_to_end() {
     assert!(ok, "idis web token failed: {err}");
     assert!(out.contains("cli8899"), "view token must remain preserved after `idis web off`");
 
+    // 7) `idis web on --qr` with preserved passcode reopens synchronously and prints QR
+    let (ok, out, err) = run_cli(&["web", "on", "--qr"]);
+    assert!(ok, "idis web on --qr with preserved passcode failed: {err}");
+    assert!(web.viewer_addr().is_some(), "Web viewer listener must open synchronously");
+    assert!(out.contains("已开启网页分享端口"), "expected success header:\n{out}");
+    assert!(out.contains("分享端口:   已开启"), "expected open status:\n{out}");
+    assert!(out.contains("#token=cli8899"), "expected preserved token QR:\n{out}");
+    assert!(out.contains("\x1b[47;30m"));
+
+    // 8) Under Low-Power Mode (pause_web_sharing=true):
+    //    - POST /api/admin/settings { auto_open_web_viewers: true } returns 409 Conflict
+    //    - `idis web on --qr` MUST NOT falsely print "已开启网页分享端口" or tell user to re-run `idis web on --qr`
+    //    - `idis web status` explicitly notes `省电模式已暂停`
+    //    - `idis web on --exit-low-power --qr` exits low power atomically, opens port, and prints QR
+    reg.set_low_power(true);
+    assert!(reg.is_low_power_web_paused());
+    assert!(web.viewer_addr().is_none());
+
+    let (ok, out, err) = run_cli(&["web", "status"]);
+    assert!(ok, "idis web status under low_power failed: {err}");
+    assert!(out.contains("省电模式已暂停"), "expected low-power pause note in web status:\n{out}");
+
+    let (ok, out, err) = run_cli(&["web", "on", "--qr"]);
+    assert!(!ok, "idis web on --qr must fail when low_power pauses web sharing");
+    assert!(
+        !out.contains("已开启网页分享端口"),
+        "must NEVER print false success when low_power blocks opening:\nstdout={out}\nstderr={err}"
+    );
+    assert!(
+        err.contains("省电模式") && err.contains("--exit-low-power"),
+        "expected actionable low-power error with --exit-low-power hint, got:\n{err}"
+    );
+    assert!(
+        !err.contains("可运行 `idis web on --qr`"),
+        "must NEVER suggest re-running the exact failing command:\n{err}"
+    );
+
+    let (ok, out, err) = run_cli(&["web", "on", "--exit-low-power", "--qr"]);
+    assert!(ok, "idis web on --exit-low-power --qr failed: {err}");
+    assert!(!reg.is_low_power(), "--exit-low-power must exit low_power mode");
+    assert!(web.viewer_addr().is_some(), "Web viewer listener must open after --exit-low-power");
+    assert!(out.contains("已开启网页分享端口") && out.contains("分享端口:   已开启"));
+    assert!(out.contains("\x1b[47;30m"));
+
+    // 9) `idis qr web --auto-open --exit-low-power` also recovers cleanly from low_power
+    reg.set_low_power(true);
+    assert!(web.viewer_addr().is_none());
+    let (ok, _, err) = run_cli(&["qr", "web", "--auto-open"]);
+    assert!(!ok, "idis qr web --auto-open must fail clearly under low_power");
+    assert!(err.contains("省电模式") && err.contains("--exit-low-power"), "got: {err}");
+
+    let (ok, out, err) = run_cli(&["qr", "web", "--auto-open", "--exit-low-power"]);
+    assert!(ok, "idis qr web --auto-open --exit-low-power failed: {err}");
+    assert!(!reg.is_low_power());
+    assert!(web.viewer_addr().is_some());
+    assert!(out.contains("\x1b[47;30m"));
+
     stop.store(true, Ordering::SeqCst);
     reg.close_all();
     web.stop();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn admin_settings_auto_open_web_viewers_respects_low_power_and_atomic_exit() {
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+
+    let post_settings = |addr: std::net::SocketAddr, body: &str| -> (u16, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let req = format!(
+            "POST /api/admin/settings HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = String::new();
+        let _ = s.read_to_string(&mut raw);
+        let status = raw
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse::<u16>().ok())
+            .unwrap_or(0);
+        let resp_body = raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("").to_string();
+        (status, resp_body)
+    };
+
+    let mut cfg = test_config();
+    cfg.max_web_viewers = 4;
+    cfg.port_idle_close_secs = 0;
+
+    let reg = Arc::new(SessionRegistry::new(cfg, Arc::new(MockBackend::new())));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        None,
+        Some("tok12345".to_string()),
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .unwrap();
+    let admin_addr = web.addr;
+
+    // 1) Enable low_power (pause_web_sharing defaults to true) -> viewer listener closes
+    reg.set_low_power(true);
+    assert!(reg.is_low_power_web_paused());
+    assert!(web.viewer_addr().is_none());
+
+    // 2) POST { auto_open_web_viewers: true } while low_power pauses Web sharing -> 409 Conflict
+    let (status, body) = post_settings(admin_addr, r#"{"auto_open_web_viewers":true}"#);
+    assert_eq!(status, 409, "expected 409 Conflict under low_power, got {status}: {body}");
+    assert!(body.contains("省电模式"), "expected low_power reason in 409 body: {body}");
+    assert_eq!(reg.max_web_viewers(), 0);
+    assert!(web.viewer_addr().is_none());
+
+    // 3) Atomic POST { low_power: false, auto_open_web_viewers: true } succeeds and opens synchronously
+    let (status, body) = post_settings(
+        admin_addr,
+        r#"{"low_power":false,"auto_open_web_viewers":true}"#,
+    );
+    assert_eq!(status, 200, "atomic low_power=false + auto_open_web_viewers must succeed: {body}");
+    assert!(!reg.is_low_power());
+    assert!(reg.max_web_viewers() >= 1);
+    assert!(web.viewer_addr().is_some(), "viewer listener must be open synchronously after 200 OK");
+
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
 }
 
 #[test]

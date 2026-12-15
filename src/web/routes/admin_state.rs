@@ -620,8 +620,36 @@ fn validate_settings_request(
         });
     }
     validate_dynamic_port_range_req(state, payload)?;
+    validate_auto_open_web_not_low_power_paused(state, payload)?;
     validate_mirror_screens_not_privacy_blocked(state, payload)?;
     validate_fallible_paths_and_gestures(payload)
+}
+
+fn validate_auto_open_web_not_low_power_paused(
+    state: &WebState,
+    payload: &UpdateSettingsReq,
+) -> std::result::Result<(), SettingsError> {
+    if payload.auto_open_web_viewers != Some(true)
+        || payload.max_web_viewers.is_some()
+        || payload.pause_web_viewers == Some(true)
+    {
+        return Ok(());
+    }
+    let next_lp = payload
+        .low_power
+        .unwrap_or_else(|| state.registry.is_low_power());
+    let next_pause_web = payload
+        .low_power_policy
+        .as_ref()
+        .map(|p| p.pause_web_sharing)
+        .unwrap_or_else(|| state.registry.low_power_policy().pause_web_sharing);
+    if next_lp && next_pause_web {
+        return Err(SettingsError {
+            status: "409 Conflict",
+            message: "当前处于省电模式（已暂停对外网页分享），无法开启网页分享端口；请先关闭省电模式或在省电策略中取消「暂停网页分享」".to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn validate_dynamic_port_range_req(
@@ -1044,12 +1072,13 @@ fn apply_all_admin_settings(
     payload: &mut UpdateSettingsReq,
 ) -> std::result::Result<(bool, Option<String>), SettingsError> {
     apply_core_and_input_settings(state, payload)?;
-    apply_viewer_limit_and_approval_settings(state, payload);
     apply_lock_power_and_polling_settings(state, payload);
+    apply_viewer_limit_and_approval_settings(state, payload);
     let refresh_admin_cookie = apply_security_and_wifi_settings(peer, state, payload)?;
     apply_web_screen_and_screenshot_settings(state, payload)?;
     apply_video_settings(state, payload)?;
     let generated_token = apply_view_token_and_tuning_settings(peer, state, payload)?;
+    state.sync_viewer_listener();
     Ok((refresh_admin_cookie, generated_token))
 }
 

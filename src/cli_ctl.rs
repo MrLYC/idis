@@ -132,6 +132,9 @@ pub enum WebAction {
         /// Omit the #token= passcode fragment from the printed QR code
         #[arg(long)]
         no_token: bool,
+        /// Exit Low-Power Mode automatically if it is currently pausing Web sharing
+        #[arg(long)]
+        exit_low_power: bool,
     },
     /// Close Web sharing viewer port and disconnect active viewers (keeps passcode & YAML baseline)
     Off,
@@ -143,6 +146,9 @@ pub enum WebAction {
         /// Automatically open Web sharing if it is currently closed
         #[arg(long)]
         auto_open: bool,
+        /// Exit Low-Power Mode automatically when used with --auto-open
+        #[arg(long)]
+        exit_low_power: bool,
     },
     /// View, set, rotate, or disable the Web viewer passcode
     Token {
@@ -188,6 +194,10 @@ pub struct QrArgs {
     #[arg(long)]
     pub auto_open: bool,
 
+    /// Exit Low-Power Mode automatically when --auto-open is blocked by Low-Power Mode
+    #[arg(long)]
+    pub exit_low_power: bool,
+
     #[command(flatten)]
     pub conn: ControlConnArgs,
 }
@@ -215,6 +225,35 @@ pub fn run_status(args: StatusArgs) -> Result<()> {
     Ok(())
 }
 
+fn run_ipad_on(client: &mut AdminClient, as_json: bool, qr: bool) -> Result<()> {
+    let resp = client.post_json("/api/admin/settings", &json!({ "wifi_enabled": true }))?;
+    let state = client.get_state()?;
+    if !state["connection"]["wifi_enabled"].as_bool().unwrap_or(false) {
+        if !as_json {
+            print_ipad_status(&state);
+        }
+        anyhow::bail!("iPad Wi-Fi 投屏端口未能成功开启，请检查服务日志或动态端口范围配置");
+    }
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "settings_response": resp,
+                "ipad": extract_ipad_json(&state),
+            }))?
+        );
+    } else {
+        println!("已开启 iPad Wi-Fi 投屏端口");
+        print_ipad_status(&state);
+        if qr {
+            println!();
+            print_ipad_qr(&state)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn run_ipad(args: IpadArgs) -> Result<()> {
     let mut client = AdminClient::connect(&args.conn)?;
     let action = args.action.unwrap_or(IpadAction::Status);
@@ -227,27 +266,7 @@ pub fn run_ipad(args: IpadArgs) -> Result<()> {
                 print_ipad_status(&state);
             }
         }
-        IpadAction::On { qr } => {
-            let resp = client.post_json("/api/admin/settings", &json!({ "wifi_enabled": true }))?;
-            let state = client.get_state()?;
-            if args.conn.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "ok": true,
-                        "settings_response": resp,
-                        "ipad": extract_ipad_json(&state),
-                    }))?
-                );
-            } else {
-                println!("已开启 iPad Wi-Fi 投屏端口");
-                print_ipad_status(&state);
-                if qr {
-                    println!();
-                    print_ipad_qr(&state)?;
-                }
-            }
-        }
+        IpadAction::On { qr } => run_ipad_on(&mut client, args.conn.json, qr)?,
         IpadAction::Off => {
             let resp = client.post_json("/api/admin/settings", &json!({ "wifi_enabled": false }))?;
             if args.conn.json {
@@ -347,6 +366,7 @@ pub fn run_web(args: WebArgs) -> Result<()> {
             rotate,
             qr,
             no_token,
+            exit_low_power,
         } => run_web_on(
             &mut client,
             as_json,
@@ -355,6 +375,7 @@ pub fn run_web(args: WebArgs) -> Result<()> {
             rotate,
             qr,
             no_token,
+            exit_low_power,
         )?,
         WebAction::Off => {
             let resp = client.post_json(
@@ -370,7 +391,8 @@ pub fn run_web(args: WebArgs) -> Result<()> {
         WebAction::Qr {
             no_token,
             auto_open,
-        } => run_web_qr(&mut client, as_json, no_token, auto_open)?,
+            exit_low_power,
+        } => run_web_qr(&mut client, as_json, no_token, auto_open, exit_low_power)?,
         WebAction::Token {
             value,
             rotate,
@@ -382,6 +404,45 @@ pub fn run_web(args: WebArgs) -> Result<()> {
     Ok(())
 }
 
+fn is_low_power_web_paused(state: &Value) -> bool {
+    let lp = state["settings"]["low_power"].as_bool().unwrap_or(false);
+    let pause_web = state["settings"]["low_power_policy"]["pause_web_sharing"]
+        .as_bool()
+        .unwrap_or(true);
+    lp && pause_web
+}
+
+fn bail_low_power_web_paused(qr_hint: bool) -> Result<()> {
+    let cmd = if qr_hint {
+        "idis web on --exit-low-power --qr"
+    } else {
+        "idis web on --exit-low-power"
+    };
+    anyhow::bail!(
+        "当前处于省电模式（已暂停对外网页分享），无法开启网页分享端口。可运行 `{cmd}` 退出省电模式并开启，或在管理页关闭省电模式 / 取消「暂停网页分享」策略"
+    )
+}
+
+fn ensure_web_listener_open(state: &Value, as_json: bool, qr_hint: bool) -> Result<()> {
+    if state["connection"]["web_viewer_listening"]
+        .as_bool()
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    if !as_json {
+        print_web_status(state);
+    }
+    if is_low_power_web_paused(state) {
+        return bail_low_power_web_paused(qr_hint);
+    }
+    if state["settings"]["view_token"].as_str().is_none() {
+        anyhow::bail!("网页分享端口未能开启：当前未设置观看口令（可追加 `--rotate` 自动生成）");
+    }
+    anyhow::bail!("网页分享端口未能成功监听，请检查服务日志或动态端口范围配置")
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_web_on(
     client: &mut AdminClient,
     as_json: bool,
@@ -390,9 +451,19 @@ fn run_web_on(
     rotate: bool,
     qr: bool,
     no_token: bool,
+    exit_low_power: bool,
 ) -> Result<()> {
     let cur_state = client.get_state()?;
+    if !exit_low_power && is_low_power_web_paused(&cur_state) {
+        if !as_json {
+            print_web_status(&cur_state);
+        }
+        return bail_low_power_web_paused(qr);
+    }
     let mut body = serde_json::Map::new();
+    if exit_low_power && cur_state["settings"]["low_power"].as_bool().unwrap_or(false) {
+        body.insert("low_power".to_string(), json!(false));
+    }
     if let Some(n) = max_viewers {
         body.insert("max_web_viewers".to_string(), json!(n.clamp(1, 128)));
     } else {
@@ -409,6 +480,7 @@ fn run_web_on(
     }
     let resp = client.post_json("/api/admin/settings", &Value::Object(body))?;
     let state = client.get_state()?;
+    ensure_web_listener_open(&state, as_json, qr)?;
     if as_json {
         println!(
             "{}",
@@ -429,24 +501,39 @@ fn run_web_on(
     Ok(())
 }
 
+fn auto_open_web_for_qr(
+    client: &mut AdminClient,
+    state: &Value,
+    exit_low_power: bool,
+) -> Result<Value> {
+    if !exit_low_power && is_low_power_web_paused(state) {
+        bail_low_power_web_paused(true)?;
+    }
+    let mut body = serde_json::Map::new();
+    if exit_low_power && state["settings"]["low_power"].as_bool().unwrap_or(false) {
+        body.insert("low_power".to_string(), json!(false));
+    }
+    body.insert("auto_open_web_viewers".to_string(), json!(true));
+    if state["settings"]["view_token"].as_str().is_none() {
+        body.insert("rotate_view_token".to_string(), json!(true));
+    }
+    let _ = client.post_json("/api/admin/settings", &Value::Object(body))?;
+    client.get_state()
+}
+
 fn run_web_qr(
     client: &mut AdminClient,
     as_json: bool,
     no_token: bool,
     auto_open: bool,
+    exit_low_power: bool,
 ) -> Result<()> {
     let mut state = client.get_state()?;
     let listening = state["connection"]["web_viewer_listening"]
         .as_bool()
         .unwrap_or(false);
     if !listening && auto_open {
-        let mut body = serde_json::Map::new();
-        body.insert("auto_open_web_viewers".to_string(), json!(true));
-        if state["settings"]["view_token"].as_str().is_none() {
-            body.insert("rotate_view_token".to_string(), json!(true));
-        }
-        let _ = client.post_json("/api/admin/settings", &Value::Object(body))?;
-        state = client.get_state()?;
+        state = auto_open_web_for_qr(client, &state, exit_low_power)?;
     }
     if as_json {
         println!(
@@ -578,13 +665,11 @@ pub fn run_qr(args: QrArgs) -> Result<()> {
                 .as_bool()
                 .unwrap_or(false)
         {
-            let mut body = serde_json::Map::new();
-            body.insert("auto_open_web_viewers".to_string(), json!(true));
-            if state["settings"]["view_token"].as_str().is_none() {
-                body.insert("rotate_view_token".to_string(), json!(true));
+            if args.exit_low_power || !is_low_power_web_paused(&state) {
+                state = auto_open_web_for_qr(&mut client, &state, args.exit_low_power)?;
+            } else if args.target == QrTarget::Web {
+                bail_low_power_web_paused(true)?;
             }
-            let _ = client.post_json("/api/admin/settings", &Value::Object(body))?;
-            need_refresh = true;
         }
         if matches!(args.target, QrTarget::Ipad | QrTarget::All)
             && !state["connection"]["wifi_enabled"]
@@ -628,6 +713,8 @@ pub fn run_qr(args: QrArgs) -> Result<()> {
             {
                 print_web_qr(&state, !args.no_token)?;
                 printed += 1;
+            } else if is_low_power_web_paused(&state) {
+                println!("网页分享端口因「省电模式」已暂停（可用 `idis web on --exit-low-power --qr` 退出省电模式并生成二维码）");
             } else {
                 println!("网页分享端口未开启（可用 `idis qr web --auto-open` 自动开启并打印二维码）");
             }
@@ -739,6 +826,15 @@ fn print_full_status(admin_url: &str, state: &Value) {
             println!("  电源:   {src}{pct} | 电源联动: {pp_desc}");
         }
     }
+    if state["settings"]["low_power"].as_bool().unwrap_or(false) {
+        let pause_web = state["settings"]["low_power_policy"]["pause_web_sharing"]
+            .as_bool()
+            .unwrap_or(true);
+        println!(
+            "  省电模式: 已开启{}",
+            if pause_web { "（已暂停对外网页分享）" } else { "" }
+        );
+    }
     println!();
     print_ipad_status(state);
     println!();
@@ -806,10 +902,17 @@ fn print_web_status(state: &Value) {
     let viewers = state["web_viewers"].as_array();
     let viewer_count = viewers.map(|v| v.len()).unwrap_or(0);
 
+    let port_status = if listening {
+        "已开启"
+    } else if is_low_power_web_paused(state) {
+        "已关闭（省电模式已暂停）"
+    } else {
+        "已关闭"
+    };
     println!("=== 网页分享 ===");
     println!(
         "  分享端口:   {} | 上限: {} 人 | 模式: {}",
-        if listening { "已开启" } else { "已关闭" },
+        port_status,
         max_v,
         mode
     );
@@ -847,10 +950,16 @@ fn print_web_qr(state: &Value, include_token: bool) -> Result<()> {
     let plain_urls = json_str_list(&state["connection"]["web_viewer_urls"]);
     let tok = state["settings"]["view_token"].as_str();
 
-    if !listening || (plain_urls.is_empty() && token_urls.is_empty()) {
+    if !listening {
+        if is_low_power_web_paused(state) {
+            return bail_low_power_web_paused(true);
+        }
         anyhow::bail!(
             "网页分享端口当前未开启。可运行 `idis web on --qr` 或 `idis qr web --auto-open` 自动开启并生成二维码"
         );
+    }
+    if plain_urls.is_empty() && token_urls.is_empty() {
+        anyhow::bail!("网页分享端口已监听，但未检测到可用局域网地址");
     }
 
     let primary = if include_token && !token_urls.is_empty() {

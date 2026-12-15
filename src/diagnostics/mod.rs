@@ -1228,6 +1228,45 @@ fn ingest_log_entries(
         let clean_detail = truncate_chars(&scrub_text(&entry.message), 160);
         push_code_evidence(rt, evidence_map, code, is_recent, &style, clean_detail);
     }
+    fold_redundant_history_logs(evidence_map);
+}
+
+fn fold_redundant_history_logs(evidence_map: &mut EvidenceMap) {
+    // When the same structured `event_id` (e.g. `IDIS-1204`) occurred both before and inside the
+    // recent 5-minute window, drop the redundant `history_log` duplicate so each event shows once.
+    for evs in evidence_map.values_mut() {
+        let recent_ids: HashSet<String> = evs
+            .iter()
+            .filter(|ev| ev.kind == "recent_log")
+            .filter_map(|ev| ev.event_id.clone())
+            .collect();
+        if recent_ids.is_empty() {
+            continue;
+        }
+        evs.retain(|ev| {
+            !(ev.kind == "history_log"
+                && ev
+                    .event_id
+                    .as_deref()
+                    .is_some_and(|id| recent_ids.contains(id)))
+        });
+    }
+}
+
+fn latest_web_stream_healthy_ms(trace_events: &[Value]) -> u64 {
+    trace_events
+        .iter()
+        .filter(|ev| {
+            ev.get("cat").and_then(Value::as_str) == Some("lifecycle")
+                && ev.get("event").and_then(Value::as_str) == Some("web_viewer_stream_healthy")
+        })
+        .filter_map(|ev| ev.get("ts_unix_ms").and_then(Value::as_u64))
+        .max()
+        .unwrap_or(0)
+}
+
+fn is_recovered_ws_error(name: &str, ts_ms: u64, latest_healthy_ms: u64) -> bool {
+    name == "ws_error" && ts_ms > 0 && latest_healthy_ms > ts_ms
 }
 
 fn is_admin_ui_mirror(ev: &Value) -> bool {
@@ -1279,6 +1318,7 @@ fn ingest_trace_events(
     recent_cutoff_ms: u64,
     has_admin_client_events: bool,
     recent_mse_stall_count: usize,
+    latest_healthy_ms: u64,
     evidence_map: &mut EvidenceMap,
 ) {
     let style = CodeEvidenceStyle {
@@ -1299,7 +1339,10 @@ fn ingest_trace_events(
             }
             let (sev, sum, rem, hint) =
                 classify_browser_fault_for_role(name, is_admin_trace_event(ev));
-            let effective_sev = if !is_recent || (name == "mse_stall" && recent_mse_stall_count < 3)
+            let ws_recovered = is_recent && is_recovered_ws_error(name, ts_ms, latest_healthy_ms);
+            let effective_sev = if !is_recent
+                || ws_recovered
+                || (name == "mse_stall" && recent_mse_stall_count < 3)
             {
                 Severity::Info
             } else {
@@ -1312,7 +1355,9 @@ fn ingest_trace_events(
                     kind: "trace_event",
                     severity: effective_sev,
                     event_id: None,
-                    summary: if is_recent {
+                    summary: if ws_recovered {
+                        format!("{sum}（已恢复）")
+                    } else if is_recent {
                         sum.to_string()
                     } else {
                         format!("{sum}（历史事件）")
@@ -1355,6 +1400,7 @@ fn ingest_client_events(
     client_events: &[ClientDiagnosticEvent],
     recent_cutoff_ms: u64,
     recent_mse_stall_count: usize,
+    latest_healthy_ms: u64,
     evidence_map: &mut EvidenceMap,
 ) {
     // Read newest 40 events (frontend ring appends newest at tail).
@@ -1367,7 +1413,9 @@ fn ingest_client_events(
         } else {
             truncate_chars(&scrub_text(cev.summary.trim()), 100)
         };
+        let ws_recovered = is_recent && is_recovered_ws_error(&cev.kind, cev.ts_ms, latest_healthy_ms);
         let effective_sev = if !is_recent
+            || ws_recovered
             || is_transient_admin_poll_fetch(cev, &clean_sum)
             || (cev.kind == "mse_stall" && recent_mse_stall_count < 3)
         {
@@ -1382,7 +1430,9 @@ fn ingest_client_events(
                 kind: "client_event",
                 severity: effective_sev,
                 event_id: None,
-                summary: if is_recent {
+                summary: if ws_recovered {
+                    format!("{clean_sum}（已恢复）")
+                } else if is_recent {
                     clean_sum
                 } else {
                     format!("{clean_sum}（历史记录）")
@@ -1572,18 +1622,21 @@ pub fn analyze_at_with_client_events(
     let recent_cutoff_ms = recent_cutoff.saturating_mul(1000);
     let recent_mse_stall_count =
         count_recent_mse_stalls(trace_events, client_events, recent_cutoff_ms);
+    let latest_healthy_ms = latest_web_stream_healthy_ms(trace_events);
     ingest_trace_events(
         rt,
         trace_events,
         recent_cutoff_ms,
         !client_events.is_empty(),
         recent_mse_stall_count,
+        latest_healthy_ms,
         &mut evidence_map,
     );
     ingest_client_events(
         client_events,
         recent_cutoff_ms,
         recent_mse_stall_count,
+        latest_healthy_ms,
         &mut evidence_map,
     );
 

@@ -1086,6 +1086,12 @@ impl<'a> WsStreamSession<'a> {
                 "web",
                 now_sent.saturating_duration_since(prev),
             );
+        } else if !self.is_preview_only {
+            crate::debug_trace::record(
+                "lifecycle",
+                "web_viewer_stream_healthy",
+                serde_json::json!({ "viewer_id": self.viewer_id }),
+            );
         }
         self.last_sent_media_at = Some(now_sent);
         crate::metrics::inc_frames_sent("web");

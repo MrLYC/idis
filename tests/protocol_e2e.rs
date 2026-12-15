@@ -15263,3 +15263,160 @@ fn linux_firewall_capture_env_degraded_and_channel_metrics_e2e() {
     reg.close_all();
     web.stop();
 }
+
+#[test]
+fn diagnostics_ws_error_recovers_after_live_web_viewer_streams_e2e() {
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+
+    fn read_ws_frame(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut hdr = [0u8; 2];
+        stream.read_exact(&mut hdr).unwrap();
+        let op = hdr[0] & 0x0F;
+        let len_code = (hdr[1] & 0x7F) as usize;
+        let len = match len_code {
+            126 => {
+                let mut ext = [0u8; 2];
+                stream.read_exact(&mut ext).unwrap();
+                u16::from_be_bytes(ext) as usize
+            }
+            127 => {
+                let mut ext = [0u8; 8];
+                stream.read_exact(&mut ext).unwrap();
+                u64::from_be_bytes(ext) as usize
+            }
+            n => n,
+        };
+        let mut payload = vec![0u8; len];
+        if len > 0 {
+            stream.read_exact(&mut payload).unwrap();
+        }
+        (op, payload)
+    }
+
+    let mut cfg = test_config();
+    cfg.web = true;
+    cfg.web_bind = "127.0.0.1:0".to_string();
+    cfg.max_web_viewers = 4;
+    cfg.no_usb = true;
+    cfg.wifi = false;
+
+    let mock = Arc::new(MockBackend::default());
+    let reg = Arc::new(SessionRegistry::new(cfg, mock));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("wsrec123".to_string()),
+        Some("viewrec1".to_string()),
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .expect("start web");
+    let admin_addr = web.addr;
+    let viewer_addr = SocketAddr::from(([127, 0, 0, 1], web.viewer_addr().unwrap().port()));
+
+    let (cl, hl, _) = phase2_http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        Some(r#"{"token":"wsrec123"}"#),
+    );
+    assert_eq!(cl, 200);
+    let admin_cookie = hl
+        .iter()
+        .find_map(|h| h.split(';').next().filter(|p| p.starts_with("idis_admin=")))
+        .unwrap()
+        .to_string();
+
+    // 1) Simulate a viewer reporting ws_error (code 1006)
+    let (vl, vhl, _) = phase2_http_call(
+        viewer_addr,
+        "POST",
+        "/api/view/login",
+        None,
+        Some(r#"{"token":"viewrec1"}"#),
+    );
+    assert_eq!(vl, 200);
+    let view_cookie = vhl
+        .iter()
+        .find_map(|h| h.split(';').next().filter(|p| p.starts_with("idis_view=")))
+        .unwrap()
+        .to_string();
+    let (ce, _, _) = phase2_http_call(
+        viewer_addr,
+        "POST",
+        "/api/debug/event",
+        Some(&view_cookie),
+        Some(r#"{"event":"ws_error","data":{"code":1006,"got_frame":true}}"#),
+    );
+    assert_eq!(ce, 200);
+
+    // Ensure subsequent healthy frame has strictly newer millisecond timestamp
+    thread::sleep(Duration::from_millis(15));
+
+    // 2) A real Web viewer connects over WS and receives a media frame -> records `web_viewer_stream_healthy`
+    let mut ws = TcpStream::connect(viewer_addr).unwrap();
+    ws.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let ws_req = format!(
+        "GET /ws/stream HTTP/1.1\r\n\
+         Host: {viewer_addr}\r\n\
+         Origin: http://{viewer_addr}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Cookie: {view_cookie}\r\n\r\n"
+    );
+    ws.write_all(ws_req.as_bytes()).unwrap();
+    let mut resp_buf = Vec::new();
+    let mut b = [0u8; 1];
+    while !resp_buf.ends_with(b"\r\n\r\n") {
+        ws.read_exact(&mut b).unwrap();
+        resp_buf.push(b[0]);
+    }
+    assert!(String::from_utf8_lossy(&resp_buf).contains("101"));
+    let mut got_media = false;
+    for _ in 0..20 {
+        let (op, payload) = read_ws_frame(&mut ws);
+        if op == 0x2 && !payload.is_empty() && payload[0] == 0x02 {
+            got_media = true;
+            break;
+        }
+    }
+    assert!(got_media, "viewer must receive live fMP4 media frame");
+    drop(ws);
+
+    // 3) Diagnostics must now classify the earlier ws_error as Info (已恢复) rather than active Warn
+    let (cd, _, diag_body) = phase2_http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/diagnostics/analyze",
+        Some(&admin_cookie),
+        Some(r#"{"symptom":"auto"}"#),
+    );
+    assert_eq!(cd, 200);
+    let diag: serde_json::Value = serde_json::from_str(&diag_body).unwrap();
+    let bp = diag["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == "browser_player")
+        .unwrap();
+    assert!(
+        bp["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["severity"] == "info"
+                && e["summary"].as_str().unwrap_or("").contains("已恢复")),
+        "recovered ws_error must downgrade to info (已恢复), got: {bp}"
+    );
+    assert_ne!(bp["status"], "warn");
+
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+}

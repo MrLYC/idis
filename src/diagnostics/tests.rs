@@ -2248,3 +2248,121 @@ fn linux_firewall_capture_env_degraded_and_config_scrub_diagnostics() {
     assert!(!cfg_detail.contains("alice"), "must scrub Unix home username: {cfg_detail}");
     assert!(!cfg_detail.contains("bob"), "must scrub Windows home username: {cfg_detail}");
 }
+
+#[test]
+fn diagnostics_folds_duplicate_history_logs_and_downgrades_recovered_ws_error() {
+    let now = 1_710_020_000u64;
+    let base_rt = RuntimeDiagnosticInput {
+        version: "0.8.4".into(),
+        os: "windows".into(),
+        arch: "x86_64".into(),
+        wifi_enabled: true,
+        lan_ip_count: 1,
+        view_token_enabled: true,
+        max_web_viewers: 4,
+        viewer_listener_active: true,
+        ..Default::default()
+    };
+
+    // 1) Same event_id (IDIS-1204) in both history (>5m) and recent (<5m) folds into 1 recent_log,
+    // while distinct history-only IDIS-1202 remains preserved.
+    let logs = vec![
+        LogEntry {
+            ts: now - 3600,
+            level: "INFO".into(),
+            target: "idis::session::lock_policy".into(),
+            event_id: Some("IDIS-1204".into()),
+            message: "[IDIS-1204] Host screen locked (old)".into(),
+        },
+        LogEntry {
+            ts: now - 1800,
+            level: "WARN".into(),
+            target: "idis::web::routes".into(),
+            event_id: Some("IDIS-1202".into()),
+            message: "[IDIS-1202] Failed viewer passcode attempt".into(),
+        },
+        LogEntry {
+            ts: now - 30,
+            level: "INFO".into(),
+            target: "idis::session::lock_policy".into(),
+            event_id: Some("IDIS-1204".into()),
+            message: "[IDIS-1204] Host screen locked (recent)".into(),
+        },
+    ];
+
+    // 2) ws_error followed by a newer `web_viewer_stream_healthy` lifecycle event downgrades to Info
+    let recovered_traces = vec![
+        serde_json::json!({
+            "ts_unix_ms": (now - 120) * 1000,
+            "cat": "browser_fault",
+            "event": "ws_error",
+            "data": {"detail": {"code": 1006, "got_frame": true}, "role": "viewer"}
+        }),
+        serde_json::json!({
+            "ts_unix_ms": (now - 60) * 1000,
+            "cat": "lifecycle",
+            "event": "web_viewer_stream_healthy",
+            "data": {"viewer_id": 23}
+        }),
+    ];
+    let rep_recovered = analyze_at(now, DiagnosticSymptom::Auto, &base_rt, &logs, &recovered_traces);
+    assert_eq!(rep_recovered.overall_status, Severity::Info);
+    assert!(rep_recovered.root_cause_ids.is_empty());
+
+    let auth_node = rep_recovered
+        .nodes
+        .iter()
+        .find(|n| n.id == "auth_lock")
+        .unwrap();
+    let lock_entries: Vec<_> = auth_node
+        .evidence
+        .iter()
+        .filter(|e| e.event_id.as_deref() == Some("IDIS-1204"))
+        .collect();
+    assert_eq!(
+        lock_entries.len(),
+        1,
+        "IDIS-1204 must appear once (folding redundant history_log), got: {:?}",
+        auth_node.evidence
+    );
+    assert_eq!(lock_entries[0].kind, "recent_log");
+    assert!(
+        auth_node
+            .evidence
+            .iter()
+            .any(|e| e.event_id.as_deref() == Some("IDIS-1202") && e.kind == "history_log"),
+        "distinct history-only IDIS-1202 must remain visible"
+    );
+
+    let bp_node = rep_recovered
+        .nodes
+        .iter()
+        .find(|n| n.id == "browser_player")
+        .unwrap();
+    assert_eq!(bp_node.status, Severity::Info);
+    assert!(bp_node
+        .evidence
+        .iter()
+        .any(|e| e.severity == Severity::Info && e.summary.contains("已恢复")));
+
+    // 3) A fresh ws_error occurring AFTER the last healthy stream event MUST still report Warn
+    let unrecovered_traces = vec![
+        serde_json::json!({
+            "ts_unix_ms": (now - 120) * 1000,
+            "cat": "lifecycle",
+            "event": "web_viewer_stream_healthy",
+            "data": {"viewer_id": 22}
+        }),
+        serde_json::json!({
+            "ts_unix_ms": (now - 15) * 1000,
+            "cat": "browser_fault",
+            "event": "ws_error",
+            "data": {"detail": {"code": 1006}, "role": "viewer"}
+        }),
+    ];
+    let rep_warn = analyze_at(now, DiagnosticSymptom::Auto, &base_rt, &[], &unrecovered_traces);
+    assert_eq!(rep_warn.overall_status, Severity::Warn);
+    assert!(rep_warn
+        .root_cause_ids
+        .contains(&"browser_player".to_string()));
+}

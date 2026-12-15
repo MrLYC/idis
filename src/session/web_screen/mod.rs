@@ -2042,6 +2042,7 @@ impl SessionRegistry {
             GlobalHotkeyAction::ShowScreenStatus => {
                 self.show_host_screen_status(cursor_display_id)
             }
+            GlobalHotkeyAction::ShowWebQr => self.toggle_host_web_qr_hud(),
             _ => HotkeyActionOutcome::none(),
         }
     }
@@ -2201,7 +2202,8 @@ impl SessionRegistry {
             | GlobalHotkeyAction::CloseWebSharing
             | GlobalHotkeyAction::TogglePrivacyBlur
             | GlobalHotkeyAction::IdentifyDisplays
-            | GlobalHotkeyAction::ShowScreenStatus => {
+            | GlobalHotkeyAction::ShowScreenStatus
+            | GlobalHotkeyAction::ShowWebQr => {
                 self.exec_hotkey_host_or_web(&entry.action, cursor_display_id)
             }
             GlobalHotkeyAction::Hotkey { .. }
@@ -2223,7 +2225,9 @@ impl SessionRegistry {
         if let Ok(mut g) = self.last_hotkey.lock() {
             *g = Some(snap.clone());
         }
-        if !matches!(entry.action, GlobalHotkeyAction::ShowScreenStatus) {
+        let suppress_osd = matches!(entry.action, GlobalHotkeyAction::ShowScreenStatus)
+            || (matches!(entry.action, GlobalHotkeyAction::ShowWebQr) && snap.ok);
+        if !suppress_osd {
             let osd_text = snap
                 .blocked_reason
                 .as_deref()
@@ -4120,6 +4124,94 @@ impl SessionRegistry {
         HotkeyActionOutcome::done(summary)
     }
 
+    fn host_hud_qr_card_for_display(
+        &self,
+        display_id: u32,
+        main_did: u32,
+        now_ms: u64,
+    ) -> Option<serde_json::Value> {
+        let mut guard = self.host_hud_qr_card.lock().ok()?;
+        let card = guard.as_ref()?;
+        if card.ts_ms.saturating_add(card.duration_ms) <= now_ms {
+            *guard = None;
+            return None;
+        }
+        let matches_display =
+            card.display_id == display_id || (card.display_id == 0 && display_id == main_did);
+        matches_display.then(|| {
+            serde_json::json!({
+                "title": card.title,
+                "subtitle": card.subtitle,
+                "url": card.url,
+                "token": card.token,
+                "size": card.size,
+                "modules": card.modules,
+                "ts_ms": card.ts_ms,
+                "duration_ms": card.duration_ms,
+            })
+        })
+    }
+
+    fn toggle_host_web_qr_hud(&self) -> HotkeyActionOutcome {
+        let now_ms = crate::session::annotation::now_unix_ms();
+        if let Ok(mut guard) = self.host_hud_qr_card.lock() {
+            if let Some(card) = guard.as_ref() {
+                if card.ts_ms.saturating_add(card.duration_ms) > now_ms {
+                    *guard = None;
+                    drop(guard);
+                    self.refresh_all_host_huds();
+                    return HotkeyActionOutcome::done("已关闭主屏网页连接二维码");
+                }
+            }
+            *guard = None;
+        }
+        let handler = self
+            .quick_open_web_qr_handler
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let Some(open_fn) = handler else {
+            return HotkeyActionOutcome::blocked("网页控制服务未启动，无法生成网页连接二维码");
+        };
+        let info = match open_fn() {
+            Ok(i) => i,
+            Err(msg) => return HotkeyActionOutcome::blocked(msg),
+        };
+        let qr = match crate::qr::QrCode::encode(&info.qr_url) {
+            Ok(q) => q,
+            Err(e) => return HotkeyActionOutcome::blocked(format!("生成二维码失败: {e:#}")),
+        };
+        let size = qr.size();
+        let mut modules = String::with_capacity(size * size);
+        for y in 0..size {
+            for x in 0..size {
+                modules.push(if qr.get(x, y) { '1' } else { '0' });
+            }
+        }
+        let subtitle = if info.exited_low_power {
+            "已退出省电并开启 · 再次按快捷键可关闭".to_string()
+        } else if info.opened_now {
+            "已开启网页副屏 · 再次按快捷键可关闭".to_string()
+        } else {
+            "扫码免密直连 · 再次按快捷键可关闭".to_string()
+        };
+        if let Ok(mut guard) = self.host_hud_qr_card.lock() {
+            *guard = Some(crate::session::HostHudQrCardState {
+                display_id: 0, // Always show on the host main display
+                title: "网页副屏扫码连接".to_string(),
+                subtitle,
+                url: info.display_url.clone(),
+                token: info.token.clone(),
+                size,
+                modules,
+                ts_ms: now_ms,
+                duration_ms: 20_000,
+            });
+        }
+        self.refresh_all_host_huds();
+        HotkeyActionOutcome::done(format!("已在主屏显示网页连接二维码：{}", info.display_url))
+    }
+
     pub fn push_host_hud_for_display(&self, display_id: u32) {
         if !self.backend.supports_native_annotation_overlay() || display_id == 0 {
             return;
@@ -4129,11 +4221,13 @@ impl SessionRegistry {
         let hud_cfg = self.host_hud_config();
         let share_badge = self.host_hud_share_badge_for_display(display_id, &hud_cfg);
         let status_card = self.host_hud_status_card_for_display(display_id, main_did, now_ms);
+        let qr_card = self.host_hud_qr_card_for_display(display_id, main_did, now_ms);
         let osd = self.host_hud_osd_for_display(display_id, main_did, now_ms, &hud_cfg);
         let identify = self.host_hud_identify_for_display(display_id, now_ms);
         let payload = serde_json::json!({
             "share_badge": share_badge,
             "status_card": status_card,
+            "qr_card": qr_card,
             "osd": osd,
             "identify": identify,
         })

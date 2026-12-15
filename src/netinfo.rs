@@ -101,6 +101,13 @@ impl HostConnectionInfo {
         self.web_viewer_urls.first().map(String::as_str)
     }
 
+    /// Pick the best LAN-preferred Web Viewer URL (prioritizing RFC1918 LAN IPv4 addresses such
+    /// as `192.168.x.x` / `10.x.x.x` / `172.16-31.x.x` ahead of Tailscale DNS, CGNAT `100.x.x.x`,
+    /// Docker bridges, and loopback).
+    pub fn lan_preferred_web_viewer_url(&self) -> Option<&str> {
+        pick_lan_preferred_url(&self.web_viewer_urls)
+    }
+
     /// Apply TLS URL policy:
     /// - When a verified certificate DNS name is known (e.g. Tailscale MagicDNS `*.ts.net`),
     ///   prepend `https://{dns}:{port}/...` as the primary endpoint without rewriting raw IP
@@ -273,6 +280,40 @@ fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
         && !ip.is_link_local()
         && !ip.is_multicast()
         && !is_fake_ip_tun
+}
+
+fn url_host_str(url: &str) -> &str {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next().unwrap_or(authority)
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    }
+}
+
+fn url_lan_rank(url: &str) -> u8 {
+    let host = url_host_str(url);
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        if ip.is_loopback() {
+            return 8;
+        }
+        return lan_rank(ip);
+    }
+    if host.eq_ignore_ascii_case("localhost") || host == "::1" {
+        return 7;
+    }
+    // Non-IPv4 hostnames (e.g. Tailscale MagicDNS `*.ts.net`) or IPv6 rank below LAN IPv4s.
+    6
+}
+
+/// Choose the most LAN-friendly URL from a list of candidate URLs, preferring RFC1918 LAN IPv4s
+/// (`192.168.x.x` > `10.x.x.x` > `172.16/20-31.x.x`) over Tailscale/CGNAT/DNS/loopback.
+pub fn pick_lan_preferred_url(urls: &[String]) -> Option<&str> {
+    urls.iter()
+        .enumerate()
+        .min_by_key(|(idx, u)| (url_lan_rank(u), *idx))
+        .map(|(_, u)| u.as_str())
 }
 
 fn lan_rank(ip: Ipv4Addr) -> u8 {
@@ -1254,5 +1295,41 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
 
         let err = bind_tcp_listener_in_range(lo, min_p, max_p).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+    }
+
+    #[test]
+    fn pick_lan_preferred_url_prefers_rfc1918_over_tailscale_dns_and_cgnat() {
+        let cgnat_url = format!("http://{}.{}.{}.{}:54321/view", 100, 64, 0, 2);
+        let urls = vec![
+            "https://demo-host.example.ts.net:54321/view".to_string(),
+            cgnat_url.clone(),
+            "http://172.17.0.1:54321/view".to_string(),
+            "http://192.168.31.42:54321/view".to_string(),
+            "http://10.0.0.8:54321/view".to_string(),
+            "http://127.0.0.1:54321/view".to_string(),
+        ];
+        assert_eq!(
+            pick_lan_preferred_url(&urls),
+            Some("http://192.168.31.42:54321/view")
+        );
+
+        let no_192 = vec![
+            "https://demo-host.example.ts.net:54321/view".to_string(),
+            cgnat_url,
+            "http://10.0.0.8:54321/view".to_string(),
+        ];
+        assert_eq!(
+            pick_lan_preferred_url(&no_192),
+            Some("http://10.0.0.8:54321/view")
+        );
+
+        let tailscale_only = vec![
+            "https://demo-host.example.ts.net:54321/view".to_string(),
+            "http://127.0.0.1:54321/view".to_string(),
+        ];
+        assert_eq!(
+            pick_lan_preferred_url(&tailscale_only),
+            Some("https://demo-host.example.ts.net:54321/view")
+        );
     }
 }

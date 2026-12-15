@@ -1787,6 +1787,70 @@ fn handle_power_web_toggle(st: &Arc<WebState>, open: bool) -> bool {
     }
 }
 
+fn handle_quick_open_web_qr(
+    st: &Arc<WebState>,
+) -> std::result::Result<crate::session::QuickWebQrInfo, String> {
+    if st.stopping.load(Ordering::Acquire) || st.global_stop.load(Ordering::Acquire) {
+        return Err("服务正在停止".to_string());
+    }
+    let mut exited_low_power = false;
+    if st.registry.is_low_power_web_paused() {
+        st.registry.set_low_power(false);
+        exited_low_power = true;
+        info!("Quick Web QR hotkey exited Low-Power Mode to open Web sharing");
+    }
+    let was_open = st.viewer_addr().is_some()
+        && st.registry.max_web_viewers() > 0
+        && st.view_token.lock().unwrap().is_some();
+    let token = {
+        let existing = st.view_token.lock().unwrap().clone();
+        if let Some(tok) = existing {
+            tok
+        } else {
+            let tok = generate_random_hex(8);
+            st.set_view_token(Some(tok.clone()));
+            tok
+        }
+    };
+    if st.registry.max_web_viewers() == 0 {
+        st.registry.auto_open_web_viewers_runtime();
+    }
+    st.sync_viewer_listener();
+    let Some(viewer_addr) = st.viewer_addr() else {
+        return Err("网页副屏端口未能开启，请检查动态端口范围或服务日志".to_string());
+    };
+    let lan_ips = st.cached_lan_ipv4s();
+    let wifi_addrs = st.effective_wifi_addrs();
+    let mut conn = crate::netinfo::HostConnectionInfo::build_with_viewer(
+        lan_ips,
+        wifi_addrs.map(|(t, _)| t.ip()),
+        wifi_addrs.map(|(t, d)| (t.port(), d.port())),
+        Some(st.web_addr),
+        Some(viewer_addr),
+    );
+    let tls_status = st.tls_status();
+    conn.apply_tls(
+        tls_status.enabled,
+        tls_status.dns_name.as_deref(),
+        st.registry.is_tls_allow_http(),
+        Some(st.web_addr.port()),
+        Some(viewer_addr.port()),
+    );
+    let display_url = conn
+        .lan_preferred_web_viewer_url()
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("http://127.0.0.1:{}/view", viewer_addr.port()));
+    let encoded = crate::web::http::percent_encode_query_val(&token);
+    let qr_url = format!("{display_url}#token={encoded}");
+    Ok(crate::session::QuickWebQrInfo {
+        qr_url,
+        display_url,
+        token,
+        opened_now: !was_open,
+        exited_low_power,
+    })
+}
+
 /// Wire Web Admin approval queue, cancellation hook & dynamic Viewer listener lifecycle hooks into
 /// `SessionRegistry` using `Weak` references so `SessionRegistry <-> WebState` never forms an Arc cycle.
 fn wire_registry_callbacks(registry: &Arc<SessionRegistry>, state: &Arc<WebState>) {
@@ -1833,6 +1897,13 @@ fn wire_registry_callbacks(registry: &Arc<SessionRegistry>, state: &Arc<WebState
         st_pwr_web_weak
             .upgrade()
             .is_some_and(|st| handle_power_web_toggle(&st, open))
+    }));
+    let st_qr_web_weak = Arc::downgrade(state);
+    registry.set_quick_open_web_qr_handler(Arc::new(move || {
+        st_qr_web_weak
+            .upgrade()
+            .ok_or_else(|| "网页控制服务未启动".to_string())
+            .and_then(|st| handle_quick_open_web_qr(&st))
     }));
 }
 

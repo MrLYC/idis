@@ -15570,3 +15570,109 @@ fn diagnostics_ws_error_recovers_after_live_web_viewer_streams_e2e() {
     reg.close_all();
     web.stop();
 }
+
+#[test]
+fn global_hotkey_show_web_qr_opens_port_prefers_lan_and_toggles_hud_e2e() {
+    use idis::platform::DisplayBackend;
+    use idis::user_config::{GlobalHotkeyAction, GlobalHotkeyEntry};
+    use idis::web::{start_web_server, LogBuffer};
+
+    let mut cfg = test_config();
+    cfg.max_web_viewers = 0;
+    cfg.port_idle_close_secs = 0;
+    let mock = Arc::new(MockBackend::new());
+    let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        None,
+        None,
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .expect("start web");
+
+    // Start in Low-Power Mode with closed Web viewer port and no passcode.
+    reg.set_low_power(true);
+    assert!(reg.is_low_power_web_paused());
+    assert!(web.viewer_addr().is_none());
+
+    let entry = GlobalHotkeyEntry {
+        id: "quick-web-qr".to_string(),
+        enabled: true,
+        keys: "ctrl+alt+q".to_string(),
+        action: GlobalHotkeyAction::ShowWebQr,
+    };
+
+    // 1) First press: auto-exits low power, generates passcode, opens viewer listener,
+    //    and pushes a valid scannable QR card onto the main display HUD.
+    let snap1 = reg.execute_global_hotkey_entry(&entry, 999);
+    assert!(snap1.ok, "ShowWebQr hotkey must succeed: {snap1:?}");
+    assert!(!reg.is_low_power(), "ShowWebQr must exit low_power when pausing web sharing");
+    assert!(reg.max_web_viewers() >= 1);
+    let viewer_port = web
+        .viewer_addr()
+        .expect("ShowWebQr must open Web viewer listener synchronously")
+        .port();
+
+    let main_did = mock.main_display_id();
+    let hud_raw = mock
+        .recorded_host_hud_updates
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(did, _)| *did == main_did)
+        .map(|(_, p)| p.clone())
+        .expect("main display must receive HUD payload with qr_card");
+    let hud: serde_json::Value = serde_json::from_str(&hud_raw).unwrap();
+    let qr_card = hud
+        .get("qr_card")
+        .filter(|v| v.is_object())
+        .expect("main display HUD must include qr_card object");
+    let size = qr_card["size"].as_u64().unwrap_or(0) as usize;
+    let modules = qr_card["modules"].as_str().unwrap_or("");
+    let url = qr_card["url"].as_str().unwrap_or("");
+    let token = qr_card["token"].as_str().unwrap_or("");
+    assert!(size >= 21, "QR code matrix must be >= 21x21, got {size}");
+    assert_eq!(modules.len(), size * size, "modules bitstring must match size^2");
+    assert!(
+        modules.bytes().all(|b| b == b'0' || b == b'1'),
+        "modules must only contain 0/1"
+    );
+    assert!(
+        url.contains(&format!(":{viewer_port}/view")),
+        "QR card URL must target the opened viewer port {viewer_port}, got {url}"
+    );
+    assert!(token.len() >= 4, "QR card must include generated view passcode");
+    assert!(
+        qr_card["subtitle"]
+            .as_str()
+            .unwrap_or("")
+            .contains("退出省电"),
+        "subtitle should indicate low-power auto-exit: {qr_card}"
+    );
+
+    // 2) Second press while QR card is still visible: toggles QR card OFF immediately.
+    let snap2 = reg.execute_global_hotkey_entry(&entry, main_did);
+    assert!(snap2.ok, "second ShowWebQr toggle-off must succeed: {snap2:?}");
+    let hud_after_raw = mock
+        .recorded_host_hud_updates
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(did, _)| *did == main_did)
+        .map(|(_, p)| p.clone())
+        .unwrap_or_default();
+    let hud_after: serde_json::Value = serde_json::from_str(&hud_after_raw).unwrap();
+    assert!(
+        hud_after["qr_card"].is_null(),
+        "second ShowWebQr press must dismiss qr_card from main display HUD: {hud_after}"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+}

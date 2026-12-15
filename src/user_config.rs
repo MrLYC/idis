@@ -1815,6 +1815,9 @@ pub enum GlobalHotkeyAction {
     /// Show current connected display & sharing status overlay on the host HUD.
     #[serde(rename = "show_screen_status")]
     ShowScreenStatus,
+    /// Quick-start Web sharing (preferring LAN IP) and toggle a scannable QR card on the main display.
+    #[serde(rename = "show_web_qr")]
+    ShowWebQr,
     /// Inject a custom keyboard shortcut (e.g. `ctrl+left`, `cmd+tab`, `space`).
     Hotkey {
         keys: String,
@@ -1874,6 +1877,7 @@ impl GlobalHotkeyAction {
             Self::TogglePrivacyBlur => "开关窗口遮罩",
             Self::IdentifyDisplays => "识别所有屏幕",
             Self::ShowScreenStatus => "查看当前屏幕状态",
+            Self::ShowWebQr => "主屏显示网页连接二维码",
             Self::RightClick => "模拟鼠标右键",
             _ => return None,
         })
@@ -1921,7 +1925,8 @@ impl GlobalHotkeyAction {
             | Self::ClearAllAnnotations
             | Self::TogglePrivacyBlur
             | Self::IdentifyDisplays
-            | Self::ShowScreenStatus => return None,
+            | Self::ShowScreenStatus
+            | Self::ShowWebQr => return None,
             Self::TogglePause => GestureAction::TogglePause,
             Self::Disconnect => GestureAction::Disconnect,
             Self::ToggleInput => GestureAction::ToggleInput,

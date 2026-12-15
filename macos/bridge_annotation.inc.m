@@ -1972,6 +1972,148 @@ static CGRect id_host_hud_identify_rect(NSDictionary *ident, CGFloat w, CGFloat 
     return CGRectMake((w - 280.0) * 0.5, (h - 140.0) * 0.5, 280.0, 140.0);
 }
 
+static uint64_t id_host_hud_qr_card_expires_ms(NSDictionary *card) {
+    if (![card isKindOfClass:[NSDictionary class]]) return 0ULL;
+    uint64_t exp = id_annotation_dict_u64(card, @"expires_ms");
+    if (exp > 0ULL) return exp;
+    uint64_t tsMs = id_annotation_dict_u64(card, @"ts_ms");
+    if (tsMs == 0ULL) return 0ULL;
+    uint64_t durMs = id_annotation_dict_u64(card, @"duration_ms");
+    return tsMs + (durMs > 0ULL ? durMs : 20000ULL);
+}
+
+static CGRect id_host_hud_qr_card_rect(NSDictionary *card, CGFloat w, CGFloat h, uint64_t nowMs) {
+    if (![card isKindOfClass:[NSDictionary class]]) return CGRectNull;
+    uint64_t expiresMs = id_host_hud_qr_card_expires_ms(card);
+    CGFloat alpha = id_annotation_fade_alpha(nowMs, expiresMs, 350ULL);
+    if (alpha <= 0.001) return CGRectNull;
+    NSUInteger size = [card[@"size"] isKindOfClass:[NSNumber class]]
+        ? [card[@"size"] unsignedIntegerValue]
+        : 0u;
+    NSString *modules = id_annotation_dict_string(card, @"modules", nil);
+    if (size < 17u || !modules || modules.length < size * size) return CGRectNull;
+
+    CGFloat cardW = fmin(308.0, fmax(220.0, w - 48.0));
+    CGFloat cardH = fmin(346.0, fmax(240.0, h - 48.0));
+    return CGRectMake(floor((w - cardW) * 0.5), floor((h - cardH) * 0.5), cardW, cardH);
+}
+
+static void id_host_hud_draw_qr_modules(
+    CGContextRef ctx,
+    NSString *modules,
+    NSUInteger size,
+    CGRect boxRect,
+    CGFloat alpha
+) {
+    CGFloat pad = 12.0;
+    CGFloat avail = fmax(24.0, fmin(boxRect.size.width, boxRect.size.height) - pad * 2.0);
+    CGFloat cell = floor(avail / (CGFloat)size);
+    if (cell < 1.0) cell = avail / (CGFloat)size;
+    CGFloat gridPx = cell * (CGFloat)size;
+    CGFloat ox = boxRect.origin.x + floor((boxRect.size.width - gridPx) * 0.5);
+    CGFloat oy = boxRect.origin.y + floor((boxRect.size.height - gridPx) * 0.5);
+
+    CGContextSaveGState(ctx);
+    CGContextSetShouldAntialias(ctx, false);
+    CGContextSetRGBFillColor(ctx, 0.0, 0.0, 0.0, alpha);
+    const char *bytes = modules.UTF8String;
+    if (bytes) {
+        for (NSUInteger y = 0; y < size; y++) {
+            NSUInteger rowOff = y * size;
+            for (NSUInteger x = 0; x < size; x++) {
+                if (bytes[rowOff + x] == '1') {
+                    CGContextFillRect(ctx, CGRectMake(ox + (CGFloat)x * cell, oy + (CGFloat)y * cell, cell, cell));
+                }
+            }
+        }
+    }
+    CGContextRestoreGState(ctx);
+}
+
+static void id_host_hud_draw_qr_card(
+    CGContextRef ctx,
+    NSDictionary *card,
+    CGFloat w,
+    CGFloat h,
+    uint64_t nowMs
+) {
+    CGRect rect = id_host_hud_qr_card_rect(card, w, h, nowMs);
+    if (CGRectIsNull(rect)) return;
+    CGFloat alpha = id_annotation_fade_alpha(nowMs, id_host_hud_qr_card_expires_ms(card), 350ULL);
+    if (alpha <= 0.001) return;
+
+    NSUInteger size = [card[@"size"] unsignedIntegerValue];
+    NSString *modules = id_annotation_dict_string(card, @"modules", @"");
+    NSString *title = id_annotation_dict_string(card, @"title", @"网页副屏扫码连接");
+    NSString *url = id_annotation_dict_string(card, @"url", @"");
+    NSString *token = id_annotation_dict_string(card, @"token", @"");
+    NSString *subtitle = id_annotation_dict_string(card, @"subtitle", @"再次按快捷键可关闭");
+
+    id_host_hud_draw_pill_box(
+        rect,
+        16.0,
+        [NSColor colorWithRed:0.06 green:0.09 blue:0.16 alpha:0.93 * alpha],
+        [NSColor colorWithWhite:1.0 alpha:0.24 * alpha],
+        1.25
+    );
+
+    NSMutableParagraphStyle *center = [[NSMutableParagraphStyle alloc] init];
+    center.alignment = NSTextAlignmentCenter;
+    center.lineBreakMode = NSLineBreakByTruncatingMiddle;
+
+    NSDictionary *titleAttrs = @{
+        NSFontAttributeName: [NSFont systemFontOfSize:14.0 weight:NSFontWeightBold],
+        NSForegroundColorAttributeName: [NSColor colorWithWhite:1.0 alpha:0.98 * alpha],
+        NSParagraphStyleAttributeName: center,
+    };
+    [title drawInRect:CGRectMake(rect.origin.x + 14.0, rect.origin.y + 14.0, rect.size.width - 28.0, 22.0)
+       withAttributes:titleAttrs];
+
+    CGFloat qrBoxSize = fmin(208.0, fmin(rect.size.width - 48.0, rect.size.height - 126.0));
+    CGRect qrBox = CGRectMake(
+        rect.origin.x + floor((rect.size.width - qrBoxSize) * 0.5),
+        rect.origin.y + 44.0,
+        qrBoxSize,
+        qrBoxSize
+    );
+    NSBezierPath *whiteBg = [NSBezierPath bezierPathWithRoundedRect:qrBox xRadius:10.0 yRadius:10.0];
+    [[NSColor colorWithWhite:1.0 alpha:alpha] setFill];
+    [whiteBg fill];
+    id_host_hud_draw_qr_modules(ctx, modules, size, qrBox, alpha);
+
+    CGFloat textY = CGRectGetMaxY(qrBox) + 12.0;
+    if (url.length > 0) {
+        NSDictionary *urlAttrs = @{
+            NSFontAttributeName: [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightMedium],
+            NSForegroundColorAttributeName: [NSColor colorWithRed:0.86 green:0.92 blue:1.0 alpha:0.95 * alpha],
+            NSParagraphStyleAttributeName: center,
+        };
+        [url drawInRect:CGRectMake(rect.origin.x + 14.0, textY, rect.size.width - 28.0, 18.0)
+         withAttributes:urlAttrs];
+        textY += 20.0;
+    }
+    if (token.length > 0) {
+        NSString *tokLine = [NSString stringWithFormat:@"口令：%@", token];
+        NSDictionary *tokAttrs = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightSemibold],
+            NSForegroundColorAttributeName: [NSColor colorWithRed:0.55 green:0.92 blue:0.75 alpha:0.96 * alpha],
+            NSParagraphStyleAttributeName: center,
+        };
+        [tokLine drawInRect:CGRectMake(rect.origin.x + 14.0, textY, rect.size.width - 28.0, 18.0)
+             withAttributes:tokAttrs];
+        textY += 20.0;
+    }
+    if (subtitle.length > 0) {
+        NSDictionary *subAttrs = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:11.0 weight:NSFontWeightRegular],
+            NSForegroundColorAttributeName: [NSColor colorWithWhite:0.78 alpha:0.90 * alpha],
+            NSParagraphStyleAttributeName: center,
+        };
+        [subtitle drawInRect:CGRectMake(rect.origin.x + 14.0, textY, rect.size.width - 28.0, 16.0)
+              withAttributes:subAttrs];
+    }
+}
+
 static CGRect id_host_hud_union_rect(CGRect acc, CGRect next) {
     if (CGRectIsNull(next) || next.size.width <= 0.0 || next.size.height <= 0.0) return acc;
     if (CGRectIsNull(acc)) return next;
@@ -1981,6 +2123,7 @@ static CGRect id_host_hud_union_rect(CGRect acc, CGRect next) {
 static CGRect id_host_hud_content_bounds_flipped(
     NSDictionary *shareBadge,
     NSDictionary *statusCard,
+    NSDictionary *qrCard,
     NSDictionary *osd,
     NSDictionary *identify,
     CGSize screenSize,
@@ -1991,6 +2134,7 @@ static CGRect id_host_hud_content_bounds_flipped(
     CGRect bounds = CGRectNull;
     bounds = id_host_hud_union_rect(bounds, id_host_hud_share_badge_rect(shareBadge, w));
     bounds = id_host_hud_union_rect(bounds, id_host_hud_status_card_rect(statusCard, w, nowMs));
+    bounds = id_host_hud_union_rect(bounds, id_host_hud_qr_card_rect(qrCard, w, h, nowMs));
     bounds = id_host_hud_union_rect(bounds, id_host_hud_osd_rect(osd, w, h, nowMs));
     bounds = id_host_hud_union_rect(bounds, id_host_hud_identify_rect(identify, w, h, nowMs));
     if (CGRectIsNull(bounds)) return CGRectNull;
@@ -2018,6 +2162,7 @@ static void id_host_hud_relayout_panel(IDHostHudPanel *panel, uint64_t nowMs);
 @interface IDHostHudView : NSView
 @property (nonatomic, copy) NSDictionary *shareBadge;
 @property (nonatomic, copy) NSDictionary *statusCard;
+@property (nonatomic, copy) NSDictionary *qrCard;
 @property (nonatomic, copy) NSDictionary *osd;
 @property (nonatomic, copy) NSDictionary *identify;
 @property (nonatomic, assign) CGSize displaySize;
@@ -2054,7 +2199,8 @@ static void id_host_hud_relayout_panel(IDHostHudPanel *panel, uint64_t nowMs);
     BOOL identActive = [self.identify isKindOfClass:[NSDictionary class]]
         && id_annotation_dict_u64(self.identify, @"expires_ms") > nowMs;
     BOOL cardActive = id_host_hud_status_card_expires_ms(self.statusCard) > nowMs;
-    return osdActive || identActive || cardActive;
+    BOOL qrActive = id_host_hud_qr_card_expires_ms(self.qrCard) > nowMs;
+    return osdActive || identActive || cardActive || qrActive;
 }
 
 - (BOOL)hasAnyVisibleContentAt:(uint64_t)nowMs {
@@ -2090,11 +2236,12 @@ static void id_host_hud_relayout_panel(IDHostHudPanel *panel, uint64_t nowMs);
     IDHostHudPanel *panel = (IDHostHudPanel *)win;
     if (![self hasAnyVisibleContentAt:nowMs]) {
         id_host_hud_destroy_panel(@(panel.displayID), panel);
-    } else if (self.osd || self.statusCard || self.identify) {
+    } else if (self.osd || self.statusCard || self.qrCard || self.identify) {
         // Timed HUD element expired while persistent shareBadge remains: shrink the panel back
         // down to only the shareBadge pill rect so we do not hold a taller IOSurface backing store.
         self.osd = nil;
         self.statusCard = nil;
+        self.qrCard = nil;
         self.identify = nil;
         id_host_hud_relayout_panel(panel, nowMs);
     }
@@ -2118,6 +2265,9 @@ static void id_host_hud_relayout_panel(IDHostHudPanel *panel, uint64_t nowMs);
     }
     if (self.statusCard) {
         id_host_hud_draw_status_card(self.statusCard, w, nowMs);
+    }
+    if (self.qrCard) {
+        id_host_hud_draw_qr_card(ctx, self.qrCard, w, h, nowMs);
     }
     if (self.osd) {
         id_host_hud_draw_osd(self.osd, w, h, nowMs);
@@ -2178,6 +2328,7 @@ static void id_host_hud_destroy_panel(NSNumber *key, IDHostHudPanel *panel) {
         }
         hv.shareBadge = nil;
         hv.statusCard = nil;
+        hv.qrCard = nil;
         hv.osd = nil;
         hv.identify = nil;
     }
@@ -2200,7 +2351,7 @@ static void id_host_hud_relayout_panel(IDHostHudPanel *panel, uint64_t nowMs) {
     }
     IDHostHudView *hv = panel.hudView;
     CGRect flippedBounds = id_host_hud_content_bounds_flipped(
-        hv.shareBadge, hv.statusCard, hv.osd, hv.identify, screenFrame.size, nowMs
+        hv.shareBadge, hv.statusCard, hv.qrCard, hv.osd, hv.identify, screenFrame.size, nowMs
     );
     if (CGRectIsNull(flippedBounds)) {
         id_host_hud_destroy_panel(@(panel.displayID), panel);
@@ -2246,6 +2397,16 @@ static NSDictionary *id_host_hud_valid_status_card(NSDictionary *obj, uint64_t n
     return (title || lines.count > 0) ? card : nil;
 }
 
+static NSDictionary *id_host_hud_valid_qr_card(NSDictionary *obj, uint64_t nowMs) {
+    NSDictionary *card = id_host_hud_opt_dict(obj, @"qr_card");
+    if (!card || id_host_hud_qr_card_expires_ms(card) <= nowMs) return nil;
+    NSUInteger size = [card[@"size"] isKindOfClass:[NSNumber class]]
+        ? [card[@"size"] unsignedIntegerValue]
+        : 0u;
+    NSString *modules = id_annotation_dict_string(card, @"modules", nil);
+    return (size >= 17u && modules && modules.length >= size * size) ? card : nil;
+}
+
 static void id_host_hud_apply_on_main(uint32_t displayID, NSString *jsonStr) {
     if (!id_annotation_has_gui_session()) return;
     id_annotation_ensure_nsapp();
@@ -2260,6 +2421,7 @@ static void id_host_hud_apply_on_main(uint32_t displayID, NSString *jsonStr) {
     uint64_t nowMs = id_annotation_unix_ms();
     NSDictionary *shareBadge = id_host_hud_valid_text_dict(obj, @"share_badge");
     NSDictionary *statusCard = id_host_hud_valid_status_card(obj, nowMs);
+    NSDictionary *qrCard = id_host_hud_valid_qr_card(obj, nowMs);
     NSDictionary *osd = id_host_hud_valid_timed_dict(obj, @"osd", YES, nowMs);
     NSDictionary *identify = id_host_hud_valid_timed_dict(obj, @"identify", NO, nowMs);
 
@@ -2272,13 +2434,13 @@ static void id_host_hud_apply_on_main(uint32_t displayID, NSString *jsonStr) {
         return;
     }
 
-    if (!shareBadge && !statusCard && !osd && !identify) {
+    if (!shareBadge && !statusCard && !qrCard && !osd && !identify) {
         id_host_hud_destroy_panel(key, panel);
         return;
     }
 
     CGRect flippedBounds = id_host_hud_content_bounds_flipped(
-        shareBadge, statusCard, osd, identify, screenFrame.size, nowMs
+        shareBadge, statusCard, qrCard, osd, identify, screenFrame.size, nowMs
     );
     if (CGRectIsNull(flippedBounds)) {
         id_host_hud_destroy_panel(key, panel);
@@ -2298,6 +2460,7 @@ static void id_host_hud_apply_on_main(uint32_t displayID, NSString *jsonStr) {
     panel.hudView.contentOrigin = flippedBounds.origin;
     panel.hudView.shareBadge = shareBadge;
     panel.hudView.statusCard = statusCard;
+    panel.hudView.qrCard = qrCard;
     panel.hudView.osd = osd;
     panel.hudView.identify = identify;
     [panel.hudView refreshHudTimer];

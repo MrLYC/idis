@@ -170,6 +170,7 @@ const HOTKEY_ACTION_LABELS: Record<GlobalHotkeyActionKind, string> = {
   toggle_privacy_blur: '开关窗口遮罩',
   identify_displays: '识别所有屏幕',
   show_screen_status: '查看当前屏幕状态',
+  show_web_qr: '主屏显示网页连接二维码',
   hotkey: '转发自定义快捷键',
   right_click: '模拟鼠标右键',
   scroll: '垂直滚轮滚动',
@@ -190,7 +191,12 @@ function defaultActionForKind(kind: GlobalHotkeyActionKind, firstPreset: string)
   if (kind === 'toggle_auto_screenshot') return { kind, use_ipad_screen: true };
   if (kind === 'hotkey') return { kind, keys: 'ctrl+left', move_cursor_to_ipad: false };
   if (kind === 'scroll') return { kind, delta: -120 };
-  if (kind === 'toggle_privacy_blur' || kind === 'identify_displays' || kind === 'show_screen_status') return { kind };
+  if (
+    kind === 'toggle_privacy_blur'
+    || kind === 'identify_displays'
+    || kind === 'show_screen_status'
+    || kind === 'show_web_qr'
+  ) return { kind };
   return { kind };
 }
 
@@ -621,6 +627,7 @@ function GlobalHotkeyRow({
               <option value="toggle_privacy_blur">开关窗口遮罩</option>
               <option value="identify_displays">识别所有屏幕</option>
               <option value="show_screen_status">查看当前屏幕状态</option>
+              <option value="show_web_qr">主屏显示网页连接二维码</option>
             </optgroup>
             <optgroup label="键鼠转发（需开启键鼠模式）">
               <option value="hotkey">转发自定义快捷键</option>

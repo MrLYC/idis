@@ -367,6 +367,19 @@ pub struct CaptureErrorNotice {
 
 pub type PowerPortToggleHandler = Arc<dyn Fn(bool) -> bool + Send + Sync>;
 
+/// Result of quick-opening Web sharing for the host main-screen QR HUD hotkey.
+#[derive(Debug, Clone)]
+pub struct QuickWebQrInfo {
+    pub qr_url: String,
+    pub display_url: String,
+    pub token: String,
+    pub opened_now: bool,
+    pub exited_low_power: bool,
+}
+
+pub type QuickOpenWebQrHandler =
+    Arc<dyn Fn() -> std::result::Result<QuickWebQrInfo, String> + Send + Sync>;
+
 /// Live host power status & most recent power-policy transition summary for Web Admin display.
 #[derive(Debug, Clone, Serialize)]
 pub struct PowerPolicyRuntimeSnapshot {
@@ -417,6 +430,19 @@ pub(super) struct HostHudStatusCardState {
     pub duration_ms: u64,
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct HostHudQrCardState {
+    pub display_id: u32,
+    pub title: String,
+    pub subtitle: String,
+    pub url: String,
+    pub token: String,
+    pub size: usize,
+    pub modules: String,
+    pub ts_ms: u64,
+    pub duration_ms: u64,
+}
+
 pub struct SessionRegistry {
     config: AppConfig,
     backend: Arc<dyn DisplayBackend>,
@@ -435,6 +461,7 @@ pub struct SessionRegistry {
     close_web_sharing_handler: Mutex<Option<CloseWebSharingHandler>>,
     power_wifi_toggle_handler: Mutex<Option<PowerPortToggleHandler>>,
     power_web_toggle_handler: Mutex<Option<PowerPortToggleHandler>>,
+    quick_open_web_qr_handler: Mutex<Option<QuickOpenWebQrHandler>>,
     allow_input: AtomicBool,
     allow_annotations: Arc<AtomicBool>,
     annotation_require_approval: AtomicBool,
@@ -462,6 +489,7 @@ pub struct SessionRegistry {
     host_hud_osd: Arc<Mutex<Option<HostHudOsdState>>>,
     host_hud_identify: Mutex<Option<HostHudIdentifyState>>,
     host_hud_status_card: Mutex<Option<HostHudStatusCardState>>,
+    host_hud_qr_card: Mutex<Option<HostHudQrCardState>>,
     client_cursor: Arc<AtomicBool>,
     sidecar_touch: Arc<AtomicBool>,
     web_client_cursor: Arc<AtomicBool>,
@@ -1870,6 +1898,7 @@ impl SessionRegistry {
             close_web_sharing_handler: Mutex::new(None),
             power_wifi_toggle_handler: Mutex::new(None),
             power_web_toggle_handler: Mutex::new(None),
+            quick_open_web_qr_handler: Mutex::new(None),
             allow_input: AtomicBool::new(ctrl.allow_input),
             allow_annotations: Arc::new(AtomicBool::new(extra.allow_annotations)),
             annotation_require_approval: AtomicBool::new(extra.annotation_require_approval),
@@ -1897,6 +1926,7 @@ impl SessionRegistry {
             host_hud_osd,
             host_hud_identify: Mutex::new(None),
             host_hud_status_card: Mutex::new(None),
+            host_hud_qr_card: Mutex::new(None),
             client_cursor: Arc::new(AtomicBool::new(ctrl.client_cursor)),
             sidecar_touch: Arc::new(AtomicBool::new(ctrl.sidecar_touch)),
             web_client_cursor: Arc::new(AtomicBool::new(ctrl.web_client_cursor)),
@@ -2701,6 +2731,12 @@ impl SessionRegistry {
     /// viewer passcode, disconnect active Web viewers, and immediately close the viewer port.
     pub fn set_close_web_sharing_handler(&self, handler: CloseWebSharingHandler) {
         *self.close_web_sharing_handler.lock().unwrap() = Some(handler);
+    }
+
+    /// Install a hook invoked by the `show_web_qr` global hotkey to quickly start Web sharing
+    /// (preferring LAN IPv4) and return the scannable URL + passcode for the main-display HUD.
+    pub fn set_quick_open_web_qr_handler(&self, handler: QuickOpenWebQrHandler) {
+        *self.quick_open_web_qr_handler.lock().unwrap() = Some(handler);
     }
 
     fn notify_cancel_pending(&self, session_id: Option<u64>, addr: Option<&str>) {

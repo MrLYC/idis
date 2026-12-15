@@ -627,6 +627,7 @@ export type GlobalHotkeyActionKind =
   | 'toggle_privacy_blur'
   | 'identify_displays'
   | 'show_screen_status'
+  | 'show_web_qr'
   | 'hotkey'
   | 'right_click'
   | 'scroll';

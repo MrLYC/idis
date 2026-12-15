@@ -1790,6 +1790,8 @@ console.log('PASS [4/6]: Trust policy draft/confirm, copy discipline & gesture b
       && bridgeSrc.includes('[panel close];')
       && bridgeSrc.includes('id_host_hud_content_bounds_flipped')
       && bridgeSrc.includes('id_host_hud_cocoa_panel_frame')
+      && bridgeSrc.includes('id_host_hud_draw_qr_card')
+      && bridgeSrc.includes('id_host_hud_qr_card_rect')
       && bridgeSrc.includes('id_macos_reclaim_idle_memory')
       && bridgeSrc.includes('malloc_zone_pressure_relief(NULL, 0)'),
     'macos/bridge.m must destroy idle overlay panels, size IDHostHudPanel to active HUD bounds, pin overlays to 8-bit sRGB (RGBA8Uint), and call malloc_zone_pressure_relief(NULL, 0)'

@@ -15,6 +15,7 @@
 
 mod auth_store;
 mod http;
+mod login_challenge;
 mod log_buffer;
 mod p2p;
 mod routes;
@@ -118,7 +119,7 @@ pub(super) const MAX_WS_CONTROL_PAYLOAD: u64 = 125;
 pub(super) const HTTP_REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 pub(super) const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
-const RATE_LIMIT_MAX_FAILS: usize = 8;
+pub(super) const AUTH_BAN_REDIRECT_URL: &str = "https://example.com";
 const PENDING_APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
 const LAN_IP_CACHE_TTL: Duration = Duration::from_secs(15);
 
@@ -190,9 +191,32 @@ struct PreviewSession {
 }
 
 struct LoginFailureState {
-    attempts: Vec<Instant>,
+    attempts: std::collections::VecDeque<Instant>,
+    strikes: u32,
+    banned_until: Option<Instant>,
+    last_activity_at: Instant,
     last_listen_ip: IpAddr,
+    last_is_admin_scope: bool,
     last_rate_limit_logged_at: Option<Instant>,
+}
+
+impl LoginFailureState {
+    fn new(listen_ip: IpAddr, is_admin_scope: bool, now: Instant) -> Self {
+        Self {
+            attempts: std::collections::VecDeque::new(),
+            strikes: 0,
+            banned_until: None,
+            last_activity_at: now,
+            last_listen_ip: listen_ip,
+            last_is_admin_scope: is_admin_scope,
+            last_rate_limit_logged_at: None,
+        }
+    }
+
+    fn ban_remaining(&self, now: Instant) -> Option<Duration> {
+        self.banned_until
+            .and_then(|until| until.checked_duration_since(now))
+    }
 }
 
 struct WebState {
@@ -213,12 +237,14 @@ struct WebState {
     /// `?token=` WebSockets and logins can never survive token rotation.
     view_token_gen: AtomicU64,
     auth_store: Mutex<auth_store::PersistentAuthStore>,
+    login_challenges: Mutex<login_challenge::LoginChallengeStore>,
+    login_key_cache: Mutex<login_challenge::LoginKeyCache>,
     viewer_sessions: Mutex<HashMap<String, u64>>,
     preview_tickets: Mutex<HashMap<String, PreviewTicket>>,
     preview_sessions: Mutex<HashMap<String, PreviewSession>>,
     web_once_approved: Mutex<HashMap<String, u64>>,
     web_once_control: Mutex<HashMap<String, u64>>,
-    login_failures: Mutex<HashMap<(IpAddr, bool), LoginFailureState>>,
+    login_failures: Mutex<HashMap<IpAddr, LoginFailureState>>,
     debug_event_rates: Mutex<HashMap<IpAddr, (Instant, u32)>>,
     lan_ip_cache: Mutex<Option<(Instant, Vec<String>)>>,
     qr_svg_cache: Mutex<HashMap<String, String>>,
@@ -366,59 +392,105 @@ impl WebState {
         fresh
     }
 
-    fn check_rate_limit(&self, ip: IpAddr, is_admin_scope: bool) -> bool {
+    /// Whether `ip` currently has an active exponential-backoff ban. Once a ban expires, the
+    /// failure window is cleared while `strikes` is retained so the next offense escalates.
+    fn is_ip_banned(&self, ip: IpAddr) -> bool {
         let mut map = self.login_failures.lock().unwrap();
-        let key = (ip, is_admin_scope);
-        let Some(entry) = map.get_mut(&key) else {
-            return true;
+        let Some(entry) = map.get_mut(&ip) else {
+            return false;
         };
-        entry.attempts.retain(|t| t.elapsed() < RATE_LIMIT_WINDOW);
-        let allowed = entry.attempts.len() < RATE_LIMIT_MAX_FAILS;
-        if entry.attempts.is_empty() {
-            map.remove(&key);
+        if entry.ban_remaining(Instant::now()).is_some() {
+            return true;
         }
-        allowed
+        if entry.banned_until.is_some() {
+            entry.banned_until = None;
+            entry.attempts.clear();
+        }
+        false
     }
 
-    fn record_login_failure(&self, ip: IpAddr, is_admin_scope: bool, listen_ip: IpAddr) {
-        let mut map = self.login_failures.lock().unwrap();
-        let key = (ip, is_admin_scope);
-        if map.len() >= MAX_RATE_LIMIT_IPS && !map.contains_key(&key) {
-            map.retain(|_, entry| {
-                entry.attempts.retain(|t| t.elapsed() < RATE_LIMIT_WINDOW);
-                !entry.attempts.is_empty()
-            });
-            if map.len() >= MAX_RATE_LIMIT_IPS {
-                // Evict the entry whose newest failure is oldest.
-                if let Some(oldest_key) = map
-                    .iter()
-                    .min_by_key(|(_, entry)| entry.attempts.last().copied())
-                    .map(|(k, _)| *k)
-                {
-                    map.remove(&oldest_key);
-                }
+    fn check_rate_limit(&self, ip: IpAddr, _is_admin_scope: bool) -> bool {
+        !self.is_ip_banned(ip)
+    }
+
+    fn evict_login_failures_if_needed(
+        map: &mut HashMap<IpAddr, LoginFailureState>,
+        cooldown: Duration,
+        now: Instant,
+    ) {
+        if map.len() < MAX_RATE_LIMIT_IPS {
+            return;
+        }
+        map.retain(|_, entry| {
+            if entry.ban_remaining(now).is_some() {
+                return true;
+            }
+            while entry.attempts.front().is_some_and(|t| now.duration_since(*t) >= cooldown) {
+                entry.attempts.pop_front();
+            }
+            !entry.attempts.is_empty()
+                || now.saturating_duration_since(entry.last_activity_at)
+                    < Duration::from_secs(crate::user_config::MAX_AUTH_BAN_SECS)
+        });
+        if map.len() >= MAX_RATE_LIMIT_IPS {
+            if let Some(oldest_ip) = map
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_activity_at)
+                .map(|(k, _)| *k)
+            {
+                map.remove(&oldest_ip);
             }
         }
-        let entry = map.entry(key).or_insert_with(|| LoginFailureState {
-            attempts: Vec::new(),
-            last_listen_ip: listen_ip,
-            last_rate_limit_logged_at: None,
-        });
-        entry.attempts.retain(|t| t.elapsed() < RATE_LIMIT_WINDOW);
-        entry.attempts.push(Instant::now());
-        entry.last_listen_ip = listen_ip;
     }
 
-    /// Returns `true` at most once per `RATE_LIMIT_WINDOW` per `(peer_ip, scope)` so brute-force
+    /// Record a passcode failure for `ip` within the configured cooldown window.
+    /// Returns `true` only when this failure reaches the limit and triggers a new backoff ban.
+    fn record_login_failure(&self, ip: IpAddr, is_admin_scope: bool, listen_ip: IpAddr) -> bool {
+        let cooldown_secs = self.registry.auth_fail_cooldown_secs();
+        let max_attempts = self.registry.auth_fail_max_attempts();
+        let cooldown = Duration::from_secs(cooldown_secs);
+        let now = Instant::now();
+        let mut map = self.login_failures.lock().unwrap();
+        if !map.contains_key(&ip) {
+            Self::evict_login_failures_if_needed(&mut map, cooldown, now);
+        }
+        let entry = map
+            .entry(ip)
+            .or_insert_with(|| LoginFailureState::new(listen_ip, is_admin_scope, now));
+        entry.last_activity_at = now;
+        entry.last_listen_ip = listen_ip;
+        entry.last_is_admin_scope = is_admin_scope;
+        if entry.ban_remaining(now).is_some() {
+            return false;
+        }
+        if entry.banned_until.is_some() {
+            entry.banned_until = None;
+            entry.attempts.clear();
+        }
+        while entry.attempts.front().is_some_and(|t| now.duration_since(*t) >= cooldown) {
+            entry.attempts.pop_front();
+        }
+        entry.attempts.push_back(now);
+        if entry.attempts.len() < max_attempts as usize {
+            return false;
+        }
+        entry.attempts.clear();
+        entry.strikes = entry.strikes.saturating_add(1);
+        let ban_secs = crate::user_config::auth_fail_backoff_secs(cooldown_secs, max_attempts, entry.strikes);
+        entry.banned_until = Some(now + Duration::from_secs(ban_secs));
+        true
+    }
+
+    /// Returns `true` at most once per `RATE_LIMIT_WINDOW` per `peer_ip` so brute-force
     /// floods emit a structured `[IDIS-1205]` audit/diagnostic event without flooding logs.
     fn should_emit_rate_limit_log(
         &self,
         ip: IpAddr,
-        is_admin_scope: bool,
+        _is_admin_scope: bool,
         listen_ip: IpAddr,
     ) -> bool {
         let mut map = self.login_failures.lock().unwrap();
-        let Some(entry) = map.get_mut(&(ip, is_admin_scope)) else {
+        let Some(entry) = map.get_mut(&ip) else {
             return true;
         };
         entry.last_listen_ip = listen_ip;
@@ -432,7 +504,7 @@ impl WebState {
         should_log
     }
 
-    /// Lazily count currently rate-limited source IPs grouped by `(listen_ip, scope)` for `/metrics`.
+    /// Lazily count currently banned source IPs grouped by `(listen_ip, scope)` for `/metrics`.
     /// Always seeds the active Admin/Viewer listener IP(s) with 0 so alert queries never see gaps.
     fn rate_limited_ip_counts(&self) -> Vec<(String, &'static str, usize)> {
         let mut grouped: std::collections::BTreeMap<(String, &'static str), usize> =
@@ -441,27 +513,29 @@ impl WebState {
         if let Some(vaddr) = self.viewer_addr() {
             grouped.insert((crate::metrics::canonical_listen_ip(vaddr.ip()), "viewer"), 0);
         }
+        let now = Instant::now();
+        let cooldown = Duration::from_secs(self.registry.auth_fail_cooldown_secs());
         let mut map = self.login_failures.lock().unwrap();
-        map.retain(|_, entry| {
-            entry.attempts.retain(|t| t.elapsed() < RATE_LIMIT_WINDOW);
-            !entry.attempts.is_empty()
-        });
-        for (&(_peer_ip, is_admin_scope), entry) in map.iter() {
-            if entry.attempts.len() >= RATE_LIMIT_MAX_FAILS {
-                let scope = if is_admin_scope { "admin" } else { "viewer" };
+        for entry in map.values_mut() {
+            if entry.ban_remaining(now).is_some() {
+                let scope = if entry.last_is_admin_scope { "admin" } else { "viewer" };
                 let listen_lbl = crate::metrics::canonical_listen_ip(entry.last_listen_ip);
                 *grouped.entry((listen_lbl, scope)).or_insert(0) += 1;
+            } else {
+                entry.banned_until = None;
             }
         }
+        Self::evict_login_failures_if_needed(&mut map, cooldown, now);
         grouped
             .into_iter()
             .map(|((ip, scope), count)| (ip, scope, count))
             .collect()
     }
 
-    fn clear_login_failures(&self, ip: IpAddr, is_admin_scope: bool) {
+    /// Reset both the failure counter and the backoff strike count on a successful login.
+    fn clear_login_failures(&self, ip: IpAddr, _is_admin_scope: bool) {
         let mut map = self.login_failures.lock().unwrap();
-        map.remove(&(ip, is_admin_scope));
+        map.remove(&ip);
     }
 
     fn create_admin_session_with_ttl(&self) -> (String, u64) {
@@ -507,6 +581,24 @@ impl WebState {
         self.auth_store.lock().unwrap().verify_admin_cookie(
             tok,
             now,
+            max_ttl,
+            self.admin_token.as_deref(),
+            self.admin_token_explicit,
+        )
+    }
+
+    /// Verify the admin cookie and, when due, rotate its jti (see `auth_store::verify_and_rotate`).
+    fn verify_admin_cookie_rotating(
+        &self,
+        token: Option<&str>,
+    ) -> (bool, Option<auth_store::RotatedCookie>) {
+        let Some(tok) = token else {
+            return (false, None);
+        };
+        let max_ttl = self.registry.admin_cookie_ttl_secs().max(3600);
+        self.auth_store.lock().unwrap().verify_and_rotate(
+            tok,
+            unix_now_secs(),
             max_ttl,
             self.admin_token.as_deref(),
             self.admin_token_explicit,
@@ -2129,6 +2221,8 @@ pub fn start_web_server_with_options(
         view_token: Mutex::new(view_token),
         view_token_gen: AtomicU64::new(1),
         auth_store: Mutex::new(auth_store),
+        login_challenges: Mutex::new(Default::default()),
+        login_key_cache: Mutex::new(Default::default()),
         viewer_sessions: Mutex::new(HashMap::new()),
         preview_tickets: Mutex::new(HashMap::new()),
         preview_sessions: Mutex::new(HashMap::new()),
@@ -2416,6 +2510,96 @@ mod tests {
             st.viewer_addr().is_none(),
             "overdue Web viewer port must auto-close promptly on wake after overnight sleep"
         );
+
+        stop.store(true, Ordering::SeqCst);
+        web.stop();
+    }
+
+    #[test]
+    fn auth_fail_backoff_ban_expiry_and_success_reset() {
+        use super::*;
+        use clap::Parser;
+        let mut cfg = crate::config::AppConfig::try_parse_from(["idis"]).unwrap();
+        cfg.config_file = Some("none".to_string());
+        let reg = Arc::new(SessionRegistry::new(
+            cfg,
+            Arc::new(crate::platform::mock::MockBackend::new()),
+        ));
+        reg.set_auth_fail_cooldown_secs(1);
+        reg.set_auth_fail_max_attempts(2);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut web = start_web_server(
+            "127.0.0.1:0",
+            Some("adm".to_string()),
+            Some("vw".to_string()),
+            reg,
+            LogBuffer::new(),
+            stop.clone(),
+        )
+        .unwrap();
+        let st = web.state.clone();
+        let ip: IpAddr = "192.0.2.55".parse().unwrap();
+
+        // Attempt 1 fails, attempt 2 reaches limit -> strike 1 ban (~2s).
+        assert!(!st.record_login_failure(ip, true, ip));
+        assert!(st.check_rate_limit(ip, true));
+        assert!(st.record_login_failure(ip, true, ip));
+        assert!(st.is_ip_banned(ip));
+        assert!(!st.check_rate_limit(ip, true));
+        assert!(st
+            .rate_limited_ip_counts()
+            .contains(&("192.0.2.55".to_string(), "admin", 1)));
+        assert!(st.should_emit_rate_limit_log(ip, true, ip));
+        assert!(!st.should_emit_rate_limit_log(ip, true, ip));
+        let strike1_remaining = {
+            let map = st.login_failures.lock().unwrap();
+            map.get(&ip).unwrap().ban_remaining(Instant::now()).unwrap()
+        };
+        assert!(strike1_remaining <= Duration::from_secs(2) && strike1_remaining > Duration::from_millis(1500));
+
+        // Expire strike 1 ban without a successful login -> next ban doubles to ~4s (strike 2).
+        st.login_failures.lock().unwrap().get_mut(&ip).unwrap().banned_until = Some(Instant::now());
+        assert!(!st.is_ip_banned(ip));
+        assert_eq!(st.login_failures.lock().unwrap().get(&ip).unwrap().strikes, 1);
+        assert!(!st.record_login_failure(ip, true, ip));
+        assert!(st.record_login_failure(ip, false, ip));
+        let strike2_remaining = {
+            let map = st.login_failures.lock().unwrap();
+            map.get(&ip).unwrap().ban_remaining(Instant::now()).unwrap()
+        };
+        assert!(strike2_remaining <= Duration::from_secs(4) && strike2_remaining > Duration::from_millis(3500));
+
+        // Successful login after ban expiry clears both attempts and strike count.
+        st.login_failures.lock().unwrap().get_mut(&ip).unwrap().banned_until = Some(Instant::now());
+        assert!(!st.is_ip_banned(ip));
+        st.clear_login_failures(ip, true);
+        assert!(st.login_failures.lock().unwrap().get(&ip).is_none());
+        assert!(!st.record_login_failure(ip, true, ip));
+        assert!(st.record_login_failure(ip, true, ip));
+        let reset_remaining = {
+            let map = st.login_failures.lock().unwrap();
+            map.get(&ip).unwrap().ban_remaining(Instant::now()).unwrap()
+        };
+        assert!(reset_remaining <= Duration::from_secs(2) && reset_remaining > Duration::from_millis(1500));
+
+        // Sliding cooldown window: failures older than cooldown_secs do not accumulate.
+        let ip2: IpAddr = "192.0.2.56".parse().unwrap();
+        assert!(!st.record_login_failure(ip2, false, ip2));
+        {
+            let mut map = st.login_failures.lock().unwrap();
+            let e = map.get_mut(&ip2).unwrap();
+            e.attempts[0] = Instant::now() - Duration::from_secs(2);
+        }
+        assert!(!st.record_login_failure(ip2, false, ip2), "expired failure must be evicted");
+        assert!(!st.is_ip_banned(ip2));
+        assert!(st.record_login_failure(ip2, false, ip2));
+
+        // Bounded map: flooding > 1024 IPs never exceeds MAX_RATE_LIMIT_IPS.
+        for i in 0..(MAX_RATE_LIMIT_IPS + 32) {
+            let flood_ip = IpAddr::V4(std::net::Ipv4Addr::from((0xC000_0000u32).wrapping_add(i as u32)));
+            st.record_login_failure(flood_ip, true, ip);
+        }
+        assert!(st.login_failures.lock().unwrap().len() <= MAX_RATE_LIMIT_IPS);
 
         stop.store(true, Ordering::SeqCst);
         web.stop();

@@ -59,6 +59,11 @@ pub fn tier_spec(tier: u8) -> AbrTierSpec {
     ABR_LADDER[(tier as usize).min(ABR_LADDER.len() - 1)]
 }
 
+/// `round(v * pct / 100)` computed in u64 so hostile/garbled base values cannot overflow u32.
+fn scale_pct_u32(v: u32, pct: u8) -> u32 {
+    ((u64::from(v) * u64::from(pct) + 50) / 100) as u32
+}
+
 /// Concrete streaming parameters derived from base user settings and an ABR tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct AbrTargets {
@@ -78,14 +83,14 @@ impl AbrTargets {
     ) -> Self {
         let spec = tier_spec(tier);
         let floor = base_fps.clamp(5, 10);
-        let fps = ((base_fps.max(5) * spec.fps_pct as u32 + 50) / 100).clamp(floor, 120);
+        let fps = scale_pct_u32(base_fps.max(5), spec.fps_pct).clamp(floor, 120);
         let bitrate_mbps =
-            ((base_bitrate_mbps.max(2) * spec.bitrate_pct as u32 + 50) / 100).clamp(2, 60);
+            scale_pct_u32(base_bitrate_mbps.max(2), spec.bitrate_pct).clamp(2, 60);
         let base_edge = (base_max_pixel_edge.max(640)) & !1;
         let max_pixel_edge = if spec.scale_pct >= 100 {
             base_edge
         } else {
-            let scaled = (base_edge * spec.scale_pct as u32 + 50) / 100;
+            let scaled = scale_pct_u32(base_edge, spec.scale_pct);
             (scaled & !1).clamp(640, base_edge)
         };
         Self {
@@ -1089,5 +1094,20 @@ mod tests {
         // USB stays tight at (4, 180ms) regardless.
         let usb = InFlightController::new(true, t0);
         assert_eq!(usb.suggested_pending_budget(), (4, Duration::from_millis(180)));
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// For ALL u32 inputs, `AbrTargets::compute` neither overflows nor leaves its documented bounds.
+    #[kani::proof]
+    fn abr_targets_total_and_bounded() {
+        let tier: u8 = kani::any();
+        let t = AbrTargets::compute(tier, kani::any(), kani::any(), kani::any());
+        assert!((5..=120).contains(&t.fps));
+        assert!((2..=60).contains(&t.bitrate_mbps));
+        assert!(t.max_pixel_edge >= 640 && t.max_pixel_edge % 2 == 0);
     }
 }

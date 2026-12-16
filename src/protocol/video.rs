@@ -124,3 +124,21 @@ mod tests {
         assert_eq!(&pkt4[h4.payload_offset..], &annexb);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Parsing any packet up to 20 bytes never panics and keeps `payload_offset` in bounds.
+    #[kani::proof]
+    #[kani::unwind(22)]
+    fn parse_video_header_is_total_and_in_bounds() {
+        let bytes: [u8; 20] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        if let Some(p) = parse_video_header(&bytes[..len]) {
+            assert!(p.payload_offset <= len);
+            assert!(p.header_len >= 13);
+        }
+    }
+}

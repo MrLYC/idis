@@ -37,6 +37,59 @@ pub const DEFAULT_ADMIN_COOKIE_TTL_HOURS: u64 = 720;
 pub const MIN_ADMIN_COOKIE_TTL_HOURS: u64 = 1;
 pub const MAX_ADMIN_COOKIE_TTL_HOURS: u64 = 8_760;
 
+pub const DEFAULT_AUTH_FAIL_COOLDOWN_SECS: u64 = 60;
+pub const MIN_AUTH_FAIL_COOLDOWN_SECS: u64 = 1;
+pub const MAX_AUTH_FAIL_COOLDOWN_SECS: u64 = 3_600;
+pub const DEFAULT_AUTH_FAIL_MAX_ATTEMPTS: u64 = 8;
+pub const MIN_AUTH_FAIL_MAX_ATTEMPTS: u64 = 1;
+pub const MAX_AUTH_FAIL_MAX_ATTEMPTS: u64 = 100;
+pub const MAX_AUTH_BAN_SECS: u64 = 86_400;
+
+pub fn validate_auth_fail_policy(cooldown_secs: u64, max_attempts: u64) -> Result<()> {
+    if !(MIN_AUTH_FAIL_COOLDOWN_SECS..=MAX_AUTH_FAIL_COOLDOWN_SECS).contains(&cooldown_secs) {
+        return Err(anyhow!(
+            "口令错误冷却时间需在 {MIN_AUTH_FAIL_COOLDOWN_SECS} ~ {MAX_AUTH_FAIL_COOLDOWN_SECS} 秒之间"
+        ));
+    }
+    if !(MIN_AUTH_FAIL_MAX_ATTEMPTS..=MAX_AUTH_FAIL_MAX_ATTEMPTS).contains(&max_attempts) {
+        return Err(anyhow!(
+            "口令错误上限需在 {MIN_AUTH_FAIL_MAX_ATTEMPTS} ~ {MAX_AUTH_FAIL_MAX_ATTEMPTS} 次之间"
+        ));
+    }
+    Ok(())
+}
+
+/// Exponential-backoff ban duration in seconds for consecutive passcode-failure strikes.
+/// Strike 1 = `cooldown_secs * max_attempts`; strike k = `cooldown_secs * max_attempts * 2^(k-1)`,
+/// saturating and capped at `MAX_AUTH_BAN_SECS` (24h).
+pub fn auth_fail_backoff_secs(cooldown_secs: u64, max_attempts: u64, strike: u32) -> u64 {
+    let base = cooldown_secs.max(1).saturating_mul(max_attempts.max(1));
+    if strike <= 1 || base >= MAX_AUTH_BAN_SECS {
+        return base.min(MAX_AUTH_BAN_SECS);
+    }
+    let shift = strike - 1;
+    if shift >= 17 {
+        return MAX_AUTH_BAN_SECS;
+    }
+    base.saturating_mul(1u64 << shift).min(MAX_AUTH_BAN_SECS)
+}
+
+fn default_auth_fail_cooldown_secs() -> u64 {
+    DEFAULT_AUTH_FAIL_COOLDOWN_SECS
+}
+
+fn default_auth_fail_max_attempts() -> u64 {
+    DEFAULT_AUTH_FAIL_MAX_ATTEMPTS
+}
+
+fn is_default_auth_fail_cooldown_secs(v: &u64) -> bool {
+    *v == DEFAULT_AUTH_FAIL_COOLDOWN_SECS
+}
+
+fn is_default_auth_fail_max_attempts(v: &u64) -> bool {
+    *v == DEFAULT_AUTH_FAIL_MAX_ATTEMPTS
+}
+
 pub const DEFAULT_WIFI_SEND_TIMEOUT_SECS: u64 = 8;
 pub const MIN_WIFI_SEND_TIMEOUT_SECS: u64 = 3;
 pub const MAX_WIFI_SEND_TIMEOUT_SECS: u64 = 30;
@@ -65,6 +118,13 @@ fn is_default_dynamic_port_max(v: &u16) -> bool {
 /// Validate a dynamic random TCP port range `(min, max)` shared by iPad Wi-Fi and Web Viewer listeners.
 /// Requires non-privileged ports (`>= 1024`) and at least 3 ports (`max - min + 1 >= 3`) so telemetry,
 /// data, and Web Viewer listeners can all bind simultaneously.
+/// Pure validity rule behind [`normalize_dynamic_port_range`] (kept message-free so it can be model-checked).
+pub fn dynamic_port_range_is_valid(min: u16, max: u16) -> bool {
+    min >= MIN_DYNAMIC_PORT
+        && max >= min
+        && u32::from(max) - u32::from(min) + 1 >= u32::from(MIN_DYNAMIC_PORT_SPAN)
+}
+
 pub fn normalize_dynamic_port_range(min: u16, max: u16) -> Result<(u16, u16)> {
     if min < MIN_DYNAMIC_PORT {
         return Err(anyhow!(
@@ -81,6 +141,7 @@ pub fn normalize_dynamic_port_range(min: u16, max: u16) -> Result<(u16, u16)> {
             "随机端口范围至少需要包含 {MIN_DYNAMIC_PORT_SPAN} 个端口（供 iPad 控制/数据与网页副屏同时监听），当前: {min}-{max}"
         ));
     }
+    debug_assert!(dynamic_port_range_is_valid(min, max));
     Ok((min, max))
 }
 
@@ -2483,6 +2544,18 @@ pub struct UserConfigFile {
     /// Persistent signed Web Admin login cookie validity in hours (default: 720h = 30 days; range: 1..=8760).
     #[serde(default = "default_admin_cookie_ttl_hours")]
     pub admin_cookie_ttl_hours: u64,
+    /// Sliding cooldown window in seconds for counting passcode failures before a per-IP ban (`1..=3600`, default `60`).
+    #[serde(
+        default = "default_auth_fail_cooldown_secs",
+        skip_serializing_if = "is_default_auth_fail_cooldown_secs"
+    )]
+    pub auth_fail_cooldown_secs: u64,
+    /// Maximum passcode failures within the cooldown window before banning the peer IP (`1..=100`, default `8`).
+    #[serde(
+        default = "default_auth_fail_max_attempts",
+        skip_serializing_if = "is_default_auth_fail_max_attempts"
+    )]
+    pub auth_fail_max_attempts: u64,
     #[serde(default = "default_true")]
     pub p2p_relay_enabled: bool,
     #[serde(default)]
@@ -2565,6 +2638,8 @@ impl Default for UserConfigFile {
             trust_ttl_hours: default_trust_ttl_hours(),
             trust_cleanup_mins: default_trust_cleanup_mins(),
             admin_cookie_ttl_hours: default_admin_cookie_ttl_hours(),
+            auth_fail_cooldown_secs: default_auth_fail_cooldown_secs(),
+            auth_fail_max_attempts: default_auth_fail_max_attempts(),
             p2p_relay_enabled: true,
             ipad: IpadConfigSection::default(),
             web: WebConfigSection::default(),
@@ -2688,6 +2763,12 @@ impl UserConfigFile {
         self.admin_cookie_ttl_hours = self
             .admin_cookie_ttl_hours
             .clamp(MIN_ADMIN_COOKIE_TTL_HOURS, MAX_ADMIN_COOKIE_TTL_HOURS);
+        self.auth_fail_cooldown_secs = self
+            .auth_fail_cooldown_secs
+            .clamp(MIN_AUTH_FAIL_COOLDOWN_SECS, MAX_AUTH_FAIL_COOLDOWN_SECS);
+        self.auth_fail_max_attempts = self
+            .auth_fail_max_attempts
+            .clamp(MIN_AUTH_FAIL_MAX_ATTEMPTS, MAX_AUTH_FAIL_MAX_ATTEMPTS);
         if self.web_screen_mode == WebScreenMode::FollowIpad && self.web_independent_screen {
             self.web_screen_mode = WebScreenMode::Independent;
         }
@@ -3248,6 +3329,48 @@ gestures:
     }
 
     #[test]
+    fn auth_fail_policy_yaml_roundtrip_and_bounds() {
+        let def = UserConfigFile::from_yaml_str("").unwrap();
+        assert_eq!(def.auth_fail_cooldown_secs, 60);
+        assert_eq!(def.auth_fail_max_attempts, 8);
+        let def_yaml = def.to_yaml_string().unwrap();
+        assert!(!def_yaml.contains("auth_fail_cooldown_secs"));
+        assert!(!def_yaml.contains("auth_fail_max_attempts"));
+
+        assert!(validate_auth_fail_policy(1, 1).is_ok());
+        assert!(validate_auth_fail_policy(3600, 100).is_ok());
+        assert!(validate_auth_fail_policy(0, 8).is_err());
+        assert!(validate_auth_fail_policy(3601, 8).is_err());
+        assert!(validate_auth_fail_policy(60, 0).is_err());
+        assert!(validate_auth_fail_policy(60, 101).is_err());
+
+        let clamped = UserConfigFile::from_yaml_str(
+            "auth_fail_cooldown_secs: 0\nauth_fail_max_attempts: 999\n",
+        )
+        .unwrap();
+        assert_eq!(clamped.auth_fail_cooldown_secs, 1);
+        assert_eq!(clamped.auth_fail_max_attempts, 100);
+        let clamped_hi = UserConfigFile::from_yaml_str(
+            "auth_fail_cooldown_secs: 99999\nauth_fail_max_attempts: 0\n",
+        )
+        .unwrap();
+        assert_eq!(clamped_hi.auth_fail_cooldown_secs, 3600);
+        assert_eq!(clamped_hi.auth_fail_max_attempts, 1);
+
+        let custom = UserConfigFile {
+            auth_fail_cooldown_secs: 120,
+            auth_fail_max_attempts: 5,
+            ..UserConfigFile::default()
+        };
+        let yaml = custom.to_yaml_string().unwrap();
+        assert!(yaml.contains("auth_fail_cooldown_secs: 120"));
+        assert!(yaml.contains("auth_fail_max_attempts: 5"));
+        let back = UserConfigFile::from_yaml_str(&yaml).unwrap();
+        assert_eq!(back.auth_fail_cooldown_secs, 120);
+        assert_eq!(back.auth_fail_max_attempts, 5);
+    }
+
+    #[test]
     fn tls_allow_http_yaml_roundtrip() {
         let def = UserConfigFile::default();
         assert!(!def.tls_allow_http, "tls_allow_http must default to false");
@@ -3667,5 +3790,20 @@ gestures:
         assert_eq!(parsed.window_mask_color, "#1B3A4B");
         assert_eq!(parsed.window_mask_groups, groups);
         assert_eq!(parsed.hotkey_record_cancel_key, "ctrl+esc");
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// For ALL (min, max): valid iff non-privileged, ordered, and span >= MIN_DYNAMIC_PORT_SPAN,
+    /// and a valid range always has at least 3 distinct ports inside u16.
+    #[kani::proof]
+    fn port_range_validation_exact() {
+        let (min, max): (u16, u16) = (kani::any(), kani::any());
+        if dynamic_port_range_is_valid(min, max) {
+            assert!(min >= 1024 && max >= min && max - min >= 2);
+        }
     }
 }

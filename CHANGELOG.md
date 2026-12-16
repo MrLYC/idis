@@ -2,6 +2,23 @@
 
 All notable changes to `idis` are documented in this file.
 
+## [Unreleased]
+
+### 体验优化与新增能力
+- **可配置口令防爆破与指数退避跳转**：全局配置新增「口令错误冷却时间」（`auth_fail_cooldown_secs`，默认 60 秒，1~3600）与「口令错误上限」（`auth_fail_max_attempts`，默认 8 次，1~100）；冷却窗口内管理端 / 网页副屏口令错误达到上限后，按来源 IP 触发指数退避临时封禁（第 k 次封禁 `cooldown × max_attempts × 2^(k-1)` 秒，上限 24 小时），封禁期间该 IP 的所有 HTTP 请求在路由前统一返回 `302 Found` 跳转 `https://example.com`，登录成功后自动清零计数与封禁次数。
+
+### 修复与加固
+- **登录口令不再明文传输**：挑战-响应 + 加盐 PBKDF2；旧明文登录接口移除，旧版 CLI 需升级。
+- **管理端会话 ID 定期轮换**：管理端会话 ID 每 15 分钟轮换（旧 ID 30 秒宽限，总有效期不变）。
+- **ABR 参数极端值乘法溢出**：`AbrTargets::compute` 在基础帧率 / 码率 / 像素边过大时发生 u32 乘法溢出（debug panic、release 静默回绕），改用 u64 计算；新增 proptest 属性测试与 Kani 证明（对全部 u32 输入成立）。
+- **依赖安全**：`serde_json` 升级到 1.0.157，修复 3 个 RustSec 公告（含网络可达的解析栈溢出 DoS）。
+
+- **自检补强**：新增 `IDIS-1206 HandshakeDeclinedByPolicy`（配额满 / 省电仅信任设备 / 免确认 / 拒绝，对端地址脱敏），iPad 被策略拒连时自检不再显示一切正常；管理端绑定非回环地址且未启用 TLS 时报告明文传输警告；usbmuxd 重连改为 3s→60s 指数退避，连续失败 20 次后从提示升级为警告。
+
+### 工程与质量
+- 新增 `tests/property_invariants.rs`（视频包头 / keyed-archive / 消息解码 / ABR / 端口范围属性测试）与 8 个 Kani 证明。
+- 新增每周 `cargo audit`（`audit.yml`）与 Kani（`kani.yml`）CI；`pre-push` 增加属性测试。
+
 ## [v0.8.5] - 2026-12-15
 
 ### 性能与低功耗大幅优化（macOS 空闲内存与输入路径）

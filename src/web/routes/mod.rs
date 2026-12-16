@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 use tracing::{info, warn};
 
 mod admin_state;
@@ -107,6 +108,12 @@ fn client_accepts_gzip(headers: &std::collections::HashMap<String, String>) -> b
 #[derive(Deserialize)]
 struct LoginReq {
     token: String,
+}
+
+#[derive(Deserialize)]
+struct AdminLoginReq {
+    nonce: Option<String>,
+    proof: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -297,6 +304,8 @@ pub(super) struct UpdateSettingsReq {
     lock_action_web: Option<LockAction>,
     lock_delay_secs: Option<u64>,
     auto_lock_on_disconnect_secs: Option<u64>,
+    auth_fail_cooldown_secs: Option<u64>,
+    auth_fail_max_attempts: Option<u64>,
     port_idle_close_secs: Option<u64>,
     dynamic_port_min: Option<u16>,
     dynamic_port_max: Option<u16>,
@@ -377,6 +386,7 @@ fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
         | ("POST", "/api/debug/event") => Some(BOTH_PUBLIC),
         ("GET", "/admin")
         | ("POST", "/api/admin/login")
+        | ("POST", "/api/admin/login/challenge")
         | ("POST", "/api/admin/logout") => Some(ADMIN_PUBLIC),
         ("GET", "/ws/stream")
         | ("POST", "/api/view/login")
@@ -650,6 +660,7 @@ fn resolve_admin_auth(
     is_tls: bool,
     listen_ip: IpAddr,
     admin_cookie: Option<&str>,
+    secure_attr: &str,
 ) -> (bool, bool, bool) {
     // Strictly isolate Admin vs Viewer privileges by listener port:
     // - Admin port (`ListenerScope::Admin`) serves Admin Console & `/api/admin/*` only.
@@ -668,9 +679,20 @@ fn resolve_admin_auth(
     if loopback_auto_admin {
         return (true, false, true);
     }
-    let admin_cookie_valid = state.verify_admin_cookie(admin_cookie);
+    let (admin_cookie_valid, rotated) = state.verify_admin_cookie_rotating(admin_cookie);
     if !admin_cookie_valid && admin_cookie.is_some_and(|c| !c.is_empty()) {
         crate::metrics::inc_auth_invalid_cookie(listen_ip, "admin");
+    }
+    // Streaming (SSE) and WebSocket upgrades write their own headers and skip the cookie.
+    let streaming = req.path == "/api/admin/events" || req.path.starts_with("/ws/");
+    if let Some(rot) = rotated.filter(|_| !streaming) {
+        crate::metrics::inc_admin_session_rotations();
+        tracing::debug!("admin session id rotated");
+        let hdr = format!(
+            "Set-Cookie: idis_admin={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{secure_attr}",
+            rot.cookie, rot.max_age_secs
+        );
+        super::http::set_pending_admin_set_cookie(Some(hdr));
     }
     (false, admin_cookie_valid, admin_cookie_valid)
 }
@@ -719,6 +741,7 @@ fn build_route_ctx(
         .local_addr()
         .map(|a| a.ip())
         .unwrap_or(fallback_ip);
+    super::http::set_pending_admin_set_cookie(None);
     let mut cookies = parse_cookies(&req.headers);
     let (vid_set_cookie, viewer_label, viewer_fp) = resolve_viewer_identity(
         &cookies,
@@ -737,6 +760,7 @@ fn build_route_ctx(
         is_tls,
         listen_ip,
         admin_cookie.as_deref(),
+        secure_attr,
     );
     let (is_preview, preview_screen, is_viewer_cookie, is_viewer) = resolve_viewer_auth(
         scope,
@@ -971,13 +995,34 @@ fn try_viewer_query_token(ctx: &mut RouteCtx) -> Result<bool> {
         )?;
         return Ok(true);
     }
-    ctx.state
-        .record_login_failure(ctx.peer.ip(), false, ctx.listen_ip);
+    if ctx
+        .state
+        .record_login_failure(ctx.peer.ip(), false, ctx.listen_ip)
+    {
+        emit_auth_ban_triggered(ctx, "viewer", "query_token");
+    }
     crate::metrics::inc_auth_attempt(ctx.listen_ip, "viewer", "query_token", "invalid_token");
     crate::log_events::emit(crate::log_events::LogEvent::ViewerPasscodeFailed {
         peer: crate::log_events::Sensitive(&ctx.peer),
     });
     Ok(false)
+}
+
+/// Emit the `rate_limited` auth metric and throttled `[IDIS-1205]` event when a failure triggers a ban.
+fn emit_auth_ban_triggered(ctx: &RouteCtx, scope: &'static str, entry: &'static str) {
+    crate::metrics::inc_auth_attempt(ctx.listen_ip, scope, entry, "rate_limited");
+    let is_admin = scope == "admin";
+    if ctx
+        .state
+        .should_emit_rate_limit_log(ctx.peer.ip(), is_admin, ctx.listen_ip)
+    {
+        crate::log_events::emit(crate::log_events::LogEvent::AuthRateLimited {
+            peer: crate::log_events::Sensitive(&ctx.peer),
+            listen_ip: crate::log_events::Sensitive(&ctx.listen_ip),
+            scope: crate::log_events::Public(scope),
+            entry: crate::log_events::Public(entry),
+        });
+    }
 }
 
 fn build_popup_frame_ancestors(headers: &HashMap<String, String>, admin_port: u16) -> String {
@@ -1462,66 +1507,135 @@ fn handle_admin_login(ctx: &mut RouteCtx) -> Result<()> {
         );
     };
     if !ctx.state.check_rate_limit(ctx.peer.ip(), true) {
-        crate::metrics::inc_auth_attempt(ctx.listen_ip, "admin", "login", "rate_limited");
-        if ctx
-            .state
-            .should_emit_rate_limit_log(ctx.peer.ip(), true, ctx.listen_ip)
-        {
-            crate::log_events::emit(crate::log_events::LogEvent::AuthRateLimited {
-                peer: crate::log_events::Sensitive(&ctx.peer),
-                listen_ip: crate::log_events::Sensitive(&ctx.listen_ip),
-                scope: crate::log_events::Public("admin"),
-                entry: crate::log_events::Public("login"),
-            });
-        }
-        return send_json(
-            &mut ctx.stream,
-            "429 Too Many Requests",
-            &[],
-            &serde_json::json!({ "error": "登录失败次数过多，请 1 分钟后再试" }),
-        );
+        return send_login_rate_limited(ctx, true);
     }
-    let Ok(payload) = serde_json::from_slice::<LoginReq>(&ctx.req.body) else {
+    let Ok(payload) = serde_json::from_slice::<AdminLoginReq>(&ctx.req.body) else {
         return send_invalid_json(&mut ctx.stream);
     };
-    if ct_eq(payload.token.trim(), expected) {
-        ctx.state.clear_login_failures(ctx.peer.ip(), true);
-        crate::metrics::inc_auth_attempt(ctx.listen_ip, "admin", "login", "success");
-        ctx.state.registry.record_external_activity();
-        ctx.state.revoke_admin_cookie(ctx.admin_cookie.as_deref());
-        let (sid, ttl_secs) = ctx.state.create_admin_session_with_ttl();
-        info!(
-            "[web {}] Admin logged in (cookie_ttl={}h)",
-            ctx.peer,
-            ctx.state.registry.admin_cookie_ttl_hours()
-        );
-        let secure_attr = ctx.secure_attr;
-        let cookie = format!(
-            "Set-Cookie: idis_admin={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={ttl_secs}{secure_attr}"
-        );
-        send_json(
+    let (Some(nonce), Some(proof)) = (payload.nonce, payload.proof) else {
+        return send_json(
             &mut ctx.stream,
-            "200 OK",
-            &[cookie],
-            &serde_json::json!({
-                "ok": true,
-                "admin_cookie_ttl_hours": ctx.state.registry.admin_cookie_ttl_hours(),
-            }),
-        )
-    } else {
-        ctx.state
-            .record_login_failure(ctx.peer.ip(), true, ctx.listen_ip);
-        crate::metrics::inc_auth_attempt(ctx.listen_ip, "admin", "login", "invalid_token");
-        crate::log_events::emit(crate::log_events::LogEvent::AdminLoginFailed {
-            peer: crate::log_events::Sensitive(&ctx.peer),
-        });
-        send_json(
-            &mut ctx.stream,
-            "401 Unauthorized",
+            "400 Bad Request",
             &[],
-            &serde_json::json!({ "error": "管理员口令错误" }),
-        )
+            &serde_json::json!({ "error": "登录协议已升级，请刷新页面或升级客户端" }),
+        );
+    };
+    let fresh = ctx
+        .state
+        .login_challenges
+        .lock()
+        .unwrap()
+        .consume(nonce.trim(), Instant::now());
+    if !fresh {
+        return send_admin_login_failure(ctx, "bad_nonce");
     }
+    let salt = ctx.state.auth_store.lock().unwrap().login_salt();
+    let key = ctx
+        .state
+        .login_key_cache
+        .lock()
+        .unwrap()
+        .key_for(expected, salt);
+    let want = super::login_challenge::expected_proof(&key, nonce.trim());
+    if !ct_eq(&proof.trim().to_ascii_lowercase(), &want) {
+        return send_admin_login_failure(ctx, "invalid_token");
+    }
+    ctx.state.clear_login_failures(ctx.peer.ip(), true);
+    crate::metrics::inc_auth_attempt(ctx.listen_ip, "admin", "login", "success");
+    ctx.state.registry.record_external_activity();
+    ctx.state.revoke_admin_cookie(ctx.admin_cookie.as_deref());
+    let (sid, ttl_secs) = ctx.state.create_admin_session_with_ttl();
+    info!(
+        "[web {}] Admin logged in (cookie_ttl={}h)",
+        ctx.peer,
+        ctx.state.registry.admin_cookie_ttl_hours()
+    );
+    let secure_attr = ctx.secure_attr;
+    let cookie = format!(
+        "Set-Cookie: idis_admin={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={ttl_secs}{secure_attr}"
+    );
+    send_json(
+        &mut ctx.stream,
+        "200 OK",
+        &[cookie],
+        &serde_json::json!({
+            "ok": true,
+            "admin_cookie_ttl_hours": ctx.state.registry.admin_cookie_ttl_hours(),
+        }),
+    )
+}
+
+fn send_login_rate_limited(ctx: &mut RouteCtx, emit_log: bool) -> Result<()> {
+    crate::metrics::inc_auth_attempt(ctx.listen_ip, "admin", "login", "rate_limited");
+    if emit_log
+        && ctx
+            .state
+            .should_emit_rate_limit_log(ctx.peer.ip(), true, ctx.listen_ip)
+    {
+        crate::log_events::emit(crate::log_events::LogEvent::AuthRateLimited {
+            peer: crate::log_events::Sensitive(&ctx.peer),
+            listen_ip: crate::log_events::Sensitive(&ctx.listen_ip),
+            scope: crate::log_events::Public("admin"),
+            entry: crate::log_events::Public("login"),
+        });
+    }
+    send_json(
+        &mut ctx.stream,
+        "429 Too Many Requests",
+        &[],
+        &serde_json::json!({ "error": "登录失败次数过多，请 1 分钟后再试" }),
+    )
+}
+
+fn send_admin_login_failure(ctx: &mut RouteCtx, label: &str) -> Result<()> {
+    if ctx
+        .state
+        .record_login_failure(ctx.peer.ip(), true, ctx.listen_ip)
+    {
+        emit_auth_ban_triggered(ctx, "admin", "login");
+    }
+    crate::metrics::inc_auth_attempt(ctx.listen_ip, "admin", "login", label);
+    crate::log_events::emit(crate::log_events::LogEvent::AdminLoginFailed {
+        peer: crate::log_events::Sensitive(&ctx.peer),
+    });
+    send_json(
+        &mut ctx.stream,
+        "401 Unauthorized",
+        &[],
+        &serde_json::json!({ "error": "管理员口令错误" }),
+    )
+}
+
+/// `POST /api/admin/login/challenge`: mint a single-use nonce plus the PBKDF2 parameters.
+fn handle_admin_login_challenge(ctx: &mut RouteCtx) -> Result<()> {
+    if ctx.state.admin_token.is_none() {
+        return send_json(
+            &mut ctx.stream,
+            "403 Forbidden",
+            &[],
+            &serde_json::json!({ "error": "forbidden" }),
+        );
+    }
+    if !ctx.state.check_rate_limit(ctx.peer.ip(), true) {
+        return send_login_rate_limited(ctx, false);
+    }
+    let nonce = ctx
+        .state
+        .login_challenges
+        .lock()
+        .unwrap()
+        .issue(Instant::now());
+    let salt = ctx.state.auth_store.lock().unwrap().login_salt();
+    send_json(
+        &mut ctx.stream,
+        "200 OK",
+        &[],
+        &serde_json::json!({
+            "nonce": nonce,
+            "salt": crate::util::hex_lower(&salt),
+            "iterations": super::login_challenge::ADMIN_LOGIN_PBKDF2_ITERATIONS,
+        }),
+    )
 }
 
 fn handle_admin_logout(ctx: &mut RouteCtx) -> Result<()> {
@@ -1551,6 +1665,7 @@ fn handle_admin_logout(ctx: &mut RouteCtx) -> Result<()> {
 fn handle_admin_auth_routes(ctx: &mut RouteCtx) -> Result<()> {
     match ctx.req.path.as_str() {
         "/api/admin/login" => handle_admin_login(ctx),
+        "/api/admin/login/challenge" => handle_admin_login_challenge(ctx),
         "/api/admin/logout" => handle_admin_logout(ctx),
         _ => send_not_found(&mut ctx.stream),
     }
@@ -1612,8 +1727,12 @@ fn handle_viewer_login(ctx: &mut RouteCtx) -> Result<()> {
             &serde_json::json!({ "ok": true }),
         )
     } else {
-        ctx.state
-            .record_login_failure(ctx.peer.ip(), false, ctx.listen_ip);
+        if ctx
+            .state
+            .record_login_failure(ctx.peer.ip(), false, ctx.listen_ip)
+        {
+            emit_auth_ban_triggered(ctx, "viewer", "login");
+        }
         crate::metrics::inc_auth_attempt(ctx.listen_ip, "viewer", "login", "invalid_token");
         crate::log_events::emit(crate::log_events::LogEvent::ViewerPasscodeFailed {
             peer: crate::log_events::Sensitive(&ctx.peer),
@@ -1889,8 +2008,12 @@ fn try_ws_query_token_auth(ctx: &mut RouteCtx) -> Result<WsQueryAuthResult> {
         );
         return Ok(WsQueryAuthResult::Authed(Some(tok_gen)));
     }
-    ctx.state
-        .record_login_failure(ctx.peer.ip(), false, ctx.listen_ip);
+    if ctx
+        .state
+        .record_login_failure(ctx.peer.ip(), false, ctx.listen_ip)
+    {
+        emit_auth_ban_triggered(ctx, "viewer", "ws_token");
+    }
     crate::metrics::inc_auth_attempt(ctx.listen_ip, "viewer", "ws_token", "invalid_token");
     crate::log_events::emit(crate::log_events::LogEvent::ViewerPasscodeFailed {
         peer: crate::log_events::Sensitive(&ctx.peer),
@@ -3136,9 +3259,9 @@ fn dispatch_route(mut ctx: RouteCtx) -> Result<()> {
         ("GET", "/api/auth/status") => handle_auth_status(&mut ctx),
         ("POST", "/api/debug/event") => handle_debug_event(&mut ctx),
         ("GET", "/ws/stream") => handle_viewer_ws_stream(ctx),
-        ("POST", "/api/admin/login") | ("POST", "/api/admin/logout") => {
-            handle_admin_auth_routes(&mut ctx)
-        }
+        ("POST", "/api/admin/login")
+        | ("POST", "/api/admin/login/challenge")
+        | ("POST", "/api/admin/logout") => handle_admin_auth_routes(&mut ctx),
         ("POST", "/api/view/login")
         | ("POST", "/api/view/request-approval")
         | ("POST", "/api/view/logout") => handle_viewer_auth_routes(&mut ctx),
@@ -3166,6 +3289,17 @@ pub(super) fn handle_connection(
     let Some(req) = read_http_request_web(&mut stream)? else {
         return Ok(());
     };
+    if state.is_ip_banned(peer.ip()) {
+        let _ = send_response(
+            &mut stream,
+            "302 Found",
+            "text/plain; charset=utf-8",
+            &[format!("Location: {}", super::AUTH_BAN_REDIRECT_URL)],
+            b"",
+        );
+        stream.shutdown_both();
+        return Ok(());
+    }
     if handle_tls_or_http_redirect(&mut stream, &req, &state, scope)? {
         return Ok(());
     }

@@ -145,6 +145,7 @@ static HIST_MAIN_RUNLOOP_TICK_MS: AtomicHistogram<8> = AtomicHistogram::new(
 
 static FRAMES_SENT_IPAD_TOTAL: AtomicU64 = AtomicU64::new(0);
 static FRAMES_SENT_WEB_TOTAL: AtomicU64 = AtomicU64::new(0);
+static ADMIN_SESSION_ROTATIONS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static FRAMES_DROPPED_IPAD_TOTAL: AtomicU64 = AtomicU64::new(0);
 static MUX_CACHE_HITS_TOTAL: AtomicU64 = AtomicU64::new(0);
 static MUX_CACHE_MISSES_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -539,6 +540,11 @@ pub fn inc_auth_invalid_cookie(listen_ip: IpAddr, scope: &str) {
         let ip_lbl = bound_listen_ip(&mut store, listen_ip);
         *store.invalid_cookies.entry((ip_lbl, norm_scope)).or_insert(0) += 1;
     }
+}
+
+/// Increment process-lifetime monotonic counter of admin session-id (cookie jti) rotations.
+pub fn inc_admin_session_rotations() {
+    ADMIN_SESSION_ROTATIONS_TOTAL.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Increment process-lifetime monotonic sent-frame counter (`channel`: `"ipad"` or `"web"`).
@@ -1006,6 +1012,17 @@ pub fn render_prometheus(snap: &MetricsRuntimeSnapshot) -> String {
         out,
         "idis_frames_sent_total{{channel=\"web\"}} {}",
         FRAMES_SENT_WEB_TOTAL.load(Ordering::Relaxed)
+    );
+
+    let _ = writeln!(
+        out,
+        "# HELP idis_admin_session_rotations_total Process-lifetime admin session-id rotations."
+    );
+    let _ = writeln!(out, "# TYPE idis_admin_session_rotations_total counter");
+    let _ = writeln!(
+        out,
+        "idis_admin_session_rotations_total {}",
+        ADMIN_SESSION_ROTATIONS_TOTAL.load(Ordering::Relaxed)
     );
 
     let _ = writeln!(

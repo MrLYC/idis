@@ -568,6 +568,8 @@ pub struct SessionRegistry {
     trust_ttl_hours: AtomicU64,
     trust_cleanup_mins: AtomicU64,
     admin_cookie_ttl_hours: AtomicU64,
+    auth_fail_cooldown_secs: AtomicU64,
+    auth_fail_max_attempts: AtomicU64,
     tls_allow_http: AtomicBool,
     host_lock_mutex: Mutex<()>,
     lock_apply_mutex: Mutex<()>,
@@ -634,6 +636,8 @@ struct ResolvedPolicySettings {
     trust_ttl_hours: u64,
     trust_cleanup_mins: u64,
     admin_cookie_ttl_hours: u64,
+    auth_fail_cooldown_secs: u64,
+    auth_fail_max_attempts: u64,
 }
 
 struct ResolvedPathsAndPresets {
@@ -1315,6 +1319,20 @@ fn resolve_policy_settings(
         crate::user_config::MIN_ADMIN_COOKIE_TTL_HOURS,
         crate::user_config::MAX_ADMIN_COOKIE_TTL_HOURS,
     );
+    let auth_fail_cooldown_secs = loaded_yaml
+        .map(|y| y.auth_fail_cooldown_secs)
+        .unwrap_or(crate::user_config::DEFAULT_AUTH_FAIL_COOLDOWN_SECS)
+        .clamp(
+            crate::user_config::MIN_AUTH_FAIL_COOLDOWN_SECS,
+            crate::user_config::MAX_AUTH_FAIL_COOLDOWN_SECS,
+        );
+    let auth_fail_max_attempts = loaded_yaml
+        .map(|y| y.auth_fail_max_attempts)
+        .unwrap_or(crate::user_config::DEFAULT_AUTH_FAIL_MAX_ATTEMPTS)
+        .clamp(
+            crate::user_config::MIN_AUTH_FAIL_MAX_ATTEMPTS,
+            crate::user_config::MAX_AUTH_FAIL_MAX_ATTEMPTS,
+        );
     ResolvedPolicySettings {
         lock_action_ipad,
         lock_action_web,
@@ -1327,6 +1345,8 @@ fn resolve_policy_settings(
         trust_ttl_hours,
         trust_cleanup_mins,
         admin_cookie_ttl_hours,
+        auth_fail_cooldown_secs,
+        auth_fail_max_attempts,
     }
 }
 
@@ -2001,6 +2021,8 @@ impl SessionRegistry {
             trust_ttl_hours: AtomicU64::new(policies.trust_ttl_hours),
             trust_cleanup_mins: AtomicU64::new(policies.trust_cleanup_mins),
             admin_cookie_ttl_hours: AtomicU64::new(policies.admin_cookie_ttl_hours),
+            auth_fail_cooldown_secs: AtomicU64::new(policies.auth_fail_cooldown_secs),
+            auth_fail_max_attempts: AtomicU64::new(policies.auth_fail_max_attempts),
             tls_allow_http: AtomicBool::new(ctrl.tls_allow_http),
             host_lock_mutex: Mutex::new(()),
             lock_apply_mutex: Mutex::new(()),
@@ -2623,6 +2645,44 @@ impl SessionRegistry {
         if prev != clamped {
             info!("Admin login cookie TTL updated: {prev}h -> {clamped}h");
             self.persist_config_patch(|c| c.admin_cookie_ttl_hours = clamped);
+        }
+    }
+
+    pub fn auth_fail_cooldown_secs(&self) -> u64 {
+        self.auth_fail_cooldown_secs.load(Ordering::Acquire).clamp(
+            crate::user_config::MIN_AUTH_FAIL_COOLDOWN_SECS,
+            crate::user_config::MAX_AUTH_FAIL_COOLDOWN_SECS,
+        )
+    }
+
+    pub fn set_auth_fail_cooldown_secs(&self, secs: u64) {
+        let clamped = secs.clamp(
+            crate::user_config::MIN_AUTH_FAIL_COOLDOWN_SECS,
+            crate::user_config::MAX_AUTH_FAIL_COOLDOWN_SECS,
+        );
+        let prev = self.auth_fail_cooldown_secs.swap(clamped, Ordering::AcqRel);
+        if prev != clamped {
+            info!("Passcode failure cooldown window updated: {prev}s -> {clamped}s");
+            self.persist_config_patch(|c| c.auth_fail_cooldown_secs = clamped);
+        }
+    }
+
+    pub fn auth_fail_max_attempts(&self) -> u64 {
+        self.auth_fail_max_attempts.load(Ordering::Acquire).clamp(
+            crate::user_config::MIN_AUTH_FAIL_MAX_ATTEMPTS,
+            crate::user_config::MAX_AUTH_FAIL_MAX_ATTEMPTS,
+        )
+    }
+
+    pub fn set_auth_fail_max_attempts(&self, max_attempts: u64) {
+        let clamped = max_attempts.clamp(
+            crate::user_config::MIN_AUTH_FAIL_MAX_ATTEMPTS,
+            crate::user_config::MAX_AUTH_FAIL_MAX_ATTEMPTS,
+        );
+        let prev = self.auth_fail_max_attempts.swap(clamped, Ordering::AcqRel);
+        if prev != clamped {
+            info!("Passcode failure max attempts updated: {prev} -> {clamped}");
+            self.persist_config_patch(|c| c.auth_fail_max_attempts = clamped);
         }
     }
 

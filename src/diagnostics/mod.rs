@@ -429,6 +429,22 @@ fn probe_auth_and_wifi_lan(
             },
         );
     }
+    if rt.web_admin_non_loopback && !rt.tls_enabled {
+        push_evidence(
+            evidence_map,
+            "auth_lock",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: Severity::Warn,
+                event_id: None,
+                summary: "Web 管理端监听在非回环地址且未启用 TLS（明文 HTTP）".into(),
+                detail: "口令不再明文发送，但流量与会话 Cookie 仍未加密，建议启用 TLS，同网段设备可嗅探。".into(),
+                remediation: "口令不再明文发送，但流量与会话 Cookie 仍未加密，建议启用 TLS：请使用 --tls-tailscale 或仅在可信网络使用，或将 --web-bind 改回 127.0.0.1。".into(),
+                source_hint: "src/web/mod.rs".into(),
+                count: 1,
+            },
+        );
+    }
     if rt.pending_approvals_count > 0 {
         push_evidence(
             evidence_map,
@@ -689,6 +705,8 @@ fn is_uninstalled_usbmuxd_on_non_macos(
         && symptom != DiagnosticSymptom::CannotConnect
 }
 
+pub(crate) const USB_RECONNECT_WARN_THRESHOLD: u64 = 20;
+
 fn probe_usb_transport(
     symptom: DiagnosticSymptom,
     rt: &RuntimeDiagnosticInput,
@@ -701,7 +719,8 @@ fn probe_usb_transport(
         && (rt.usb_usbmuxd_reconnects > 0
             || (rt.uptime_secs >= 5 && symptom == DiagnosticSymptom::CannotConnect))
     {
-        let never_seen_usb_on_non_macos = is_uninstalled_usbmuxd_on_non_macos(symptom, rt);
+        let never_seen_usb_on_non_macos = is_uninstalled_usbmuxd_on_non_macos(symptom, rt)
+            && rt.usb_usbmuxd_reconnects < USB_RECONNECT_WARN_THRESHOLD;
         let (severity, summary, remediation) = if never_seen_usb_on_non_macos {
             (
                 Severity::Info,
@@ -712,7 +731,15 @@ fn probe_usb_transport(
             (
                 Severity::Warn,
                 "USB 有线监听服务（usbmuxd）当前离线".to_string(),
-                usb_usbmuxd_os_hint(rt.os.as_str()).to_string(),
+                if rt.usb_usbmuxd_reconnects >= USB_RECONNECT_WARN_THRESHOLD {
+                    format!(
+                        "已连续重连失败 {} 次仍未连上 usbmuxd。Windows 请确认 Apple Mobile Device Service 正在运行且监听 127.0.0.1:27015；不需要有线连接可添加 --no-usb。{}",
+                        rt.usb_usbmuxd_reconnects,
+                        usb_usbmuxd_os_hint(rt.os.as_str())
+                    )
+                } else {
+                    usb_usbmuxd_os_hint(rt.os.as_str()).to_string()
+                },
             )
         };
         push_evidence(

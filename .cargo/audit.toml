@@ -1,0 +1,5 @@
+# cargo-audit policy: vulnerabilities fail the weekly job; the current warnings are tracked, not ignored:
+# unsafe-libyaml (unmaintained, via serde_yaml), rustix xattr (unsound), yanked serde/serde_core/
+# serde_derive/pin-project-lite (resolve on the next upstream bump).
+[advisories]
+ignore = []

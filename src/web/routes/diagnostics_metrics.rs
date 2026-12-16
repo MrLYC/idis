@@ -201,6 +201,8 @@ pub(super) fn build_diagnostic_report(
         max_web_viewers: state.registry.max_web_viewers(),
         active_web_viewers: state.registry.active_web_viewers(),
         viewer_listener_active: state.viewer_addr().is_some(),
+        web_admin_non_loopback: !state.web_addr.ip().is_loopback(),
+        tls_enabled: state.tls_status().enabled,
         wifi_enabled,
         lan_ip_count,
         windows_firewall_status: state.registry.windows_firewall_inbound_status(),

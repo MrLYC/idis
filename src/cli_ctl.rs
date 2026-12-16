@@ -1326,7 +1326,24 @@ impl AdminClient {
                 "控制端需要管理员口令认证：请传入 `--token <口令>` 或设置环境变量 `IDIS_ADMIN_TOKEN`"
             );
         };
-        let login_body = serde_json::to_vec(&json!({ "token": tok }))?;
+        let ch_resp = self.request("POST", "/api/admin/login/challenge", Some(b"{}"))?;
+        if ch_resp.status != 200 {
+            anyhow::bail!("获取登录挑战失败：HTTP {}", ch_resp.status);
+        }
+        let ch: Value = serde_json::from_slice(&ch_resp.body).context("解析登录挑战失败")?;
+        let (Some(nonce), Some(salt), Some(iters)) = (
+            ch["nonce"].as_str(),
+            ch["salt"].as_str(),
+            ch["iterations"].as_u64(),
+        ) else {
+            anyhow::bail!("登录挑战响应格式无效（控制端版本不兼容？）");
+        };
+        let iters = u32::try_from(iters).unwrap_or(0);
+        if !(1..=1_000_000).contains(&iters) {
+            anyhow::bail!("登录挑战迭代次数异常");
+        }
+        let proof = crate::util::compute_login_proof(tok, salt, nonce, iters);
+        let login_body = serde_json::to_vec(&json!({ "nonce": nonce, "proof": proof }))?;
         let login_resp = self.request("POST", "/api/admin/login", Some(&login_body))?;
         if login_resp.status != 200 {
             let msg = serde_json::from_slice::<Value>(&login_resp.body)

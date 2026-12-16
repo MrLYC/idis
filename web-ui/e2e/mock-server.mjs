@@ -71,6 +71,9 @@ function createWsClientParser(onMessage) {
   };
 }
 
+const MOCK_LOGIN_PASSCODE = 'mock-pass';
+const MOCK_LOGIN_SALT = '000102030405060708090a0b0c0d0e0f';
+const MOCK_LOGIN_ITERS = 20000;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..', '..');
 
@@ -942,7 +945,22 @@ export async function startMockAdminServer() {
       return sendJson(res, 200, { ok: true });
     }
 
+    if (p === '/api/admin/login/challenge') {
+      const nonce = crypto.randomBytes(16).toString('hex');
+      state.loginNonces = state.loginNonces || new Set();
+      state.loginNonces.add(nonce);
+      return sendJson(res, 200, { nonce, salt: MOCK_LOGIN_SALT, iterations: MOCK_LOGIN_ITERS });
+    }
     if (p === '/api/admin/login') {
+      if ('token' in body || typeof body.nonce !== 'string' || typeof body.proof !== 'string') {
+        return sendJson(res, 400, { error: 'invalid json' });
+      }
+      if (!state.loginNonces?.delete(body.nonce)) {
+        return sendJson(res, 401, { error: '登录挑战已失效' });
+      }
+      const key = crypto.pbkdf2Sync(MOCK_LOGIN_PASSCODE, Buffer.from(MOCK_LOGIN_SALT, 'hex'), MOCK_LOGIN_ITERS, 32, 'sha256');
+      const want = crypto.createHmac('sha256', key).update(body.nonce).digest('hex');
+      if (want !== body.proof) return sendJson(res, 401, { error: '口令错误' });
       state.authed = true;
       return sendJson(res, 200, { ok: true });
     }

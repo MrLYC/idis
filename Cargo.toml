@@ -58,9 +58,15 @@ windows-sys = { version = "0.59", features = [
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"
 
+[dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+
 [profile.release]
 opt-level = "z"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }

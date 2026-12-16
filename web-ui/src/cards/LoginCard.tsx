@@ -1,5 +1,6 @@
 import { useState } from 'preact/hooks';
 import { apiPost } from '../api';
+import { computeLoginProof } from '../lib/loginProof';
 
 interface LoginCardProps {
   onLoggedIn: () => Promise<void>;
@@ -14,6 +15,29 @@ function resolveSafeNextPath(): string | null {
   return raw;
 }
 
+interface LoginOutcome {
+  ok: boolean;
+  data?: { error?: string } | null;
+}
+
+async function loginWithProof(passcode: string): Promise<LoginOutcome> {
+  const c = await apiPost<{ nonce: string; salt: string; iterations: number; error?: string }>(
+    '/api/admin/login/challenge',
+    {},
+  );
+  if (!c.ok || !c.data?.nonce) {
+    return { ok: false, data: { error: c.data?.error || '获取登录挑战失败，请稍后重试' } };
+  }
+  const { nonce, salt, iterations } = c.data;
+  let proof: string;
+  try {
+    proof = await computeLoginProof(passcode, salt, nonce, iterations);
+  } catch {
+    return { ok: false, data: { error: '登录挑战无效' } };
+  }
+  return apiPost('/api/admin/login', { nonce, proof });
+}
+
 export function LoginCard({ onLoggedIn }: LoginCardProps) {
   const [token, setToken] = useState('');
   const [msg, setMsg] = useState('');
@@ -24,7 +48,7 @@ export function LoginCard({ onLoggedIn }: LoginCardProps) {
     setSubmitting(true);
     setMsg('');
     try {
-      const r = await apiPost('/api/admin/login', { token });
+      const r = await loginWithProof(token);
       if (r.ok) {
         setToken('');
         const nextPath = resolveSafeNextPath();
@@ -62,7 +86,7 @@ export function LoginCard({ onLoggedIn }: LoginCardProps) {
             }}
           />
           <button type="button" class="primary" disabled={submitting} onClick={() => void submit()}>
-            登录
+            {submitting ? '登录中…' : '登录'}
           </button>
         </div>
         {msg && <div id="adminLoginMsg" class="msg err">{msg}</div>}

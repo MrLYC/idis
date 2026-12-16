@@ -46,6 +46,7 @@ Every feature or bug fix MUST be verified across all applicable testing layers (
    - Frontend TypeScript: `npm --prefix web-ui run typecheck`
    - Static frontend/macOS/AGENTS guardrails: `node tests/web_frontend_test.mjs`
 2. **Rust Unit & Exhaustive Invariant Tests** (`cargo test --locked --lib`):
+   - Property tests for pure parsing/arithmetic (`cargo test --locked --test property_invariants`): proptest invariants for video header/keyed-archive/message decoding (never panic, round-trip), ABR targets (bounded for extreme inputs) and port-range validation. New pure byte-parsing or arithmetic helpers SHOULD add a property here.
    - Covers protocol framing, ABR math, config/daemon/update logic, `LogCode` drift/uniqueness/redaction guards (`src/log_events.rs`), 8,192-subset causal-graph DAG invariants, TLA+ topology parity, Rust panic backtrace + macOS `.ips` crash parsing, and quantitative tuning formulas (`src/diagnostics.rs`).
 3. **Real Protocol & Simulated Client End-to-End Tests** (`cargo test --locked --test protocol_e2e`):
    - Uses real TCP/TLS/WebSocket servers and **simulated Wi-Fi/USB iPad clients** (real handshakes, H.264 streaming, delayed `FrameReceived` ACKs, live ABR step-down, trust/approval/lock policies, and the full `simulated iPad -> diagnostics analyze -> recommended_tuning -> POST /api/admin/settings -> re-analyze` closed loop).
@@ -59,6 +60,8 @@ Every feature or bug fix MUST be verified across all applicable testing layers (
 6. **Formal Verification & Chaos Fuzzing (required when touching state machines, causal graph, or protocol concurrency)**:
    - TLA+ TLC models in `docs/tla/` (verified in CI workflow)
    - Extreme chaos/fuzz harness: `cargo test --locked --test fuzz_extreme_chaos`
+   - Kani model checking (`cargo kani`, `#[cfg(kani)] mod kani_proofs`; recommended, run weekly in `.github/workflows/kani.yml`, not part of pre-push): bounded exhaustive proofs for total/bounded arithmetic (ABR targets, port-range rule, LAN ranking) and byte scanners (Annex-B, video header). Keep harnesses on message-free pure functions (avoid `Vec`/`anyhow` formatting) and small buffers.
+   - Dependency audit (`cargo audit`, weekly in `.github/workflows/audit.yml`, policy in `.cargo/audit.toml`): vulnerabilities fail the job; keep `Cargo.lock` free of RustSec advisories.
 
 **Self-check & client-fault coverage rule**: Any new diagnostic rule, crash/browser fault probe, or tuning recommendation MUST add BOTH (a) a Rust unit test in `src/diagnostics.rs` / `src/log_events.rs` AND (b) an end-to-end closed-loop test via simulated client in `tests/protocol_e2e.rs` and/or real Chromium in `web-ui/e2e/run.mjs`.
 
@@ -66,6 +69,7 @@ Every feature or bug fix MUST be verified across all applicable testing layers (
 ```bash
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --lib
+cargo test --locked --test property_invariants
 cargo test --locked --test protocol_e2e
 npm --prefix web-ui run typecheck
 npm --prefix web-ui run test:unit

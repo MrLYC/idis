@@ -1333,3 +1333,22 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
         );
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// `lan_rank` is total for every IPv4 address; real home LANs always outrank everything else.
+    #[kani::proof]
+    fn lan_rank_total_and_lan_first() {
+        let o: [u8; 4] = kani::any();
+        let r = lan_rank(Ipv4Addr::from(o));
+        assert!(r <= 8);
+        if o[0] == 192 && o[1] == 168 {
+            assert!(r == 0);
+        }
+        if r == 0 {
+            assert!(o[0] == 192 && o[1] == 168);
+        }
+    }
+}

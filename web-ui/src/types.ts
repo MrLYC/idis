@@ -284,6 +284,8 @@ export interface AdminSettings {
   trust_ttl_hours: number;
   trust_cleanup_mins: number;
   admin_cookie_ttl_hours?: number;
+  auth_fail_cooldown_secs?: number;
+  auth_fail_max_attempts?: number;
   tls_allow_http?: boolean;
   max_extended_screens: number;
   active_extended_screens?: number;

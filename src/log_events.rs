@@ -27,6 +27,26 @@ pub enum RenderMode {
     Sanitized,
 }
 
+/// Why a handshake was declined by access policy (IDIS-1206).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandshakeDeclineReason {
+    QuotaFull,
+    LowPowerTrustedOnly,
+    NoConfirm,
+    Denied,
+}
+
+impl fmt::Display for HandshakeDeclineReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::QuotaFull => "quota_full",
+            Self::LowPowerTrustedOnly => "low_power_trusted_only",
+            Self::NoConfirm => "no_confirm",
+            Self::Denied => "denied",
+        })
+    }
+}
+
 /// Non-sensitive diagnostic parameter (rendered verbatim in both local and sanitized output).
 #[derive(Debug, Clone, Copy)]
 pub struct Public<T>(pub T);
@@ -124,6 +144,7 @@ pub enum LogCode {
     HandshakeRejectedHostLocked = 1203,
     HostScreenLocked = 1204,
     AuthRateLimited = 1205,
+    HandshakeDeclinedByPolicy = 1206,
 
     // 20xx — Virtual Display & Topology
     LiveVideoReconfigureFailed = 2001,
@@ -418,6 +439,19 @@ pub const CATALOG: &[LogCodeMeta] = &[
             "检测到连续口令错误并已触发 429 防爆破限流",
             "若非本人操作，请检查 --web-bind 是否暴露在不可信网络，及时更换管理员或观看口令并收紧监听地址。",
             "src/web/routes/mod.rs"
+        ),
+    },
+    LogCodeMeta {
+        code: LogCode::HandshakeDeclinedByPolicy,
+        id: "IDIS-1206",
+        rust_variant: Some("HandshakeDeclinedByPolicy"),
+        macos_trace_key: None,
+        diagnostic: diag!(
+            "auth_lock",
+            Severity::Warn,
+            "iPad 连接请求被访问策略拒绝（未信任设备 / 并发屏幕数已满 / 低电量仅信任设备 / 免确认模式）",
+            "若是低电量模式 + 仅信任设备策略拒绝了未信任 iPad，请先在「全局配置」中信任该设备或关闭低电量限制；若是屏幕数已满，请提高 max_extended_screens 或断开其他设备。",
+            "src/session/handshake.rs"
         ),
     },
     // ==================== 20xx: Virtual Display & Topology ====================
@@ -1204,6 +1238,10 @@ pub enum LogEvent<'a> {
         web_policy: Public<&'a str>,
         grace_delay_secs: Public<u64>,
     },
+    HandshakeDeclinedByPolicy {
+        peer: Sensitive<&'a dyn fmt::Display>,
+        reason: Public<HandshakeDeclineReason>,
+    },
     AuthRateLimited {
         peer: Sensitive<&'a dyn fmt::Display>,
         listen_ip: Sensitive<&'a dyn fmt::Display>,
@@ -1406,6 +1444,7 @@ impl LogEvent<'_> {
             Self::HandshakeRejectedHostLocked { .. } => LogCode::HandshakeRejectedHostLocked,
             Self::HostScreenLocked { .. } => LogCode::HostScreenLocked,
             Self::AuthRateLimited { .. } => LogCode::AuthRateLimited,
+            Self::HandshakeDeclinedByPolicy { .. } => LogCode::HandshakeDeclinedByPolicy,
             _ => return None,
         })
     }
@@ -1575,6 +1614,11 @@ impl LogEvent<'_> {
                     )
                 }
             }
+            Self::HandshakeDeclinedByPolicy { peer, reason } => format!(
+                "[{}] Handshake declined by access policy (reason={})",
+                peer.render_arg(mode),
+                reason.render_arg(mode)
+            ),
             Self::AuthRateLimited {
                 peer,
                 listen_ip,
@@ -2112,6 +2156,18 @@ mod tests {
         .render(RenderMode::Local);
         assert!(rl_local.contains("198.51.100.42:50001"));
         assert!(rl_local.contains("192.0.2.10"));
+
+        let hd = LogEvent::HandshakeDeclinedByPolicy {
+            peer: Sensitive(&"198.51.100.42:50001"),
+            reason: Public(HandshakeDeclineReason::LowPowerTrustedOnly),
+        };
+        assert_eq!(hd.code(), LogCode::HandshakeDeclinedByPolicy);
+        assert_eq!(hd.level(), LogLevel::Warn);
+        let hd_s = hd.render(RenderMode::Sanitized);
+        assert!(hd_s.contains("[IDIS-1206]"));
+        assert!(hd_s.contains("reason=low_power_trusted_only"));
+        assert!(!hd_s.contains("198.51.100.42"));
+        assert!(hd.render(RenderMode::Local).contains("198.51.100.42:50001"));
 
         // New v0.8.2 events: GlobalHotkeyRegisterFailed (IDIS-3405), WindowMaskBlockedShare (IDIS-2104),
         // WindowMaskOverlayUnavailable (IDIS-2105)

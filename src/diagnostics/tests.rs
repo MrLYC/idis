@@ -2366,3 +2366,59 @@ fn diagnostics_folds_duplicate_history_logs_and_downgrades_recovered_ws_error() 
         .root_cause_ids
         .contains(&"browser_player".to_string()));
 }
+
+#[test]
+fn handshake_policy_decline_plaintext_admin_and_usbmuxd_escalation_rules() {
+    let now = 1_700_020_000u64;
+    let base = RuntimeDiagnosticInput {
+        version: "0.7.0".into(),
+        os: "windows".into(),
+        uptime_secs: 600,
+        screen_recording_required: true,
+        screen_recording_granted: true,
+        accessibility_required: true,
+        accessibility_granted: true,
+        ..Default::default()
+    };
+    // IDIS-1206 binds by event_id into auth_lock.
+    let logs = vec![LogEntry {
+        ts: now - 2,
+        level: "WARN".into(),
+        target: "idis::events".into(),
+        event_id: Some("IDIS-1206".into()),
+        message: "[IDIS-1206] [<redacted>] Handshake declined by access policy (reason=low_power_trusted_only)".into(),
+    }];
+    let r = analyze_at(now, DiagnosticSymptom::Auto, &base, &logs, &[]);
+    assert!(r.root_cause_ids.contains(&"auth_lock".to_string()));
+
+    // Non-loopback admin without TLS warns; with TLS or loopback it does not.
+    let exposed = RuntimeDiagnosticInput {
+        web_admin_non_loopback: true,
+        ..base.clone()
+    };
+    let r = analyze_at(now, DiagnosticSymptom::Auto, &exposed, &[], &[]);
+    assert_eq!(r.overall_status, Severity::Warn);
+    let node = r.nodes.iter().find(|n| n.id == "auth_lock").unwrap();
+    assert!(node.evidence.iter().any(|e| e.remediation.contains("--tls-tailscale")));
+    for rt in [
+        RuntimeDiagnosticInput { tls_enabled: true, ..exposed.clone() },
+        base.clone(),
+    ] {
+        let r = analyze_at(now, DiagnosticSymptom::Auto, &rt, &[], &[]);
+        assert_eq!(r.overall_status, Severity::Ok);
+    }
+
+    // usbmuxd: never-seen on Windows is Info; escalates to Warn after >= 20 failures.
+    let usb = |n: u64| RuntimeDiagnosticInput {
+        usb_enabled: true,
+        usb_usbmuxd_up: false,
+        usb_usbmuxd_reconnects: n,
+        ..base.clone()
+    };
+    let r = analyze_at(now, DiagnosticSymptom::Auto, &usb(5), &[], &[]);
+    assert_eq!(r.overall_status, Severity::Info);
+    let r = analyze_at(now, DiagnosticSymptom::Auto, &usb(20), &[], &[]);
+    assert_eq!(r.overall_status, Severity::Warn);
+    let node = r.nodes.iter().find(|n| n.id == "usb_transport").unwrap();
+    assert!(node.evidence.iter().any(|e| e.remediation.contains("27015")));
+}

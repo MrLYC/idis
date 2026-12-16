@@ -29,6 +29,8 @@ interface GlobalConfigDraft {
   dynamicPortMax: string;
   wifiSendTimeoutSecs: string;
   adminCookieTtlHours: string;
+  authFailCooldownSecs: string;
+  authFailMaxAttempts: string;
   maxExt: string;
   ffmpegPath: string;
   shotDir: string;
@@ -49,6 +51,8 @@ interface ParsedGlobalConfigValues {
   dynamicPortMax: number;
   wifiSendTimeout: number;
   adminCookieTtl: number;
+  authFailCooldown: number;
+  authFailMaxAttempts: number;
   maxExt: number;
   lockDelay: number;
   autoLock: number;
@@ -102,6 +106,20 @@ const ADMIN_COOKIE_TTL_PRESETS = [
   { value: 8760, label: '1 年' },
 ];
 
+const AUTH_FAIL_COOLDOWN_PRESETS = [
+  { value: 30, label: '30 秒' },
+  { value: 60, label: '60 秒', okStyle: true },
+  { value: 120, label: '2 分钟' },
+  { value: 300, label: '5 分钟' },
+];
+
+const AUTH_FAIL_MAX_ATTEMPTS_PRESETS = [
+  { value: 5, label: '5 次' },
+  { value: 8, label: '8 次', okStyle: true },
+  { value: 10, label: '10 次' },
+  { value: 20, label: '20 次' },
+];
+
 const POLLING_PRESETS = [
   { key: 'responsive', label: '极速响应', main: 100, cursor: 8, usb: 500, admin: 1000 },
   { key: 'balanced', label: '默认均衡', main: 250, cursor: 8, usb: 1000, admin: 2000 },
@@ -144,6 +162,8 @@ function buildGlobalServerDraft(state: AdminState): GlobalConfigDraft {
     dynamicPortMax: String(s.dynamic_port_max ?? DEFAULT_DYNAMIC_PORT_MAX),
     wifiSendTimeoutSecs: String(s.wifi_send_timeout_secs ?? 8),
     adminCookieTtlHours: String(s.admin_cookie_ttl_hours ?? 720),
+    authFailCooldownSecs: String(s.auth_fail_cooldown_secs ?? 60),
+    authFailMaxAttempts: String(s.auth_fail_max_attempts ?? 8),
     maxExt: String(s.max_extended_screens ?? 2),
     ffmpegPath: s.ffmpeg_path || '',
     shotDir: s.screenshot_dir || '',
@@ -291,6 +311,8 @@ function validateGlobalConfigDraft(
   const dynamicPortMax = Number(draft.dynamicPortMax);
   const wifiSendTimeout = Number(draft.wifiSendTimeoutSecs);
   const adminCookieTtl = Number(draft.adminCookieTtlHours);
+  const authFailCooldown = Number(draft.authFailCooldownSecs);
+  const authFailMaxAttempts = Number(draft.authFailMaxAttempts);
   const maxExt = Number(draft.maxExt);
   const lockDelay = Number(draft.lockDelay);
   const autoLock = Number(draft.autoLock);
@@ -312,6 +334,12 @@ function validateGlobalConfigDraft(
   if (!validateIntRange(adminCookieTtl, 1, 8760)) {
     return { ok: false, error: '管理员登录有效期需在 1 ~ 8760 小时（1 小时 ~ 1 年）之间' };
   }
+  if (!validateIntRange(authFailCooldown, 1, 3600)) {
+    return { ok: false, error: '口令错误冷却时间需在 1 ~ 3600 秒之间' };
+  }
+  if (!validateIntRange(authFailMaxAttempts, 1, 100)) {
+    return { ok: false, error: '口令错误上限需在 1 ~ 100 次之间' };
+  }
   if (!validateIntRange(maxExt, 0, 32)) {
     return { ok: false, error: '扩展屏上限需在 0 ~ 32 之间' };
   }
@@ -332,6 +360,8 @@ function validateGlobalConfigDraft(
       dynamicPortMax,
       wifiSendTimeout,
       adminCookieTtl,
+      authFailCooldown,
+      authFailMaxAttempts,
       maxExt,
       lockDelay,
       autoLock,
@@ -378,6 +408,12 @@ function buildGlobalConfigPayload(
   }
   if (v.adminCookieTtl !== Number(serverDraft.adminCookieTtlHours)) {
     payload.admin_cookie_ttl_hours = v.adminCookieTtl;
+  }
+  if (v.authFailCooldown !== Number(serverDraft.authFailCooldownSecs)) {
+    payload.auth_fail_cooldown_secs = v.authFailCooldown;
+  }
+  if (v.authFailMaxAttempts !== Number(serverDraft.authFailMaxAttempts)) {
+    payload.auth_fail_max_attempts = v.authFailMaxAttempts;
   }
   if (v.maxExt !== Number(serverDraft.maxExt)) payload.max_extended_screens = v.maxExt;
   if (draft.ffmpegPath.trim() !== serverDraft.ffmpegPath.trim()) payload.ffmpeg_path = draft.ffmpegPath.trim();
@@ -458,6 +494,8 @@ function ConnectionSecurityGroup({
   const s = state.settings;
   const c = state.connection || {};
   const activeCookieTtlChip = findActiveNumericChip(draft.adminCookieTtlHours, ADMIN_COOKIE_TTL_PRESETS);
+  const activeAuthFailCooldownChip = findActiveNumericChip(draft.authFailCooldownSecs, AUTH_FAIL_COOLDOWN_PRESETS);
+  const activeAuthFailMaxChip = findActiveNumericChip(draft.authFailMaxAttempts, AUTH_FAIL_MAX_ATTEMPTS_PRESETS);
   const activeIdleChip = findActiveNumericChip(draft.portIdleSecs, IDLE_PRESETS);
   const activeWifiTimeoutChip = findActiveNumericChip(draft.wifiSendTimeoutSecs, WIFI_SEND_TIMEOUT_PRESETS);
 
@@ -529,6 +567,57 @@ function ConnectionSecurityGroup({
             onKeyDown={(e) => { if (e.key === 'Enter') onSave(); }}
           />
           <span style={{ color: 'var(--muted)', fontSize: '12px' }}>小时</span>
+        </div>
+      </div>
+
+      <div class="config-item">
+        <span class="config-sub-label">口令错误冷却时间（统计窗口）</span>
+        <div class="row" style={{ gap: '6px' }}>
+          <SkuChips
+            id="authFailCooldownChips"
+            options={AUTH_FAIL_COOLDOWN_PRESETS}
+            selected={activeAuthFailCooldownChip}
+            onSelect={(v) => patchDraft({ authFailCooldownSecs: String(v) })}
+          />
+          <input
+            id="authFailCooldownInput"
+            type="number"
+            min={1}
+            max={3600}
+            style={{ width: '74px', minWidth: '72px', padding: '4px 8px', fontSize: '12px' }}
+            title="统计口令错误次数的滑动时间窗口（秒），1 ~ 3600"
+            value={draft.authFailCooldownSecs}
+            onInput={(e) => patchDraft({ authFailCooldownSecs: (e.currentTarget as HTMLInputElement).value })}
+            onKeyDown={(e) => { if (e.key === 'Enter') onSave(); }}
+          />
+          <span style={{ color: 'var(--muted)', fontSize: '12px' }}>秒</span>
+        </div>
+      </div>
+
+      <div class="config-item">
+        <span class="config-sub-label">口令错误上限（触发临时封禁）</span>
+        <div class="row" style={{ gap: '6px' }}>
+          <SkuChips
+            id="authFailMaxAttemptsChips"
+            options={AUTH_FAIL_MAX_ATTEMPTS_PRESETS}
+            selected={activeAuthFailMaxChip}
+            onSelect={(v) => patchDraft({ authFailMaxAttempts: String(v) })}
+          />
+          <input
+            id="authFailMaxAttemptsInput"
+            type="number"
+            min={1}
+            max={100}
+            style={{ width: '74px', minWidth: '72px', padding: '4px 8px', fontSize: '12px' }}
+            title="冷却窗口内允许的口令错误次数上限，1 ~ 100"
+            value={draft.authFailMaxAttempts}
+            onInput={(e) => patchDraft({ authFailMaxAttempts: (e.currentTarget as HTMLInputElement).value })}
+            onKeyDown={(e) => { if (e.key === 'Enter') onSave(); }}
+          />
+          <span style={{ color: 'var(--muted)', fontSize: '12px' }}>次</span>
+        </div>
+        <div class="config-hint">
+          窗口内口令错误达到上限后，该来源 IP 将被临时封禁并跳转至 https://example.com；连续触发时封禁时长按 60 秒 × 错误上限 × 2^(次数-1) 指数退避（最长 24 小时），登录成功后重置。
         </div>
       </div>
 
@@ -1501,6 +1590,8 @@ export function GlobalConfigCard({ state, syncGen = 0, onRefresh }: GlobalConfig
         dynamicPortMax: String(v.dynamicPortMax),
         wifiSendTimeoutSecs: String(v.wifiSendTimeout),
         adminCookieTtlHours: String(v.adminCookieTtl),
+        authFailCooldownSecs: String(v.authFailCooldown),
+        authFailMaxAttempts: String(v.authFailMaxAttempts),
         maxExt: String(v.maxExt),
         ffmpegPath: draft.ffmpegPath.trim(),
         shotDir: draft.shotDir.trim(),

@@ -349,6 +349,10 @@ pub struct RuntimeDiagnosticInput {
     pub max_web_viewers: usize,
     pub active_web_viewers: usize,
     pub viewer_listener_active: bool,
+    /// Web admin listener is bound to a non-loopback address (reachable from the network).
+    pub web_admin_non_loopback: bool,
+    /// Web admin/viewer listeners serve HTTPS (`tls_mode != none`).
+    pub tls_enabled: bool,
     pub wifi_enabled: bool,
     pub lan_ip_count: usize,
     pub windows_firewall_status: crate::platform::WindowsFirewallInboundStatus,

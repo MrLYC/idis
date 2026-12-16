@@ -216,6 +216,14 @@ pub(super) fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Re
             serde_json::json!(state.registry.admin_cookie_ttl_hours()),
         );
         obj.insert(
+            "auth_fail_cooldown_secs".to_string(),
+            serde_json::json!(state.registry.auth_fail_cooldown_secs()),
+        );
+        obj.insert(
+            "auth_fail_max_attempts".to_string(),
+            serde_json::json!(state.registry.auth_fail_max_attempts()),
+        );
+        obj.insert(
             "ipad_mirror_screen".to_string(),
             serde_json::json!(state.registry.ipad_mirror_screen()),
         );
@@ -586,6 +594,17 @@ fn validate_settings_request(
             )));
         }
     }
+    if payload.auth_fail_cooldown_secs.is_some() || payload.auth_fail_max_attempts.is_some() {
+        let next_cooldown = payload
+            .auth_fail_cooldown_secs
+            .unwrap_or_else(|| state.registry.auth_fail_cooldown_secs());
+        let next_max = payload
+            .auth_fail_max_attempts
+            .unwrap_or_else(|| state.registry.auth_fail_max_attempts());
+        if let Err(e) = crate::user_config::validate_auth_fail_policy(next_cooldown, next_max) {
+            return Err(SettingsError::bad_request(format!("{e:#}")));
+        }
+    }
     // Pre-validate `view_token` length and `web_screen_mode` support/quota BEFORE mutating any
     // runtime or persisted settings so rejected 400 requests never leave partial side-effects (Iter-7 P2-C3).
     if payload.disable_view_token != Some(true) && payload.rotate_view_token != Some(true) {
@@ -900,6 +919,12 @@ fn apply_security_and_wifi_settings(
         state.registry.set_admin_cookie_ttl_hours(hours);
         refresh_admin_cookie = true;
     }
+    if let Some(secs) = payload.auth_fail_cooldown_secs {
+        state.registry.set_auth_fail_cooldown_secs(secs);
+    }
+    if let Some(max_attempts) = payload.auth_fail_max_attempts {
+        state.registry.set_auth_fail_max_attempts(max_attempts);
+    }
     if let Some(allow_http) = payload.tls_allow_http {
         state.registry.set_tls_allow_http(allow_http);
     }
@@ -1144,6 +1169,14 @@ fn build_settings_response(
         "video": state.registry.video_settings(),
     });
     if let Some(obj) = resp.as_object_mut() {
+        obj.insert(
+            "auth_fail_cooldown_secs".to_string(),
+            serde_json::json!(state.registry.auth_fail_cooldown_secs()),
+        );
+        obj.insert(
+            "auth_fail_max_attempts".to_string(),
+            serde_json::json!(state.registry.auth_fail_max_attempts()),
+        );
         let (dp_min, dp_max) = state.registry.dynamic_port_range();
         obj.insert("dynamic_port_min".to_string(), serde_json::json!(dp_min));
         obj.insert("dynamic_port_max".to_string(), serde_json::json!(dp_max));

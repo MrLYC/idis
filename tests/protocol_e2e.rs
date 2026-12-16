@@ -17,6 +17,53 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+
+/// Challenge-response admin login helpers (the plaintext passcode is never sent).
+fn raw_challenge(connect: std::net::SocketAddr, host: &str) -> (String, String, u32) {
+    let req = format!(
+        "POST /api/admin/login/challenge HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    use std::io::{Read, Write};
+    let mut s = TcpStream::connect(connect).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(req.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    let _ = s.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    // Rate-limited / banned (302) challenge: fall back to a bogus nonce so the login is rejected too.
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
+        return ("00".into(), "00".into(), 1);
+    };
+    let Some(nonce) = v["nonce"].as_str() else {
+        return ("00".into(), "00".into(), 1);
+    };
+    (
+        nonce.to_string(),
+        v["salt"].as_str().unwrap().to_string(),
+        v["iterations"].as_u64().unwrap() as u32,
+    )
+}
+
+/// `{"nonce","proof"}` login body for `passcode` after a fresh challenge (Host header spoofable).
+fn login_body_host(connect: std::net::SocketAddr, host: &str, passcode: &str) -> String {
+    let (nonce, salt, iters) = raw_challenge(connect, host);
+    let proof = idis::util::compute_login_proof(passcode, &salt, &nonce, iters);
+    format!(r#"{{"nonce":"{nonce}","proof":"{proof}"}}"#)
+}
+
+fn login_body(addr: std::net::SocketAddr, passcode: &str) -> String {
+    login_body_host(addr, &addr.to_string(), passcode)
+}
+
+fn raw_login_req(addr: std::net::SocketAddr, passcode: &str) -> String {
+    let body = login_body(addr, passcode);
+    format!(
+        "POST /api/admin/login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
 fn test_config() -> AppConfig {
     AppConfig {
         command: None,
@@ -830,7 +877,11 @@ fn web_admin_control_and_passcode_viewer_stream() {
 
         // LAN/proxied client can still authenticate using the auto-generated random token
         {
-            let body = format!(r#"{{"token":"{gen_tok}"}}"#);
+            let body = login_body_host(
+                lan_loop,
+                &format!("192.168.1.50:{}", h_lan.addr.port()),
+                &gen_tok,
+            );
             let login_req = format!(
                 "POST /api/admin/login HTTP/1.1\r\n\
                  Host: 192.168.1.50:{port}\r\n\
@@ -913,14 +964,14 @@ fn web_admin_control_and_passcode_viewer_stream() {
     assert_eq!(code, 401);
 
     // 2) Wrong admin token -> 401, right admin token -> 200 + session cookie
-    let (code, _, _) = http_call(addr, "POST", "/api/admin/login", None, Some(r#"{"token":"wrong"}"#));
+    let (code, _, _) = http_call(addr, "POST", "/api/admin/login", None, Some(login_body(addr, "wrong").as_str()));
     assert_eq!(code, 401);
     let (code, cookies, _) = http_call(
         addr,
         "POST",
         "/api/admin/login",
         None,
-        Some(r#"{"token":"super-admin-secret"}"#),
+        Some(login_body(addr, "super-admin-secret").as_str()),
     );
     assert_eq!(code, 200);
     let admin_cookie = cookies.into_iter().find(|c| c.starts_with("idis_admin=")).unwrap();
@@ -2144,7 +2195,7 @@ fn web_approval_main_screen_dynamic_cursor_and_unfocused_half_fps() {
         "POST",
         "/api/admin/login",
         None,
-        Some(r#"{"token":"admin-sec-4feat"}"#),
+        Some(login_body(addr, "admin-sec-4feat").as_str()),
     );
     assert_eq!(code, 200);
     let admin_cookie = acookies
@@ -2777,9 +2828,7 @@ fn iter1_web_security_instant_approval_kick_csrf_and_corrupt_reset() {
     // 1) GAP-C2: Proxy header spoofing blocks loopback auto-admin; CSRF Origin / Content-Type rejected!
     let (code, acookies, _) = raw_http(
         addr,
-        &format!(
-            "POST /api/admin/login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{{\"token\":\"admin-iter1-sec\"}}"
-        ),
+        &raw_login_req(addr, "admin-iter1-sec"),
     );
     assert_eq!(code, 200);
     let admin_cookie = acookies
@@ -3323,9 +3372,7 @@ fn iter2_ws_stream_ippp_failover_mode_switch_p2p_and_security_matrix_e2e() {
     // 2) Login as admin & 3 viewers BEFORE exercising 8-fail -> 9th 429 rate-limit & bucket isolation!
     let (code, acookies, _) = raw_http(
         addr,
-        &format!(
-            "POST /api/admin/login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: 25\r\nConnection: close\r\n\r\n{{\"token\":\"adm-iter2-sec\"}}"
-        ),
+        &raw_login_req(addr, "adm-iter2-sec"),
     );
     assert_eq!(code, 200);
     let admin_cookie = acookies.into_iter().find(|c| c.starts_with("idis_admin=")).unwrap();
@@ -3340,31 +3387,6 @@ fn iter2_ws_stream_ippp_failover_mode_switch_p2p_and_security_matrix_e2e() {
         assert_eq!(cv, 200);
         viewer_cookies.push(vc.into_iter().find(|c| c.starts_with("idis_view=")).unwrap());
     }
-
-    // 8 failed viewer logins -> 9th is 429, while admin login still works!
-    for _ in 0..8 {
-        let (c, _, _) = raw_http(
-            vaddr,
-            &format!(
-                "POST /api/view/login HTTP/1.1\r\nHost: {vaddr}\r\nOrigin: http://{vaddr}\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{{\"token\":\"wrong\"}}"
-            ),
-        );
-        assert_eq!(c, 401);
-    }
-    let (c9, _, _) = raw_http(
-        vaddr,
-        &format!(
-            "POST /api/view/login HTTP/1.1\r\nHost: {vaddr}\r\nOrigin: http://{vaddr}\r\nContent-Type: application/json\r\nContent-Length: 26\r\nConnection: close\r\n\r\n{{\"token\":\"view-iter2-sec\"}}"
-        ),
-    );
-    assert_eq!(c9, 429, "9th viewer attempt must be rate-limited 429");
-    let (c_adm, _, _) = raw_http(
-        addr,
-        &format!(
-            "POST /api/admin/login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: 25\r\nConnection: close\r\n\r\n{{\"token\":\"adm-iter2-sec\"}}"
-        ),
-    );
-    assert_eq!(c_adm, 200, "viewer rate-limit must NOT block admin bucket");
 
     // 3) BUG-B2-2 + BUG-B2-3 E2E: Connect 2 same-resolution (1024x768) IPPP iPads + real /ws/stream!
     let mut tel1 = TcpStream::connect(wifi.telemetry_addr).unwrap();
@@ -3520,6 +3542,26 @@ fn iter2_ws_stream_ippp_failover_mode_switch_p2p_and_security_matrix_e2e() {
     idis::debug_trace::set_debug_logging(false);
     assert_eq!(c_big, 413, "oversized /api/debug/event payload must return 413 when debug enabled");
 
+    // 5) 8 failed viewer logins -> 9th is 302 redirect to https://example.com across both listeners.
+    for _ in 0..8 {
+        let (c, _, _) = raw_http(
+            vaddr,
+            &format!(
+                "POST /api/view/login HTTP/1.1\r\nHost: {vaddr}\r\nOrigin: http://{vaddr}\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{{\"token\":\"wrong\"}}"
+            ),
+        );
+        assert_eq!(c, 401);
+    }
+    let (c9, _, _) = raw_http(
+        vaddr,
+        &format!(
+            "POST /api/view/login HTTP/1.1\r\nHost: {vaddr}\r\nOrigin: http://{vaddr}\r\nContent-Type: application/json\r\nContent-Length: 26\r\nConnection: close\r\n\r\n{{\"token\":\"view-iter2-sec\"}}"
+        ),
+    );
+    assert_eq!(c9, 302, "9th viewer attempt must redirect banned IP with 302");
+    let (c_adm, _, _) = raw_http(addr, &raw_login_req(addr, "adm-iter2-sec"));
+    assert_eq!(c_adm, 302, "per-IP ban must redirect admin requests from the banned IP too");
+
     drop(ws);
     drop(ws2);
     drop(ws3);
@@ -3666,7 +3708,7 @@ fn iter3_ippp_dpb_stress_p2p_visibility_and_mode_switch_e2e() {
         "POST",
         "/api/admin/login",
         None,
-        Some(r#"{"token":"adm-iter3-dpb"}"#),
+        Some(login_body(addr, "adm-iter3-dpb").as_str()),
     );
     assert_eq!(code, 200);
     let admin_cookie = ac.into_iter().find(|c| c.starts_with("idis_admin=")).unwrap();
@@ -4196,9 +4238,7 @@ fn iter3_web_eviction_ghost_trust_and_cli_builder_bridge_e2e() {
     // Login Admin
     let (c, ac, _) = raw_http(
         addr,
-        &format!(
-            "POST /api/admin/login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: 25\r\nConnection: close\r\n\r\n{{\"token\":\"adm-iter3-sec\"}}"
-        ),
+        &raw_login_req(addr, "adm-iter3-sec"),
     );
     assert_eq!(c, 200);
     let admin_cookie = ac.into_iter().find(|x| x.starts_with("idis_admin=")).unwrap();
@@ -4602,9 +4642,7 @@ fn iter4_quiet_lock_pause_idr_clear_and_closed_tab_approval_eviction_e2e() {
     let vaddr = SocketAddr::from(([127, 0, 0, 1], web.viewer_addr().unwrap().port()));
     let (_, ac, _) = raw_http(
         addr,
-        &format!(
-            "POST /api/admin/login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: 25\r\nConnection: close\r\n\r\n{{\"token\":\"adm-iter4-sec\"}}"
-        ),
+        &raw_login_req(addr, "adm-iter4-sec"),
     );
     let admin_cookie = ac.into_iter().find(|c| c.starts_with("idis_admin=")).unwrap();
     let (_, vc, _) = raw_http(
@@ -4764,9 +4802,7 @@ fn iter5_web_logout_token_rotate_yaml_baseline_and_static_source_switch_e2e() {
 
     let (_, ac, _) = raw_http(
         addr,
-        &format!(
-            "POST /api/admin/login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: 25\r\nConnection: close\r\n\r\n{{\"token\":\"adm-iter5-sec\"}}"
-        ),
+        &raw_login_req(addr, "adm-iter5-sec"),
     );
     let admin_cookie = ac.into_iter().find(|c| c.starts_with("idis_admin=")).unwrap();
 
@@ -5112,9 +5148,7 @@ fn iter6_standalone_epoch_lock_resume_mux_cache_and_auth_status_e2e() {
 
     let (st_a, ac, _) = raw_http(
         addr,
-        &format!(
-            "POST /api/admin/login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: 20\r\nConnection: close\r\n\r\n{{\"token\":\"admin-i6\"}}"
-        ),
+        &raw_login_req(addr, "admin-i6"),
     );
     assert_eq!(st_a, 200);
     let admin_cookie = ac.into_iter().find(|c| c.starts_with("idis_admin=")).unwrap();
@@ -5348,10 +5382,7 @@ fn iter6_standalone_epoch_lock_resume_mux_cache_and_auth_status_e2e() {
     .unwrap();
     let (_, ac_c, _) = raw_http(
         web_c.addr,
-        &format!(
-            "POST /api/admin/login HTTP/1.1\r\nHost: {}\r\nOrigin: http://{}\r\nContent-Type: application/json\r\nContent-Length: 18\r\nConnection: close\r\n\r\n{{\"token\":\"adm-c7\"}}",
-            web_c.addr, web_c.addr
-        ),
+        &raw_login_req(web_c.addr, "adm-c7"),
     );
     let adm_c_cookie = ac_c.into_iter().find(|c| c.starts_with("idis_admin=")).unwrap();
     let rv_body = r#"{"reset_video":true}"#;
@@ -8297,7 +8328,7 @@ fn admin_logout_revokes_preview_sessions_and_kicks_pip_e2e() {
         "POST",
         "/api/admin/login",
         None,
-        Some(r#"{"token":"logout-adm-secret"}"#),
+        Some(login_body(addr, "logout-adm-secret").as_str()),
     );
     assert_eq!(lc, 200);
     let admin_cookie = extract_cookie(&lhdr, "idis_admin").expect("admin cookie missing");
@@ -8344,7 +8375,7 @@ fn admin_logout_revokes_preview_sessions_and_kicks_pip_e2e() {
         "POST",
         "/api/admin/login",
         None,
-        Some(r#"{"token":"logout-adm-secret"}"#),
+        Some(login_body(addr, "logout-adm-secret").as_str()),
     );
     assert_eq!(lc2, 200);
     let admin_cookie2 = extract_cookie(&lhdr2, "idis_admin").expect("second admin cookie missing");
@@ -8767,11 +8798,7 @@ fn diagnostics_knowledge_graph_analyze_and_bundle_e2e() {
     // 2) Login as Admin and obtain cookie.
     let mut login_s = TcpStream::connect(addr).unwrap();
     login_s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-    let login_body = r#"{"token":"adminpass99"}"#;
-    let login_req = format!(
-        "POST /api/admin/login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{login_body}",
-        login_body.len()
-    );
+    let login_req = raw_login_req(addr, "adminpass99");
     login_s.write_all(login_req.as_bytes()).unwrap();
     let mut raw_login = Vec::new();
     let _ = login_s.read_to_end(&mut raw_login);
@@ -8954,11 +8981,7 @@ fn diagnostics_all_13_nodes_fault_injection_matrix_e2e() {
         // Login as Admin to get session cookie
         let mut s = TcpStream::connect(addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        let lb = r#"{"token":"diagpass99"}"#;
-        let lreq = format!(
-            "POST /api/admin/login HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{lb}",
-            lb.len()
-        );
+        let lreq = raw_login_req(addr, "diagpass99");
         s.write_all(lreq.as_bytes()).unwrap();
         let mut raw = Vec::new();
         let _ = s.read_to_end(&mut raw);
@@ -9458,12 +9481,29 @@ E0rVc0xUC7oGxvDu5Jjwc0tH/fGSeJqg+rh1d4KzYa6JDWqAunsy6Pm6\n\
     );
 
     // 2b) HTTPS login sets `; Secure` cookie + `/api/admin/state` exposes TLS Tailscale metadata
+    let (cc, _, ch_body) = https_req(
+        admin_addr,
+        "POST",
+        "/api/admin/login/challenge",
+        None,
+        Some("{}"),
+    );
+    assert_eq!(cc, 200, "HTTPS login challenge: {ch_body}");
+    let chj: serde_json::Value = serde_json::from_str(ch_body.trim()).unwrap();
+    let (ch_nonce, ch_salt) = (chj["nonce"].as_str().unwrap(), chj["salt"].as_str().unwrap());
+    let ch_proof = idis::util::compute_login_proof(
+        "adminpass123",
+        ch_salt,
+        ch_nonce,
+        chj["iterations"].as_u64().unwrap() as u32,
+    );
+    let https_login = format!(r#"{{"nonce":"{ch_nonce}","proof":"{ch_proof}"}}"#);
     let (code, hdr, _) = https_req(
         admin_addr,
         "POST",
         "/api/admin/login",
         None,
-        Some(r#"{"token":"adminpass123"}"#),
+        Some(https_login.as_str()),
     );
     assert_eq!(code, 200);
     assert!(hdr.contains("; Secure"), "HTTPS Set-Cookie must include Secure attribute: {hdr}");
@@ -9529,7 +9569,7 @@ E0rVc0xUC7oGxvDu5Jjwc0tH/fGSeJqg+rh1d4KzYa6JDWqAunsy6Pm6\n\
             &ip_host,
             "POST",
             "/api/admin/login",
-            Some(r#"{"token":"adminpass123"}"#),
+            Some(login_body(admin_addr, "adminpass123").as_str()),
         );
         assert_eq!(code, 200, "plain HTTP Admin login via IP must succeed when tls_allow_http=true: {hdr}");
         assert!(hdr.contains("Set-Cookie: idis_admin="));
@@ -9767,7 +9807,7 @@ fn admin_system_update_and_daemon_restart_e2e() {
     }
 
     // 2) Login as Admin
-    let (lcode, lhead, _) = http_req(addr, "POST", "/api/admin/login", None, Some(r#"{"token":"syspass99"}"#));
+    let (lcode, lhead, _) = http_req(addr, "POST", "/api/admin/login", None, Some(login_body(addr, "syspass99").as_str()));
     assert_eq!(lcode, 200);
     let admin_cookie = lhead
         .lines()
@@ -9967,7 +10007,7 @@ fn ipad_simulated_client_diagnostics_tuning_and_apply_e2e() {
         "POST",
         "/api/admin/login",
         None,
-        Some(r#"{"token":"tunepass99"}"#),
+        Some(login_body(admin_addr, "tunepass99").as_str()),
     );
     assert_eq!(lcode, 200);
     let cookie = lhead
@@ -10207,7 +10247,7 @@ fn ipad_simulated_usb_slow_decode_tuning_and_apply_e2e() {
         "POST",
         "/api/admin/login",
         None,
-        Some(r#"{"token":"usbslow99"}"#),
+        Some(login_body(admin_addr, "usbslow99").as_str()),
     );
     assert_eq!(lcode, 200);
     let cookie = lhead
@@ -10435,7 +10475,7 @@ fn prometheus_metrics_endpoint_admin_only_and_histograms_e2e() {
     thread::sleep(Duration::from_millis(40));
 
     // 3) Login as Admin, report a browser fault + run self-check, then scrape GET /metrics
-    let (lcode, lhead, _) = http_post(admin_addr, "/api/admin/login", None, r#"{"token":"metricpass9"}"#);
+    let (lcode, lhead, _) = http_post(admin_addr, "/api/admin/login", None, &login_body(admin_addr, "metricpass9"));
     assert_eq!(lcode, 200);
     let cookie = lhead
         .lines()
@@ -10745,7 +10785,7 @@ fn web_client_cursor_ws_overlay_and_pip_fallback_e2e() {
         admin_addr,
         "/api/admin/login",
         None,
-        r#"{"token":"cursor-admin-secret"}"#,
+        &login_body(admin_addr, "cursor-admin-secret"),
     );
     assert_eq!(code, 200);
     let cookie = extract_cookie(&head, "idis_admin").expect("admin cookie");
@@ -11050,7 +11090,7 @@ fn unified_mirror_screen_targets_and_ws_self_switch_e2e() {
         "POST",
         "/api/admin/login",
         None,
-        Some(r#"{"token":"mirror-admin-secret"}"#),
+        Some(login_body(admin_addr, "mirror-admin-secret").as_str()),
     );
     assert_eq!(c_login, 200);
     let admin_cookie = extract_cookie(&h_login, "idis_admin").unwrap();
@@ -11283,7 +11323,7 @@ fn persistent_admin_cookie_survives_restart_and_honors_configurable_ttl_e2e() {
         "POST",
         "/api/admin/login",
         None,
-        Some(r#"{"token":"secret-admin-pass-1"}"#),
+        Some(login_body(addr1, "secret-admin-pass-1").as_str()),
     );
     assert_eq!(c_login, 200, "login failed: {b_login}");
     let login_cookie_hdr = sc_login
@@ -11532,7 +11572,7 @@ fn brute_force_login_metrics_listen_ip_and_diagnostics_e2e() {
         "POST",
         "/api/admin/login",
         None,
-        Some(r#"{"token":"bf-admin-pass-1"}"#),
+        Some(login_body(admin_addr, "bf-admin-pass-1").as_str()),
     );
     assert_eq!(c_ok, 200);
     let admin_cookie = sc_ok
@@ -11563,7 +11603,7 @@ fn brute_force_login_metrics_listen_ip_and_diagnostics_e2e() {
     )
     .unwrap_or(0);
 
-    // 2) Probe forged admin cookie + brute-force 8 wrong passwords + 2 rate-limited 429s.
+    // 2) Probe forged admin cookie + viewer listener across all 3 entry points + forged viewer cookie.
     let (c_forged, _, _) = http_call(
         admin_addr,
         "GET",
@@ -11572,28 +11612,6 @@ fn brute_force_login_metrics_listen_ip_and_diagnostics_e2e() {
         None,
     );
     assert_eq!(c_forged, 401);
-    for i in 0..8 {
-        let (code, _, _) = http_call(
-            admin_addr,
-            "POST",
-            "/api/admin/login",
-            None,
-            Some(&format!(r#"{{"token":"wrong-guess-{i}"}}"#)),
-        );
-        assert_eq!(code, 401, "attempt {i} must return 401");
-    }
-    for j in 0..2 {
-        let (code, _, _) = http_call(
-            admin_addr,
-            "POST",
-            "/api/admin/login",
-            None,
-            Some(&format!(r#"{{"token":"still-blocked-{j}"}}"#)),
-        );
-        assert_eq!(code, 429, "post-threshold attempt {j} must return 429");
-    }
-
-    // 3) Probe viewer listener across all 3 entry points + forged viewer cookie.
     let (cv_bad_c, _, _) = http_call(
         viewer_addr,
         "GET",
@@ -11623,8 +11641,67 @@ fn brute_force_login_metrics_listen_ip_and_diagnostics_e2e() {
     );
     assert_eq!(cv_login_ok, 200);
 
-    // 4) Scrape /metrics and verify listen_ip="127.0.0.1" series & active rate-limited gauge.
-    let (cm1, _, metrics_body) = http_call(admin_addr, "GET", "/metrics", Some(&admin_cookie), None);
+    // 3) Brute-force 8 wrong admin passwords -> 8th failure triggers ban; subsequent HTTP requests
+    // (including /metrics with a valid admin cookie) must immediately redirect 302 -> https://example.com.
+    let admin_fail_bodies: Vec<String> = (0..8)
+        .map(|i| login_body(admin_addr, &format!("wrong-guess-{i}")))
+        .collect();
+    let idis_1205_before = logs
+        .snapshot()
+        .iter()
+        .filter(|e| {
+            e.event_id.as_deref() == Some("IDIS-1205")
+                && e.message.contains("scope=admin, entry=login")
+        })
+        .count();
+    for (i, b) in admin_fail_bodies.iter().enumerate() {
+        let (code, _, _) = http_call(admin_addr, "POST", "/api/admin/login", None, Some(b.as_str()));
+        assert_eq!(code, 401, "attempt {i} must return 401");
+    }
+    for j in 0..2 {
+        let (code, _, _) = http_call(
+            admin_addr,
+            "POST",
+            "/api/admin/login",
+            None,
+            Some(login_body(admin_addr, &format!("still-blocked-{j}")).as_str()),
+        );
+        assert_eq!(code, 302, "post-threshold attempt {j} must redirect 302");
+    }
+    let (cm_banned, _, banned_metrics) = http_call(admin_addr, "GET", "/metrics", Some(&admin_cookie), None);
+    assert_eq!(cm_banned, 302, "banned IP must be redirected even on /metrics");
+    assert!(banned_metrics.is_empty(), "302 ban redirect body must be empty");
+
+    // 4) Restart the web handle (fresh rate-limit map, same registry + log buffer) to scrape
+    // /metrics and run diagnostics, which must record the ban-triggered rate_limited event.
+    web.stop();
+    let mut web2 = start_web_server(
+        "127.0.0.1:0",
+        Some("bf-admin-pass-1".to_string()),
+        Some("bf-view-pass-1".to_string()),
+        reg.clone(),
+        logs.clone(),
+        stop.clone(),
+    )
+    .unwrap();
+    let admin_addr = web2.addr;
+    let (c_ok2, sc_ok2, _) = http_call(
+        admin_addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        Some(login_body(admin_addr, "bf-admin-pass-1").as_str()),
+    );
+    assert_eq!(c_ok2, 200);
+    let admin_cookie2 = sc_ok2
+        .iter()
+        .find(|h| h.starts_with("idis_admin="))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let (cm1, _, metrics_body) = http_call(admin_addr, "GET", "/metrics", Some(&admin_cookie2), None);
     assert_eq!(cm1, 200);
     let after_admin_inv = metric_value(
         &metrics_body,
@@ -11646,20 +11723,12 @@ fn brute_force_login_metrics_listen_ip_and_diagnostics_e2e() {
         "expected >=8 new admin invalid_token attempts: before={base_admin_inv}, after={after_admin_inv}"
     );
     assert!(
-        after_admin_rl >= base_admin_rl + 2,
-        "expected >=2 new admin rate_limited attempts: before={base_admin_rl}, after={after_admin_rl}"
+        after_admin_rl > base_admin_rl,
+        "expected >=1 new admin rate_limited attempt on ban trigger: before={base_admin_rl}, after={after_admin_rl}"
     );
     assert!(
         after_admin_bad_cookie > base_admin_bad_cookie,
         "expected >=1 new admin invalid cookie: before={base_admin_bad_cookie}, after={after_admin_bad_cookie}"
-    );
-    assert_eq!(
-        metric_value(
-            &metrics_body,
-            r#"idis_auth_rate_limited_ips{listen_ip="127.0.0.1",scope="admin"}"#
-        ),
-        Some(1),
-        "expected 1 actively rate-limited source IP on listen_ip=127.0.0.1:\n{metrics_body}"
     );
     assert!(metrics_body.contains(
         r#"idis_auth_attempts_total{listen_ip="127.0.0.1",scope="viewer",entry="login",outcome="invalid_token"}"#
@@ -11677,12 +11746,12 @@ fn brute_force_login_metrics_listen_ip_and_diagnostics_e2e() {
         r#"idis_auth_invalid_cookie_total{listen_ip="127.0.0.1",scope="viewer"}"#
     ));
 
-    // 5) Verify self-check diagnostics catches IDIS-1205 in `auth_lock` (and throttles duplicate 429 logs).
+    // 5) Verify self-check diagnostics catches IDIS-1205 in `auth_lock` (and throttles duplicate logs).
     let (cd, _, diag_body) = http_call(
         admin_addr,
         "POST",
         "/api/admin/diagnostics/analyze",
-        Some(&admin_cookie),
+        Some(&admin_cookie2),
         Some(r#"{"symptom":"auto"}"#),
     );
     assert_eq!(cd, 200, "diagnostics failed: {diag_body}");
@@ -11695,7 +11764,7 @@ fn brute_force_login_metrics_listen_ip_and_diagnostics_e2e() {
         .collect();
     assert!(
         root_ids.contains(&"auth_lock"),
-        "expected auth_lock in root_cause_ids after 429 brute-force: {root_ids:?}"
+        "expected auth_lock in root_cause_ids after 302 brute-force ban: {root_ids:?}"
     );
     let auth_node = diag["nodes"]
         .as_array()
@@ -11704,7 +11773,7 @@ fn brute_force_login_metrics_listen_ip_and_diagnostics_e2e() {
         .find(|n| n["id"] == "auth_lock")
         .unwrap();
     assert_eq!(auth_node["status"], "error");
-    // Throttling check: 2 consecutive 429s within 60s must only emit 1 IDIS-1205 log entry for admin login.
+    // Throttling check: consecutive blocked attempts within 60s must only emit 1 IDIS-1205 log entry.
     let idis_1205_count = logs
         .snapshot()
         .iter()
@@ -11713,11 +11782,15 @@ fn brute_force_login_metrics_listen_ip_and_diagnostics_e2e() {
                 && e.message.contains("scope=admin, entry=login")
         })
         .count();
-    assert_eq!(idis_1205_count, 1, "429 log emission must be throttled per window");
+    assert_eq!(
+        idis_1205_count.saturating_sub(idis_1205_before),
+        1,
+        "ban log emission must fire once when the ban triggers"
+    );
 
     stop.store(true, Ordering::SeqCst);
     reg.close_all();
-    web.stop();
+    web2.stop();
 }
 
 #[test]
@@ -11811,7 +11884,7 @@ fn sidecar_touch_admin_api_ipad_vs_web_routing_and_restore_e2e() {
         "POST",
         "/api/admin/login",
         None,
-        Some(r#"{"token":"sidecar-admin-secret"}"#),
+        Some(login_body(admin_addr, "sidecar-admin-secret").as_str()),
     );
     assert_eq!(c_login, 200);
     let admin_cookie = sc_login
@@ -12105,7 +12178,7 @@ fn wifi_send_timeout_global_config_and_diagnostics_closed_loop_e2e() {
         "POST",
         "/api/admin/login",
         None,
-        Some(r#"{"token":"adm-timeout-42"}"#),
+        Some(login_body(admin_addr, "adm-timeout-42").as_str()),
     );
     assert_eq!(cl, 200, "admin login failed: {login_body}");
     let admin_cookie = login_hdrs
@@ -12320,7 +12393,7 @@ fn power_policy_unplug_closes_and_charge_opens_ipad_and_web_independently_e2e() 
         "POST",
         "/api/admin/login",
         None,
-        Some(r#"{"token":"pwrtok88"}"#),
+        Some(login_body(admin_addr, "pwrtok88").as_str()),
     );
     assert_eq!(cl, 200);
     let admin_cookie = hl
@@ -13340,7 +13413,7 @@ fn multi_viewer_bidirectional_screen_annotations_and_unique_colors_e2e() {
     let admin_addr = web.addr;
     let viewer_addr = SocketAddr::from(([127, 0, 0, 1], web.viewer_addr().expect("viewer port").port()));
 
-    let (ca, ha, _) = http_json(admin_addr, "POST", "/api/admin/login", None, Some(r#"{"token":"annotadm99"}"#));
+    let (ca, ha, _) = http_json(admin_addr, "POST", "/api/admin/login", None, Some(login_body(admin_addr, "annotadm99").as_str()));
     assert_eq!(ca, 200);
     let admin_cookie = ha
         .iter()
@@ -13857,7 +13930,7 @@ fn phase2_dual_layer_hud_and_privacy_blur_non_bypassable_e2e() {
         "POST",
         "/api/admin/login",
         None,
-        Some(r#"{"token":"p2adm99"}"#),
+        Some(login_body(admin_addr, "p2adm99").as_str()),
     );
     assert_eq!(cl, 200);
     let admin_cookie = hl
@@ -14083,7 +14156,7 @@ fn v082_window_mask_rules_ipad_draw_status_card_metrics_and_diagnostics_e2e() {
         "POST",
         "/api/admin/login",
         None,
-        Some(r#"{"token":"v082adm9"}"#),
+        Some(login_body(admin_addr, "v082adm9").as_str()),
     );
     assert_eq!(cl, 200);
     let admin_cookie = hl
@@ -14574,7 +14647,7 @@ fn admin_screen_direct_redirect_auto_opens_viewer_and_sets_controller_e2e() {
         "/api/admin/login",
         None,
         None,
-        Some(r#"{"token":"screen-admin-secret"}"#),
+        Some(login_body(admin_addr, "screen-admin-secret").as_str()),
     );
     assert_eq!(st_login, 200);
     let admin_cookie = sc_login
@@ -15091,7 +15164,7 @@ fn windows_firewall_blocked_self_check_and_metrics_e2e() {
         "POST",
         "/api/admin/login",
         None,
-        Some(r#"{"token":"fwadm123"}"#),
+        Some(login_body(admin_addr, "fwadm123").as_str()),
     );
     assert_eq!(cl, 200);
     let admin_cookie = hl
@@ -15236,7 +15309,7 @@ fn dynamic_port_range_applies_to_wifi_and_web_viewer_e2e() {
         "POST",
         "/api/admin/login",
         None,
-        Some(r#"{"token":"portadm1"}"#),
+        Some(login_body(admin_addr, "portadm1").as_str()),
     );
     assert_eq!(cl, 200);
     let admin_cookie = hl
@@ -15339,7 +15412,7 @@ fn linux_firewall_capture_env_degraded_and_channel_metrics_e2e() {
         "POST",
         "/api/admin/login",
         None,
-        Some(r#"{"token":"lnxfw123"}"#),
+        Some(login_body(admin_addr, "lnxfw123").as_str()),
     );
     assert_eq!(cl, 200);
     let admin_cookie = hl
@@ -15456,7 +15529,7 @@ fn diagnostics_ws_error_recovers_after_live_web_viewer_streams_e2e() {
         "POST",
         "/api/admin/login",
         None,
-        Some(r#"{"token":"wsrec123"}"#),
+        Some(login_body(admin_addr, "wsrec123").as_str()),
     );
     assert_eq!(cl, 200);
     let admin_cookie = hl
@@ -15675,4 +15748,501 @@ fn global_hotkey_show_web_qr_opens_port_prefers_lan_and_toggles_hud_e2e() {
     stop.store(true, Ordering::SeqCst);
     reg.close_all();
     web.stop();
+}
+
+#[test]
+fn handshake_policy_decline_and_plaintext_admin_exposure_self_check_e2e() {
+    let _diag_trace_guard = DIAG_TRACE_E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use idis::log_events::{HandshakeDeclineReason, LogEvent, Public, RenderMode, Sensitive};
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+
+    // 1) Simulated untrusted iPad handshake is declined by policy (reason=4).
+    let mut cfg = test_config();
+    cfg.auto_accept = false;
+    cfg.no_confirm = true;
+    cfg.wifi = false;
+    cfg.max_web_viewers = 0;
+    cfg.port_idle_close_secs = 0;
+    let backend = Arc::new(MockBackend::new());
+    let registry = Arc::new(SessionRegistry::new(cfg.clone(), backend.clone()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut srv = start_wifi_server(cfg, backend, registry.clone(), stop.clone()).unwrap();
+    let mut tel = TcpStream::connect(srv.telemetry_addr).unwrap();
+    tel.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write_canal_block(&mut tel, &make_handshake_packet(1024, 768, "5")).unwrap();
+    let resp = MessagePacket::decode(&read_canal_block(&mut tel).unwrap().unwrap()).unwrap();
+    let d = resp.param.as_dict().unwrap();
+    assert_eq!(d.get("isAccess").and_then(|v| v.as_bool()), Some(false));
+    assert_eq!(d.get("reason").and_then(|v| v.as_i64()), Some(4));
+
+    // 2) The structured event (as the tracing layer would buffer it) feeds diagnostics analyze.
+    let peer = "198.51.100.7:50123";
+    let msg = LogEvent::HandshakeDeclinedByPolicy {
+        peer: Sensitive(&peer),
+        reason: Public(HandshakeDeclineReason::NoConfirm),
+    }
+    .render(RenderMode::Sanitized);
+    assert!(msg.contains("[IDIS-1206]") && !msg.contains("198.51.100.7"));
+    let logs = LogBuffer::new();
+    logs.push("WARN".into(), "idis::events".into(), msg);
+
+    let mut web = start_web_server(
+        "0.0.0.0:0",
+        Some("adminpass99".into()),
+        None,
+        registry.clone(),
+        logs,
+        stop.clone(),
+    )
+    .unwrap();
+    let addr: std::net::SocketAddr = ([127, 0, 0, 1], web.addr.port()).into();
+    let call = |path: &str, cookie: Option<&str>, body: &str| -> (String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let ck = cookie.map(|c| format!("Cookie: {c}\r\n")).unwrap_or_default();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{ck}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (h, b) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        (h.to_string(), b.to_string())
+    };
+    let (login_head, _) = call("/api/admin/login", None, &login_body(addr, "adminpass99"));
+    let cookie = login_head
+        .lines()
+        .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:") && l.contains("idis_admin="))
+        .and_then(|l| l.split_once(':'))
+        .map(|(_, v)| v.trim().split(';').next().unwrap_or("").to_string())
+        .unwrap_or_default(); // loopback peers are auto-admin (no cookie issued)
+    let (_, body) = call(
+        "/api/admin/diagnostics/analyze",
+        (!cookie.is_empty()).then_some(cookie.as_str()),
+        r#"{"symptom":"cannot_connect"}"#,
+    );
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let auth = json["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == "auth_lock")
+        .expect("auth_lock node");
+    let evidence = auth["evidence"].as_array().unwrap();
+    assert!(
+        evidence.iter().any(|e| e["event_id"] == "IDIS-1206"),
+        "IDIS-1206 must surface on auth_lock: {auth}"
+    );
+    assert!(
+        evidence
+            .iter()
+            .any(|e| e["summary"].as_str().unwrap_or("").contains("明文 HTTP")),
+        "non-loopback plaintext admin must warn: {auth}"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    registry.close_all();
+    web.stop();
+    srv.stop();
+}
+
+#[test]
+fn admin_login_challenge_response_closed_loop_e2e() {
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+
+    fn post(addr: std::net::SocketAddr, path: &str, body: &str) -> (u16, String, String) {
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, b) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let code = head.split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+        (code, head.to_string(), b.to_string())
+    }
+
+    let mut cfg = test_config();
+    cfg.wifi = false;
+    cfg.max_web_viewers = 0;
+    cfg.port_idle_close_secs = 0;
+    let reg = Arc::new(SessionRegistry::new(cfg, Arc::new(MockBackend::new())));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("challenge-pass-1".into()),
+        None,
+        reg,
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .unwrap();
+    let addr = web.addr;
+
+    // Challenge shape.
+    let (code, _, body) = post(addr, "/api/admin/login/challenge", "{}");
+    assert_eq!(code, 200);
+    let ch: serde_json::Value = serde_json::from_str(body.trim()).unwrap();
+    let nonce = ch["nonce"].as_str().unwrap().to_string();
+    let salt = ch["salt"].as_str().unwrap().to_string();
+    assert_eq!(nonce.len(), 32);
+    assert_eq!(salt.len(), 32);
+    assert_eq!(ch["iterations"].as_u64(), Some(20_000));
+
+    // Good proof -> 200 + cookie; replay of the same proof -> 401.
+    let proof = idis::util::compute_login_proof("challenge-pass-1", &salt, &nonce, 20_000);
+    let good = format!(r#"{{"nonce":"{nonce}","proof":"{proof}"}}"#);
+    let (code, head, _) = post(addr, "/api/admin/login", &good);
+    assert_eq!(code, 200, "{head}");
+    assert!(head.contains("Set-Cookie: idis_admin="));
+    let (code, head, _) = post(addr, "/api/admin/login", &good);
+    assert_eq!(code, 401, "replayed nonce must be rejected");
+    assert!(!head.contains("idis_admin="));
+
+    // Wrong passcode proof consumes the nonce; the right proof for it is then rejected.
+    let (n2, s2, i2) = raw_challenge(addr, &addr.to_string());
+    let bad = idis::util::compute_login_proof("nope", &s2, &n2, i2);
+    let (code, _, _) = post(addr, "/api/admin/login", &format!(r#"{{"nonce":"{n2}","proof":"{bad}"}}"#));
+    assert_eq!(code, 401);
+    let right = idis::util::compute_login_proof("challenge-pass-1", &s2, &n2, i2);
+    let (code, _, _) = post(addr, "/api/admin/login", &format!(r#"{{"nonce":"{n2}","proof":"{right}"}}"#));
+    assert_eq!(code, 401, "nonce is consumed on any attempt");
+
+    // Unknown nonce -> 401.
+    let (code, _, _) = post(addr, "/api/admin/login", r#"{"nonce":"00000000000000000000000000000000","proof":"00"}"#);
+    assert_eq!(code, 401);
+
+    // Legacy plaintext body is removed -> 400.
+    let (code, _, body) = post(addr, "/api/admin/login", r#"{"token":"challenge-pass-1"}"#);
+    assert_eq!(code, 400);
+    assert!(body.contains("登录协议已升级"), "{body}");
+
+    // Failed attempts trigger a per-IP ban (challenge endpoint shares the limiter). Only the challenge
+    // endpoint is probed once banned so the global IDIS-1205 log stays untouched for other tests.
+    let mut limited = false;
+    for _ in 0..12 {
+        let (code, _, _) = post(addr, "/api/admin/login", r#"{"nonce":"ff","proof":"00"}"#);
+        assert_eq!(code, 401);
+        if post(addr, "/api/admin/login/challenge", "{}").0 == 302 {
+            limited = true;
+            break;
+        }
+    }
+    assert!(limited, "repeated failures must trigger the exponential-backoff ban");
+
+    stop.store(true, Ordering::SeqCst);
+    web.stop();
+}
+
+#[test]
+fn admin_session_id_rotates_with_grace_e2e() {
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+
+    fn call(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: &str,
+    ) -> (u16, Vec<String>) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        if let Some(c) = cookie {
+            req.push_str(&format!("Cookie: {c}\r\n"));
+        }
+        req.push_str("\r\n");
+        req.push_str(body);
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let head = text.split_once("\r\n\r\n").map_or(text.as_str(), |(h, _)| h);
+        let status = head
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let cookies = head
+            .lines()
+            .filter_map(|l| l.strip_prefix("Set-Cookie: "))
+            .map(str::to_string)
+            .collect();
+        (status, cookies)
+    }
+    fn admin_set(cookies: &[String]) -> Option<&String> {
+        cookies.iter().find(|c| c.starts_with("idis_admin="))
+    }
+
+    // Test-only knob (debug builds): rotate after 1s, 2s grace, scoped to this admin token.
+    std::env::set_var("IDIS_TEST_ADMIN_ROTATE", "1,2,rotate-e2e-token");
+    let registry = Arc::new(SessionRegistry::new(
+        test_config(),
+        Arc::new(MockBackend::new()),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("rotate-e2e-token".to_string()),
+        None,
+        registry,
+        LogBuffer::new(),
+        stop,
+    )
+    .unwrap();
+    let addr = web.addr;
+    let (code, cookies) = call(
+        addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        &login_body(addr, "rotate-e2e-token"),
+    );
+    assert_eq!(code, 200);
+    let c1 = admin_set(&cookies)
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    std::thread::sleep(Duration::from_millis(1300));
+    let (code, cookies) = call(addr, "GET", "/api/admin/state", Some(&c1), "");
+    assert_eq!(code, 200);
+    let hdr = admin_set(&cookies)
+        .expect("rotated Set-Cookie after interval")
+        .clone();
+    assert!(
+        hdr.contains("HttpOnly")
+            && hdr.contains("SameSite=Strict")
+            && hdr.contains("Path=/")
+            && hdr.contains("Max-Age=")
+    );
+    let c2 = hdr.split(';').next().unwrap().to_string();
+    assert_ne!(c1, c2);
+
+    let (code, cookies) = call(addr, "GET", "/api/admin/state", Some(&c1), "");
+    assert_eq!(code, 200, "old id accepted during grace");
+    assert!(
+        admin_set(&cookies).is_none(),
+        "grace request must not rotate again"
+    );
+    let (code, _) = call(addr, "GET", "/api/admin/state", Some(&c2), "");
+    assert_eq!(code, 200);
+
+    std::thread::sleep(Duration::from_millis(2300));
+    let (code, _) = call(addr, "GET", "/api/admin/state", Some(&c1), "");
+    assert_eq!(code, 401, "old id rejected after grace");
+    web.stop();
+}
+
+#[test]
+fn configurable_passcode_backoff_redirect_e2e() {
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+
+    fn http_req(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let b = body.unwrap_or("");
+        let mut req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nConnection: close\r\n"
+        );
+        if let Some(c) = cookie {
+            req.push_str(&format!("Cookie: {c}\r\n"));
+        }
+        if !b.is_empty() {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        }
+        req.push_str("\r\n");
+        req.push_str(b);
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let code = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        (code, head.to_string(), resp_body.to_string())
+    }
+
+    fn assert_ban_redirect(addr: SocketAddr, method: &str, path: &str, cookie: Option<&str>) {
+        let (code, head, body) = http_req(addr, method, path, cookie, None);
+        assert_eq!(code, 302, "{method} {path} must redirect banned IP, head={head}");
+        let lower = head.to_ascii_lowercase();
+        assert!(
+            lower.contains("location: https://example.com"),
+            "missing Location: https://example.com in {head}"
+        );
+        assert!(lower.contains("cache-control: no-store"), "missing no-store in {head}");
+        assert!(lower.contains("connection: close"), "missing Connection: close in {head}");
+        assert!(body.is_empty(), "302 ban redirect body must be empty");
+    }
+
+    let tmp_cfg = std::env::temp_dir().join(format!("idis_auth_bf_cfg_{}.yaml", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_cfg);
+    idis::user_config::save_yaml_file(&tmp_cfg, &idis::user_config::UserConfigFile::default()).unwrap();
+
+    let mut cfg = test_config();
+    cfg.wifi = false;
+    cfg.max_web_viewers = 2;
+    cfg.port_idle_close_secs = 0;
+    cfg.config_file = Some(tmp_cfg.display().to_string());
+    let reg = Arc::new(SessionRegistry::new(cfg, Arc::new(MockBackend::new())));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("bf-cfg-admin".to_string()),
+        Some("bf-cfg-view".to_string()),
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .unwrap();
+    let admin_addr = web.addr;
+    let viewer_addr = SocketAddr::from(([127, 0, 0, 1], web.viewer_addr().unwrap().port()));
+
+    // 1) Configure small cooldown (1s) and max_failures (2) via /api/admin/settings.
+    let (c0, sc0, _) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        Some(login_body(admin_addr, "bf-cfg-admin").as_str()),
+    );
+    assert_eq!(c0, 200);
+    let admin_cookie = sc0
+        .lines()
+        .find_map(|l| l.strip_prefix("Set-Cookie: "))
+        .map(|v| v.split(';').next().unwrap().to_string())
+        .expect("missing admin cookie");
+
+    let (cs, _, body_s) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(r#"{"auth_fail_cooldown_secs":1,"auth_fail_max_attempts":2}"#),
+    );
+    assert_eq!(cs, 200, "settings update failed: {body_s}");
+    let saved_yaml = std::fs::read_to_string(&tmp_cfg).unwrap();
+    assert!(saved_yaml.contains("auth_fail_cooldown_secs: 1"), "YAML missing cooldown:\n{saved_yaml}");
+    assert!(saved_yaml.contains("auth_fail_max_attempts: 2"), "YAML missing max_attempts:\n{saved_yaml}");
+    let (cst, _, state_body) = http_req(admin_addr, "GET", "/api/admin/state", Some(&admin_cookie), None);
+    assert_eq!(cst, 200);
+    let st_json: serde_json::Value = serde_json::from_str(&state_body).unwrap();
+    assert_eq!(st_json["settings"]["auth_fail_cooldown_secs"], 1);
+    assert_eq!(st_json["settings"]["auth_fail_max_attempts"], 2);
+
+    for bad in [
+        r#"{"auth_fail_cooldown_secs":0}"#,
+        r#"{"auth_fail_cooldown_secs":3601}"#,
+        r#"{"auth_fail_max_attempts":0}"#,
+        r#"{"auth_fail_max_attempts":101}"#,
+    ] {
+        let (cbad, _, _) = http_req(admin_addr, "POST", "/api/admin/settings", Some(&admin_cookie), Some(bad));
+        assert_eq!(cbad, 400, "out-of-bounds settings {bad} must return 400");
+    }
+
+    // 2) Two failed admin logins trigger strike-1 ban (1s * 2 = 2s).
+    // Pre-mint challenges so PBKDF2 work cannot stretch the 1s failure window under parallel load.
+    let admin_fail_bodies: Vec<String> = (0..2)
+        .map(|i| login_body(admin_addr, &format!("wrong-{i}")))
+        .collect();
+    for b in &admin_fail_bodies {
+        let (code, _, _) = http_req(admin_addr, "POST", "/api/admin/login", None, Some(b.as_str()));
+        assert_eq!(code, 401);
+    }
+    assert_ban_redirect(admin_addr, "GET", "/", None);
+    assert_ban_redirect(admin_addr, "GET", "/api/admin/state", Some(&admin_cookie));
+    assert_ban_redirect(admin_addr, "POST", "/api/admin/login/challenge", None);
+    assert_ban_redirect(admin_addr, "POST", "/api/admin/login", None);
+    assert_ban_redirect(viewer_addr, "GET", "/view", None);
+    assert_ban_redirect(viewer_addr, "POST", "/api/view/login", None);
+
+    // 3) After strike-1 ban expires (2s), trigger the limit again via viewer logins -> strike-2 ban (4s).
+    std::thread::sleep(Duration::from_millis(2200));
+    let (c_ch, _, _) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/login/challenge",
+        None,
+        Some("{}"),
+    );
+    assert_eq!(c_ch, 200, "strike-1 ban must expire after ~2s");
+    for i in 0..2 {
+        let (code, _, _) = http_req(
+            viewer_addr,
+            "POST",
+            "/api/view/login",
+            None,
+            Some(&format!(r#"{{"token":"wrong-view-{i}"}}"#)),
+        );
+        assert_eq!(code, 401);
+    }
+    assert_ban_redirect(admin_addr, "POST", "/api/admin/login/challenge", None);
+
+    // 4) At ~2.3s into the strike-2 ban (past the old 2s duration, within the new 4s duration),
+    // the IP must still be banned -> proves exponential doubling to 4s.
+    std::thread::sleep(Duration::from_millis(2300));
+    assert_ban_redirect(admin_addr, "GET", "/api/admin/state", None);
+
+    // 5) After the 4s ban expires, a successful login resets both failure count and strike count.
+    std::thread::sleep(Duration::from_millis(2000));
+    let (c_rel, sc_rel, _) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        Some(login_body(admin_addr, "bf-cfg-admin").as_str()),
+    );
+    assert_eq!(c_rel, 200, "successful login after ban expiry must succeed");
+    let fresh_cookie = sc_rel
+        .lines()
+        .find_map(|l| l.strip_prefix("Set-Cookie: "))
+        .map(|v| v.split(';').next().unwrap().to_string())
+        .expect("missing fresh admin cookie");
+    let (c_1fail, _, _) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        Some(login_body(admin_addr, "wrong-after-reset").as_str()),
+    );
+    assert_eq!(c_1fail, 401);
+    let (c_after, _, _) = http_req(admin_addr, "GET", "/api/admin/state", Some(&fresh_cookie), None);
+    assert_eq!(c_after, 200, "single failure after reset must not trigger a ban");
+
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+    let _ = std::fs::remove_file(&tmp_cfg);
 }

@@ -401,6 +401,18 @@ pub(super) fn is_json_content_type(headers: &HashMap<String, String>) -> bool {
         .unwrap_or(false)
 }
 
+thread_local! {
+    /// Rotated admin `Set-Cookie` header for the request currently handled on this thread.
+    /// Set once per request in `build_route_ctx` (always overwritten, so it never leaks across
+    /// requests) and appended by the single response writer below.
+    static PENDING_ADMIN_SET_COOKIE: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn set_pending_admin_set_cookie(header: Option<String>) {
+    PENDING_ADMIN_SET_COOKIE.with(|c| *c.borrow_mut() = header);
+}
+
 pub(super) fn send_response(
     stream: &mut WebStream,
     status: &str,
@@ -553,6 +565,16 @@ fn send_response_with_csp_and_framing(
     for h in extra_headers {
         hdr.push_str(h);
         hdr.push_str("\r\n");
+    }
+    // Never fight an explicit `idis_admin` Set-Cookie (login / logout / password change).
+    let own_admin_cookie = extra_headers
+        .iter()
+        .any(|h| h.starts_with("Set-Cookie: idis_admin="));
+    if let Some(rot) = PENDING_ADMIN_SET_COOKIE.with(|c| c.borrow_mut().take()) {
+        if !own_admin_cookie {
+            hdr.push_str(&rot);
+            hdr.push_str("\r\n");
+        }
     }
     hdr.push_str("\r\n");
     stream.write_vectored_with_deadline(

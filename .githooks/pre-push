@@ -15,6 +15,7 @@ cargo clippy --locked --all-targets -- -D warnings
 
 echo "[pre-push] Running Rust unit tests..."
 cargo test --locked --lib
+cargo test --locked --test property_invariants
 
 if command -v npm >/dev/null 2>&1 && [ -d web-ui/node_modules ]; then
   echo "[pre-push] Running Web UI typecheck & unit tests..."

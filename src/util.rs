@@ -322,6 +322,41 @@ pub fn create_private_temp_dir(prefix: &str) -> anyhow::Result<std::path::PathBu
     anyhow::bail!("无法创建安全临时目录（重试耗尽）")
 }
 
+/// PBKDF2-HMAC-SHA256 (RFC 8018) producing a single 32-byte block (`dkLen = 32`).
+pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut first = Vec::with_capacity(salt.len() + 4);
+    first.extend_from_slice(salt);
+    first.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256(password, &first);
+    let mut out = u;
+    for _ in 1..iterations.max(1) {
+        u = hmac_sha256(password, &u);
+        for (o, b) in out.iter_mut().zip(u.iter()) {
+            *o ^= b;
+        }
+    }
+    out
+}
+
+/// Admin login proof: lowercase hex of `HMAC-SHA256(PBKDF2(passcode, salt, iters), nonce_ascii)`.
+/// Shared by the server verifier and every Rust client (CLI, tests).
+pub fn compute_login_proof(passcode: &str, salt_hex: &str, nonce: &str, iterations: u32) -> String {
+    let salt = decode_hex_vec(salt_hex).unwrap_or_default();
+    let key = pbkdf2_hmac_sha256(passcode.as_bytes(), &salt, iterations);
+    hex_lower(&hmac_sha256(&key, nonce.as_bytes()))
+}
+
+/// Decode an even-length hex string (either case) into bytes.
+pub fn decode_hex_vec(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    if !b.len().is_multiple_of(2) {
+        return None;
+    }
+    b.chunks(2)
+        .map(|p| Some(hex_nibble(p[0])? << 4 | hex_nibble(p[1])?))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -364,5 +399,44 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pbkdf2_matches_known_vectors() {
+        let h = |n| hex_lower(&pbkdf2_hmac_sha256(b"password", b"salt", n));
+        assert_eq!(h(1), "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
+        assert_eq!(h(2), "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43");
+        assert_eq!(h(4096), "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a");
+    }
+
+    #[test]
+    fn login_proof_fixed_cross_check_vector() {
+        let proof = compute_login_proof(
+            "test-passcode",
+            "000102030405060708090a0b0c0d0e0f",
+            "00112233445566778899aabbccddeeff",
+            20000,
+        );
+        assert_eq!(proof, "b83e935a663b76f7d8ed1711f9a0b02484a59858b714ca3e59541ccfdd56e32a");
+        assert_eq!(decode_hex_vec("0aFf"), Some(vec![0x0a, 0xff]));
+        assert_eq!(decode_hex_vec("abc"), None);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// `hex_nibble` accepts exactly the 22 ASCII hex digits and decodes to < 16.
+    #[kani::proof]
+    fn hex_nibble_exact() {
+        let b: u8 = kani::any();
+        match hex_nibble(b) {
+            Some(n) => {
+                assert!(n < 16);
+                assert!(b.is_ascii_hexdigit());
+            }
+            None => assert!(!b.is_ascii_hexdigit()),
+        }
     }
 }

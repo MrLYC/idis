@@ -1,0 +1,29 @@
+name: Dependency Audit (Weekly)
+
+on:
+  schedule:
+    # Every Monday 03:00 UTC. New RustSec advisories appear over time, so this is not a merge gate.
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cargo-audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+
+      - name: Audit Cargo.lock (vulnerabilities fail the job)
+        run: cargo audit

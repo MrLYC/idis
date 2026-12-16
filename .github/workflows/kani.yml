@@ -1,0 +1,28 @@
+name: Kani Model Checking (Weekly)
+
+on:
+  schedule:
+    # Every Sunday 04:00 UTC.
+    - cron: '0 4 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kani-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kani:
+    name: cargo kani
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Run Kani proofs
+        uses: model-checking/kani-github-action@v1
+        with:
+          args: --harness-timeout 20m

@@ -28,6 +28,23 @@ const MAX_REVOKED_IDS: usize = 512;
 const MAX_CLOCK_SKEW_SECS: u64 = 300;
 const MAX_REVOKED_TTL_SECS: u64 = 366 * 86_400;
 const COOKIE_VERSION: &str = "v1";
+/// Minimum age (seconds since `iat`) before an authenticated admin request rotates the cookie jti.
+pub(super) const ADMIN_SESSION_ROTATE_SECS: u64 = 900;
+/// Seconds the pre-rotation jti stays accepted (covers in-flight / parallel requests).
+pub(super) const ADMIN_SESSION_ROTATE_GRACE_SECS: u64 = 30;
+const MAX_GRACE_IDS: usize = 64;
+
+/// A freshly rotated admin cookie plus its remaining lifetime for `Max-Age`.
+pub(super) struct RotatedCookie {
+    pub(super) cookie: String,
+    pub(super) max_age_secs: u64,
+}
+
+struct GraceEntry {
+    jti: String,
+    until: u64,
+    exp: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RevokedCookieEntry {
@@ -61,6 +78,31 @@ pub(super) struct PersistentAuthStore {
     secret_hex: String,
     revoked_before: u64,
     revoked_ids: Vec<RevokedCookieEntry>,
+    // In-memory only: a restart loses the grace list, so a just-rotated old cookie simply stays
+    // valid until its `exp` unless revoked (acceptable; the absolute lifetime is unchanged).
+    grace_ids: Vec<GraceEntry>,
+    rotate_secs: u64,
+    grace_secs: u64,
+}
+
+fn rotation_timing(admin_token: Option<&str>, default: (u64, u64)) -> (u64, u64) {
+    #[cfg(debug_assertions)]
+    {
+        // Test-only knob (debug builds): `IDIS_TEST_ADMIN_ROTATE=<rotate>,<grace>,<admin_token>`
+        // applies only to the server whose admin token matches, so parallel tests are unaffected.
+        if let Ok(v) = std::env::var("IDIS_TEST_ADMIN_ROTATE") {
+            let parts: Vec<&str> = v.splitn(3, ',').collect();
+            if let [r, g, tok] = parts[..] {
+                if let (Ok(r), Ok(g), true) =
+                    (r.parse::<u64>(), g.parse::<u64>(), admin_token == Some(tok))
+                {
+                    return (r, g);
+                }
+            }
+        }
+    }
+    let _ = admin_token;
+    default
 }
 
 impl PersistentAuthStore {
@@ -77,6 +119,9 @@ impl PersistentAuthStore {
                             secret_hex: disk.secret_hex.to_ascii_lowercase(),
                             revoked_before: disk.revoked_before,
                             revoked_ids: disk.revoked_ids,
+                            grace_ids: Vec::new(),
+                            rotate_secs: ADMIN_SESSION_ROTATE_SECS,
+                            grace_secs: ADMIN_SESSION_ROTATE_GRACE_SECS,
                         };
                     }
                 }
@@ -93,9 +138,20 @@ impl PersistentAuthStore {
             secret_hex,
             revoked_before: 0,
             revoked_ids: Vec::new(),
+            grace_ids: Vec::new(),
+            rotate_secs: ADMIN_SESSION_ROTATE_SECS,
+            grace_secs: ADMIN_SESSION_ROTATE_GRACE_SECS,
         };
         store.persist();
         store
+    }
+
+    /// Stable per-install 16-byte salt for the admin login PBKDF2 (not secret-revealing).
+    pub(super) fn login_salt(&self) -> [u8; 16] {
+        let mac = hmac_sha256(&self.secret_bytes, b"idis-admin-login-salt-v1");
+        let mut out = [0u8; 16];
+        out.copy_from_slice(&mac[..16]);
+        out
     }
 
     fn derive_signing_key(&self, admin_token: Option<&str>, admin_token_explicit: bool) -> [u8; 32] {
@@ -155,6 +211,7 @@ impl PersistentAuthStore {
         if parsed.iat < self.revoked_before {
             return false;
         }
+        self.sweep_grace(now);
         self.revoked_ids.retain(|e| e.exp > now);
         if self.revoked_ids.iter().any(|e| e.jti == parsed.jti) {
             return false;
@@ -162,6 +219,87 @@ impl PersistentAuthStore {
         let key = self.derive_signing_key(admin_token, admin_token_explicit);
         let expected_sig = hex_lower(&hmac_sha256(&key, parsed.payload.as_bytes()));
         ct_eq(parsed.sig, &expected_sig)
+    }
+
+    /// Verify `token` and, when valid and older than the rotation interval, mint a replacement
+    /// with a fresh jti, `iat = now` and the SAME `exp` (never extends the session). The old jti
+    /// moves to the grace list under the same lock, so concurrent requests rotate only once.
+    pub(super) fn verify_and_rotate(
+        &mut self,
+        token: &str,
+        now: u64,
+        max_ttl_secs: u64,
+        admin_token: Option<&str>,
+        admin_token_explicit: bool,
+    ) -> (bool, Option<RotatedCookie>) {
+        if !self.verify_admin_cookie(token, now, max_ttl_secs, admin_token, admin_token_explicit) {
+            return (false, None);
+        }
+        let Some(parsed) = parse_signed_cookie(token) else {
+            return (false, None);
+        };
+        let (rotate_secs, grace_secs) =
+            rotation_timing(admin_token, (self.rotate_secs, self.grace_secs));
+        let due = now.saturating_sub(parsed.iat) >= rotate_secs;
+        if !due || self.grace_ids.iter().any(|g| g.jti == parsed.jti) || parsed.exp <= now {
+            return (true, None);
+        }
+        let jti = generate_random_hex(16);
+        let payload = format!("{COOKIE_VERSION}.{jti}.{now}.{}", parsed.exp);
+        let key = self.derive_signing_key(admin_token, admin_token_explicit);
+        let sig = hex_lower(&hmac_sha256(&key, payload.as_bytes()));
+        self.grace_ids.push(GraceEntry {
+            jti: parsed.jti.to_string(),
+            until: now.saturating_add(grace_secs),
+            exp: parsed.exp,
+        });
+        if self.grace_ids.len() > MAX_GRACE_IDS {
+            self.flush_grace(now, true);
+        }
+        (
+            true,
+            Some(RotatedCookie {
+                cookie: format!("{payload}.{sig}"),
+                max_age_secs: parsed.exp - now,
+            }),
+        )
+    }
+
+    /// Move grace entries whose window elapsed (or all, when `all`) into the revocation table.
+    fn flush_grace(&mut self, now: u64, all: bool) {
+        let (done, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.grace_ids)
+            .into_iter()
+            .partition(|g| all || g.until <= now);
+        self.grace_ids = keep;
+        if done.is_empty() {
+            return;
+        }
+        for g in done {
+            self.push_revoked(g.jti, g.exp, now);
+        }
+        self.persist();
+    }
+
+    fn sweep_grace(&mut self, now: u64) {
+        self.flush_grace(now, false);
+    }
+
+    fn push_revoked(&mut self, jti: String, exp: u64, now: u64) {
+        self.revoked_ids.retain(|e| e.exp > now);
+        if exp <= now || self.revoked_ids.iter().any(|e| e.jti == jti) {
+            return;
+        }
+        let capped_exp = exp.min(now.saturating_add(MAX_REVOKED_TTL_SECS));
+        self.revoked_ids.push(RevokedCookieEntry {
+            jti,
+            exp: capped_exp,
+        });
+        if self.revoked_ids.len() > MAX_REVOKED_IDS {
+            // Keep the longest-lived revocations so active revocations are never dropped early.
+            self.revoked_ids
+                .sort_by_key(|a| std::cmp::Reverse(a.exp));
+            self.revoked_ids.truncate(MAX_REVOKED_IDS);
+        }
     }
 
     pub(super) fn revoke_cookie(
@@ -181,24 +319,9 @@ impl PersistentAuthStore {
         if !ct_eq(parsed.sig, &expected_sig) {
             return;
         }
-        self.revoked_ids.retain(|e| e.exp > now);
-        if parsed.exp <= now {
-            return;
-        }
-        let capped_exp = parsed.exp.min(now.saturating_add(MAX_REVOKED_TTL_SECS));
-        if self.revoked_ids.iter().any(|e| e.jti == parsed.jti) {
-            return;
-        }
-        self.revoked_ids.push(RevokedCookieEntry {
-            jti: parsed.jti.to_string(),
-            exp: capped_exp,
-        });
-        if self.revoked_ids.len() > MAX_REVOKED_IDS {
-            // Keep the longest-lived revocations so active revocations are never dropped early.
-            self.revoked_ids
-                .sort_by_key(|a| std::cmp::Reverse(a.exp));
-            self.revoked_ids.truncate(MAX_REVOKED_IDS);
-        }
+        // Logout must also kill any grace-listed pre-rotation ids of this session.
+        self.flush_grace(now, true);
+        self.push_revoked(parsed.jti.to_string(), parsed.exp, now);
         self.persist();
     }
 
@@ -210,6 +333,7 @@ impl PersistentAuthStore {
         self.secret_bytes = secret_bytes;
         self.revoked_before = now;
         self.revoked_ids.clear();
+        self.grace_ids.clear();
         self.persist();
     }
 
@@ -276,6 +400,74 @@ fn generate_secret_32() -> (String, [u8; 32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const T0: u64 = 1_700_000_000;
+    const TTL: u64 = 720 * 3600;
+
+    fn rot_store() -> (PersistentAuthStore, String) {
+        let s = PersistentAuthStore::load_or_create(None, T0);
+        let tok = s.issue_admin_cookie(T0, TTL, Some("t"), true);
+        (s, tok)
+    }
+
+    fn vr(s: &mut PersistentAuthStore, tok: &str, now: u64) -> (bool, Option<RotatedCookie>) {
+        s.verify_and_rotate(tok, now, TTL, Some("t"), true)
+    }
+
+    fn ok(s: &mut PersistentAuthStore, tok: &str, now: u64) -> bool {
+        s.verify_admin_cookie(tok, now, TTL, Some("t"), true)
+    }
+
+    #[test]
+    fn rotation_not_before_interval() {
+        let (mut s, tok) = rot_store();
+        let (valid, rot) = vr(&mut s, &tok, T0 + ADMIN_SESSION_ROTATE_SECS - 1);
+        assert!(valid && rot.is_none());
+    }
+
+    #[test]
+    fn rotation_keeps_exp_changes_jti_and_validates() {
+        let (mut s, tok) = rot_store();
+        let now = T0 + ADMIN_SESSION_ROTATE_SECS;
+        let (valid, rot) = vr(&mut s, &tok, now);
+        assert!(valid);
+        let rot = rot.expect("rotation due");
+        let old = parse_signed_cookie(&tok).unwrap();
+        let new = parse_signed_cookie(&rot.cookie).unwrap();
+        assert_ne!(old.jti, new.jti);
+        assert_eq!(old.exp, new.exp);
+        assert_eq!(new.iat, now);
+        assert_eq!(rot.max_age_secs, old.exp - now);
+        assert!(ok(&mut s, &rot.cookie, now));
+    }
+
+    #[test]
+    fn old_id_accepted_in_grace_rejected_after_and_no_re_rotation() {
+        let (mut s, tok) = rot_store();
+        let now = T0 + ADMIN_SESSION_ROTATE_SECS;
+        assert!(vr(&mut s, &tok, now).1.is_some());
+        let (valid, again) = vr(&mut s, &tok, now + 1);
+        assert!(valid && again.is_none(), "grace request must not re-rotate");
+        assert!(ok(&mut s, &tok, now + ADMIN_SESSION_ROTATE_GRACE_SECS - 1));
+        assert!(!ok(&mut s, &tok, now + ADMIN_SESSION_ROTATE_GRACE_SECS));
+        assert!(s.revoked_ids.iter().any(|e| e.jti == parse_signed_cookie(&tok).unwrap().jti));
+    }
+
+    #[test]
+    fn revoke_all_and_logout_kill_grace_ids() {
+        let (mut s, tok) = rot_store();
+        let now = T0 + ADMIN_SESSION_ROTATE_SECS;
+        let new = vr(&mut s, &tok, now).1.unwrap().cookie;
+        s.revoke_cookie(&new, now + 1, Some("t"), true);
+        assert!(!ok(&mut s, &tok, now + 2), "logout must kill grace id");
+        assert!(!ok(&mut s, &new, now + 2));
+
+        let (mut s, tok) = rot_store();
+        let new = vr(&mut s, &tok, now).1.unwrap().cookie;
+        s.revoke_all(now + 1);
+        assert!(!ok(&mut s, &tok, now + 2), "revoke_all must kill grace id");
+        assert!(!ok(&mut s, &new, now + 2));
+    }
 
     #[test]
     fn sha256_and_hmac_sha256_match_rfc_vectors() {

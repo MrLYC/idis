@@ -234,6 +234,8 @@ impl SessionRegistry {
             trust_ttl_hours: self.trust_ttl_hours(),
             trust_cleanup_mins: self.trust_cleanup_mins(),
             admin_cookie_ttl_hours: self.admin_cookie_ttl_hours(),
+            auth_fail_cooldown_secs: self.auth_fail_cooldown_secs(),
+            auth_fail_max_attempts: self.auth_fail_max_attempts(),
             p2p_relay_enabled: self.is_p2p_relay_enabled(),
             ipad: IpadConfigSection {
                 width: v.width,
@@ -624,6 +626,20 @@ impl SessionRegistry {
             eff_cfg.admin_cookie_ttl_hours.clamp(
                 crate::user_config::MIN_ADMIN_COOKIE_TTL_HOURS,
                 crate::user_config::MAX_ADMIN_COOKIE_TTL_HOURS,
+            ),
+            Ordering::Release,
+        );
+        self.auth_fail_cooldown_secs.store(
+            eff_cfg.auth_fail_cooldown_secs.clamp(
+                crate::user_config::MIN_AUTH_FAIL_COOLDOWN_SECS,
+                crate::user_config::MAX_AUTH_FAIL_COOLDOWN_SECS,
+            ),
+            Ordering::Release,
+        );
+        self.auth_fail_max_attempts.store(
+            eff_cfg.auth_fail_max_attempts.clamp(
+                crate::user_config::MIN_AUTH_FAIL_MAX_ATTEMPTS,
+                crate::user_config::MAX_AUTH_FAIL_MAX_ATTEMPTS,
             ),
             Ordering::Release,
         );

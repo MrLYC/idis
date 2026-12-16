@@ -356,3 +356,35 @@ mod tests {
         assert_eq!(combined, frames, "1-byte chunked push_tagged must match 3-byte push byte-for-byte");
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// `find_start_code` never panics; a hit always lies fully inside the buffer and is a real start code.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn find_start_code_in_bounds() {
+        let data: [u8; 8] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= data.len());
+        let from: usize = kani::any();
+        kani::assume(from <= len + 2);
+        if let Some((pos, sc_len)) = find_start_code(&data[..len], from) {
+            assert!(pos >= from);
+            assert!(sc_len == 3 || sc_len == 4);
+            assert!(pos + sc_len <= len);
+            assert!(data[pos] == 0 && data[pos + 1] == 0 && data[pos + sc_len - 1] == 1);
+        }
+    }
+
+    /// `is_self_contained_idr` is total on any short Annex-B buffer.
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn is_self_contained_idr_total() {
+        let data: [u8; 6] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= data.len());
+        let _ = is_self_contained_idr(&data[..len]);
+    }
+}

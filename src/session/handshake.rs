@@ -931,6 +931,7 @@ impl SessionRegistry {
             warn!(
                 "[{key}] Handshake declined: max_extended_screens={max_ext} reached (authorized={auth_others}, standalone_web={standalone_web_n})"
             );
+            Self::emit_handshake_declined(key, crate::log_events::HandshakeDeclineReason::QuotaFull);
             let tw = map
                 .get(key)
                 .filter(|s| s.id == sess_id)
@@ -957,6 +958,13 @@ impl SessionRegistry {
         }
     }
 
+    fn emit_handshake_declined(key: &str, reason: crate::log_events::HandshakeDeclineReason) {
+        crate::log_events::emit(crate::log_events::LogEvent::HandshakeDeclinedByPolicy {
+            peer: crate::log_events::Sensitive(&key),
+            reason: crate::log_events::Public(reason),
+        });
+    }
+
     fn decline_unauthorized_handshake(
         &self,
         key: &str,
@@ -964,6 +972,14 @@ impl SessionRegistry {
         fingerprint: &str,
         hs: &ClientHandshake,
     ) -> Result<()> {
+        let reason = if self.is_low_power_trusted_only() {
+            crate::log_events::HandshakeDeclineReason::LowPowerTrustedOnly
+        } else if self.config.no_confirm {
+            crate::log_events::HandshakeDeclineReason::NoConfirm
+        } else {
+            crate::log_events::HandshakeDeclineReason::Denied
+        };
+        Self::emit_handshake_declined(key, reason);
         warn!(
             "[{key}] Connection declined by access policy (name={:?}, fp={}, uid={}).",
             hs.name,
@@ -1019,6 +1035,7 @@ impl SessionRegistry {
             warn!(
                 "[{key}] Handshake declined: max_extended_screens={max_ext} reached (authorized={auth_others}, standalone_web={standalone_web_n})"
             );
+            Self::emit_handshake_declined(key, crate::log_events::HandshakeDeclineReason::QuotaFull);
             let tw = map
                 .get(key)
                 .filter(|s| s.id == sess_id)

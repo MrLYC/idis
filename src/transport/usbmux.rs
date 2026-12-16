@@ -749,8 +749,20 @@ impl UsbListenCtx {
     }
 }
 
+/// Upper bound for the per-device PeerTalk reconnect backoff.
+const USB_RETRY_BACKOFF_CAP_MS: u64 = 60_000;
+
+/// Capped exponential backoff: `base` on the first failure, doubling per consecutive failure up to 60s.
+fn usb_retry_backoff(base_ms: u64, fail_streak: u32) -> Duration {
+    let base = base_ms.max(1);
+    let shift = fail_streak.saturating_sub(1).min(16);
+    let ms = base.saturating_mul(1u64 << shift);
+    Duration::from_millis(ms.min(USB_RETRY_BACKOFF_CAP_MS.max(base)))
+}
+
 fn run_usb_device_poller(ctx: UsbListenCtx, device_id: i64, my_gen: u64) {
     let key = format!("127.0.0.1:usb-{device_id}-{my_gen}");
+    let mut fail_streak: u32 = 0;
     while !ctx.is_stopped()
         && ctx.active_devices.lock().unwrap().get(&device_id) == Some(&my_gen)
     {
@@ -773,6 +785,7 @@ fn run_usb_device_poller(ctx: UsbListenCtx, device_id: i64, my_gen: u64) {
                     break;
                 }
                 crate::metrics::inc_usb_connect_attempt("ok");
+                fail_streak = 0;
                 info!("[{key}] Connected to iDisplay over USB PeerTalk!");
                 let started = Instant::now();
                 let _ = serve_peertalk_stream_with_guard(
@@ -805,8 +818,12 @@ fn run_usb_device_poller(ctx: UsbListenCtx, device_id: i64, my_gen: u64) {
                         crate::metrics::inc_usb_connect_attempt("io_error");
                     }
                 }
-                // iDisplay app not open yet on iPad; retry using configured interval
-                let retry_wait = Duration::from_millis(ctx.registry.polling_config().usb_retry_ms);
+                // iDisplay app not open yet on iPad; capped exponential backoff from the configured interval
+                fail_streak = fail_streak.saturating_add(1);
+                let retry_wait = usb_retry_backoff(
+                    ctx.registry.polling_config().usb_retry_ms,
+                    fail_streak,
+                );
                 sleep_interruptible(&ctx.stop, &ctx.wake, retry_wait);
             }
         }
@@ -959,4 +976,23 @@ fn run_listen_loop(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod backoff_tests {
+    use super::usb_retry_backoff;
+    use std::time::Duration;
+
+    #[test]
+    fn usb_retry_backoff_doubles_and_caps() {
+        let ms = |f| usb_retry_backoff(3000, f).as_millis();
+        assert_eq!(ms(0), 3000);
+        assert_eq!(ms(1), 3000);
+        assert_eq!(ms(2), 6000);
+        assert_eq!(ms(3), 12000);
+        assert_eq!(ms(5), 48000);
+        assert_eq!(ms(6), 60000);
+        assert_eq!(ms(u32::MAX), 60000);
+        assert_eq!(usb_retry_backoff(90_000, 4), Duration::from_millis(90_000));
+    }
 }

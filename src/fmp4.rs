@@ -712,3 +712,23 @@ mod tests {
         assert_eq!(c_ws.media_ws_frame, expected_ws);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// `for_each_annexb_nal` is total; every NAL is non-empty and the NALs together fit in the input.
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn for_each_annexb_nal_total() {
+        let data: [u8; 10] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= data.len());
+        let mut total = 0usize;
+        for_each_annexb_nal(&data[..len], |n| {
+            assert!(!n.is_empty());
+            total += n.len();
+        });
+        assert!(total <= len);
+    }
+}

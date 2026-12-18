@@ -1270,31 +1270,45 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
     #[test]
     fn bind_tcp_listener_in_range_respects_bounds_and_handles_collisions() {
         let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        // Find a free 3-port contiguous window in the high ephemeral band
-        let (min_p, max_p) = (58_100u16..59_500u16)
-            .step_by(3)
-            .find_map(|base| {
-                let a = std::net::TcpListener::bind(SocketAddr::new(lo, base)).ok()?;
-                let b = std::net::TcpListener::bind(SocketAddr::new(lo, base + 1)).ok()?;
-                let c = std::net::TcpListener::bind(SocketAddr::new(lo, base + 2)).ok()?;
-                drop((a, b, c));
-                Some((base, base + 2))
-            })
-            .expect("must find 3 contiguous free loopback ports");
+        // Probe outside both Linux ephemeral ports (32768..60999) and idis dynamic ports
+        // (53434..59898), and retry a few windows in case a parallel process races the rebind.
+        let mut start_port = 28_100u16;
+        for attempt in 0..5 {
+            let (min_p, max_p) = (start_port..29_500u16)
+                .step_by(3)
+                .find_map(|base| {
+                    let a = std::net::TcpListener::bind(SocketAddr::new(lo, base)).ok()?;
+                    let b = std::net::TcpListener::bind(SocketAddr::new(lo, base + 1)).ok()?;
+                    let c = std::net::TcpListener::bind(SocketAddr::new(lo, base + 2)).ok()?;
+                    drop((a, b, c));
+                    Some((base, base + 2))
+                })
+                .expect("must find 3 contiguous free loopback ports");
 
-        let l1 = bind_tcp_listener_in_range(lo, min_p, max_p).unwrap();
-        let l2 = bind_tcp_listener_in_range(lo, min_p, max_p).unwrap();
-        let l3 = bind_tcp_listener_in_range(lo, min_p, max_p).unwrap();
-        let mut ports = [
-            l1.local_addr().unwrap().port(),
-            l2.local_addr().unwrap().port(),
-            l3.local_addr().unwrap().port(),
-        ];
-        ports.sort();
-        assert_eq!(ports, [min_p, min_p + 1, max_p]);
+            let (Ok(l1), Ok(l2), Ok(l3)) = (
+                bind_tcp_listener_in_range(lo, min_p, max_p),
+                bind_tcp_listener_in_range(lo, min_p, max_p),
+                bind_tcp_listener_in_range(lo, min_p, max_p),
+            ) else {
+                start_port = max_p.saturating_add(1);
+                if attempt < 4 {
+                    continue;
+                }
+                panic!("failed to bind 3 contiguous ports after {start_port} retries");
+            };
 
-        let err = bind_tcp_listener_in_range(lo, min_p, max_p).unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+            let mut ports = [
+                l1.local_addr().unwrap().port(),
+                l2.local_addr().unwrap().port(),
+                l3.local_addr().unwrap().port(),
+            ];
+            ports.sort();
+            assert_eq!(ports, [min_p, min_p + 1, max_p]);
+
+            let err = bind_tcp_listener_in_range(lo, min_p, max_p).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+            return;
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@ use crate::platform::ffmpeg_capture::{
 };
 use crate::platform::mdns::publish_mdns;
 use crate::platform::touch_cursor::{
-    TouchCursorAnchor, TouchRestorePoint, TOUCH_POSITION_TOLERANCE_PX, TOUCH_RESTORE_DELAY_MS,
+    TouchCursorAnchor, TouchRestorePoint, TOUCH_RESTORE_DELAY_MS,
 };
 use crate::platform::{
     bounded_frame_channel, clamp_pixel_dimensions, evaluate_windows_firewall_rules_for_exe,

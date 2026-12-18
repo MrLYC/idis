@@ -2597,29 +2597,73 @@ struct AdminClient {
 }
 
 impl AdminClient {
+    fn admin_challenge_login(
+        url: &ParsedHttpUrl,
+        tls: &TlsArgs,
+        tok: &str,
+        cookies: &mut BTreeMap<String, String>,
+    ) -> Result<()> {
+        let ch_body = serde_json::json!({});
+        let ch_resp = http_request(
+            url,
+            tls,
+            "POST",
+            "/api/admin/login/challenge",
+            cookies,
+            Some(&ch_body),
+            Duration::from_secs(5),
+        )?;
+        if ch_resp.status != 200 {
+            bail!(
+                "Admin login challenge at {}/api/admin/login/challenge failed: HTTP {} ({})",
+                url.origin,
+                ch_resp.status,
+                String::from_utf8_lossy(&ch_resp.body).trim()
+            );
+        }
+        let ch_json: serde_json::Value = serde_json::from_slice(&ch_resp.body)
+            .context("parse /api/admin/login/challenge JSON")?;
+        let nonce = ch_json
+            .get("nonce")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("missing challenge nonce"))?;
+        let salt = ch_json
+            .get("salt")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("missing challenge salt"))?;
+        let iterations = ch_json
+            .get("iterations")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| anyhow!("missing or invalid challenge iterations"))?;
+        let proof = idis::util::compute_login_proof(tok, salt, nonce, iterations);
+        let body = serde_json::json!({ "nonce": nonce, "proof": proof });
+        let resp = http_request(
+            url,
+            tls,
+            "POST",
+            "/api/admin/login",
+            cookies,
+            Some(&body),
+            Duration::from_secs(5),
+        )?;
+        if resp.status != 200 {
+            bail!(
+                "Admin login at {}/api/admin/login failed: HTTP {} ({})",
+                url.origin,
+                resp.status,
+                String::from_utf8_lossy(&resp.body).trim()
+            );
+        }
+        absorb_cookies(cookies, &resp.set_cookies);
+        Ok(())
+    }
+
     fn connect(raw_url: &str, admin_token: Option<&str>, tls: TlsArgs) -> Result<Self> {
         let url = parse_http_url(raw_url)?;
         let mut cookies = BTreeMap::new();
         if let Some(tok) = admin_token.map(str::trim).filter(|s| !s.is_empty()) {
-            let body = serde_json::json!({ "token": tok });
-            let resp = http_request(
-                &url,
-                &tls,
-                "POST",
-                "/api/admin/login",
-                &cookies,
-                Some(&body),
-                Duration::from_secs(5),
-            )?;
-            if resp.status != 200 {
-                bail!(
-                    "Admin login at {}/api/admin/login failed: HTTP {} ({})",
-                    url.origin,
-                    resp.status,
-                    String::from_utf8_lossy(&resp.body).trim()
-                );
-            }
-            absorb_cookies(&mut cookies, &resp.set_cookies);
+            Self::admin_challenge_login(&url, &tls, tok, &mut cookies)?;
         }
         Ok(Self { url, tls, cookies })
     }
@@ -3053,7 +3097,7 @@ fn run_web_client(
                 Some(&bad),
                 Duration::from_secs(5),
             ) {
-                Ok(resp) if resp.status == 429 => {
+                Ok(resp) if resp.status == 429 || resp.status == 302 => {
                     summary.bruteforce_429s += 1;
                 }
                 Ok(resp) if resp.status == 401 || resp.status == 403 => {}

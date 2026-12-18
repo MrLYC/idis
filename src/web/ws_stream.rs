@@ -307,6 +307,22 @@ fn complete_ws_upgrade(stream: &mut WebStream, ws_key: &str) -> Result<()> {
     Ok(())
 }
 
+fn abort_socket_io(sock: &TcpStream) {
+    let _ = sock.shutdown(Shutdown::Both);
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        // Cancel any synchronous Winsock send/recv wedged on a zero-window TCP buffer
+        // without closing the handle (avoids handle-reuse races).
+        unsafe {
+            let _ = windows_sys::Win32::System::IO::CancelIoEx(
+                sock.as_raw_socket() as windows_sys::Win32::Foundation::HANDLE,
+                std::ptr::null(),
+            );
+        }
+    }
+}
+
 /// Register a lock-free kick hook that marks `kicked_io` and immediately shuts down the TCP
 /// socket ONLY if a thread is currently wedged inside `shared_writer.lock()` (e.g. zero-window
 /// slow reader), while allowing healthy idle viewers to deliver a clean RFC 6455 4001/4002 Close frame.
@@ -323,7 +339,7 @@ fn register_ws_unblock_hook(
         Arc::new(move || {
             kicked_c.store(true, Ordering::SeqCst);
             if sw_chk.try_lock().is_err() {
-                let _ = sock_chk.shutdown(Shutdown::Both);
+                abort_socket_io(&sock_chk);
             }
         }),
     )
@@ -338,7 +354,7 @@ fn send_kicked_close_and_shutdown(transport: &WsTransport, close_code: u16) {
             Instant::now() + Duration::from_millis(200),
         );
     }
-    let _ = transport.shutdown_sock.shutdown(Shutdown::Both);
+    abort_socket_io(&transport.shutdown_sock);
 }
 
 fn register_ws_p2p(
@@ -524,6 +540,9 @@ impl WsReaderContext {
             return;
         }
         if let Ok(mut w) = self.writer.lock() {
+            if self.kicked_io.load(Ordering::Acquire) {
+                return;
+            }
             if !self.write_failed.load(Ordering::Acquire)
                 && !self.close_sent.swap(true, Ordering::AcqRel)
                 && write_ws_frame_web_deadline(
@@ -550,6 +569,9 @@ impl WsReaderContext {
             return true;
         }
         if let Ok(mut w) = self.writer.lock() {
+            if self.kicked_io.load(Ordering::Acquire) {
+                return false;
+            }
             if self.write_failed.load(Ordering::Acquire)
                 || self.close_sent.load(Ordering::Acquire)
                 || write_ws_frame_web_deadline(
@@ -588,6 +610,9 @@ impl WsReaderContext {
             return true;
         }
         if let Ok(mut w) = self.writer.lock() {
+            if self.kicked_io.load(Ordering::Acquire) {
+                return false;
+            }
             if !self.write_failed.load(Ordering::Acquire)
                 && !self.close_sent.load(Ordering::Acquire)
                 && write_ws_frame_web_deadline(
@@ -1131,6 +1156,10 @@ impl<'a> WsStreamSession<'a> {
             && !stop_g.load(Ordering::SeqCst)
             && !self.transport.write_failed.load(Ordering::Acquire)
         {
+            if self.transport.kicked_io.load(Ordering::Acquire) {
+                self.record_kicked();
+                break;
+            }
             if !self.drain_p2p_signals() || !self.maybe_send_keepalive_ping() {
                 break;
             }
@@ -2096,7 +2125,7 @@ fn cleanup_ws_session(
         }
     }
     // Always shut down lock-free so any blocked `reader_handle` Pong/read unblocks immediately.
-    let _ = transport.shutdown_sock.shutdown(Shutdown::Both);
+    abort_socket_io(&transport.shutdown_sock);
     let _ = reader_handle.join();
 }
 

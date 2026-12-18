@@ -16985,6 +16985,14 @@ fn ipad_annotation_exit_via_admin_api_clears_strokes_e2e() {
     let _ = wifi;
 }
 
+fn t1_loopback(addr: std::net::SocketAddr) -> std::net::SocketAddr {
+    if addr.ip().is_unspecified() {
+        std::net::SocketAddr::from(([127, 0, 0, 1], addr.port()))
+    } else {
+        addr
+    }
+}
+
 fn t1_http_req(
     addr: std::net::SocketAddr,
     method: &str,
@@ -16993,6 +17001,7 @@ fn t1_http_req(
     body: Option<&str>,
 ) -> (u16, Vec<String>, String) {
     use std::io::{Read, Write};
+    let addr = t1_loopback(addr);
     let mut s = TcpStream::connect(addr).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let mut req = format!(
@@ -17037,6 +17046,7 @@ fn t1_http_req(
 
 fn t1_ws_connect(addr: std::net::SocketAddr, cookie_hdr: &str) -> Result<TcpStream, u16> {
     use std::io::{Read, Write};
+    let addr = t1_loopback(addr);
     let mut ws = TcpStream::connect(addr).unwrap();
     ws.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let req = format!(
@@ -17099,7 +17109,10 @@ fn t1_start() -> (
     )
     .expect("start web");
     let addr = web.addr;
-    let vaddr = web.viewer_addr().expect("viewer listener open");
+    let vaddr = std::net::SocketAddr::from((
+        [127, 0, 0, 1],
+        web.viewer_addr().expect("viewer listener open").port(),
+    ));
     let (ca, admin_cookies, _) = t1_http_req(addr, "POST", "/api/admin/login", None, Some(&login_body(addr, "adm-hk-t1")));
     assert_eq!(ca, 200, "admin login failed");
     let admin_cookie = admin_cookies.join("; ");
@@ -17279,9 +17292,12 @@ fn global_hotkey_pause_undo_revoke_web_viewers_closed_loop_e2e() {
         "已恢复网页观众接入"
     );
     assert_eq!(reg.max_web_viewers(), 2);
-    let vaddr2 = web
-        .viewer_addr()
-        .expect("resuming intake must reopen the viewer listener port");
+    let vaddr2 = std::net::SocketAddr::from((
+        [127, 0, 0, 1],
+        web.viewer_addr()
+            .expect("resuming intake must reopen the viewer listener port")
+            .port(),
+    ));
     let vb = r#"{"token":"view-hk-t1"}"#.to_string();
     let (cl, vc2, _) = t1_http_req(vaddr2, "POST", "/api/view/login", None, Some(&vb));
     assert_eq!(cl, 200, "passcode must survive the pause/resume cycle");

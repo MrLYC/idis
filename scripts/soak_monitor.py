@@ -18,6 +18,8 @@ Usage:
 
 import argparse
 import csv
+import hashlib
+import hmac
 import http.cookiejar
 import json
 import math
@@ -164,7 +166,15 @@ class AdminClient:
         if not self.token:
             return
         try:
-            self._req("POST", "/api/admin/login", {"token": self.token})
+            _, ch = self._req("POST", "/api/admin/login/challenge", {})
+            nonce = ch["nonce"]
+            salt = bytes.fromhex(ch["salt"])
+            iterations = int(ch["iterations"])
+            dk = hashlib.pbkdf2_hmac(
+                "sha256", self.token.encode("utf-8"), salt, iterations, dklen=32
+            )
+            proof = hmac.new(dk, nonce.encode("utf-8"), hashlib.sha256).hexdigest()
+            self._req("POST", "/api/admin/login", {"nonce": nonce, "proof": proof})
         except Exception:
             pass
 

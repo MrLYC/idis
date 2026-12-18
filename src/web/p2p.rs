@@ -160,6 +160,8 @@ impl SharedWebMuxer {
         if same_timeline {
             if let Some(newest) = g.recent_packets.back() {
                 if frame_seq < newest.seq {
+                    self.misses.fetch_add(1, Ordering::Relaxed);
+                    crate::metrics::inc_mux_cache_miss();
                     return None;
                 }
             }
@@ -213,8 +215,6 @@ impl SharedWebMuxer {
             g.recent_packets.pop_front();
         }
         g.recent_packets.push_back(pkt.clone());
-        self.misses.fetch_add(1, Ordering::Relaxed);
-        crate::metrics::inc_mux_cache_miss();
         Some(pkt)
     }
 
@@ -281,8 +281,6 @@ impl SharedWebMuxer {
         });
         g.last_idr_packet = Some(pkt.clone());
         g.recent_packets.push_back(pkt.clone());
-        self.misses.fetch_add(1, Ordering::Relaxed);
-        crate::metrics::inc_mux_cache_miss();
         Some(pkt)
     }
 
@@ -294,10 +292,19 @@ impl SharedWebMuxer {
         source_epoch: u64,
     ) -> Option<Arc<MuxedWsPacket>> {
         let g = self.inner.lock().unwrap();
-        g.last_idr_packet
+        let found = g
+            .last_idr_packet
             .as_ref()
             .filter(|p| p.source == source && p.source_epoch == source_epoch)
-            .cloned()
+            .cloned();
+        if found.is_some() {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            crate::metrics::inc_mux_cache_hit();
+        } else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            crate::metrics::inc_mux_cache_miss();
+        }
+        found
     }
 
     /// Reset muxer timeline and hit/miss counters when all Web viewers have disconnected.
@@ -318,7 +325,7 @@ impl SharedWebMuxer {
         crate::platform::reclaim_idle_memory();
     }
 
-    /// Return `(cache_hits, mux_operations)`.
+    /// Return `(consumer_cache_hits, consumer_cache_misses)`.
     pub fn stats(&self) -> (u64, u64) {
         (
             self.hits.load(Ordering::Relaxed),
@@ -1198,7 +1205,11 @@ mod tests {
         let f1 = make_test_frame(1280, 720);
 
         let p1 = cache.mux_or_get(1, "standalone", 1, 30, &f1).unwrap();
-        assert_eq!(cache.stats(), (0, 1));
+        assert_eq!(
+            cache.stats(),
+            (0, 0),
+            "routine producer ring write must NOT increment cache misses"
+        );
         assert!(p1.init_ws_frame.len() > 10);
         assert!(p1.media_ws_frame.len() > 10);
 
@@ -1207,13 +1218,13 @@ mod tests {
             let p_hit = cache.mux_or_get(1, "standalone", 1, 30, &f1).unwrap();
             assert!(Arc::ptr_eq(&p1, &p_hit));
         }
-        assert_eq!(cache.stats(), (5, 1));
+        assert_eq!(cache.stats(), (5, 0));
 
-        // Next frame increments mux count once
+        // Next new frame is another routine producer write (still 0 consumer misses)
         let p2 = cache.mux_or_get(2, "standalone", 1, 30, &f1).unwrap();
         assert_eq!(p2.epoch, p1.epoch);
         assert_eq!(p2.init_gen, p1.init_gen);
-        assert_eq!(cache.stats(), (5, 2));
+        assert_eq!(cache.stats(), (5, 0));
 
         // Switching capture source resets fMP4 timeline and bumps epoch + init_gen
         let p3 = cache.mux_or_get(3, "ipad", 2, 30, &f1).unwrap();
@@ -1328,10 +1339,41 @@ mod tests {
         let slow_hit2 = cache.mux_or_get(2, "ipad", 1, 60, &f).unwrap();
         assert!(Arc::ptr_eq(&p1, &slow_hit1));
         assert!(Arc::ptr_eq(&p2, &slow_hit2));
-        assert_eq!(cache.stats(), (2, 3));
+        assert_eq!(cache.stats(), (2, 0));
 
         cache.reset();
         assert_eq!(cache.stats(), (0, 0));
+    }
+
+    #[test]
+    fn shared_web_muxer_counts_only_consumer_catchup_and_lookup_misses() {
+        let cache = SharedWebMuxer::new();
+        let f = make_test_frame(1280, 720);
+
+        // Consumer asks for a cached IDR before any producer frame exists -> genuine consumer miss.
+        assert!(cache.latest_packet_for_source("ipad", 1).is_none());
+        assert_eq!(cache.stats(), (0, 1));
+
+        // Seeding an empty cache from a static cached IDR is a producer fill, NOT a consumer miss.
+        assert!(cache.seed_if_empty("ipad", 1, 30, &f).is_some());
+        assert_eq!(cache.stats(), (0, 1));
+
+        // Consumer joining later finds the seeded/cached IDR in the mux cache -> consumer hit.
+        assert!(cache.latest_packet_for_source("ipad", 1).is_some());
+        assert_eq!(cache.stats(), (1, 1));
+
+        // Producer streams 14 frames without any other viewer reading them: ring capacity is 12,
+        // so 14 routine producer writes must NOT increment misses.
+        for seq in 1..=14 {
+            assert!(cache.mux_or_get(seq, "ipad", 1, 60, &f).is_some());
+        }
+        assert_eq!(cache.stats(), (1, 1));
+
+        // A lagging consumer attempting to catch up from seq=1 (already evicted from the 12-frame
+        // ring) misses the cache; an up-to-date consumer hitting seq=14 is a hit.
+        assert!(cache.mux_or_get(1, "ipad", 1, 60, &f).is_none());
+        assert!(cache.mux_or_get(14, "ipad", 1, 60, &f).is_some());
+        assert_eq!(cache.stats(), (2, 2));
     }
 
     #[test]

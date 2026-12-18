@@ -2166,6 +2166,25 @@ impl SessionRegistry {
         self.backend.sidecar_tap_ready()
     }
 
+    /// Install (or clear, with `None`) a synthetic macOS codesign status so protocol-level
+    /// integration tests can drive the self-check codesign/TCC-stability evidence path on
+    /// platforms without a real macOS `security` toolchain. `None` restores native probing.
+    pub fn set_codesign_status_override(
+        &self,
+        status: Option<crate::macos_codesign::MacosCodesignStatus>,
+    ) {
+        if let Ok(mut g) = self.codesign_status_override.lock() {
+            *g = status;
+        }
+    }
+
+    pub fn codesign_status_override(&self) -> Option<crate::macos_codesign::MacosCodesignStatus> {
+        self.codesign_status_override
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+    }
+
     /// Dynamically toggle macOS Sidecar-style iPad touch (hide cursor during iPad touch; restore to previous screen/position on physical mouse move).
     pub fn set_sidecar_touch(&self, enabled: bool) {
         self.set_sidecar_touch_inner(enabled, true);

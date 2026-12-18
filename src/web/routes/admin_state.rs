@@ -212,6 +212,10 @@ pub(super) fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Re
     });
     if let Some(obj) = settings_json.as_object_mut() {
         obj.insert(
+            "virtual_display_server_cursor".to_string(),
+            serde_json::json!(true),
+        );
+        obj.insert(
             "admin_cookie_ttl_hours".to_string(),
             serde_json::json!(state.registry.admin_cookie_ttl_hours()),
         );

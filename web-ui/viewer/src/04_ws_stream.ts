@@ -365,7 +365,7 @@ function handleStreamOtherControlMeta(meta) {
       handleStreamControlStateMeta(meta);
       return true;
     case 'cursor_mode':
-      setClientCursorMode(!!meta.enabled);
+      setClientCursorMode(!!meta.enabled, !!meta.forced);
       return true;
     case 'annotation_state':
       handleAnnotationState(meta);

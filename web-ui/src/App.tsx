@@ -25,6 +25,158 @@ import { ToastProvider, useToast } from './components/Toast';
 import type { AdminState, AuthStatus } from './types';
 import { closeDirectPip, useDirectPipState } from './utils/directPip';
 import { fmtUptime } from './utils/format';
+import { memoStateCard } from './utils/stateMemo';
+
+// ---------------------------------------------------------------------------
+// Memoized card wrappers: each card only re-renders when the state slices it
+// displays change VALUE. Live streaming counters (fps/bitrate/frames/uptime/
+// idle countdowns) change almost every poll tick; without value-memoization
+// every poll re-renders the entire dashboard (400-row log list, window/device
+// tables, SVG charts) — the dominant source of Admin tab renderer CPU/GPU load.
+// ---------------------------------------------------------------------------
+
+const MemoLogsCard = memoStateCard(LogsCard, (s) => [
+  s.logs,
+  s.host.debug_logging_enabled,
+  s.host.debug_enabled,
+]);
+
+const MemoTrustedDevicesCard = memoStateCard(TrustedDevicesCard, (s) => [
+  s.trusted_devices,
+  [s.settings.trust_ttl_hours, s.settings.trust_cleanup_mins],
+  [s.host.trusted_store, s.host.trust_path],
+]);
+
+const MemoWindowShareCard = memoStateCard(WindowShareCard, (s) => [
+  s.windows,
+  s.settings,
+  s.screens,
+  s.virtual_displays,
+  s.web_viewers,
+  s.host.supports_window_capture,
+]);
+
+const MemoOverviewWindowMaskGroupsCard = memoStateCard(OverviewWindowMaskGroupsCard, (s) => [
+  s.settings.window_mask_groups,
+  s.settings.privacy_blur_enabled,
+  s.host.supports_window_capture,
+]);
+
+const MemoVirtualDisplaysCard = memoStateCard(VirtualDisplaysCard, (s) => [
+  s.virtual_displays,
+  // Project volatile per-poll session counters down to the stable fields the card renders.
+  (s.sessions || []).map((x) => [x.id, x.target_screen]),
+  s.settings.low_power,
+  s.settings.low_power_policy,
+  s.web_viewers,
+  s.annotations,
+  [s.host.os, s.host.capabilities, s.host.supports_virtual_display],
+]);
+
+const MemoPresetsCard = memoStateCard(PresetsCard, (s) => [
+  s.presets,
+  s.builtin_presets,
+  s.active_preset,
+]);
+
+const MemoIpadScreenCard = memoStateCard(IpadScreenCard, (s) => [
+  s.settings,
+  s.video,
+  s.screens,
+  s.windows,
+  (s.sessions || []).map((x) => [
+    x.id,
+    x.fingerprint,
+    x.name,
+    x.transport,
+    x.streaming,
+    x.udp_cursor,
+    x.native_width,
+    x.native_height,
+    x.hidpi,
+  ]),
+  [s.host.supports_hidpi, s.host.capabilities],
+]);
+
+const MemoWebScreenCard = memoStateCard(WebScreenCard, (s) => [
+  s.web_screen,
+  s.web_viewers,
+  s.screens,
+  s.windows,
+  s.video,
+  s.settings,
+  [s.host.supports_hidpi, s.host.supports_independent_web_screen],
+]);
+
+const MemoEdgeGesturesCard = memoStateCard(EdgeGesturesCard, (s) => [
+  s.settings,
+  s.presets,
+  s.builtin_presets,
+  s.host.os,
+]);
+
+const MemoHotkeysCard = memoStateCard(HotkeysCard, (s) => [
+  s.settings,
+  s.presets,
+  s.annotations,
+  s.host.os,
+]);
+
+const MemoAutoScreenshotCard = memoStateCard(AutoScreenshotCard, (s) => [
+  s.auto_screenshot,
+  s.screens,
+  s.settings,
+  s.host.capabilities,
+]);
+
+const MemoOverviewAutoScreenshotCard = memoStateCard(OverviewAutoScreenshotCard, (s) => [
+  s.auto_screenshot,
+]);
+
+const MemoGlobalConfigCard = memoStateCard(GlobalConfigCard, (s) => [
+  s.settings,
+  s.cli_config,
+  s.polling,
+  [s.connection.port_idle_close_secs, s.connection.tls_enabled],
+  s.power_status,
+  s.annotations,
+  [s.host.os, s.host.capabilities],
+]);
+
+const MemoSystemLifecyclePanel = memoStateCard(SystemLifecyclePanel, (s) => [
+  s.settings,
+  [s.host.version, s.host.host_name, s.host.os, s.host.arch, s.host.usb],
+]);
+
+const MemoCliYamlLogsCards = memoStateCard(CliYamlLogsCards, (s) => [
+  s.cli_config,
+  [s.host.config_corrupt, s.host.config_path],
+]);
+
+const MemoDiagnosticsCard = memoStateCard(DiagnosticsCard, (s) => [
+  s.settings,
+  s.video,
+]);
+
+const MemoBannersAndPending = memoStateCard(BannersAndPending, (s) => [
+  s.pending_approvals,
+  s.web_viewers,
+  s.settings.allow_input,
+  [
+    s.host.capabilities,
+    s.host.config_corrupt,
+    s.host.executable_path,
+    s.host.last_capture_error,
+    s.host.os,
+  ],
+]);
+
+const MemoMetricsDashboardCard = memoStateCard(MetricsDashboardCard, (s) => [
+  s.host.uptime_secs,
+  s.host.usb,
+  s.connection.wifi_enabled,
+  s.connection.web_viewer_listening,
+]);
 
 type WorkspaceTab = 'overview' | 'screens' | 'display' | 'status' | 'system';
 
@@ -367,9 +519,10 @@ function WorkspacePanels({
   diagRunTrigger,
   configCardOpen,
   onConfigCardToggle,
-  onSelectTab,
   onRefresh,
   onRefreshAndSync,
+  onOpenDisplayTab,
+  onOpenScreensTab,
 }: {
   activeTab: WorkspaceTab;
   state: AdminState;
@@ -377,9 +530,10 @@ function WorkspacePanels({
   diagRunTrigger: number;
   configCardOpen: boolean;
   onConfigCardToggle: (open: boolean) => void;
-  onSelectTab: (tab: WorkspaceTab) => void;
   onRefresh: () => Promise<void>;
   onRefreshAndSync: () => Promise<void>;
+  onOpenDisplayTab: () => void;
+  onOpenScreensTab: () => void;
 }) {
   return (
     <>
@@ -387,49 +541,45 @@ function WorkspacePanels({
       <div role="tabpanel" id="panel-overview" hidden={activeTab !== 'overview'}>
         <PortsAndQrCard state={state} onRefresh={onRefresh} />
         <ActiveConnectionsCard state={state} onRefresh={onRefresh} />
-        <OverviewAutoScreenshotCard
+        <MemoOverviewAutoScreenshotCard state={state} onRefresh={onRefresh} onOpenConfig={onOpenDisplayTab} />
+        <MemoOverviewWindowMaskGroupsCard
           state={state}
           onRefresh={onRefresh}
-          onOpenConfig={() => onSelectTab('display')}
-        />
-        <OverviewWindowMaskGroupsCard
-          state={state}
-          onRefresh={onRefresh}
-          onOpenConfig={() => onSelectTab('screens')}
+          onOpenConfig={onOpenScreensTab}
         />
       </div>
 
       {/* Tab 2: Screen Management */}
       <div role="tabpanel" id="panel-screens" hidden={activeTab !== 'screens'}>
-        <PresetsCard state={state} onRefresh={onRefreshAndSync} />
-        <IpadScreenCard state={state} syncGen={syncGen} onRefresh={onRefresh} />
-        <WebScreenCard state={state} syncGen={syncGen} onRefresh={onRefresh} />
-        <VirtualDisplaysCard state={state} onRefresh={onRefresh} />
-        <WindowShareCard state={state} onRefresh={onRefresh} />
+        <MemoPresetsCard state={state} onRefresh={onRefreshAndSync} />
+        <MemoIpadScreenCard state={state} syncGen={syncGen} onRefresh={onRefresh} />
+        <MemoWebScreenCard state={state} syncGen={syncGen} onRefresh={onRefresh} />
+        <MemoVirtualDisplaysCard state={state} onRefresh={onRefresh} />
+        <MemoWindowShareCard state={state} onRefresh={onRefresh} />
       </div>
 
       {/* Tab 3: Control & Gestures */}
       <div role="tabpanel" id="panel-display" hidden={activeTab !== 'display'}>
-        <EdgeGesturesCard state={state} syncGen={syncGen} onRefresh={onRefresh} />
-        <HotkeysCard state={state} syncGen={syncGen} onRefresh={onRefresh} />
-        <AutoScreenshotCard state={state} syncGen={syncGen} onRefresh={onRefresh} />
+        <MemoEdgeGesturesCard state={state} syncGen={syncGen} onRefresh={onRefresh} />
+        <MemoHotkeysCard state={state} syncGen={syncGen} onRefresh={onRefresh} />
+        <MemoAutoScreenshotCard state={state} syncGen={syncGen} onRefresh={onRefresh} />
       </div>
 
       {/* Tab 4: System Status (Live Metrics + Self-Check + Live Logs) */}
       <div role="tabpanel" id="panel-status" hidden={activeTab !== 'status'}>
-        <MetricsDashboardCard state={state} active={activeTab === 'status'} />
-        <DiagnosticsCard state={state} autoRunTrigger={diagRunTrigger} onSettingsApplied={onRefreshAndSync} />
-        <LogsCard state={state} onRefresh={onRefresh} />
+        <MemoMetricsDashboardCard state={state} active={activeTab === 'status'} />
+        <MemoDiagnosticsCard state={state} autoRunTrigger={diagRunTrigger} onSettingsApplied={onRefreshAndSync} />
+        <MemoLogsCard state={state} onRefresh={onRefresh} />
       </div>
 
       {/* Tab 5: Global Config, Version/Daemon Lifecycle & Trust Policy */}
       <div role="tabpanel" id="panel-system" hidden={activeTab !== 'system'}>
-        <GlobalConfigCard state={state} syncGen={syncGen} onRefresh={onRefresh} />
+        <MemoGlobalConfigCard state={state} syncGen={syncGen} onRefresh={onRefresh} />
         <CollapsibleCard id="systemLifecycleCard" title="版本与后台服务">
-          <SystemLifecyclePanel state={state} onRefresh={onRefresh} />
+          <MemoSystemLifecyclePanel state={state} onRefresh={onRefresh} />
         </CollapsibleCard>
-        <TrustedDevicesCard state={state} syncGen={syncGen} onRefresh={onRefresh} />
-        <CliYamlLogsCards
+        <MemoTrustedDevicesCard state={state} syncGen={syncGen} onRefresh={onRefresh} />
+        <MemoCliYamlLogsCards
           state={state}
           active={activeTab === 'system'}
           configCardOpen={configCardOpen}
@@ -602,26 +752,29 @@ function AdminAppInner() {
     setAuth((prev) => ({ ...(prev || { admin_auth_required: true }), admin_logged_in: false }));
   };
 
-  const openSelfCheck = () => {
+  const openSelfCheck = useCallback(() => {
     selectTab('status');
     setDiagRunTrigger((n) => n + 1);
     requestAnimationFrame(() => {
       document.getElementById('diagnosticsCard')?.scrollIntoView({ behavior: 'smooth' });
     });
-  };
+  }, [selectTab]);
 
-  const openConfigCard = () => {
+  const openConfigCard = useCallback(() => {
     selectTab('system');
     setConfigCardOpen(true);
     requestAnimationFrame(() => {
       document.getElementById('configCard')?.scrollIntoView({ behavior: 'smooth' });
     });
-  };
+  }, [selectTab]);
 
-  const refreshAndSync = async () => {
+  const openDisplayTab = useCallback(() => selectTab('display'), [selectTab]);
+  const openScreensTab = useCallback(() => selectTab('screens'), [selectTab]);
+
+  const refreshAndSync = useCallback(async () => {
     await refreshAdmin();
     bumpSyncGen();
-  };
+  }, [refreshAdmin, bumpSyncGen]);
 
   const quickLogout = async () => {
     await apiPost('/api/admin/logout', {});
@@ -676,7 +829,7 @@ function AdminAppInner() {
             />
 
             {/* Pinned banners & pending approvals stay visible across all tabs */}
-            <BannersAndPending
+            <MemoBannersAndPending
               state={state}
               onRefresh={refreshAdmin}
               onOpenConfigCard={openConfigCard}
@@ -700,9 +853,10 @@ function AdminAppInner() {
               diagRunTrigger={diagRunTrigger}
               configCardOpen={configCardOpen}
               onConfigCardToggle={setConfigCardOpen}
-              onSelectTab={selectTab}
               onRefresh={refreshAdmin}
               onRefreshAndSync={refreshAndSync}
+              onOpenDisplayTab={openDisplayTab}
+              onOpenScreensTab={openScreensTab}
             />
           </section>
         )}

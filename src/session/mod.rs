@@ -18,6 +18,7 @@ pub use web_screen::{
     is_window_target_screen, normalize_target_screen_id, window_matches_mask_group, ScreenTarget,
     WindowMaskUpdate, WindowMaskUpdateResult,
 };
+pub(crate) use web_screen::mask_peer_addr_for_hud;
 pub use window_routing::{
     ScreenTargetInfo, StandaloneVirtualDisplayInfo, MAX_STANDALONE_VIRTUAL_DISPLAYS,
 };
@@ -98,6 +99,43 @@ pub type ConfirmHandler = Arc<dyn Fn(&PendingDevice) -> ConfirmDecision + Send +
 pub type CancelPendingHandler = Arc<dyn Fn(Option<u64>, Option<&str>) + Send + Sync>;
 pub type WebViewerLimitHandler = Arc<dyn Fn(usize) + Send + Sync>;
 pub type CloseWebSharingHandler = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Kind of the head pending approval surfaced to the host HUD and global-hotkey dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingApprovalKind {
+    /// Untrusted iPad connecting over USB.
+    IpadUsb,
+    /// Untrusted iPad connecting over Wi-Fi.
+    IpadWifi,
+    /// Untrusted Web viewer requesting watch access.
+    WebViewer,
+}
+
+impl PendingApprovalKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::IpadUsb => "iPad 连接申请（USB）",
+            Self::IpadWifi => "iPad 连接申请（Wi-Fi）",
+            Self::WebViewer => "网页观众接入申请",
+        }
+    }
+}
+
+/// Masked, HUD-safe snapshot of the head pending approval. Raw peer addresses/fingerprints
+/// are never included: the provider must pre-mask (`a.b.*.*` / `<redacted>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApprovalHeadView {
+    pub kind: PendingApprovalKind,
+    pub name: String,
+    pub masked_addr: String,
+}
+
+/// Provider installed by the Web layer (weak hook) returning the current head pending approval.
+pub type PendingApprovalHeadProvider =
+    Arc<dyn Fn() -> Option<PendingApprovalHeadView> + Send + Sync>;
+/// Resolver installed by the Web layer (weak hook) that resolves the head pending approval
+/// with the given decision; returns `true` when a slot was actually resolved.
+pub type PendingApprovalHeadResolver = Arc<dyn Fn(ConfirmDecision) -> bool + Send + Sync>;
 
 /// Serializable snapshot of an active iDisplay (Wi-Fi or USB) client session.
 #[derive(Debug, Clone, Serialize)]
@@ -430,6 +468,29 @@ pub(super) struct HostHudStatusCardState {
     pub duration_ms: u64,
 }
 
+/// Compact main-display card shown while untrusted connections await admin approval.
+/// Unlike other transient cards it is re-stamped on every queue change and cleared
+/// explicitly as soon as the pending queue drains, so `IDHostHudPanel` closes/destroys
+/// completely when idle instead of lingering.
+#[derive(Debug, Clone)]
+pub(super) struct HostHudPendingApprovalCardState {
+    pub title: String,
+    pub lines: Vec<String>,
+    pub ts_ms: u64,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct HostHudSecurityAlertState {
+    pub title: String,
+    pub lines: Vec<String>,
+    pub attempt_count: u64,
+    pub ban_secs: u64,
+    pub banned_ip_count: usize,
+    pub ts_ms: u64,
+    pub duration_ms: u64,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct HostHudQrCardState {
     pub display_id: u32,
@@ -457,6 +518,9 @@ pub struct SessionRegistry {
     settings_save_lock: Mutex<()>,
     confirm_handler: Mutex<Option<ConfirmHandler>>,
     cancel_pending_handler: Mutex<Option<CancelPendingHandler>>,
+    pending_approval_head_provider: Mutex<Option<PendingApprovalHeadProvider>>,
+    pending_approval_head_resolver: Mutex<Option<PendingApprovalHeadResolver>>,
+    host_hud_pending_approval: Mutex<Option<HostHudPendingApprovalCardState>>,
     web_viewer_limit_handler: Mutex<Option<WebViewerLimitHandler>>,
     close_web_sharing_handler: Mutex<Option<CloseWebSharingHandler>>,
     power_wifi_toggle_handler: Mutex<Option<PowerPortToggleHandler>>,
@@ -489,7 +553,9 @@ pub struct SessionRegistry {
     host_hud_osd: Arc<Mutex<Option<HostHudOsdState>>>,
     host_hud_identify: Mutex<Option<HostHudIdentifyState>>,
     host_hud_status_card: Mutex<Option<HostHudStatusCardState>>,
+    host_hud_security_alert: Mutex<Option<HostHudSecurityAlertState>>,
     host_hud_qr_card: Mutex<Option<HostHudQrCardState>>,
+    banned_ip_count_provider: Mutex<Option<Arc<dyn Fn() -> usize + Send + Sync>>>,
     client_cursor: Arc<AtomicBool>,
     sidecar_touch: Arc<AtomicBool>,
     web_client_cursor: Arc<AtomicBool>,
@@ -524,6 +590,9 @@ pub struct SessionRegistry {
     web_video_settings_gen: Arc<AtomicU64>,
     next_session_id: AtomicU64,
     next_capture_id: AtomicU64,
+    /// Test-only override for the macOS codesign/TCC-stability probe consumed by the
+    /// self-check diagnostics (Linux CI cannot run `security dump-trust-settings`).
+    codesign_status_override: Mutex<Option<crate::macos_codesign::MacosCodesignStatus>>,
     sessions: Arc<Mutex<HashMap<String, ClientSession>>>,
     web_subscribers: Arc<Mutex<Vec<WebSubscriberEntry>>>,
     sidecar_tap_sync_lock: Arc<Mutex<bool>>,
@@ -588,6 +657,7 @@ pub struct SessionRegistry {
     last_web_activity: Arc<Mutex<std::time::SystemTime>>,
     activity_signal: Arc<(Mutex<u64>, Condvar)>,
     wake_grace_until: Mutex<Option<Instant>>,
+    last_system_wake_at: Mutex<Option<Instant>>,
     confirm_lock: Mutex<()>,
     tty_prompt_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<String>>>>,
     tty_reader_started: AtomicBool,
@@ -1914,6 +1984,9 @@ impl SessionRegistry {
             settings_save_lock: Mutex::new(()),
             confirm_handler: Mutex::new(None),
             cancel_pending_handler: Mutex::new(None),
+            pending_approval_head_provider: Mutex::new(None),
+            pending_approval_head_resolver: Mutex::new(None),
+            host_hud_pending_approval: Mutex::new(None),
             web_viewer_limit_handler: Mutex::new(None),
             close_web_sharing_handler: Mutex::new(None),
             power_wifi_toggle_handler: Mutex::new(None),
@@ -1946,7 +2019,9 @@ impl SessionRegistry {
             host_hud_osd,
             host_hud_identify: Mutex::new(None),
             host_hud_status_card: Mutex::new(None),
+            host_hud_security_alert: Mutex::new(None),
             host_hud_qr_card: Mutex::new(None),
+            banned_ip_count_provider: Mutex::new(None),
             client_cursor: Arc::new(AtomicBool::new(ctrl.client_cursor)),
             sidecar_touch: Arc::new(AtomicBool::new(ctrl.sidecar_touch)),
             web_client_cursor: Arc::new(AtomicBool::new(ctrl.web_client_cursor)),
@@ -1983,6 +2058,7 @@ impl SessionRegistry {
             web_video_settings_gen: Arc::new(AtomicU64::new(1)),
             next_session_id: AtomicU64::new(1),
             next_capture_id: AtomicU64::new(1),
+            codesign_status_override: Mutex::new(None),
             sessions,
             web_subscribers,
             sidecar_tap_sync_lock: Arc::new(Mutex::new(false)),
@@ -2039,6 +2115,7 @@ impl SessionRegistry {
             last_web_activity: Arc::new(Mutex::new(std::time::SystemTime::now())),
             activity_signal,
             wake_grace_until: Mutex::new(None),
+            last_system_wake_at: Mutex::new(None),
             confirm_lock: Mutex::new(()),
             tty_prompt_tx: Arc::new(Mutex::new(None)),
             tty_reader_started: AtomicBool::new(false),
@@ -2797,6 +2874,107 @@ impl SessionRegistry {
     /// (preferring LAN IPv4) and return the scannable URL + passcode for the main-display HUD.
     pub fn set_quick_open_web_qr_handler(&self, handler: QuickOpenWebQrHandler) {
         *self.quick_open_web_qr_handler.lock().unwrap() = Some(handler);
+    }
+
+    /// Install the Web layer's weak hook returning the head pending approval (masked, HUD-safe).
+    pub fn set_pending_approval_head_provider(
+        &self,
+        provider: Option<PendingApprovalHeadProvider>,
+    ) {
+        if let Ok(mut guard) = self.pending_approval_head_provider.lock() {
+            *guard = provider;
+        }
+    }
+
+    /// Install the Web layer's weak hook resolving the head pending approval with a decision.
+    pub fn set_pending_approval_head_resolver(
+        &self,
+        resolver: Option<PendingApprovalHeadResolver>,
+    ) {
+        if let Ok(mut guard) = self.pending_approval_head_resolver.lock() {
+            *guard = resolver;
+        }
+    }
+
+    /// Masked snapshot of the head pending approval, or `None` when the queue is empty
+    /// (or no Web provider is installed).
+    pub fn pending_approval_head(&self) -> Option<PendingApprovalHeadView> {
+        self.pending_approval_head_provider
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|p| p()))
+    }
+
+    /// Resolve the head pending approval with `decision` via the Web layer's weak hook.
+    /// Returns the resolved head view on success so callers can name the device in OSD/audit
+    /// logs without a second lookup; emits a structured audit event (device name redacted
+    /// in shared views). Returns `None` when the queue is empty or the slot raced away.
+    pub fn resolve_pending_approval_head(
+        &self,
+        decision: ConfirmDecision,
+    ) -> Option<PendingApprovalHeadView> {
+        let head = self.pending_approval_head()?;
+        let resolver = self
+            .pending_approval_head_resolver
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())?;
+        if !resolver(decision) {
+            return None;
+        }
+        let decision_label = match decision {
+            ConfirmDecision::AllowAndTrust => "allow_and_trust",
+            ConfirmDecision::AllowOnce => "allow_once",
+            ConfirmDecision::Deny => "deny",
+        };
+        crate::log_events::emit(crate::log_events::LogEvent::PendingApprovalResolvedByHotkey {
+            kind: crate::log_events::Public(head.kind.label()),
+            name: crate::log_events::Sensitive(head.name.as_str()),
+            decision: crate::log_events::Public(decision_label),
+        });
+        Some(head)
+    }
+
+    /// Re-render (or clear) the main-display pending-approval HUD card from the current
+    /// head of the Web approval queue. Called by the Web layer on every queue mutation so
+    /// the card appears as soon as a request is queued and disappears immediately when the
+    /// queue drains (approved / denied / timed out / superseded).
+    pub fn refresh_pending_approval_hud(&self) {
+        let head = self.pending_approval_head();
+        let now_ms = crate::session::annotation::now_unix_ms();
+        let changed = {
+            let Ok(mut guard) = self.host_hud_pending_approval.lock() else {
+                return;
+            };
+            match head {
+                Some(h) => {
+                    let lines = vec![
+                        format!("{}：{}", h.kind.label(), h.name),
+                        format!("来源 {} · 等待管理员审批（快捷键可一键处理）", h.masked_addr),
+                    ];
+                    let same = guard
+                        .as_ref()
+                        .is_some_and(|c| c.title == "待审批连接" && c.lines == lines);
+                    if !same {
+                        *guard = Some(HostHudPendingApprovalCardState {
+                            title: "待审批连接".to_string(),
+                            lines,
+                            ts_ms: now_ms,
+                            duration_ms: 65_000,
+                        });
+                    }
+                    !same
+                }
+                None => {
+                    let had = guard.is_some();
+                    *guard = None;
+                    had
+                }
+            }
+        };
+        if changed {
+            self.refresh_all_host_huds();
+        }
     }
 
     fn notify_cancel_pending(&self, session_id: Option<u64>, addr: Option<&str>) {

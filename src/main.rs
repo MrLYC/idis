@@ -24,12 +24,99 @@ fn parse_cli_config() -> AppConfig {
     AppConfig::parse()
 }
 
+const WAKE_LOG_WINDOW: Duration = Duration::from_secs(300);
+const WAKE_LOG_QUIET: Duration = Duration::from_secs(120);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WakeLogSummary {
+    count: u32,
+    min_wall_dt: Duration,
+    max_wall_dt: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeLogAction {
+    None,
+    EmitFirst,
+    EmitSummaryThenFirst(WakeLogSummary),
+}
+
+struct WakeLogWindow {
+    started_at: std::time::Instant,
+    last_at: std::time::Instant,
+    summary: WakeLogSummary,
+}
+
+#[derive(Default)]
+struct SleepWakeLogCoalescer {
+    active: Option<WakeLogWindow>,
+}
+
+impl SleepWakeLogCoalescer {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn start_window(&mut self, now: std::time::Instant, wall_dt: Duration) {
+        self.active = Some(WakeLogWindow {
+            started_at: now,
+            last_at: now,
+            summary: WakeLogSummary {
+                count: 1,
+                min_wall_dt: wall_dt,
+                max_wall_dt: wall_dt,
+            },
+        });
+    }
+
+    fn record_transition(
+        &mut self,
+        now: std::time::Instant,
+        wall_dt: Duration,
+    ) -> WakeLogAction {
+        let expired = self
+            .active
+            .as_ref()
+            .is_some_and(|w| now.saturating_duration_since(w.started_at) >= WAKE_LOG_WINDOW);
+        if expired {
+            let summary = self.active.take().map(|w| w.summary);
+            self.start_window(now, wall_dt);
+            if let Some(prev) = summary {
+                return WakeLogAction::EmitSummaryThenFirst(prev);
+            }
+        }
+        if let Some(ref mut w) = self.active {
+            w.last_at = now;
+            w.summary.count = w.summary.count.saturating_add(1);
+            w.summary.min_wall_dt = w.summary.min_wall_dt.min(wall_dt);
+            w.summary.max_wall_dt = w.summary.max_wall_dt.max(wall_dt);
+            WakeLogAction::None
+        } else {
+            self.start_window(now, wall_dt);
+            WakeLogAction::EmitFirst
+        }
+    }
+
+    fn poll(&mut self, now: std::time::Instant) -> Option<WakeLogSummary> {
+        let should_flush = self.active.as_ref().is_some_and(|w| {
+            now.saturating_duration_since(w.last_at) >= WAKE_LOG_QUIET
+                || now.saturating_duration_since(w.started_at) >= WAKE_LOG_WINDOW
+        });
+        if should_flush {
+            self.active.take().map(|w| w.summary)
+        } else {
+            None
+        }
+    }
+}
+
 struct MainLoopTimers {
     last_reap: std::time::Instant,
     last_lock_check: std::time::Instant,
     last_tick_mono: std::time::Instant,
     last_tick_wall: std::time::SystemTime,
     was_idle: bool,
+    wake_log: SleepWakeLogCoalescer,
 }
 
 impl MainLoopTimers {
@@ -41,7 +128,42 @@ impl MainLoopTimers {
             last_tick_mono: now_mono,
             last_tick_wall: std::time::SystemTime::now(),
             was_idle: true,
+            wake_log: SleepWakeLogCoalescer::new(),
         }
+    }
+}
+
+fn emit_wake_summary(summary: WakeLogSummary) {
+    info!(
+        "System sleep/wake coalesced summary: {} transitions (wall_dt min={}s, max={}s)",
+        summary.count,
+        summary.min_wall_dt.as_secs(),
+        summary.max_wall_dt.as_secs()
+    );
+}
+
+fn log_sleep_wake_transition(timers: &mut MainLoopTimers, wall_dt: Duration, mono_dt: Duration) {
+    let now = std::time::Instant::now();
+    match timers.wake_log.record_transition(now, wall_dt) {
+        WakeLogAction::None => {}
+        WakeLogAction::EmitFirst => {
+            info!(
+                "System sleep/wake transition detected (wall_dt={}s, mono_dt={}s) — refreshing session grace window",
+                wall_dt.as_secs(),
+                mono_dt.as_secs()
+            );
+        }
+        WakeLogAction::EmitSummaryThenFirst(summary) => {
+            emit_wake_summary(summary);
+            info!(
+                "System sleep/wake transition detected (wall_dt={}s, mono_dt={}s) — refreshing session grace window",
+                wall_dt.as_secs(),
+                mono_dt.as_secs()
+            );
+        }
+    }
+    if let Some(summary) = timers.wake_log.poll(now) {
+        emit_wake_summary(summary);
     }
 }
 
@@ -678,12 +800,10 @@ fn handle_idle_wakeup(
         .duration_since(pre_wall)
         .unwrap_or_default();
     if idle_wall_dt >= idle_mono_dt.saturating_add(Duration::from_secs(5)) {
-        info!(
-            "System sleep/wake detected during idle standby (wall_dt={}s, mono_dt={}s) — refreshing idle window",
-            idle_wall_dt.as_secs(),
-            idle_mono_dt.as_secs()
-        );
+        log_sleep_wake_transition(timers, idle_wall_dt, idle_mono_dt);
         registry.on_system_wake();
+    } else if let Some(summary) = timers.wake_log.poll(std::time::Instant::now()) {
+        emit_wake_summary(summary);
     }
     timers.last_tick_mono = std::time::Instant::now();
     timers.last_tick_wall = std::time::SystemTime::now();
@@ -808,13 +928,11 @@ fn run_active_tick(
     if mono_dt >= Duration::from_secs(5)
         || wall_dt >= mono_dt.saturating_add(Duration::from_secs(5))
     {
-        info!(
-            "System sleep/wake transition detected (wall_dt={}s, mono_dt={}s) — refreshing session grace window",
-            wall_dt.as_secs(),
-            mono_dt.as_secs()
-        );
+        log_sleep_wake_transition(timers, wall_dt, mono_dt);
         registry.on_system_wake();
         timers.last_reap = std::time::Instant::now();
+    } else if let Some(summary) = timers.wake_log.poll(std::time::Instant::now()) {
+        emit_wake_summary(summary);
     }
     timers.last_tick_mono = std::time::Instant::now();
     timers.last_tick_wall = now_wall;
@@ -1110,5 +1228,66 @@ fn print_connection_guide(
 
     if !printed_any {
         println!("\n[QR] 当前为纯 USB 模式，未启用 --wifi 或 --web，无需 IP 连接二维码。");
+    }
+}
+
+#[cfg(test)]
+mod sleep_wake_log_tests {
+    use super::*;
+
+    #[test]
+    fn sleep_wake_coalescer_emits_first_immediately_and_summarizes_repeats() {
+        let t0 = std::time::Instant::now();
+        let mut coalescer = SleepWakeLogCoalescer::new();
+        assert_eq!(
+            coalescer.record_transition(t0, Duration::from_secs(42)),
+            WakeLogAction::EmitFirst
+        );
+        assert_eq!(coalescer.poll(t0 + Duration::from_secs(10)), None);
+
+        for (offset, wall) in [(60, 65), (120, 61), (180, 70)] {
+            assert_eq!(
+                coalescer.record_transition(t0 + Duration::from_secs(offset), Duration::from_secs(wall)),
+                WakeLogAction::None
+            );
+        }
+        assert_eq!(coalescer.poll(t0 + Duration::from_secs(250)), None);
+        let summary = coalescer.poll(t0 + Duration::from_secs(300)).expect("quiet summary");
+        assert_eq!(summary.count, 4);
+        assert_eq!(summary.min_wall_dt, Duration::from_secs(42));
+        assert_eq!(summary.max_wall_dt, Duration::from_secs(70));
+        assert_eq!(coalescer.poll(t0 + Duration::from_secs(400)), None);
+    }
+
+    #[test]
+    fn sleep_wake_coalescer_rolls_window_and_resets_after_quiet() {
+        let t0 = std::time::Instant::now();
+        let mut coalescer = SleepWakeLogCoalescer::new();
+        assert_eq!(
+            coalescer.record_transition(t0, Duration::from_secs(10)),
+            WakeLogAction::EmitFirst
+        );
+        assert_eq!(
+            coalescer.record_transition(t0 + Duration::from_secs(30), Duration::from_secs(20)),
+            WakeLogAction::None
+        );
+        let action = coalescer.record_transition(t0 + Duration::from_secs(300), Duration::from_secs(15));
+        assert_eq!(
+            action,
+            WakeLogAction::EmitSummaryThenFirst(WakeLogSummary {
+                count: 2,
+                min_wall_dt: Duration::from_secs(10),
+                max_wall_dt: Duration::from_secs(20),
+            })
+        );
+        let summary = coalescer
+            .poll(t0 + Duration::from_secs(420))
+            .expect("second window summary");
+        assert_eq!(summary.count, 1);
+        assert_eq!(coalescer.poll(t0 + Duration::from_secs(500)), None);
+        assert_eq!(
+            coalescer.record_transition(t0 + Duration::from_secs(600), Duration::from_secs(33)),
+            WakeLogAction::EmitFirst
+        );
     }
 }

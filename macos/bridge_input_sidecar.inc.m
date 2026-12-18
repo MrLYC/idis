@@ -18,6 +18,7 @@ static int32_t gSidecarHideCount = 0;
 static uint64_t gSidecarTouchGen = 0;
 static BOOL gSidecarButtonDown = NO;
 static BOOL gSidecarParkedAtOrigin = NO;
+static BOOL gSidecarRestoreWithoutHide = NO;
 static CGPoint gSidecarSavedOrigin = {0.0, 0.0};
 static CGPoint gSidecarLastHostOrigin = {0.0, 0.0};
 static BOOL gSidecarHasLastHostOrigin = NO;
@@ -64,6 +65,50 @@ static BOOL id_sidecar_points_on_same_display(CGPoint a, CGPoint b) {
     CGDirectDisplayID da = id_sidecar_display_for_point(a);
     CGDirectDisplayID db = id_sidecar_display_for_point(b);
     return (da != kCGNullDirectDisplay && da == db);
+}
+
+static BOOL id_sidecar_point_in_bounds(CGRect bounds, CGPoint pt) {
+    return bounds.size.width > 0.0 && bounds.size.height > 0.0
+        && pt.x >= bounds.origin.x && pt.x < bounds.origin.x + bounds.size.width
+        && pt.y >= bounds.origin.y && pt.y < bounds.origin.y + bounds.size.height;
+}
+
+typedef struct {
+    CGPoint origin;
+    BOOL activate;
+    BOOL hideCursor;
+} IDSidecarTouchPlan;
+
+static IDSidecarTouchPlan id_sidecar_plan_touch(
+    BOOL hasLive,
+    CGPoint livePt,
+    BOOL hasLastHost,
+    CGPoint lastHostPt,
+    BOOL hasLastPhysical,
+    CGPoint lastPhysicalPt,
+    CGRect targetBounds
+) {
+    IDSidecarTouchPlan plan = { { 0.0, 0.0 }, NO, NO };
+    if (hasLive) {
+        // Always anchor to the true live physical cursor position — whether it is already on the
+        // touched iPad display or on another display — never a stale main-screen anchor.
+        plan.origin = livePt;
+        plan.activate = YES;
+        plan.hideCursor = !id_sidecar_point_in_bounds(targetBounds, livePt);
+        return plan;
+    }
+    if (hasLastHost && !id_sidecar_point_in_bounds(targetBounds, lastHostPt)) {
+        plan.origin = lastHostPt;
+        plan.activate = YES;
+        plan.hideCursor = YES;
+        return plan;
+    }
+    if (hasLastPhysical && !id_sidecar_point_in_bounds(targetBounds, lastPhysicalPt)) {
+        plan.origin = lastPhysicalPt;
+        plan.activate = YES;
+        plan.hideCursor = YES;
+    }
+    return plan;
 }
 
 static CGPoint id_sidecar_apply_clamped_delta(CGPoint origin, double dx, double dy) {
@@ -127,6 +172,7 @@ static void id_sidecar_atexit_restore(void) {
     atomic_store_explicit(&gSidecarActive, NO, memory_order_release);
     gSidecarButtonDown = NO;
     gSidecarParkedAtOrigin = NO;
+    gSidecarRestoreWithoutHide = NO;
     gSidecarTouchGen++;
     gSidecarRestoreGuardUntilNs = 0;
     id_sidecar_show_cursor_locked();
@@ -181,6 +227,9 @@ static BOOL id_sidecar_is_os_cursor_visible(void) {
 }
 
 static void id_sidecar_hide_cursor_locked(void) {
+    if (gSidecarRestoreWithoutHide) {
+        return;
+    }
     if (!atomic_load_explicit(&gSidecarTapReady, memory_order_acquire)) {
         return;
     }
@@ -249,10 +298,19 @@ static void id_sidecar_schedule_park_at_origin(uint64_t expectedGen, uint64_t de
                 gSidecarTouchGen == expectedGen &&
                 !gSidecarButtonDown) {
                 CGPoint origin = gSidecarSavedOrigin;
+                BOOL withoutHide = gSidecarRestoreWithoutHide;
                 atomic_store_explicit(&gSidecarInTouchInjection, YES, memory_order_release);
-                id_sidecar_hide_cursor_locked();
+                if (!withoutHide) {
+                    id_sidecar_hide_cursor_locked();
+                }
                 id_sidecar_warp_to_point(origin);
-                id_sidecar_hide_cursor_locked();
+                if (withoutHide) {
+                    atomic_store_explicit(&gSidecarActive, NO, memory_order_release);
+                    gSidecarRestoreWithoutHide = NO;
+                    id_sidecar_show_cursor_locked();
+                } else {
+                    id_sidecar_hide_cursor_locked();
+                }
                 gSidecarParkedAtOrigin = YES;
                 gSidecarLastWarpTarget = origin;
                 gSidecarHasLastWarpTarget = YES;
@@ -273,6 +331,7 @@ static void id_sidecar_handle_tap_disabled(CGEventType type) {
     BOOL wasActive = atomic_exchange_explicit(&gSidecarActive, NO, memory_order_acq_rel);
     gSidecarButtonDown = NO;
     gSidecarParkedAtOrigin = NO;
+    gSidecarRestoreWithoutHide = NO;
     gSidecarTouchGen++;
     gSidecarRestoreGuardUntilNs = 0;
     id_sidecar_show_cursor_locked();
@@ -336,7 +395,13 @@ static void id_sidecar_record_inactive_pointer_event(CGEventType type, CGEventRe
             double dist = fabs(evLoc.x - gSidecarRestoreOrigin.x) + fabs(evLoc.y - gSidecarRestoreOrigin.y);
             double deltaMag = fabs(dx) + fabs(dy);
             BOOL wrongDisp = !id_sidecar_points_on_same_display(evLoc, gSidecarRestoreOrigin);
-            if ((wrongDisp || dist > 120.0) && deltaMag < 80.0) {
+            CGPoint expected = CGPointMake(gSidecarRestoreOrigin.x + dx, gSidecarRestoreOrigin.y + dy);
+            double echoDist = fabs(evLoc.x - expected.x) + fabs(evLoc.y - expected.y);
+            BOOL zeroDelta = (deltaMag < 0.001);
+            // Only snap back stale queued HID echoes generated BEFORE the restore warp (their
+            // location does not match restoreOrigin + physical delta). A genuine physical flick
+            // across the display boundary matches expected and must never be pulled back.
+            if ((wrongDisp || dist > 120.0) && (zeroDelta || (deltaMag < 80.0 && echoDist > 48.0))) {
                 gSidecarRestoreOrigin = id_sidecar_apply_clamped_delta(gSidecarRestoreOrigin, dx, dy);
                 CGPoint clamped = gSidecarRestoreOrigin;
                 id_sidecar_warp_to_point(clamped);
@@ -344,6 +409,9 @@ static void id_sidecar_record_inactive_pointer_event(CGEventType type, CGEventRe
                 evLoc = clamped;
             } else {
                 gSidecarRestoreOrigin = evLoc;
+                if (wrongDisp) {
+                    gSidecarRestoreGuardUntilNs = 0;
+                }
             }
         } else {
             gSidecarRestoreGuardUntilNs = 0;
@@ -366,6 +434,7 @@ static void id_sidecar_restore_on_physical_input(CGEventType type, CGEventRef ev
     BOOL parked = gSidecarParkedAtOrigin;
     gSidecarButtonDown = NO;
     gSidecarParkedAtOrigin = NO;
+    gSidecarRestoreWithoutHide = NO;
     gSidecarTouchGen++;
     if (stillActive) {
         if (!parked) {
@@ -522,6 +591,7 @@ static void *id_sidecar_tap_thread_main(void *arg) {
         atomic_store_explicit(&gSidecarActive, NO, memory_order_release);
         gSidecarButtonDown = NO;
         gSidecarParkedAtOrigin = NO;
+        gSidecarRestoreWithoutHide = NO;
         gSidecarTouchGen++;
         gSidecarRestoreGuardUntilNs = 0;
         id_sidecar_show_cursor_locked();
@@ -643,6 +713,7 @@ void id_macos_restore_sidecar_cursor(void) {
     CGPoint origin = gSidecarSavedOrigin;
     gSidecarButtonDown = NO;
     gSidecarParkedAtOrigin = NO;
+    gSidecarRestoreWithoutHide = NO;
     gSidecarTouchGen++;
     gSidecarRestoreGuardUntilNs = 0;
     atomic_store_explicit(&gSidecarWarpSuppressUntilNs, 0, memory_order_release);
@@ -757,6 +828,7 @@ static void id_sidecar_clear_for_non_sidecar_input(
     }
     gSidecarButtonDown = NO;
     gSidecarParkedAtOrigin = NO;
+    gSidecarRestoreWithoutHide = NO;
     gSidecarTouchGen++;
     gSidecarRestoreGuardUntilNs = 0;
     id_sidecar_show_cursor_locked();
@@ -785,23 +857,20 @@ static uint64_t id_sidecar_begin_touch_if_needed(
     os_unfair_lock_lock(&gSidecarLock);
     gSidecarRestoreGuardUntilNs = 0;
     if (!atomic_load_explicit(&gSidecarActive, memory_order_acquire)) {
-        if (hasCur && !CGRectContainsPoint(targetBounds, curLoc)) {
-            gSidecarSavedOrigin = curLoc;
-            if (CGRectContainsPoint(mainBounds, curLoc)) {
+        IDSidecarTouchPlan plan = id_sidecar_plan_touch(
+            hasCur, curLoc,
+            gSidecarHasLastHostOrigin, gSidecarLastHostOrigin,
+            gSidecarHasLastPhysicalOrigin, gSidecarLastPhysicalOrigin,
+            targetBounds
+        );
+        gSidecarRestoreWithoutHide = NO;
+        if (plan.activate) {
+            gSidecarSavedOrigin = plan.origin;
+            gSidecarRestoreWithoutHide = !plan.hideCursor;
+            if (hasCur && id_sidecar_point_in_bounds(mainBounds, curLoc)) {
                 gSidecarLastHostOrigin = curLoc;
                 gSidecarHasLastHostOrigin = YES;
             }
-            atomic_store_explicit(&gSidecarActive, YES, memory_order_release);
-        } else if (gSidecarHasLastHostOrigin && !CGRectContainsPoint(targetBounds, gSidecarLastHostOrigin)) {
-            // Cursor was already on the touched virtual display (e.g., left there by Web remote
-            // control): anchor Sidecar restore to the last known main-screen position.
-            gSidecarSavedOrigin = gSidecarLastHostOrigin;
-            atomic_store_explicit(&gSidecarActive, YES, memory_order_release);
-        } else if (gSidecarHasLastPhysicalOrigin && !CGRectContainsPoint(targetBounds, gSidecarLastPhysicalOrigin)) {
-            gSidecarSavedOrigin = gSidecarLastPhysicalOrigin;
-            atomic_store_explicit(&gSidecarActive, YES, memory_order_release);
-        } else if (hasCur) {
-            gSidecarSavedOrigin = curLoc;
             atomic_store_explicit(&gSidecarActive, YES, memory_order_release);
         }
     }
@@ -839,6 +908,7 @@ static void id_sidecar_finish_fallback_restore(BOOL shouldRestore, CGPoint origi
     atomic_store_explicit(&gSidecarActive, NO, memory_order_release);
     gSidecarButtonDown = NO;
     gSidecarParkedAtOrigin = NO;
+    gSidecarRestoreWithoutHide = NO;
     gSidecarTouchGen++;
     id_sidecar_warp_to_point(origin);
     id_sidecar_show_cursor_locked();

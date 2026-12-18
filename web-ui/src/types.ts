@@ -630,6 +630,11 @@ export type GlobalHotkeyActionKind =
   | 'identify_displays'
   | 'show_screen_status'
   | 'show_web_qr'
+  | 'approve_pending_once'
+  | 'deny_pending_request'
+  | 'undo_last_annotation'
+  | 'toggle_pause_web_viewers'
+  | 'revoke_active_web_controller'
   | 'hotkey'
   | 'right_click'
   | 'scroll';

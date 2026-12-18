@@ -159,8 +159,10 @@ pub(super) fn build_diagnostic_report(
         })
         .collect();
 
-    let codesign_status = (!state.registry.config().mock)
-        .then(crate::macos_codesign::inspect_codesign_status);
+    let codesign_status = match state.registry.codesign_status_override() {
+        Some(overridden) => Some(overridden),
+        None => (!state.registry.config().mock).then(crate::macos_codesign::inspect_codesign_status),
+    };
     let virtual_displays = state.registry.list_standalone_virtual_displays();
     let active_virtual_displays = virtual_displays.iter().filter(|v| v.active).count();
     let inactive_virtual_display_names: Vec<String> = virtual_displays

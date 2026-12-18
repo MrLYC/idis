@@ -1,3 +1,6 @@
+use crate::platform::touch_cursor::{
+    TouchCursorAnchor, TouchRestorePoint, TOUCH_POSITION_TOLERANCE_PX, TOUCH_RESTORE_DELAY_MS,
+};
 use crate::platform::{
     bounded_frame_channel, latest_frame_channel, BonjourHandle, CaptureHandle, CaptureParams,
     CursorState, DisplayBackend, EncodedFrame, FrameReceiver, FrameSender, HostPowerStatus,
@@ -37,11 +40,63 @@ pub type AdditionalDisplayList = Arc<Mutex<Vec<AdditionalDisplayRecord>>>;
 pub type VirtualDisplayCreationRecord = (String, u32, u32, u32);
 pub type VirtualDisplayCreationList = Arc<Mutex<Vec<VirtualDisplayCreationRecord>>>;
 
+#[derive(Default)]
+pub struct MockTouchCursorSim {
+    pub enabled: AtomicBool,
+    pub physical_pos: Mutex<(i32, i32)>,
+    pub video_size: Mutex<(f64, f64)>,
+    pub anchor: Mutex<TouchCursorAnchor>,
+    pub restore_log: Mutex<Vec<(i32, i32)>>,
+}
+
+impl MockTouchCursorSim {
+    pub fn set_physical_pos(&self, pos: (i32, i32)) {
+        *self.physical_pos.lock().unwrap() = pos;
+        if let Ok(mut a) = self.anchor.lock() {
+            let _ = a.note_physical_position(pos, TOUCH_POSITION_TOLERANCE_PX);
+        }
+    }
+
+    fn handle_input(
+        &self,
+        event: &InputEvent,
+        rect: (i32, i32, u32, u32),
+        sidecar_touch: bool,
+    ) -> Option<TouchRestorePoint> {
+        let (InputEvent::MouseDown { x, y, .. }
+        | InputEvent::MouseDragged { x, y }
+        | InputEvent::MouseUp { x, y, .. }) = event
+        else {
+            return None;
+        };
+        let (vw, vh) = *self.video_size.lock().unwrap();
+        let gx = rect.0 + ((*x / vw.max(1.0)).clamp(0.0, 1.0) * rect.2.saturating_sub(1) as f64).round() as i32;
+        let gy = rect.1 + ((*y / vh.max(1.0)).clamp(0.0, 1.0) * rect.3.saturating_sub(1) as f64).round() as i32;
+        if !sidecar_touch {
+            *self.physical_pos.lock().unwrap() = (gx, gy);
+            return None;
+        }
+        let mut anchor = self.anchor.lock().ok()?;
+        if matches!(event, InputEvent::MouseDown { .. }) {
+            let live = *self.physical_pos.lock().unwrap();
+            let _ = anchor.begin_contact(Some(live));
+        }
+        *self.physical_pos.lock().unwrap() = (gx, gy);
+        anchor.note_injected((gx, gy));
+        if matches!(event, InputEvent::MouseUp { .. }) {
+            anchor.end_contact((gx, gy))
+        } else {
+            None
+        }
+    }
+}
+
 /// Cross-platform mock backend for testing on Linux/CI without macOS frameworks.
 pub struct MockBackend {
     pub recorded_inputs: Arc<Mutex<Vec<InputEvent>>>,
     pub recorded_sidecar_inputs: Arc<Mutex<Vec<(InputEvent, bool)>>>,
     pub supports_sidecar_touch: Arc<AtomicBool>,
+    pub touch_cursor_sim: Arc<MockTouchCursorSim>,
     pub sidecar_touch_enabled_calls: Arc<Mutex<Vec<bool>>>,
     pub sidecar_tap_active_calls: Arc<Mutex<Vec<bool>>>,
     pub restore_sidecar_cursor_calls: Arc<AtomicUsize>,
@@ -109,6 +164,7 @@ impl Default for MockBackend {
             recorded_inputs: Arc::new(Mutex::new(Vec::new())),
             recorded_sidecar_inputs: Arc::new(Mutex::new(Vec::new())),
             supports_sidecar_touch: Arc::new(AtomicBool::new(true)),
+            touch_cursor_sim: Arc::new(MockTouchCursorSim::default()),
             sidecar_touch_enabled_calls: Arc::new(Mutex::new(Vec::new())),
             sidecar_tap_active_calls: Arc::new(Mutex::new(Vec::new())),
             restore_sidecar_cursor_calls: Arc::new(AtomicUsize::new(0)),
@@ -301,6 +357,7 @@ struct MockCapture {
     window_id: u32,
     bounds_map: DisplayBoundsMap,
     is_virtual: bool,
+    touch_cursor_sim: Arc<MockTouchCursorSim>,
     stop_flag: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     size: Arc<Mutex<(u32, u32)>>,
@@ -416,6 +473,36 @@ impl CaptureHandle for MockCapture {
             .lock()
             .unwrap()
             .push((event.clone(), sidecar_touch));
+        if self.touch_cursor_sim.enabled.load(Ordering::Acquire) {
+            let rect = self
+                .bounds_map
+                .lock()
+                .unwrap()
+                .get(&self.display_id)
+                .copied()
+                .unwrap_or((0, 0, 1440, 900));
+            let req = self.touch_cursor_sim.handle_input(event, rect, sidecar_touch);
+            if let Some(req) = req {
+                let sim = self.touch_cursor_sim.clone();
+                let _ = thread::Builder::new()
+                    .name("mock-touch-cursor-restore".to_string())
+                    .stack_size(64 * 1024)
+                    .spawn(move || {
+                        thread::sleep(Duration::from_millis(TOUCH_RESTORE_DELAY_MS));
+                        let live = *sim.physical_pos.lock().unwrap();
+                        if let Ok(mut a) = sim.anchor.lock() {
+                            if let Some(origin) = a.take_restore_if_unchanged(
+                                Some(live),
+                                req.generation,
+                                TOUCH_POSITION_TOLERANCE_PX,
+                            ) {
+                                *sim.physical_pos.lock().unwrap() = origin;
+                                sim.restore_log.lock().unwrap().push(origin);
+                            }
+                        }
+                    });
+            }
+        }
         Ok(())
     }
 
@@ -798,6 +885,7 @@ impl DisplayBackend for MockBackend {
                 window_id: params.window_id,
                 bounds_map: self.mock_display_bounds.clone(),
                 is_virtual,
+                touch_cursor_sim: self.touch_cursor_sim.clone(),
                 stop_flag,
                 paused,
                 size,

@@ -174,12 +174,28 @@ fn probe_permissions(
     }
     if let Some(ref summary) = rt.macos_codesign_summary {
         if !rt.macos_tcc_stable {
+            // Missing System-domain trust for the optional self-signed upgrade cert only forces
+            // a re-grant of TCC permissions after upgrades. When the effective TCC grants are
+            // currently healthy this is a convenience gap, NOT a permission-gate root cause —
+            // keep it Info so it cannot hoist `permissions` (系统权限门禁) into root_cause_ids
+            // and mask real problems. Escalate to Warn only when permissions are actually
+            // missing, where unstable signing is a plausible contributing cause.
+            let tcc_healthy = rt.screen_recording_granted
+                && (!rt.accessibility_required || rt.accessibility_granted);
             let (sev, msg_sum, rem) = if rt.macos_codesign_configured {
-                (
-                    Severity::Warn,
-                    "macOS 升级免重授权未完全生效",
-                    "请在 Mac 终端执行 `idis daemon codesign-setup --sudo-trust` 写入系统信任域，并运行 `idis daemon migrate` 确保从 idis.app 启动。",
-                )
+                if tcc_healthy {
+                    (
+                        Severity::Info,
+                        "macOS 升级免重授权未完全生效",
+                        "当前屏幕录制 / 辅助功能授权均正常，此项仅影响升级后免重授权；如需彻底生效，可在 Mac 终端执行 `idis daemon codesign-setup --sudo-trust` 写入系统信任域，并运行 `idis daemon migrate` 确保从 idis.app 启动。",
+                    )
+                } else {
+                    (
+                        Severity::Warn,
+                        "macOS 升级免重授权未完全生效",
+                        "请在 Mac 终端执行 `idis daemon codesign-setup --sudo-trust` 写入系统信任域，并运行 `idis daemon migrate` 确保从 idis.app 启动。",
+                    )
+                }
             } else {
                 (
                     Severity::Info,

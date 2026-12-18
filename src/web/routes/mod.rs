@@ -1008,9 +1008,14 @@ fn try_viewer_query_token(ctx: &mut RouteCtx) -> Result<bool> {
     Ok(false)
 }
 
-/// Emit the `rate_limited` auth metric and throttled `[IDIS-1205]` event when a failure triggers a ban.
+/// Emit the `rate_limited` auth metric, host main-display security alert, and throttled
+/// `[IDIS-1205]` event when a failure triggers a new exponential-backoff ban.
 fn emit_auth_ban_triggered(ctx: &RouteCtx, scope: &'static str, entry: &'static str) {
     crate::metrics::inc_auth_attempt(ctx.listen_ip, scope, entry, "rate_limited");
+    let ban_secs = ctx.state.ban_remaining_secs(ctx.peer.ip());
+    ctx.state
+        .registry
+        .notify_brute_force_ban(ctx.peer.ip(), ban_secs);
     let is_admin = scope == "admin";
     if ctx
         .state

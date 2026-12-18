@@ -304,7 +304,11 @@ impl SessionRegistry {
         target_screen: Option<&str>,
         ctrl_id: u64,
         default_show: bool,
+        force_server: bool,
     ) -> bool {
+        if force_server {
+            return true;
+        }
         let mut count = 0usize;
         let mut has_pip_or_preview = false;
         let mut all_are_ctrl = ctrl_id != 0;
@@ -342,7 +346,11 @@ impl SessionRegistry {
         follow_owner_id: u64,
         web_mode: crate::config::WebScreenMode,
         ipad_cc: bool,
+        force_server: bool,
     ) -> bool {
+        if force_server {
+            return true;
+        }
         let ipad_tid = sess
             .fingerprint
             .as_deref()
@@ -377,22 +385,30 @@ impl SessionRegistry {
             let subs = self.web_subscribers.lock().unwrap();
             let mut out = Vec::new();
             if let Some(ref cap) = *standalone {
-                let want_show =
-                    Self::compute_web_capture_show_cursor(&subs, None, ctrl_id, !web_cc);
+                let force_vd = cap.owns_virtual_display;
+                let want_show = Self::compute_web_capture_show_cursor(
+                    &subs,
+                    None,
+                    ctrl_id,
+                    force_vd || !web_cc,
+                    force_vd,
+                );
                 out.push((cap.handle.clone(), want_show));
             }
             for (tid, cap) in custom.iter() {
                 if is_window_target_screen(Some(tid.as_str())) {
                     continue;
                 }
-                // Standalone virtual displays always show the host cursor by default unless a sole
-                // remote controller explicitly opted into client-side cursor hiding.
-                let default_show = tid.starts_with("vd:") || !web_cc;
+                // Virtual displays always composite the host cursor into the video stream to
+                // avoid dual-cursor conflicts / invisible cursors on the host virtual screen.
+                let force_vd =
+                    cap.owns_virtual_display || tid.starts_with("vd:") || tid == "independent";
                 let want_show = Self::compute_web_capture_show_cursor(
                     &subs,
                     Some(tid.as_str()),
                     ctrl_id,
-                    default_show,
+                    force_vd || !web_cc,
+                    force_vd,
                 );
                 out.push((cap.handle.clone(), want_show));
             }
@@ -400,12 +416,14 @@ impl SessionRegistry {
                 let Some(ref cap) = sess.capture else {
                     continue;
                 };
+                let force_vd = cap.owns_virtual_display;
                 let want_show = Self::compute_ipad_capture_show_cursor(
                     &subs,
                     sess,
                     follow_owner_id,
                     web_mode,
-                    ipad_cc,
+                    ipad_cc || force_vd,
+                    force_vd,
                 );
                 out.push((cap.handle.clone(), want_show));
             }
@@ -482,43 +500,104 @@ impl SessionRegistry {
         let ipad_cc = self.is_client_cursor();
         let ctrl_id = self.web_controller_id.load(Ordering::Acquire);
         if let Some(ref tid) = entry.target_screen {
-            if let Some(ipad_key) = tid.strip_prefix("ipad:") {
-                let target_lower = ipad_key.to_ascii_lowercase();
-                for sess in sessions.values() {
-                    if sess.capture.is_some() {
-                        let matches_fp = sess
-                            .fingerprint
-                            .as_deref()
-                            .is_some_and(|fp| fp.eq_ignore_ascii_case(&target_lower));
-                        let matches_name = sess
-                            .handshake
-                            .as_ref()
-                            .is_some_and(|hs| hs.name.trim().eq_ignore_ascii_case(&target_lower));
-                        if matches_fp || matches_name {
-                            return ipad_cc;
-                        }
-                    }
-                }
-                false
-            } else if custom.contains_key(tid) {
-                let default_show = tid.starts_with("vd:") || !web_cc;
-                !Self::compute_web_capture_show_cursor(&subs, Some(tid.as_str()), ctrl_id, default_show)
-            } else {
-                false
-            }
-        } else if standalone.is_some() {
-            !Self::compute_web_capture_show_cursor(&subs, None, ctrl_id, !web_cc)
-        } else {
-            let owner_id = self.web_follow_ipad_session_id.load(Ordering::Acquire);
-            if owner_id != 0
-                && sessions
-                    .values()
-                    .any(|s| s.id == owner_id && s.capture.is_some())
-            {
-                return ipad_cc;
-            }
-            sessions.values().any(|s| s.capture.is_some()) && ipad_cc
+            return Self::target_screen_client_cursor_enabled(
+                tid, &custom, &sessions, &subs, ctrl_id, web_cc, ipad_cc,
+            );
         }
+        if let Some(ref cap) = *standalone {
+            return !Self::compute_web_capture_show_cursor(
+                &subs,
+                None,
+                ctrl_id,
+                cap.owns_virtual_display || !web_cc,
+                cap.owns_virtual_display,
+            );
+        }
+        let owner_id = self.web_follow_ipad_session_id.load(Ordering::Acquire);
+        if owner_id != 0 {
+            if let Some(sess) = sessions.values().find(|s| s.id == owner_id && s.capture.is_some()) {
+                return Self::ipad_capture_client_cursor_enabled(sess, ipad_cc);
+            }
+        }
+        sessions
+            .values()
+            .any(|s| Self::ipad_capture_client_cursor_enabled(s, ipad_cc))
+    }
+
+    fn ipad_capture_client_cursor_enabled(sess: &crate::session::ClientSession, ipad_cc: bool) -> bool {
+        sess.capture.as_ref().is_some_and(|c| !c.owns_virtual_display) && ipad_cc
+    }
+
+    fn target_screen_client_cursor_enabled(
+        tid: &str,
+        custom: &std::collections::HashMap<String, crate::session::flow_control::ActiveCapture>,
+        sessions: &std::collections::HashMap<String, crate::session::ClientSession>,
+        subs: &[WebSubscriberEntry],
+        ctrl_id: u64,
+        web_cc: bool,
+        ipad_cc: bool,
+    ) -> bool {
+        if let Some(ipad_key) = tid.strip_prefix("ipad:") {
+            let target_lower = ipad_key.to_ascii_lowercase();
+            return sessions.values().any(|sess| {
+                Self::ipad_capture_client_cursor_enabled(sess, ipad_cc)
+                    && Self::session_matches_ipad_key(sess, &target_lower)
+            });
+        }
+        let Some(cap) = custom.get(tid) else {
+            return false;
+        };
+        let force_vd = cap.owns_virtual_display || tid.starts_with("vd:") || tid == "independent";
+        !Self::compute_web_capture_show_cursor(
+            subs,
+            Some(tid),
+            ctrl_id,
+            force_vd || !web_cc,
+            force_vd,
+        )
+    }
+
+    fn session_matches_ipad_key(sess: &crate::session::ClientSession, target_lower: &str) -> bool {
+        sess.fingerprint
+            .as_deref()
+            .is_some_and(|fp| fp.eq_ignore_ascii_case(target_lower))
+            || sess
+                .handshake
+                .as_ref()
+                .is_some_and(|hs| hs.name.trim().eq_ignore_ascii_case(target_lower))
+    }
+
+    /// Whether `viewer_id` is currently viewing an `idis`-owned virtual display (standalone VD,
+    /// independent web screen, or iPad extended display), which always uses server-rendered cursor.
+    pub fn is_web_viewer_virtual_display_target(&self, viewer_id: u64) -> bool {
+        let standalone = self.standalone_web_capture.lock().unwrap();
+        let custom = self.custom_web_captures.lock().unwrap();
+        let sessions = self.sessions.lock().unwrap();
+        let subs = self.web_subscribers.lock().unwrap();
+        let Some(entry) = subs.iter().find(|s| s.id == viewer_id) else {
+            return false;
+        };
+        let Some(ref tid) = entry.target_screen else {
+            if let Some(ref cap) = *standalone {
+                return cap.owns_virtual_display;
+            }
+            let owner_id = self.web_follow_ipad_session_id.load(Ordering::Acquire);
+            return sessions.values().any(|s| {
+                (owner_id == 0 || s.id == owner_id)
+                    && s.capture.as_ref().is_some_and(|c| c.owns_virtual_display)
+            });
+        };
+        if let Some(ipad_key) = tid.strip_prefix("ipad:") {
+            let target_lower = ipad_key.to_ascii_lowercase();
+            return sessions.values().any(|s| {
+                s.capture.as_ref().is_some_and(|c| c.owns_virtual_display)
+                    && (s.fingerprint.as_deref().is_some_and(|fp| fp.eq_ignore_ascii_case(&target_lower))
+                        || s.handshake.as_ref().is_some_and(|hs| hs.name.trim().eq_ignore_ascii_case(&target_lower)))
+            });
+        }
+        tid.starts_with("vd:")
+            || tid == "independent"
+            || custom.get(tid).is_some_and(|c| c.owns_virtual_display)
     }
 
     /// Resolve the active `(CaptureHandle, (pixel_w, pixel_h))` currently viewed by `viewer_id`.

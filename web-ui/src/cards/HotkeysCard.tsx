@@ -169,8 +169,13 @@ const HOTKEY_ACTION_LABELS: Record<GlobalHotkeyActionKind, string> = {
   close_web_sharing: '暂停网页观看',
   toggle_privacy_blur: '开关窗口遮罩',
   identify_displays: '识别所有屏幕',
-  show_screen_status: '查看当前屏幕状态',
+  show_screen_status: '查看全局屏幕状态',
   show_web_qr: '主屏显示网页连接二维码',
+  approve_pending_once: '允许队首待审批（一次）',
+  deny_pending_request: '拒绝队首待审批',
+  undo_last_annotation: '撤销当前屏上一笔涂鸦',
+  toggle_pause_web_viewers: '暂停 / 恢复网页观众接入',
+  revoke_active_web_controller: '收回当前网页主控权',
   hotkey: '转发自定义快捷键',
   right_click: '模拟鼠标右键',
   scroll: '垂直滚轮滚动',
@@ -624,10 +629,17 @@ function GlobalHotkeyRow({
               <option value="toggle_auto_screenshot">开关持续截屏</option>
               <option value="lock_host">锁定电脑屏幕</option>
               <option value="close_web_sharing">暂停网页观看</option>
+              <option value="toggle_pause_web_viewers">暂停 / 恢复网页观众接入</option>
+              <option value="revoke_active_web_controller">收回当前网页主控权</option>
               <option value="toggle_privacy_blur">开关窗口遮罩</option>
               <option value="identify_displays">识别所有屏幕</option>
-              <option value="show_screen_status">查看当前屏幕状态</option>
+              <option value="show_screen_status">查看全局屏幕状态</option>
               <option value="show_web_qr">主屏显示网页连接二维码</option>
+            </optgroup>
+            <optgroup label="审批与涂鸦（默认未绑定）">
+              <option value="approve_pending_once">允许队首待审批（一次）</option>
+              <option value="deny_pending_request">拒绝队首待审批</option>
+              <option value="undo_last_annotation">撤销当前屏上一笔涂鸦</option>
             </optgroup>
             <optgroup label="键鼠转发（需开启键鼠模式）">
               <option value="hotkey">转发自定义快捷键</option>

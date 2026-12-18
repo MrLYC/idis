@@ -127,8 +127,15 @@ impl SessionRegistry {
     /// Idle external listening ports (`port_idle_close_secs`) are ONLY refreshed if active clients
     /// were connected on that port — waking from overnight sleep with 0 connected clients must NOT
     /// reset port idle timers, and instead immediately wakes the watchdog to close overdue ports.
+    pub fn last_system_wake_at(&self) -> Option<Instant> {
+        self.last_system_wake_at.lock().ok().and_then(|g| *g)
+    }
+
     pub fn on_system_wake(&self) {
         let now = Instant::now();
+        if let Ok(mut g) = self.last_system_wake_at.lock() {
+            *g = Some(now);
+        }
         self.record_external_activity();
         if self.has_active_wifi_sessions() {
             self.record_wifi_activity();
@@ -142,6 +149,7 @@ impl SessionRegistry {
         }
         if let Ok(mut map) = self.sessions.lock() {
             for sess in map.values_mut() {
+                sess.flow.on_system_wake();
                 if sess.authorized {
                     sess.last_activity = now;
                     if sess.data_detached_at.is_some() {

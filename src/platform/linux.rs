@@ -3,6 +3,9 @@ use crate::platform::ffmpeg_capture::{
     compute_letterbox_viewport, ContentViewport, FfmpegPipelineSpec, FfmpegProcess,
 };
 use crate::platform::mdns::publish_mdns;
+use crate::platform::touch_cursor::{
+    TouchCursorAnchor, TOUCH_POSITION_TOLERANCE_PX, TOUCH_RESTORE_DELAY_MS,
+};
 use crate::platform::{
     bounded_frame_channel, clamp_pixel_dimensions, evaluate_linux_capture_env,
     evaluate_linux_firewall_state, latest_frame_channel, BonjourHandle, CaptureHandle,
@@ -15,7 +18,8 @@ use crate::protocol::messages::{
 use anyhow::Result;
 use std::fs;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tracing::info;
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as RandrExt;
@@ -239,10 +243,13 @@ impl X11Handle {
         self.tap_key_with_mods(keycode, shift, 0);
     }
 
-    fn query_cursor(&self, rect: CaptureRect, out_w: u32, out_h: u32) -> Option<CursorState> {
+    fn pointer_pos(&self) -> Option<(i32, i32)> {
         let rep = self.conn.query_pointer(self.root).ok()?.reply().ok()?;
-        let rx = rep.root_x as i32;
-        let ry = rep.root_y as i32;
+        Some((rep.root_x as i32, rep.root_y as i32))
+    }
+
+    fn query_cursor(&self, rect: CaptureRect, out_w: u32, out_h: u32) -> Option<CursorState> {
+        let (rx, ry) = self.pointer_pos()?;
         let inside = rx >= rect.x
             && rx < rect.x + rect.width as i32
             && ry >= rect.y
@@ -271,7 +278,8 @@ impl X11Handle {
 }
 
 struct LinuxCaptureHandle {
-    x11: Option<Mutex<X11Handle>>,
+    x11: Option<Arc<Mutex<X11Handle>>>,
+    touch_cursor: Arc<Mutex<TouchCursorAnchor>>,
     display_id: u32,
     src_rect: CaptureRect,
     out_w: u32,
@@ -289,29 +297,6 @@ struct LinuxCaptureHandle {
 }
 
 impl LinuxCaptureHandle {
-    fn map_point(&self, x: f64, y: f64) -> (i16, i16) {
-        let vp = compute_letterbox_viewport(
-            self.src_rect.width,
-            self.src_rect.height,
-            self.out_w,
-            self.out_h,
-        );
-        let rel_x = ((x - vp.pad_x as f64) / vp.content_w.max(1) as f64).clamp(0.0, 1.0);
-        let rel_y = ((y - vp.pad_y as f64) / vp.content_h.max(1) as f64).clamp(0.0, 1.0);
-        let max_dx = self.src_rect.width.saturating_sub(1) as f64;
-        let max_dy = self.src_rect.height.saturating_sub(1) as f64;
-        let sx = self.src_rect.x as f64 + rel_x * max_dx;
-        let sy = self.src_rect.y as f64 + rel_y * max_dy;
-        let min_x = self.src_rect.x as f64;
-        let max_x = (self.src_rect.x + self.src_rect.width.saturating_sub(1) as i32) as f64;
-        let min_y = self.src_rect.y as f64;
-        let max_y = (self.src_rect.y + self.src_rect.height.saturating_sub(1) as i32) as f64;
-        (
-            sx.clamp(min_x, max_x).round().clamp(i16::MIN as f64, i16::MAX as f64) as i16,
-            sy.clamp(min_y, max_y).round().clamp(i16::MIN as f64, i16::MAX as f64) as i16,
-        )
-    }
-
     fn build_spec(&self, w: u32, h: u32) -> FfmpegPipelineSpec {
         let input = format!("{}+{},{}", self.display_env, self.src_rect.x, self.src_rect.y);
         let vp: ContentViewport =
@@ -404,100 +389,38 @@ impl CaptureHandle for LinuxCaptureHandle {
     }
 
     fn inject_input(&self, event: &InputEvent) -> Result<()> {
+        self.inject_input_with_sidecar_touch(event, false)
+    }
+
+    fn inject_input_with_sidecar_touch(&self, event: &InputEvent, sidecar_touch: bool) -> Result<()> {
         let Some(ref x11_mtx) = self.x11 else {
             return Ok(());
         };
         let Ok(x11) = x11_mtx.lock() else {
             return Ok(());
         };
-        match *event {
-            InputEvent::MouseDown { x, y, right_click, .. } => {
-                let (ax, ay) = self.map_point(x, y);
-                x11.move_pointer(ax, ay);
-                if right_click {
-                    x11.button(3, true);
-                    x11.button(3, false);
-                } else {
-                    x11.button(1, true);
-                }
+        let mut preserve = if sidecar_touch {
+            self.touch_cursor.lock().ok()
+        } else {
+            None
+        };
+        let injected = inject_x11_input(
+            &x11,
+            self.src_rect,
+            self.out_w,
+            self.out_h,
+            event,
+            preserve.as_deref_mut(),
+        );
+        let is_release = matches!(event, InputEvent::MouseUp { .. });
+        if let Some(req) = injected.and_then(|pt| {
+            if !is_release {
+                return None;
             }
-            InputEvent::MouseMoved { x, y } => {
-                let (ax, ay) = self.map_point(x, y);
-                x11.move_pointer(ax, ay);
-            }
-            InputEvent::MouseDragged { x, y } => {
-                let (ax, ay) = self.map_point(x, y);
-                x11.move_pointer(ax, ay);
-            }
-            InputEvent::MouseUp { x, y, double_click: _ } => {
-                let (ax, ay) = self.map_point(x, y);
-                x11.move_pointer(ax, ay);
-                x11.button(1, false);
-            }
-            InputEvent::Scroll { dx, dy } => {
-                if dy > 0.0 {
-                    x11.button(4, true);
-                    x11.button(4, false);
-                } else if dy < 0.0 {
-                    x11.button(5, true);
-                    x11.button(5, false);
-                }
-                if dx > 0.0 {
-                    x11.button(6, true);
-                    x11.button(6, false);
-                } else if dx < 0.0 {
-                    x11.button(7, true);
-                    x11.button(7, false);
-                }
-            }
-            InputEvent::KeySpecial { key_code } => {
-                let Some(sym) = map_special_key_to_x11_keysym(key_code) else {
-                    return Ok(());
-                };
-                if let Some((kc, sh)) = x11.find_keycode_for_keysym(sym) {
-                    x11.tap_key(kc, sh);
-                }
-            }
-            InputEvent::KeyUnicode { ch } => {
-                let sym = if ch < 0x100 {
-                    ch as u32
-                } else {
-                    0x0100_0000 | (ch as u32)
-                };
-                if let Some((kc, sh)) = x11.find_keycode_for_keysym(sym) {
-                    x11.tap_key(kc, sh);
-                }
-            }
-            InputEvent::KeyText { ref text } => {
-                for ch in text.chars().take(64) {
-                    let cp = ch as u32;
-                    let sym = if cp < 0x100 { cp } else { 0x0100_0000 | cp };
-                    if let Some((kc, sh)) = x11.find_keycode_for_keysym(sym) {
-                        x11.tap_key(kc, sh);
-                    }
-                }
-            }
-            InputEvent::KeyModified {
-                key_code,
-                ch,
-                modifiers,
-            } => {
-                let sym = key_code.and_then(map_special_key_to_x11_keysym).or_else(|| {
-                    ch.map(|c| {
-                        let low = if c < 0x80 {
-                            (c as u8).to_ascii_lowercase() as u32
-                        } else {
-                            c as u32
-                        };
-                        if low < 0x100 { low } else { 0x0100_0000 | low }
-                    })
-                });
-                if let Some(sym) = sym {
-                    if let Some((kc, sh)) = x11.find_keycode_for_keysym(sym) {
-                        x11.tap_key_with_mods(kc, sh, modifiers);
-                    }
-                }
-            }
+            preserve.and_then(|mut a| a.end_contact((pt.0, pt.1)))
+        }) {
+            drop(x11);
+            schedule_x11_cursor_restore(x11_mtx.clone(), self.touch_cursor.clone(), req);
         }
         Ok(())
     }
@@ -512,6 +435,9 @@ impl CaptureHandle for LinuxCaptureHandle {
     }
 
     fn stop(&mut self) {
+        if let Ok(mut a) = self.touch_cursor.lock() {
+            a.cancel();
+        }
         if let Some(mut p) = self.proc.take() {
             p.stop();
         }
@@ -821,7 +747,8 @@ impl DisplayBackend for LinuxBackend {
             1
         };
         let mut handle = LinuxCaptureHandle {
-            x11: x11.map(Mutex::new),
+            x11: x11.map(|c| Arc::new(Mutex::new(c))),
+            touch_cursor: Arc::new(Mutex::new(TouchCursorAnchor::default())),
             display_id: resolved_display_id,
             src_rect,
             out_w,
@@ -841,6 +768,165 @@ impl DisplayBackend for LinuxBackend {
         handle.proc = Some(FfmpegProcess::spawn(&spec, tx)?);
         Ok((Box::new(handle), rx))
     }
+}
+
+fn map_x11_point(src_rect: CaptureRect, out_w: u32, out_h: u32, x: f64, y: f64) -> (i16, i16) {
+    let vp = compute_letterbox_viewport(src_rect.width, src_rect.height, out_w, out_h);
+    let rel_x = ((x - vp.pad_x as f64) / vp.content_w.max(1) as f64).clamp(0.0, 1.0);
+    let rel_y = ((y - vp.pad_y as f64) / vp.content_h.max(1) as f64).clamp(0.0, 1.0);
+    let max_dx = src_rect.width.saturating_sub(1) as f64;
+    let max_dy = src_rect.height.saturating_sub(1) as f64;
+    let sx = src_rect.x as f64 + rel_x * max_dx;
+    let sy = src_rect.y as f64 + rel_y * max_dy;
+    let min_x = src_rect.x as f64;
+    let max_x = (src_rect.x + src_rect.width.saturating_sub(1) as i32) as f64;
+    let min_y = src_rect.y as f64;
+    let max_y = (src_rect.y + src_rect.height.saturating_sub(1) as i32) as f64;
+    (
+        sx.clamp(min_x, max_x).round().clamp(i16::MIN as f64, i16::MAX as f64) as i16,
+        sy.clamp(min_y, max_y).round().clamp(i16::MIN as f64, i16::MAX as f64) as i16,
+    )
+}
+
+fn inject_x11_mouse(
+    x11: &X11Handle,
+    src_rect: CaptureRect,
+    out_w: u32,
+    out_h: u32,
+    event: &InputEvent,
+    mut anchor: Option<&mut TouchCursorAnchor>,
+) -> Option<(i32, i32)> {
+    let pt = match *event {
+        InputEvent::MouseDown { x, y, right_click, .. } => {
+            let (ax, ay) = map_x11_point(src_rect, out_w, out_h, x, y);
+            if let Some(a) = anchor.as_deref_mut() {
+                let _ = a.begin_contact(x11.pointer_pos());
+            }
+            x11.move_pointer(ax, ay);
+            if right_click {
+                x11.button(3, true);
+                x11.button(3, false);
+            } else {
+                x11.button(1, true);
+            }
+            Some((ax as i32, ay as i32))
+        }
+        InputEvent::MouseDragged { x, y } | InputEvent::MouseUp { x, y, .. } => {
+            let (ax, ay) = map_x11_point(src_rect, out_w, out_h, x, y);
+            x11.move_pointer(ax, ay);
+            if matches!(event, InputEvent::MouseUp { .. }) {
+                x11.button(1, false);
+            }
+            Some((ax as i32, ay as i32))
+        }
+        _ => None,
+    };
+    if let (Some(a), Some(pt)) = (anchor, pt) {
+        a.note_injected(pt);
+    }
+    pt
+}
+
+fn inject_x11_key(x11: &X11Handle, event: &InputEvent) {
+    match *event {
+        InputEvent::KeySpecial { key_code } => {
+            if let Some(sym) = map_special_key_to_x11_keysym(key_code) {
+                if let Some((kc, sh)) = x11.find_keycode_for_keysym(sym) {
+                    x11.tap_key(kc, sh);
+                }
+            }
+        }
+        InputEvent::KeyUnicode { ch } => {
+            let sym = if ch < 0x100 { ch as u32 } else { 0x0100_0000 | (ch as u32) };
+            if let Some((kc, sh)) = x11.find_keycode_for_keysym(sym) {
+                x11.tap_key(kc, sh);
+            }
+        }
+        InputEvent::KeyText { ref text } => {
+            for ch in text.chars().take(64) {
+                let cp = ch as u32;
+                let sym = if cp < 0x100 { cp } else { 0x0100_0000 | cp };
+                if let Some((kc, sh)) = x11.find_keycode_for_keysym(sym) {
+                    x11.tap_key(kc, sh);
+                }
+            }
+        }
+        InputEvent::KeyModified { key_code, ch, modifiers } => {
+            let sym = key_code.and_then(map_special_key_to_x11_keysym).or_else(|| {
+                ch.map(|c| {
+                    let low = if c < 0x80 { (c as u8).to_ascii_lowercase() as u32 } else { c as u32 };
+                    if low < 0x100 { low } else { 0x0100_0000 | low }
+                })
+            });
+            if let Some(sym) = sym {
+                if let Some((kc, sh)) = x11.find_keycode_for_keysym(sym) {
+                    x11.tap_key_with_mods(kc, sh, modifiers);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn inject_x11_input(
+    x11: &X11Handle,
+    src_rect: CaptureRect,
+    out_w: u32,
+    out_h: u32,
+    event: &InputEvent,
+    anchor: Option<&mut TouchCursorAnchor>,
+) -> Option<(i32, i32)> {
+    if let Some(pt) = inject_x11_mouse(x11, src_rect, out_w, out_h, event, anchor) {
+        return Some(pt);
+    }
+    match *event {
+        InputEvent::MouseMoved { x, y } => {
+            let (ax, ay) = map_x11_point(src_rect, out_w, out_h, x, y);
+            x11.move_pointer(ax, ay);
+        }
+        InputEvent::Scroll { dx, dy } => {
+            if dy > 0.0 {
+                x11.button(4, true);
+                x11.button(4, false);
+            } else if dy < 0.0 {
+                x11.button(5, true);
+                x11.button(5, false);
+            }
+            if dx > 0.0 {
+                x11.button(6, true);
+                x11.button(6, false);
+            } else if dx < 0.0 {
+                x11.button(7, true);
+                x11.button(7, false);
+            }
+        }
+        _ => inject_x11_key(x11, event),
+    }
+    None
+}
+
+fn schedule_x11_cursor_restore(
+    x11: Arc<Mutex<X11Handle>>,
+    anchor: Arc<Mutex<TouchCursorAnchor>>,
+    req: crate::platform::touch_cursor::TouchRestorePoint,
+) {
+    let _ = std::thread::Builder::new()
+        .name("linux-touch-cursor-restore".to_string())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            std::thread::sleep(Duration::from_millis(TOUCH_RESTORE_DELAY_MS));
+            let live = x11.lock().ok().and_then(|x| x.pointer_pos());
+            let restored = anchor.lock().ok().and_then(|mut a| {
+                a.take_restore_if_unchanged(live, req.generation, TOUCH_POSITION_TOLERANCE_PX)
+            });
+            if let Some((rx, ry)) = restored {
+                if let (Ok(rx16), Ok(ry16)) = (i16::try_from(rx), i16::try_from(ry)) {
+                    if let Ok(x11) = x11.lock() {
+                        x11.move_pointer(rx16, ry16);
+                    }
+                }
+            }
+        });
 }
 
 fn is_executable_in_path(bin: &str) -> bool {

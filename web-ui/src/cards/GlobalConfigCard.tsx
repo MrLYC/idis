@@ -1343,15 +1343,6 @@ function HostHudSection({ draft, patchDraft }: HostHudSectionProps) {
         </label>
         <label class="row" style={{ gap: '6px', fontSize: '12px', cursor: 'pointer', alignItems: 'center' }}>
           <input
-            id="hostHudShareBadgeChk"
-            type="checkbox"
-            checked={draft.hostHudShowShareBadge}
-            onChange={(e) => patchDraft({ hostHudShowShareBadge: (e.currentTarget as HTMLInputElement).checked })}
-          />
-          <span>共享状态角标（有观众观看或键鼠控制时角落提醒）</span>
-        </label>
-        <label class="row" style={{ gap: '6px', fontSize: '12px', cursor: 'pointer', alignItems: 'center' }}>
-          <input
             id="hostHudClickRipplesChk"
             type="checkbox"
             checked={draft.hostHudShowClickRipples}

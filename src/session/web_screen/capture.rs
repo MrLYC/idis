@@ -1001,6 +1001,7 @@ impl SessionRegistry {
         if let Some(mut cap) = orphan {
             cap.shutdown();
         } else {
+            self.sync_web_captures_show_cursor_inner(false, None);
             self.sync_capture_pause_states();
         }
     }
@@ -1027,6 +1028,7 @@ impl SessionRegistry {
         );
         let initial_show_cursor = is_window_target_screen(Some(screen_id))
             || screen_id.starts_with("vd:")
+            || screen_id == "independent"
             || !self.is_web_client_cursor()
             || self.has_pip_or_preview_subscriber(Some(screen_id));
         let (cap_handle, frame_rx) = self.start_web_capture_handle(&CaptureParams {
@@ -1220,6 +1222,7 @@ impl SessionRegistry {
                 return Err(anyhow!("扩展屏数量已达上限"));
             }
         } else {
+            self.sync_web_captures_show_cursor_inner(false, None);
             // Immediately pause hardware capture if all viewers are already hidden or host is lock-paused.
             self.sync_capture_pause_states();
         }
@@ -1253,8 +1256,11 @@ impl SessionRegistry {
             eff_hidpi,
             capture_mode
         );
-        let initial_show_cursor =
-            !self.is_web_client_cursor() || self.has_pip_or_preview_subscriber(None);
+        let owns_virtual_display =
+            capture_mode == CaptureMode::Extend && self.backend.supports_virtual_display();
+        let initial_show_cursor = owns_virtual_display
+            || !self.is_web_client_cursor()
+            || self.has_pip_or_preview_subscriber(None);
         let (capture_rect, client_name, display_serial) = if watch_main {
             (None, format!("Web Mirror ({resolved_mirror_label})"), 0)
         } else {

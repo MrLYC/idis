@@ -1605,6 +1605,22 @@ impl SessionRegistry {
                 let author_id = crate::session::annotation::IPAD_ANNOTATION_AUTHOR_BASE
                     .saturating_add(sid);
                 let _ = self.finish_ipad_annotation_for_screen(&old_annot_screen, author_id);
+                // Disconnect also exits annotation mode: drop this iPad's strokes so they
+                // never linger on the native overlay / Web viewers after the session is gone.
+                let cleared = {
+                    let mut store = self.annotations.lock().unwrap();
+                    let (removed, affected) = store.clear_by_author(author_id);
+                    if removed > 0 {
+                        self.annotation_version
+                            .store(store.version(), Ordering::Release);
+                    }
+                    (removed, affected)
+                };
+                if cleared.0 > 0 {
+                    for sid in &cleared.1 {
+                        self.push_native_overlay_for_screen(sid, None);
+                    }
+                }
             }
             if let Some(mut cap) = sess.capture.take() {
                 Self::release_stuck_mouse_handle(&cap.handle, stuck_mouse);

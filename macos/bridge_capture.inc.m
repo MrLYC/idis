@@ -249,6 +249,7 @@ static CVPixelBufferRef id_pixel_buffer_from_cgimage(CGImageRef image, uint32_t 
 @property (nonatomic, assign) int64_t lastPts90k;
 @property (nonatomic, assign) BOOL needsRefine;
 @property (nonatomic, assign) IOPMAssertionID sleepAssertionID;
+@property (nonatomic, assign) IOPMAssertionID systemSleepAssertionID;
 @property (nonatomic, strong) dispatch_source_t flushTimer;
 @property (nonatomic, strong) dispatch_source_t refineTimer;
 @property (nonatomic, strong) NSThread *unlockObserverThread;
@@ -3509,6 +3510,7 @@ static BOOL id_needs_padding_heal(
     return [self reconfigureWidth:w height:h fps:self.fps bitrateMbps:self.bitrateMbps hiDPI:self.hiDPI maxPixelEdge:self.maxPixelEdge];
 }
 
+static void id_release_capture_sleep_assertions(IDCaptureController *ctrl);
 static void id_unregister_active_virtual_controller(IDCaptureController *ctrl);
 
 - (void)stop {
@@ -3570,10 +3572,7 @@ static void id_unregister_active_virtual_controller(IDCaptureController *ctrl);
     self.callback = NULL;
     self.callbackCtx = NULL;
 
-    if (self.sleepAssertionID != 0) {
-        IOPMAssertionRelease(self.sleepAssertionID);
-        self.sleepAssertionID = 0;
-    }
+    id_release_capture_sleep_assertions(self);
     if (self.virtualDisplay) {
         id_mark_virtual_display_topology_change();
     }
@@ -3915,8 +3914,39 @@ static BOOL id_setup_capture_virtual_display(
     return YES;
 }
 
+static void id_release_capture_sleep_assertions(IDCaptureController *ctrl) {
+    if (!ctrl) return;
+    if (ctrl.sleepAssertionID != 0) {
+        IOPMAssertionRelease(ctrl.sleepAssertionID);
+        ctrl.sleepAssertionID = 0;
+    }
+    if (ctrl.systemSleepAssertionID != 0) {
+        IOPMAssertionRelease(ctrl.systemSleepAssertionID);
+        ctrl.systemSleepAssertionID = 0;
+    }
+}
+
 static void id_acquire_capture_sleep_assertion(IDCaptureController *ctrl) {
-    if ((atomic_load_explicit(&ctrl->_lowPowerFlags, memory_order_acquire) & 2u) == 0) {
+    if (!ctrl || atomic_load_explicit(&ctrl->_stopped, memory_order_acquire)) return;
+    // Hold PreventUserIdleSystemSleep for every active streaming capture even when
+    // allow_display_sleep lets the panel sleep; released on pause/stop when 0 sessions remain.
+    if (ctrl.systemSleepAssertionID == 0) {
+        IOPMAssertionID sysID = 0;
+        if (IOPMAssertionCreateWithName(
+                kIOPMAssertionTypePreventUserIdleSystemSleep,
+                kIOPMAssertionLevelOn,
+                CFSTR("idis active streaming session"),
+                &sysID) == kIOReturnSuccess) {
+            ctrl.systemSleepAssertionID = sysID;
+        }
+    }
+    BOOL allowDisplaySleep = (atomic_load_explicit(&ctrl->_lowPowerFlags, memory_order_acquire) & 2u) != 0;
+    if (allowDisplaySleep) {
+        if (ctrl.sleepAssertionID != 0) {
+            IOPMAssertionRelease(ctrl.sleepAssertionID);
+            ctrl.sleepAssertionID = 0;
+        }
+    } else if (ctrl.sleepAssertionID == 0) {
         IOPMAssertionID assertionID = 0;
         if (IOPMAssertionCreateWithName(
                 kIOPMAssertionTypePreventUserIdleDisplaySleep,

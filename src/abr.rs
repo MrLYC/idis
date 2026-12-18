@@ -198,6 +198,62 @@ impl AbrPolicy {
     }
 }
 
+const POST_CONGESTION_BASE_SECS: u64 = 120;
+const POST_CONGESTION_MAX_SECS: u64 = 300;
+const POST_CONGESTION_CLEAN_RESET_SECS: u64 = 60;
+
+/// Escalating step-up holdoff after transport TX congestion: 120s base, doubling on repeated
+/// congestion inside the active holdoff up to 300s, resetting after 60s of clean streaming once
+/// the holdoff has elapsed.
+#[derive(Debug, Default)]
+struct PostCongestionHoldoff {
+    level: u8,
+    holdoff_until: Option<Instant>,
+    clean_since: Option<Instant>,
+}
+
+impl PostCongestionHoldoff {
+    fn duration_for_level(level: u8) -> Duration {
+        let secs = match level {
+            0 => 0,
+            1 => POST_CONGESTION_BASE_SECS,
+            2 => POST_CONGESTION_BASE_SECS * 2,
+            _ => POST_CONGESTION_MAX_SECS,
+        };
+        Duration::from_secs(secs)
+    }
+
+    fn blocks_step_up(&self, now: Instant) -> bool {
+        self.holdoff_until.is_some_and(|until| now < until)
+    }
+
+    fn note_congestion(&mut self, now: Instant) {
+        self.level = if self.level > 0 && self.blocks_step_up(now) {
+            self.level.saturating_add(1).min(3)
+        } else {
+            1
+        };
+        self.holdoff_until = Some(now + Self::duration_for_level(self.level));
+        self.clean_since = None;
+    }
+
+    fn note_healthy(&mut self, now: Instant) {
+        if self.level == 0 || self.blocks_step_up(now) {
+            return;
+        }
+        let since = self.clean_since.get_or_insert(now);
+        if now.saturating_duration_since(*since) >= Duration::from_secs(POST_CONGESTION_CLEAN_RESET_SECS)
+        {
+            self.level = 0;
+            self.clean_since = None;
+        }
+    }
+
+    fn note_borderline(&mut self) {
+        self.clean_since = None;
+    }
+}
+
 /// Hysteresis-guarded Adaptive Bitrate & FPS state machine (zero-flash constant pixel resolution).
 ///
 /// - Uses configurable [`AbrSensitivity`] (`Conservative`, `Balanced`, `Aggressive`).
@@ -215,6 +271,7 @@ pub struct AbrController {
     /// Consecutive step-up probes that quickly regressed back down (exponential probe backoff
     /// prevents sawtooth thrashing on steady mid-tier bandwidth bottlenecks).
     failed_up_probes: u32,
+    post_congestion: PostCongestionHoldoff,
 }
 
 impl AbrController {
@@ -234,6 +291,7 @@ impl AbrController {
             last_change: past,
             last_up_at: None,
             failed_up_probes: 0,
+            post_congestion: PostCongestionHoldoff::default(),
         }
     }
 
@@ -251,6 +309,7 @@ impl AbrController {
             self.congested_streak = 0;
             self.healthy_streak = 0;
             self.failed_up_probes = 0;
+            self.post_congestion = PostCongestionHoldoff::default();
         }
     }
 
@@ -263,6 +322,7 @@ impl AbrController {
         self.last_change = now;
         self.last_up_at = None;
         self.failed_up_probes = 0;
+        self.post_congestion = PostCongestionHoldoff::default();
         changed
     }
 
@@ -275,6 +335,7 @@ impl AbrController {
         let new_tier = old_tier.saturating_add(steps).min(max_tier);
         self.healthy_streak = 0;
         self.congested_streak = 0;
+        self.post_congestion.note_congestion(now);
         if new_tier == old_tier {
             return None;
         }
@@ -282,6 +343,11 @@ impl AbrController {
         self.tier = new_tier;
         self.last_change = now;
         Some((old_tier, new_tier))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn post_congestion_holdoff_secs(&self) -> u64 {
+        PostCongestionHoldoff::duration_for_level(self.post_congestion.level).as_secs()
     }
 
     /// Evaluate a 1-second network/streaming window. Returns `Some(new_tier)` if the tier changed.
@@ -335,6 +401,17 @@ impl AbrController {
         }
 
         self.congested_streak = 0;
+        self.evaluate_healthy(sample, total, drop_ratio, &policy, now)
+    }
+
+    fn evaluate_healthy(
+        &mut self,
+        sample: &AbrWindowSample,
+        total: u64,
+        drop_ratio: f64,
+        policy: &AbrPolicy,
+        now: Instant,
+    ) -> Option<u8> {
         // Clear failed-probe backoff ONLY once a step-up actually held stably for > 20s without stepping down.
         if self.last_up_at == Some(self.last_change)
             && self
@@ -346,6 +423,7 @@ impl AbrController {
         // Mostly-idle desktop (e.g. 1 Hz blinking cursor, 0 drops, unsaturated): neither congested
         // nor enough traffic to prove capacity, so hold recovery streak steady instead of decaying it.
         if sample.sent_frames < 2 && sample.dropped_frames == 0 && !sample.in_flight_saturated {
+            self.post_congestion.note_borderline();
             return None;
         }
         let healthy = sample.sent_frames >= 2
@@ -357,24 +435,28 @@ impl AbrController {
                 .avg_ack_rtt_ms
                 .is_none_or(|rtt| rtt < policy.healthy_max_rtt_ms);
 
-        if healthy {
-            self.healthy_streak = self.healthy_streak.saturating_add(1);
-            let backoff_mult = 1u32 << self.failed_up_probes;
-            let eff_up_streak = policy.up_streak_required.saturating_mul(backoff_mult);
-            let eff_up_cooldown = policy.up_cooldown.saturating_mul(backoff_mult);
-            if self.tier > 0
-                && self.healthy_streak >= eff_up_streak
-                && now.saturating_duration_since(self.last_change) >= eff_up_cooldown
-            {
-                self.tier -= 1;
-                self.healthy_streak = 0;
-                self.last_change = now;
-                self.last_up_at = Some(now);
-                return Some(self.tier);
-            }
-        } else {
+        if !healthy {
             // Borderline window (not congested, not cleanly healthy): decay recovery streak slowly.
+            self.post_congestion.note_borderline();
             self.healthy_streak = self.healthy_streak.saturating_sub(2);
+            return None;
+        }
+
+        self.post_congestion.note_healthy(now);
+        self.healthy_streak = self.healthy_streak.saturating_add(1);
+        let backoff_mult = 1u32 << self.failed_up_probes;
+        let eff_up_streak = policy.up_streak_required.saturating_mul(backoff_mult);
+        let eff_up_cooldown = policy.up_cooldown.saturating_mul(backoff_mult);
+        if self.tier > 0
+            && !self.post_congestion.blocks_step_up(now)
+            && self.healthy_streak >= eff_up_streak
+            && now.saturating_duration_since(self.last_change) >= eff_up_cooldown
+        {
+            self.tier -= 1;
+            self.healthy_streak = 0;
+            self.last_change = now;
+            self.last_up_at = Some(now);
+            return Some(self.tier);
         }
         None
     }
@@ -823,6 +905,108 @@ mod tests {
             abr.evaluate(&healthy, t0 + Duration::from_secs(t)),
             Some(3)
         );
+    }
+
+    fn clean_active_sample() -> AbrWindowSample {
+        AbrWindowSample {
+            sent_frames: 30,
+            dropped_frames: 0,
+            avg_send_ms: 1.0,
+            max_send_ms: 4,
+            avg_ack_rtt_ms: Some(15.0),
+            in_flight_saturated: false,
+        }
+    }
+
+    #[test]
+    fn abr_emergency_step_down_enforces_post_congestion_step_up_holdoff() {
+        let t0 = Instant::now();
+        let mut abr = AbrController::new(t0);
+        let healthy = clean_active_sample();
+
+        assert_eq!(abr.emergency_step_down(2, t0), Some((0, 2)));
+        assert_eq!(abr.post_congestion_holdoff_secs(), 120);
+
+        // Despite 10+ healthy active windows and elapsed 8s Balanced cooldown, the 120s
+        // post-congestion holdoff must prevent stepping back to Tier 0/1 prematurely.
+        for s in 1..=119 {
+            assert_eq!(
+                abr.evaluate(&healthy, t0 + Duration::from_secs(s)),
+                None,
+                "step-up must be blocked during post-congestion holdoff at {s}s"
+            );
+        }
+        assert_eq!(abr.tier(), 2);
+        assert_eq!(
+            abr.evaluate(&healthy, t0 + Duration::from_secs(120)),
+            Some(1)
+        );
+
+        // Once the holdoff expires and the step-up holds, normal 8s cooldown + 10s streak
+        // recovers 1 -> 0 cleanly.
+        for s in 121..=128 {
+            assert_eq!(abr.evaluate(&healthy, t0 + Duration::from_secs(s)), None);
+        }
+        assert_eq!(abr.evaluate(&healthy, t0 + Duration::from_secs(129)), None);
+        assert_eq!(abr.evaluate(&healthy, t0 + Duration::from_secs(130)), Some(0));
+    }
+
+    #[test]
+    fn abr_repeated_congestion_doubles_holdoff_up_to_cap_and_resets_after_clean_window() {
+        let t0 = Instant::now();
+        let mut abr = AbrController::new(t0);
+        let healthy = clean_active_sample();
+
+        assert_eq!(abr.emergency_step_down(1, t0), Some((0, 1)));
+        assert_eq!(abr.post_congestion_holdoff_secs(), 120);
+
+        // Repeat congestion inside the 120s cooldown window doubles holdoff to 240s.
+        for s in 1..=9 {
+            assert_eq!(abr.evaluate(&healthy, t0 + Duration::from_secs(s)), None);
+        }
+        assert_eq!(abr.emergency_step_down(1, t0 + Duration::from_secs(10)), Some((1, 2)));
+        assert_eq!(abr.post_congestion_holdoff_secs(), 240);
+
+        for s in [60, 130, 200] {
+            assert_eq!(
+                abr.evaluate(&healthy, t0 + Duration::from_secs(s)),
+                None,
+                "240s escalated holdoff must still block step-up at {s}s"
+            );
+        }
+
+        // Third and fourth congestion events (inside the 250s holdoff) escalate to 300s cap.
+        let _ = abr.emergency_step_down(1, t0 + Duration::from_secs(240));
+        assert_eq!(abr.post_congestion_holdoff_secs(), 300);
+        let _ = abr.emergency_step_down(0, t0 + Duration::from_secs(250));
+        assert_eq!(abr.post_congestion_holdoff_secs(), 300);
+
+        // Sustained clean active streaming (>=60s) after the 300s holdoff expires resets
+        // escalation; the next isolated stall starts fresh at the 120s base holdoff.
+        for s in 551..=612 {
+            let _ = abr.evaluate(&healthy, t0 + Duration::from_secs(s));
+        }
+        assert_eq!(abr.post_congestion_holdoff_secs(), 0);
+        let _ = abr.emergency_step_down(1, t0 + Duration::from_secs(620));
+        assert_eq!(abr.post_congestion_holdoff_secs(), 120);
+    }
+
+    #[test]
+    fn abr_repeated_emergency_stall_at_max_tier_still_escalates_holdoff() {
+        let t0 = Instant::now();
+        let mut abr = AbrController::new(t0);
+        let healthy = clean_active_sample();
+
+        assert_eq!(abr.emergency_step_down(4, t0), Some((0, 4)));
+        assert_eq!(abr.post_congestion_holdoff_secs(), 120);
+        // Even when already at Tier 4 (no further tier drop), another TX stall must extend
+        // and escalate the step-up holdoff rather than allowing a premature jump to Tier 0.
+        assert_eq!(abr.emergency_step_down(2, t0 + Duration::from_secs(30)), None);
+        assert_eq!(abr.post_congestion_holdoff_secs(), 240);
+        for s in 31..=150 {
+            assert_eq!(abr.evaluate(&healthy, t0 + Duration::from_secs(s)), None);
+        }
+        assert_eq!(abr.tier(), 4);
     }
 
     #[test]

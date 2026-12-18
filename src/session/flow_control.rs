@@ -20,10 +20,13 @@ struct RttTracker {
     /// Timestamp (ms since `epoch`) of the most recent EWMA update so stale samples expire
     /// instead of freezing ABR on an old congestion spike.
     last_rtt_sample_ms: Option<u64>,
+    /// Suppress ACK RTT histogram/EWMA samples until this timestamp after a host sleep/wake.
+    skip_rtt_until_ms: Option<u64>,
 }
 
 const MAX_RTT_TIMESTAMP_QUEUE: usize = 16;
 const RTT_STALE_EXPIRY_MS: u64 = 3000;
+pub const WAKE_RTT_GRACE_MS: u64 = 5_000;
 
 /// Client-ACK backpressure controller (`FrameReceived` / `PictureRendered`).
 ///
@@ -262,7 +265,8 @@ impl FlowControl {
             }
             if let Some((sent_at, _)) = g.send_times_ms.pop_front() {
                 let sample_ms = now.saturating_sub(sent_at);
-                if sample_ms <= 2000 {
+                let in_wake_grace = g.skip_rtt_until_ms.is_some_and(|until| now < until);
+                if !in_wake_grace && sample_ms <= 2000 {
                     crate::metrics::observe_ack_rtt_ms(sample_ms as f64);
                     let sample_x10 = sample_ms * 10;
                     let next = match g.ewma_rtt_ms_x10 {
@@ -336,6 +340,23 @@ impl FlowControl {
 
     pub fn in_flight(&self) -> u32 {
         self.in_flight.load(Ordering::Acquire)
+    }
+
+    /// Discard pre-sleep send timestamps and suppress ACK RTT metrics/ABR EWMA during the
+    /// post-wake grace window so host sleep freezes never pollute latency or trigger false ABR downgrades.
+    pub fn on_system_wake(&self) {
+        self.on_system_wake_at(self.elapsed_ms());
+    }
+
+    pub fn on_system_wake_at(&self, now_ms: u64) {
+        self.in_flight.store(0, Ordering::Release);
+        if let Ok(mut g) = self.rtt.lock() {
+            g.send_times_ms.clear();
+            g.ewma_rtt_ms_x10 = None;
+            g.last_rtt_sample_ms = None;
+            g.skip_rtt_until_ms = Some(now_ms.saturating_add(WAKE_RTT_GRACE_MS));
+        }
+        self.wake_streamer();
     }
 
     /// Clear in-flight counter and stale RTT samples when attaching a new data channel or resuming (`StartStream`).
@@ -1022,6 +1043,38 @@ pub(super) fn broadcast_to_web_subscribers_tagged(
 #[cfg(test)]
 mod flow_control_probe_tests {
     use super::*;
+
+    #[test]
+    fn sleep_wake_transition_excludes_straddling_acks_and_post_wake_grace_from_rtt() {
+        let fc = FlowControl::new(2);
+        assert!(fc.try_acquire_send_at(0, true));
+        fc.on_frame_received_at(20);
+        assert_eq!(fc.ewma_rtt_ms_at(20), Some(20.0));
+        let count_before = crate::metrics::ack_rtt_count_for_test();
+
+        // Frame sent before host sleep; host wakes at t=100ms. Pre-sleep timestamps and EWMA
+        // must be discarded immediately so the post-wake ACK cannot alias a stale send time.
+        fc.on_system_wake_at(100);
+        assert_eq!(fc.ewma_rtt_ms_at(100), None);
+        assert!(fc.try_acquire_send_at(110, true));
+        fc.on_frame_received_at(130);
+        assert_eq!(
+            fc.ewma_rtt_ms_at(130),
+            None,
+            "ACK arriving inside 5s post-wake grace must not seed ABR RTT"
+        );
+        assert_eq!(
+            crate::metrics::ack_rtt_count_for_test(),
+            count_before,
+            "ACK inside post-wake grace must not pollute frame_ack_rtt histogram"
+        );
+
+        // Fresh frame after the 5s grace window records RTT normally again.
+        assert!(fc.try_acquire_send_at(5_200, true));
+        fc.on_frame_received_at(5_235);
+        assert_eq!(fc.ewma_rtt_ms_at(5_235), Some(35.0));
+        assert_eq!(crate::metrics::ack_rtt_count_for_test(), count_before + 1);
+    }
 
     #[test]
     fn safety_probe_preserves_inflight_timestamp_and_prunes_post_blackhole_stale() {

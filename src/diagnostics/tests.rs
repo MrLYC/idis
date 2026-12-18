@@ -1637,7 +1637,9 @@ fn pareto_probes_tcc_inactive_vd_sidecar_tap_and_recovered_log_suppression() {
         ..Default::default()
     };
 
-    // 1a) macOS TCC codesign configured but not trusted in System.keychain -> Warn on permissions
+    // 1a) macOS codesign configured but not trusted in System.keychain, while effective TCC
+    //     grants are healthy -> Info convenience notice only; `permissions` must NOT be a
+    //     root-cause suspect (regression: it used to fire Warn and hoist 系统权限门禁).
     let rt_tcc_warn = RuntimeDiagnosticInput {
         macos_codesign_configured: true,
         macos_tcc_stable: false,
@@ -1645,8 +1647,34 @@ fn pareto_probes_tcc_inactive_vd_sidecar_tap_and_recovered_log_suppression() {
         ..base_rt.clone()
     };
     let r_tcc_warn = analyze_at(now, DiagnosticSymptom::Auto, &rt_tcc_warn, &[], &[]);
-    assert_eq!(r_tcc_warn.overall_status, Severity::Warn);
-    assert!(r_tcc_warn.root_cause_ids.contains(&"permissions".to_string()));
+    assert_eq!(r_tcc_warn.overall_status, Severity::Info);
+    assert!(!r_tcc_warn.root_cause_ids.contains(&"permissions".to_string()));
+    let perm_node = r_tcc_warn
+        .nodes
+        .iter()
+        .find(|n| n.id == "permissions")
+        .expect("permissions node");
+    assert!(
+        perm_node
+            .evidence
+            .iter()
+            .all(|e| e.severity < Severity::Warn),
+        "healthy TCC must demote codesign-trust evidence below Warn: {:?}",
+        perm_node.evidence
+    );
+
+    // 1a-2) Same codesign gap but a real TCC grant is missing -> Warn root cause is kept,
+    //       because unstable signing plausibly contributes to the lost permission.
+    let rt_tcc_missing = RuntimeDiagnosticInput {
+        screen_recording_granted: false,
+        macos_codesign_configured: true,
+        macos_tcc_stable: false,
+        macos_codesign_summary: Some("本地证书未写入系统信任域".into()),
+        ..base_rt.clone()
+    };
+    let r_tcc_missing = analyze_at(now, DiagnosticSymptom::Auto, &rt_tcc_missing, &[], &[]);
+    assert_eq!(r_tcc_missing.overall_status, Severity::Error);
+    assert!(r_tcc_missing.root_cause_ids.contains(&"permissions".to_string()));
 
     // 1b) Unconfigured ad-hoc signing stays Info (never cries wolf on default install)
     let rt_tcc_info = RuntimeDiagnosticInput {

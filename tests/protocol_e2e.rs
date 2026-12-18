@@ -2389,7 +2389,38 @@ fn web_approval_main_screen_dynamic_cursor_and_unfocused_half_fps() {
     let first_video = read_canal_block(&mut data).unwrap().unwrap();
     assert!(!first_video.is_empty());
 
-    // F3: Toggle client_cursor true -> false and verify set_show_cursor(false) -> set_show_cursor(true)
+    // F3a: iPad Extend mode owns a virtual display -> always server-rendered cursor (never hidden).
+    mock.recorded_show_cursor.lock().unwrap().clear();
+    let (code, _, _) = http_req(
+        addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(r#"{"client_cursor":true}"#),
+    );
+    assert_eq!(code, 200);
+    let (code, _, _) = http_req(
+        addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(r#"{"client_cursor":false}"#),
+    );
+    assert_eq!(code, 200);
+    assert!(
+        mock.recorded_show_cursor.lock().unwrap().is_empty(),
+        "iPad virtual extended display must keep host cursor composited regardless of client_cursor"
+    );
+
+    // F3b: Switch iPad to mirror the physical main display -> client_cursor live-toggles show_cursor.
+    let (code, _, _) = http_req(
+        addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&admin_cookie),
+        Some(r#"{"ipad_screen_mode":"main"}"#),
+    );
+    assert_eq!(code, 200);
     mock.recorded_show_cursor.lock().unwrap().clear();
     let (code, _, _) = http_req(
         addr,
@@ -2410,7 +2441,7 @@ fn web_approval_main_screen_dynamic_cursor_and_unfocused_half_fps() {
     assert_eq!(
         *mock.recorded_show_cursor.lock().unwrap(),
         vec![false, true],
-        "toggling client_cursor must live-toggle OS cursor visibility on active capture"
+        "toggling client_cursor must live-toggle OS cursor visibility on physical mirror capture"
     );
 
     // F4: Enable half_fps_when_unfocused, move cursor off iPad for >1.5s, verify FPS halves to 15, then restores to 30
@@ -3458,10 +3489,19 @@ fn iter2_ws_stream_ippp_failover_mode_switch_p2p_and_security_matrix_e2e() {
     let _ = read_canal_block(&mut data1).unwrap();
     let (op1, _) = read_ws_frame_client(&mut ws);
     assert_eq!(op1, 0x1);
-    let (op2, p2) = read_ws_frame_client(&mut ws);
-    assert_eq!((op2, p2[0]), (0x2, 0x01));
-    let (op3, p3) = read_ws_frame_client(&mut ws);
-    assert_eq!((op3, p3[0]), (0x2, 0x02));
+    let mut bin_frames = Vec::new();
+    for _ in 0..8 {
+        let (op, payload) = read_ws_frame_client(&mut ws);
+        if op == 0x2 {
+            bin_frames.push(payload);
+            if bin_frames.len() == 2 {
+                break;
+            }
+        }
+    }
+    assert_eq!(bin_frames.len(), 2, "expected ftyp + IDR binary frames");
+    assert_eq!(bin_frames[0][0], 0x01);
+    assert_eq!(bin_frames[1][0], 0x02);
 
     // Verify RFC 6455 Ping -> Pong control frame over live WS (skipping any interleaved video frames).
     send_ws_masked_frame(&mut ws, 0x9, b"hi-ping");
@@ -10763,7 +10803,8 @@ fn web_client_cursor_ws_overlay_and_pip_fallback_e2e() {
     let mut cfg = test_config();
     cfg.config_file = Some(cfg_path.display().to_string());
     cfg.max_web_viewers = 4;
-    cfg.web_screen_mode = Some(WebScreenMode::Independent);
+    // Physical main display retains client-side cursor preference (virtual displays force server cursor).
+    cfg.web_screen_mode = Some(WebScreenMode::Main);
     let mock = Arc::new(MockBackend::new());
     *mock.cursor_png.lock().unwrap() = Some(b"\x89PNG\r\n\x1a\nMOCKCURSOR1234".to_vec());
     let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
@@ -10935,6 +10976,305 @@ fn web_client_cursor_ws_overlay_and_pip_fallback_e2e() {
         show_seq.windows(4).any(|w| w == [true, false, true, false]),
         "expected set_show_cursor sequence [true, false, true, false] across PiP/resume/disable/re-enable, got: {show_seq:?}"
     );
+
+    drop(ws);
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn virtual_display_server_cursor_and_security_hud_e2e() {
+    use idis::config::WebScreenMode;
+    use idis::platform::mock::MockBackend;
+    use idis::session::SessionRegistry;
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+    use std::time::Instant;
+
+    fn extract_cookie(head: &str, name: &str) -> Option<String> {
+        head.lines()
+            .filter(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+            .find_map(|l| {
+                let pair = l.split(':').nth(1)?.trim().split(';').next()?.trim();
+                let (k, _) = pair.split_once('=')?;
+                (k == name).then(|| pair.to_string())
+            })
+    }
+
+    fn http_req(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let ck = cookie.map(|c| format!("Cookie: {c}\r\n")).unwrap_or_default();
+        let req = match body {
+            Some(b) => format!(
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{ck}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                b.len()
+            ),
+            None => format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{ck}Connection: close\r\n\r\n"),
+        };
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, body_out) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, head.to_string(), body_out.to_string())
+    }
+
+    fn ws_open(addr: SocketAddr, cookie: &str) -> TcpStream {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        let req = format!(
+            "GET /ws/stream HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nCookie: {cookie}\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut hdr = Vec::new();
+        let mut b = [0u8; 1];
+        while !hdr.ends_with(b"\r\n\r\n") {
+            s.read_exact(&mut b).unwrap();
+            hdr.push(b[0]);
+        }
+        assert!(String::from_utf8_lossy(&hdr).starts_with("HTTP/1.1 101"));
+        s
+    }
+
+    fn ws_send_text(ws: &mut TcpStream, txt: &str) {
+        let payload = txt.as_bytes();
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut frame = Vec::with_capacity(payload.len() + 10);
+        frame.push(0x81);
+        frame.push(0x80 | (payload.len() as u8));
+        frame.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i % 4]);
+        }
+        ws.write_all(&frame).unwrap();
+    }
+
+    fn ws_read(ws: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+        let mut h = [0u8; 2];
+        match ws.read_exact(&mut h) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => return None,
+            Err(_) => return None,
+        }
+        let op = h[0] & 0x0F;
+        let masked = (h[1] & 0x80) != 0;
+        let mut len = (h[1] & 0x7F) as usize;
+        if len == 126 {
+            let mut ext = [0u8; 2];
+            ws.read_exact(&mut ext).unwrap();
+            len = u16::from_be_bytes(ext) as usize;
+        } else if len == 127 {
+            let mut ext = [0u8; 8];
+            ws.read_exact(&mut ext).unwrap();
+            len = u64::from_be_bytes(ext) as usize;
+        }
+        let mut mask = [0u8; 4];
+        if masked {
+            ws.read_exact(&mut mask).unwrap();
+        }
+        let mut payload = vec![0u8; len];
+        ws.read_exact(&mut payload).unwrap();
+        if masked {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+        }
+        Some((op, payload))
+    }
+
+    fn wait_cursor_mode(ws: &mut TcpStream, enabled: bool, forced: bool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if let Some((0x1, payload)) = ws_read(ws) {
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                    if v["type"] == "cursor_mode"
+                        && v["enabled"] == enabled
+                        && v["forced"] == forced
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "idis-vd-cursor-hud-e2e-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut cfg = test_config();
+    cfg.config_file = Some(tmp_dir.join("idis.yaml").display().to_string());
+    cfg.max_web_viewers = 4;
+    cfg.web_screen_mode = Some(WebScreenMode::Main);
+    cfg.port_idle_close_secs = 0;
+    let mock = Arc::new(MockBackend::new());
+    let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+    reg.set_auth_fail_cooldown_secs(60);
+    reg.set_auth_fail_max_attempts(2);
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("vdhud-admin-secret".into()),
+        Some("vdhud-view-secret".into()),
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .unwrap();
+    let admin_addr = web.addr;
+    let viewer_addr = SocketAddr::from(([127, 0, 0, 1], web.viewer_addr().unwrap().port()));
+
+    let (ac, ah, _) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        Some(&login_body(admin_addr, "vdhud-admin-secret")),
+    );
+    assert_eq!(ac, 200);
+    let admin_cookie = extract_cookie(&ah, "idis_admin").unwrap();
+    let (sc, _, sb) = http_req(admin_addr, "GET", "/api/admin/state", Some(&admin_cookie), None);
+    assert_eq!(sc, 200);
+    let st: serde_json::Value = serde_json::from_str(&sb).unwrap();
+    assert_eq!(st["settings"]["web_client_cursor"], true);
+    assert_eq!(st["settings"]["virtual_display_server_cursor"], true);
+
+    let (vc, vh, _) = http_req(
+        viewer_addr,
+        "POST",
+        "/api/view/login",
+        None,
+        Some(r#"{"token":"vdhud-view-secret"}"#),
+    );
+    assert_eq!(vc, 200);
+    let view_cookie = extract_cookie(&vh, "idis_view").unwrap();
+    let mut ws = ws_open(viewer_addr, &view_cookie);
+    assert!(
+        wait_cursor_mode(&mut ws, true, false),
+        "physical main display must keep default client cursor (forced=false)"
+    );
+    let viewer_id = reg.list_web_viewers()[0].id;
+
+    // Create & assign a standalone virtual display -> WS pushes cursor_mode {enabled:false, forced:true}.
+    mock.recorded_show_cursor.lock().unwrap().clear();
+    let vd = reg.create_standalone_virtual_display("E2EVD", 1280, 720).unwrap();
+    let (swc, _, swb) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/viewers/screen",
+        Some(&admin_cookie),
+        Some(&serde_json::json!({"id": viewer_id, "screen_id": format!("vd:{}", vd.id)}).to_string()),
+    );
+    assert_eq!(swc, 200, "assign vd failed: {swb}");
+    assert!(
+        wait_cursor_mode(&mut ws, false, true),
+        "virtual display must force server-rendered cursor (enabled=false, forced=true)"
+    );
+    ws_send_text(&mut ws, r#"{"type":"viewer_cursor_mode","mode":"client"}"#);
+    assert!(!reg.is_web_viewer_client_cursor_enabled(viewer_id));
+    assert!(
+        !mock.recorded_show_cursor.lock().unwrap().contains(&false),
+        "virtual display capture must never hide the host-composited cursor"
+    );
+
+    // Ordinary web viewing keeps every persistent HUD slot empty.
+    reg.refresh_all_host_huds();
+    let watch_huds = mock.recorded_host_hud_updates.lock().unwrap().clone();
+    let last_watch = watch_huds.last().map(|(_, j)| serde_json::from_str::<serde_json::Value>(j).unwrap()).unwrap();
+    for key in ["share_badge", "status_card", "security_alert", "qr_card", "osd", "identify"] {
+        assert!(last_watch[key].is_null(), "ordinary viewing must not keep persistent {key}");
+    }
+
+    // Switch back to physical main display -> client cursor resumes.
+    let (bwc, _, _) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/viewers/screen",
+        Some(&admin_cookie),
+        Some(&serde_json::json!({"id": viewer_id, "screen_id": "main"}).to_string()),
+    );
+    assert_eq!(bwc, 200);
+    assert!(
+        wait_cursor_mode(&mut ws, true, false),
+        "physical main display must restore client cursor"
+    );
+
+    // Brute-force 2 wrong viewer passcodes -> ban triggers prominent main-display security alert.
+    mock.recorded_host_hud_updates.lock().unwrap().clear();
+    for _ in 0..2 {
+        let (fc, _, _) = http_req(
+            viewer_addr,
+            "POST",
+            "/api/view/login",
+            None,
+            Some(r#"{"token":"wrong-vdhud-secret"}"#),
+        );
+        assert_eq!(fc, 401);
+    }
+    assert_eq!(reg.current_banned_ip_count(), 1);
+    let alert_card = mock
+        .recorded_host_hud_updates
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(did, _)| *did == 1)
+        .filter_map(|(_, j)| serde_json::from_str::<serde_json::Value>(j).ok())
+        .find_map(|v| if v["security_alert"].is_object() { Some(v["security_alert"].clone()) } else { None })
+        .expect("brute-force ban must push security_alert to main display");
+    assert_eq!(alert_card["title"], "检测到口令爆破攻击");
+    assert_eq!(alert_card["attempt_count"], 2);
+    assert_eq!(alert_card["banned_ip_count"], 1);
+    assert!(alert_card["ban_secs"].as_u64().unwrap() >= 1);
+    assert_eq!(alert_card["duration_ms"], 18_000);
+    let alert_text = alert_card["lines"].to_string();
+    assert!(alert_text.contains("127.0.*.*"), "peer IP must be masked on HUD: {alert_text}");
+    assert!(!alert_text.contains("127.0.0.1"));
+
+    // Hotkey global status overview surfaces iPad/VD + web viewers + security ban count.
+    mock.recorded_host_hud_updates.lock().unwrap().clear();
+    let hk = idis::user_config::GlobalHotkeyEntry {
+        id: "hk-e2e-status".to_string(),
+        enabled: true,
+        keys: "F9".to_string(),
+        action: idis::user_config::GlobalHotkeyAction::ShowScreenStatus,
+    };
+    assert!(reg.execute_global_hotkey_entry(&hk, 1).ok);
+    let global_text = mock
+        .recorded_host_hud_updates
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(did, _)| *did == 1)
+        .filter_map(|(_, j)| serde_json::from_str::<serde_json::Value>(j).ok())
+        .find_map(|v| if v["status_card"].is_object() { Some(v["status_card"]["lines"].to_string()) } else { None })
+        .expect("global status card must be pushed to main display");
+    assert!(global_text.contains("E2EVD"), "{global_text}");
+    assert!(global_text.contains("网页观众：1 人"), "{global_text}");
+    assert!(global_text.contains("封禁中 1 个来源 IP"), "{global_text}");
 
     drop(ws);
     stop.store(true, Ordering::SeqCst);
@@ -11986,6 +12326,80 @@ fn sidecar_touch_admin_api_ipad_vs_web_routing_and_restore_e2e() {
             .any(|(ev, sc)| matches!(ev, InputEvent::MouseUp { .. }) && *sc),
         "expected iPad MouseUp with sidecar_touch=true, got {ipad_inputs:?}"
     );
+
+    // 4c) Physical cursor anchor preservation across iPad taps over the real Canal data channel.
+    let sim = backend.touch_cursor_sim.clone();
+    *sim.video_size.lock().unwrap() = (1024.0, 768.0);
+    sim.enabled.store(true, Ordering::Release);
+    let ipad_bounds = backend
+        .mock_display_bounds
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(id, _)| **id >= 100)
+        .map(|(id, b)| (*id, *b))
+        .expect("iPad virtual display bounds must be registered");
+
+    // (a) Cursor on main display -> iPad tap -> restores to exact pre-tap main coordinates.
+    sim.set_physical_pos((420, 315));
+    write_canal_block(&mut data, &make_touch_event_bytes(0, 512.0, 384.0)).unwrap();
+    write_canal_block(&mut data, &make_touch_event_bytes(3, 512.0, 384.0)).unwrap();
+    let anchor_deadline = Instant::now() + Duration::from_secs(2);
+    while sim.restore_log.lock().unwrap().is_empty() && Instant::now() < anchor_deadline {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        *sim.physical_pos.lock().unwrap(),
+        (420, 315),
+        "tap from main display must restore exact pre-tap main coordinates"
+    );
+
+    // (b) Cursor already on iPad extended display (negative/above offset) -> rapid double-tap ->
+    // stays at exact pre-tap iPad coordinates, never jumps back to main.
+    let (ipad_id, (_, _, ipad_w, ipad_h)) = ipad_bounds;
+    backend
+        .mock_display_bounds
+        .lock()
+        .unwrap()
+        .insert(ipad_id, (-1024, -768, ipad_w, ipad_h));
+    sim.restore_log.lock().unwrap().clear();
+    sim.set_physical_pos((-512, -384));
+    for (phase, x, y) in [(0, 512.0, 384.0), (3, 512.0, 384.0), (0, 600.0, 420.0), (3, 600.0, 420.0)] {
+        write_canal_block(&mut data, &make_touch_event_bytes(phase, x, y)).unwrap();
+    }
+    let double_deadline = Instant::now() + Duration::from_secs(2);
+    while sim.restore_log.lock().unwrap().len() < 2 && Instant::now() < double_deadline {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        *sim.physical_pos.lock().unwrap(),
+        (-512, -384),
+        "double-tap with cursor already on iPad must stay on iPad at exact pre-tap coordinates"
+    );
+
+    // (c) Physical mouse movement during the pending restore window cancels the restore.
+    backend
+        .mock_display_bounds
+        .lock()
+        .unwrap()
+        .insert(ipad_id, ipad_bounds.1);
+    sim.restore_log.lock().unwrap().clear();
+    sim.set_physical_pos((300, 200));
+    write_canal_block(&mut data, &make_touch_event_bytes(0, 512.0, 384.0)).unwrap();
+    write_canal_block(&mut data, &make_touch_event_bytes(3, 512.0, 384.0)).unwrap();
+    let pending_deadline = Instant::now() + Duration::from_secs(2);
+    while !sim.anchor.lock().unwrap().has_pending_restore() && Instant::now() < pending_deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(sim.anchor.lock().unwrap().has_pending_restore());
+    sim.set_physical_pos((1460, 400));
+    thread::sleep(Duration::from_millis(120));
+    assert!(
+        sim.restore_log.lock().unwrap().is_empty(),
+        "physical mouse movement must cancel pending cursor restore"
+    );
+    assert_eq!(*sim.physical_pos.lock().unwrap(), (1460, 400));
+    sim.enabled.store(false, Ordering::Release);
 
     // 4b) iPad edge-gesture Hotkey with move_cursor_to_ipad=true MUST also route sidecar_touch=true
     let (cg_cfg, _, cg_cfg_body) = http_call_full(
@@ -14406,13 +14820,19 @@ fn v082_window_mask_rules_ipad_draw_status_card_metrics_and_diagnostics_e2e() {
         .lock()
         .unwrap()
         .iter()
-        .any(|(_, j)| {
-            j.contains(r#""status_card""#)
-                && j.contains(r#""duration_ms":3500"#)
+        .any(|(did, j)| {
+            *did == 1
+                && j.contains(r#""status_card""#)
+                && j.contains(r#""duration_ms":7000"#)
+                && j.contains("全局屏幕状态总览")
+                && j.contains("iPad/虚拟屏")
+                && j.contains("网页观众")
                 && j.contains("窗口遮罩")
+                && j.contains("安全状态")
+                && j.contains("主机模式")
                 && !j.contains("draw_pill")
         });
-    assert!(has_status_card, "ShowScreenStatus must push status_card without draw_pill");
+    assert!(has_status_card, "ShowScreenStatus must push global main-display status_card without draw_pill");
 
     // 5) Prometheus /metrics exposes new v0.8.2 feature counters
     let (cmet, _, bmet) = phase2_http_call(admin_addr, "GET", "/metrics", Some(&admin_cookie), None);
@@ -16245,4 +16665,678 @@ fn configurable_passcode_backoff_redirect_e2e() {
     reg.close_all();
     web.stop();
     let _ = std::fs::remove_file(&tmp_cfg);
+}
+
+#[test]
+fn codesign_trust_gap_with_healthy_tcc_does_not_flag_permissions_root_cause_e2e() {
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+
+    fn http_req(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let b = body.unwrap_or("");
+        let ck = cookie.map(|c| format!("Cookie: {c}\r\n")).unwrap_or_default();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{ck}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+            b.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, body_out) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, head.to_string(), body_out.to_string())
+    }
+
+    // Simulated macOS host: persistent codesign configured + running in app bundle + stable
+    // designated requirement, but the local self-signed cert is NOT in the System trust domain.
+    // Effective TCC grants (screen recording / accessibility) are healthy.
+    let mock = Arc::new(MockBackend::new());
+    let cfg = test_config();
+    let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+    reg.set_codesign_status_override(Some(idis::macos_codesign::MacosCodesignStatus {
+        supported: true,
+        configured: true,
+        running_in_bundle: true,
+        tcc_stable: false,
+        mode: idis::macos_codesign::CodesignMode::LocalSelfSigned,
+        identity: Some("idis Local Code Signing".to_string()),
+        bundle_path: None,
+        designated_requirement: Some(
+            "identifier \"com.mrlyc.idis\" and certificate root = H\"0123456789abcdef0123456789abcdef01234567\""
+                .to_string(),
+        ),
+        summary: "本地证书未写入系统信任域（升级后仍需重授权，请执行 idis daemon codesign-setup --sudo-trust）".to_string(),
+    }));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("csignpass99".into()),
+        None,
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .unwrap();
+    let admin_addr = web.addr;
+
+    // Admin login (challenge-response; salt is derived from the host portion of the Origin).
+    let (lcode, lhead, _) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        Some(login_body(admin_addr, "csignpass99").as_str()),
+    );
+    assert_eq!(lcode, 200, "admin login failed");
+    let cookie = lhead
+        .lines()
+        .find_map(|l| {
+            if l.to_ascii_lowercase().starts_with("set-cookie:") && l.contains("idis_admin=") {
+                l.split_once(':').map(|(_, v)| v.trim().split(';').next().unwrap_or("").to_string())
+            } else {
+                None
+            }
+        })
+        .expect("admin cookie");
+
+    // 1) Healthy TCC + configured-but-untrusted local cert: evidence must surface as a
+    //    below-Warn convenience notice and must NOT hoist `permissions` into root causes.
+    let (acode, _, abody) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/diagnostics/analyze",
+        Some(&cookie),
+        Some(r#"{"symptom":"auto"}"#),
+    );
+    assert_eq!(acode, 200, "analyze failed: {abody}");
+    let report: serde_json::Value = serde_json::from_str(&abody).unwrap();
+    let roots: Vec<&str> = report["root_cause_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        !roots.contains(&"permissions"),
+        "healthy TCC + codesign trust gap must not mark 系统权限门禁 as root cause: {abody}"
+    );
+    let perm_node = report["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == "permissions")
+        .expect("permissions node");
+    let codesign_ev: Vec<&serde_json::Value> = perm_node["evidence"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["source_hint"].as_str() == Some("src/macos_codesign.rs"))
+        .collect();
+    assert_eq!(
+        codesign_ev.len(),
+        1,
+        "exactly one codesign evidence expected: {abody}"
+    );
+    let sev = codesign_ev[0]["severity"].as_str().unwrap_or("");
+    assert!(
+        sev == "info" || sev == "ok",
+        "codesign trust gap with healthy TCC must be info-level, got {sev}: {abody}"
+    );
+
+    // 2) When the trust entry is effective (tcc_stable=true), no codesign evidence at all.
+    reg.set_codesign_status_override(Some(idis::macos_codesign::MacosCodesignStatus {
+        supported: true,
+        configured: true,
+        running_in_bundle: true,
+        tcc_stable: true,
+        mode: idis::macos_codesign::CodesignMode::LocalSelfSigned,
+        identity: Some("idis Local Code Signing".to_string()),
+        bundle_path: None,
+        designated_requirement: None,
+        summary: "升级免重授权 · 系统信任本地持久签名 (idis.app)".to_string(),
+    }));
+    let (bcode, _, bbody) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/diagnostics/analyze",
+        Some(&cookie),
+        Some(r#"{"symptom":"auto"}"#),
+    );
+    assert_eq!(bcode, 200, "analyze failed: {bbody}");
+    let report2: serde_json::Value = serde_json::from_str(&bbody).unwrap();
+    let perm2 = report2["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == "permissions")
+        .expect("permissions node");
+    assert!(
+        perm2["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["source_hint"].as_str() != Some("src/macos_codesign.rs")),
+        "tcc-stable codesign must emit no evidence: {bbody}"
+    );
+
+    reg.set_codesign_status_override(None);
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+}
+
+#[test]
+fn ipad_annotation_exit_via_admin_api_clears_strokes_e2e() {
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+
+    fn http_req(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let b = body.unwrap_or("");
+        let ck = cookie.map(|c| format!("Cookie: {c}\r\n")).unwrap_or_default();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{ck}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+            b.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (head, body_out) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .lines()
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .nth(1)
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, head.to_string(), body_out.to_string())
+    }
+
+    // Real simulated iPad client (Wi-Fi telemetry+data handshakes) + Admin web server.
+    let mock = Arc::new(MockBackend::new());
+    let cfg = test_config();
+    let wifi_cfg = cfg.clone();
+    let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let wifi = start_wifi_server(wifi_cfg, mock.clone(), reg.clone(), stop.clone()).unwrap();
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("annotexit99".into()),
+        None,
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .unwrap();
+    let admin_addr = web.addr;
+
+    let mut tel = TcpStream::connect(wifi.telemetry_addr).unwrap();
+    tel.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write_canal_block(
+        &mut tel,
+        &make_handshake_packet_custom("annot-exit-ipad-1", "Sim iPad", 1024, 768, "5"),
+    )
+    .unwrap();
+    let _ = read_canal_block(&mut tel).unwrap().unwrap();
+    let _ = read_canal_block(&mut tel).unwrap().unwrap();
+    let key = "127.0.0.1";
+    assert!(
+        reg.list_sessions().iter().any(|s| s.authorized),
+        "simulated iPad must be auto-accepted & authorized"
+    );
+
+    let (lcode, lhead, _) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/login",
+        None,
+        Some(login_body(admin_addr, "annotexit99").as_str()),
+    );
+    assert_eq!(lcode, 200, "admin login failed");
+    let cookie = lhead
+        .lines()
+        .find_map(|l| {
+            if l.to_ascii_lowercase().starts_with("set-cookie:") && l.contains("idis_admin=") {
+                l.split_once(':').map(|(_, v)| v.trim().split(';').next().unwrap_or("").to_string())
+            } else {
+                None
+            }
+        })
+        .expect("admin cookie");
+
+    // 1) Enable iPad annotation draw mode via the Admin API.
+    let body = format!(r#"{{"key":"{key}","enabled":true}}"#);
+    let (acode, _, abody) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/annotations/ipad-draw",
+        Some(&cookie),
+        Some(&body),
+    );
+    assert_eq!(acode, 200, "enable ipad-draw failed: {abody}");
+    let aresp: serde_json::Value = serde_json::from_str(&abody).unwrap();
+    assert_eq!(aresp["enabled"], true);
+
+    // 2) iPad draws a finished stroke + a dangling in-progress stroke.
+    assert!(reg.ipad_annotation_start(key, 0.10, 0.10));
+    assert!(reg.ipad_annotation_append(key, 0.20, 0.20));
+    assert!(reg.ipad_annotation_finish(key));
+    assert!(reg.ipad_annotation_start(key, 0.30, 0.30));
+    let stroke_count = || reg.annotation_admin_snapshot().total_strokes;
+    assert_eq!(stroke_count(), 2, "two iPad strokes must be stored");
+
+    // 3) Exit annotation mode via the Admin API: strokes must be cleared immediately.
+    let body = format!(r#"{{"key":"{key}","enabled":false}}"#);
+    let (dcode, _, dbody) = http_req(
+        admin_addr,
+        "POST",
+        "/api/admin/annotations/ipad-draw",
+        Some(&cookie),
+        Some(&body),
+    );
+    assert_eq!(dcode, 200, "disable ipad-draw failed: {dbody}");
+    let dresp: serde_json::Value = serde_json::from_str(&dbody).unwrap();
+    assert_eq!(dresp["enabled"], false);
+    assert_eq!(
+        dresp["annotations"]["total_strokes"], 0,
+        "exiting iPad annotation mode must clear strokes server-side: {dbody}"
+    );
+    assert_eq!(stroke_count(), 0, "annotation store must be empty after exit");
+
+    // 4) Web viewer-facing annotation snapshot confirms the clear propagated.
+    let (scode, _, sbody) = http_req(admin_addr, "GET", "/api/admin/state", Some(&cookie), None);
+    assert_eq!(scode, 200);
+    let state: serde_json::Value = serde_json::from_str(&sbody).unwrap();
+    assert_eq!(
+        state["annotations"]["total_strokes"], 0,
+        "admin state must show zero annotation strokes after exit"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+    let _ = wifi;
+}
+
+fn t1_http_req(
+    addr: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    cookies: Option<&str>,
+    body: Option<&str>,
+) -> (u16, Vec<String>, String) {
+    use std::io::{Read, Write};
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nUser-Agent: TestBrowser/1\r\nConnection: close\r\n"
+    );
+    if let Some(c) = cookies {
+        req.push_str(&format!("Cookie: {c}\r\n"));
+    }
+    if let Some(b) = body {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{b}",
+            b.len()
+        ));
+    } else {
+        req.push_str("\r\n");
+    }
+    s.write_all(req.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    let _ = s.read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let (head, body_out) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(0);
+    let set_cookies = lines
+        .filter_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            if k.eq_ignore_ascii_case("set-cookie") {
+                Some(v.trim().split(';').next().unwrap_or("").to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    (status, set_cookies, body_out.to_string())
+}
+
+fn t1_ws_connect(addr: std::net::SocketAddr, cookie_hdr: &str) -> Result<TcpStream, u16> {
+    use std::io::{Read, Write};
+    let mut ws = TcpStream::connect(addr).unwrap();
+    ws.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let req = format!(
+        "GET /ws/stream HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Origin: http://{addr}\r\n\
+         User-Agent: TestBrowser/1\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Cookie: {cookie_hdr}\r\n\r\n"
+    );
+    ws.write_all(req.as_bytes()).unwrap();
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if ws.read_exact(&mut b).is_err() {
+            break;
+        }
+        head.push(b[0]);
+    }
+    let hdr = String::from_utf8_lossy(&head).to_string();
+    if hdr.contains("101 Switching Protocols") {
+        Ok(ws)
+    } else {
+        Err(hdr
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0))
+    }
+}
+
+fn t1_start() -> (
+    Arc<SessionRegistry>,
+    Arc<MockBackend>,
+    idis::web::WebServerHandle,
+    std::net::SocketAddr,
+    std::net::SocketAddr,
+    String,
+    String,
+) {
+    use idis::web::{start_web_server, LogBuffer};
+    let mut cfg = test_config();
+    cfg.max_web_viewers = 2;
+    cfg.web_require_approval = true;
+    cfg.port_idle_close_secs = 0;
+    let mock = Arc::new(MockBackend::new());
+    let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let web = start_web_server(
+        "127.0.0.1:0",
+        Some("adm-hk-t1".to_string()),
+        Some("view-hk-t1".to_string()),
+        reg.clone(),
+        LogBuffer::new(),
+        stop,
+    )
+    .expect("start web");
+    let addr = web.addr;
+    let vaddr = web.viewer_addr().expect("viewer listener open");
+    let (ca, admin_cookies, _) = t1_http_req(addr, "POST", "/api/admin/login", None, Some(&login_body(addr, "adm-hk-t1")));
+    assert_eq!(ca, 200, "admin login failed");
+    let admin_cookie = admin_cookies.join("; ");
+    let vb = r#"{"token":"view-hk-t1"}"#.to_string();
+    let (cv, viewer_cookies, _) = t1_http_req(vaddr, "POST", "/api/view/login", None, Some(&vb));
+    assert_eq!(cv, 200, "viewer login failed");
+    let viewer_cookie = viewer_cookies.join("; ");
+    (reg, mock, web, addr, vaddr, admin_cookie, viewer_cookie)
+}
+
+fn t1_save_tier1_hotkeys(addr: std::net::SocketAddr, admin_cookie: &str) {
+    let body = r#"{"global_hotkeys":[
+        {"id":"hk-approve","enabled":true,"keys":"ctrl+alt+1","action":{"kind":"approve_pending_once"}},
+        {"id":"hk-deny","enabled":true,"keys":"ctrl+alt+2","action":{"kind":"deny_pending_request"}},
+        {"id":"hk-undo","enabled":true,"keys":"ctrl+alt+3","action":{"kind":"undo_last_annotation"}},
+        {"id":"hk-pause","enabled":true,"keys":"ctrl+alt+4","action":{"kind":"toggle_pause_web_viewers"}},
+        {"id":"hk-revoke","enabled":true,"keys":"ctrl+alt+5","action":{"kind":"revoke_active_web_controller"}}
+    ]}"#;
+    let (c, _, b) = t1_http_req(addr, "POST", "/api/admin/settings", Some(admin_cookie), Some(body));
+    assert_eq!(c, 200, "save tier-1 global hotkeys failed: {b}");
+}
+
+fn t1_trigger(addr: std::net::SocketAddr, admin_cookie: &str, id: &str) -> serde_json::Value {
+    let b = format!(r#"{{"id":"{id}"}}"#);
+    let (c, _, body) = t1_http_req(addr, "POST", "/api/admin/hotkeys/trigger", Some(admin_cookie), Some(&b));
+    assert_eq!(c, 200, "trigger hotkey {id} failed: {body}");
+    serde_json::from_str(&body).unwrap()
+}
+
+fn t1_admin_state(addr: std::net::SocketAddr, admin_cookie: &str) -> serde_json::Value {
+    let (c, _, body) = t1_http_req(addr, "GET", "/api/admin/state", Some(admin_cookie), None);
+    assert_eq!(c, 200, "admin state failed");
+    serde_json::from_str(&body).unwrap()
+}
+
+#[test]
+fn global_hotkey_pending_approval_approve_deny_and_masked_hud_e2e() {
+    use idis::platform::DisplayBackend;
+    let (reg, mock, mut web, addr, vaddr, admin_cookie, viewer_cookie) = t1_start();
+    t1_save_tier1_hotkeys(addr, &admin_cookie);
+    let main_did = mock.main_display_id();
+    assert_ne!(main_did, 0);
+
+    // 1) Queue a pending web-viewer approval in a background thread, then approve-once by hotkey.
+    let viewer_cookie2 = viewer_cookie.clone();
+    let req_t = thread::spawn(move || {
+        t1_http_req(vaddr, "POST", "/api/view/request-approval", Some(&viewer_cookie), Some("{}"))
+    });
+    let mut head_name = None;
+    for _ in 0..60 {
+        let st = t1_admin_state(addr, &admin_cookie);
+        if let Some(p) = st["pending_approvals"].as_array().and_then(|a| a.first()) {
+            head_name = p["name"].as_str().map(|s| s.to_string());
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let head_name = head_name.expect("pending approval must appear in admin state");
+
+    // While pending, the host main display shows a compact card with the masked peer only.
+    let hud = mock
+        .recorded_host_hud_updates
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(did, j)| *did == main_did && j.contains(r#""status_card":{"#))
+        .map(|(_, j)| j.clone())
+        .expect("pending approval must push a HUD status card on the main display");
+    assert!(hud.contains("待审批连接"), "HUD card: {hud}");
+    assert!(hud.contains("127.0.*.*"), "masked peer must appear: {hud}");
+    assert!(hud.contains(&head_name), "head device name must appear: {hud}");
+    assert!(!hud.contains("127.0.0.1"), "raw peer IP must never appear on HUD: {hud}");
+
+    let resp = t1_trigger(addr, &admin_cookie, "hk-approve");
+    let snap = &resp["last_hotkey"];
+    assert_eq!(snap["ok"], true, "approve-once snapshot: {snap}");
+    assert_eq!(
+        snap["detail"].as_str().unwrap_or(""),
+        format!("已允许一次：{head_name}")
+    );
+    let (rc, _, _) = req_t.join().unwrap();
+    assert_eq!(rc, 200, "allow-once hotkey must let the queued viewer request finish");
+    let st = t1_admin_state(addr, &admin_cookie);
+    assert!(
+        st["pending_approvals"].as_array().is_some_and(|a| a.is_empty()),
+        "queue must drain after approve-once"
+    );
+
+    // HUD card clears immediately once the queue is empty (panel destroys when idle).
+    let cleared = mock
+        .recorded_host_hud_updates
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|(did, _)| *did == main_did)
+        .map(|(_, j)| j.clone())
+        .unwrap_or_default();
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&cleared).unwrap()["status_card"].is_null(),
+        "status card must clear right after the queue drains: {cleared}"
+    );
+
+    // 2) Queue a second pending approval and deny it by hotkey. The first AllowOnce grant is
+    //    still live for this fingerprint, so toggle web_require_approval to revoke it
+    //    (false -> true also clears once-approvals and re-enqueues untrusted viewers).
+    let (cw, _, bw) = t1_http_req(addr, "POST", "/api/admin/settings", Some(&admin_cookie), Some(r#"{"web_require_approval":false}"#));
+    assert_eq!(cw, 200, "disable web_require_approval failed: {bw}");
+    let (cw2, _, bw2) = t1_http_req(addr, "POST", "/api/admin/settings", Some(&admin_cookie), Some(r#"{"web_require_approval":true}"#));
+    assert_eq!(cw2, 200, "re-enable web_require_approval failed: {bw2}");
+    let req_t2 = thread::spawn(move || {
+        t1_http_req(vaddr, "POST", "/api/view/request-approval", Some(&viewer_cookie2), Some("{}"))
+    });
+    let mut denied_name = None;
+    for _ in 0..60 {
+        let st = t1_admin_state(addr, &admin_cookie);
+        if let Some(p) = st["pending_approvals"].as_array().and_then(|a| a.first()) {
+            denied_name = p["name"].as_str().map(|s| s.to_string());
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let denied_name = denied_name.expect("second pending approval must appear");
+    let resp = t1_trigger(addr, &admin_cookie, "hk-deny");
+    let snap = &resp["last_hotkey"];
+    assert_eq!(snap["ok"], true, "deny snapshot: {snap}");
+    assert_eq!(
+        snap["detail"].as_str().unwrap_or(""),
+        format!("已拒绝：{denied_name}")
+    );
+    let (dc, _, _) = req_t2.join().unwrap();
+    assert_eq!(dc, 403, "deny hotkey must reject the queued viewer request");
+
+    // Empty-queue edge against the real WebState queue.
+    let resp = t1_trigger(addr, &admin_cookie, "hk-approve");
+    assert_eq!(
+        resp["last_hotkey"]["detail"].as_str().unwrap_or(""),
+        "当前无待审批请求"
+    );
+
+    reg.close_all();
+    web.stop();
+}
+
+#[test]
+fn global_hotkey_pause_undo_revoke_web_viewers_closed_loop_e2e() {
+    let (reg, _mock, mut web, addr, _vaddr, admin_cookie, _viewer_cookie) = t1_start();
+    t1_save_tier1_hotkeys(addr, &admin_cookie);
+    // This scenario watches live viewer streams; skip the approval gate (covered by the
+    // pending-approval test above).
+    reg.set_web_require_approval(false);
+
+    // 1) Pause Web viewer intake: slots clamp to 0 at runtime while the passcode survives
+    //    (distinct from CloseWebSharing, which also rotates the passcode). The dedicated viewer
+    //    port closes like the admin「暂停网页观看」toggle and auto-reopens on resume.
+    assert_eq!(reg.max_web_viewers(), 2);
+    // Bake a persisted YAML baseline (3 -> 2) so resume can restore the exact prior capacity
+    // (with `config_file = "none"` the in-memory baseline otherwise defaults to 0).
+    for limit in ["3", "2"] {
+        let b = format!(r#"{{"max_web_viewers":{limit}}}"#);
+        let (c, _, body) = t1_http_req(addr, "POST", "/api/admin/settings", Some(&admin_cookie), Some(&b));
+        assert_eq!(c, 200, "set max_web_viewers={limit} failed: {body}");
+    }
+    let resp = t1_trigger(addr, &admin_cookie, "hk-pause");
+    assert_eq!(
+        resp["last_hotkey"]["detail"].as_str().unwrap_or(""),
+        "已暂停网页观众接入（保留端口与口令）"
+    );
+    assert_eq!(reg.max_web_viewers(), 0);
+
+    // 2) Resume restores the exact prior capacity; the SAME passcode still works on the
+    //    reopened viewer port and WS intake flows again.
+    let resp = t1_trigger(addr, &admin_cookie, "hk-pause");
+    assert_eq!(
+        resp["last_hotkey"]["detail"].as_str().unwrap_or(""),
+        "已恢复网页观众接入"
+    );
+    assert_eq!(reg.max_web_viewers(), 2);
+    let vaddr2 = web
+        .viewer_addr()
+        .expect("resuming intake must reopen the viewer listener port");
+    let vb = r#"{"token":"view-hk-t1"}"#.to_string();
+    let (cl, vc2, _) = t1_http_req(vaddr2, "POST", "/api/view/login", None, Some(&vb));
+    assert_eq!(cl, 200, "passcode must survive the pause/resume cycle");
+    let viewer_cookie2 = vc2.join("; ");
+    let ws = t1_ws_connect(vaddr2, &viewer_cookie2).expect("viewer WS must open after resume");
+    let vid = reg
+        .list_web_viewers()
+        .into_iter()
+        .find(|v| !v.is_preview_only)
+        .map(|v| v.id)
+        .expect("viewer must be listed");
+
+    // 3) UndoLastAnnotation removes the current screen's last stroke via hotkey dispatch.
+    let resp = t1_trigger(addr, &admin_cookie, "hk-undo");
+    assert_eq!(
+        resp["last_hotkey"]["detail"].as_str().unwrap_or(""),
+        "当前屏幕无可撤销涂鸦"
+    );
+    reg.viewer_annotation_start(vid, Some("#ff0000"), 4.0, false, 0.2, 0.2)
+        .unwrap();
+    let _ = reg.viewer_annotation_finish(vid);
+    assert_eq!(reg.annotation_admin_snapshot().total_strokes, 1);
+    let resp = t1_trigger(addr, &admin_cookie, "hk-undo");
+    assert_eq!(
+        resp["last_hotkey"]["detail"].as_str().unwrap_or(""),
+        "已撤销上一笔涂鸦"
+    );
+    assert_eq!(
+        resp["annotations"]["total_strokes"].as_u64().unwrap_or(99),
+        0,
+        "undo hotkey must drain the stroke and refresh subscribers"
+    );
+
+    // 4) RevokeActiveWebController demotes the controller to view-only without disconnecting.
+    assert!(reg.set_web_viewer_control(vid, true).unwrap());
+    assert_eq!(reg.web_controller_id(), vid);
+    let resp = t1_trigger(addr, &admin_cookie, "hk-revoke");
+    assert_eq!(
+        resp["last_hotkey"]["detail"].as_str().unwrap_or(""),
+        "已收回网页主控权"
+    );
+    assert_eq!(reg.web_controller_id(), 0, "controller must be demoted to view-only");
+    assert!(
+        reg.list_web_viewers().iter().any(|v| v.id == vid),
+        "viewer must stay connected after controller revoke"
+    );
+
+    // No-controller edge case.
+    let resp = t1_trigger(addr, &admin_cookie, "hk-revoke");
+    assert_eq!(
+        resp["last_hotkey"]["detail"].as_str().unwrap_or(""),
+        "当前无网页主控"
+    );
+
+    drop(ws);
+    reg.close_all();
+    web.stop();
 }

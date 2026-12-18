@@ -30,6 +30,51 @@ use std::time::Duration;
     }
 
     #[test]
+    fn session_registry_wake_records_timestamp_and_resets_session_rtt() {
+        use clap::Parser;
+        let cfg = AppConfig::try_parse_from(["idis", "--auto-accept", "--config", "none"]).unwrap();
+        let backend = Arc::new(crate::platform::mock::MockBackend::new());
+        let reg = SessionRegistry::new(cfg, backend);
+        assert_eq!(reg.last_system_wake_at(), None);
+
+        struct DummyWriter;
+        impl crate::transport::FrameWriter for DummyWriter {
+            fn send_frame(&self, _payload: &[u8]) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn close(&self) {}
+        }
+        let key = "127.0.0.1";
+        let sid = reg
+            .register_telemetry(key.to_string(), Arc::new(DummyWriter), 56846, false)
+            .unwrap();
+        let mut hdict = std::collections::BTreeMap::new();
+        hdict.insert(
+            "uniqueIdentifier".to_string(),
+            crate::protocol::keyed_archive::ArchivedValue::String("ipad-wake-rtt".to_string()),
+        );
+        let hs = crate::protocol::messages::MessagePacket::new_send(
+            "Handshake",
+            crate::protocol::keyed_archive::ArchivedValue::Dict(hdict),
+        );
+        reg.handle_telemetry_bytes_for_session(key, Some(sid), &hs.encode().unwrap())
+            .unwrap();
+
+        let flow = reg.sessions.lock().unwrap().get(key).unwrap().flow.clone();
+        assert!(flow.try_acquire_send_at(0, true));
+        flow.on_frame_received_at(24);
+        assert_eq!(flow.ewma_rtt_ms_at(24), Some(24.0));
+
+        reg.on_system_wake();
+        assert!(reg.last_system_wake_at().is_some());
+        assert_eq!(flow.ewma_rtt_ms(), None);
+        assert!(flow.try_acquire_send_at(100, true));
+        flow.on_frame_received_at(120);
+        assert_eq!(flow.ewma_rtt_ms_at(120), None);
+        reg.close_all();
+    }
+
+    #[test]
     fn adaptive_per_screen_max_pixel_edge_handles_multi_screen_and_override() {
         let make_hs = |w: u32, h: u32| ClientHandshake {
             uid: "u".to_string(),
@@ -1181,6 +1226,99 @@ use std::time::Duration;
             "90°-bend ToggleAnnotation must toggle draw mode off cleanly"
         );
         assert_eq!(stroke_count(), 0);
+    }
+
+    #[test]
+    fn exiting_ipad_annotation_mode_clears_that_ipads_strokes() {
+        use crate::protocol::keyed_archive::ArchivedValue;
+        use clap::Parser;
+        use std::collections::BTreeMap;
+
+        let cfg = AppConfig::try_parse_from(["idis", "--auto-accept", "--config", "none"]).unwrap();
+        let backend = Arc::new(crate::platform::mock::MockBackend::new());
+        let reg = SessionRegistry::new(cfg, backend.clone());
+
+        struct DummyWriter;
+        impl crate::transport::FrameWriter for DummyWriter {
+            fn send_frame(&self, _payload: &[u8]) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn close(&self) {}
+        }
+
+        let key = "127.0.0.1";
+        let sid = reg
+            .register_telemetry(key.to_string(), Arc::new(DummyWriter), 56846, false)
+            .unwrap();
+        let mut hdict = BTreeMap::new();
+        hdict.insert(
+            "uniqueIdentifier".to_string(),
+            ArchivedValue::String("ipad-annot-exit-1".to_string()),
+        );
+        hdict.insert("name".to_string(), ArchivedValue::String("iPad".to_string()));
+        hdict.insert("width".to_string(), ArchivedValue::Int(1024));
+        hdict.insert("height".to_string(), ArchivedValue::Int(768));
+        let hs = crate::protocol::messages::MessagePacket::new_send(
+            "Handshake",
+            ArchivedValue::Dict(hdict),
+        );
+        reg.handle_telemetry_bytes_for_session(key, Some(sid), &hs.encode().unwrap())
+            .unwrap();
+        reg.attach_data_channel_checked(key, Some(sid), Arc::new(DummyWriter))
+            .unwrap();
+
+        reg.set_allow_annotations(true);
+        assert!(reg.set_ipad_annotation_draw(key, true).unwrap());
+        let screen_id = reg.ipad_effective_annotation_screen(key);
+        let stroke_count = || {
+            reg.annotations
+                .lock()
+                .unwrap()
+                .strokes_for_screen(&screen_id, crate::session::annotation::now_unix_ms())
+                .len()
+        };
+        let total_strokes = || {
+            reg.annotations
+                .lock()
+                .unwrap()
+                .screen_summaries(crate::session::annotation::now_unix_ms())
+                .1
+        };
+
+        // iPad draws a finished stroke plus a dangling in-progress stroke.
+        assert!(reg.ipad_annotation_start(key, 0.1, 0.1));
+        assert!(reg.ipad_annotation_append(key, 0.2, 0.2));
+        assert!(reg.ipad_annotation_finish(key));
+        assert!(reg.ipad_annotation_start(key, 0.3, 0.3));
+        assert_eq!(stroke_count(), 2, "two strokes (one dangling) before exit");
+
+        // Exiting annotation mode (gesture / hotkey / admin button all funnel here) must
+        // reliably clear THIS iPad's strokes — including the dangling in-progress one.
+        assert!(!reg.set_ipad_annotation_draw(key, false).unwrap());
+        assert_eq!(stroke_count(), 0, "exit must clear the iPad's strokes");
+        assert_eq!(total_strokes(), 0, "no strokes may linger on any screen");
+        let author_id = crate::session::annotation::IPAD_ANNOTATION_AUTHOR_BASE.saturating_add(sid);
+        assert_eq!(
+            reg.annotations
+                .lock()
+                .unwrap()
+                .active_stroke_count_for_author(author_id, crate::session::annotation::now_unix_ms()),
+            0
+        );
+
+        // Re-entering draw mode and exiting with zero strokes must be a clean no-op.
+        assert!(reg.set_ipad_annotation_draw(key, true).unwrap());
+        assert!(!reg.set_ipad_annotation_draw(key, false).unwrap());
+        assert_eq!(stroke_count(), 0);
+
+        // Disconnect while draw mode is active must also clear the iPad's strokes.
+        assert!(reg.set_ipad_annotation_draw(key, true).unwrap());
+        assert!(reg.ipad_annotation_start(key, 0.4, 0.4));
+        assert!(reg.ipad_annotation_finish(key));
+        assert_eq!(stroke_count(), 1);
+        reg.close_session(key);
+        assert_eq!(stroke_count(), 0, "disconnect must clear the iPad's strokes");
+        assert_eq!(total_strokes(), 0);
     }
 
     #[test]
@@ -4454,6 +4592,225 @@ use std::time::Duration;
     }
 
     #[test]
+    fn virtual_display_forces_server_rendered_cursor_while_physical_display_keeps_client_cursor() {
+        use clap::Parser;
+        let mut cfg = AppConfig::try_parse_from(["idis"]).unwrap();
+        cfg.config_file = Some("none".to_string());
+        cfg.max_web_viewers = 4;
+        cfg.web_screen_mode = Some(crate::config::WebScreenMode::Main);
+        let mock = Arc::new(crate::platform::mock::MockBackend::new());
+        let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+
+        let sub = reg
+            .subscribe_web_stream_with_identity(
+                "10.0.0.20:51010".to_string(),
+                None,
+                Some("fp:vd-cursor".to_string()),
+                Some("Chrome".to_string()),
+                false,
+            )
+            .unwrap();
+        let vid = sub.id;
+        let last_show_cursor = || {
+            mock.recorded_show_cursor
+                .lock()
+                .unwrap()
+                .last()
+                .copied()
+                .unwrap_or(true)
+        };
+
+        // Physical main display honors default client-side cursor even for the sole controller.
+        assert!(reg.is_web_viewer_client_cursor_enabled(vid));
+        assert!(!reg.is_web_viewer_virtual_display_target(vid));
+        assert!(reg.set_web_viewer_control(vid, true).unwrap());
+        reg.set_web_viewer_prefer_client_cursor(vid, true);
+        assert!(reg.is_web_viewer_client_cursor_enabled(vid));
+
+        // Switching to a standalone virtual display forces server-rendered cursor.
+        let vd = reg
+            .create_standalone_virtual_display("VD-Cursor", 1280, 720)
+            .unwrap();
+        let vd_target = format!("vd:{}", vd.id);
+        reg.set_web_viewer_target_screen(vid, Some(&vd_target))
+            .unwrap();
+        assert!(reg.is_web_viewer_virtual_display_target(vid));
+        assert!(!reg.is_web_viewer_client_cursor_enabled(vid));
+        assert!(last_show_cursor(), "virtual display must show composited cursor");
+        assert!(reg.set_web_viewer_control(vid, true).unwrap());
+        reg.set_web_viewer_prefer_client_cursor(vid, true);
+        reg.sync_web_captures_show_cursor();
+        assert!(
+            !reg.is_web_viewer_client_cursor_enabled(vid),
+            "virtual display must ignore client-cursor preference"
+        );
+        assert!(last_show_cursor());
+
+        // Switching back to the physical main display restores client-side cursor mode.
+        reg.set_web_viewer_target_screen(vid, Some("main")).unwrap();
+        assert!(!reg.is_web_viewer_virtual_display_target(vid));
+        assert!(reg.is_web_viewer_client_cursor_enabled(vid));
+        assert!(reg.set_web_viewer_control(vid, true).unwrap());
+        reg.set_web_viewer_prefer_client_cursor(vid, false);
+        assert!(last_show_cursor());
+        reg.set_web_viewer_prefer_client_cursor(vid, true);
+        assert!(!last_show_cursor());
+
+        drop(sub);
+        reg.close_all();
+    }
+
+    #[test]
+    fn brute_force_ban_triggers_main_display_security_alert_with_auto_expiry() {
+        use clap::Parser;
+        let mut cfg = AppConfig::try_parse_from(["idis"]).unwrap();
+        cfg.config_file = Some("none".to_string());
+        cfg.max_web_viewers = 4;
+        cfg.web_screen_mode = Some(crate::config::WebScreenMode::Main);
+        let mock = Arc::new(crate::platform::mock::MockBackend::new());
+        mock.additional_displays.lock().unwrap().push((
+            2,
+            "Side Display".to_string(),
+            1920,
+            0,
+            1920,
+            1080,
+        ));
+        let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+        reg.set_auth_fail_max_attempts(2);
+        reg.set_banned_ip_count_provider(Some(Arc::new(|| 1)));
+
+        reg.notify_brute_force_ban("203.0.113.7".parse().unwrap(), 4);
+        let updates = mock.recorded_host_hud_updates.lock().unwrap().clone();
+        let main_alert = updates
+            .iter()
+            .filter(|(did, _)| *did == 1)
+            .filter_map(|(_, j)| serde_json::from_str::<serde_json::Value>(j).ok())
+            .find_map(|v| if v["security_alert"].is_object() { Some(v) } else { None })
+            .expect("main display must receive security_alert card");
+        let alert = &main_alert["security_alert"];
+        assert_eq!(alert["title"], "检测到口令爆破攻击");
+        assert_eq!(alert["attempt_count"], 2);
+        assert_eq!(alert["ban_secs"], 4);
+        assert_eq!(alert["banned_ip_count"], 1);
+        assert_eq!(alert["duration_ms"], 18_000);
+        let rendered = alert["lines"].to_string();
+        assert!(rendered.contains("203.0.*.*"), "peer IP must be masked: {rendered}");
+        assert!(!rendered.contains("203.0.113.7"), "raw peer IP must never appear on HUD");
+        assert!(updates
+            .iter()
+            .filter(|(did, _)| *did == 2)
+            .all(|(_, j)| !j.contains(r#""security_alert":{"#)));
+
+        // Once the 18s window elapses, subsequent HUD refreshes clear the alert (panel destroys).
+        if let Ok(mut guard) = reg.host_hud_security_alert.lock() {
+            if let Some(a) = guard.as_mut() {
+                a.ts_ms = a.ts_ms.saturating_sub(19_000);
+            }
+        }
+        mock.recorded_host_hud_updates.lock().unwrap().clear();
+        reg.push_host_hud_for_display(1);
+        let cleared = mock.recorded_host_hud_updates.lock().unwrap().clone();
+        assert!(cleared.iter().any(|(did, j)| {
+            *did == 1 && serde_json::from_str::<serde_json::Value>(j).unwrap()["security_alert"].is_null()
+        }));
+        assert_eq!(
+            crate::session::web_screen::mask_peer_ip_for_hud("2001:db8::1".parse().unwrap()),
+            "<redacted>"
+        );
+        reg.close_all();
+    }
+
+    #[test]
+    fn ordinary_web_viewer_has_no_persistent_hud_and_hotkey_shows_global_overview() {
+        use clap::Parser;
+        let mut cfg = AppConfig::try_parse_from(["idis"]).unwrap();
+        cfg.config_file = Some("none".to_string());
+        cfg.max_web_viewers = 4;
+        cfg.web_screen_mode = Some(crate::config::WebScreenMode::Main);
+        let mock = Arc::new(crate::platform::mock::MockBackend::new());
+        let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+        reg.set_banned_ip_count_provider(Some(Arc::new(|| 2)));
+
+        let vd = reg.create_standalone_virtual_display("GlobalVD", 1280, 720).unwrap();
+        let sub = reg
+            .subscribe_web_stream_with_identity(
+                "10.0.0.30:51030".to_string(),
+                None,
+                Some("fp:global-hud".to_string()),
+                Some("Chrome".to_string()),
+                false,
+            )
+            .unwrap();
+        assert!(reg.set_web_viewer_control(sub.id, true).unwrap());
+        reg.viewer_annotation_start(sub.id, Some("#ff0000"), 4.0, false, 0.2, 0.2)
+            .unwrap();
+        let _ = reg.viewer_annotation_finish(sub.id);
+        reg.admin_set_host_draw("main", true, None, None, None).unwrap();
+        if let Ok(mut osd) = reg.host_hud_osd.lock() {
+            if let Some(o) = osd.as_mut() {
+                o.expires_ms = 0;
+            }
+        }
+        mock.recorded_host_hud_updates.lock().unwrap().clear();
+
+        // Ordinary watching + control with no transient card active -> all HUD slots empty.
+        reg.refresh_all_host_huds();
+        let idle_huds = mock.recorded_host_hud_updates.lock().unwrap().clone();
+        assert!(!idle_huds.is_empty());
+        for (_, json_str) in &idle_huds {
+            let v: serde_json::Value = serde_json::from_str(json_str).unwrap();
+            for key in ["share_badge", "status_card", "security_alert", "qr_card", "osd", "identify"] {
+                assert!(v[key].is_null(), "ordinary viewing must keep {key} empty, got {v}");
+            }
+        }
+
+        // Trigger status hotkey while cursor is on VD display -> global card lands on main display.
+        mock.recorded_host_hud_updates.lock().unwrap().clear();
+        let hk = crate::user_config::GlobalHotkeyEntry {
+            id: "hk-global-status".to_string(),
+            enabled: true,
+            keys: "F8".to_string(),
+            action: crate::user_config::GlobalHotkeyAction::ShowScreenStatus,
+        };
+        let snap = reg.execute_global_hotkey_entry(&hk, vd.display_id);
+        assert!(snap.ok);
+        let card = mock
+            .recorded_host_hud_updates
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(did, _)| *did == 1)
+            .filter_map(|(_, j)| serde_json::from_str::<serde_json::Value>(j).ok())
+            .find_map(|v| if v["status_card"].is_object() { Some(v["status_card"].clone()) } else { None })
+            .expect("global status card must render on main display");
+        assert_eq!(card["title"], "全局屏幕状态总览");
+        assert_eq!(card["duration_ms"], 7_000);
+        let text = card["lines"].to_string();
+        assert!(text.contains("GlobalVD"), "overview must list virtual display: {text}");
+        assert!(text.contains("网页观众：1 人（控制 1 / 观看 0）"), "{text}");
+        assert!(text.contains("本机涂鸦中"), "{text}");
+        assert!(text.contains("笔迹 1 条 / 1 块屏"), "{text}");
+        assert!(text.contains("窗口遮罩"), "{text}");
+        assert!(text.contains("封禁中 2 个来源 IP"), "{text}");
+        assert!(text.contains("主机模式：正常运行"), "{text}");
+
+        // Pressing the hotkey again dismisses the transient card immediately.
+        mock.recorded_host_hud_updates.lock().unwrap().clear();
+        let snap_off = reg.execute_global_hotkey_entry(&hk, vd.display_id);
+        assert!(snap_off.ok);
+        assert!(mock
+            .recorded_host_hud_updates
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(did, j)| *did == 1 && serde_json::from_str::<serde_json::Value>(j).unwrap()["status_card"].is_null()));
+
+        drop(sub);
+        reg.close_all();
+    }
+
+    #[test]
     fn reclaim_idle_buffers_drops_cached_frames_only_when_idle() {
         use clap::Parser;
         let mut cfg = AppConfig::try_parse_from(["idis", "--mock"]).unwrap();
@@ -4538,3 +4895,278 @@ use std::time::Duration;
             vec![true, false]
         );
     }
+
+fn make_hotkey_web_admin_registry() -> (
+    Arc<SessionRegistry>,
+    Arc<crate::platform::mock::MockBackend>,
+) {
+    use clap::Parser;
+    let mut cfg = AppConfig::try_parse_from(["idis"]).unwrap();
+    cfg.config_file = Some("none".to_string());
+    cfg.max_web_viewers = 4;
+    cfg.web_screen_mode = Some(crate::config::WebScreenMode::Main);
+    let mock = Arc::new(crate::platform::mock::MockBackend::new());
+    (Arc::new(SessionRegistry::new(cfg, mock.clone())), mock)
+}
+
+fn hk_entry(
+    id: &str,
+    action: crate::user_config::GlobalHotkeyAction,
+) -> crate::user_config::GlobalHotkeyEntry {
+    crate::user_config::GlobalHotkeyEntry {
+        id: id.to_string(),
+        enabled: true,
+        keys: "F5".to_string(),
+        action,
+    }
+}
+
+#[test]
+fn hotkey_pending_approval_approve_once_and_deny_resolve_head_only() {
+    let (reg, _mock) = make_hotkey_web_admin_registry();
+    use crate::user_config::GlobalHotkeyAction;
+
+    // No provider installed: both actions must report an empty queue instead of no-op'ing silently.
+    let snap = reg.execute_global_hotkey_entry(&hk_entry("hk-approve", GlobalHotkeyAction::ApprovePendingOnce), 1);
+    assert!(snap.ok);
+    assert_eq!(snap.detail.as_deref(), Some("当前无待审批请求"));
+
+    // Fake Web approval queue bridged through the same weak provider/resolver hooks.
+    let queue = Arc::new(Mutex::new(Vec::<PendingApprovalHeadView>::new()));
+    let decisions = Arc::new(Mutex::new(Vec::<ConfirmDecision>::new()));
+    let q = queue.clone();
+    reg.set_pending_approval_head_provider(Some(Arc::new(move || {
+        q.lock().unwrap().first().cloned()
+    })));
+    let q2 = queue.clone();
+    let dec = decisions.clone();
+    reg.set_pending_approval_head_resolver(Some(Arc::new(move |d| {
+        dec.lock().unwrap().push(d);
+        q2.lock().unwrap().remove(0);
+        true
+    })));
+
+    // ApprovePendingOnce resolves ONLY the head as allow-once (never permanent trust).
+    queue.lock().unwrap().push(PendingApprovalHeadView {
+        kind: PendingApprovalKind::IpadUsb,
+        name: "QA-iPad".to_string(),
+        masked_addr: "203.0.*.*".to_string(),
+    });
+    let snap = reg.execute_global_hotkey_entry(&hk_entry("hk-approve", GlobalHotkeyAction::ApprovePendingOnce), 1);
+    assert!(snap.ok);
+    assert_eq!(snap.detail.as_deref(), Some("已允许一次：QA-iPad"));
+    assert!(queue.lock().unwrap().is_empty());
+    assert_eq!(
+        *decisions.lock().unwrap(),
+        vec![ConfirmDecision::AllowOnce]
+    );
+
+    // Second press on the drained queue reports nothing pending.
+    let snap = reg.execute_global_hotkey_entry(&hk_entry("hk-approve", GlobalHotkeyAction::ApprovePendingOnce), 1);
+    assert_eq!(snap.detail.as_deref(), Some("当前无待审批请求"));
+
+    // Deny path resolves the head with Deny.
+    queue.lock().unwrap().push(PendingApprovalHeadView {
+        kind: PendingApprovalKind::WebViewer,
+        name: "QA-Browser".to_string(),
+        masked_addr: "198.51.*.*".to_string(),
+    });
+    let snap = reg.execute_global_hotkey_entry(&hk_entry("hk-deny", GlobalHotkeyAction::DenyPendingRequest), 1);
+    assert!(snap.ok);
+    assert_eq!(snap.detail.as_deref(), Some("已拒绝：QA-Browser"));
+    assert_eq!(
+        *decisions.lock().unwrap(),
+        vec![ConfirmDecision::AllowOnce, ConfirmDecision::Deny]
+    );
+
+    // Resolver race (slot decided elsewhere between inspect & resolve) falls back cleanly.
+    reg.set_pending_approval_head_resolver(Some(Arc::new(|_| false)));
+    queue.lock().unwrap().push(PendingApprovalHeadView {
+        kind: PendingApprovalKind::IpadWifi,
+        name: "QA-iPad-2".to_string(),
+        masked_addr: "<redacted>".to_string(),
+    });
+    let snap = reg.execute_global_hotkey_entry(&hk_entry("hk-deny", GlobalHotkeyAction::DenyPendingRequest), 1);
+    assert!(snap.ok);
+    assert_eq!(snap.detail.as_deref(), Some("当前无待审批请求"));
+    reg.close_all();
+}
+
+#[test]
+fn hotkey_pending_approval_hud_card_shows_head_and_clears_when_drained() {
+    let (reg, mock) = make_hotkey_web_admin_registry();
+    let queue = Arc::new(Mutex::new(Vec::<PendingApprovalHeadView>::new()));
+    let q = queue.clone();
+    reg.set_pending_approval_head_provider(Some(Arc::new(move || {
+        q.lock().unwrap().first().cloned()
+    })));
+    let q2 = queue.clone();
+    reg.set_pending_approval_head_resolver(Some(Arc::new(move |_| {
+        q2.lock().unwrap().remove(0);
+        true
+    })));
+
+    // Drained queue -> no card.
+    mock.recorded_host_hud_updates.lock().unwrap().clear();
+    reg.refresh_pending_approval_hud();
+    let idle = mock.recorded_host_hud_updates.lock().unwrap().clone();
+    assert!(idle.iter().all(|(_, j)| {
+        serde_json::from_str::<serde_json::Value>(j).unwrap()["status_card"].is_null()
+    }));
+
+    // Head queued -> compact card on the main display with masked peer only.
+    queue.lock().unwrap().push(PendingApprovalHeadView {
+        kind: PendingApprovalKind::IpadWifi,
+        name: "QA-iPad".to_string(),
+        masked_addr: "203.0.*.*".to_string(),
+    });
+    reg.refresh_pending_approval_hud();
+    let updates = mock.recorded_host_hud_updates.lock().unwrap().clone();
+    let card = updates
+        .iter()
+        .filter(|(did, _)| *did == 1)
+        .filter_map(|(_, j)| serde_json::from_str::<serde_json::Value>(j).ok())
+        .find_map(|v| {
+            if v["status_card"].is_object() {
+                Some(v["status_card"].clone())
+            } else {
+                None
+            }
+        })
+        .expect("pending approval card must render on main display");
+    assert_eq!(card["title"], "待审批连接");
+    let text = card["lines"].to_string();
+    assert!(text.contains("iPad 连接申请（Wi-Fi）"), "{text}");
+    assert!(text.contains("QA-iPad"), "{text}");
+    assert!(text.contains("203.0.*.*"), "{text}");
+    assert!(!text.contains("203.0.113.7"), "raw peer IP must never appear on HUD: {text}");
+
+    // Address masking helpers: SocketAddr masks to a.b.*.*, non-IP keys redact.
+    assert_eq!(
+        super::web_screen::mask_peer_addr_for_hud("203.0.113.7:5001"),
+        "203.0.*.*"
+    );
+    assert_eq!(super::web_screen::mask_peer_addr_for_hud("usb:42"), "<redacted>");
+
+    // Queue drained -> card cleared immediately so the panel destroys when idle.
+    queue.lock().unwrap().clear();
+    mock.recorded_host_hud_updates.lock().unwrap().clear();
+    reg.refresh_pending_approval_hud();
+    let cleared = mock.recorded_host_hud_updates.lock().unwrap().clone();
+    assert!(cleared.iter().any(|(did, j)| {
+        *did == 1 && serde_json::from_str::<serde_json::Value>(j).unwrap()["status_card"].is_null()
+    }));
+    reg.close_all();
+}
+
+#[test]
+fn hotkey_undo_last_annotation_handles_empty_and_existing_stroke() {
+    let (reg, _mock) = make_hotkey_web_admin_registry();
+    use crate::user_config::GlobalHotkeyAction;
+
+    // Nothing to undo on an empty screen.
+    let snap = reg.execute_global_hotkey_entry(&hk_entry("hk-undo", GlobalHotkeyAction::UndoLastAnnotation), 1);
+    assert!(snap.ok);
+    assert_eq!(snap.detail.as_deref(), Some("当前屏幕无可撤销涂鸦"));
+
+    // One viewer stroke -> undo removes it and refreshes subscribers.
+    let sub = reg
+        .subscribe_web_stream_with_identity(
+            "10.0.0.30:51030".to_string(),
+            None,
+            Some("fp:hk-undo".to_string()),
+            Some("Chrome".to_string()),
+            false,
+        )
+        .unwrap();
+    reg.viewer_annotation_start(sub.id, Some("#ff0000"), 4.0, false, 0.2, 0.2)
+        .unwrap();
+    let _ = reg.viewer_annotation_finish(sub.id);
+    assert_eq!(reg.annotation_admin_snapshot().total_strokes, 1);
+
+    let snap = reg.execute_global_hotkey_entry(&hk_entry("hk-undo", GlobalHotkeyAction::UndoLastAnnotation), 1);
+    assert!(snap.ok);
+    assert_eq!(snap.detail.as_deref(), Some("已撤销上一笔涂鸦"));
+    assert_eq!(reg.annotation_admin_snapshot().total_strokes, 0);
+
+    // Undo with nothing left reports the empty state again.
+    let snap = reg.execute_global_hotkey_entry(&hk_entry("hk-undo", GlobalHotkeyAction::UndoLastAnnotation), 1);
+    assert_eq!(snap.detail.as_deref(), Some("当前屏幕无可撤销涂鸦"));
+    drop(sub);
+    reg.close_all();
+}
+
+#[test]
+fn hotkey_toggle_pause_web_viewers_preserves_baseline_capacity() {
+    let (reg, _mock) = make_hotkey_web_admin_registry();
+    use crate::user_config::GlobalHotkeyAction;
+
+    let sub = reg
+        .subscribe_web_stream_with_identity(
+            "10.0.0.31:51031".to_string(),
+            None,
+            Some("fp:hk-pause".to_string()),
+            Some("Chrome".to_string()),
+            false,
+        )
+        .unwrap();
+    assert_eq!(reg.active_web_viewers(), 1);
+    assert_eq!(reg.max_web_viewers(), 4);
+    // Seed the persisted YAML baseline (mirrors production where it comes from the saved
+    // config file); runtime slots come from CLI config in this fixture.
+    reg.persisted_baseline.lock().unwrap().max_web_viewers = 4;
+
+    // Pause: slots clamp to 0 at runtime (active regular viewers kicked), listener/port untouched.
+    let snap = reg.execute_global_hotkey_entry(&hk_entry("hk-pause", GlobalHotkeyAction::TogglePauseWebViewers), 1);
+    assert!(snap.ok);
+    assert_eq!(
+        snap.detail.as_deref(),
+        Some("已暂停网页观众接入（保留端口与口令）")
+    );
+    assert_eq!(reg.max_web_viewers(), 0);
+    assert_eq!(reg.active_web_viewers(), 0, "pausing slots must kick regular viewers");
+    assert_eq!(
+        reg.persisted_baseline.lock().unwrap().max_web_viewers,
+        4,
+        "runtime clamp must not overwrite the persisted YAML baseline"
+    );
+
+    // Resume: restores the exact prior capacity from the persisted baseline.
+    let snap = reg.execute_global_hotkey_entry(&hk_entry("hk-pause", GlobalHotkeyAction::TogglePauseWebViewers), 1);
+    assert!(snap.ok);
+    assert_eq!(snap.detail.as_deref(), Some("已恢复网页观众接入"));
+    assert_eq!(reg.max_web_viewers(), 4);
+    drop(sub);
+    reg.close_all();
+}
+
+#[test]
+fn hotkey_revoke_active_web_controller_demotes_to_view_only() {
+    let (reg, _mock) = make_hotkey_web_admin_registry();
+    use crate::user_config::GlobalHotkeyAction;
+
+    // No controller -> clear "none" OSD.
+    let snap = reg.execute_global_hotkey_entry(&hk_entry("hk-revoke", GlobalHotkeyAction::RevokeActiveWebController), 1);
+    assert!(snap.ok);
+    assert_eq!(snap.detail.as_deref(), Some("当前无网页主控"));
+
+    // Grant control to a viewer, then revoke via hotkey: demoted to view-only, viewer stays connected.
+    let sub = reg
+        .subscribe_web_stream_with_identity(
+            "10.0.0.32:51032".to_string(),
+            None,
+            Some("fp:hk-revoke".to_string()),
+            Some("Chrome".to_string()),
+            false,
+        )
+        .unwrap();
+    assert!(reg.set_web_viewer_control(sub.id, true).unwrap());
+    assert_eq!(reg.web_controller_id(), sub.id);
+    let snap = reg.execute_global_hotkey_entry(&hk_entry("hk-revoke", GlobalHotkeyAction::RevokeActiveWebController), 1);
+    assert!(snap.ok);
+    assert_eq!(snap.detail.as_deref(), Some("已收回网页主控权"));
+    assert_eq!(reg.web_controller_id(), 0, "controller must be demoted to view-only");
+    assert_eq!(reg.active_web_viewers(), 1, "viewer must stay connected after revoke");
+    drop(sub);
+    reg.close_all();
+}

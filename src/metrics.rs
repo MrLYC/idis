@@ -574,7 +574,8 @@ pub fn inc_mux_cache_hit() {
     MUX_CACHE_HITS_TOTAL.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Increment process-lifetime monotonic shared-fMP4 mux cache miss counter.
+/// Increment process-lifetime monotonic shared-fMP4 consumer cache miss counter
+/// (lagging catch-up eviction or cached-IDR lookup miss; routine producer ring writes do not count).
 #[inline]
 pub fn inc_mux_cache_miss() {
     MUX_CACHE_MISSES_TOTAL.fetch_add(1, Ordering::Relaxed);
@@ -650,6 +651,11 @@ pub fn is_capture_degraded() -> bool {
 #[inline]
 pub fn observe_ack_rtt_ms(rtt_ms: f64) {
     HIST_ACK_RTT_MS.observe(rtt_ms);
+}
+
+#[cfg(test)]
+pub(crate) fn ack_rtt_count_for_test() -> u64 {
+    HIST_ACK_RTT_MS.snapshot().1
 }
 
 /// Observe inter-frame delivery interval for iPad/Web streams (milliseconds).

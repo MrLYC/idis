@@ -532,6 +532,22 @@ impl WebState {
             .collect()
     }
 
+    fn active_banned_ip_count(&self) -> usize {
+        let now = Instant::now();
+        self.login_failures
+            .lock()
+            .map(|map| map.values().filter(|e| e.ban_remaining(now).is_some()).count())
+            .unwrap_or(0)
+    }
+
+    fn ban_remaining_secs(&self, ip: IpAddr) -> u64 {
+        let map = self.login_failures.lock().unwrap();
+        map.get(&ip)
+            .and_then(|e| e.ban_remaining(Instant::now()))
+            .map(|d| d.as_secs().max(1))
+            .unwrap_or(0)
+    }
+
     /// Reset both the failure counter and the backoff strike count on a successful login.
     fn clear_login_failures(&self, ip: IpAddr, _is_admin_scope: bool) {
         let mut map = self.login_failures.lock().unwrap();
@@ -1351,6 +1367,54 @@ impl WebState {
         })
     }
 
+    /// Masked, HUD-safe snapshot of the head pending approval (never carries raw addresses).
+    fn pending_approval_head_view(&self) -> Option<crate::session::PendingApprovalHeadView> {
+        let list = self.pending_approvals.lock().unwrap();
+        let slot = list.first()?;
+        let kind = if slot.device.is_web {
+            crate::session::PendingApprovalKind::WebViewer
+        } else if slot.device.is_usb {
+            crate::session::PendingApprovalKind::IpadUsb
+        } else {
+            crate::session::PendingApprovalKind::IpadWifi
+        };
+        let name = {
+            let trimmed = slot.device.name.trim();
+            if trimmed.is_empty() {
+                "未知设备".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        Some(crate::session::PendingApprovalHeadView {
+            kind,
+            name,
+            masked_addr: crate::session::mask_peer_addr_for_hud(&slot.device.addr),
+        })
+    }
+
+    /// Resolve the head (oldest) pending approval with `decision`; returns `false` when the
+    /// queue is empty or the slot raced away.
+    fn resolve_head_pending_approval(&self, decision: ConfirmDecision) -> bool {
+        let head_id = self
+            .pending_approvals
+            .lock()
+            .unwrap()
+            .first()
+            .map(|s| s.id);
+        match head_id {
+            Some(id) => self.resolve_pending_approval(id, decision, false).unwrap_or(false),
+            None => false,
+        }
+    }
+
+    /// Re-render or clear the host main-display pending-approval HUD card after any queue
+    /// mutation (enqueue / resolve / cancel / timeout-evict) so the card always matches the
+    /// live queue and disappears immediately when nothing is pending.
+    fn sync_pending_approval_hud(&self) {
+        self.registry.refresh_pending_approval_hud();
+    }
+
     /// Enqueue a pending connection approval and wait until the admin decides, the 60s timeout
     /// elapses, or `is_peer_closed()` reports that the waiting client has disconnected (evicts
     /// closed-tab zombie slots within <=250ms instead of lingering for 60s).
@@ -1410,6 +1474,7 @@ impl WebState {
                 }
             }
         }
+        self.sync_pending_approval_hud();
         info!(
             "[TRUST] Pending approval #{id} in Web Admin Console: name={:?}, addr={}, fp={}, uid={:?}",
             device.name,
@@ -1466,6 +1531,7 @@ impl WebState {
             let mut list = self.pending_approvals.lock().unwrap();
             list.retain(|slot| slot.id != id);
         }
+        self.sync_pending_approval_hud();
         if timed_out {
             warn!(
                 "[TRUST] Pending approval #{id} timed out after {}s — denying {}",
@@ -1523,6 +1589,7 @@ impl WebState {
                 }
             });
         }
+        self.sync_pending_approval_hud();
         for (id, name, tty_prompted, pair) in to_cancel {
             let (lock, cvar) = &*pair;
             let mut guard = lock.lock().unwrap();
@@ -1574,6 +1641,7 @@ impl WebState {
             *guard = Some(decision);
             cvar.notify_all();
             drop(guard);
+            self.sync_pending_approval_hud();
             if slot.tty_prompted {
                 let label = decision_label_zh(decision);
                 if from_web {
@@ -1946,6 +2014,13 @@ fn handle_quick_open_web_qr(
 /// Wire Web Admin approval queue, cancellation hook & dynamic Viewer listener lifecycle hooks into
 /// `SessionRegistry` using `Weak` references so `SessionRegistry <-> WebState` never forms an Arc cycle.
 fn wire_registry_callbacks(registry: &Arc<SessionRegistry>, state: &Arc<WebState>) {
+    let st_ban_weak = Arc::downgrade(state);
+    registry.set_banned_ip_count_provider(Some(Arc::new(move || {
+        st_ban_weak
+            .upgrade()
+            .map(|st| st.active_banned_ip_count())
+            .unwrap_or(0)
+    })));
     let st_weak = Arc::downgrade(state);
     registry.set_confirm_handler(Arc::new(move |dev| {
         st_weak
@@ -1997,6 +2072,19 @@ fn wire_registry_callbacks(registry: &Arc<SessionRegistry>, state: &Arc<WebState
             .ok_or_else(|| "网页控制服务未启动".to_string())
             .and_then(|st| handle_quick_open_web_qr(&st))
     }));
+    // Bridge the pending approval queue into `SessionRegistry` via weak hooks so global-hotkey
+    // dispatch (approve-once / deny) and the main-display HUD card can inspect & resolve the
+    // head request without any `SessionRegistry <-> WebState` ownership cycle.
+    let st_head_weak = Arc::downgrade(state);
+    registry.set_pending_approval_head_provider(Some(Arc::new(move || {
+        st_head_weak.upgrade().and_then(|st| st.pending_approval_head_view())
+    })));
+    let st_head_resolve_weak = Arc::downgrade(state);
+    registry.set_pending_approval_head_resolver(Some(Arc::new(move |decision| {
+        st_head_resolve_weak
+            .upgrade()
+            .is_some_and(|st| st.resolve_head_pending_approval(decision))
+    })));
 }
 
 /// Allow interactive terminal input (y/o/n + Enter) to resolve pending Web approvals

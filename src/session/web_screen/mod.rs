@@ -2047,6 +2047,76 @@ impl SessionRegistry {
         }
     }
 
+    fn hotkey_resolve_pending_head(
+        &self,
+        decision: crate::session::ConfirmDecision,
+    ) -> HotkeyActionOutcome {
+        let verb = match decision {
+            crate::session::ConfirmDecision::AllowAndTrust => "已允许并信任",
+            crate::session::ConfirmDecision::AllowOnce => "已允许一次",
+            crate::session::ConfirmDecision::Deny => "已拒绝",
+        };
+        match self.resolve_pending_approval_head(decision) {
+            Some(head) => HotkeyActionOutcome::done(format!("{verb}：{}", head.name)),
+            // Queue drained between inspection and resolution (decided elsewhere / timed out).
+            None => HotkeyActionOutcome::done("当前无待审批请求"),
+        }
+    }
+
+    fn hotkey_toggle_pause_web_viewers(&self) -> HotkeyActionOutcome {
+        if self.max_web_viewers() > 0 {
+            // Runtime-only slot clamp (persisted YAML baseline untouched) so toggling back
+            // restores the exact prior capacity; listener port & passcode are preserved
+            // (distinct from `CloseWebSharing`, which rotates/closes the viewer port).
+            self.set_max_web_viewers_runtime(0);
+            HotkeyActionOutcome::done("已暂停网页观众接入（保留端口与口令）")
+        } else {
+            match self.auto_open_web_viewers_runtime() {
+                0 => HotkeyActionOutcome::blocked(
+                    "无法恢复网页观众接入（省电模式暂停中或基准额度为 0）",
+                ),
+                _ => HotkeyActionOutcome::done("已恢复网页观众接入"),
+            }
+        }
+    }
+
+    fn hotkey_revoke_active_web_controller(&self) -> HotkeyActionOutcome {
+        let controller = self.web_controller_id();
+        if controller == 0 {
+            return HotkeyActionOutcome::done("当前无网页主控");
+        }
+        match self.set_web_viewer_control(controller, false) {
+            Ok(_) => HotkeyActionOutcome::done("已收回网页主控权"),
+            Err(e) => HotkeyActionOutcome::blocked(format!("收回网页主控失败: {e:#}")),
+        }
+    }
+
+    fn exec_hotkey_web_admin(
+        &self,
+        action: &crate::user_config::GlobalHotkeyAction,
+        cursor_display_id: u32,
+    ) -> HotkeyActionOutcome {
+        use crate::user_config::GlobalHotkeyAction;
+        match action {
+            GlobalHotkeyAction::ApprovePendingOnce => self
+                .hotkey_resolve_pending_head(crate::session::ConfirmDecision::AllowOnce),
+            GlobalHotkeyAction::DenyPendingRequest => {
+                self.hotkey_resolve_pending_head(crate::session::ConfirmDecision::Deny)
+            }
+            GlobalHotkeyAction::UndoLastAnnotation => {
+                let (sid, _) = self.resolve_screen_id_for_cursor(cursor_display_id);
+                if self.admin_undo_annotation(&sid) {
+                    HotkeyActionOutcome::done("已撤销上一笔涂鸦")
+                } else {
+                    HotkeyActionOutcome::done("当前屏幕无可撤销涂鸦")
+                }
+            }
+            GlobalHotkeyAction::TogglePauseWebViewers => self.hotkey_toggle_pause_web_viewers(),
+            GlobalHotkeyAction::RevokeActiveWebController => self.hotkey_revoke_active_web_controller(),
+            _ => HotkeyActionOutcome::none(),
+        }
+    }
+
     fn hotkey_send_keys(
         &self,
         keys: &str,
@@ -2211,6 +2281,13 @@ impl SessionRegistry {
             | GlobalHotkeyAction::Scroll { .. } => {
                 self.exec_hotkey_input_forward(&entry.action, cursor_display_id, has_accessibility)
             }
+            GlobalHotkeyAction::ApprovePendingOnce
+            | GlobalHotkeyAction::DenyPendingRequest
+            | GlobalHotkeyAction::UndoLastAnnotation
+            | GlobalHotkeyAction::TogglePauseWebViewers
+            | GlobalHotkeyAction::RevokeActiveWebController => {
+                self.exec_hotkey_web_admin(&entry.action, cursor_display_id)
+            }
         };
 
         let snap = crate::session::annotation::LastHotkeySnapshot {
@@ -2353,7 +2430,7 @@ impl SessionRegistry {
         if enabled && self.is_host_screen_locked() {
             anyhow::bail!("主机已锁屏，暂不可涂鸦");
         }
-        let (sid, did) = {
+        let (sid, did, session_id) = {
             let map = self.sessions.lock().unwrap();
             let Some(s) = map.get(key) else {
                 anyhow::bail!("未找到活跃的 iPad 会话: {key}");
@@ -2376,10 +2453,35 @@ impl SessionRegistry {
                 .as_ref()
                 .and_then(|c| c.handle.lock().ok().and_then(|h| h.display_id()))
                 .filter(|&d| d != 0);
-            (sid, did)
+            (sid, did, s.id)
         };
         if !enabled {
             let _ = self.ipad_annotation_finish(key);
+            // Exiting iPad annotation mode must also remove that iPad's strokes and refresh
+            // every overlay, mirroring the native host-draw exit ("已退出涂鸦并清屏").
+            // Otherwise finished strokes linger on the native overlay / Web viewers until a
+            // manual clear — the reported "退出涂鸦后笔迹不清理" bug.
+            let author_id = crate::session::annotation::IPAD_ANNOTATION_AUTHOR_BASE
+                .saturating_add(session_id);
+            let cleared = {
+                let mut store = self.annotations.lock().unwrap();
+                let (removed, affected) = store.clear_by_author(author_id);
+                if removed > 0 {
+                    self.annotation_version
+                        .store(store.version(), Ordering::Release);
+                    sync_annotation_active_strokes_metric(
+                        &store,
+                        crate::session::annotation::now_unix_ms(),
+                    );
+                }
+                (removed, affected)
+            };
+            if cleared.0 > 0 {
+                for sid in &cleared.1 {
+                    self.push_native_overlay_for_screen(sid, None);
+                }
+                self.wake_web_annotation_subscribers();
+            }
         }
         let ver = {
             let mut store = self.annotations.lock().unwrap();
@@ -3218,6 +3320,30 @@ impl SessionRegistry {
     }
 }
 
+/// Mask a peer IP for host-HUD display so raw network identifiers are never shown or persisted.
+pub(crate) fn mask_peer_ip_for_hud(ip: std::net::IpAddr) -> String {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            format!("{}.{}.*.*", o[0], o[1])
+        }
+        std::net::IpAddr::V6(_) => "<redacted>".to_string(),
+    }
+}
+
+/// Mask a peer address string (bare IP or `host:port`) for host-HUD display; anything that
+/// is not a parseable IP/SocketAddr (e.g. USB session keys) renders as `<redacted>`.
+pub(crate) fn mask_peer_addr_for_hud(addr: &str) -> String {
+    let trimmed = addr.trim();
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return mask_peer_ip_for_hud(ip);
+    }
+    if let Ok(sa) = trimmed.parse::<std::net::SocketAddr>() {
+        return mask_peer_ip_for_hud(sa.ip());
+    }
+    "<redacted>".to_string()
+}
+
 fn format_hotkey_token_pretty(token: &str) -> String {
     const TABLE: &[(&str, &str)] = &[
         ("shift", "Shift"),
@@ -3916,56 +4042,76 @@ impl SessionRegistry {
         }
     }
 
-    fn host_hud_share_badge_for_display(
+    /// Install a provider that returns the number of currently rate-limit banned peer IPs.
+    pub fn set_banned_ip_count_provider(
         &self,
-        display_id: u32,
-        hud_cfg: &crate::user_config::HostHudConfig,
-    ) -> Option<serde_json::Value> {
-        if !hud_cfg.show_share_badge {
-            return None;
+        provider: Option<std::sync::Arc<dyn Fn() -> usize + Send + Sync>>,
+    ) {
+        if let Ok(mut guard) = self.banned_ip_count_provider.lock() {
+            *guard = provider;
         }
-        let ctrl_id = self.web_controller_id.load(Ordering::Acquire);
-        let viewers: Vec<(u64, String)> = self
-            .web_subscribers
+    }
+
+    pub fn current_banned_ip_count(&self) -> usize {
+        self.banned_ip_count_provider
             .lock()
             .ok()
-            .map(|subs| {
-                subs.iter()
-                    .filter(|s| !s.is_preview_only && !s.is_admin_pip)
-                    .map(|s| {
-                        let label = s
-                            .label
-                            .clone()
-                            .unwrap_or_else(|| format!("观众 #{}", s.id));
-                        (s.id, label)
-                    })
-                    .collect()
+            .and_then(|g| g.as_ref().map(|p| p()))
+            .unwrap_or(0)
+    }
+
+    /// Trigger a prominent, host-only brute-force alert card on the main display (~18s auto-expiry).
+    /// The peer IP is masked (`a.b.*.*` / `<redacted>`) so no raw address is rendered or persisted.
+    pub fn notify_brute_force_ban(&self, peer: std::net::IpAddr, ban_secs: u64) {
+        let now_ms = crate::session::annotation::now_unix_ms();
+        let attempt_count = self.auth_fail_max_attempts();
+        let banned_ip_count = self.current_banned_ip_count();
+        let masked_peer = mask_peer_ip_for_hud(peer);
+        let lines = vec![
+            format!("来源 {masked_peer} 连续 {attempt_count} 次口令错误"),
+            format!("已封禁 {} 秒 · 当前封禁 {banned_ip_count} 个来源 IP", ban_secs.max(1)),
+        ];
+        let duration_ms = 18_000;
+        if let Ok(mut guard) = self.host_hud_security_alert.lock() {
+            *guard = Some(crate::session::HostHudSecurityAlertState {
+                title: "检测到口令爆破攻击".to_string(),
+                lines,
+                attempt_count,
+                ban_secs: ban_secs.max(1),
+                banned_ip_count,
+                ts_ms: now_ms,
+                duration_ms,
+            });
+        }
+        let main_did = self.backend.main_display_id();
+        if main_did != 0 {
+            self.push_host_hud_for_display(main_did);
+        }
+    }
+
+    fn host_hud_security_alert_for_display(
+        &self,
+        display_id: u32,
+        main_did: u32,
+        now_ms: u64,
+    ) -> Option<serde_json::Value> {
+        let mut guard = self.host_hud_security_alert.lock().ok()?;
+        let alert = guard.as_ref()?;
+        if alert.ts_ms.saturating_add(alert.duration_ms) <= now_ms {
+            *guard = None;
+            return None;
+        }
+        (display_id == main_did).then(|| {
+            serde_json::json!({
+                "title": alert.title,
+                "lines": alert.lines,
+                "attempt_count": alert.attempt_count,
+                "ban_secs": alert.ban_secs,
+                "banned_ip_count": alert.banned_ip_count,
+                "ts_ms": alert.ts_ms,
+                "duration_ms": alert.duration_ms,
             })
-            .unwrap_or_default();
-        let mut count = 0usize;
-        let mut ctrl_label: Option<String> = None;
-        for (vid, label) in viewers {
-            let sid = self.viewer_effective_annotation_screen(vid);
-            if self.resolve_annotation_display_id(&sid) == Some(display_id) {
-                count += 1;
-                if vid == ctrl_id {
-                    ctrl_label = Some(label);
-                }
-            }
-        }
-        if let Some(label) = ctrl_label {
-            Some(serde_json::json!({
-                "text": format!("🖱 键鼠控制中 · {label}"),
-                "kind": "control",
-            }))
-        } else if count > 0 {
-            Some(serde_json::json!({
-                "text": format!("👁 {count} 人观看"),
-                "kind": "view",
-            }))
-        } else {
-            None
-        }
+        })
     }
 
     fn host_hud_osd_for_display(
@@ -3991,6 +4137,31 @@ impl SessionRegistry {
                 "text": osd.text,
                 "kind": osd.kind,
                 "expires_ms": osd.expires_ms,
+            })
+        })
+    }
+
+    /// Render the pending-approval card (always on the host main display). The card is
+    /// re-stamped on every queue mutation and cleared explicitly when the queue drains, so
+    /// it never outlives the request it describes.
+    fn host_hud_pending_approval_for_display(
+        &self,
+        display_id: u32,
+        main_did: u32,
+        now_ms: u64,
+    ) -> Option<serde_json::Value> {
+        let mut guard = self.host_hud_pending_approval.lock().ok()?;
+        let card = guard.as_ref()?;
+        if card.ts_ms.saturating_add(card.duration_ms) <= now_ms {
+            *guard = None;
+            return None;
+        }
+        (display_id == main_did).then(|| {
+            serde_json::json!({
+                "title": card.title,
+                "lines": card.lines,
+                "ts_ms": card.ts_ms,
+                "duration_ms": card.duration_ms,
             })
         })
     }
@@ -4044,84 +4215,175 @@ impl SessionRegistry {
             })
     }
 
-    fn build_host_screen_status_lines(&self) -> Vec<String> {
-        let viewer_count = self
-            .web_subscribers
-            .lock()
-            .ok()
-            .map(|subs| {
-                subs.iter()
-                    .filter(|s| !s.is_preview_only && !s.is_admin_pip)
-                    .count()
-            })
-            .unwrap_or(0);
-        let has_controller = self.web_controller_id.load(Ordering::Acquire) != 0;
-        let ipad_count = self
+    fn global_ipad_vd_status_line(&self) -> String {
+        let ipad_names: Vec<String> = self
             .sessions
             .lock()
             .ok()
-            .map(|m| m.values().filter(|s| s.authorized).count())
-            .unwrap_or(0);
-
-        let mut viewer_line = if viewer_count > 0 {
-            if has_controller {
-                format!("网页观众：{viewer_count} 人 · 键鼠控制中")
-            } else {
-                format!("网页观众：{viewer_count} 人")
+            .map(|m| {
+                m.values()
+                    .filter(|s| s.authorized)
+                    .map(|s| {
+                        s.handshake
+                            .as_ref()
+                            .map(|h| h.name.trim())
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or("iPad")
+                            .to_string()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let vds = self.list_standalone_virtual_displays();
+        let ipad_total = ipad_names.len();
+        let mut parts: Vec<String> = ipad_names.into_iter().take(2).collect();
+        parts.extend(vds.iter().take(2).map(|v| v.name.clone()));
+        let extra = ipad_total.saturating_sub(2) + vds.len().saturating_sub(2);
+        let mut line = format!("iPad/虚拟屏：{ipad_total} 台 iPad · {} 块虚拟屏", vds.len());
+        if !parts.is_empty() {
+            line.push_str(&format!(" · {}", parts.join("、")));
+            if extra > 0 {
+                line.push_str(&format!(" 等 +{extra}"));
             }
-        } else {
-            "网页观众：无".to_string()
-        };
-        if ipad_count > 0 {
-            viewer_line.push_str(&format!(" · iPad {ipad_count} 台"));
         }
+        line
+    }
 
-        let host_draw_str = if self.is_host_annotation_drawing() {
-            "开启"
+    fn global_viewer_status_line(&self) -> String {
+        let ctrl_id = self.web_controller_id.load(Ordering::Acquire);
+        let mut total = 0usize;
+        let mut ctrl_count = 0usize;
+        let mut watched: Vec<String> = Vec::new();
+        if let Ok(subs) = self.web_subscribers.lock() {
+            for s in subs.iter().filter(|s| !s.is_preview_only && !s.is_admin_pip) {
+                total += 1;
+                if s.id == ctrl_id {
+                    ctrl_count += 1;
+                }
+                if watched.len() < 3 {
+                    let label = self.describe_target_screen(s.target_screen.as_deref());
+                    if !watched.contains(&label) {
+                        watched.push(label);
+                    }
+                }
+            }
+        }
+        if total == 0 {
+            return "网页观众：无".to_string();
+        }
+        let breakdown = if ctrl_count > 0 {
+            format!("控制 {ctrl_count} / 观看 {}", total - ctrl_count)
         } else {
-            "关闭"
+            format!("全部观看 {total}")
         };
-        let viewer_annot_str = if !self.is_annotations_allowed() {
-            "关闭"
-        } else if self.is_annotation_approval_required() {
-            "需申请"
-        } else {
-            "自由"
-        };
-        let total_strokes = self.annotation_admin_snapshot().total_strokes;
-        let annot_line = format!(
-            "屏幕涂鸦：本机{host_draw_str} · 观众{viewer_annot_str} · 笔迹 {total_strokes} 条"
-        );
+        format!("网页观众：{total} 人（{breakdown}）· {}", watched.join("、"))
+    }
 
+    fn global_annotation_status_line(&self) -> String {
+        let snap = self.annotation_admin_snapshot();
+        let screens_with_strokes = snap
+            .screens
+            .iter()
+            .filter(|s| s.stroke_count > 0)
+            .count();
+        let host_draw = if snap.host_draw.is_some() {
+            "本机涂鸦中"
+        } else {
+            "本机未涂鸦"
+        };
+        let viewer_policy = if !snap.enabled {
+            "观众关闭"
+        } else if snap.require_approval {
+            "观众需申请"
+        } else {
+            "观众自由"
+        };
+        format!(
+            "屏幕涂鸦：{host_draw} · {viewer_policy} · 笔迹 {} 条 / {screens_with_strokes} 块屏",
+            snap.total_strokes
+        )
+    }
+
+    fn global_security_status_line(&self, now_ms: u64) -> String {
+        let banned = self.current_banned_ip_count();
+        let recent = self
+            .host_hud_security_alert
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| (a.ts_ms, a.duration_ms, a.ban_secs)))
+            .filter(|(ts, dur, _)| ts.saturating_add(*dur) > now_ms)
+            .map(|(_, _, secs)| format!(" · 最近爆破封禁 {secs}s"));
+        match (banned > 0, recent) {
+            (true, Some(r)) => format!("安全状态：封禁中 {banned} 个来源 IP{r}"),
+            (true, None) => format!("安全状态：封禁中 {banned} 个来源 IP"),
+            (false, Some(r)) => format!("安全状态：当前无封禁{r}"),
+            (false, None) => "安全状态：正常（0 个封禁 IP）".to_string(),
+        }
+    }
+
+    fn global_host_flags_status_line(&self) -> String {
+        let mut flags: Vec<&str> = Vec::new();
+        if self.is_low_power() {
+            flags.push("低电量省电");
+        }
+        if self.is_auto_screenshot_running() {
+            flags.push("持续截屏中");
+        }
+        if self.is_host_screen_locked() {
+            flags.push("主机已锁屏");
+        }
+        if flags.is_empty() {
+            "主机模式：正常运行".to_string()
+        } else {
+            format!("主机模式：{}", flags.join(" · "))
+        }
+    }
+
+    fn build_host_screen_status_lines(&self) -> Vec<String> {
+        let now_ms = crate::session::annotation::now_unix_ms();
         let mask_line = if self.is_privacy_blur_enabled() {
             let (active_groups, matched_windows) = self.window_mask_summary_counts();
             format!("窗口遮罩：已开启（{active_groups} 组 / {matched_windows} 窗口）")
         } else {
             "窗口遮罩：已暂停".to_string()
         };
-
-        let mut lines = vec![viewer_line, annot_line, mask_line];
-        if self.is_low_power() {
-            lines.push("省电模式：已开启".to_string());
-        }
-        lines
+        vec![
+            self.global_ipad_vd_status_line(),
+            self.global_viewer_status_line(),
+            self.global_annotation_status_line(),
+            mask_line,
+            self.global_security_status_line(now_ms),
+            self.global_host_flags_status_line(),
+        ]
     }
 
-    fn show_host_screen_status(&self, cursor_display_id: u32) -> HotkeyActionOutcome {
+    fn show_host_screen_status(&self, _cursor_display_id: u32) -> HotkeyActionOutcome {
         let now_ms = crate::session::annotation::now_unix_ms();
-        let lines = self.build_host_screen_status_lines();
-        let summary = lines.join(" | ");
-        if let Ok(mut guard) = self.host_hud_status_card.lock() {
-            *guard = Some(crate::session::HostHudStatusCardState {
-                display_id: cursor_display_id,
-                title: "当前屏幕状态".to_string(),
-                lines,
-                ts_ms: now_ms,
-                duration_ms: 3_500,
-            });
-        }
+        let outcome = {
+            let Ok(mut guard) = self.host_hud_status_card.lock() else {
+                return HotkeyActionOutcome::blocked("无法读取主机状态");
+            };
+            if guard.as_ref().is_some_and(|c| c.ts_ms.saturating_add(c.duration_ms) > now_ms) {
+                *guard = None;
+                None
+            } else {
+                let lines = self.build_host_screen_status_lines();
+                let summary = lines.join(" | ");
+                *guard = Some(crate::session::HostHudStatusCardState {
+                    display_id: 0, // Always show the global overview on the host main display
+                    title: "全局屏幕状态总览".to_string(),
+                    lines,
+                    ts_ms: now_ms,
+                    duration_ms: 7_000,
+                });
+                Some(summary)
+            }
+        };
         self.refresh_all_host_huds();
-        HotkeyActionOutcome::done(summary)
+        match outcome {
+            Some(summary) => HotkeyActionOutcome::done(summary),
+            None => HotkeyActionOutcome::done("已关闭全局屏幕状态总览"),
+        }
     }
 
     fn host_hud_qr_card_for_display(
@@ -4219,14 +4481,19 @@ impl SessionRegistry {
         let now_ms = crate::session::annotation::now_unix_ms();
         let main_did = self.backend.main_display_id();
         let hud_cfg = self.host_hud_config();
-        let share_badge = self.host_hud_share_badge_for_display(display_id, &hud_cfg);
-        let status_card = self.host_hud_status_card_for_display(display_id, main_did, now_ms);
+        // Persistent "watching / sharing" corner pills were removed: ordinary web viewing keeps
+        // the host HUD panel completely destroyed unless a transient card/OSD/alert is active.
+        let status_card = self
+            .host_hud_pending_approval_for_display(display_id, main_did, now_ms)
+            .or_else(|| self.host_hud_status_card_for_display(display_id, main_did, now_ms));
+        let security_alert = self.host_hud_security_alert_for_display(display_id, main_did, now_ms);
         let qr_card = self.host_hud_qr_card_for_display(display_id, main_did, now_ms);
         let osd = self.host_hud_osd_for_display(display_id, main_did, now_ms, &hud_cfg);
         let identify = self.host_hud_identify_for_display(display_id, now_ms);
         let payload = serde_json::json!({
-            "share_badge": share_badge,
+            "share_badge": serde_json::Value::Null,
             "status_card": status_card,
+            "security_alert": security_alert,
             "qr_card": qr_card,
             "osd": osd,
             "identify": identify,

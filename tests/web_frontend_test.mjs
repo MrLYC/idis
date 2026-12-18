@@ -741,6 +741,20 @@ console.log('PASS [1/6]: Static DOM ID, Preact single-file integrity & zero-CDN 
     wsCur.onmessage({ data: JSON.stringify({ type: 'control_state', granted: false }) });
     assert.equal(curStage.classList.contains('client-cursor-hide-local'), false, 'exiting remote control must restore local browser cursor');
 
+    // Virtual display forces server-rendered cursor (forced=true): local cursor stays visible even when
+    // the user previously preferred hiding the local cursor, and the toggle is locked with a clear label.
+    wsCur.onmessage({ data: JSON.stringify({ type: 'control_state', granted: true }) });
+    wsCur.onmessage({ data: JSON.stringify({ type: 'cursor_mode', enabled: false, forced: true }) });
+    assert.equal(curStage.classList.contains('client-cursor-hide-local'), false, 'virtual display forced server cursor must keep local cursor visible');
+    assert.equal(envCur.elements.get('btnToggleLocalCursor').disabled, true, 'cursor toggle disabled while virtual display forces server cursor');
+    assert.ok(envCur.elements.get('btnToggleLocalCursorLabel').textContent.includes('服务端渲染'), 'label must indicate forced server rendering');
+    envCur.ctx.toggleControlLocalCursor();
+    assert.equal(envCur.ctx.localStorage.getItem('idis_ctrl_show_local_cursor_v1'), '0', 'forced virtual display must not overwrite saved cursor pref');
+    wsCur.onmessage({ data: JSON.stringify({ type: 'cursor_mode', enabled: true, forced: false }) });
+    assert.equal(envCur.elements.get('btnToggleLocalCursor').disabled, false, 'returning to physical display re-enables cursor toggle');
+    assert.equal(curStage.classList.contains('client-cursor-hide-local'), false, 'physical display restores saved client cursor pref');
+    wsCur.onmessage({ data: JSON.stringify({ type: 'control_state', granted: false }) });
+
     // Fit vs Fill must operate via zoom scale (object-fit: contain + scale) so Fill mode is pannable!
     assert.equal(
       viewerHtml.includes('.viewer-stage.fill video { object-fit: cover'),
@@ -1628,6 +1642,28 @@ console.log('PASS [4/6]: Trust policy draft/confirm, copy discipline & gesture b
     'macos/bridge.m must preserve VSync headroom helper and 8s IPPP keyframe interval'
   );
 
+  // Guard (A1 low-power idle system sleep): active captures must hold PreventUserIdleSystemSleep
+  // even when allow_display_sleep is enabled, and release ALL IOPM assertions on pause/stop.
+  assert.ok(
+    bridgeSrc.includes('kIOPMAssertionTypePreventUserIdleSystemSleep')
+      && bridgeSrc.includes('systemSleepAssertionID'),
+    'macos bridge must hold kIOPMAssertionTypePreventUserIdleSystemSleep during active streaming captures'
+  );
+  const acquireAssertionMatch = bridgeSrc.match(/static void id_acquire_capture_sleep_assertion\([^)]*\) \{[\s\S]*?\n\}\n/);
+  const releaseAssertionsMatch = bridgeSrc.match(/static void id_release_capture_sleep_assertions\([^)]*\) \{[\s\S]*?\n\}\n/);
+  const pauseCaptureMatch = bridgeSrc.match(/static void id_capture_pause_locked\([^)]*\) \{[\s\S]*?\n\}\n/);
+  assert.ok(
+    acquireAssertionMatch
+      && acquireAssertionMatch[0].includes('kIOPMAssertionTypePreventUserIdleSystemSleep')
+      && acquireAssertionMatch[0].includes('kIOPMAssertionTypePreventUserIdleDisplaySleep')
+      && releaseAssertionsMatch
+      && releaseAssertionsMatch[0].includes('ctrl.sleepAssertionID')
+      && releaseAssertionsMatch[0].includes('ctrl.systemSleepAssertionID')
+      && pauseCaptureMatch
+      && pauseCaptureMatch[0].includes('id_release_capture_sleep_assertions(ctrl);'),
+    'macos bridge must acquire system+display assertions on active capture and release both on pause/stop'
+  );
+
   // Guard (v0.3.8/v0.3.9 regressions):
   // 1) Never pre-block ScreenCaptureKit on buggy CGPreflightScreenCaptureAccess() (false-negatives on macOS 14/15 CLI)
   const startScMatch = bridgeSrc.match(/- \(BOOL\)startScreenCaptureKitLockedWithWidth:[\s\S]*?\n\}\n\n- \(BOOL\)ensureVirtualDisplayOnlineForceRecreate:/);
@@ -1867,6 +1903,24 @@ console.log('PASS [4/6]: Trust policy draft/confirm, copy discipline & gesture b
       && bridgeSrc.includes('id_sidecar_tap_thread_main')
       && bridgeSrc.includes('id_sidecar_show_cursor_locked'),
     'macos/bridge.m must preserve Sidecar-style touch dedicated CGEventTap thread, idle demand-gating, and zero-stuck-cursor safety invariants'
+  );
+  const beginTouchMatch = bridgeSrc.match(/static uint64_t id_sidecar_begin_touch_if_needed\([\s\S]*?\n\}\n/);
+  const hideCursorMatch = bridgeSrc.match(/static void id_sidecar_hide_cursor_locked\(void\) \{[\s\S]*?\n\}\n/);
+  const parkOriginMatch = bridgeSrc.match(/static void id_sidecar_schedule_park_at_origin\([\s\S]*?\n\}\n/);
+  const inactivePointerMatch = bridgeSrc.match(/static void id_sidecar_record_inactive_pointer_event\([\s\S]*?\n\}\n/);
+  assert.ok(
+    bridgeSrc.includes('id_sidecar_plan_touch')
+      && beginTouchMatch
+      && beginTouchMatch[0].includes('hasCur, curLoc,')
+      && bridgeSrc.includes('plan.hideCursor = !id_sidecar_point_in_bounds(targetBounds, livePt);')
+      && hideCursorMatch
+      && hideCursorMatch[0].includes('if (gSidecarRestoreWithoutHide)')
+      && parkOriginMatch
+      && parkOriginMatch[0].includes('atomic_store_explicit(&gSidecarActive, NO, memory_order_release);')
+      && inactivePointerMatch
+      && inactivePointerMatch[0].includes('gSidecarRestoreOrigin.x + dx')
+      && inactivePointerMatch[0].includes('echoDist > 48.0'),
+    'macos/bridge_input_sidecar.inc.m must anchor to the live cursor (never a stale main-screen origin when already on iPad), keep same-display taps visible, and never snap back genuine cross-display mouse moves'
   );
   assert.ok(
     adminHtml.includes('ipadSidecarTouchChips'),

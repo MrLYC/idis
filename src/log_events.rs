@@ -145,6 +145,8 @@ pub enum LogCode {
     HostScreenLocked = 1204,
     AuthRateLimited = 1205,
     HandshakeDeclinedByPolicy = 1206,
+    /// Head pending approval (untrusted iPad / Web viewer connect) resolved via global hotkey.
+    PendingApprovalResolvedByHotkey = 1207,
 
     // 20xx — Virtual Display & Topology
     LiveVideoReconfigureFailed = 2001,
@@ -452,6 +454,19 @@ pub const CATALOG: &[LogCodeMeta] = &[
             "iPad 连接请求被访问策略拒绝（未信任设备 / 并发屏幕数已满 / 低电量仅信任设备 / 免确认模式）",
             "若是低电量模式 + 仅信任设备策略拒绝了未信任 iPad，请先在「全局配置」中信任该设备或关闭低电量限制；若是屏幕数已满，请提高 max_extended_screens 或断开其他设备。",
             "src/session/handshake.rs"
+        ),
+    },
+    LogCodeMeta {
+        code: LogCode::PendingApprovalResolvedByHotkey,
+        id: "IDIS-1207",
+        rust_variant: Some("PendingApprovalResolvedByHotkey"),
+        macos_trace_key: None,
+        diagnostic: diag!(
+            "auth_lock",
+            Severity::Info,
+            "队首待审批连接已通过全局快捷键处理（允许一次 / 拒绝）",
+            "快捷键审批仅影响队首请求且允许一次不会写入信任库；如需永久信任请在网页后台手动处理。",
+            "src/session/mod.rs"
         ),
     },
     // ==================== 20xx: Virtual Display & Topology ====================
@@ -1248,6 +1263,11 @@ pub enum LogEvent<'a> {
         scope: Public<&'a str>,
         entry: Public<&'a str>,
     },
+    PendingApprovalResolvedByHotkey {
+        kind: Public<&'a str>,
+        name: Sensitive<&'a str>,
+        decision: Public<&'a str>,
+    },
 
     // 20xx
     LiveVideoReconfigureFailed {
@@ -1445,6 +1465,7 @@ impl LogEvent<'_> {
             Self::HostScreenLocked { .. } => LogCode::HostScreenLocked,
             Self::AuthRateLimited { .. } => LogCode::AuthRateLimited,
             Self::HandshakeDeclinedByPolicy { .. } => LogCode::HandshakeDeclinedByPolicy,
+            Self::PendingApprovalResolvedByHotkey { .. } => LogCode::PendingApprovalResolvedByHotkey,
             _ => return None,
         })
     }
@@ -1521,7 +1542,8 @@ impl LogEvent<'_> {
             | Self::WinDdagrabProbeTimeout { .. }
             | Self::WinDdagrabFallbackGdigrab { .. }
             | Self::P2pFallbackWsDirect { .. }
-            | Self::HandshakeReceived { .. } => LogLevel::Info,
+            | Self::HandshakeReceived { .. }
+            | Self::PendingApprovalResolvedByHotkey { .. } => LogLevel::Info,
             Self::UdpCursorFallbackTelemetry {
                 is_client_request: Public(true),
                 ..
@@ -1630,6 +1652,16 @@ impl LogEvent<'_> {
                 listen_ip.render_arg(mode),
                 scope.render_arg(mode),
                 entry.render_arg(mode)
+            ),
+            Self::PendingApprovalResolvedByHotkey {
+                kind,
+                name,
+                decision,
+            } => format!(
+                "Head pending approval resolved via global hotkey (kind={}, name={}, decision={})",
+                kind.render_arg(mode),
+                name.render_arg(mode),
+                decision.render_arg(mode)
             ),
             _ => return None,
         })

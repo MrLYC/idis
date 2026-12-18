@@ -1879,6 +1879,16 @@ pub enum GlobalHotkeyAction {
     /// Quick-start Web sharing (preferring LAN IP) and toggle a scannable QR card on the main display.
     #[serde(rename = "show_web_qr")]
     ShowWebQr,
+    /// Resolve the head pending approval (untrusted iPad / Web viewer connect) as allow-once.
+    ApprovePendingOnce,
+    /// Deny the head pending approval (untrusted iPad / Web viewer connect).
+    DenyPendingRequest,
+    /// Undo the last annotation stroke on the screen under the cursor (or active screen).
+    UndoLastAnnotation,
+    /// Pause/resume Web viewer intake (slots -> 0 / restore) while keeping the listener port & passcode.
+    TogglePauseWebViewers,
+    /// Demote the active Web controller back to view-only without disconnecting viewers.
+    RevokeActiveWebController,
     /// Inject a custom keyboard shortcut (e.g. `ctrl+left`, `cmd+tab`, `space`).
     Hotkey {
         keys: String,
@@ -1937,9 +1947,21 @@ impl GlobalHotkeyAction {
             Self::ClearAnnotations => "清空当前屏涂鸦",
             Self::TogglePrivacyBlur => "开关窗口遮罩",
             Self::IdentifyDisplays => "识别所有屏幕",
-            Self::ShowScreenStatus => "查看当前屏幕状态",
+            Self::ShowScreenStatus => "查看全局屏幕状态",
             Self::ShowWebQr => "主屏显示网页连接二维码",
             Self::RightClick => "模拟鼠标右键",
+            _ => return self.describe_tier1_web_admin_label(),
+        })
+    }
+
+    /// Labels for the Tier-1 Web-admin global hotkey actions (split out to keep complexity in budget).
+    fn describe_tier1_web_admin_label(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::ApprovePendingOnce => "允许队首待审批（一次）",
+            Self::DenyPendingRequest => "拒绝队首待审批",
+            Self::UndoLastAnnotation => "撤销当前屏上一笔涂鸦",
+            Self::TogglePauseWebViewers => "暂停 / 恢复网页观众接入",
+            Self::RevokeActiveWebController => "收回当前网页主控权",
             _ => return None,
         })
     }
@@ -1987,7 +2009,12 @@ impl GlobalHotkeyAction {
             | Self::TogglePrivacyBlur
             | Self::IdentifyDisplays
             | Self::ShowScreenStatus
-            | Self::ShowWebQr => return None,
+            | Self::ShowWebQr
+            | Self::ApprovePendingOnce
+            | Self::DenyPendingRequest
+            | Self::UndoLastAnnotation
+            | Self::TogglePauseWebViewers
+            | Self::RevokeActiveWebController => return None,
             Self::TogglePause => GestureAction::TogglePause,
             Self::Disconnect => GestureAction::Disconnect,
             Self::ToggleInput => GestureAction::ToggleInput,
@@ -2220,7 +2247,8 @@ pub struct HostHudConfig {
     /// Show transient host-only OSD toast for global hotkeys, edge/bent gestures & viewer requests.
     #[serde(default = "default_true")]
     pub show_osd: bool,
-    /// Show compact host-only corner badge when remote viewers are watching or controlling a screen.
+    /// Retained for YAML backward compatibility; persistent watching badges are no longer drawn
+    /// so ordinary web viewing leaves `IDHostHudPanel` completely destroyed.
     #[serde(default = "default_true")]
     pub show_share_badge: bool,
     /// Show expanding click ripples in collaboration layer when remote keyboard/mouse mode clicks.
@@ -3621,7 +3649,7 @@ gestures:
         // Hotkey actions: ShowScreenStatus + updated TogglePrivacyBlur label
         assert_eq!(
             GlobalHotkeyAction::ShowScreenStatus.describe(),
-            "查看当前屏幕状态"
+            "查看全局屏幕状态"
         );
         assert!(GlobalHotkeyAction::ShowScreenStatus.to_gesture_action().is_none());
         let ss_json = serde_json::to_string(&GlobalHotkeyAction::ShowScreenStatus).unwrap();
@@ -3635,6 +3663,45 @@ gestures:
         );
         let blur_json = serde_json::to_string(&GlobalHotkeyAction::TogglePrivacyBlur).unwrap();
         assert_eq!(blur_json, r#"{"kind":"toggle_privacy_blur"}"#);
+
+        // Tier-1 Web/approval global hotkey actions: snake_case serde round-trip + labels + Host-only
+        let tier1_cases: [(GlobalHotkeyAction, &str, &str); 5] = [
+            (
+                GlobalHotkeyAction::ApprovePendingOnce,
+                "approve_pending_once",
+                "允许队首待审批（一次）",
+            ),
+            (
+                GlobalHotkeyAction::DenyPendingRequest,
+                "deny_pending_request",
+                "拒绝队首待审批",
+            ),
+            (
+                GlobalHotkeyAction::UndoLastAnnotation,
+                "undo_last_annotation",
+                "撤销当前屏上一笔涂鸦",
+            ),
+            (
+                GlobalHotkeyAction::TogglePauseWebViewers,
+                "toggle_pause_web_viewers",
+                "暂停 / 恢复网页观众接入",
+            ),
+            (
+                GlobalHotkeyAction::RevokeActiveWebController,
+                "revoke_active_web_controller",
+                "收回当前网页主控权",
+            ),
+        ];
+        for (mut action, snake, label) in tier1_cases {
+            assert_eq!(action.describe(), label);
+            assert!(action.to_gesture_action().is_none());
+            assert!(!action.requires_host_input());
+            action.validate_and_normalize().unwrap();
+            let json = serde_json::to_string(&action).unwrap();
+            assert_eq!(json, format!(r#"{{"kind":"{snake}"}}"#));
+            let back: GlobalHotkeyAction = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, action);
+        }
 
         // hotkey_record_cancel_key: empty allowed, single & combo canonicalized lowercase, invalid rejected
         assert_eq!(normalize_hotkey_record_cancel_key("").unwrap(), "");

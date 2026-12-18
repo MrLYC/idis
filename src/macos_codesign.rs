@@ -179,6 +179,22 @@ pub fn render_explicit_local_requirement(bundle_id: &str, cert_sha1_hex: &str) -
     )
 }
 
+/// True when a `Policy OID` line of `security dump-trust-settings` denotes the code-signing
+/// policy. macOS renders it in several equivalent forms (`codeSign`, `Apple Code Signing`,
+/// `1.2.840.113635.100.1.61`), so compare on a space/underscore/dash-stripped lowercase form.
+fn policy_line_is_code_signing(line: &str) -> bool {
+    // Raw code-signing policy OID (1.2.840.113635.100.1.61) as printed by some macOS builds.
+    if line.contains("1.2.840.113635.100.1.61") {
+        return true;
+    }
+    let compact: String = line
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '_' | '-' | '\t'))
+        .collect();
+    compact.contains("codesign") || compact.contains("codesigning")
+}
+
 /// Check whether `security dump-trust-settings -d` (macOS System/Admin trust domain, which root
 /// `tccd` consults for Screen Recording & Accessibility) contains a non-denied code-signing trust
 /// entry for `cert_cn`.
@@ -221,7 +237,7 @@ pub fn dump_trust_settings_has_codesign_root(dump: &str, cert_cn: &str) -> bool 
             saw_deny = true;
         } else if line.starts_with("Policy OID") {
             saw_policy = true;
-            if line.to_ascii_lowercase().contains("code sign") {
+            if policy_line_is_code_signing(line) {
                 saw_codesign_policy = true;
             }
         }
@@ -1148,6 +1164,51 @@ Cert 0: idis Local Code Signing
 "#;
         assert!(!dump_trust_settings_has_codesign_root(
             dump_wrong_policy,
+            DEFAULT_LOCAL_CERT_NAME
+        ));
+    }
+
+    #[test]
+    fn dump_trust_settings_accepts_real_macos_codesign_renderings() {
+        // `security add-trusted-cert -p codeSign` renders the policy as `codeSign` (no space),
+        // which the legacy "code sign" substring check missed -> persistent false negative.
+        let dump_compact = r#"Trust Settings for Admin Domain:
+Number of trusted certs: 1
+Cert 0: idis Local Code Signing
+   Number of trust settings : 1
+   Trust Setting 0:
+      Policy OID            : codeSign
+      Allowed Error         : CSSMERR_TP_CERT_EXPIRED
+      Result Type           : kSecTrustSettingsResultTrustAsRoot
+"#;
+        assert!(dump_trust_settings_has_codesign_root(
+            dump_compact,
+            DEFAULT_LOCAL_CERT_NAME
+        ));
+
+        // Some macOS builds render the raw code-signing policy OID.
+        let dump_oid = r#"Cert 0: idis Local Code Signing
+   Trust Setting 0:
+      Policy OID            : 1.2.840.113635.100.1.61
+      Result Type           : kSecTrustSettingsResultTrustRoot
+"#;
+        assert!(dump_trust_settings_has_codesign_root(
+            dump_oid,
+            DEFAULT_LOCAL_CERT_NAME
+        ));
+
+        // Untargeted cert must not match, and a Deny on the target cert stays negative.
+        let dump_other_cert = r#"Cert 0: Some Other Root
+   Trust Setting 0:
+      Policy OID            : codeSign
+      Result Type           : kSecTrustSettingsResultTrustRoot
+Cert 1: idis Local Code Signing
+   Trust Setting 0:
+      Policy OID            : codeSign
+      Result Type           : kSecTrustSettingsResultDeny
+"#;
+        assert!(!dump_trust_settings_has_codesign_root(
+            dump_other_cert,
             DEFAULT_LOCAL_CERT_NAME
         ));
     }

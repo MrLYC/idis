@@ -1001,6 +1001,7 @@ struct WsStreamSession<'a> {
     last_sent_control: bool,
     last_sent_can_toggle: bool,
     last_sent_cursor_enabled: bool,
+    last_sent_cursor_forced_vd: bool,
     initial_annot_ver: u64,
     last_sent_annot_ver: u64,
     last_sent_annot_screen: String,
@@ -1378,28 +1379,37 @@ impl<'a> WsStreamSession<'a> {
 
     // 2d) Client-side cursor mode (`cursor_mode` JSON edge notification).
     //     Active when `web_client_cursor` hides the server OS cursor in video so the browser
-    //     keeps its own native cursor visible without bitmap overlay polling.
+    //     keeps its own native cursor visible without bitmap overlay polling. Virtual displays
+    //     always force server-rendered cursor (`forced: true`) to avoid dual-cursor conflicts.
     fn sync_cursor_mode_state(&mut self, cur_lock_paused: bool) -> bool {
         let cur_tab_hidden = self.transport.tab_hidden.load(Ordering::Acquire);
-        let cur_cursor_enabled = if cur_lock_paused || cur_tab_hidden {
+        let cur_forced_vd = self
+            .state
+            .registry
+            .is_web_viewer_virtual_display_target(self.viewer_id);
+        let cur_cursor_enabled = if cur_lock_paused || cur_tab_hidden || cur_forced_vd {
             false
         } else {
             self.state
                 .registry
                 .is_web_viewer_client_cursor_enabled(self.viewer_id)
         };
-        if cur_cursor_enabled == self.last_sent_cursor_enabled {
+        if cur_cursor_enabled == self.last_sent_cursor_enabled
+            && cur_forced_vd == self.last_sent_cursor_forced_vd
+        {
             return true;
         }
         let meta = serde_json::json!({
             "type": "cursor_mode",
             "enabled": cur_cursor_enabled,
+            "forced": cur_forced_vd,
         })
         .to_string();
         if !self.send_text_checked(meta.as_bytes()) {
             return false;
         }
         self.last_sent_cursor_enabled = cur_cursor_enabled;
+        self.last_sent_cursor_forced_vd = cur_forced_vd;
         true
     }
 
@@ -2245,6 +2255,7 @@ pub(super) fn handle_ws_stream(
         last_sent_control: false,
         last_sent_can_toggle: false,
         last_sent_cursor_enabled: false,
+        last_sent_cursor_forced_vd: false,
         initial_annot_ver: state.registry.annotation_version(),
         last_sent_annot_ver: 0,
         last_sent_annot_screen: String::new(),

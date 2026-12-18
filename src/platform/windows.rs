@@ -4,6 +4,9 @@ use crate::platform::ffmpeg_capture::{
     parse_ddagrab_probed_dimensions, ContentViewport, FfmpegPipelineSpec, FfmpegProcess,
 };
 use crate::platform::mdns::publish_mdns;
+use crate::platform::touch_cursor::{
+    TouchCursorAnchor, TouchRestorePoint, TOUCH_POSITION_TOLERANCE_PX, TOUCH_RESTORE_DELAY_MS,
+};
 use crate::platform::{
     bounded_frame_channel, clamp_pixel_dimensions, evaluate_windows_firewall_rules_for_exe,
     latest_frame_channel, BonjourHandle, CaptureHandle, CaptureParams, CursorState, DisplayBackend,
@@ -714,7 +717,7 @@ fn select_initial_capture_source(
     }
 }
 
-fn map_monitor_point_to_win32_abs(
+fn map_monitor_point_to_px(
     src_rect: CaptureRect,
     vp: ContentViewport,
     x: f64,
@@ -726,15 +729,43 @@ fn map_monitor_point_to_win32_abs(
     let max_dy = src_rect.height.saturating_sub(1) as f64;
     let px = src_rect.x as f64 + rel_x * max_dx;
     let py = src_rect.y as f64 + rel_y * max_dy;
+    (px.round() as i32, py.round() as i32)
+}
 
+fn win32_px_to_abs(px: i32, py: i32) -> (i32, i32) {
     let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) } as f64;
     let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) } as f64;
     let vw = (unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(2) - 1) as f64;
     let vh = (unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(2) - 1) as f64;
 
-    let nx = (((px - vx) * 65535.0) / vw).clamp(0.0, 65535.0).round() as i32;
-    let ny = (((py - vy) * 65535.0) / vh).clamp(0.0, 65535.0).round() as i32;
+    let nx = (((px as f64 - vx) * 65535.0) / vw).clamp(0.0, 65535.0).round() as i32;
+    let ny = (((py as f64 - vy) * 65535.0) / vh).clamp(0.0, 65535.0).round() as i32;
     (nx, ny)
+}
+
+fn map_monitor_point_to_win32_abs(
+    src_rect: CaptureRect,
+    vp: ContentViewport,
+    x: f64,
+    y: f64,
+) -> (i32, i32) {
+    let (px, py) = map_monitor_point_to_px(src_rect, vp, x, y);
+    win32_px_to_abs(px, py)
+}
+
+fn send_absolute_cursor_move_px(px: i32, py: i32) {
+    let (nx, ny) = win32_px_to_abs(px, py);
+    let abs = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE;
+    send_mouse_input_raw(nx, ny, abs, 0);
+}
+
+fn query_cursor_px() -> Option<(i32, i32)> {
+    let mut pt = POINT { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut pt) } != 0 {
+        Some((pt.x, pt.y))
+    } else {
+        None
+    }
 }
 
 fn send_mouse_input_raw(dx: i32, dy: i32, flags: u32, mouse_data: u32) {
@@ -886,6 +917,13 @@ fn build_unicode_or_vk_inputs(ch: u16) -> Vec<INPUT> {
     ]
 }
 
+#[derive(Clone, Copy)]
+enum WinTouchPhase {
+    Down,
+    Drag,
+    Up,
+}
+
 enum WinInputCmd {
     MouseAt {
         src_rect: CaptureRect,
@@ -894,6 +932,16 @@ enum WinInputCmd {
         y: f64,
         flags: u32,
         also_right_up: bool,
+    },
+    TouchMouseAt {
+        src_rect: CaptureRect,
+        vp: ContentViewport,
+        x: f64,
+        y: f64,
+        flags: u32,
+        also_right_up: bool,
+        phase: WinTouchPhase,
+        anchor: Arc<Mutex<TouchCursorAnchor>>,
     },
     MouseRaw {
         dx: i32,
@@ -916,117 +964,329 @@ enum WinInputCmd {
     QueryCursor(mpsc::SyncSender<Option<POINT>>),
 }
 
+fn win32_restore_tolerance_px() -> i32 {
+    let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(2) as i64;
+    4 + ((8 * vw) / 65535) as i32
+}
+
+fn handle_win_touch_mouse_at(
+    src_rect: CaptureRect,
+    vp: ContentViewport,
+    x: f64,
+    y: f64,
+    flags: u32,
+    also_right_up: bool,
+    phase: WinTouchPhase,
+    anchor: &Arc<Mutex<TouchCursorAnchor>>,
+) -> Option<(TouchRestorePoint, Arc<Mutex<TouchCursorAnchor>>, Instant)> {
+    let pt = map_monitor_point_to_px(src_rect, vp, x, y);
+    if matches!(phase, WinTouchPhase::Down) {
+        if let Ok(mut a) = anchor.lock() {
+            let _ = a.begin_contact(query_cursor_px());
+        }
+    }
+    let (nx, ny) = win32_px_to_abs(pt.0, pt.1);
+    send_mouse_input_raw(nx, ny, flags, 0);
+    if also_right_up {
+        send_absolute_cursor_move_px(pt.0, pt.1);
+        let abs = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE;
+        send_mouse_input_raw(nx, ny, abs | MOUSEEVENTF_RIGHTUP, 0);
+    }
+    let Ok(mut a) = anchor.lock() else {
+        return None;
+    };
+    a.note_injected(pt);
+    if matches!(phase, WinTouchPhase::Up) {
+        let req = a.end_contact(pt)?;
+        let deadline = Instant::now() + Duration::from_millis(TOUCH_RESTORE_DELAY_MS);
+        Some((req, anchor.clone(), deadline))
+    } else {
+        None
+    }
+}
+
+fn inject_win_key_modified(tx: &mpsc::Sender<WinInputCmd>, key_code: Option<u16>, ch: Option<u16>, modifiers: u8) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn VkKeyScanW(ch: u16) -> i16;
+    }
+    if let Some(vk) = key_code.and_then(map_special_key_to_vk) {
+        let _ = tx.send(WinInputCmd::KeyVk { vk, modifiers });
+    } else if let Some(u) = ch {
+        let ascii = (u as u8).to_ascii_uppercase();
+        if u == 0x20 {
+            let _ = tx.send(WinInputCmd::KeyVk {
+                vk: VK_SPACE,
+                modifiers,
+            });
+        } else if u < 0x80 && (ascii.is_ascii_uppercase() || ascii.is_ascii_digit()) {
+            let _ = tx.send(WinInputCmd::KeyVk {
+                vk: ascii as u16,
+                modifiers,
+            });
+        } else {
+            let scan = unsafe { VkKeyScanW(u) };
+            if scan != -1 {
+                let vk = (scan & 0xFF) as u16;
+                let shift_flag = if (scan & 0x0100) != 0 { KEY_MOD_SHIFT } else { 0 };
+                let _ = tx.send(WinInputCmd::KeyVk {
+                    vk,
+                    modifiers: modifiers | shift_flag,
+                });
+            } else {
+                let _ = tx.send(WinInputCmd::KeyUnicode(u));
+            }
+        }
+    }
+}
+
+fn inject_win_scroll_or_key(tx: &mpsc::Sender<WinInputCmd>, event: &InputEvent) {
+    match *event {
+        InputEvent::Scroll { dx, dy } => {
+            if dy.is_finite() && dy != 0.0 {
+                let delta = (dy.clamp(-500.0, 500.0).round() as i32).saturating_mul(12);
+                let _ = tx.send(WinInputCmd::MouseRaw {
+                    dx: 0,
+                    dy: 0,
+                    flags: MOUSEEVENTF_WHEEL,
+                    mouse_data: delta as u32,
+                });
+            }
+            if dx.is_finite() && dx != 0.0 {
+                let delta = (dx.clamp(-500.0, 500.0).round() as i32).saturating_mul(12);
+                let _ = tx.send(WinInputCmd::MouseRaw {
+                    dx: 0,
+                    dy: 0,
+                    flags: MOUSEEVENTF_HWHEEL,
+                    mouse_data: delta as u32,
+                });
+            }
+        }
+        InputEvent::KeySpecial { key_code } => {
+            if let Some(vk) = map_special_key_to_vk(key_code) {
+                let _ = tx.send(WinInputCmd::KeyVk { vk, modifiers: 0 });
+            }
+        }
+        InputEvent::KeyUnicode { ch } => {
+            let _ = tx.send(WinInputCmd::KeyUnicode(ch));
+        }
+        InputEvent::KeyText { ref text } => {
+            let mut units: Vec<u16> = text.encode_utf16().take(64).collect();
+            if units.last().is_some_and(|&u| (0xD800..=0xDBFF).contains(&u)) {
+                units.pop();
+            }
+            if !units.is_empty() {
+                let _ = tx.send(WinInputCmd::KeyText(units));
+            }
+        }
+        InputEvent::KeyModified {
+            key_code,
+            ch,
+            modifiers,
+        } => inject_win_key_modified(tx, key_code, ch, modifiers),
+        _ => {}
+    }
+}
+
+fn build_win_mouse_cmd(
+    event: &InputEvent,
+    src_rect: CaptureRect,
+    vp: ContentViewport,
+    abs: u32,
+    touch: Option<Arc<Mutex<TouchCursorAnchor>>>,
+) -> Option<WinInputCmd> {
+    let (x, y, flags, also_right_up, phase) = match *event {
+        InputEvent::MouseDown { x, y, right_click, .. } => (
+            x,
+            y,
+            abs
+                | if right_click {
+                    MOUSEEVENTF_RIGHTDOWN
+                } else {
+                    MOUSEEVENTF_LEFTDOWN
+                },
+            right_click,
+            WinTouchPhase::Down,
+        ),
+        InputEvent::MouseMoved { x, y } if touch.is_none() => {
+            (x, y, abs, false, WinTouchPhase::Drag)
+        }
+        InputEvent::MouseDragged { x, y } => (x, y, abs, false, WinTouchPhase::Drag),
+        InputEvent::MouseUp { x, y, .. } => (x, y, abs | MOUSEEVENTF_LEFTUP, false, WinTouchPhase::Up),
+        _ => return None,
+    };
+    Some(match touch {
+        Some(anchor) => WinInputCmd::TouchMouseAt {
+            src_rect,
+            vp,
+            x,
+            y,
+            flags,
+            also_right_up,
+            phase,
+            anchor,
+        },
+        None => WinInputCmd::MouseAt {
+            src_rect,
+            vp,
+            x,
+            y,
+            flags,
+            also_right_up,
+        },
+    })
+}
+
+type PendingWinRestore = (TouchRestorePoint, Arc<Mutex<TouchCursorAnchor>>, Instant);
+
+fn fire_pending_win_restore(pending: &mut Option<PendingWinRestore>) {
+    if let Some((req, anchor, _)) = pending.take() {
+        if let Ok(mut a) = anchor.lock() {
+            if let Some((rx, ry)) = a.take_restore_if_unchanged(
+                query_cursor_px(),
+                req.generation,
+                win32_restore_tolerance_px(),
+            ) {
+                send_absolute_cursor_move_px(rx, ry);
+            }
+        }
+    }
+}
+
+fn handle_win_input_cmd(cmd: WinInputCmd, pending_restore: &mut Option<PendingWinRestore>) -> bool {
+    match cmd {
+        WinInputCmd::MouseAt {
+            src_rect,
+            vp,
+            x,
+            y,
+            flags,
+            also_right_up,
+        } => {
+            let (nx, ny) = map_monitor_point_to_win32_abs(src_rect, vp, x, y);
+            send_mouse_input_raw(nx, ny, flags, 0);
+            if also_right_up {
+                send_absolute_cursor_move_px(nx, ny);
+                let abs = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE;
+                send_mouse_input_raw(nx, ny, abs | MOUSEEVENTF_RIGHTUP, 0);
+            }
+        }
+        WinInputCmd::TouchMouseAt {
+            src_rect,
+            vp,
+            x,
+            y,
+            flags,
+            also_right_up,
+            phase,
+            anchor,
+        } => {
+            *pending_restore = handle_win_touch_mouse_at(
+                src_rect, vp, x, y, flags, also_right_up, phase, &anchor,
+            );
+        }
+        WinInputCmd::MouseRaw {
+            dx,
+            dy,
+            flags,
+            mouse_data,
+        } => {
+            send_mouse_input_raw(dx, dy, flags, mouse_data);
+        }
+        WinInputCmd::KeyVk { vk, modifiers } => {
+            let inputs = build_vk_with_mods_inputs(vk, modifiers);
+            unsafe {
+                SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32);
+            }
+        }
+        WinInputCmd::KeyUnicode(ch) => {
+            let inputs = build_unicode_or_vk_inputs(ch);
+            unsafe {
+                SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32);
+            }
+        }
+        WinInputCmd::KeyText(units) => {
+            for ch in units {
+                let inputs = build_unicode_or_vk_inputs(ch);
+                unsafe {
+                    SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32);
+                }
+            }
+        }
+        WinInputCmd::MoveToCenterIfOutside {
+            src_rect,
+            vp,
+            out_w,
+            out_h,
+        } => {
+            if let Some(pt) = query_cursor_px() {
+                let inside = pt.0 >= src_rect.x
+                    && pt.0 < src_rect.x + src_rect.width as i32
+                    && pt.1 >= src_rect.y
+                    && pt.1 < src_rect.y + src_rect.height as i32;
+                if inside {
+                    return true;
+                }
+            }
+            let (nx, ny) = map_monitor_point_to_win32_abs(
+                src_rect,
+                vp,
+                out_w as f64 * 0.5,
+                out_h as f64 * 0.5,
+            );
+            send_mouse_input_raw(
+                nx,
+                ny,
+                MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE,
+                0,
+            );
+        }
+        WinInputCmd::QueryCursor(reply) => {
+            let res = query_cursor_px().map(|(x, y)| POINT { x, y });
+            let _ = reply.send(res);
+        }
+    }
+    true
+}
+
+fn run_win_input_actor(rx: mpsc::Receiver<WinInputCmd>) {
+    // Dedicated headless thread with zero HWNDs/hooks so `SetThreadDesktop`
+    // switches seamlessly between `WinSta0\Default` and `WinSta0\Winlogon`.
+    let mut pending_restore: Option<PendingWinRestore> = None;
+    loop {
+        let cmd = match pending_restore {
+            Some((_, _, deadline)) => {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(wait) {
+                    Ok(c) => c,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        fire_pending_win_restore(&mut pending_restore);
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            None => match rx.recv() {
+                Ok(c) => c,
+                Err(_) => break,
+            },
+        };
+        if windows_service::is_service_worker_mode() {
+            let _ = windows_service::attach_current_thread_to_input_desktop();
+        }
+        if !handle_win_input_cmd(cmd, &mut pending_restore) {
+            break;
+        }
+    }
+}
+
 fn input_actor_tx() -> &'static mpsc::Sender<WinInputCmd> {
     static TX: OnceLock<mpsc::Sender<WinInputCmd>> = OnceLock::new();
     TX.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<WinInputCmd>();
         let _ = std::thread::Builder::new()
             .name("win-input-actor".to_string())
-            .spawn(move || {
-                // Dedicated headless thread with zero HWNDs/hooks so `SetThreadDesktop`
-                // switches seamlessly between `WinSta0\Default` and `WinSta0\Winlogon`.
-                while let Ok(cmd) = rx.recv() {
-                    if windows_service::is_service_worker_mode() {
-                        let _ = windows_service::attach_current_thread_to_input_desktop();
-                    }
-                    match cmd {
-                        WinInputCmd::MouseAt {
-                            src_rect,
-                            vp,
-                            x,
-                            y,
-                            flags,
-                            also_right_up,
-                        } => {
-                            let (nx, ny) = map_monitor_point_to_win32_abs(src_rect, vp, x, y);
-                            send_mouse_input_raw(nx, ny, flags, 0);
-                            if also_right_up {
-                                let abs =
-                                    MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE;
-                                send_mouse_input_raw(nx, ny, abs | MOUSEEVENTF_RIGHTUP, 0);
-                            }
-                        }
-                        WinInputCmd::MouseRaw {
-                            dx,
-                            dy,
-                            flags,
-                            mouse_data,
-                        } => {
-                            send_mouse_input_raw(dx, dy, flags, mouse_data);
-                        }
-                        WinInputCmd::KeyVk { vk, modifiers } => {
-                            let inputs = build_vk_with_mods_inputs(vk, modifiers);
-                            unsafe {
-                                SendInput(
-                                    inputs.len() as u32,
-                                    inputs.as_ptr(),
-                                    size_of::<INPUT>() as i32,
-                                );
-                            }
-                        }
-                        WinInputCmd::KeyUnicode(ch) => {
-                            let inputs = build_unicode_or_vk_inputs(ch);
-                            unsafe {
-                                SendInput(
-                                    inputs.len() as u32,
-                                    inputs.as_ptr(),
-                                    size_of::<INPUT>() as i32,
-                                );
-                            }
-                        }
-                        WinInputCmd::KeyText(units) => {
-                            for ch in units {
-                                let inputs = build_unicode_or_vk_inputs(ch);
-                                unsafe {
-                                    SendInput(
-                                        inputs.len() as u32,
-                                        inputs.as_ptr(),
-                                        size_of::<INPUT>() as i32,
-                                    );
-                                }
-                            }
-                        }
-                        WinInputCmd::MoveToCenterIfOutside {
-                            src_rect,
-                            vp,
-                            out_w,
-                            out_h,
-                        } => {
-                            let mut pt = POINT { x: 0, y: 0 };
-                            if unsafe { GetCursorPos(&mut pt) } != 0 {
-                                let inside = pt.x >= src_rect.x
-                                    && pt.x < src_rect.x + src_rect.width as i32
-                                    && pt.y >= src_rect.y
-                                    && pt.y < src_rect.y + src_rect.height as i32;
-                                if inside {
-                                    continue;
-                                }
-                            }
-                            let (nx, ny) = map_monitor_point_to_win32_abs(
-                                src_rect,
-                                vp,
-                                out_w as f64 * 0.5,
-                                out_h as f64 * 0.5,
-                            );
-                            send_mouse_input_raw(
-                                nx,
-                                ny,
-                                MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE,
-                                0,
-                            );
-                        }
-                        WinInputCmd::QueryCursor(reply) => {
-                            let mut pt = POINT { x: 0, y: 0 };
-                            let res = if unsafe { GetCursorPos(&mut pt) } != 0 {
-                                Some(pt)
-                            } else {
-                                None
-                            };
-                            let _ = reply.send(res);
-                        }
-                    }
-                }
-            });
+            .spawn(move || run_win_input_actor(rx));
         tx
     })
 }
@@ -1060,6 +1320,7 @@ struct WindowsCaptureHandle {
     inner: Arc<Mutex<WindowsCaptureInner>>,
     watcher_stop: Arc<AtomicBool>,
     watcher_thread: Option<std::thread::JoinHandle<()>>,
+    touch_cursor: Arc<Mutex<TouchCursorAnchor>>,
 }
 
 impl WindowsCaptureInner {
@@ -1459,136 +1720,26 @@ impl CaptureHandle for WindowsCaptureHandle {
     }
 
     fn inject_input(&self, event: &InputEvent) -> Result<()> {
+        self.inject_input_with_sidecar_touch(event, false)
+    }
+
+    fn inject_input_with_sidecar_touch(&self, event: &InputEvent, sidecar_touch: bool) -> Result<()> {
         let (src_rect, vp) = {
             let g = self.inner.lock().unwrap();
             (g.src_rect, g.viewport)
         };
         let tx = input_actor_tx();
         let abs = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE;
-        match *event {
-            InputEvent::MouseDown {
-                x,
-                y,
-                right_click,
-                ..
-            } => {
-                let _ = tx.send(WinInputCmd::MouseAt {
-                    src_rect,
-                    vp,
-                    x,
-                    y,
-                    flags: abs
-                        | if right_click {
-                            MOUSEEVENTF_RIGHTDOWN
-                        } else {
-                            MOUSEEVENTF_LEFTDOWN
-                        },
-                    also_right_up: right_click,
-                });
-            }
-            InputEvent::MouseMoved { x, y } | InputEvent::MouseDragged { x, y } => {
-                let _ = tx.send(WinInputCmd::MouseAt {
-                    src_rect,
-                    vp,
-                    x,
-                    y,
-                    flags: abs,
-                    also_right_up: false,
-                });
-            }
-            InputEvent::MouseUp {
-                x,
-                y,
-                double_click: _,
-            } => {
-                let _ = tx.send(WinInputCmd::MouseAt {
-                    src_rect,
-                    vp,
-                    x,
-                    y,
-                    flags: abs | MOUSEEVENTF_LEFTUP,
-                    also_right_up: false,
-                });
-            }
-            InputEvent::Scroll { dx, dy } => {
-                if dy.is_finite() && dy != 0.0 {
-                    let delta = (dy.clamp(-500.0, 500.0).round() as i32).saturating_mul(12);
-                    let _ = tx.send(WinInputCmd::MouseRaw {
-                        dx: 0,
-                        dy: 0,
-                        flags: MOUSEEVENTF_WHEEL,
-                        mouse_data: delta as u32,
-                    });
-                }
-                if dx.is_finite() && dx != 0.0 {
-                    let delta = (dx.clamp(-500.0, 500.0).round() as i32).saturating_mul(12);
-                    let _ = tx.send(WinInputCmd::MouseRaw {
-                        dx: 0,
-                        dy: 0,
-                        flags: MOUSEEVENTF_HWHEEL,
-                        mouse_data: delta as u32,
-                    });
-                }
-            }
-            InputEvent::KeySpecial { key_code } => {
-                if let Some(vk) = map_special_key_to_vk(key_code) {
-                    let _ = tx.send(WinInputCmd::KeyVk { vk, modifiers: 0 });
-                }
-            }
-            InputEvent::KeyUnicode { ch } => {
-                let _ = tx.send(WinInputCmd::KeyUnicode(ch));
-            }
-            InputEvent::KeyText { ref text } => {
-                let mut units: Vec<u16> = text.encode_utf16().take(64).collect();
-                if units.last().is_some_and(|&u| (0xD800..=0xDBFF).contains(&u)) {
-                    units.pop();
-                }
-                if !units.is_empty() {
-                    let _ = tx.send(WinInputCmd::KeyText(units));
-                }
-            }
-            InputEvent::KeyModified {
-                key_code,
-                ch,
-                modifiers,
-            } => {
-                #[link(name = "user32")]
-                extern "system" {
-                    fn VkKeyScanW(ch: u16) -> i16;
-                }
-                if let Some(vk) = key_code.and_then(map_special_key_to_vk) {
-                    let _ = tx.send(WinInputCmd::KeyVk { vk, modifiers });
-                } else if let Some(u) = ch {
-                    let ascii = (u as u8).to_ascii_uppercase();
-                    if u == 0x20 {
-                        let _ = tx.send(WinInputCmd::KeyVk {
-                            vk: VK_SPACE,
-                            modifiers,
-                        });
-                    } else if u < 0x80 && (ascii.is_ascii_uppercase() || ascii.is_ascii_digit()) {
-                        let _ = tx.send(WinInputCmd::KeyVk {
-                            vk: ascii as u16,
-                            modifiers,
-                        });
-                    } else {
-                        let scan = unsafe { VkKeyScanW(u) };
-                        if scan != -1 {
-                            let vk = (scan & 0xFF) as u16;
-                            let shift_flag = if (scan & 0x0100) != 0 {
-                                KEY_MOD_SHIFT
-                            } else {
-                                0
-                            };
-                            let _ = tx.send(WinInputCmd::KeyVk {
-                                vk,
-                                modifiers: modifiers | shift_flag,
-                            });
-                        } else {
-                            let _ = tx.send(WinInputCmd::KeyUnicode(u));
-                        }
-                    }
-                }
-            }
+        if let Some(cmd) = build_win_mouse_cmd(
+            event,
+            src_rect,
+            vp,
+            abs,
+            sidecar_touch.then(|| self.touch_cursor.clone()),
+        ) {
+            let _ = tx.send(cmd);
+        } else {
+            inject_win_scroll_or_key(tx, event);
         }
         Ok(())
     }
@@ -1646,6 +1797,9 @@ impl CaptureHandle for WindowsCaptureHandle {
 
     fn stop(&mut self) {
         self.watcher_stop.store(true, Ordering::Release);
+        if let Ok(mut a) = self.touch_cursor.lock() {
+            a.cancel();
+        }
         if let Some(t) = self.watcher_thread.take() {
             let _ = t.join();
         }
@@ -2046,6 +2200,7 @@ impl DisplayBackend for WindowsBackend {
             inner,
             watcher_stop,
             watcher_thread,
+            touch_cursor: Arc::new(Mutex::new(TouchCursorAnchor::default())),
         };
         Ok((Box::new(handle), rx))
     }

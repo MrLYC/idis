@@ -15,6 +15,7 @@ pub mod macos;
 #[cfg(not(target_os = "macos"))]
 pub mod mdns;
 pub mod mock;
+pub mod touch_cursor;
 #[cfg(target_os = "windows")]
 pub mod windows;
 #[cfg(target_os = "windows")]
@@ -1126,7 +1127,7 @@ pub trait DisplayBackend: Send + Sync {
     /// Clear & hide all native collaboration overlays.
     fn clear_all_screen_annotations(&self) {}
 
-    /// Push updated Host-only HUD JSON (`NSWindowSharingNone`: draw_pill, share_badge, osd, identify) to `display_id`.
+    /// Push updated Host-only HUD JSON (`NSWindowSharingNone`: status_card, security_alert, qr_card, osd, identify) to `display_id`.
     fn update_host_hud(&self, _display_id: u32, _payload_json: &str) {}
 
     /// Clear & hide all native Host-only HUD overlays.

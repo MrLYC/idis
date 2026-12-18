@@ -27,6 +27,7 @@ const DEFAULT_CTRL_TOGGLE_HOTKEY = { ctrl: true, shift: false, alt: false, meta:
 let controlToggleHotkey: { ctrl: boolean; shift: boolean; alt: boolean; meta: boolean; code: string; key: string } | null = { ...DEFAULT_CTRL_TOGGLE_HOTKEY };
 let controlHotkeyRecording = false;
 let showLocalCursorInControl = true;
+let serverCursorForced = false;
 let pointerInsideVideoContent = true;
 let ctrlLastPtX = 0.5;
 let ctrlLastPtY = 0.5;
@@ -50,31 +51,40 @@ function sendViewerCursorModePref() {
 
 function syncLocalCursorToggleUi() {
   const activeCtrl = isRemoteControlActive();
-  const label = showLocalCursorInControl ? '鼠标：客户端' : '鼠标：服务端';
-  const title = showLocalCursorInControl
-    ? '当前显示客户端（本机浏览器）鼠标；点击切换为「显示服务端鼠标」'
-    : '当前显示服务端（被控主机）鼠标；点击切换为「显示客户端鼠标」';
-  const iconSym = showLocalCursorInControl ? 'vi-pointer' : 'vi-monitor';
-  const btn = document.getElementById('btnToggleLocalCursor');
+  const useClient = showLocalCursorInControl || serverCursorForced;
+  const label = serverCursorForced ? '鼠标：服务端渲染' : (useClient ? '鼠标：客户端' : '鼠标：服务端');
+  const title = serverCursorForced
+    ? '当前为虚拟屏幕：已强制使用服务端画面内嵌光标（避免双光标冲突或光标不可见）'
+    : (useClient
+      ? '当前显示客户端（本机浏览器）鼠标；点击切换为「显示服务端鼠标」'
+      : '当前显示服务端（被控主机）鼠标；点击切换为「显示客户端鼠标」');
+  const iconSym = useClient ? 'vi-pointer' : 'vi-monitor';
+  const btn = document.getElementById('btnToggleLocalCursor') as HTMLButtonElement | null;
   if (btn) {
     setIconUse('btnToggleLocalCursorIcon', iconSym);
     setBtnLabel('btnToggleLocalCursor', 'btnToggleLocalCursorLabel', label);
     btn.title = title;
+    btn.disabled = serverCursorForced;
     btn.setAttribute('aria-label', label);
-    btn.setAttribute('aria-pressed', showLocalCursorInControl ? 'true' : 'false');
-    btn.className = `desktop-cursor-only btn-ico-label${showLocalCursorInControl ? ' primary' : ''}`;
+    btn.setAttribute('aria-pressed', useClient ? 'true' : 'false');
+    btn.className = `desktop-cursor-only btn-ico-label${useClient ? ' primary' : ''}`;
   }
-  const fsBtn = document.getElementById('fsBtnToggleLocalCursor');
+  const fsBtn = document.getElementById('fsBtnToggleLocalCursor') as HTMLButtonElement | null;
   if (fsBtn) {
     setIconUse('fsBtnToggleLocalCursorIcon', iconSym);
     fsBtn.title = title;
+    fsBtn.disabled = serverCursorForced;
     fsBtn.setAttribute('aria-label', label);
-    fsBtn.setAttribute('aria-pressed', showLocalCursorInControl ? 'true' : 'false');
-    fsBtn.className = `desktop-cursor-only fs-icon-btn${showLocalCursorInControl ? ' primary' : ''}${activeCtrl ? '' : ' hidden'}`;
+    fsBtn.setAttribute('aria-pressed', useClient ? 'true' : 'false');
+    fsBtn.className = `desktop-cursor-only fs-icon-btn${useClient ? ' primary' : ''}${activeCtrl ? '' : ' hidden'}`;
   }
 }
 
 function toggleControlLocalCursor() {
+  if (serverCursorForced) {
+    showToast('虚拟屏幕已强制使用服务端画面内嵌光标，避免双光标冲突', 'info');
+    return;
+  }
   showLocalCursorInControl = !showLocalCursorInControl;
   try {
     if (typeof localStorage !== 'undefined') {
@@ -282,19 +292,28 @@ function syncRemoteCursorLocalHide() {
   // so keep the client device's own native cursor visible.
   const hideLocal = isRemoteControlActive()
     && !showLocalCursorInControl
+    && !serverCursorForced
     && !clientCursorEnabled
     && !p2pHostLocked
     && pointerInsideVideoContent;
   stage.classList.toggle('client-cursor-hide-local', hideLocal);
 }
 
-function setClientCursorMode(enabled: boolean) {
+function setClientCursorMode(enabled: boolean, forced = false) {
   clientCursorEnabled = !!enabled;
+  if (!!forced !== serverCursorForced) {
+    serverCursorForced = !!forced;
+    syncLocalCursorToggleUi();
+  }
   syncRemoteCursorLocalHide();
 }
 
 function resetRemoteCursorState() {
   clientCursorEnabled = false;
+  if (serverCursorForced) {
+    serverCursorForced = false;
+    syncLocalCursorToggleUi();
+  }
   syncRemoteCursorLocalHide();
 }
 

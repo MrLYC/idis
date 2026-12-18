@@ -474,7 +474,9 @@ impl SessionRegistry {
             }
         );
 
-        let initial_show_cursor = !self.is_client_cursor();
+        let owns_virtual_display = eff_capture_mode == crate::config::CaptureMode::Extend
+            && self.backend.supports_virtual_display();
+        let initial_show_cursor = owns_virtual_display || !self.is_client_cursor();
         let initial_start_paused = self.is_host_lock_paused_ipad()
             || (cfg!(target_os = "windows")
                 && self.is_host_screen_locked()
@@ -544,8 +546,6 @@ impl SessionRegistry {
             rtt_ms: None,
             unfocused_fps_halved: false,
         }));
-        let owns_virtual_display = eff_capture_mode == crate::config::CaptureMode::Extend
-            && self.backend.supports_virtual_display();
         Ok((
             StartedCapture {
                 cap_id,
@@ -741,7 +741,8 @@ impl SessionRegistry {
             ));
         }
         // Re-sync OS cursor visibility in case `client_cursor` was toggled during blocking `start_capture()` (P2-B3).
-        let want_show_cursor = !self.is_client_cursor();
+        // Virtual displays always composite the host cursor to prevent dual-cursor conflicts.
+        let want_show_cursor = params.initial_show_cursor || !self.is_client_cursor();
         if want_show_cursor != params.initial_show_cursor {
             let hdl_opt = self
                 .sessions

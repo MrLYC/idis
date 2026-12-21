@@ -469,10 +469,51 @@ pub fn is_persistent_codesign_configured() -> bool {
     }
 }
 
+/// Format a single `/usr/bin/security -i` stdin command line so passphrases never appear in `argv`/`ps`.
+/// Rejects control characters (`\r`, `\n`, `\0`) to prevent interactive command injection.
+pub fn format_security_interactive_line(args: &[&str]) -> Result<String> {
+    let mut out = String::new();
+    for (idx, arg) in args.iter().enumerate() {
+        if arg.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n')) {
+            anyhow::bail!("security 交互命令参数包含非法控制字符");
+        }
+        if idx > 0 {
+            out.push(' ');
+        }
+        let needs_quote = arg.is_empty()
+            || arg
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'));
+        if needs_quote {
+            out.push('"');
+            for ch in arg.chars() {
+                if matches!(ch, '"' | '\\') {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+            out.push('"');
+        } else {
+            out.push_str(arg);
+        }
+    }
+    out.push('\n');
+    Ok(out)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn security_interactive_succeeded(exit_ok: bool, stderr: &str) -> bool {
+    exit_ok
+        && !stderr
+            .lines()
+            .any(|l| l.trim_start().starts_with("security:"))
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
-    use std::process::Command;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
 
     fn run_cmd_capture(program: &str, args: &[&str]) -> Result<(bool, String, String)> {
         let out = Command::new(program)
@@ -482,6 +523,38 @@ mod imp {
         let stdout = String::from_utf8_lossy(&out.stdout).to_string();
         let stderr = String::from_utf8_lossy(&out.stderr).to_string();
         Ok((out.status.success(), stdout, stderr))
+    }
+
+    fn run_cmd_with_stdin(
+        program: &str,
+        args: &[&str],
+        stdin_bytes: &[u8],
+    ) -> Result<(bool, String, String)> {
+        let mut child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("启动命令失败: {program}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(stdin_bytes)
+                .with_context(|| format!("写入标准输入失败: {program}"))?;
+        }
+        let out = child
+            .wait_with_output()
+            .with_context(|| format!("等待命令退出失败: {program}"))?;
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        Ok((out.status.success(), stdout, stderr))
+    }
+
+    fn run_security_interactive(subcmd_args: &[&str]) -> Result<(bool, String, String)> {
+        let line = format_security_interactive_line(subcmd_args)?;
+        let (ok, stdout, stderr) =
+            run_cmd_with_stdin("/usr/bin/security", &["-i"], line.as_bytes())?;
+        Ok((security_interactive_succeeded(ok, &stderr), stdout, stderr))
     }
 
     fn cmd_err_detail(stdout: &str, stderr: &str) -> String {
@@ -498,8 +571,7 @@ mod imp {
 
     fn unlock_dedicated_keychain(kc: &Path, pass: &str) -> Result<()> {
         let kc_s = kc.to_string_lossy();
-        let (ok, stdout, stderr) =
-            run_cmd_capture("/usr/bin/security", &["unlock-keychain", "-p", pass, &kc_s])?;
+        let (ok, stdout, stderr) = run_security_interactive(&["unlock-keychain", "-p", pass, &kc_s])?;
         if !ok {
             anyhow::bail!(
                 "解锁签名钥匙串失败 ({}): {}",
@@ -593,26 +665,28 @@ mod imp {
         let key_s = key_path.to_string_lossy();
         let cert_s = cert_path.to_string_lossy();
         let p12_s = p12_path.to_string_lossy();
-        let pass_arg = format!("pass:{p12_pass}");
+        let pass_stdin = format!("{p12_pass}\n");
 
         // OpenSSL 3 requires `-legacy` for macOS Security.framework PKCS#12 import, while
         // macOS built-in LibreSSL rejects `-legacy` and already uses legacy PBE by default.
-        let (ok_legacy, _, _) = run_cmd_capture(
+        let (ok_legacy, _, _) = run_cmd_with_stdin(
             "openssl",
             &[
                 "pkcs12", "-export", "-legacy", "-in", &cert_s, "-inkey", &key_s, "-out", &p12_s,
-                "-passout", &pass_arg,
+                "-passout", "stdin",
             ],
+            pass_stdin.as_bytes(),
         )?;
         if ok_legacy {
             return Ok(());
         }
-        let (ok_std, stdout, stderr) = run_cmd_capture(
+        let (ok_std, stdout, stderr) = run_cmd_with_stdin(
             "openssl",
             &[
                 "pkcs12", "-export", "-in", &cert_s, "-inkey", &key_s, "-out", &p12_s, "-passout",
-                &pass_arg,
+                "stdin",
             ],
+            pass_stdin.as_bytes(),
         )?;
         if !ok_std {
             anyhow::bail!(
@@ -663,7 +737,7 @@ mod imp {
 
         let kc_s = kc.to_string_lossy();
         let (ok_create, stdout, stderr) =
-            run_cmd_capture("/usr/bin/security", &["create-keychain", "-p", &kc_pass, &kc_s])?;
+            run_security_interactive(&["create-keychain", "-p", &kc_pass, &kc_s])?;
         if !ok_create {
             anyhow::bail!(
                 "创建独立签名钥匙串失败: {}",
@@ -717,20 +791,17 @@ mod imp {
             generate_p12_compatible(&key_path, &crt_path, &p12_path, &p12_pass)?;
 
             let p12_s = p12_path.to_string_lossy();
-            let (ok_imp, stdout, stderr) = run_cmd_capture(
-                "/usr/bin/security",
-                &[
-                    "import",
-                    &p12_s,
-                    "-k",
-                    &kc_s,
-                    "-P",
-                    &p12_pass,
-                    "-T",
-                    "/usr/bin/codesign",
-                    "-A",
-                ],
-            )?;
+            let (ok_imp, stdout, stderr) = run_security_interactive(&[
+                "import",
+                &p12_s,
+                "-k",
+                &kc_s,
+                "-P",
+                &p12_pass,
+                "-T",
+                "/usr/bin/codesign",
+                "-A",
+            ])?;
             if !ok_imp {
                 anyhow::bail!(
                     "导入签名证书到钥匙串失败: {}",
@@ -739,18 +810,15 @@ mod imp {
             }
 
             // Allow Apple's codesign binary to access this signing key without GUI dialogs.
-            let (ok_part, stdout, stderr) = run_cmd_capture(
-                "/usr/bin/security",
-                &[
-                    "set-key-partition-list",
-                    "-S",
-                    "apple-tool:,apple:",
-                    "-s",
-                    "-k",
-                    &kc_pass,
-                    &kc_s,
-                ],
-            )?;
+            let (ok_part, stdout, stderr) = run_security_interactive(&[
+                "set-key-partition-list",
+                "-S",
+                "apple-tool:,apple:",
+                "-s",
+                "-k",
+                &kc_pass,
+                &kc_s,
+            ])?;
             if !ok_part {
                 anyhow::bail!(
                     "配置无弹窗签名权限 (set-key-partition-list) 失败: {}",
@@ -1248,5 +1316,29 @@ Cert 1: idis Local Code Signing
         assert_eq!(still_mise, fake_mise_bin.canonicalize().unwrap());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn format_security_interactive_line_quotes_paths_and_rejects_newlines() {
+        let line = format_security_interactive_line(&[
+            "unlock-keychain",
+            "-p",
+            "pa\"ss\\word 1",
+            "/Users/alice/Application Support/idis/idis-codesign.keychain-db",
+        ])
+        .unwrap();
+        assert_eq!(
+            line,
+            "unlock-keychain -p \"pa\\\"ss\\\\word 1\" \"/Users/alice/Application Support/idis/idis-codesign.keychain-db\"\n"
+        );
+        assert!(format_security_interactive_line(&["unlock-keychain", "bad\nline"]).is_err());
+        assert!(format_security_interactive_line(&["unlock-keychain", "bad\rline"]).is_err());
+        assert!(format_security_interactive_line(&["unlock-keychain", "bad\0byte"]).is_err());
+        assert!(security_interactive_succeeded(true, ""));
+        assert!(!security_interactive_succeeded(false, ""));
+        assert!(!security_interactive_succeeded(
+            true,
+            "security: SecKeychainUnlock: The user name or passphrase you entered is not correct."
+        ));
     }
 }

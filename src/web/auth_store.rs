@@ -240,18 +240,21 @@ impl PersistentAuthStore {
         };
         let (rotate_secs, grace_secs) =
             rotation_timing(admin_token, (self.rotate_secs, self.grace_secs));
+        let effective_exp = parsed
+            .exp
+            .min(parsed.iat.saturating_add(max_ttl_secs.max(1)));
         let due = now.saturating_sub(parsed.iat) >= rotate_secs;
-        if !due || self.grace_ids.iter().any(|g| g.jti == parsed.jti) || parsed.exp <= now {
+        if !due || self.grace_ids.iter().any(|g| g.jti == parsed.jti) || effective_exp <= now {
             return (true, None);
         }
         let jti = generate_random_hex(16);
-        let payload = format!("{COOKIE_VERSION}.{jti}.{now}.{}", parsed.exp);
+        let payload = format!("{COOKIE_VERSION}.{jti}.{now}.{effective_exp}");
         let key = self.derive_signing_key(admin_token, admin_token_explicit);
         let sig = hex_lower(&hmac_sha256(&key, payload.as_bytes()));
         self.grace_ids.push(GraceEntry {
             jti: parsed.jti.to_string(),
             until: now.saturating_add(grace_secs),
-            exp: parsed.exp,
+            exp: effective_exp,
         });
         if self.grace_ids.len() > MAX_GRACE_IDS {
             self.flush_grace(now, true);
@@ -260,7 +263,7 @@ impl PersistentAuthStore {
             true,
             Some(RotatedCookie {
                 cookie: format!("{payload}.{sig}"),
-                max_age_secs: parsed.exp - now,
+                max_age_secs: effective_exp - now,
             }),
         )
     }
@@ -423,6 +426,31 @@ mod tests {
         let (mut s, tok) = rot_store();
         let (valid, rot) = vr(&mut s, &tok, T0 + ADMIN_SESSION_ROTATE_SECS - 1);
         assert!(valid && rot.is_none());
+    }
+
+    #[test]
+    fn rotation_clamps_exp_when_ttl_lowered() {
+        let (mut s, tok) = rot_store();
+        let short_ttl = 3600u64;
+        let (v1, r1) = s.verify_and_rotate(&tok, T0 + 900, short_ttl, Some("t"), true);
+        assert!(v1);
+        let r1 = r1.expect("first rotation due");
+        assert_eq!(parse_signed_cookie(&r1.cookie).unwrap().exp, T0 + short_ttl);
+        assert_eq!(r1.max_age_secs, 2700);
+
+        let (v2, r2) = s.verify_and_rotate(&r1.cookie, T0 + 1800, short_ttl, Some("t"), true);
+        assert!(v2);
+        let r2 = r2.expect("second rotation due");
+        assert_eq!(parse_signed_cookie(&r2.cookie).unwrap().exp, T0 + short_ttl);
+        assert_eq!(r2.max_age_secs, 1800);
+
+        let (v3, r3) = s.verify_and_rotate(&r2.cookie, T0 + 2700, short_ttl, Some("t"), true);
+        assert!(v3);
+        let r3 = r3.expect("third rotation due");
+        assert_eq!(parse_signed_cookie(&r3.cookie).unwrap().exp, T0 + short_ttl);
+        assert_eq!(r3.max_age_secs, 900);
+
+        assert!(!s.verify_admin_cookie(&r3.cookie, T0 + short_ttl, short_ttl, Some("t"), true));
     }
 
     #[test]

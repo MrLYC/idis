@@ -513,9 +513,13 @@ pub struct AppConfig {
     #[arg(long, default_value_t = false, help_heading = "Security & Access")]
     pub no_confirm: bool,
 
-    /// Require manual confirmation even for physically connected USB devices (default: false; USB is auto-trusted)
-    #[arg(long, default_value_t = false, help_heading = "Security & Access")]
+    /// Require manual confirmation even for physically connected USB devices (default: true on Windows due to loopback TCP usbmuxd; false on macOS/Linux)
+    #[arg(long, default_value_t = false, conflicts_with = "no_require_usb_confirm", help_heading = "Security & Access")]
     pub require_usb_confirm: bool,
+
+    /// Explicitly allow auto-trusting physically connected USB devices without confirmation (useful on Windows to opt out of default USB confirmation)
+    #[arg(long = "no-require-usb-confirm", default_value_t = false, conflicts_with = "require_usb_confirm", help_heading = "Security & Access")]
+    pub no_require_usb_confirm: bool,
 
     /// Low-power basic mode: allow only already-trusted devices with saved settings, disable Web viewing & P2P, use 4M/15fps eco preset unless overridden, and reduce background polling
     #[arg(long, default_value_t = false, conflicts_with = "no_low_power", help_heading = "Diagnostics & Runtime")]
@@ -659,6 +663,14 @@ fn parse_dynamic_port_range_cli(raw: &str) -> Result<String, String> {
     Ok(format!("{min}-{max}"))
 }
 
+pub fn default_require_usb_confirm_for_os(os: &str) -> bool {
+    os == "windows"
+}
+
+pub fn default_require_usb_confirm() -> bool {
+    default_require_usb_confirm_for_os(std::env::consts::OS)
+}
+
 impl AppConfig {
     pub fn dynamic_port_bounds(&self) -> (u16, u16) {
         crate::user_config::parse_dynamic_port_range(&self.dynamic_port_range).unwrap_or((
@@ -666,9 +678,23 @@ impl AppConfig {
             crate::user_config::DEFAULT_DYNAMIC_PORT_MAX,
         ))
     }
-    /// Physically connected USB devices are trusted automatically unless `--require-usb-confirm` is set.
+
+    /// Whether USB connections require interactive confirmation.
+    /// Defaults to `true` on Windows (where usbmuxd listens on loopback TCP `127.0.0.1:27015`
+    /// accessible to any local process) and `false` on macOS/Linux (system Unix socket).
+    pub fn effective_require_usb_confirm(&self) -> bool {
+        if self.require_usb_confirm {
+            true
+        } else if self.no_require_usb_confirm {
+            false
+        } else {
+            default_require_usb_confirm()
+        }
+    }
+
+    /// Physically connected USB devices are trusted automatically unless USB confirmation is enabled.
     pub fn is_usb_auto_trusted(&self) -> bool {
-        !self.require_usb_confirm
+        !self.effective_require_usb_confirm()
     }
 }
 
@@ -682,8 +708,25 @@ mod tests {
         assert!(!cfg.wifi, "Wi-Fi must be disabled by default (opt-in via --wifi)");
         assert!(!cfg.no_usb, "USB must be enabled by default");
         assert!(!cfg.allow_input, "remote input injection must be disabled by default (opt-in via --allow-input)");
-        assert!(!cfg.require_usb_confirm, "USB devices should be auto-trusted without confirmation by default");
-        assert!(cfg.is_usb_auto_trusted(), "USB devices must be auto-trusted by default");
+        assert_eq!(
+            cfg.effective_require_usb_confirm(),
+            cfg!(windows),
+            "USB confirmation must default to true on Windows and false on macOS/Linux"
+        );
+        assert_eq!(
+            cfg.is_usb_auto_trusted(),
+            !cfg!(windows),
+            "USB auto-trust default must match platform default"
+        );
+        assert!(default_require_usb_confirm_for_os("windows"));
+        assert!(!default_require_usb_confirm_for_os("macos"));
+        assert!(!default_require_usb_confirm_for_os("linux"));
+        let req_usb = AppConfig::try_parse_from(["idis", "--require-usb-confirm"]).unwrap();
+        assert!(req_usb.effective_require_usb_confirm());
+        assert!(!req_usb.is_usb_auto_trusted());
+        let no_req_usb = AppConfig::try_parse_from(["idis", "--no-require-usb-confirm"]).unwrap();
+        assert!(!no_req_usb.effective_require_usb_confirm());
+        assert!(no_req_usb.is_usb_auto_trusted());
         assert!(!cfg.low_power, "low-power mode must be opt-in");
         assert!(!cfg.auto_accept, "auto-accept must be disabled by default");
         assert_eq!(cfg.max_extended_screens, 2, "default max_extended_screens must be 2");

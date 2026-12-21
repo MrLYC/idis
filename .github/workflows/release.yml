@@ -240,6 +240,39 @@ jobs:
         working-directory: artifacts
         run: sha256sum *.tar.gz *.zip > SHA256SUMS.txt
 
+      - name: Sign SHA256SUMS.txt (Ed25519)
+        shell: bash
+        env:
+          SIGNING_KEY_PEM: ${{ secrets.IDIS_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          PINNED_PUB="$(grep -vE '^\s*(#|$)' src/release_pubkey.txt | tr -d '[:space:]' || true)"
+          if [ -n "${SIGNING_KEY_PEM:-}" ]; then
+            KEY_FILE="$RUNNER_TEMP/release-ed25519.pem"
+            PUB_FILE="$RUNNER_TEMP/release-ed25519.pub.pem"
+            SIG_RAW="$RUNNER_TEMP/SHA256SUMS.txt.sig.bin"
+            trap 'rm -f "$KEY_FILE" "$PUB_FILE" "$SIG_RAW"' EXIT
+            umask 077
+            printf '%s\n' "$SIGNING_KEY_PEM" > "$KEY_FILE"
+            chmod 600 "$KEY_FILE"
+            openssl pkey -in "$KEY_FILE" -pubout -out "$PUB_FILE"
+            ACTUAL_PUB="$(openssl pkey -pubin -in "$PUB_FILE" -outform DER | python3 -c 'import sys; d=sys.stdin.buffer.read(); assert len(d)>=32; print(d[-32:].hex())')"
+            if [ -n "$PINNED_PUB" ] && [ "${ACTUAL_PUB,,}" != "${PINNED_PUB,,}" ]; then
+              echo "::error::IDIS_RELEASE_SIGNING_KEY does not match pinned pubkey in src/release_pubkey.txt"
+              exit 1
+            fi
+            openssl pkeyutl -sign -rawin -inkey "$KEY_FILE" -in artifacts/SHA256SUMS.txt -out "$SIG_RAW"
+            openssl pkeyutl -verify -rawin -pubin -inkey "$PUB_FILE" -in artifacts/SHA256SUMS.txt -sigfile "$SIG_RAW"
+            base64 < "$SIG_RAW" | tr -d '\n' > artifacts/SHA256SUMS.txt.sig
+            printf '\n' >> artifacts/SHA256SUMS.txt.sig
+            echo "Signed artifacts/SHA256SUMS.txt with Ed25519 key ($ACTUAL_PUB)."
+          elif [ -n "$PINNED_PUB" ]; then
+            echo "::error::src/release_pubkey.txt pins a release signing key, but secrets.IDIS_RELEASE_SIGNING_KEY is not configured!"
+            exit 1
+          else
+            echo "No Ed25519 signing key pinned or configured; skipping SHA256SUMS.txt.sig generation."
+          fi
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:

@@ -661,7 +661,7 @@ fn resolve_admin_auth(
     listen_ip: IpAddr,
     admin_cookie: Option<&str>,
     secure_attr: &str,
-) -> (bool, bool, bool) {
+) -> (bool, bool, bool, Option<String>) {
     // Strictly isolate Admin vs Viewer privileges by listener port:
     // - Admin port (`ListenerScope::Admin`) serves Admin Console & `/api/admin/*` only.
     // - Viewer port (`ListenerScope::Viewer`, dynamic `0.0.0.0:<random_port>`) serves `/view`,
@@ -671,21 +671,27 @@ fn resolve_admin_auth(
     //   while LAN / proxied / non-loopback `Host` requests require the Admin token.
     // - On `127.0.0.1` Admin bind, passing explicit `--web-admin-token` enforces password login even locally.
     if scope != ListenerScope::Admin {
-        return (false, false, false);
+        return (false, false, false, None);
     }
     let loopback_auto_admin = (!state.admin_token_explicit || !state.web_addr.ip().is_loopback())
         && is_loopback_peer(peer.ip())
         && is_safe_loopback_host(&req.headers, state.web_addr.port(), is_tls);
     if loopback_auto_admin {
-        return (true, false, true);
+        return (true, false, true, None);
     }
-    let (admin_cookie_valid, rotated) = state.verify_admin_cookie_rotating(admin_cookie);
+    let skip_rotate = req.path == "/api/admin/events"
+        || req.path == "/api/admin/screens/ws"
+        || req.path.starts_with("/ws/")
+        || req.path == "/api/admin/logout";
+    let (admin_cookie_valid, rotated) = if skip_rotate {
+        (state.verify_admin_cookie(admin_cookie), None)
+    } else {
+        state.verify_admin_cookie_rotating(admin_cookie)
+    };
     if !admin_cookie_valid && admin_cookie.is_some_and(|c| !c.is_empty()) {
         crate::metrics::inc_auth_invalid_cookie(listen_ip, "admin");
     }
-    // Streaming (SSE) and WebSocket upgrades write their own headers and skip the cookie.
-    let streaming = req.path == "/api/admin/events" || req.path.starts_with("/ws/");
-    if let Some(rot) = rotated.filter(|_| !streaming) {
+    let rotated_cookie = rotated.map(|rot| {
         crate::metrics::inc_admin_session_rotations();
         tracing::debug!("admin session id rotated");
         let hdr = format!(
@@ -693,8 +699,9 @@ fn resolve_admin_auth(
             rot.cookie, rot.max_age_secs
         );
         super::http::set_pending_admin_set_cookie(Some(hdr));
-    }
-    (false, admin_cookie_valid, admin_cookie_valid)
+        rot.cookie
+    });
+    (false, admin_cookie_valid, admin_cookie_valid, rotated_cookie)
 }
 
 fn resolve_viewer_auth(
@@ -752,16 +759,18 @@ fn build_route_ctx(
     let admin_cookie = cookies.remove("idis_admin");
     let viewer_cookie = cookies.remove("idis_view");
     let preview_cookie = cookies.remove("idis_preview");
-    let (loopback_auto_admin, admin_cookie_valid, is_admin) = resolve_admin_auth(
-        scope,
-        peer,
-        &req,
-        &state,
-        is_tls,
-        listen_ip,
-        admin_cookie.as_deref(),
-        secure_attr,
-    );
+    let (loopback_auto_admin, admin_cookie_valid, is_admin, rotated_admin_cookie) =
+        resolve_admin_auth(
+            scope,
+            peer,
+            &req,
+            &state,
+            is_tls,
+            listen_ip,
+            admin_cookie.as_deref(),
+            secure_attr,
+        );
+    let admin_cookie = rotated_admin_cookie.or(admin_cookie);
     let (is_preview, preview_screen, is_viewer_cookie, is_viewer) = resolve_viewer_auth(
         scope,
         &state,
@@ -840,6 +849,21 @@ fn enforce_request_guards(ctx: &mut RouteCtx) -> Result<bool> {
     };
     if !policy.allows_scope(ctx.scope) {
         send_not_found(&mut ctx.stream)?;
+        return Ok(false);
+    }
+    if policy.require_admin
+        && ctx
+            .req
+            .headers
+            .get("sec-fetch-site")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+    {
+        send_json(
+            &mut ctx.stream,
+            "403 Forbidden",
+            &[],
+            &serde_json::json!({ "error": "cross-site admin request rejected" }),
+        )?;
         return Ok(false);
     }
     if policy.require_admin && !ctx.is_admin {
@@ -1255,7 +1279,64 @@ fn promote_admin_screen_browser_controller(ctx: &RouteCtx) {
     ctx.state.grant_web_viewer_once_control(&ctx.viewer_fp);
 }
 
+fn extract_origin_from_url(raw: &str) -> Option<&str> {
+    let s = raw.trim();
+    let scheme_end = s.find("://")?;
+    let after_scheme = &s[scheme_end + 3..];
+    let auth_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let origin = &s[..scheme_end + 3 + auth_end];
+    (!origin.is_empty()).then_some(origin)
+}
+
+fn is_safe_admin_view_navigation(headers: &HashMap<String, String>, is_tls: bool) -> bool {
+    if headers
+        .get("sec-fetch-mode")
+        .is_some_and(|v| !v.trim().eq_ignore_ascii_case("navigate"))
+    {
+        return false;
+    }
+    if headers
+        .get("sec-fetch-dest")
+        .is_some_and(|v| !v.trim().eq_ignore_ascii_case("document"))
+    {
+        return false;
+    }
+    if headers.get("sec-fetch-site").is_some_and(|v| {
+        let s = v.trim();
+        !s.eq_ignore_ascii_case("same-origin") && !s.eq_ignore_ascii_case("none")
+    }) {
+        return false;
+    }
+    if headers.contains_key("origin") && !origin_matches_host(headers, is_tls) {
+        return false;
+    }
+    if !headers.contains_key("sec-fetch-site") {
+        if let Some(referer) = headers.get("referer") {
+            let Some(ref_origin) = extract_origin_from_url(referer) else {
+                return false;
+            };
+            let mut synthetic = headers.clone();
+            synthetic.insert("origin".to_string(), ref_origin.to_string());
+            if !origin_matches_host(&synthetic, is_tls) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn handle_admin_screen_redirect(ctx: &mut RouteCtx) -> Result<()> {
+    if !is_safe_admin_view_navigation(&ctx.req.headers, ctx.stream.is_tls()) {
+        return send_response(
+            &mut ctx.stream,
+            "403 Forbidden",
+            "text/plain; charset=utf-8",
+            &[],
+            b"forbidden",
+        );
+    }
     let screen_id = parse_screen_query_id(ctx.req.query.as_deref());
     if !ctx.is_admin {
         let next = build_screen_next_path(screen_id.as_deref());
@@ -1530,7 +1611,7 @@ fn handle_admin_login(ctx: &mut RouteCtx) -> Result<()> {
         .login_challenges
         .lock()
         .unwrap()
-        .consume(nonce.trim(), Instant::now());
+        .consume(nonce.trim(), ctx.peer.ip(), Instant::now());
     if !fresh {
         return send_admin_login_failure(ctx, "bad_nonce");
     }
@@ -1629,7 +1710,7 @@ fn handle_admin_login_challenge(ctx: &mut RouteCtx) -> Result<()> {
         .login_challenges
         .lock()
         .unwrap()
-        .issue(Instant::now());
+        .issue(ctx.peer.ip(), Instant::now());
     let salt = ctx.state.auth_store.lock().unwrap().login_salt();
     send_json(
         &mut ctx.stream,
@@ -1653,6 +1734,7 @@ fn handle_admin_logout(ctx: &mut RouteCtx) -> Result<()> {
             }
         }
         ctx.state.revoke_admin_cookie(ctx.admin_cookie.as_deref());
+        ctx.state.registry.notify_lifecycle_wakeup();
         ctx.state.sync_viewer_listener();
     }
     let secure_attr = ctx.secure_attr;
@@ -3043,7 +3125,16 @@ fn dispatch_admin_get_route(mut ctx: RouteCtx) -> Result<()> {
         "/api/admin/qr" => handle_admin_qr_get(&mut ctx),
         "/api/admin/state" => handle_admin_state(&mut ctx.stream, &ctx.state),
         "/api/admin/events" => {
-            handle_admin_events(&mut ctx.stream, &ctx.state, &ctx.stop_a, &ctx.stop_g)
+            let sse_cookie = (!ctx.loopback_auto_admin)
+                .then_some(ctx.admin_cookie.as_deref())
+                .flatten();
+            handle_admin_events(
+                &mut ctx.stream,
+                &ctx.state,
+                &ctx.stop_a,
+                &ctx.stop_g,
+                sse_cookie,
+            )
         }
         "/metrics" => handle_admin_metrics(&mut ctx.stream, &ctx.state),
         "/api/admin/config" => handle_admin_config_get(&mut ctx.stream, &ctx.state),

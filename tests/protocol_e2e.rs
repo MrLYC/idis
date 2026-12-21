@@ -120,6 +120,7 @@ fn test_config() -> AppConfig {
         auto_accept: true,
         no_confirm: false,
         require_usb_confirm: false,
+        no_require_usb_confirm: true,
         low_power: false,
         no_low_power: false,
         ping_timeout_secs: 20,
@@ -16442,11 +16443,69 @@ fn admin_session_id_rotates_with_grace_e2e() {
         .unwrap()
         .to_string();
 
+    // Open a popup preview session tied to C1.
+    let mut browse_s = TcpStream::connect(addr).unwrap();
+    browse_s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let browse_body = "{}";
+    write!(
+        browse_s,
+        "POST /api/admin/screens/browse HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nCookie: {c1}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{browse_body}",
+        browse_body.len()
+    )
+    .unwrap();
+    let mut browse_raw = Vec::new();
+    let _ = browse_s.read_to_end(&mut browse_raw);
+    let browse_text = String::from_utf8_lossy(&browse_raw);
+    let browse_json: serde_json::Value =
+        serde_json::from_str(browse_text.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let preview_path = browse_json["path"].as_str().expect("browse path");
+    let vaddr = SocketAddr::from(([127, 0, 0, 1], web.viewer_addr().unwrap().port()));
+    let mut redeem_s = TcpStream::connect(vaddr).unwrap();
+    redeem_s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write!(
+        redeem_s,
+        "GET {preview_path} HTTP/1.1\r\nHost: {vaddr}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut redeem_raw = Vec::new();
+    let _ = redeem_s.read_to_end(&mut redeem_raw);
+    let redeem_text = String::from_utf8_lossy(&redeem_raw);
+    let preview_cookie = redeem_text
+        .lines()
+        .find_map(|l| l.strip_prefix("Set-Cookie: "))
+        .filter(|v| v.starts_with("idis_preview="))
+        .map(|v| v.split(';').next().unwrap().to_string())
+        .expect("preview cookie");
+
+    fn read_sse_until(stream: &mut TcpStream, needle: &str) -> String {
+        let mut acc = String::new();
+        let mut buf = [0u8; 512];
+        while !acc.contains(needle) {
+            let n = stream.read(&mut buf).expect("sse read failed");
+            assert!(n > 0, "sse closed before {needle:?}: {acc}");
+            acc.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+        acc
+    }
+
     std::thread::sleep(Duration::from_millis(1300));
+    // SSE must NOT rotate C1 (cannot emit Set-Cookie on an event stream).
+    {
+        let mut sse1 = TcpStream::connect(addr).unwrap();
+        sse1.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(
+            sse1,
+            "GET /api/admin/events HTTP/1.1\r\nHost: {addr}\r\nCookie: {c1}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let head = read_sse_until(&mut sse1, "event: ready");
+        assert!(head.contains("200 OK") && head.contains("event: ready"), "{head}");
+    }
+
     let (code, cookies) = call(addr, "GET", "/api/admin/state", Some(&c1), "");
     assert_eq!(code, 200);
     let hdr = admin_set(&cookies)
-        .expect("rotated Set-Cookie after interval")
+        .expect("rotated Set-Cookie after interval (SSE must not have rotated C1)")
         .clone();
     assert!(
         hdr.contains("HttpOnly")
@@ -16469,6 +16528,62 @@ fn admin_session_id_rotates_with_grace_e2e() {
     std::thread::sleep(Duration::from_millis(2300));
     let (code, _) = call(addr, "GET", "/api/admin/state", Some(&c1), "");
     assert_eq!(code, 401, "old id rejected after grace");
+
+    // Preview popup minted under C1 MUST still be alive (re-linked to C2 on rotation).
+    let preview_logged_in = |cookie: &str| -> bool {
+        let mut s = TcpStream::connect(vaddr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(
+            s,
+            "GET /api/auth/status HTTP/1.1\r\nHost: {vaddr}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw);
+        let json: serde_json::Value =
+            serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap();
+        json["viewer_logged_in"].as_bool().unwrap_or(false)
+    };
+    assert!(
+        preview_logged_in(&preview_cookie),
+        "preview session must survive parent admin cookie rotation"
+    );
+
+    // Logout with C2 must close an active SSE stream promptly and revoke the re-linked preview.
+    let mut sse2 = TcpStream::connect(addr).unwrap();
+    sse2.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    write!(
+        sse2,
+        "GET /api/admin/events HTTP/1.1\r\nHost: {addr}\r\nCookie: {c2}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let init_head = read_sse_until(&mut sse2, "\n\n");
+    let init_head = if init_head.contains("event: ready") {
+        init_head
+    } else {
+        let mut rest = init_head;
+        rest.push_str(&read_sse_until(&mut sse2, "\n\n"));
+        rest
+    };
+    assert!(init_head.contains("event: ready"), "{init_head}");
+
+    let logout_t0 = std::time::Instant::now();
+    let (code, _) = call(addr, "POST", "/api/admin/logout", Some(&c2), "{}");
+    assert_eq!(code, 200);
+    let mut drain_buf = Vec::new();
+    let _ = sse2.read_to_end(&mut drain_buf);
+    assert!(
+        logout_t0.elapsed() < Duration::from_secs(2),
+        "SSE stream must terminate promptly on logout (elapsed={:?})",
+        logout_t0.elapsed()
+    );
+    assert!(
+        web.viewer_addr().is_none(),
+        "logout with rotated cookie C2 must revoke preview session and close ephemeral viewer port"
+    );
+    let (code, _) = call(addr, "GET", "/api/admin/state", Some(&c2), "");
+    assert_eq!(code, 401);
     web.stop();
 }
 
@@ -17355,4 +17470,120 @@ fn global_hotkey_pause_undo_revoke_web_viewers_closed_loop_e2e() {
     drop(ws);
     reg.close_all();
     web.stop();
+}
+
+#[test]
+fn security_audit_adversarial_defenses_e2e() {
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+
+    fn send_raw(addr: SocketAddr, req: &str) -> (u16, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let status = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        (status, text)
+    }
+
+    // A) Loopback auto-admin GET /view CSRF guard + cross-site admin API guard.
+    let mut cfg_a = test_config();
+    cfg_a.max_web_viewers = 0;
+    let reg_a = Arc::new(SessionRegistry::new(cfg_a, Arc::new(MockBackend::new())));
+    let stop_a = Arc::new(AtomicBool::new(false));
+    let mut web_a = start_web_server(
+        "127.0.0.1:0",
+        None,
+        None,
+        reg_a.clone(),
+        LogBuffer::new(),
+        stop_a,
+    )
+    .unwrap();
+    let a = web_a.addr;
+    for extra in [
+        "Sec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: image\r\n",
+        "Sec-Fetch-Site: cross-site\r\n",
+        "Sec-Fetch-Dest: iframe\r\n",
+    ] {
+        let req = format!("GET /view HTTP/1.1\r\nHost: {a}\r\n{extra}Connection: close\r\n\r\n");
+        let (code, _) = send_raw(a, &req);
+        assert_eq!(code, 403, "unsafe GET /view must be rejected ({extra})");
+        assert!(web_a.viewer_addr().is_none(), "viewer port must stay closed");
+        assert_eq!(reg_a.max_web_viewers(), 0);
+        assert!(reg_a.trust_store().list().is_empty());
+    }
+    for path in ["/api/admin/state", "/api/admin/events"] {
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {a}\r\nSec-Fetch-Site: cross-site\r\nConnection: close\r\n\r\n"
+        );
+        let (code, _) = send_raw(a, &req);
+        assert_eq!(code, 403, "cross-site {path} must be rejected");
+    }
+    let ok_view = format!(
+        "GET /view HTTP/1.1\r\nHost: {a}\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\nConnection: close\r\n\r\n"
+    );
+    let (code, _) = send_raw(a, &ok_view);
+    assert_eq!(code, 302);
+    assert!(web_a.viewer_addr().is_some());
+    web_a.stop();
+
+    // B) Viewer login must not clear prior admin brute-force failures.
+    let mut cfg_b = test_config();
+    cfg_b.max_web_viewers = 2;
+    let reg_b = Arc::new(SessionRegistry::new(cfg_b, Arc::new(MockBackend::new())));
+    reg_b.set_auth_fail_cooldown_secs(5);
+    reg_b.set_auth_fail_max_attempts(3);
+    let stop_b = Arc::new(AtomicBool::new(false));
+    let mut web_b = start_web_server(
+        "127.0.0.1:0",
+        Some("sec-adm-pass".to_string()),
+        Some("sec-view-pass".to_string()),
+        reg_b,
+        LogBuffer::new(),
+        stop_b,
+    )
+    .unwrap();
+    let ab = web_b.addr;
+    let vb = SocketAddr::from(([127, 0, 0, 1], web_b.viewer_addr().unwrap().port()));
+    let fail_bodies: Vec<String> = (0..3)
+        .map(|i| login_body(ab, &format!("wrong-{i}")))
+        .collect();
+    for body in &fail_bodies[..2] {
+        let req = format!(
+            "POST /api/admin/login HTTP/1.1\r\nHost: {ab}\r\nOrigin: http://{ab}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        assert_eq!(send_raw(ab, &req).0, 401);
+    }
+    let vbody = r#"{"token":"sec-view-pass"}"#;
+    let vreq = format!(
+        "POST /api/view/login HTTP/1.1\r\nHost: {vb}\r\nOrigin: http://{vb}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{vbody}",
+        vbody.len()
+    );
+    assert_eq!(send_raw(vb, &vreq).0, 200);
+    let last_fail = &fail_bodies[2];
+    let last_req = format!(
+        "POST /api/admin/login HTTP/1.1\r\nHost: {ab}\r\nOrigin: http://{ab}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{last_fail}",
+        last_fail.len()
+    );
+    assert_eq!(send_raw(ab, &last_req).0, 401);
+    let (ban_code, ban_resp) = send_raw(
+        ab,
+        &format!("GET / HTTP/1.1\r\nHost: {ab}\r\nConnection: close\r\n\r\n"),
+    );
+    assert_eq!(ban_code, 302, "viewer login must not reset admin failures");
+    assert!(
+        ban_resp.contains("Location: https://example.com"),
+        "expected ban redirect: {ban_resp}"
+    );
+    web_b.stop();
 }

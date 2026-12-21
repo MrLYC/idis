@@ -349,7 +349,7 @@ pub(super) fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Re
         "ping_timeout_secs": cfg.ping_timeout_secs,
         "idle_exit_secs": cfg.idle_exit_secs,
         "port_idle_close_secs": state.registry.port_idle_close_secs(),
-        "require_usb_confirm": cfg.require_usb_confirm,
+        "require_usb_confirm": cfg.effective_require_usb_confirm(),
         "low_power": state.registry.is_low_power(),
         "auto_accept": cfg.auto_accept,
         "no_confirm": cfg.no_confirm,
@@ -934,6 +934,7 @@ fn apply_security_and_wifi_settings(
     }
     if payload.revoke_all_admin_sessions == Some(true) {
         state.revoke_all_admin_cookies();
+        state.registry.notify_lifecycle_wakeup();
         let _ = state.prune_and_next_preview_reap();
         info!("[web {peer}] Admin rotated persistent login cookie key (revoked all other browser sessions)");
         refresh_admin_cookie = true;
@@ -1302,6 +1303,7 @@ pub(super) fn handle_admin_events(
     state: &Arc<WebState>,
     local_stop: &Arc<AtomicBool>,
     global_stop: &Arc<AtomicBool>,
+    admin_cookie: Option<&str>,
 ) -> Result<()> {
     let mut cur = state.active_admin_sse.load(Ordering::Acquire);
     loop {
@@ -1363,6 +1365,11 @@ pub(super) fn handle_admin_events(
         );
         if local_stop.load(Ordering::Acquire) || global_stop.load(Ordering::Acquire) {
             break;
+        }
+        if let Some(tok) = admin_cookie {
+            if !state.verify_admin_cookie(Some(tok)) {
+                break;
+            }
         }
         let next_sig = snapshot_sig(state);
         if next_sig != last_sig {

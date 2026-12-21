@@ -89,6 +89,7 @@ fn base_config() -> AppConfig {
         auto_accept: true,
         no_confirm: false,
         require_usb_confirm: false,
+        no_require_usb_confirm: true,
         low_power: false,
         no_low_power: false,
         ping_timeout_secs: 20,

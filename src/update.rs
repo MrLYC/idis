@@ -1015,11 +1015,69 @@ fn validate_github_release_url(url: &str) -> Result<()> {
     Ok(())
 }
 
-fn http_get_text(url: &str) -> Result<String> {
+const EMBEDDED_RELEASE_PUBKEY_TXT: &str = include_str!("release_pubkey.txt");
+
+pub(crate) fn parse_release_pubkey_hex(raw: &str) -> Result<Option<[u8; 32]>> {
+    let cleaned: String = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    if cleaned.is_empty() {
+        return Ok(None);
+    }
+    let bytes = crate::util::decode_hex_32(&cleaned)
+        .ok_or_else(|| anyhow!("内嵌发布公钥格式无效（需要 64 位十六进制 Ed25519 公钥）"))?;
+    Ok(Some(bytes))
+}
+
+pub(crate) fn pinned_release_signing_pubkey() -> Result<Option<[u8; 32]>> {
+    if let Some(env_hex) = option_env!("IDIS_RELEASE_PUBKEY_HEX") {
+        if let Some(pk) = parse_release_pubkey_hex(env_hex)? {
+            return Ok(Some(pk));
+        }
+    }
+    parse_release_pubkey_hex(EMBEDDED_RELEASE_PUBKEY_TXT)
+}
+
+/// Parse a `SHA256SUMS.txt.sig` payload (Base64-encoded 64-byte RFC 8032 Ed25519 signature,
+/// ignoring `#` comment lines and surrounding whitespace).
+pub(crate) fn parse_ed25519_sig_text(sig_text: &str) -> Result<[u8; 64]> {
+    use base64::Engine as _;
+    let body: String = sig_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    if body.is_empty() {
+        anyhow::bail!("发布签名文件 SHA256SUMS.txt.sig 为空");
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(body.as_bytes())
+        .context("发布签名 Base64 解码失败")?;
+    let sig: [u8; 64] = decoded
+        .try_into()
+        .map_err(|_| anyhow!("发布签名长度无效（预期 64 字节 Ed25519 签名）"))?;
+    Ok(sig)
+}
+
+pub(crate) fn verify_ed25519_signature(
+    pubkey: &[u8; 32],
+    message: &[u8],
+    sig: &[u8; 64],
+) -> Result<()> {
+    let key = ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, pubkey);
+    key.verify(message, sig)
+        .map_err(|_| anyhow!("发布签名 Ed25519 验签失败，文件可能被篡改，已中止升级"))
+}
+
+fn http_get_bytes(url: &str) -> Result<Vec<u8>> {
     validate_github_release_url(url)?;
     let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
     let accept_header = if url.ends_with(".atom") {
         "Accept: application/atom+xml, application/xml;q=0.9, */*;q=0.8"
+    } else if url.ends_with(".txt") || url.ends_with(".sig") {
+        "Accept: application/octet-stream, text/plain;q=0.9, */*;q=0.8"
     } else {
         "Accept: application/vnd.github+json"
     };
@@ -1049,7 +1107,11 @@ fn http_get_text(url: &str) -> Result<String> {
             String::from_utf8_lossy(&out.stderr).trim()
         );
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(out.stdout)
+}
+
+fn http_get_text(url: &str) -> Result<String> {
+    Ok(String::from_utf8_lossy(&http_get_bytes(url)?).into_owned())
 }
 
 fn http_download_file(url: &str, dest: &Path) -> Result<()> {
@@ -1521,22 +1583,99 @@ fn perform_mise_self_update<F: FnMut(&str)>(
     })
 }
 
+pub(crate) fn validate_archive_entry_paths(listing: &str) -> Result<()> {
+    let mut count = 0usize;
+    for raw in listing.lines() {
+        let entry = raw.trim_end_matches(['\r', '\n']);
+        if entry.is_empty() {
+            continue;
+        }
+        count += 1;
+        if entry.contains('\0') {
+            anyhow::bail!("升级包包含非法空字符路径条目");
+        }
+        let bytes = entry.as_bytes();
+        let has_drive_prefix =
+            bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+        if entry.starts_with('/') || entry.starts_with('\\') || has_drive_prefix {
+            anyhow::bail!("升级包包含非法绝对路径条目: {entry}");
+        }
+        if entry.split(['/', '\\']).any(|seg| seg == "..") {
+            anyhow::bail!("升级包包含非法目录穿越条目: {entry}");
+        }
+    }
+    if count == 0 {
+        anyhow::bail!("升级包内容为空");
+    }
+    Ok(())
+}
+
+fn inspect_tar_archive_paths(archive_path: &Path, gzip: bool) -> Result<bool> {
+    let flag = if gzip { "-tzf" } else { "-tf" };
+    let Ok(out) = Command::new("tar")
+        .args([flag, &archive_path.display().to_string()])
+        .output()
+    else {
+        return Ok(false);
+    };
+    if !out.status.success() {
+        return Ok(false);
+    }
+    let listing = String::from_utf8_lossy(&out.stdout);
+    validate_archive_entry_paths(&listing)?;
+    Ok(true)
+}
+
+pub(crate) fn verify_extracted_binary_containment(
+    extract_dir: &Path,
+    extracted_bin: &Path,
+) -> Result<PathBuf> {
+    let root_meta = std::fs::symlink_metadata(extract_dir).context("无法检查解压目录元数据")?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        anyhow::bail!("解压目录无效或为符号链接");
+    }
+    let rel = extracted_bin
+        .strip_prefix(extract_dir)
+        .map_err(|_| anyhow!("解压二进制路径越界"))?;
+    let mut cur = extract_dir.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        let meta = std::fs::symlink_metadata(&cur)
+            .with_context(|| format!("解压目标缺失或不可访问: {}", cur.display()))?;
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("拒绝使用符号链接路径作为升级文件: {}", cur.display());
+        }
+    }
+    let bin_meta = std::fs::symlink_metadata(extracted_bin).context("无法检查解压二进制元数据")?;
+    if bin_meta.file_type().is_symlink() || !bin_meta.is_file() || bin_meta.len() == 0 {
+        anyhow::bail!("解压后的二进制不是有效的非空常规文件");
+    }
+    let root_canon = canonicalize_clean(extract_dir);
+    let bin_canon = canonicalize_clean(extracted_bin);
+    if !bin_canon.starts_with(&root_canon) {
+        anyhow::bail!("解压后的二进制 canonical 路径逃逸出临时目录");
+    }
+    Ok(bin_canon)
+}
+
 fn extract_release_archive(
     archive_path: &Path,
     extract_dir: &Path,
     asset: &PlatformAsset,
 ) -> Result<()> {
     if asset.is_zip {
-        let tar_ok = Command::new("tar")
-            .args([
-                "-xf",
-                &archive_path.display().to_string(),
-                "-C",
-                &extract_dir.display().to_string(),
-            ])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        let tar_listed = inspect_tar_archive_paths(archive_path, false)?;
+        let tar_ok = tar_listed
+            && Command::new("tar")
+                .args([
+                    "-xf",
+                    &archive_path.display().to_string(),
+                    "-C",
+                    &extract_dir.display().to_string(),
+                ])
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
         if !tar_ok {
             let archive_ps = archive_path.display().to_string().replace('\'', "''");
             let extract_ps = extract_dir.display().to_string().replace('\'', "''");
@@ -1555,6 +1694,9 @@ fn extract_release_archive(
             }
         }
         return Ok(());
+    }
+    if !inspect_tar_archive_paths(archive_path, true)? {
+        anyhow::bail!("校验 {} 目录清单失败", asset.archive_name);
     }
     let tar_out = Command::new("tar")
         .args([
@@ -1576,6 +1718,7 @@ fn download_verify_and_replace_binary<F: FnMut(&str)>(
     tag_name: &str,
     archive_url: &str,
     sums_url: &str,
+    sums_sig_url: Option<&str>,
     exe_canon: &Path,
     on_stage: &mut F,
 ) -> Result<()> {
@@ -1587,7 +1730,21 @@ fn download_verify_and_replace_binary<F: FnMut(&str)>(
         http_download_file(archive_url, &archive_path)?;
 
         on_stage("正在校验安装包 SHA-256 签名...");
-        let sums_text = http_get_text(sums_url)?;
+        let sums_bytes = http_get_bytes(sums_url)?;
+        if let Some(pubkey) = pinned_release_signing_pubkey()? {
+            let sig_url = sums_sig_url.ok_or_else(|| {
+                anyhow!("Release {tag_name} 缺少离线签名文件 SHA256SUMS.txt.sig，拒绝跳过验签")
+            })?;
+            on_stage("正在校验发行版 Ed25519 离线签名...");
+            let sig_text = http_get_text(sig_url)?;
+            let sig = parse_ed25519_sig_text(&sig_text)?;
+            verify_ed25519_signature(&pubkey, &sums_bytes, &sig)?;
+        } else {
+            tracing::warn!(
+                "当前构建未内嵌发布 Ed25519 公钥（src/release_pubkey.txt 为空），仅校验 HTTPS + SHA256SUMS.txt"
+            );
+        }
+        let sums_text = String::from_utf8_lossy(&sums_bytes);
         let expected_sha = lookup_sha256_in_sums(&sums_text, asset.archive_name).ok_or_else(|| {
             anyhow!(
                 "SHA256SUMS.txt 中未找到 {} 的校验记录",
@@ -1605,7 +1762,8 @@ fn download_verify_and_replace_binary<F: FnMut(&str)>(
         std::fs::create_dir(&extract_dir)?;
         extract_release_archive(&archive_path, &extract_dir, asset)?;
         let extracted_bin = extract_dir.join(asset.artifact_dir).join(asset.bin_name);
-        replace_binary_in_place(exe_canon, &extracted_bin)?;
+        let verified_bin = verify_extracted_binary_containment(&extract_dir, &extracted_bin)?;
+        replace_binary_in_place(exe_canon, &verified_bin)?;
         Ok(())
     })();
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -1687,12 +1845,17 @@ fn perform_self_update_structured_with_options<F: FnMut(&str)>(
         .find(|a| a.get("name").and_then(|n| n.as_str()) == Some("SHA256SUMS.txt"))
         .and_then(|a| a.get("browser_download_url").and_then(|u| u.as_str()))
         .ok_or_else(|| anyhow!("Release {tag_name} 缺少 SHA256SUMS.txt 校验文件，拒绝跳过校验"))?;
+    let sums_sig_url = assets
+        .iter()
+        .find(|a| a.get("name").and_then(|n| n.as_str()) == Some("SHA256SUMS.txt.sig"))
+        .and_then(|a| a.get("browser_download_url").and_then(|u| u.as_str()));
 
     download_verify_and_replace_binary(
         &asset,
         tag_name,
         archive_url,
         sums_url,
+        sums_sig_url,
         &exe_canon,
         &mut on_stage,
     )?;
@@ -2157,5 +2320,95 @@ fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *idis-windows-x
             "/home/alice/.config/mise:/opt/mise"
         );
         assert_eq!(unix_map["MISE_YES"], "1");
+    }
+
+    #[test]
+    fn validate_archive_entry_paths_blocks_traversal_and_absolute_paths() {
+        assert!(validate_archive_entry_paths("idis-pkg/idis\nidis-pkg/README.md\n").is_ok());
+        assert!(validate_archive_entry_paths("").is_err());
+        assert!(validate_archive_entry_paths("idis-pkg/../evil\n").is_err());
+        assert!(validate_archive_entry_paths("..\\evil.exe\n").is_err());
+        assert!(validate_archive_entry_paths("/etc/passwd\n").is_err());
+        assert!(validate_archive_entry_paths(r"\Windows\System32\evil.dll").is_err());
+        assert!(validate_archive_entry_paths(r"C:\evil.exe").is_err());
+        assert!(validate_archive_entry_paths("idis-pkg/bad\0name").is_err());
+    }
+
+    #[test]
+    fn verify_extracted_binary_containment_accepts_regular_and_rejects_symlink() {
+        let dir = crate::util::create_private_temp_dir("idis-extract-test").unwrap();
+        let pkg = dir.join("pkg");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let bin = pkg.join("idis");
+        std::fs::write(&bin, b"binary-bytes").unwrap();
+        let ok_bin = verify_extracted_binary_containment(&dir, &bin).unwrap();
+        assert_eq!(ok_bin, canonicalize_clean(&bin));
+
+        // Empty file must fail.
+        let empty = pkg.join("empty");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(verify_extracted_binary_containment(&dir, &empty).is_err());
+
+        // Missing file must fail.
+        assert!(verify_extracted_binary_containment(&dir, &pkg.join("missing")).is_err());
+
+        #[cfg(unix)]
+        {
+            let outside = crate::util::create_private_temp_dir("idis-outside-test").unwrap();
+            let target = outside.join("real");
+            std::fs::write(&target, b"outside").unwrap();
+            let sym_bin = pkg.join("sym_idis");
+            std::os::unix::fs::symlink(&target, &sym_bin).unwrap();
+            assert!(verify_extracted_binary_containment(&dir, &sym_bin).is_err());
+
+            let sym_dir = dir.join("sym_pkg");
+            std::os::unix::fs::symlink(&outside, &sym_dir).unwrap();
+            assert!(verify_extracted_binary_containment(&dir, &sym_dir.join("real")).is_err());
+            let _ = std::fs::remove_dir_all(&outside);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ed25519_release_signature_roundtrip_and_tamper_rejection() {
+        use base64::Engine as _;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+
+        let seed = [0x42u8; 32];
+        let kp = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let pub_bytes: [u8; 32] = kp.public_key().as_ref().try_into().unwrap();
+        let pub_txt = format!("# comment\n{}\n", crate::util::hex_lower(&pub_bytes));
+        assert_eq!(parse_release_pubkey_hex(&pub_txt).unwrap(), Some(pub_bytes));
+        assert_eq!(parse_release_pubkey_hex("# only comment\n  \n").unwrap(), None);
+        assert!(parse_release_pubkey_hex("abcd").is_err());
+
+        let msg = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  idis.tar.gz\n";
+        let sig = kp.sign(msg);
+        let sig_b64 = format!(
+            "# sig comment\n{}\n",
+            base64::engine::general_purpose::STANDARD.encode(sig.as_ref())
+        );
+        let parsed_sig = parse_ed25519_sig_text(&sig_b64).unwrap();
+        verify_ed25519_signature(&pub_bytes, msg, &parsed_sig).unwrap();
+
+        // Tampered message must fail.
+        let mut bad_msg = msg.to_vec();
+        bad_msg[0] ^= 0x01;
+        assert!(verify_ed25519_signature(&pub_bytes, &bad_msg, &parsed_sig).is_err());
+
+        // Flipped signature byte must fail.
+        let mut bad_sig = parsed_sig;
+        bad_sig[0] ^= 0x80;
+        assert!(verify_ed25519_signature(&pub_bytes, msg, &bad_sig).is_err());
+
+        // Wrong public key must fail.
+        let other_kp = Ed25519KeyPair::from_seed_unchecked(&[0x99u8; 32]).unwrap();
+        let other_pub: [u8; 32] = other_kp.public_key().as_ref().try_into().unwrap();
+        assert!(verify_ed25519_signature(&other_pub, msg, &parsed_sig).is_err());
+
+        // Malformed / wrong-length sig must fail.
+        assert!(parse_ed25519_sig_text("").is_err());
+        assert!(parse_ed25519_sig_text("not-base64!!!").is_err());
+        assert!(parse_ed25519_sig_text("AAAA").is_err());
     }
 }

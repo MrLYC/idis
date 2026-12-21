@@ -2,6 +2,19 @@
 
 All notable changes to `idis` are documented in this file.
 
+## [v0.8.7] - 2026-12-21
+
+### 安全加固
+- **管理端 `GET /view` 跨站 CSRF 与跨站管理接口拦截**：阻止 `Sec-Fetch-Mode != navigate`、`Sec-Fetch-Dest != document`、`Sec-Fetch-Site: cross-site` 或跨源 `Origin`/`Referer` 触发 `GET /view` 的自动开端口与授信提权，并在全局路由守卫中拒绝 `Sec-Fetch-Site: cross-site` 的管理端 API 请求。
+- **登录挑战 Nonce 按来源 IP 隔离**：`LoginChallengeStore` 对 nonce 绑定规范化来源 IP（含 IPv4-mapped IPv6），限制单 IP 配额（8）并在全局上限时按公平策略淘汰，避免未授权局域网设备刷空全局池导致管理员被误封。
+- **防爆破状态隔离与驱逐保护**：按来源规范化 IP 合并 IPv4-mapped IPv6 桶；分开记录管理端/观看端失败计数与退避层级，防止观看端登录成功清空管理端失败与封禁次数；达到容量上限时优先淘汰未封禁条目并统一使用 `saturating_duration_since`。
+- **管理端 Cookie 轮换 TTL 收紧与流接口安全**：`verify_and_rotate` 按当前 `max_ttl_secs` 收紧 `effective_exp`，避免调小 Cookie 有效期后旧会话无限顺延；流式接口（SSE / WS）与登出跳过轮换并绑定 Cookie 生命周期，轮换时同步更新关联预览会话/票据，登出或全员吊销后立即唤醒并关闭 SSE 流。
+- **自升级压缩包路径穿越与符号链接防护**：解压前校验 `tar` 条目路径（拒绝绝对路径、盘符、空字符与 `..`），替换前强制检查临时解压目录及目标二进制不含符号链接且 canonical 路径严格位于解压目录内。
+- **Windows 默认启用 USB 设备人工确认**：因 Windows `usbmuxd` 监听在本地 TCP `127.0.0.1:27015`（任意同机进程可达），默认将 `require_usb_confirm` 调整为 `true`（新增 `--no-require-usb-confirm` 供显式免确认回退），macOS / Linux 维持默认免确认。
+- **离线 Ed25519 发布签名校验**：复用现有 `ring` 依赖实现 `SHA256SUMS.txt.sig` 的 Ed25519 验签（内嵌公钥位 [src/release_pubkey.txt](src/release_pubkey.txt)，发布流水线支持 `IDIS_RELEASE_SIGNING_KEY` 自动签名并校验密钥一致性，提供 `scripts/setup_release_signing.sh` 本地生成离线密钥）。
+- **macOS 持久签名口令移出命令行参数**：`security` 的 `unlock-keychain` / `create-keychain` / `import` / `set-key-partition-list` 改走 `security -i` 标准输入管道，OpenSSL PKCS#12 导出改走 `-passout stdin`，避免口令在瞬态 `ps` 中暴露。
+- **轮换 Cookie 同请求上下文同步**：`build_route_ctx` 在当次请求触发 Cookie 轮换时同步更新 `ctx.admin_cookie`，防止 `POST /api/admin/screens/browse` 绑定旧宽限 Cookie。
+
 ## [v0.8.6] - 2026-12-18
 
 ### 体验优化与新增能力

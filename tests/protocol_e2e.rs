@@ -18,6 +18,10 @@ use std::thread;
 use std::time::Duration;
 
 
+/// Serialize tests that emit global `IDIS-1205` auth-ban logs so
+/// `brute_force_login_metrics_listen_ip_and_diagnostics_e2e` observes an exact delta.
+static AUTH_BAN_LOG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Challenge-response admin login helpers (the plaintext passcode is never sent).
 fn raw_challenge(connect: std::net::SocketAddr, host: &str) -> (String, String, u32) {
     let req = format!(
@@ -3259,6 +3263,7 @@ fn iter2_usbmux_watcher_lifecycle_split_frames_and_detach_race() {
 
 #[test]
 fn iter2_ws_stream_ippp_failover_mode_switch_p2p_and_security_matrix_e2e() {
+    let _auth_ban_guard = AUTH_BAN_LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use idis::platform::mock::SYNTHETIC_H264_P_FRAME;
     use idis::platform::EncodedFrame;
     use idis::web::{start_web_server, LogBuffer};
@@ -10987,6 +10992,7 @@ fn web_client_cursor_ws_overlay_and_pip_fallback_e2e() {
 
 #[test]
 fn virtual_display_server_cursor_and_security_hud_e2e() {
+    let _auth_ban_guard = AUTH_BAN_LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use idis::config::WebScreenMode;
     use idis::platform::mock::MockBackend;
     use idis::session::SessionRegistry;
@@ -11825,6 +11831,7 @@ fn persistent_admin_cookie_survives_restart_and_honors_configurable_ttl_e2e() {
 
 #[test]
 fn brute_force_login_metrics_listen_ip_and_diagnostics_e2e() {
+    let _auth_ban_guard = AUTH_BAN_LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use idis::web::{start_web_server, LogBuffer, LogBufferLayer};
     use std::io::{Read, Write};
     use std::net::SocketAddr;
@@ -16272,6 +16279,7 @@ fn handshake_policy_decline_and_plaintext_admin_exposure_self_check_e2e() {
 
 #[test]
 fn admin_login_challenge_response_closed_loop_e2e() {
+    let _auth_ban_guard = AUTH_BAN_LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use idis::web::{start_web_server, LogBuffer};
     use std::io::{Read, Write};
 
@@ -16589,6 +16597,7 @@ fn admin_session_id_rotates_with_grace_e2e() {
 
 #[test]
 fn configurable_passcode_backoff_redirect_e2e() {
+    let _auth_ban_guard = AUTH_BAN_LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use idis::web::{start_web_server, LogBuffer};
     use std::io::{Read, Write};
     use std::net::SocketAddr;
@@ -17474,6 +17483,7 @@ fn global_hotkey_pause_undo_revoke_web_viewers_closed_loop_e2e() {
 
 #[test]
 fn security_audit_adversarial_defenses_e2e() {
+    let _auth_ban_guard = AUTH_BAN_LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use idis::web::{start_web_server, LogBuffer};
     use std::io::{Read, Write};
     use std::net::SocketAddr;

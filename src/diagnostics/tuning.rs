@@ -300,17 +300,52 @@ fn recommend_resolution_mismatch(
     })
 }
 
-fn is_slow_decoder_session(s: &SessionTelemetryInput, cfg_fps: u32) -> bool {
+fn compute_effective_target_fps(
+    s: &SessionTelemetryInput,
+    cfg_fps: u32,
+    low_power: bool,
+    low_power_policy: Option<&crate::user_config::LowPowerConfig>,
+) -> u32 {
+    if s.target_fps > 0 {
+        s.target_fps
+    } else if s.unfocused_fps_halved {
+        (cfg_fps / 2).max(1)
+    } else if low_power {
+        match low_power_policy {
+            Some(p) if p.override_video => p.fps.clamp(1, cfg_fps.max(1)),
+            Some(_) => cfg_fps,
+            None => cfg_fps.clamp(1, 15),
+        }
+    } else {
+        cfg_fps
+    }
+}
+
+fn is_slow_decoder_session(
+    s: &SessionTelemetryInput,
+    cfg_fps: u32,
+    low_power: bool,
+    low_power_policy: Option<&crate::user_config::LowPowerConfig>,
+) -> bool {
     let rtt = s.rtt_ms.unwrap_or(0);
-    // Require real RTT buildup or frame drops so static/low-activity ScreenCaptureKit desktops
-    // (naturally lower actual_fps) do not false-positive as a slow client decoder.
+    let effective_target_fps = compute_effective_target_fps(s, cfg_fps, low_power, low_power_policy);
+    // Avoid treating normal 1-frame pipelining on a 2-slot window as saturation.
+    let in_flight_saturated = if s.max_in_flight <= 2 {
+        s.in_flight >= s.max_in_flight
+    } else {
+        s.in_flight >= s.max_in_flight.saturating_sub(1)
+    };
+    let meaningful_drops = s.dropped_frames >= 5
+        && (s.frames_sent == 0 || s.dropped_frames.saturating_mul(100) >= s.frames_sent);
+    // Compare actual_fps against effective_target_fps (accounts for low-power & unfocused halving)
+    // and require real RTT buildup or meaningful drop ratio (not a handful of lifetime drops).
     let low_fps_saturated = s.actual_fps > 0.5
-        && cfg_fps >= 30
-        && s.actual_fps < (cfg_fps as f32) * 0.65
+        && effective_target_fps >= 15
+        && s.actual_fps < (effective_target_fps as f32) * 0.65
         && s.max_in_flight > 0
         && s.in_flight > 0
-        && s.in_flight >= s.max_in_flight.saturating_sub(1).max(1)
-        && (rtt >= 60 || s.dropped_frames >= 5);
+        && in_flight_saturated
+        && (rtt >= 60 || meaningful_drops);
     let usb_high_rtt = s.transport == "usb" && rtt >= 100;
     let low_bw_high_rtt = rtt >= 130 && s.actual_bitrate_kbps > 0 && s.actual_bitrate_kbps <= 6500;
     usb_high_rtt || low_bw_high_rtt || low_fps_saturated
@@ -324,7 +359,7 @@ fn recommend_client_decode_slow(
     let slow_sess = rt
         .ipad_sessions
         .iter()
-        .find(|s| is_slow_decoder_session(s, cfg.fps))?;
+        .find(|s| is_slow_decoder_session(s, cfg.fps, rt.low_power, rt.low_power_policy.as_ref()))?;
     let rtt = slow_sess.rtt_ms.unwrap_or(0);
     let mut changes = Vec::new();
     let mut patch = serde_json::Map::new();

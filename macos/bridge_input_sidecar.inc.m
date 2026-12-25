@@ -129,6 +129,7 @@ static CGPoint id_sidecar_apply_clamped_delta(CGPoint origin, double dx, double 
 }
 
 static void id_sidecar_warp_to_point(CGPoint pt) {
+    id_disable_local_warp_suppression();
     CGDirectDisplayID disp = id_sidecar_display_for_point(pt);
     if (disp != kCGNullDirectDisplay) {
         CGRect b = CGDisplayBounds(disp);
@@ -314,7 +315,7 @@ static void id_sidecar_schedule_park_at_origin(uint64_t expectedGen, uint64_t de
                 gSidecarParkedAtOrigin = YES;
                 gSidecarLastWarpTarget = origin;
                 gSidecarHasLastWarpTarget = YES;
-                id_sidecar_arm_warp_suppress(80);
+                id_sidecar_arm_warp_suppress(35);
                 atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
             }
             os_unfair_lock_unlock(&gSidecarLock);
@@ -362,7 +363,7 @@ static BOOL id_sidecar_should_suppress_post_warp_echo(CGEventRef event, double d
     }
     os_unfair_lock_unlock(&gSidecarLock);
     if (active) {
-        return (deltaMag < 18.0 || deltaMag > 120.0 || nearWarpTarget);
+        return (deltaMag < 2.0 || deltaMag > 120.0 || (nearWarpTarget && deltaMag < 6.0));
     }
     // Do not let non-sidecar synthetic warp echoes (e.g. Web remote control) poison
     // gSidecarLastPhysicalOrigin.
@@ -390,7 +391,7 @@ static void id_sidecar_record_inactive_pointer_event(CGEventType type, CGEventRe
     CGPoint evLoc = CGEventGetLocation(event);
     CGRect mainBounds = CGDisplayBounds(CGMainDisplayID());
     os_unfair_lock_lock(&gSidecarLock);
-    if (type == kCGEventMouseMoved && gSidecarRestoreGuardUntilNs != 0) {
+    if (gSidecarRestoreGuardUntilNs != 0) {
         if (nowNs <= gSidecarRestoreGuardUntilNs) {
             double dist = fabs(evLoc.x - gSidecarRestoreOrigin.x) + fabs(evLoc.y - gSidecarRestoreOrigin.y);
             double deltaMag = fabs(dx) + fabs(dy);
@@ -401,7 +402,8 @@ static void id_sidecar_record_inactive_pointer_event(CGEventType type, CGEventRe
             // Only snap back stale queued HID echoes generated BEFORE the restore warp (their
             // location does not match restoreOrigin + physical delta). A genuine physical flick
             // across the display boundary matches expected and must never be pulled back.
-            if ((wrongDisp || dist > 120.0) && (zeroDelta || (deltaMag < 80.0 && echoDist > 48.0))) {
+            BOOL isStaleEcho = zeroDelta || (echoDist > 48.0 && echoDist > deltaMag * 0.35);
+            if ((wrongDisp || dist > 120.0) && isStaleEcho) {
                 gSidecarRestoreOrigin = id_sidecar_apply_clamped_delta(gSidecarRestoreOrigin, dx, dy);
                 CGPoint clamped = gSidecarRestoreOrigin;
                 id_sidecar_warp_to_point(clamped);
@@ -432,23 +434,30 @@ static void id_sidecar_restore_on_physical_input(CGEventType type, CGEventRef ev
     BOOL stillActive = atomic_exchange_explicit(&gSidecarActive, NO, memory_order_acq_rel);
     CGPoint origin = gSidecarSavedOrigin;
     BOOL parked = gSidecarParkedAtOrigin;
+    BOOL wasWithoutHide = gSidecarRestoreWithoutHide;
     gSidecarButtonDown = NO;
     gSidecarParkedAtOrigin = NO;
     gSidecarRestoreWithoutHide = NO;
     gSidecarTouchGen++;
     if (stillActive) {
         if (!parked) {
-            CGPoint restored = origin;
-            if (type == kCGEventMouseMoved ||
-                type == kCGEventLeftMouseDragged ||
-                type == kCGEventRightMouseDragged ||
-                type == kCGEventOtherMouseDragged) {
-                restored = id_sidecar_apply_clamped_delta(origin, dx, dy);
+            CGPoint evLoc = CGEventGetLocation(event);
+            BOOL movedOffOriginDisp = !id_sidecar_points_on_same_display(evLoc, origin);
+            if (wasWithoutHide && movedOffOriginDisp) {
+                gSidecarRestoreGuardUntilNs = 0;
+            } else {
+                CGPoint restored = origin;
+                if (type == kCGEventMouseMoved ||
+                    type == kCGEventLeftMouseDragged ||
+                    type == kCGEventRightMouseDragged ||
+                    type == kCGEventOtherMouseDragged) {
+                    restored = id_sidecar_apply_clamped_delta(origin, dx, dy);
+                }
+                gSidecarRestoreOrigin = restored;
+                gSidecarRestoreGuardUntilNs = nowNs + (120ULL * NSEC_PER_MSEC);
+                id_sidecar_warp_to_point(restored);
+                CGEventSetLocation(event, restored);
             }
-            gSidecarRestoreOrigin = restored;
-            gSidecarRestoreGuardUntilNs = nowNs + (120ULL * NSEC_PER_MSEC);
-            id_sidecar_warp_to_point(restored);
-            CGEventSetLocation(event, restored);
         } else {
             // Cursor is already parked at Mac origin; let the physical move proceed naturally
             // without warping, and arm a brief guard if the event still carried a stale display/point.
@@ -984,6 +993,18 @@ typedef struct {
     CGPoint globalPt;
 } IDMouseTarget;
 
+static CGEventSourceRef id_injected_mouse_event_source(void) {
+    static dispatch_once_t once;
+    static CGEventSourceRef src = NULL;
+    dispatch_once(&once, ^{
+        src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+        if (src) {
+            CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0);
+        }
+    });
+    return src;
+}
+
 static void id_post_tagged_mouse_event(
     CGEventTapLocation tap,
     CGEventType evType,
@@ -991,7 +1012,7 @@ static void id_post_tagged_mouse_event(
     CGMouseButton button,
     int64_t clickState
 ) {
-    CGEventRef ev = CGEventCreateMouseEvent(NULL, evType, pt, button);
+    CGEventRef ev = CGEventCreateMouseEvent(id_injected_mouse_event_source(), evType, pt, button);
     if (!ev) {
         return;
     }
@@ -1121,27 +1142,35 @@ static void id_inject_mouse_right_click(
     atomic_store_explicit(&ctrl->_suppressRightClickTail, YES, memory_order_release);
     atomic_store_explicit(&gSidecarInTouchInjection, YES, memory_order_release);
     id_warp_cursor_to_display(t->targetDisplay, t->localPt, t->globalPt, t->usedFallback);
-    if (!useSidecar) {
-        id_post_tagged_mouse_event(kCGSessionEventTap, kCGEventMouseMoved, t->globalPt, kCGMouseButtonLeft, 0);
+    id_post_tagged_mouse_event(kCGSessionEventTap, kCGEventMouseMoved, t->globalPt, kCGMouseButtonLeft, 0);
+    if (useSidecar) {
+        os_unfair_lock_lock(&gSidecarLock);
+        id_sidecar_hide_cursor_locked();
+        os_unfair_lock_unlock(&gSidecarLock);
     }
     id_post_tagged_mouse_event(kCGSessionEventTap, kCGEventRightMouseDown, t->globalPt, kCGMouseButtonRight, 0);
     id_post_tagged_mouse_event(kCGSessionEventTap, kCGEventRightMouseUp, t->globalPt, kCGMouseButtonRight, 0);
-    id_sidecar_arm_warp_suppress_at(80, t->globalPt);
+    id_sidecar_arm_warp_suppress_at(40, t->globalPt);
     atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
-    id_sidecar_complete_post(useSidecar, fallbackRestore, fallbackOrigin, touchGen, YES, 45);
+    id_sidecar_complete_post(useSidecar, fallbackRestore, fallbackOrigin, touchGen, YES, 180);
 }
 
 static void id_prepare_cursor_for_mouse_action(const IDMouseTarget *t, int32_t kind, BOOL useSidecar) {
     // Warp cursor onto target display before mouse-down (`kind == 0` / `5`) so WindowServer never
-    // clamps clicks onto the primary Mac display. For drags (`kind == 1`), warp position only
-    // without inserting a stray `kCGEventMouseMoved` that would break AppKit drag sessions.
-    // Under Sidecar touch, skip synthetic `kCGEventMouseMoved` so WindowServer does not unhide the cursor.
+    // clamps clicks onto the primary Mac display. Always post a tagged `kCGEventMouseMoved` before
+    // down so AppKit/Chromium/Electron/Qt hit-testing and NSTrackingArea see the pointer on the
+    // clicked target, then immediately re-assert cursor hiding under Sidecar touch.
+    // For drags (`kind == 1`) and releases (`kind == 2` / `3`), warp position only if the pointer
+    // left the target display so Down/Up never tear across displays.
     if (kind == 0 || kind == 5) {
         id_warp_cursor_to_display(t->targetDisplay, t->localPt, t->globalPt, t->usedFallback);
-        if (!useSidecar) {
-            id_post_tagged_mouse_event(kCGSessionEventTap, kCGEventMouseMoved, t->globalPt, kCGMouseButtonLeft, 0);
+        id_post_tagged_mouse_event(kCGSessionEventTap, kCGEventMouseMoved, t->globalPt, kCGMouseButtonLeft, 0);
+        if (useSidecar) {
+            os_unfair_lock_lock(&gSidecarLock);
+            id_sidecar_hide_cursor_locked();
+            os_unfair_lock_unlock(&gSidecarLock);
         }
-    } else if (kind == 1) {
+    } else if (kind == 1 || kind == 2 || kind == 3) {
         CGEventRef curEv = CGEventCreate(NULL);
         if (curEv) {
             CGPoint curLoc = CGEventGetLocation(curEv);
@@ -1221,10 +1250,10 @@ void id_macos_inject_mouse(
     id_mouse_event_params_for_kind(kind, &evType, &clickState);
     id_post_tagged_mouse_event(kCGSessionEventTap, evType, target.globalPt, kCGMouseButtonLeft, clickState);
 
-    id_sidecar_arm_warp_suppress_at(80, target.globalPt);
+    id_sidecar_arm_warp_suppress_at(40, target.globalPt);
     atomic_store_explicit(&gSidecarInTouchInjection, NO, memory_order_release);
     BOOL isRelease = (kind == 2 || kind == 3);
-    id_sidecar_complete_post(useSidecar, fallbackRestore, fallbackOrigin, touchGen, isRelease, 45);
+    id_sidecar_complete_post(useSidecar, fallbackRestore, fallbackOrigin, touchGen, isRelease, 180);
 }
 
 void id_macos_inject_scroll(void *handle, double dx, double dy, int32_t sidecar_touch) {

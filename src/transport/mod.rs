@@ -138,6 +138,48 @@ pub fn enable_tcp_keepalive(stream: &TcpStream) {
     }
 }
 
+/// Hint the kernel TCP send buffer size (`SO_SNDBUF`) so bursty Retina IDR keyframes never
+/// falsely saturate a small default send buffer (e.g. macOS's 128 KiB default).
+pub fn set_tcp_send_buffer(stream: &TcpStream, size_bytes: usize) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn setsockopt(
+                socket: i32,
+                level: i32,
+                name: i32,
+                value: *const std::ffi::c_void,
+                option_len: u32,
+            ) -> i32;
+        }
+        #[cfg(target_os = "linux")]
+        const SOL_SOCKET: i32 = 1;
+        #[cfg(target_os = "linux")]
+        const SO_SNDBUF: i32 = 7;
+
+        #[cfg(target_os = "macos")]
+        const SOL_SOCKET: i32 = 0xffff;
+        #[cfg(target_os = "macos")]
+        const SO_SNDBUF: i32 = 0x1001;
+
+        let val = size_bytes.min(i32::MAX as usize) as i32;
+        unsafe {
+            let _ = setsockopt(
+                stream.as_raw_fd(),
+                SOL_SOCKET,
+                SO_SNDBUF,
+                (&val as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (stream, size_bytes);
+    }
+}
+
 #[cfg(unix)]
 #[cfg(target_os = "macos")]
 type UnixNfdsT = u32;

@@ -22,6 +22,7 @@ use std::time::Instant;
 use tracing::{info, warn};
 
 mod admin_state;
+mod cluster;
 mod config_presets;
 mod diagnostics_metrics;
 mod screens_viewers;
@@ -387,7 +388,10 @@ fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
         ("GET", "/admin")
         | ("POST", "/api/admin/login")
         | ("POST", "/api/admin/login/challenge")
-        | ("POST", "/api/admin/logout") => Some(ADMIN_PUBLIC),
+        | ("POST", "/api/admin/logout")
+        | ("POST", "/api/peer/pair/request")
+        | ("POST", "/api/peer/pair/poll")
+        | ("POST", "/api/peer/rpc") => Some(ADMIN_PUBLIC),
         ("GET", "/ws/stream")
         | ("POST", "/api/view/login")
         | ("POST", "/api/view/request-approval")
@@ -445,7 +449,16 @@ fn route_policy(method: &str, path: &str) -> Option<RoutePolicy> {
         | ("GET", "/api/admin/system/status")
         | ("POST", "/api/admin/system/check-update")
         | ("POST", "/api/admin/system/update")
-        | ("POST", "/api/admin/daemon/restart") => Some(ADMIN_AUTH),
+        | ("POST", "/api/admin/daemon/restart")
+        | ("POST", "/api/admin/cluster/config")
+        | ("POST", "/api/admin/cluster/pair/start")
+        | ("POST", "/api/admin/cluster/pair/decide")
+        | ("POST", "/api/admin/cluster/peers/remove")
+        | ("POST", "/api/admin/cluster/peers/update")
+        | ("POST", "/api/admin/cluster/peers/refresh")
+        | ("POST", "/api/admin/cluster/display/claim")
+        | ("POST", "/api/admin/cluster/display/switch")
+        | ("POST", "/api/admin/cluster/notify") => Some(ADMIN_AUTH),
         _ => None,
     }
 }
@@ -831,8 +844,9 @@ fn send_invalid_json(stream: &mut WebStream) -> Result<()> {
 }
 
 fn enforce_request_guards(ctx: &mut RouteCtx) -> Result<bool> {
+    let is_peer_api = ctx.req.path.starts_with("/api/peer/");
     if ctx.req.method == "POST"
-        && (!origin_matches_host(&ctx.req.headers, ctx.stream.is_tls())
+        && ((!is_peer_api && !origin_matches_host(&ctx.req.headers, ctx.stream.is_tls()))
             || !is_json_content_type(&ctx.req.headers))
     {
         send_json(
@@ -3338,6 +3352,9 @@ fn dispatch_admin_post_route(ctx: &mut RouteCtx) -> Result<()> {
     {
         return dispatch_admin_post_device_route(ctx);
     }
+    if path.starts_with("/api/admin/cluster/") {
+        return cluster::dispatch_admin_cluster_route(ctx);
+    }
     dispatch_admin_post_config_route(ctx)
 }
 
@@ -3361,6 +3378,9 @@ fn dispatch_route(mut ctx: RouteCtx) -> Result<()> {
         ("POST", "/api/view/login")
         | ("POST", "/api/view/request-approval")
         | ("POST", "/api/view/logout") => handle_viewer_auth_routes(&mut ctx),
+        ("POST", "/api/peer/pair/request")
+        | ("POST", "/api/peer/pair/poll")
+        | ("POST", "/api/peer/rpc") => cluster::dispatch_peer_route(&mut ctx),
         ("GET", _) => dispatch_admin_get_route(ctx),
         ("POST", _) => dispatch_admin_post_route(&mut ctx),
         _ => send_not_found(&mut ctx.stream),
@@ -3474,11 +3494,31 @@ mod route_policy_tests {
             ("POST", "/api/admin/daemon/restart"),
             ("POST", "/api/admin/windows/privacy-blur"),
             ("POST", "/api/admin/displays/identify"),
+            ("POST", "/api/admin/cluster/config"),
+            ("POST", "/api/admin/cluster/pair/start"),
+            ("POST", "/api/admin/cluster/pair/decide"),
+            ("POST", "/api/admin/cluster/peers/remove"),
+            ("POST", "/api/admin/cluster/peers/update"),
+            ("POST", "/api/admin/cluster/peers/refresh"),
+            ("POST", "/api/admin/cluster/display/claim"),
+            ("POST", "/api/admin/cluster/display/switch"),
+            ("POST", "/api/admin/cluster/notify"),
         ] {
             let pol = route_policy(m, path).expect("system/daemon route must be in allowlist");
             assert!(pol.allows_scope(ListenerScope::Admin));
             assert!(!pol.allows_scope(ListenerScope::Viewer));
             assert!(pol.require_admin);
+        }
+
+        for path in [
+            "/api/peer/pair/request",
+            "/api/peer/pair/poll",
+            "/api/peer/rpc",
+        ] {
+            let pol = route_policy("POST", path).expect("peer route must be in allowlist");
+            assert!(pol.allows_scope(ListenerScope::Admin));
+            assert!(!pol.allows_scope(ListenerScope::Viewer));
+            assert!(!pol.require_admin);
         }
 
         assert!(route_policy("POST", "/api/admin/window-rules/upsert").is_none());

@@ -496,9 +496,37 @@ fn spawn_ffmpeg_child(
     spawn_std_ffmpeg_child(spec, args, w, h)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FfmpegStderrLogLevel {
+    Debug,
+    Info,
+    Warn,
+}
+
+fn classify_ffmpeg_stderr_level(
+    trimmed: &str,
+    stopped_intentionally: bool,
+    suppressed_lock_exit: bool,
+) -> FfmpegStderrLogLevel {
+    if stopped_intentionally {
+        return FfmpegStderrLogLevel::Debug;
+    }
+    if suppressed_lock_exit
+        && (trimmed.contains("887a0026")
+            || trimmed.contains("DXGI_ERROR_ACCESS_LOST")
+            || trimmed.contains("AcquireNextFrame failed")
+            || trimmed.contains("Failed to capture image (error 5)"))
+    {
+        return FfmpegStderrLogLevel::Info;
+    }
+    FfmpegStderrLogLevel::Warn
+}
+
 fn spawn_stderr_drain_thread(
     mut err_pipe: Box<dyn Read + Send>,
     last_stderr_bg: Arc<Mutex<Option<String>>>,
+    stop: Arc<AtomicBool>,
+    suppress_close_on_exit: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         // Bound retained stderr to 8 KiB while draining the pipe so noisy FFmpeg stderr
@@ -532,10 +560,32 @@ fn spawn_stderr_drain_thread(
             if let Ok(mut g) = last_stderr_bg.lock() {
                 *g = Some(trimmed.to_string());
             }
-            if total > MAX_STDERR_BYTES {
-                warn!("ffmpeg stderr (truncated to {MAX_STDERR_BYTES}B of {total}B): {trimmed}");
-            } else {
-                warn!("ffmpeg stderr: {trimmed}");
+            let stopped_intentionally = stop.load(Ordering::Acquire);
+            let suppressed_lock_exit =
+                !stopped_intentionally && suppress_close_on_exit.as_ref().is_some_and(|f| f());
+            match classify_ffmpeg_stderr_level(trimmed, stopped_intentionally, suppressed_lock_exit)
+            {
+                FfmpegStderrLogLevel::Debug => {
+                    if total > MAX_STDERR_BYTES {
+                        debug!("ffmpeg stderr (truncated to {MAX_STDERR_BYTES}B of {total}B): {trimmed}");
+                    } else {
+                        debug!("ffmpeg stderr: {trimmed}");
+                    }
+                }
+                FfmpegStderrLogLevel::Info => {
+                    if total > MAX_STDERR_BYTES {
+                        info!("ffmpeg stderr (expected lock transition, truncated to {MAX_STDERR_BYTES}B of {total}B): {trimmed}");
+                    } else {
+                        info!("ffmpeg stderr (expected lock transition): {trimmed}");
+                    }
+                }
+                FfmpegStderrLogLevel::Warn => {
+                    if total > MAX_STDERR_BYTES {
+                        warn!("ffmpeg stderr (truncated to {MAX_STDERR_BYTES}B of {total}B): {trimmed}");
+                    } else {
+                        warn!("ffmpeg stderr: {trimmed}");
+                    }
+                }
             }
         }
     })
@@ -573,11 +623,18 @@ fn handle_unexpected_ffmpeg_exit(
 fn run_ffmpeg_reader_loop(mut ctx: FfmpegReaderCtx) {
     let mut splitter = AnnexBSplitter::new();
     let mut buf = [0u8; 65536];
+    let mut seen_first_idr = false;
     while !ctx.stop.load(Ordering::SeqCst) {
         match ctx.stdout.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 for (au, is_kf) in splitter.push_tagged(&buf[..n]) {
+                    if !seen_first_idr {
+                        if !(is_kf && crate::protocol::annexb::is_self_contained_idr(&au)) {
+                            continue;
+                        }
+                        seen_first_idr = true;
+                    }
                     if !ctx.tx.send_latest(EncodedFrame {
                         width: ctx.width,
                         height: ctx.height,
@@ -642,11 +699,16 @@ impl FfmpegProcess {
         let (args, w, h) = spec.build_args();
         let (child, stdout, stderr) = spawn_ffmpeg_child(spec, &args, w, h, win_desktop)?;
         let last_stderr = Arc::new(Mutex::new(None));
-        let stderr_thread =
-            stderr.map(|err_pipe| spawn_stderr_drain_thread(err_pipe, last_stderr.clone()));
-
         let stop = Arc::new(AtomicBool::new(false));
         let exited = Arc::new(AtomicBool::new(false));
+        let stderr_thread = stderr.map(|err_pipe| {
+            spawn_stderr_drain_thread(
+                err_pipe,
+                last_stderr.clone(),
+                stop.clone(),
+                suppress_close_on_exit.clone(),
+            )
+        });
         let reader_ctx = FfmpegReaderCtx {
             stdout,
             stderr_thread,
@@ -829,5 +891,33 @@ mod tests {
         let sample_stderr = "Input #0, lavfi, from 'ddagrab=output_idx=1':\n  Stream #0:0: Video: wrapped_avframe, d3d11(tv, bgra), 2048x1536 [SAR 1:1 DAR 4:3], 15 tbr\n";
         assert_eq!(parse_ddagrab_probed_dimensions(sample_stderr), Some((2048, 1536)));
         assert_eq!(parse_ddagrab_probed_dimensions("no video stream here"), None);
+    }
+
+    #[test]
+    fn classify_ffmpeg_stderr_level_downgrades_expected_stop_and_lock_transition_noise() {
+        assert_eq!(
+            classify_ffmpeg_stderr_level(
+                "Error submitting a packet to the muxer: Invalid argument",
+                true,
+                false
+            ),
+            FfmpegStderrLogLevel::Debug
+        );
+        assert_eq!(
+            classify_ffmpeg_stderr_level("AcquireNextFrame failed: 887a0026", false, true),
+            FfmpegStderrLogLevel::Info
+        );
+        assert_eq!(
+            classify_ffmpeg_stderr_level("Failed to capture image (error 5)", false, true),
+            FfmpegStderrLogLevel::Info
+        );
+        assert_eq!(
+            classify_ffmpeg_stderr_level("Failed to capture image (error 5)", false, false),
+            FfmpegStderrLogLevel::Warn
+        );
+        assert_eq!(
+            classify_ffmpeg_stderr_level("Unknown encoder h264_foo", false, true),
+            FfmpegStderrLogLevel::Warn
+        );
     }
 }

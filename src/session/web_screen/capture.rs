@@ -155,12 +155,14 @@ impl CustomWebStreamCtx {
     fn handle_frame(
         &self,
         gate: &mut WebFrameGateState,
+        last_disc: &mut u64,
         frame: Arc<EncodedFrame>,
         ov: u64,
     ) -> bool {
         if self.stop_flag.load(Ordering::Acquire) {
             return false;
         }
+        self.sync_discontinuity(last_disc, gate);
         if !gate.accept_frame(
             &frame,
             ov,
@@ -185,10 +187,36 @@ impl CustomWebStreamCtx {
         true
     }
 
-    fn handle_timeout(&self, gate: &mut WebFrameGateState) -> bool {
+    fn sync_discontinuity(&self, last_disc: &mut u64, gate: &mut WebFrameGateState) {
+        let cur_disc = self.frame_rx.discontinuity_gen();
+        if cur_disc == *last_disc {
+            return;
+        }
+        *last_disc = cur_disc;
+        gate.awaiting_idr = true;
+        if let Ok(mut lf) = self.custom_last.lock() {
+            lf.remove(&self.screen_id);
+        }
+        let mut wakers = Vec::new();
+        if let Ok(guard) = self.subs.lock() {
+            for s in guard.iter() {
+                if s.target_screen.as_deref() == Some(self.screen_id.as_str()) {
+                    s.screen_epoch.fetch_add(1, Ordering::AcqRel);
+                    s.tx.clear_pending();
+                    wakers.push(s.tx.waker());
+                }
+            }
+        }
+        for w in wakers {
+            w.wake();
+        }
+    }
+
+    fn handle_timeout(&self, gate: &mut WebFrameGateState, last_disc: &mut u64) -> bool {
         if self.stop_flag.load(Ordering::Acquire) {
             return false;
         }
+        self.sync_discontinuity(last_disc, gate);
         let has_visible = self.subs.lock().ok().is_some_and(|s| {
             s.iter().any(|e| {
                 e.target_screen.as_deref() == Some(self.screen_id.as_str())
@@ -291,16 +319,17 @@ fn cleanup_custom_capture_after_disconnect(
 
 fn run_custom_web_stream_loop(ctx: CustomWebStreamCtx) {
     let mut gate = WebFrameGateState::new();
+    let mut last_disc = ctx.frame_rx.discontinuity_gen();
     let mut unexpected_disconnect = false;
     while !ctx.stop_flag.load(Ordering::SeqCst) {
         match ctx.frame_rx.recv_timeout_shared(Duration::from_millis(200)) {
             Ok((_seq, frame, ov)) => {
-                if !ctx.handle_frame(&mut gate, frame, ov) {
+                if !ctx.handle_frame(&mut gate, &mut last_disc, frame, ov) {
                     break;
                 }
             }
             Err(RecvFrameError::Timeout) => {
-                if !ctx.handle_timeout(&mut gate) {
+                if !ctx.handle_timeout(&mut gate, &mut last_disc) {
                     break;
                 }
             }
@@ -354,7 +383,17 @@ impl StandaloneWebStreamCtx {
             .is_some_and(|s| s.iter().any(|e| e.visible.load(Ordering::Acquire)))
     }
 
-    fn sync_epoch(&self, last_epoch: &mut u64, gate: &mut WebFrameGateState) {
+    fn sync_epoch(&self, last_epoch: &mut u64, last_disc: &mut u64, gate: &mut WebFrameGateState) {
+        let cur_disc = self.frame_rx.discontinuity_gen();
+        if cur_disc != *last_disc {
+            *last_disc = cur_disc;
+            // Upstream FFmpeg hot-swap/restart (e.g. Windows Default <-> Winlogon):
+            // bump `web_source_epoch` so SharedWebMuxer and all viewers cleanly reset to tfdt=0.
+            self.web_source_epoch.fetch_add(1, Ordering::AcqRel);
+            if let Ok(mut lf) = self.last_frame.lock() {
+                *lf = None;
+            }
+        }
         let cur_epoch = self.web_source_epoch.load(Ordering::Acquire);
         if cur_epoch != *last_epoch {
             // Live epoch bump (e.g. host lock-pause -> unlock, or FollowIpad <->
@@ -370,13 +409,14 @@ impl StandaloneWebStreamCtx {
         &self,
         gate: &mut WebFrameGateState,
         last_epoch: &mut u64,
+        last_disc: &mut u64,
         frame: Arc<EncodedFrame>,
         ov: u64,
     ) -> StreamStep {
         if self.stop_flag.load(Ordering::Acquire) {
             return StreamStep::Break;
         }
-        self.sync_epoch(last_epoch, gate);
+        self.sync_epoch(last_epoch, last_disc, gate);
         if !gate.accept_frame(
             &frame,
             ov,
@@ -402,11 +442,16 @@ impl StandaloneWebStreamCtx {
         StreamStep::Continue
     }
 
-    fn handle_timeout(&self, gate: &mut WebFrameGateState, last_epoch: &mut u64) -> bool {
+    fn handle_timeout(
+        &self,
+        gate: &mut WebFrameGateState,
+        last_epoch: &mut u64,
+        last_disc: &mut u64,
+    ) -> bool {
         if self.stop_flag.load(Ordering::Acquire) {
             return false;
         }
-        self.sync_epoch(last_epoch, gate);
+        self.sync_epoch(last_epoch, last_disc, gate);
         if self.is_lock_blocked() {
             gate.awaiting_idr = true;
         }
@@ -593,18 +638,19 @@ fn run_standalone_web_stream_loop(ctx: StandaloneWebStreamCtx) {
     let mut gate = WebFrameGateState::new();
     let mut unexpected_disconnect = false;
     let mut last_epoch = ctx.capture_epoch;
+    let mut last_disc = ctx.frame_rx.discontinuity_gen();
     let mut abr_state = StandaloneAbrState::new(ctx.video_gen.load(Ordering::Acquire));
     while !ctx.stop_flag.load(Ordering::SeqCst) {
         match ctx.frame_rx.recv_timeout_shared(Duration::from_millis(200)) {
             Ok((_seq, frame, ov)) => {
-                match ctx.handle_frame(&mut gate, &mut last_epoch, frame, ov) {
+                match ctx.handle_frame(&mut gate, &mut last_epoch, &mut last_disc, frame, ov) {
                     StreamStep::Continue => {}
                     StreamStep::SkipAbr => continue,
                     StreamStep::Break => break,
                 }
             }
             Err(RecvFrameError::Timeout) => {
-                if !ctx.handle_timeout(&mut gate, &mut last_epoch) {
+                if !ctx.handle_timeout(&mut gate, &mut last_epoch, &mut last_disc) {
                     break;
                 }
             }
@@ -830,8 +876,9 @@ impl SessionRegistry {
                 return Err(e);
             }
         };
-        if self.is_low_power_web_paused() {
-            let _ = cap_handle.set_low_power(true);
+        let lp_flags = self.capture_low_power_flags();
+        if lp_flags != 0 {
+            let _ = cap_handle.set_low_power_flags(lp_flags);
         }
         Ok((cap_handle, frame_rx))
     }

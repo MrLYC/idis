@@ -51,6 +51,39 @@ export function decideInitAction(meta, cur) {
   return { action: 'noop', dimsKey, nextEpoch };
 }
 
+function findActiveGopStart(idrStartTimes, effTime) {
+  for (let i = idrStartTimes.length - 1; i >= 0; i--) {
+    if (idrStartTimes[i] <= effTime + 0.05) return idrStartTimes[i];
+  }
+  return null;
+}
+
+function computeHistoryEvictEnd(start, end, effTime, lastIdrBufferedTime, idrStartTimes) {
+  if (Array.isArray(idrStartTimes) && idrStartTimes.length > 0) {
+    const activeGopStart = findActiveGopStart(idrStartTimes, effTime);
+    if (activeGopStart !== null && activeGopStart > start + 0.25) {
+      return Math.min(effTime - 1.2, activeGopStart - 0.15);
+    }
+    return end - start > 30.0 ? effTime - 1.2 : 0;
+  }
+  if (lastIdrBufferedTime > start + 0.1 && lastIdrBufferedTime <= effTime) {
+    return Math.min(effTime - 1.2, lastIdrBufferedTime - 0.05);
+  }
+  return lastIdrBufferedTime === 0 || end - start > 30.0 ? effTime - 1.2 : 0;
+}
+
+function computeEvictRange(start, effRangeStart, end, effTime, lastIdrBufferedTime, idrStartTimes) {
+  if (effRangeStart > start + 0.5 && effTime >= effRangeStart) {
+    const gapEvictEnd = Math.min(effRangeStart - 0.05, effTime - 0.05);
+    return gapEvictEnd > start + 0.1 ? [start, gapEvictEnd] : null;
+  }
+  if (end - start <= 9.5 || effTime - start <= 3.0) {
+    return null;
+  }
+  const removeEnd = computeHistoryEvictEnd(start, end, effTime, lastIdrBufferedTime, idrStartTimes);
+  return removeEnd > start + 0.5 ? [start, removeEnd] : null;
+}
+
 /**
  * Compute live-edge chase rate / hard seek, playback resume, and IDR-aligned history eviction.
  */
@@ -61,6 +94,7 @@ export function computeChasePlan({
   currentTime,
   playbackRate = 1.0,
   lastIdrBufferedTime = 0,
+  idrStartTimes,
   paused = false,
   userPaused = false,
   forceSeek = false,
@@ -91,22 +125,14 @@ export function computeChasePlan({
   }
 
   const effTime = seekTo !== null ? seekTo : currentTime;
-  let evictRange = null;
-  if (effRangeStart > start + 0.5 && effTime >= effRangeStart) {
-    const gapEvictEnd = Math.min(effRangeStart - 0.05, effTime - 0.05);
-    if (gapEvictEnd > start + 0.1) {
-      evictRange = [start, gapEvictEnd];
-    }
-  } else if (end - start > 9.5 && effTime - start > 3.0) {
-    const idrGuard =
-      lastIdrBufferedTime > start + 0.1 && lastIdrBufferedTime <= effTime
-        ? lastIdrBufferedTime - 0.05
-        : effTime - 1.2;
-    const removeEnd = Math.min(effTime - 1.2, idrGuard);
-    if (removeEnd > start + 0.5) {
-      evictRange = [start, removeEnd];
-    }
-  }
+  const evictRange = computeEvictRange(
+    start,
+    effRangeStart,
+    end,
+    effTime,
+    lastIdrBufferedTime,
+    idrStartTimes,
+  );
 
   return {
     nextRate,
@@ -138,9 +164,15 @@ export function enqueueMediaSegment(queue, kind, payload, awaitingIdr, maxMediaB
   let nextQueue = queue;
   let nextAwaiting = awaitingIdr;
   if (kind === 2) {
+    const prevMediaBacklog = queue.reduce((n, item) => n + (item.kind === 1 ? 0 : 1), 0);
+    const hasQueuedInit = queue.some((item) => item.kind === 1);
     nextAwaiting = false;
-    // Flush stale media frames while keeping any queued init segments strictly ordered.
-    nextQueue = queue.filter((item) => item.kind === 1);
+    // Flush stale queued media frames only when recovering from an IDR wait, crossing an init
+    // segment, or draining a >=4 frame backlog; keep 1-3 contiguous P-frames queued during normal
+    // TCP bursts so incoming IDRs never punch a single-frame gap into `video.buffered`.
+    if (awaitingIdr || hasQueuedInit || prevMediaBacklog >= 4) {
+      nextQueue = queue.filter((item) => item.kind === 1);
+    }
   }
   const mediaBacklog = nextQueue.reduce((n, item) => n + (item.kind === 1 ? 0 : 1), 0);
   if (mediaBacklog >= maxMediaBacklog) {

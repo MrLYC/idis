@@ -696,6 +696,69 @@ impl DisplayBackend for LinuxBackend {
         query_linux_capture_env_status(ffmpeg_path)
     }
 
+    fn list_physical_monitors(&self) -> Vec<crate::platform::PhysicalMonitorInfo> {
+        let Ok(out) = std::process::Command::new("ddcutil")
+            .args(["detect", "--brief"])
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut mons = Vec::new();
+        let mut cur_disp: Option<u32> = None;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("Display ") {
+                cur_disp = rest.trim().parse::<u32>().ok();
+            } else if let Some(disp) = cur_disp {
+                if let Some(model) = trimmed.strip_prefix("Model:") {
+                    let name = model.trim().to_string();
+                    mons.push(crate::platform::PhysicalMonitorInfo {
+                        index: disp,
+                        id: format!("ddcutil:{disp}"),
+                        name: if name.is_empty() {
+                            format!("Display {disp}")
+                        } else {
+                            name
+                        },
+                        ddc_supported: true,
+                        current_input: None,
+                        current_input_label: "未知".to_string(),
+                    });
+                    cur_disp = None;
+                }
+            }
+        }
+        mons
+    }
+
+    fn set_monitor_input(&self, monitor_match: &str, input_code: u8) -> Result<String> {
+        let mons = self.list_physical_monitors();
+        let needle = monitor_match.trim().to_ascii_lowercase();
+        let target = mons.iter().find(|m| {
+            needle.is_empty()
+                || m.name.to_ascii_lowercase().contains(&needle)
+                || m.id.to_ascii_lowercase().contains(&needle)
+        });
+        let disp = target.map(|m| m.index).unwrap_or(1);
+        let disp_s = disp.to_string();
+        let val_s = format!("0x{input_code:02x}");
+        let out = std::process::Command::new("ddcutil")
+            .args(["--display", &disp_s, "setvcp", "60", &val_s])
+            .output()
+            .map_err(|_| anyhow::anyhow!("未找到 ddcutil，无法在 Linux 上执行本机 DDC/CI 切源"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(anyhow::anyhow!("ddcutil 切源失败: {err}"));
+        }
+        Ok(target
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| format!("Display {disp}")))
+    }
+
     fn start_capture(
         &self,
         params: &CaptureParams,

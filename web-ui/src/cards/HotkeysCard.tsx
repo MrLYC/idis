@@ -10,6 +10,7 @@ import type {
   GlobalHotkeyActionKind,
   GlobalHotkeyEntry,
   LastHotkeyInfo,
+  PairedPeerInfo,
 } from '../types';
 
 interface HotkeysCardProps {
@@ -171,6 +172,10 @@ const HOTKEY_ACTION_LABELS: Record<GlobalHotkeyActionKind, string> = {
   identify_displays: '识别所有屏幕',
   show_screen_status: '查看全局屏幕状态',
   show_web_qr: '主屏显示网页连接二维码',
+  toggle_wifi_port: '开关 iPad 无线端口',
+  claim_display: '将共享显示器切回本机',
+  switch_display_to_peer: '将共享显示器切到集群主机',
+  cycle_display_host: '在集群主机间循环切屏',
   approve_pending_once: '允许队首待审批（一次）',
   deny_pending_request: '拒绝队首待审批',
   undo_last_annotation: '撤销当前屏上一笔涂鸦',
@@ -188,6 +193,8 @@ function describeAction(action: GlobalHotkeyAction | string): string {
   const base = HOTKEY_ACTION_LABELS[action.kind] || action.kind;
   if (action.kind === 'apply_preset' && action.preset) return `${base}（${action.preset}）`;
   if (action.kind === 'hotkey' && action.keys) return `${base}（${action.keys}）`;
+  if (action.kind === 'claim_display' && action.input_code) return `${base}（VCP ${action.input_code}）`;
+  if (action.kind === 'switch_display_to_peer' && action.peer_id) return `${base}（${action.peer_id.slice(0, 8)}）`;
   return base;
 }
 
@@ -196,12 +203,8 @@ function defaultActionForKind(kind: GlobalHotkeyActionKind, firstPreset: string)
   if (kind === 'toggle_auto_screenshot') return { kind, use_ipad_screen: true };
   if (kind === 'hotkey') return { kind, keys: 'ctrl+left', move_cursor_to_ipad: false };
   if (kind === 'scroll') return { kind, delta: -120 };
-  if (
-    kind === 'toggle_privacy_blur'
-    || kind === 'identify_displays'
-    || kind === 'show_screen_status'
-    || kind === 'show_web_qr'
-  ) return { kind };
+  if (kind === 'claim_display') return { kind, input_code: 0 };
+  if (kind === 'switch_display_to_peer') return { kind, peer_id: '', input_code: 0 };
   return { kind };
 }
 
@@ -443,17 +446,66 @@ function BuiltinHotkeysSection({
   );
 }
 
+const HOTKEY_VCP_INPUT_OPTIONS = [
+  { value: 0, label: '使用默认输入源' },
+  { value: 15, label: 'DP1' },
+  { value: 16, label: 'DP2' },
+  { value: 17, label: 'HDMI1' },
+  { value: 18, label: 'HDMI2' },
+  { value: 27, label: 'USB-C' },
+];
+
 function HotkeyActionParams({
   act,
   presets,
   firstPreset,
+  peers,
   onUpdateAction,
 }: {
   act: GlobalHotkeyAction;
   presets: ConfigPreset[];
   firstPreset: string;
+  peers: PairedPeerInfo[];
   onUpdateAction: (patch: Partial<GlobalHotkeyAction>) => void;
 }) {
+  if (act.kind === 'claim_display') {
+    return (
+      <select
+        style={{ padding: '4px 8px', fontSize: '12px' }}
+        value={String(act.input_code ?? 0)}
+        onChange={(e) => onUpdateAction({ input_code: Number((e.currentTarget as HTMLSelectElement).value) || 0 })}
+      >
+        {HOTKEY_VCP_INPUT_OPTIONS.map((opt) => (
+          <option key={opt.value} value={String(opt.value)}>{opt.label}</option>
+        ))}
+      </select>
+    );
+  }
+  if (act.kind === 'switch_display_to_peer') {
+    return (
+      <>
+        <select
+          style={{ padding: '4px 8px', fontSize: '12px' }}
+          value={act.peer_id || ''}
+          onChange={(e) => onUpdateAction({ peer_id: (e.currentTarget as HTMLSelectElement).value })}
+        >
+          <option value="">首个可用节点</option>
+          {peers.map((p) => (
+            <option key={p.node_id} value={p.node_id}>{p.name}</option>
+          ))}
+        </select>
+        <select
+          style={{ padding: '4px 8px', fontSize: '12px' }}
+          value={String(act.input_code ?? 0)}
+          onChange={(e) => onUpdateAction({ input_code: Number((e.currentTarget as HTMLSelectElement).value) || 0 })}
+        >
+          {HOTKEY_VCP_INPUT_OPTIONS.map((opt) => (
+            <option key={opt.value} value={String(opt.value)}>{opt.label}</option>
+          ))}
+        </select>
+      </>
+    );
+  }
   if (act.kind === 'apply_preset') {
     return (
       <select
@@ -539,6 +591,7 @@ interface GlobalHotkeyRowProps {
   isTesting: boolean;
   presets: ConfigPreset[];
   firstPreset: string;
+  peers: PairedPeerInfo[];
   onToggleRecord: () => void;
   onUpdateRow: (patch: Partial<GlobalHotkeyEntry>) => void;
   onUpdateAction: (patch: Partial<GlobalHotkeyAction>) => void;
@@ -555,6 +608,7 @@ function GlobalHotkeyRow({
   isTesting,
   presets,
   firstPreset,
+  peers,
   onToggleRecord,
   onUpdateRow,
   onUpdateAction,
@@ -635,6 +689,12 @@ function GlobalHotkeyRow({
               <option value="identify_displays">识别所有屏幕</option>
               <option value="show_screen_status">查看全局屏幕状态</option>
               <option value="show_web_qr">主屏显示网页连接二维码</option>
+              <option value="toggle_wifi_port">开关 iPad 无线端口</option>
+            </optgroup>
+            <optgroup label="集群与多主机切屏">
+              <option value="claim_display">将共享显示器切回本机</option>
+              <option value="switch_display_to_peer">将共享显示器切到集群主机</option>
+              <option value="cycle_display_host">在集群主机间循环切屏</option>
             </optgroup>
             <optgroup label="审批与涂鸦（默认未绑定）">
               <option value="approve_pending_once">允许队首待审批（一次）</option>
@@ -652,6 +712,7 @@ function GlobalHotkeyRow({
             act={item.action}
             presets={presets}
             firstPreset={firstPreset}
+            peers={peers}
             onUpdateAction={onUpdateAction}
           />
         </div>
@@ -1001,6 +1062,7 @@ export function HotkeysCard({ state, syncGen = 0, onRefresh }: HotkeysCardProps)
                         isTesting={testingId === item.id}
                         presets={presets}
                         firstPreset={firstPreset}
+                        peers={state.cluster?.peers || []}
                         onToggleRecord={() =>
                           setRecordingTarget(isRec ? null : { kind: 'global', idx })
                         }

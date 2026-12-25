@@ -1,5 +1,6 @@
 pub mod abr;
 pub mod cli_ctl;
+pub mod cluster;
 pub mod config;
 pub mod daemon;
 pub mod debug_trace;

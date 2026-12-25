@@ -2,6 +2,17 @@
 
 All notable changes to `idis` are documented in this file.
 
+## [v0.8.8] - 2026-12-25
+
+### 新增能力
+- **局域网集群与多主机共享显示器切换**：mDNS（`_idis-peer._tcp.local.`）自动发现 + 管理页审批配对（6 位核验码、每对独立 256-bit `peer_key` 与 HMAC-SHA256 防重放 RPC，`GET /api/admin/state` 与追踪日志零密钥泄露）；跨平台 DDC/CI VCP `0x60` 切源（macOS Apple Silicon `IOAVService`、Windows `dxva2.dll`、Linux `ddcutil`）；支持亮屏唤醒/解锁自动抢回（含 5s 冷却与 8s 让位后防互抢抑制）、无 DDC 主机通过已配对节点代为切源、3 个全局切屏快捷键（`claim_display`、`switch_display_to_peer`、`cycle_display_host`）以及跨节点 HUD 消息通知。
+- **新增全局快捷键「开关 iPad 无线端口」（`toggle_wifi_port`）**：无线端口关闭后可直接按快捷键重新打开或关闭。
+
+### 真机稳定性与体验修复
+- **macOS 触控与流控**：修复 Sidecar 触控在点击前发送标记移动并隐藏光标、收紧误吞回声阈值，解决 iPad 点击偶发丢点或抢回主屏问题；TCP 发送缓冲提升至 1 MiB 并为瞬态发送阻塞增加 200ms 宽限；修复 `Auto max_in_flight` 在稳态 Wi-Fi 抖动下的单格震荡与日志刷屏；每轮主循环只执行一次 `pump_main_runloop()`。
+- **Windows 采集与网页观看**：修复 `Default <-> Winlogon` 桌面热切换导致网页 MSE `code 3` 黑屏问题（断层 bump epoch + `tfdt=0` + 清理旧 P 帧）；15fps 下按 GOP 边界安全淘汰缓存并保留完整 IDR 队列消除 `mse_stall`；重构跨线程 `SetThreadExecutionState` 防息屏管理并支持 `allow_display_sleep`；新增无活动物理显示器 `IDIS-2306` 诊断事件并过滤 FFmpeg 无关 stderr 噪音。
+- **自检准确度**：自检尊重自定义 `low_power_policy` 字段不再误报硬编码降帧/暂停；非 macOS 未安装 `usbmuxd` 在自动模式下归类为信息提示；未聚焦降帧期间不再误报慢解码。
+
 ## [v0.8.7] - 2026-12-21
 
 ### 安全加固

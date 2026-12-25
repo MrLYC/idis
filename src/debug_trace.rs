@@ -97,6 +97,9 @@ fn is_sensitive_json_key(key: &str) -> bool {
             | "authorization"
             | "password"
             | "secret"
+            | "peer_key"
+            | "poll_secret"
+            | "poll_secret_hash"
             | "uid"
             | "fingerprint"
             | "mac"
@@ -238,6 +241,8 @@ fn match_redact_kv_prefix(lower_rest: &[u8]) -> Option<(&'static str, usize)> {
         "token=",
         "password=",
         "secret=",
+        "peer_key=",
+        "poll_secret=",
         "authorization=",
         "bearer ",
     ];

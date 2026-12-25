@@ -124,6 +124,7 @@ function handleStreamBinary(kind, payload, fromP2p) {
     }
   } else if (kind === 2 || kind === 3) {
     const isIdr = kind === 2;
+    const wasAwaitingIdr = mseAwaitingIdr;
     if (!isIdr && mseAwaitingIdr) {
       requestStreamIdr();
       return;
@@ -139,9 +140,13 @@ function handleStreamBinary(kind, payload, fromP2p) {
       return;
     }
     if (isIdr) {
-      // Flush stale queued media frames on a fresh IDR (prevents pre-sourceopen init2 + idr1 mismatch)
-      // while preserving any strictly ordered init segments (`kind === 1`).
-      sbQueue = sbQueue.filter(item => item.kind === 1);
+      const queuedMedia = sbQueue.reduce((n, item) => n + (item.kind !== 1 ? 1 : 0), 0);
+      const hasQueuedInit = sbQueue.some(item => item.kind === 1);
+      // Only flush stale media frames when recovering from an IDR wait, crossing an init
+      // segment, or draining a >=4 frame backlog; keep 1-3 contiguous P-frames during normal bursts.
+      if (wasAwaitingIdr || hasQueuedInit || queuedMedia >= 4) {
+        sbQueue = sbQueue.filter(item => item.kind === 1);
+      }
     }
     // Only drop older media frames, NEVER drop queued init segments (kind === 1).
     // Allow up to 16 queued frames (~530ms at 30fps) so normal mobile Wi-Fi TCP bursts never wipe

@@ -502,6 +502,7 @@ pub(super) fn handle_admin_state(stream: &mut WebStream, state: &WebState) -> Re
             "screens": state.registry.list_target_screens(),
             "windows": windows_json,
             "auto_screenshot": state.registry.auto_screenshot_status(),
+            "cluster": state.registry.cluster_snapshot(),
             "logs": state.logs.snapshot(),
         }),
     )

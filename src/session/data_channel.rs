@@ -2189,6 +2189,7 @@ struct IpadStreamState {
     last_web_source_epoch: u64,
     tx_stall_since: Option<Instant>,
     tx_stall_dropped_frames: u64,
+    tx_stall_escalated: bool,
 }
 
 struct IpadStreamLoop {
@@ -2198,6 +2199,9 @@ struct IpadStreamLoop {
 
 impl IpadStreamLoop {
     const UNFOCUSED_GRACE: Duration = Duration::from_millis(2000);
+    /// Hold brief `<200ms` Wi-Fi TX backpressure silently (letting normal keyframes drain)
+    /// before escalating to ABR step-down, `max_in_flight=1`, queue drops, and WARN logs.
+    const WIFI_TX_STALL_ESCALATE_GRACE: Duration = Duration::from_millis(200);
 
     fn new(cfg: IpadStreamConfig) -> Self {
         let now = Instant::now();
@@ -2253,6 +2257,7 @@ impl IpadStreamLoop {
                 last_web_source_epoch,
                 tx_stall_since: None,
                 tx_stall_dropped_frames: 0,
+                tx_stall_escalated: false,
             },
         }
     }
@@ -2352,6 +2357,7 @@ impl IpadStreamLoop {
             self.st.pending_queue.clear();
             self.st.tx_stall_since = None;
             self.st.tx_stall_dropped_frames = 0;
+            self.st.tx_stall_escalated = false;
             self.st.last_sent_idr = None;
             self.st.slot_awaiting_idr = true;
             self.st.ipad_awaiting_idr = true;
@@ -2617,13 +2623,14 @@ impl IpadStreamLoop {
             self.st.pending_queue.clear();
             self.st.tx_stall_since = None;
             self.st.tx_stall_dropped_frames = 0;
+            self.st.tx_stall_escalated = false;
             if ipad_locked_pause {
                 self.st.last_sent_idr = None;
             }
             self.st.ipad_awaiting_idr = true;
             return true;
         }
-        if self.st.tx_stall_since.is_some() && !frame.is_keyframe {
+        if self.st.tx_stall_escalated && !frame.is_keyframe {
             // While Wi-Fi TX is stalled, drop incoming P-frames cleanly before committing
             // without spamming keyframe requests; `drain_pending_frames()` probes readiness right after.
             self.cfg.flow.record_drops(1);
@@ -2738,6 +2745,7 @@ impl IpadStreamLoop {
             self.st.pending_queue.clear();
             self.st.tx_stall_since = None;
             self.st.tx_stall_dropped_frames = 0;
+            self.st.tx_stall_escalated = false;
             if self.cfg.host_lock_paused_ipad.load(Ordering::Acquire) {
                 // Clear cached pre-lock IDR even on the quiet/Timeout path (when hardware
                 // SCStream pause prevents any frames from arriving) so unlock never flashes
@@ -2815,6 +2823,14 @@ impl IpadStreamLoop {
                 if let Some(since) = self.st.tx_stall_since.take() {
                     let dur_ms = since.elapsed().as_millis() as u64;
                     let dropped = std::mem::take(&mut self.st.tx_stall_dropped_frames);
+                    let escalated = std::mem::take(&mut self.st.tx_stall_escalated);
+                    if !escalated {
+                        debug!(
+                            "[{}] Wi-Fi TX transient backpressure cleared after {}ms",
+                            self.cfg.key, dur_ms
+                        );
+                        return WifiTxGate::Proceed;
+                    }
                     crate::metrics::inc_wifi_stall_recovery();
                     info!(
                         "[{}] Wi-Fi TX congestion auto-recovered after {}ms (dropped {} queued frames); requesting fresh IDR",
@@ -2854,24 +2870,37 @@ impl IpadStreamLoop {
                 let now = Instant::now();
                 self.st.tx_stall_since = Some(now);
                 self.st.tx_stall_dropped_frames = 0;
-                self.trigger_wifi_stall_emergency_step_down(unsent_bytes);
-                warn!(
-                    "[{}] Wi-Fi TX queue congested (unsent={}B) — holding new frames and stepping down ABR for automatic recovery",
-                    self.cfg.key, unsent_bytes
-                );
-                crate::debug_trace::record(
-                    "abr",
-                    "wifi_stall_entered",
-                    serde_json::json!({
-                        "key": self.cfg.key,
-                        "unsent_bytes": unsent_bytes,
-                        "abr_tier": self.st.abr.tier(),
-                        "max_in_flight": self.cfg.flow.max_in_flight(),
-                    }),
-                );
-                now
+                self.st.tx_stall_escalated = false;
+                return WifiTxGate::Hold;
             }
         };
+        if !self.st.tx_stall_escalated {
+            if since.elapsed() < Self::WIFI_TX_STALL_ESCALATE_GRACE {
+                return WifiTxGate::Hold;
+            }
+            self.st.tx_stall_escalated = true;
+            self.trigger_wifi_stall_emergency_step_down(unsent_bytes);
+            warn!(
+                "[{}] Wi-Fi TX queue congested (unsent={}B, elapsed={}ms) — holding new frames and stepping down ABR for automatic recovery",
+                self.cfg.key,
+                unsent_bytes,
+                since.elapsed().as_millis()
+            );
+            crate::debug_trace::record(
+                "abr",
+                "wifi_stall_entered",
+                serde_json::json!({
+                    "key": self.cfg.key,
+                    "unsent_bytes": unsent_bytes,
+                    "abr_tier": self.st.abr.tier(),
+                    "max_in_flight": self.cfg.flow.max_in_flight(),
+                }),
+            );
+        }
+        self.handle_wifi_tx_escalated(since, unsent_bytes)
+    }
+
+    fn handle_wifi_tx_escalated(&mut self, since: Instant, unsent_bytes: usize) -> WifiTxGate {
         let dropped_now = self.st.pending_queue.len() as u64;
         if dropped_now > 0 {
             self.cfg.flow.record_drops(dropped_now);
@@ -3235,7 +3264,9 @@ impl IpadStreamLoop {
             targets.fps
         };
         self.update_abr_telemetry(abr_active, targets, eff_fps, rtt_ms);
-        self.tick_auto_max_in_flight(&sample, eff_fps, rtt_ms, now);
+        // Use `targets.fps` (not unfocused-halved `eff_fps`) so cursor moves between Mac and iPad
+        // do not shrink/expand `max_in_flight` back and forth.
+        self.tick_auto_max_in_flight(&sample, targets.fps, rtt_ms, now);
         if !self.cfg.all_intra {
             let (next_cap, next_age) = self.st.inflight_ctrl.suggested_pending_budget();
             self.st.pending_cap = next_cap;
@@ -3346,7 +3377,7 @@ impl IpadStreamLoop {
         if let Some(new_limit) = self.st.inflight_ctrl.evaluate(sample, eff_fps, now) {
             let old_limit = self.cfg.flow.max_in_flight();
             self.cfg.flow.set_max_in_flight(new_limit);
-            info!(
+            debug!(
                 "[{}] Auto max_in_flight {old_limit} -> {new_limit} ({}, fps={}, avg_send={:.1}ms, rtt={})",
                 self.cfg.key,
                 if self.cfg.is_usb { "USB" } else { "Wi-Fi" },
@@ -3800,10 +3831,14 @@ mod tests {
             thread::sleep(Duration::from_millis(8));
         }
 
-        // Wait until the loop drops the queued frames & triggers emergency ABR step-down.
+        // Wait past the 200ms transient grace until the loop escalates, drops stale frames & steps down ABR.
         assert!(
-            wait_until(Duration::from_secs(1), || flow.dropped_frames() >= 3),
-            "congested TX queue must drop stale frames cleanly before committing byte 0"
+            wait_until(Duration::from_secs(1), || {
+                flow.dropped_frames() >= 3
+                    && flow.max_in_flight() == 1
+                    && abr_status.lock().unwrap().tier >= 2
+            }),
+            "sustained congested TX queue must drop stale frames and escalate ABR/in_flight after grace"
         );
         assert!(
             !writer.closed.load(Ordering::Acquire),
@@ -3858,6 +3893,105 @@ mod tests {
             "stream must resume smoothly once fresh recovery IDR arrives"
         );
         assert!(!writer.closed.load(Ordering::Acquire));
+
+        stop.store(true, Ordering::SeqCst);
+        frame_tx.close();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn wifi_tx_brief_backpressure_under_200ms_does_not_step_down_abr() {
+        let before = crate::metrics::wifi_abr_metrics_snapshot();
+        let (frame_tx, frame_rx) = bounded_frame_channel(8);
+        let writer = Arc::new(StallableMockWriter::new());
+        let flow = Arc::new(FlowControl::new(4));
+        let stop = Arc::new(AtomicBool::new(false));
+        let kf_requests = Arc::new(AtomicU64::new(0));
+        let quality_updates = Arc::new(Mutex::new(Vec::new()));
+        let hdl: SharedCaptureHandle = Arc::new(Mutex::new(Box::new(MockCaptureHandle {
+            kf_requests: kf_requests.clone(),
+            quality_updates: quality_updates.clone(),
+        })));
+        let abr_status = Arc::new(Mutex::new(AbrStatusSnapshot::default()));
+        let cfg = IpadStreamConfig {
+            key: "192.168.1.98".into(),
+            session_id: 2,
+            capture_gen: 1,
+            proto_ver: 5,
+            is_usb: false,
+            all_intra: false,
+            supports_live_abr: true,
+            my_ipad_screen_id: "ipad:brief".into(),
+            fingerprint: None,
+            hs: test_handshake(),
+            stop: stop.clone(),
+            dw: writer.clone(),
+            flow: flow.clone(),
+            hdl,
+            frame_rx,
+            paused: Arc::new(AtomicBool::new(false)),
+            host_lock_paused_ipad: Arc::new(AtomicBool::new(false)),
+            host_lock_paused_web: Arc::new(AtomicBool::new(false)),
+            web_lock_disconnecting: Arc::new(AtomicBool::new(false)),
+            web_subs: Arc::new(Mutex::new(Vec::new())),
+            last_ipad_web_frame: Arc::new(Mutex::new(None)),
+            custom_web_last_frames: Arc::new(Mutex::new(HashMap::new())),
+            web_screen_mode: Arc::new(AtomicU8::new(WebScreenMode::FollowIpad.as_u8())),
+            web_follow_sid: Arc::new(AtomicU64::new(0)),
+            web_source_epoch: Arc::new(AtomicU64::new(1)),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            actual_size: Arc::new(Mutex::new((0, 0))),
+            frame_seq: Arc::new(AtomicU64::new(0)),
+            auto_shot: Arc::new(super::super::auto_screenshot::AutoScreenshotManager::new(
+                crate::user_config::AutoScreenshotConfig::default(),
+            )),
+            telemetry: Arc::new(StreamTelemetry::default()),
+            last_capture_err: Arc::new(Mutex::new(None)),
+            abr_status: abr_status.clone(),
+            video: Arc::new(Mutex::new(test_video_settings())),
+            video_gen: Arc::new(AtomicU64::new(1)),
+            trust_store: Arc::new(TrustStore::load(None)),
+            low_power: Arc::new(AtomicBool::new(false)),
+            auto_mif: Arc::new(AtomicBool::new(true)),
+            wifi_send_timeout_secs: Arc::new(AtomicU64::new(8)),
+        };
+        let handle = thread::spawn(move || IpadStreamLoop::new(cfg).run());
+
+        frame_tx.send_latest_shared(1, make_idr_frame());
+        assert!(wait_until(Duration::from_secs(1), || {
+            writer.sent_frames.load(Ordering::Acquire) >= 1
+        }));
+
+        // Brief 50ms transient backpressure (typical single Retina IDR on Wi-Fi).
+        writer.set_readiness(SendReadiness::Congested {
+            unsent_bytes: 160 * 1024,
+        });
+        frame_tx.send_latest_shared(2, make_p_frame());
+        thread::sleep(Duration::from_millis(50));
+        writer.set_readiness(SendReadiness::Ready);
+
+        assert!(wait_until(Duration::from_secs(1), || {
+            writer.sent_frames.load(Ordering::Acquire) >= 2
+        }));
+        assert_eq!(
+            abr_status.lock().unwrap().tier,
+            0,
+            "brief <200ms TX backpressure must NOT step down ABR"
+        );
+        assert_eq!(
+            flow.max_in_flight(),
+            4,
+            "brief <200ms TX backpressure must NOT shrink max_in_flight"
+        );
+        assert!(
+            quality_updates.lock().unwrap().is_empty(),
+            "brief <200ms TX backpressure must NOT call update_stream_quality"
+        );
+        assert_eq!(
+            crate::metrics::wifi_abr_metrics_snapshot().wifi_stall_recoveries_total,
+            before.wifi_stall_recoveries_total,
+            "brief <200ms TX backpressure must NOT count as a stall recovery"
+        );
 
         stop.store(true, Ordering::SeqCst);
         frame_tx.close();

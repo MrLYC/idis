@@ -4,6 +4,7 @@ import { ActiveConnectionsCard } from './cards/ActiveConnectionsCard';
 import { AutoScreenshotCard, OverviewAutoScreenshotCard } from './cards/AutoScreenshotCard';
 import { BannersAndPending } from './cards/BannersAndPending';
 import { CliYamlLogsCards } from './cards/CliYamlLogsCards';
+import { ClusterCard } from './cards/ClusterCard';
 import { DiagnosticsCard } from './cards/DiagnosticsCard';
 import { EdgeGesturesCard } from './cards/EdgeGesturesCard';
 import { HotkeysCard } from './cards/HotkeysCard';
@@ -119,6 +120,12 @@ const MemoHotkeysCard = memoStateCard(HotkeysCard, (s) => [
   s.settings,
   s.presets,
   s.annotations,
+  s.cluster?.peers,
+  s.host.os,
+]);
+
+const MemoClusterCard = memoStateCard(ClusterCard, (s) => [
+  s.cluster,
   s.host.os,
 ]);
 
@@ -160,6 +167,7 @@ const MemoDiagnosticsCard = memoStateCard(DiagnosticsCard, (s) => [
 
 const MemoBannersAndPending = memoStateCard(BannersAndPending, (s) => [
   s.pending_approvals,
+  s.cluster?.pending_pair_requests,
   s.web_viewers,
   s.settings.allow_input,
   [
@@ -556,6 +564,7 @@ function WorkspacePanels({
         <MemoWebScreenCard state={state} syncGen={syncGen} onRefresh={onRefresh} />
         <MemoVirtualDisplaysCard state={state} onRefresh={onRefresh} />
         <MemoWindowShareCard state={state} onRefresh={onRefresh} />
+        <MemoClusterCard state={state} onRefresh={onRefresh} />
       </div>
 
       {/* Tab 3: Control & Gestures */}

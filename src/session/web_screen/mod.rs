@@ -2091,6 +2091,22 @@ impl SessionRegistry {
         }
     }
 
+    fn hotkey_toggle_wifi_port(&self) -> HotkeyActionOutcome {
+        let handler = self
+            .wifi_port_toggle_handler
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let Some(toggle_fn) = handler else {
+            return HotkeyActionOutcome::blocked("当前未启用 iPad 无线端口控制器");
+        };
+        match toggle_fn() {
+            Ok(Some(port)) => HotkeyActionOutcome::done(format!("已开启 iPad 无线端口（端口 {port}）")),
+            Ok(None) => HotkeyActionOutcome::done("已关闭 iPad 无线端口"),
+            Err(msg) => HotkeyActionOutcome::blocked(msg),
+        }
+    }
+
     fn exec_hotkey_web_admin(
         &self,
         action: &crate::user_config::GlobalHotkeyAction,
@@ -2113,6 +2129,29 @@ impl SessionRegistry {
             }
             GlobalHotkeyAction::TogglePauseWebViewers => self.hotkey_toggle_pause_web_viewers(),
             GlobalHotkeyAction::RevokeActiveWebController => self.hotkey_revoke_active_web_controller(),
+            GlobalHotkeyAction::ToggleWifiPort => self.hotkey_toggle_wifi_port(),
+            GlobalHotkeyAction::ClaimDisplay { input_code } => {
+                let ov = (*input_code > 0).then_some(*input_code);
+                match self.claim_shared_display(ov, "hotkey", true) {
+                    Ok(msg) => HotkeyActionOutcome::done(msg),
+                    Err(e) => HotkeyActionOutcome::blocked(format!("{e}")),
+                }
+            }
+            GlobalHotkeyAction::SwitchDisplayToPeer {
+                peer_id,
+                input_code,
+            } => {
+                let pid = (!peer_id.trim().is_empty()).then_some(peer_id.as_str());
+                let ov = (*input_code > 0).then_some(*input_code);
+                match self.switch_display_to_peer(pid, ov) {
+                    Ok(msg) => HotkeyActionOutcome::done(msg),
+                    Err(e) => HotkeyActionOutcome::blocked(format!("{e}")),
+                }
+            }
+            GlobalHotkeyAction::CycleDisplayHost => match self.cycle_display_host() {
+                Ok(msg) => HotkeyActionOutcome::done(msg),
+                Err(e) => HotkeyActionOutcome::blocked(format!("{e}")),
+            },
             _ => HotkeyActionOutcome::none(),
         }
     }
@@ -2285,7 +2324,11 @@ impl SessionRegistry {
             | GlobalHotkeyAction::DenyPendingRequest
             | GlobalHotkeyAction::UndoLastAnnotation
             | GlobalHotkeyAction::TogglePauseWebViewers
-            | GlobalHotkeyAction::RevokeActiveWebController => {
+            | GlobalHotkeyAction::RevokeActiveWebController
+            | GlobalHotkeyAction::ToggleWifiPort
+            | GlobalHotkeyAction::ClaimDisplay { .. }
+            | GlobalHotkeyAction::SwitchDisplayToPeer { .. }
+            | GlobalHotkeyAction::CycleDisplayHost => {
                 self.exec_hotkey_web_admin(&entry.action, cursor_display_id)
             }
         };

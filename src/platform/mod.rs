@@ -53,6 +53,7 @@ struct FrameSlotInner {
     closed: bool,
     woken: bool,
     overwritten: u64,
+    discontinuity_gen: u64,
 }
 
 struct FrameSlot {
@@ -129,6 +130,18 @@ impl FrameSender {
         }
     }
 
+    /// Mark an encoder/stream discontinuity (e.g. Windows `Default <-> Winlogon` FFmpeg hot-swap):
+    /// increments `discontinuity_gen`, drops stale queued frames from the old subprocess, and wakes
+    /// waiting consumers so downstream muxers reset cleanly to `tfdt = 0` on the next IDR.
+    pub fn mark_stream_discontinuity(&self) {
+        if let Ok(mut guard) = self.slot.state.lock() {
+            guard.discontinuity_gen = guard.discontinuity_gen.saturating_add(1);
+            guard.queue.clear();
+            guard.woken = true;
+            self.slot.cvar.notify_all();
+        }
+    }
+
     /// Return a lightweight wake handle to unblock a receiver waiting in `recv_timeout*`.
     pub fn waker(&self) -> FrameWaker {
         FrameWaker {
@@ -180,6 +193,15 @@ impl FrameReceiver {
         FrameWaker {
             slot: self.slot.clone(),
         }
+    }
+
+    /// Return the current encoder discontinuity generation bumped by [`FrameSender::mark_stream_discontinuity`].
+    pub fn discontinuity_gen(&self) -> u64 {
+        self.slot
+            .state
+            .lock()
+            .map(|g| g.discontinuity_gen)
+            .unwrap_or(0)
     }
 
     /// Drain and return how many unread frames were overwritten by newer frames since the last call.
@@ -273,6 +295,7 @@ pub fn bounded_frame_channel(capacity: usize) -> (FrameSender, FrameReceiver) {
             closed: false,
             woken: false,
             overwritten: 0,
+            discontinuity_gen: 0,
         }),
         cvar: Condvar::new(),
         senders: AtomicUsize::new(1),
@@ -944,6 +967,55 @@ pub struct PlatformCapabilities {
     pub sidecar_touch: bool,
 }
 
+/// Information about a physical monitor attached to this host (including DDC/CI VCP `0x60` status).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PhysicalMonitorInfo {
+    pub index: u32,
+    pub id: String,
+    pub name: String,
+    pub ddc_supported: bool,
+    pub current_input: Option<u8>,
+    pub current_input_label: String,
+}
+
+/// Format a standard MCCS VCP `0x60` display input source code into a concise UI label.
+pub fn format_vcp_input_label(code: u8) -> String {
+    match code {
+        0 => "未设置".to_string(),
+        0x01 => "VGA1".to_string(),
+        0x03 => "DVI1".to_string(),
+        0x04 => "DVI2".to_string(),
+        0x0F => "DP1".to_string(),
+        0x10 => "DP2".to_string(),
+        0x11 => "HDMI1".to_string(),
+        0x12 => "HDMI2".to_string(),
+        0x1B => "USB-C".to_string(),
+        _ => format!("0x{code:02X} ({code})"),
+    }
+}
+
+/// Parse an input source preset name (`dp1`, `hdmi1`, `hdmi2`, `usbc`) or numeric VCP `0x60` code.
+pub fn parse_vcp_input_code(raw: &str) -> Option<u8> {
+    let s = raw.trim().to_ascii_lowercase();
+    match s.as_str() {
+        "dp" | "dp1" | "displayport" | "displayport1" => Some(0x0F),
+        "dp2" | "displayport2" => Some(0x10),
+        "hdmi" | "hdmi1" => Some(0x11),
+        "hdmi2" => Some(0x12),
+        "usbc" | "usb-c" | "typec" | "type-c" => Some(0x1B),
+        "vga" | "vga1" => Some(0x01),
+        "dvi" | "dvi1" => Some(0x03),
+        "dvi2" => Some(0x04),
+        _ => {
+            if let Some(hex) = s.strip_prefix("0x") {
+                u8::from_str_radix(hex, 16).ok().filter(|&v| v > 0)
+            } else {
+                s.parse::<u8>().ok().filter(|&v| v > 0)
+            }
+        }
+    }
+}
+
 /// Platform abstraction implemented natively on macOS, Linux, and Windows, plus Mock for tests.
 pub trait DisplayBackend: Send + Sync {
     /// Whether this backend natively renders Retina 2x HiDPI backing pixels (true on macOS).
@@ -1182,6 +1254,25 @@ pub trait DisplayBackend: Send + Sync {
     fn is_capture_degraded(&self) -> bool {
         false
     }
+
+    /// Whether Windows DXGI capture currently detects no active display output.
+    fn is_win_no_active_display(&self) -> bool {
+        false
+    }
+
+    /// Enumerate physical monitors and their DDC/CI VCP `0x60` input source when supported.
+    fn list_physical_monitors(&self) -> Vec<PhysicalMonitorInfo> {
+        Vec::new()
+    }
+
+    /// Switch a physical monitor's input source via DDC/CI VCP `0x60`.
+    fn set_monitor_input(&self, _monitor_match: &str, _input_code: u8) -> Result<String> {
+        anyhow::bail!("当前平台暂不支持本机 DDC/CI 切源")
+    }
+
+    /// Register a callback invoked when host displays wake from display sleep (e.g. macOS
+    /// `NSWorkspaceScreensDidWakeNotification`).
+    fn register_display_wake_callback(&self, _cb: Arc<dyn Fn() + Send + Sync>) {}
 
     fn start_capture(
         &self,
@@ -1526,9 +1617,131 @@ pub fn default_backend(force_mock: bool) -> Arc<dyn DisplayBackend> {
     }
 }
 
+/// Cross-platform Windows power execution-state mode aggregated across active capture streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WinKeepAwakeMode {
+    Off,
+    SystemOnly,
+    DisplayAndSystem,
+}
+
+/// Pure reference-counted keep-awake aggregator so a single dedicated thread on Windows owns
+/// all `SetThreadExecutionState` calls (preventing per-thread leaks across capture worker threads).
+#[derive(Debug, Default)]
+pub struct KeepAwakeRegistry {
+    next_id: u64,
+    // token -> (active, allow_display_sleep)
+    streams: std::collections::HashMap<u64, (bool, bool)>,
+}
+
+impl KeepAwakeRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn alloc(&mut self) -> u64 {
+        self.next_id = self.next_id.saturating_add(1).max(1);
+        self.next_id
+    }
+
+    pub fn update(&mut self, id: u64, active: bool, allow_display_sleep: bool) -> WinKeepAwakeMode {
+        if active {
+            self.streams.insert(id, (true, allow_display_sleep));
+        } else {
+            self.streams.remove(&id);
+        }
+        self.mode()
+    }
+
+    pub fn release(&mut self, id: u64) -> WinKeepAwakeMode {
+        self.streams.remove(&id);
+        self.mode()
+    }
+
+    pub fn mode(&self) -> WinKeepAwakeMode {
+        let mut any_active = false;
+        for &(active, allow_display_sleep) in self.streams.values() {
+            if !active {
+                continue;
+            }
+            any_active = true;
+            if !allow_display_sleep {
+                return WinKeepAwakeMode::DisplayAndSystem;
+            }
+        }
+        if any_active {
+            WinKeepAwakeMode::SystemOnly
+        } else {
+            WinKeepAwakeMode::Off
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_channel_discontinuity_clears_stale_queue_and_bumps_gen() {
+        let (tx, rx) = bounded_frame_channel(4);
+        assert_eq!(rx.discontinuity_gen(), 0);
+        assert!(tx.send_latest(EncodedFrame {
+            width: 1280,
+            height: 720,
+            bytes_per_row: 1280 * 4,
+            annex_b: vec![0, 0, 0, 1, 0x41],
+            is_keyframe: false,
+        }));
+        tx.mark_stream_discontinuity();
+        assert_eq!(rx.discontinuity_gen(), 1);
+        assert_eq!(rx.try_recv().unwrap_err(), RecvFrameError::Timeout);
+        tx.mark_stream_discontinuity();
+        assert_eq!(rx.discontinuity_gen(), 2);
+    }
+
+    #[test]
+    fn keep_awake_registry_aggregates_multi_stream_modes_without_leaks() {
+        let mut reg = KeepAwakeRegistry::new();
+        assert_eq!(reg.mode(), WinKeepAwakeMode::Off);
+        let t1 = reg.alloc();
+        let t2 = reg.alloc();
+        assert_ne!(t1, t2);
+
+        assert_eq!(reg.update(t1, true, true), WinKeepAwakeMode::SystemOnly);
+        assert_eq!(
+            reg.update(t2, true, false),
+            WinKeepAwakeMode::DisplayAndSystem
+        );
+        // Releasing the display-required stream drops back to SystemOnly while t1 stays active.
+        assert_eq!(reg.release(t2), WinKeepAwakeMode::SystemOnly);
+        // Toggling allow_display_sleep off upgrades t1 cleanly.
+        assert_eq!(
+            reg.update(t1, true, false),
+            WinKeepAwakeMode::DisplayAndSystem
+        );
+        // Pausing t1 clears keep-awake entirely.
+        assert_eq!(reg.update(t1, false, false), WinKeepAwakeMode::Off);
+        // Re-activating then releasing drops back to Off.
+        assert_eq!(reg.update(t1, true, true), WinKeepAwakeMode::SystemOnly);
+        assert_eq!(reg.release(t1), WinKeepAwakeMode::Off);
+    }
+
+    #[test]
+    fn vcp_input_code_parse_and_format_round_trip() {
+        assert_eq!(parse_vcp_input_code("dp1"), Some(0x0F));
+        assert_eq!(parse_vcp_input_code("DP2"), Some(0x10));
+        assert_eq!(parse_vcp_input_code("hdmi"), Some(0x11));
+        assert_eq!(parse_vcp_input_code("hdmi2"), Some(0x12));
+        assert_eq!(parse_vcp_input_code("usb-c"), Some(0x1B));
+        assert_eq!(parse_vcp_input_code("0x11"), Some(0x11));
+        assert_eq!(parse_vcp_input_code("15"), Some(0x0F));
+        assert_eq!(parse_vcp_input_code("0"), None);
+        assert_eq!(parse_vcp_input_code("bogus"), None);
+        assert_eq!(format_vcp_input_label(0x0F), "DP1");
+        assert_eq!(format_vcp_input_label(0x11), "HDMI1");
+        assert_eq!(format_vcp_input_label(0x1B), "USB-C");
+        assert_eq!(format_vcp_input_label(0x27), "0x27 (39)");
+    }
 
     #[test]
     fn latest_frame_channel_overwrites_stale_with_newest() {

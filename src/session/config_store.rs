@@ -196,6 +196,7 @@ impl SessionRegistry {
             (base.tls_cert.clone(), base.tls_key.clone(), base.tls_tailscale)
         };
         UserConfigFile {
+            cluster: self.cluster_config(),
             low_power: self.is_low_power(),
             low_power_policy: self.low_power_policy(),
             host_hud: self.host_hud_config(),
@@ -700,6 +701,7 @@ impl SessionRegistry {
 
         self.apply_input_and_low_power_fields(&eff_cfg);
         self.apply_misc_and_policy_fields(&eff_cfg);
+        self.cluster.set_config(eff_cfg.cluster.clone());
 
         // Do NOT overwrite per-device preferences when loading/applying the full YAML file, and do
         // NOT perform redundant disk writes here (already persisted cleanly above when `persist == true`).

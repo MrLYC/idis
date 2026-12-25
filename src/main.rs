@@ -546,6 +546,21 @@ fn create_wifi_controller(
             false
         }
     }));
+    let ctrl_hk = ctrl.clone();
+    let stop_hk = stop.clone();
+    registry.set_wifi_port_toggle_handler(Arc::new(move || {
+        if ctrl_hk.is_running() {
+            ctrl_hk.stop();
+            return Ok(None);
+        }
+        if stop_hk.load(Ordering::Acquire) {
+            return Err("服务正在关闭，无法开启 iPad 无线端口".to_string());
+        }
+        ctrl_hk
+            .start()
+            .map(|(tel_addr, _)| Some(tel_addr.port()))
+            .map_err(|e| format!("开启 iPad 无线端口失败: {e:#}"))
+    }));
     ctrl
 }
 
@@ -912,7 +927,6 @@ fn run_active_tick(
 ) {
     transition_from_idle_if_needed(registry, timers);
 
-    platform::pump_main_runloop();
     let tick_wait = compute_active_tick_wait(registry);
     registry.wait_active_tick(stop, tick_wait);
     platform::pump_main_runloop();
@@ -999,6 +1013,7 @@ fn main() -> Result<()> {
     platform::pump_main_runloop();
     let registry = Arc::new(SessionRegistry::new(config.clone(), backend.clone()));
     SessionRegistry::attach_global_hotkey_dispatcher(&registry);
+    SessionRegistry::attach_display_wake_hook(&registry);
 
     let stop = Arc::new(AtomicBool::new(false));
     install_shutdown_handlers(&config, &registry, &stop)?;
@@ -1071,8 +1086,8 @@ fn main() -> Result<()> {
             timers.was_idle = true;
             if entering_idle {
                 registry.reclaim_idle_buffers();
+                platform::pump_main_runloop();
             }
-            platform::pump_main_runloop();
             let Some(max_wait) = compute_idle_wait_and_tick(
                 &config,
                 &registry,

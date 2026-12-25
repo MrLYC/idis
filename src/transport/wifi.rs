@@ -8,8 +8,8 @@ use crate::protocol::framing::{
 };
 use crate::session::SessionRegistry;
 use crate::transport::{
-    accept_interruptible, enable_tcp_keepalive, is_tcp_peer_closed, tcp_send_readiness,
-    FrameWriter, PollOutcome, SendReadiness, SharedFrameWriter, WakePipe,
+    accept_interruptible, enable_tcp_keepalive, is_tcp_peer_closed, set_tcp_send_buffer,
+    tcp_send_readiness, FrameWriter, PollOutcome, SendReadiness, SharedFrameWriter, WakePipe,
 };
 use anyhow::{Context, Result};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -24,6 +24,9 @@ use tracing::{debug, info, warn};
 /// 2048x1536 Retina IDR keyframe (~150-250 KiB) so normal keyframes never false-trigger stalls,
 /// while `!POLLOUT` still immediately catches full kernel TX buffers of any size.
 const WIFI_TX_CONGESTED_UNSENT_BYTES: usize = 512 * 1024;
+/// Explicit `SO_SNDBUF` for accepted Wi-Fi data sockets so macOS's default 128 KiB send buffer
+/// never marks a single 130-250 KiB Retina IDR as `!POLLOUT` congestion.
+const WIFI_DATA_SO_SNDBUF_BYTES: usize = 1024 * 1024;
 
 /// `MSMCanalSocket` TCP writer (`[u32_le len][payload]`).
 /// Uses a separate write serializer lock so `close()` can invoke `TcpStream::shutdown` lock-free
@@ -495,6 +498,7 @@ fn canonical_peer_key(peer: SocketAddr) -> String {
 fn configure_accepted_stream(stream: &TcpStream, reg: &SessionRegistry) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
+    set_tcp_send_buffer(stream, WIFI_DATA_SO_SNDBUF_BYTES);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(reg.wifi_send_timeout_secs())));
     enable_tcp_keepalive(stream);
 }

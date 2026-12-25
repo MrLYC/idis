@@ -24,7 +24,7 @@ use std::mem::{size_of, zeroed};
 use std::os::windows::io::FromRawHandle;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{debug, info};
 
@@ -296,16 +296,92 @@ pub fn attach_current_thread_to_input_desktop() -> Result<String> {
     Ok(input_name)
 }
 
-/// Keep the Windows display and system awake while active screen streaming is running.
-pub fn set_keep_awake(active: bool) {
-    let flags = if active {
-        ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED
-    } else {
-        ES_CONTINUOUS
+struct KeepAwakeController {
+    state: Arc<(Mutex<crate::platform::KeepAwakeRegistry>, Condvar)>,
+}
+
+fn keep_awake_controller() -> &'static KeepAwakeController {
+    static CTRL: OnceLock<KeepAwakeController> = OnceLock::new();
+    CTRL.get_or_init(|| {
+        let state = Arc::new((
+            Mutex::new(crate::platform::KeepAwakeRegistry::new()),
+            Condvar::new(),
+        ));
+        let worker_state = state.clone();
+        let _ = std::thread::Builder::new()
+            .name("win-keep-awake".to_string())
+            .spawn(move || run_win_keep_awake_thread(worker_state));
+        KeepAwakeController { state }
+    })
+}
+
+fn apply_win_keep_awake_mode(mode: crate::platform::WinKeepAwakeMode) {
+    let flags = match mode {
+        crate::platform::WinKeepAwakeMode::Off => ES_CONTINUOUS,
+        crate::platform::WinKeepAwakeMode::SystemOnly => ES_CONTINUOUS | ES_SYSTEM_REQUIRED,
+        crate::platform::WinKeepAwakeMode::DisplayAndSystem => {
+            ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED
+        }
     };
     unsafe {
         SetThreadExecutionState(flags);
     }
+}
+
+fn run_win_keep_awake_thread(state: Arc<(Mutex<crate::platform::KeepAwakeRegistry>, Condvar)>) {
+    let (lock, cvar) = &*state;
+    let mut last_applied = crate::platform::WinKeepAwakeMode::Off;
+    loop {
+        let Ok(guard) = lock.lock() else {
+            break;
+        };
+        let mode = guard.mode();
+        if mode != last_applied {
+            drop(guard);
+            apply_win_keep_awake_mode(mode);
+            last_applied = mode;
+            continue;
+        }
+        if mode == crate::platform::WinKeepAwakeMode::Off {
+            let _ = cvar.wait(guard);
+        } else {
+            let (guard, timeout_res) = match cvar.wait_timeout(guard, Duration::from_secs(30)) {
+                Ok(v) => v,
+                Err(_) => break,
+            };
+            let refresh = timeout_res.timed_out();
+            let cur = guard.mode();
+            drop(guard);
+            if refresh && cur != crate::platform::WinKeepAwakeMode::Off {
+                apply_win_keep_awake_mode(cur);
+                last_applied = cur;
+            }
+        }
+    }
+    apply_win_keep_awake_mode(crate::platform::WinKeepAwakeMode::Off);
+}
+
+/// Allocate a unique keep-awake stream token owned by the single `win-keep-awake` thread.
+pub fn alloc_keep_awake_token() -> u64 {
+    let ctrl = keep_awake_controller();
+    let mut guard = ctrl.state.0.lock().unwrap();
+    guard.alloc()
+}
+
+/// Update keep-awake state for a capture stream (`active`, `allow_display_sleep`).
+pub fn update_keep_awake(token: u64, active: bool, allow_display_sleep: bool) {
+    let ctrl = keep_awake_controller();
+    let mut guard = ctrl.state.0.lock().unwrap();
+    let _ = guard.update(token, active, allow_display_sleep);
+    ctrl.state.1.notify_all();
+}
+
+/// Release a capture stream's keep-awake token so `SetThreadExecutionState` is always cleared.
+pub fn release_keep_awake(token: u64) {
+    let ctrl = keep_awake_controller();
+    let mut guard = ctrl.state.0.lock().unwrap();
+    let _ = guard.release(token);
+    ctrl.state.1.notify_all();
 }
 
 /// Child process spawned directly on a specific Win32 desktop (`winsta0\\default` or

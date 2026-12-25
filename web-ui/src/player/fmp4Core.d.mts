@@ -33,6 +33,7 @@ export interface ChasePlanInput {
   currentTime: number;
   playbackRate?: number;
   lastIdrBufferedTime?: number;
+  idrStartTimes?: number[];
   paused?: boolean;
   userPaused?: boolean;
   forceSeek?: boolean;

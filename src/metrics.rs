@@ -198,6 +198,7 @@ static DIAG_TUNING_UNDONE_TOTAL: [AtomicU64; 6] = [ZERO_U64; 6];
 
 // ==================== Lock-Free USB / usbmuxd Metrics ====================
 static CAPTURE_DEGRADED: AtomicBool = AtomicBool::new(false);
+static WIN_NO_ACTIVE_DISPLAY: AtomicBool = AtomicBool::new(false);
 static USB_USBMUXD_UP: AtomicBool = AtomicBool::new(false);
 static USB_ATTACHED_DEVICES: AtomicU64 = AtomicU64::new(0);
 static USB_USBMUXD_RECONNECTS_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -645,6 +646,16 @@ pub fn set_capture_degraded(degraded: bool) {
 /// Read whether host capture is currently running in a degraded fallback mode.
 pub fn is_capture_degraded() -> bool {
     CAPTURE_DEGRADED.load(Ordering::Acquire)
+}
+
+/// Update whether Windows DXGI capture found no active display output (headless/sleeping monitor).
+pub fn set_win_no_active_display(no_display: bool) {
+    WIN_NO_ACTIVE_DISPLAY.store(no_display, Ordering::Release);
+}
+
+/// Read whether Windows DXGI capture currently reports no active display output.
+pub fn is_win_no_active_display() -> bool {
+    WIN_NO_ACTIVE_DISPLAY.load(Ordering::Acquire)
 }
 
 /// Observe a single iPad frame-to-ACK RTT sample (milliseconds).

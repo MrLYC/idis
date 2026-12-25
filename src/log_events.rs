@@ -180,6 +180,7 @@ pub enum LogCode {
     WinDdagrabFallbackGdigrab = 2303,
     LinuxX11Unavailable = 2304,
     AutoScreenshotCaptureFailed = 2305,
+    WinNoActiveDisplay = 2306,
 
     // 30xx — USB / usbmuxd
     UsbPreAuthDeadlineExceeded = 3001,
@@ -798,6 +799,19 @@ pub const CATALOG: &[LogCodeMeta] = &[
             "src/session/auto_screenshot.rs"
         ),
     },
+    LogCodeMeta {
+        code: LogCode::WinNoActiveDisplay,
+        id: "IDIS-2306",
+        rust_variant: Some("WinNoActiveDisplay"),
+        macos_trace_key: None,
+        diagnostic: diag!(
+            "capture_ffmpeg",
+            Severity::Warn,
+            "Windows 未检测到活跃显示器输出（DXGI 枚举失败）",
+            "检测到主机可能无外接显示器或显示器已休眠/断电，GDI 抓屏可能输出纯黑画面；请唤醒/接通显示器、插入 HDMI/DP 虚拟欺骗器，或安装 Windows 虚拟显示器驱动。",
+            "src/platform/windows.rs"
+        ),
+    },
     // ==================== 30xx: USB / usbmuxd ====================
     LogCodeMeta {
         code: LogCode::UsbPreAuthDeadlineExceeded,
@@ -1314,6 +1328,9 @@ pub enum LogEvent<'a> {
         screen_id: Public<&'a str>,
         err: Scrubbed<&'a dyn fmt::Display>,
     },
+    WinNoActiveDisplay {
+        output_idx: Public<u32>,
+    },
 
     // 30xx
     UsbPreAuthDeadlineExceeded {
@@ -1484,6 +1501,7 @@ impl LogEvent<'_> {
             Self::WinDdagrabFallbackGdigrab { .. } => LogCode::WinDdagrabFallbackGdigrab,
             Self::LinuxX11Unavailable => LogCode::LinuxX11Unavailable,
             Self::AutoScreenshotCaptureFailed { .. } => LogCode::AutoScreenshotCaptureFailed,
+            Self::WinNoActiveDisplay { .. } => LogCode::WinNoActiveDisplay,
             _ => return None,
         })
     }
@@ -1720,6 +1738,10 @@ impl LogEvent<'_> {
                 "Continuous screenshot capture failed ({}): {}",
                 screen_id.render_arg(mode),
                 err.render_arg(mode)
+            ),
+            Self::WinNoActiveDisplay { output_idx } => format!(
+                "Windows DXGI found no active display output (output_idx={}) — host may be headless or monitor sleeping",
+                output_idx.render_arg(mode)
             ),
             _ => return None,
         })

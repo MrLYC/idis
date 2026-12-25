@@ -16179,6 +16179,78 @@ fn global_hotkey_show_web_qr_opens_port_prefers_lan_and_toggles_hud_e2e() {
 }
 
 #[test]
+fn global_hotkey_toggle_wifi_port_opens_and_closes_listener_e2e() {
+    use idis::user_config::{GlobalHotkeyAction, GlobalHotkeyEntry};
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+
+    fn get_state(addr: std::net::SocketAddr) -> serde_json::Value {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let req = format!(
+            "GET /api/admin/state HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw);
+        let (head, body) = text.split_once("\r\n\r\n").expect("http response");
+        assert!(head.contains("200 OK"), "GET /api/admin/state failed: {head}");
+        serde_json::from_str(body.trim()).expect("state json")
+    }
+
+    let mut cfg = test_config();
+    cfg.wifi = false;
+    cfg.max_web_viewers = 0;
+    cfg.port_idle_close_secs = 0;
+    let reg = Arc::new(SessionRegistry::new(cfg, Arc::new(MockBackend::new())));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        None,
+        None,
+        reg.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .expect("start web");
+
+    let entry = GlobalHotkeyEntry {
+        id: "hk-toggle-wifi".to_string(),
+        enabled: true,
+        keys: "ctrl+alt+w".to_string(),
+        action: GlobalHotkeyAction::ToggleWifiPort,
+    };
+    reg.set_global_hotkeys(vec![entry.clone()]).unwrap();
+
+    // Initially closed.
+    let s0 = get_state(web.addr);
+    assert_eq!(s0["connection"]["wifi_enabled"], false);
+
+    // 1st press: opens real Wi-Fi listener (telemetry + data ports).
+    let snap1 = reg.execute_global_hotkey_entry(&entry, 1);
+    assert!(snap1.ok, "first ToggleWifiPort must open listener: {snap1:?}");
+    let s1 = get_state(web.addr);
+    assert_eq!(s1["connection"]["wifi_enabled"], true);
+    let tel_port = s1["connection"]["wifi_telemetry_port"].as_u64().unwrap_or(0);
+    assert!(tel_port > 0, "opened Wi-Fi telemetry port must be > 0: {s1}");
+    assert!(
+        snap1.detail.as_deref().unwrap_or("").contains(&tel_port.to_string()),
+        "OSD detail should mention opened port {tel_port}: {snap1:?}"
+    );
+
+    // 2nd press: closes real Wi-Fi listener.
+    let snap2 = reg.execute_global_hotkey_entry(&entry, 1);
+    assert!(snap2.ok, "second ToggleWifiPort must close listener: {snap2:?}");
+    let s2 = get_state(web.addr);
+    assert_eq!(s2["connection"]["wifi_enabled"], false);
+
+    stop.store(true, Ordering::SeqCst);
+    reg.close_all();
+    web.stop();
+}
+
+#[test]
 fn handshake_policy_decline_and_plaintext_admin_exposure_self_check_e2e() {
     let _diag_trace_guard = DIAG_TRACE_E2E_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use idis::log_events::{HandshakeDeclineReason, LogEvent, Public, RenderMode, Sensitive};
@@ -17595,5 +17667,812 @@ fn security_audit_adversarial_defenses_e2e() {
         ban_resp.contains("Location: https://example.com"),
         "expected ban redirect: {ban_resp}"
     );
+    web_b.stop();
+}
+
+#[test]
+fn win_no_active_display_diagnostics_e2e() {
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+
+    fn http_post(
+        addr: SocketAddr,
+        path: &str,
+        cookie: Option<&str>,
+        body: &str,
+    ) -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let ck = cookie
+            .map(|c| format!("Cookie: {c}\r\n"))
+            .unwrap_or_default();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{ck}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (hdr, b) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let code = hdr
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        (code, hdr.to_string(), b.to_string())
+    }
+
+    let cfg = test_config();
+    let mock = Arc::new(MockBackend::new());
+    mock.set_capture_degraded(true);
+    mock.set_win_no_active_display(true);
+    let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+    let logs = LogBuffer::new();
+    logs.push(
+        "WARN".into(),
+        "idis::events".into(),
+        "[IDIS-2306] Windows DXGI found no active display output (output_idx=0)".into(),
+    );
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("diag-win-pass".to_string()),
+        None,
+        reg,
+        logs.clone(),
+        stop,
+    )
+    .unwrap();
+    let (lcode, lhead, _) = http_post(
+        web.addr,
+        "/api/admin/login",
+        None,
+        &login_body(web.addr, "diag-win-pass"),
+    );
+    assert_eq!(lcode, 200);
+    let cookie = lhead
+        .lines()
+        .find_map(|l| {
+            if l.to_ascii_lowercase().starts_with("set-cookie:") && l.contains("idis_admin=") {
+                l.split_once(':')
+                    .map(|(_, v)| v.trim().split(';').next().unwrap_or("").to_string())
+            } else {
+                None
+            }
+        })
+        .expect("admin cookie");
+
+    let (dcode, _, dbody) = http_post(
+        web.addr,
+        "/api/admin/diagnostics/analyze",
+        Some(&cookie),
+        r#"{"symptom":"black_screen"}"#,
+    );
+    assert_eq!(dcode, 200);
+    let rep: serde_json::Value = serde_json::from_str(&dbody).unwrap();
+    assert_eq!(rep["overall_status"], "error", "headless black_screen must be error: {rep}");
+    assert!(
+        rep["root_cause_ids"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == "capture_ffmpeg")),
+        "capture_ffmpeg must be root_cause: {rep}"
+    );
+    let cap_node = rep["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == "capture_ffmpeg")
+        .unwrap();
+    assert!(
+        cap_node["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["remediation"].as_str().unwrap_or("").contains("虚拟显示器")),
+        "expected dummy-plug/virtual-display remediation: {cap_node}"
+    );
+
+    mock.set_win_no_active_display(false);
+    mock.set_capture_degraded(false);
+    let (dcode2, _, dbody2) = http_post(
+        web.addr,
+        "/api/admin/diagnostics/analyze",
+        Some(&cookie),
+        r#"{"symptom":"black_screen"}"#,
+    );
+    assert_eq!(dcode2, 200);
+    let rep2: serde_json::Value = serde_json::from_str(&dbody2).unwrap();
+    let cap_node2 = rep2["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == "capture_ffmpeg")
+        .unwrap();
+    assert!(
+        !cap_node2["evidence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "live_state"),
+        "clearing win_no_active_display must clear live_state evidence: {cap_node2}"
+    );
+    web.stop();
+}
+
+#[test]
+fn ws_stream_discontinuity_resets_epoch_and_drops_stale_p_frame_e2e() {
+    use idis::platform::EncodedFrame;
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+
+    fn http_post(
+        addr: SocketAddr,
+        path: &str,
+        cookie: Option<&str>,
+        body: &str,
+    ) -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let ck = cookie
+            .map(|c| format!("Cookie: {c}\r\n"))
+            .unwrap_or_default();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{ck}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (hdr, b) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let code = hdr
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        (code, hdr.to_string(), b.to_string())
+    }
+
+    fn extract_tfdt(mp4: &[u8]) -> Option<u64> {
+        let pos = mp4.windows(4).position(|w| w == b"tfdt")?;
+        let ver = *mp4.get(pos + 4)?;
+        if ver == 0 {
+            let b = mp4.get(pos + 8..pos + 12)?;
+            Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as u64)
+        } else {
+            let b = mp4.get(pos + 8..pos + 16)?;
+            Some(u64::from_be_bytes([
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            ]))
+        }
+    }
+
+    fn ws_open(addr: SocketAddr, cookie: &str) -> TcpStream {
+        let mut ws = TcpStream::connect(addr).unwrap();
+        ws.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let req = format!(
+            "GET /ws/stream HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nCookie: {cookie}\r\n\r\n"
+        );
+        ws.write_all(req.as_bytes()).unwrap();
+        let mut hdr = Vec::new();
+        let mut b = [0u8; 1];
+        while !hdr.ends_with(b"\r\n\r\n") {
+            ws.read_exact(&mut b).unwrap();
+            hdr.push(b[0]);
+        }
+        assert!(String::from_utf8_lossy(&hdr).contains("101 Switching Protocols"));
+        ws
+    }
+
+    fn ws_read(ws: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut h = [0u8; 2];
+        ws.read_exact(&mut h).unwrap();
+        let opcode = h[0] & 0x0F;
+        let len = match h[1] & 0x7F {
+            126 => {
+                let mut b = [0u8; 2];
+                ws.read_exact(&mut b).unwrap();
+                u16::from_be_bytes(b) as usize
+            }
+            127 => {
+                let mut b = [0u8; 8];
+                ws.read_exact(&mut b).unwrap();
+                u64::from_be_bytes(b) as usize
+            }
+            n => n as usize,
+        };
+        let mut pay = vec![0u8; len];
+        ws.read_exact(&mut pay).unwrap();
+        (opcode, pay)
+    }
+
+    let mut cfg = test_config();
+    cfg.max_web_viewers = 2;
+    let mock = Arc::new(MockBackend::new());
+    mock.manual_frame_mode.store(true, Ordering::Release);
+    let reg = Arc::new(SessionRegistry::new(cfg, mock.clone()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("disc-adm-pass".to_string()),
+        Some("disc-view-pass".to_string()),
+        reg,
+        LogBuffer::new(),
+        stop,
+    )
+    .unwrap();
+    let vaddr = SocketAddr::from(([127, 0, 0, 1], web.viewer_addr().unwrap().port()));
+    let (vcode, vhead, _) = http_post(vaddr, "/api/view/login", None, r#"{"token":"disc-view-pass"}"#);
+    assert_eq!(vcode, 200);
+    let vcookie = vhead
+        .lines()
+        .find_map(|l| {
+            if l.to_ascii_lowercase().starts_with("set-cookie:") && l.contains("idis_view=") {
+                l.split_once(':')
+                    .map(|(_, v)| v.trim().split(';').next().unwrap_or("").to_string())
+            } else {
+                None
+            }
+        })
+        .expect("viewer cookie");
+
+    let mut ws = ws_open(vaddr, &vcookie);
+    for _ in 0..50 {
+        if !mock.frame_senders.lock().unwrap().is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let sender = mock.frame_senders.lock().unwrap()[0].clone();
+    let idr = || EncodedFrame {
+        width: 1280,
+        height: 720,
+        bytes_per_row: 1280 * 4,
+        annex_b: SYNTHETIC_H264_ANNEX_B.to_vec(),
+        is_keyframe: true,
+    };
+    let p_frame = || EncodedFrame {
+        width: 1280,
+        height: 720,
+        bytes_per_row: 1280 * 4,
+        annex_b: vec![0, 0, 0, 1, 0x41, 0x9a, 0x22, 0x33],
+        is_keyframe: false,
+    };
+
+    // Push initial IDR + P-frame to advance tfdt > 0.
+    assert!(sender.send_latest(idr()));
+    let mut first_epoch = None;
+    let mut got_first_idr = false;
+    for _ in 0..20 {
+        let (op, pay) = ws_read(&mut ws);
+        if op == 1 {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&pay) {
+                if v["type"] == "init" {
+                    first_epoch = v["epoch"].as_u64();
+                }
+            }
+        } else if op == 2 && pay.first() == Some(&0x02) {
+            got_first_idr = true;
+            break;
+        }
+    }
+    let first_epoch = first_epoch.expect("must receive initial init meta");
+    assert!(got_first_idr, "must receive initial IDR segment");
+
+    assert!(sender.send_latest(p_frame()));
+    let mut got_p = false;
+    for _ in 0..10 {
+        let (op, pay) = ws_read(&mut ws);
+        if op == 2 && pay.first() == Some(&0x03) {
+            got_p = true;
+            break;
+        }
+    }
+    assert!(got_p, "must receive P-frame advancing tfdt");
+
+    // Simulate Windows Default <-> Winlogon FFmpeg hot-swap: queue stale P-frame, mark discontinuity,
+    // send another pre-IDR P-frame (must be dropped), then push the new encoder's first IDR.
+    let _ = sender.send_latest(p_frame());
+    sender.mark_stream_discontinuity();
+    let _ = sender.send_latest(p_frame());
+    thread::sleep(Duration::from_millis(40));
+    assert!(sender.send_latest(idr()));
+
+    let mut reset_epoch = None;
+    let mut reset_flag = false;
+    let mut reset_tfdt = None;
+    let mut saw_stale_p_after_swap = false;
+    for _ in 0..25 {
+        let (op, pay) = ws_read(&mut ws);
+        if op == 1 {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&pay) {
+                if v["type"] == "init" && v["epoch"].as_u64().is_some_and(|e| e > first_epoch) {
+                    reset_epoch = v["epoch"].as_u64();
+                    reset_flag = v["reset"].as_bool().unwrap_or(false);
+                }
+            }
+        } else if op == 2 {
+            if pay.first() == Some(&0x03) && reset_epoch.is_none() {
+                saw_stale_p_after_swap = true;
+            } else if pay.first() == Some(&0x02) && reset_epoch.is_some() {
+                reset_tfdt = extract_tfdt(&pay[1..]);
+                break;
+            }
+        }
+    }
+    assert!(!saw_stale_p_after_swap, "stale P-frame after discontinuity must be dropped");
+    assert!(
+        reset_epoch.is_some_and(|e| e > first_epoch),
+        "discontinuity must bump init epoch (first={first_epoch}, got={reset_epoch:?})"
+    );
+    assert!(reset_flag, "discontinuity init meta must set reset=true");
+    assert_eq!(reset_tfdt, Some(0), "new timeline IDR after discontinuity must start at tfdt=0");
+    web.stop();
+}
+
+#[test]
+fn custom_low_power_policy_diagnostics_e2e() {
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+
+    fn http_post(
+        addr: SocketAddr,
+        path: &str,
+        cookie: Option<&str>,
+        body: &str,
+    ) -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let ck = cookie
+            .map(|c| format!("Cookie: {c}\r\n"))
+            .unwrap_or_default();
+        let req = format!(
+            "POST {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{ck}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (hdr, b) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let code = hdr
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        (code, hdr.to_string(), b.to_string())
+    }
+
+    let cfg = test_config();
+    let reg = Arc::new(SessionRegistry::new(cfg, Arc::new(MockBackend::new())));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web = start_web_server(
+        "127.0.0.1:0",
+        Some("lp-diag-pass".to_string()),
+        None,
+        reg,
+        LogBuffer::new(),
+        stop,
+    )
+    .unwrap();
+    let (lcode, lhead, _) = http_post(
+        web.addr,
+        "/api/admin/login",
+        None,
+        &login_body(web.addr, "lp-diag-pass"),
+    );
+    assert_eq!(lcode, 200);
+    let cookie = lhead
+        .lines()
+        .find_map(|l| {
+            if l.to_ascii_lowercase().starts_with("set-cookie:") && l.contains("idis_admin=") {
+                l.split_once(':')
+                    .map(|(_, v)| v.trim().split(';').next().unwrap_or("").to_string())
+            } else {
+                None
+            }
+        })
+        .expect("admin cookie");
+
+    let (scode, _, sbody) = http_post(
+        web.addr,
+        "/api/admin/settings",
+        Some(&cookie),
+        r#"{"low_power":true,"low_power_policy":{"pause_web_sharing":false,"disable_p2p":false,"override_video":false,"trusted_devices_only":false,"allow_display_sleep":true,"hardware_power_efficiency":true}}"#,
+    );
+    assert_eq!(scode, 200, "settings update failed: {sbody}");
+
+    let (dcode, _, dbody) = http_post(
+        web.addr,
+        "/api/admin/diagnostics/analyze",
+        Some(&cookie),
+        r#"{"symptom":"lag_stutter"}"#,
+    );
+    assert_eq!(dcode, 200);
+    let rep: serde_json::Value = serde_json::from_str(&dbody).unwrap();
+    assert_ne!(rep["overall_status"], "warn", "custom low_power_policy must not warn on lag_stutter: {rep}");
+    assert!(
+        !rep["root_cause_ids"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == "config_lifecycle")),
+        "config_lifecycle must not be flagged when override_video=false & disable_p2p=false: {rep}"
+    );
+    let cfg_node = rep["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["id"] == "config_lifecycle")
+        .unwrap();
+    let detail = cfg_node["evidence"][0]["detail"].as_str().unwrap_or("");
+    assert!(!detail.contains("15fps"), "stale hardcoded detail: {detail}");
+    assert!(!detail.contains("暂停对外网页观看"), "stale hardcoded detail: {detail}");
+    web.stop();
+}
+
+#[test]
+fn cluster_approval_pairing_rpc_display_claim_wake_and_hotkeys_e2e() {
+    use idis::platform::PhysicalMonitorInfo;
+    use idis::web::{start_web_server, LogBuffer};
+    use std::io::{Read, Write};
+    use std::net::SocketAddr;
+
+    fn http_req(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        extra_headers: &[(&str, &str)],
+        body: &str,
+    ) -> (u16, String, String) {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        let ck = cookie
+            .map(|c| format!("Cookie: {c}\r\n"))
+            .unwrap_or_default();
+        let mut extra = String::new();
+        for (k, v) in extra_headers {
+            extra.push_str(&format!("{k}: {v}\r\n"));
+        }
+        let body_hdr = if method == "POST" {
+            format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len())
+        } else {
+            String::new()
+        };
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n{ck}{extra}{body_hdr}Connection: close\r\n\r\n{body}"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).to_string();
+        let (hdr, b) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let code = hdr
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
+        (code, hdr.to_string(), b.to_string())
+    }
+
+    fn admin_login(addr: SocketAddr, pass: &str) -> String {
+        let (code, hdr, body) =
+            http_req(addr, "POST", "/api/admin/login", None, &[], &login_body(addr, pass));
+        assert_eq!(code, 200, "login failed on {addr}: {body}");
+        hdr.lines()
+            .find_map(|l| {
+                if l.to_ascii_lowercase().starts_with("set-cookie:") && l.contains("idis_admin=") {
+                    l.split_once(':')
+                        .map(|(_, v)| v.trim().split(';').next().unwrap_or("").to_string())
+                } else {
+                    None
+                }
+            })
+            .expect("admin cookie")
+    }
+
+    fn get_state(addr: SocketAddr, cookie: &str) -> (String, serde_json::Value) {
+        let (code, _, body) = http_req(addr, "GET", "/api/admin/state", Some(cookie), &[], "");
+        assert_eq!(code, 200, "GET /api/admin/state failed: {body}");
+        let val = serde_json::from_str(&body).unwrap();
+        (body, val)
+    }
+
+    let mock_a = Arc::new(MockBackend::new());
+    mock_a.fail_ddc_switch.store(true, Ordering::Release);
+    let mut cfg_a = test_config();
+    cfg_a.host_name = "node-mac".to_string();
+    let reg_a = Arc::new(SessionRegistry::new(cfg_a, mock_a.clone()));
+    SessionRegistry::attach_display_wake_hook(&reg_a);
+
+    let mock_b = Arc::new(MockBackend::new());
+    mock_b.mock_physical_monitors.lock().unwrap().push(PhysicalMonitorInfo {
+        index: 0,
+        id: "mon:0".to_string(),
+        name: "Shared-4K".to_string(),
+        ddc_supported: true,
+        current_input: Some(0x0f),
+        current_input_label: "DP1".to_string(),
+    });
+    let mut cfg_b = test_config();
+    cfg_b.host_name = "node-win".to_string();
+    let reg_b = Arc::new(SessionRegistry::new(cfg_b, mock_b.clone()));
+    SessionRegistry::attach_display_wake_hook(&reg_b);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut web_a = start_web_server(
+        "127.0.0.1:0",
+        Some("cluster-pass-a".to_string()),
+        None,
+        reg_a.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .unwrap();
+    let mut web_b = start_web_server(
+        "127.0.0.1:0",
+        Some("cluster-pass-b".to_string()),
+        None,
+        reg_b.clone(),
+        LogBuffer::new(),
+        stop.clone(),
+    )
+    .unwrap();
+
+    let cookie_a = admin_login(web_a.addr, "cluster-pass-a");
+    let cookie_b = admin_login(web_b.addr, "cluster-pass-b");
+
+    // 1. Enable cluster on both nodes (A = HDMI1 / 0x11, B = DP1 / 0x0f)
+    let (ca, _, ba) = http_req(
+        web_a.addr,
+        "POST",
+        "/api/admin/cluster/config",
+        Some(&cookie_a),
+        &[],
+        r#"{"enabled":true,"discovery_enabled":false,"local_input_code":17,"auto_claim_on_wake":true}"#,
+    );
+    assert_eq!(ca, 200, "cluster config A failed: {ba}");
+    let (cb, _, bb) = http_req(
+        web_b.addr,
+        "POST",
+        "/api/admin/cluster/config",
+        Some(&cookie_b),
+        &[],
+        r#"{"enabled":true,"discovery_enabled":false,"local_input_code":15,"auto_claim_on_wake":true}"#,
+    );
+    assert_eq!(cb, 200, "cluster config B failed: {bb}");
+
+    let a_node_id = get_state(web_a.addr, &cookie_a).1["cluster"]["node_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let b_node_id = get_state(web_b.addr, &cookie_b).1["cluster"]["node_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!a_node_id.is_empty() && !b_node_id.is_empty() && a_node_id != b_node_id);
+
+    // 2. Unauthenticated & bad-signature /api/peer/rpc must be rejected with 401
+    let (unauth_code, _, _) = http_req(
+        web_b.addr,
+        "POST",
+        "/api/peer/rpc",
+        None,
+        &[],
+        r#"{"method":"peer.status","params":{}}"#,
+    );
+    assert_eq!(unauth_code, 401);
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .to_string();
+    let (badsig_code, _, _) = http_req(
+        web_b.addr,
+        "POST",
+        "/api/peer/rpc",
+        None,
+        &[
+            ("X-Idis-Node", &a_node_id),
+            ("X-Idis-Ts", &now_s),
+            ("X-Idis-Nonce", "badnonce123456"),
+            ("X-Idis-Sig", "deadbeef"),
+        ],
+        r#"{"method":"peer.status","params":{}}"#,
+    );
+    assert_eq!(badsig_code, 401);
+
+    // 3. Approval pairing A -> B
+    let b_ep = format!("http://127.0.0.1:{}", web_b.addr.port());
+    let (ps_code, _, ps_body) = http_req(
+        web_a.addr,
+        "POST",
+        "/api/admin/cluster/pair/start",
+        Some(&cookie_a),
+        &[],
+        &format!(r#"{{"endpoint":"{b_ep}","target_name":"node-win"}}"#),
+    );
+    assert_eq!(ps_code, 200, "pair/start failed: {ps_body}");
+    let ps_val: serde_json::Value = serde_json::from_str(&ps_body).unwrap();
+    let req_id = ps_val["pair"]["request_id"].as_str().unwrap().to_string();
+    let verify_code = ps_val["pair"]["verify_code"].as_str().unwrap().to_string();
+    assert_eq!(verify_code.len(), 6);
+
+    let (_, st_b) = get_state(web_b.addr, &cookie_b);
+    let pend = st_b["cluster"]["pending_pair_requests"].as_array().unwrap();
+    assert_eq!(pend.len(), 1);
+    assert_eq!(pend[0]["request_id"], req_id);
+    assert_eq!(pend[0]["verify_code"], verify_code);
+
+    let (dec_code, _, dec_body) = http_req(
+        web_b.addr,
+        "POST",
+        "/api/admin/cluster/pair/decide",
+        Some(&cookie_b),
+        &[],
+        &format!(r#"{{"request_id":"{req_id}","approve":true}}"#),
+    );
+    assert_eq!(dec_code, 200, "pair/decide failed: {dec_body}");
+
+    let mut paired_on_a = false;
+    for _ in 0..100 {
+        let (raw_a, st_a) = get_state(web_a.addr, &cookie_a);
+        assert!(!raw_a.contains("peer_key"), "GET /api/admin/state must never leak peer_key");
+        if st_a["cluster"]["peers"].as_array().is_some_and(|p| p.len() == 1) {
+            paired_on_a = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(paired_on_a, "Node A background poller must complete pairing after B approval");
+    let (raw_b, _) = get_state(web_b.addr, &cookie_b);
+    assert!(!raw_b.contains("peer_key"), "Node B /api/admin/state must never leak peer_key");
+
+    // 4. Display wake on A (local DDC fails) must claim shared monitor through B (0x11)
+    mock_a.emit_display_wake();
+    let mut saw_claim_0x11 = false;
+    for _ in 0..60 {
+        if mock_b
+            .recorded_ddc_switches
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, code)| *code == 0x11)
+        {
+            saw_claim_0x11 = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(saw_claim_0x11, "A display wake must ask B to switch shared monitor to 0x11");
+
+    // 5. Anti-ping-pong: immediate B wake (post-yield suppress) & A wake (cooldown) do not bounce
+    let switches_before = mock_b.recorded_ddc_switches.lock().unwrap().len();
+    mock_b.emit_display_wake();
+    mock_a.emit_display_wake();
+    thread::sleep(Duration::from_millis(250));
+    assert_eq!(
+        mock_b.recorded_ddc_switches.lock().unwrap().len(),
+        switches_before,
+        "anti-ping-pong cooldown & post-yield suppression must prevent bounce"
+    );
+
+    // 6. Global hotkeys on B: SwitchDisplayToPeer, ClaimDisplay, CycleDisplayHost
+    let hk_payload = serde_json::json!({
+        "global_hotkeys": [
+            {
+                "id": "hk-switch",
+                "enabled": true,
+                "keys": "ctrl+alt+1",
+                "action": { "kind": "switch_display_to_peer", "peer_id": a_node_id, "input_code": 17 }
+            },
+            {
+                "id": "hk-claim",
+                "enabled": true,
+                "keys": "ctrl+alt+2",
+                "action": { "kind": "claim_display", "input_code": 15 }
+            },
+            {
+                "id": "hk-cycle",
+                "enabled": true,
+                "keys": "ctrl+alt+3",
+                "action": { "kind": "cycle_display_host" }
+            }
+        ]
+    });
+    let (hks_code, _, hks_body) = http_req(
+        web_b.addr,
+        "POST",
+        "/api/admin/settings",
+        Some(&cookie_b),
+        &[],
+        &hk_payload.to_string(),
+    );
+    assert_eq!(hks_code, 200, "saving cluster hotkeys failed: {hks_body}");
+
+    for id in ["hk-switch", "hk-claim", "hk-cycle"] {
+        let (tc, _, tb) = http_req(
+            web_b.addr,
+            "POST",
+            "/api/admin/hotkeys/trigger",
+            Some(&cookie_b),
+            &[],
+            &format!(r#"{{"id":"{id}"}}"#),
+        );
+        assert_eq!(tc, 200, "hotkey {id} failed: {tb}");
+        let tv: serde_json::Value = serde_json::from_str(&tb).unwrap();
+        assert_eq!(tv["ok"], true, "hotkey {id} returned ok=false: {tb}");
+    }
+    let after_hk: Vec<u8> = mock_b
+        .recorded_ddc_switches
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(switches_before)
+        .map(|(_, c)| *c)
+        .collect();
+    assert_eq!(after_hk.len(), 3, "expected 3 DDC switches from 3 hotkeys, got {after_hk:?}");
+    assert_eq!(after_hk[0], 0x11, "hk-switch must switch to 0x11");
+    assert_eq!(after_hk[1], 0x0f, "hk-claim must switch to 0x0f");
+
+    // 7. Cross-node notification A -> B
+    let (nc, _, nb) = http_req(
+        web_a.addr,
+        "POST",
+        "/api/admin/cluster/notify",
+        Some(&cookie_a),
+        &[],
+        &format!(r#"{{"peer_id":"{b_node_id}","title":"切屏","message":"已唤醒 Mac"}}"#),
+    );
+    assert_eq!(nc, 200, "cluster notify failed: {nb}");
+    let (_, st_b_msg) = get_state(web_b.addr, &cookie_b);
+    let msgs = st_b_msg["cluster"]["recent_messages"].as_array().unwrap();
+    assert!(
+        msgs.iter().any(|m| m["message"] == "已唤醒 Mac"),
+        "B recent_messages must record notification: {msgs:?}"
+    );
+
+    // 8. Unpair removes both sides & rejects subsequent RPC
+    let (uc, _, ub) = http_req(
+        web_a.addr,
+        "POST",
+        "/api/admin/cluster/peers/remove",
+        Some(&cookie_a),
+        &[],
+        &format!(r#"{{"node_id":"{b_node_id}"}}"#),
+    );
+    assert_eq!(uc, 200, "cluster unpair failed: {ub}");
+    assert!(get_state(web_a.addr, &cookie_a).1["cluster"]["peers"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(get_state(web_b.addr, &cookie_b).1["cluster"]["peers"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    let (post_unpair_code, _, _) = http_req(
+        web_b.addr,
+        "POST",
+        "/api/peer/rpc",
+        None,
+        &[
+            ("X-Idis-Node", &a_node_id),
+            ("X-Idis-Ts", &now_s),
+            ("X-Idis-Nonce", "afterunpair1234"),
+            ("X-Idis-Sig", "0000"),
+        ],
+        r#"{"method":"peer.status","params":{}}"#,
+    );
+    assert_eq!(post_unpair_code, 401);
+
+    stop.store(true, Ordering::SeqCst);
+    web_a.stop();
     web_b.stop();
 }

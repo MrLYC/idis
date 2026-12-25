@@ -316,6 +316,8 @@ pub struct SessionTelemetryInput {
     pub max_in_flight: u32,
     pub auto_max_in_flight: bool,
     pub abr_tier: u32,
+    pub target_fps: u32,
+    pub unfocused_fps_halved: bool,
     pub rtt_ms: Option<u32>,
 }
 
@@ -342,6 +344,7 @@ pub struct RuntimeDiagnosticInput {
     pub config_corrupt: bool,
     pub config_parse_error: Option<String>,
     pub low_power: bool,
+    pub low_power_policy: Option<crate::user_config::LowPowerConfig>,
     pub allow_input: bool,
     pub host_screen_locked: bool,
     pub host_lock_enforced: bool,
@@ -359,6 +362,7 @@ pub struct RuntimeDiagnosticInput {
     pub linux_firewall_status: crate::platform::LinuxFirewallInboundStatus,
     pub linux_capture_env: crate::platform::LinuxCaptureEnvStatus,
     pub capture_degraded: bool,
+    pub win_no_active_display: bool,
     pub dynamic_port_min: u16,
     pub dynamic_port_max: u16,
     pub usb_enabled: bool,

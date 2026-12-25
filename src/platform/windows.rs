@@ -517,6 +517,7 @@ fn resolve_windows_encoder(ffmpeg_path: &str, requested: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DdagrabProbeFailure {
     PermissionDenied,
+    NoActiveDisplay,
     Transient,
 }
 
@@ -529,6 +530,11 @@ fn classify_ddagrab_failure(stderr: &str) -> DdagrabProbeFailure {
         || lower.contains("dxgi_error_unsupported")
     {
         DdagrabProbeFailure::PermissionDenied
+    } else if lower.contains("failed to enumerate dxgi output")
+        || lower.contains("dxgi_error_not_found")
+        || lower.contains("0x887a0002")
+    {
+        DdagrabProbeFailure::NoActiveDisplay
     } else {
         DdagrabProbeFailure::Transient
     }
@@ -537,7 +543,9 @@ fn classify_ddagrab_failure(stderr: &str) -> DdagrabProbeFailure {
 fn ddagrab_retry_cooldown(failure: DdagrabProbeFailure) -> Duration {
     match failure {
         DdagrabProbeFailure::PermissionDenied => Duration::from_secs(600),
-        DdagrabProbeFailure::Transient => Duration::from_secs(30),
+        DdagrabProbeFailure::NoActiveDisplay | DdagrabProbeFailure::Transient => {
+            Duration::from_secs(30)
+        }
     }
 }
 
@@ -649,6 +657,7 @@ fn select_ddagrab_output_idx(
     expected_dims: (u32, u32),
     monitor_count: usize,
 ) -> std::result::Result<u32, DdagrabProbeFailure> {
+    let mut saw_no_display = false;
     match probe_ddagrab(ffmpeg_path, preferred_idx) {
         Ok(dims) => {
             if preferred_idx == 0 || dims.is_none_or(|d| d == expected_dims) {
@@ -661,6 +670,9 @@ fn select_ddagrab_output_idx(
         }
         Err(DdagrabProbeFailure::PermissionDenied) => {
             return Err(DdagrabProbeFailure::PermissionDenied);
+        }
+        Err(DdagrabProbeFailure::NoActiveDisplay) => {
+            saw_no_display = true;
         }
         Err(DdagrabProbeFailure::Transient) => {}
     }
@@ -681,11 +693,18 @@ fn select_ddagrab_output_idx(
                 Err(DdagrabProbeFailure::PermissionDenied) => {
                     return Err(DdagrabProbeFailure::PermissionDenied);
                 }
+                Err(DdagrabProbeFailure::NoActiveDisplay) => {
+                    saw_no_display = true;
+                }
                 _ => {}
             }
         }
     }
-    Err(DdagrabProbeFailure::Transient)
+    if saw_no_display {
+        Err(DdagrabProbeFailure::NoActiveDisplay)
+    } else {
+        Err(DdagrabProbeFailure::Transient)
+    }
 }
 
 fn select_initial_capture_source(
@@ -701,13 +720,22 @@ fn select_initial_capture_source(
     match select_ddagrab_output_idx(ffmpeg_path, preferred_idx, expected_dims, monitor_count) {
         Ok(idx) => {
             crate::metrics::set_capture_degraded(false);
+            crate::metrics::set_win_no_active_display(false);
             (WindowsCaptureSource::Ddagrab { output_idx: idx }, idx, None)
         }
         Err(failure) => {
             crate::metrics::set_capture_degraded(true);
-            crate::log_events::emit(crate::log_events::LogEvent::WinDdagrabFallbackGdigrab {
-                output_idx: crate::log_events::Public(preferred_idx),
-            });
+            if failure == DdagrabProbeFailure::NoActiveDisplay {
+                crate::metrics::set_win_no_active_display(true);
+                crate::log_events::emit(crate::log_events::LogEvent::WinNoActiveDisplay {
+                    output_idx: crate::log_events::Public(preferred_idx),
+                });
+            } else {
+                crate::metrics::set_win_no_active_display(false);
+                crate::log_events::emit(crate::log_events::LogEvent::WinDdagrabFallbackGdigrab {
+                    output_idx: crate::log_events::Public(preferred_idx),
+                });
+            }
             (
                 WindowsCaptureSource::Gdigrab,
                 preferred_idx,
@@ -1312,6 +1340,8 @@ struct WindowsCaptureInner {
     paused: bool,
     service_mode: bool,
     active_desktop: String,
+    keep_awake_token: u64,
+    allow_display_sleep: bool,
     tx: FrameSender,
     proc: Option<FfmpegProcess>,
 }
@@ -1382,12 +1412,22 @@ impl WindowsCaptureInner {
                     self.preferred_output_idx = idx;
                     self.capture_source = WindowsCaptureSource::Ddagrab { output_idx: idx };
                     crate::metrics::set_capture_degraded(false);
+                    crate::metrics::set_win_no_active_display(false);
                     info!(
                         "Windows capture upgraded from GDI gdigrab back to DXGI ddagrab (output_idx={idx}, display_id={})",
                         self.os_display_id
                     );
                 }
                 Err(failure) => {
+                    if failure == DdagrabProbeFailure::NoActiveDisplay {
+                        crate::metrics::set_capture_degraded(true);
+                        crate::metrics::set_win_no_active_display(true);
+                        crate::log_events::emit(crate::log_events::LogEvent::WinNoActiveDisplay {
+                            output_idx: crate::log_events::Public(self.preferred_output_idx),
+                        });
+                    } else {
+                        crate::metrics::set_win_no_active_display(false);
+                    }
                     self.ddagrab_retry_after =
                         Some(Instant::now() + ddagrab_retry_cooldown(failure));
                 }
@@ -1462,7 +1502,6 @@ impl WindowsCaptureHandle {
             .spawn(move || {
                 let mut next_retry_at = Instant::now();
                 let mut retry_backoff_ms: u64 = 400;
-                let mut last_keep_awake = Instant::now() - Duration::from_secs(30);
                 while !stop.load(Ordering::Acquire) {
                     std::thread::sleep(Duration::from_millis(250));
                     if stop.load(Ordering::Acquire) {
@@ -1477,10 +1516,6 @@ impl WindowsCaptureHandle {
                             g.proc.as_ref().is_none_or(|p| p.has_exited()),
                         )
                     };
-                    if !paused && last_keep_awake.elapsed() >= Duration::from_secs(15) {
-                        windows_service::set_keep_awake(true);
-                        last_keep_awake = Instant::now();
-                    }
                     if paused {
                         continue;
                     }
@@ -1494,6 +1529,7 @@ impl WindowsCaptureHandle {
                                 if let Some(mut old) = g.proc.take() {
                                     old.stop();
                                 }
+                                g.tx.mark_stream_discontinuity();
                                 g.refresh_monitor_geometry();
                                 g.maybe_upgrade_to_ddagrab();
                                 let (w, h) = (g.out_w, g.out_h);
@@ -1539,6 +1575,7 @@ impl WindowsCaptureHandle {
                     if let Some(mut old) = g.proc.take() {
                         old.stop();
                     }
+                    g.tx.mark_stream_discontinuity();
                     if observed_desk.eq_ignore_ascii_case("Default") {
                         g.refresh_monitor_geometry();
                         g.maybe_upgrade_to_ddagrab();
@@ -1575,7 +1612,6 @@ impl WindowsCaptureHandle {
                         }
                     }
                 }
-                windows_service::set_keep_awake(false);
             })
             .ok()
     }
@@ -1605,7 +1641,7 @@ impl CaptureHandle for WindowsCaptureHandle {
             if let Some(mut p) = g.proc.take() {
                 p.stop();
             }
-            windows_service::set_keep_awake(false);
+            windows_service::update_keep_awake(g.keep_awake_token, false, g.allow_display_sleep);
             info!(
                 "Windows capture paused [{} display_id={} {}x{}] (FFmpeg stopped)",
                 g.source_label(),
@@ -1629,6 +1665,7 @@ impl CaptureHandle for WindowsCaptureHandle {
         if let Some(mut p) = g.proc.take() {
             p.stop();
         }
+        g.tx.mark_stream_discontinuity();
         g.paused = false;
         if g.service_mode {
             g.active_desktop = windows_service::active_input_desktop_name()
@@ -1640,7 +1677,7 @@ impl CaptureHandle for WindowsCaptureHandle {
         match g.spawn_ffmpeg(w, h) {
             Ok(p) => {
                 g.proc = Some(p);
-                windows_service::set_keep_awake(true);
+                windows_service::update_keep_awake(g.keep_awake_token, true, g.allow_display_sleep);
                 info!(
                     "Windows capture resumed [{} display_id={} {}x{}] (FFmpeg restarted)",
                     g.source_label(),
@@ -1652,9 +1689,24 @@ impl CaptureHandle for WindowsCaptureHandle {
             }
             Err(e) => {
                 g.paused = true;
+                windows_service::update_keep_awake(
+                    g.keep_awake_token,
+                    false,
+                    g.allow_display_sleep,
+                );
                 Err(e)
             }
         }
+    }
+
+    fn set_low_power_flags(&mut self, flags: u32) -> Result<()> {
+        let allow_display_sleep = (flags & 2) != 0;
+        let mut g = self.inner.lock().unwrap();
+        g.allow_display_sleep = allow_display_sleep;
+        if !g.paused {
+            windows_service::update_keep_awake(g.keep_awake_token, true, allow_display_sleep);
+        }
+        Ok(())
     }
 
     fn set_show_cursor(&mut self, show_cursor: bool) -> Result<()> {
@@ -1672,6 +1724,7 @@ impl CaptureHandle for WindowsCaptureHandle {
         if let Some(mut p) = g.proc.take() {
             p.stop();
         }
+        g.tx.mark_stream_discontinuity();
         let (w, h) = (g.out_w, g.out_h);
         match g.spawn_ffmpeg(w, h) {
             Ok(p) => {
@@ -1714,6 +1767,7 @@ impl CaptureHandle for WindowsCaptureHandle {
         if let Some(mut p) = g.proc.take() {
             p.stop();
         }
+        g.tx.mark_stream_discontinuity();
         g.maybe_upgrade_to_ddagrab();
         g.proc = Some(g.spawn_ffmpeg(w, h)?);
         Ok(())
@@ -1808,7 +1862,7 @@ impl CaptureHandle for WindowsCaptureHandle {
         if let Some(mut p) = g.proc.take() {
             p.stop();
         }
-        windows_service::set_keep_awake(false);
+        windows_service::release_keep_awake(g.keep_awake_token);
         g.tx.close();
     }
 
@@ -2069,6 +2123,18 @@ impl DisplayBackend for WindowsBackend {
         crate::metrics::is_capture_degraded()
     }
 
+    fn is_win_no_active_display(&self) -> bool {
+        crate::metrics::is_win_no_active_display()
+    }
+
+    fn list_physical_monitors(&self) -> Vec<crate::platform::PhysicalMonitorInfo> {
+        win_ddc_list_monitors()
+    }
+
+    fn set_monitor_input(&self, monitor_match: &str, input_code: u8) -> Result<String> {
+        win_ddc_set_input(monitor_match, input_code)
+    }
+
     fn start_capture(
         &self,
         params: &CaptureParams,
@@ -2137,6 +2203,7 @@ impl DisplayBackend for WindowsBackend {
         } else {
             bounded_frame_channel(4)
         };
+        let keep_awake_token = windows_service::alloc_keep_awake_token();
         let mut inner_state = WindowsCaptureInner {
             os_display_id: chosen_mon.display_id,
             preferred_output_idx,
@@ -2158,6 +2225,8 @@ impl DisplayBackend for WindowsBackend {
             paused: start_paused,
             service_mode,
             active_desktop,
+            keep_awake_token,
+            allow_display_sleep: false,
             tx,
             proc: None,
         };
@@ -2191,7 +2260,7 @@ impl DisplayBackend for WindowsBackend {
                 viewport.pad_y
             );
             inner_state.proc = Some(inner_state.spawn_ffmpeg(out_w, out_h)?);
-            windows_service::set_keep_awake(true);
+            windows_service::update_keep_awake(keep_awake_token, true, false);
         }
         let inner = Arc::new(Mutex::new(inner_state));
         let watcher_stop = Arc::new(AtomicBool::new(false));
@@ -2204,6 +2273,219 @@ impl DisplayBackend for WindowsBackend {
         };
         Ok((Box::new(handle), rx))
     }
+}
+
+#[repr(C)]
+struct WinPhysicalMonitor {
+    handle: *mut std::ffi::c_void,
+    description: [u16; 128],
+}
+
+type DxvaGetCountFn = unsafe extern "system" fn(HMONITOR, *mut u32) -> BOOL;
+type DxvaGetMonsFn = unsafe extern "system" fn(HMONITOR, u32, *mut WinPhysicalMonitor) -> BOOL;
+type DxvaDestroyMonsFn = unsafe extern "system" fn(u32, *const WinPhysicalMonitor) -> BOOL;
+type DxvaGetVcpFn =
+    unsafe extern "system" fn(*mut std::ffi::c_void, u8, *mut i32, *mut u32, *mut u32) -> BOOL;
+type DxvaSetVcpFn = unsafe extern "system" fn(*mut std::ffi::c_void, u8, u32) -> BOOL;
+
+struct DxvaDdcApi {
+    hmod: *mut std::ffi::c_void,
+    get_count: DxvaGetCountFn,
+    get_mons: DxvaGetMonsFn,
+    destroy_mons: DxvaDestroyMonsFn,
+    get_vcp: DxvaGetVcpFn,
+    set_vcp: DxvaSetVcpFn,
+}
+
+impl DxvaDdcApi {
+    fn load() -> Option<Self> {
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        let mut dll_w: Vec<u16> = "dxva2.dll".encode_utf16().collect();
+        dll_w.push(0);
+        let hmod = unsafe { LoadLibraryW(dll_w.as_ptr()) };
+        if hmod.is_null() {
+            return None;
+        }
+        unsafe {
+            let (Some(p1), Some(p2), Some(p3), Some(p4), Some(p5)) = (
+                GetProcAddress(hmod, c"GetNumberOfPhysicalMonitorsFromHMONITOR".as_ptr() as *const u8),
+                GetProcAddress(hmod, c"GetPhysicalMonitorsFromHMONITOR".as_ptr() as *const u8),
+                GetProcAddress(hmod, c"DestroyPhysicalMonitors".as_ptr() as *const u8),
+                GetProcAddress(hmod, c"GetVCPFeatureAndVCPFeatureReply".as_ptr() as *const u8),
+                GetProcAddress(hmod, c"SetVCPFeature".as_ptr() as *const u8),
+            ) else {
+                FreeLibrary(hmod);
+                return None;
+            };
+            let get_count: DxvaGetCountFn = std::mem::transmute(p1);
+            let get_mons: DxvaGetMonsFn = std::mem::transmute(p2);
+            let destroy_mons: DxvaDestroyMonsFn = std::mem::transmute(p3);
+            let get_vcp: DxvaGetVcpFn = std::mem::transmute(p4);
+            let set_vcp: DxvaSetVcpFn = std::mem::transmute(p5);
+            Some(Self {
+                hmod,
+                get_count,
+                get_mons,
+                destroy_mons,
+                get_vcp,
+                set_vcp,
+            })
+        }
+    }
+}
+
+impl Drop for DxvaDdcApi {
+    fn drop(&mut self) {
+        if !self.hmod.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::FreeLibrary(self.hmod);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn collect_hmonitors_cb(
+    hm: HMONITOR,
+    _hdc: HDC,
+    _rc: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let list = &mut *(lparam as *mut Vec<HMONITOR>);
+    list.push(hm);
+    1
+}
+
+fn enumerate_hmonitors_for_ddc() -> Vec<HMONITOR> {
+    if windows_service::is_service_worker_mode() {
+        let _ = windows_service::attach_current_thread_to_input_desktop();
+    }
+    let mut hmons: Vec<HMONITOR> = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(collect_hmonitors_cb),
+            (&mut hmons as *mut Vec<HMONITOR>) as LPARAM,
+        );
+    }
+    hmons
+}
+
+fn decode_utf16_z(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end]).trim().to_string()
+}
+
+fn win_ddc_list_monitors() -> Vec<crate::platform::PhysicalMonitorInfo> {
+    let Some(api) = DxvaDdcApi::load() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut idx = 0u32;
+    for hm in enumerate_hmonitors_for_ddc() {
+        let mut cnt = 0u32;
+        if unsafe { (api.get_count)(hm, &mut cnt) } == 0 || cnt == 0 {
+            continue;
+        }
+        let mut arr: Vec<WinPhysicalMonitor> = (0..cnt)
+            .map(|_| WinPhysicalMonitor {
+                handle: std::ptr::null_mut(),
+                description: [0u16; 128],
+            })
+            .collect();
+        if unsafe { (api.get_mons)(hm, cnt, arr.as_mut_ptr()) } == 0 {
+            continue;
+        }
+        for mon in &arr {
+            let mut vct = 0i32;
+            let mut cur = 0u32;
+            let mut max = 0u32;
+            let ok = unsafe { (api.get_vcp)(mon.handle, 0x60, &mut vct, &mut cur, &mut max) } != 0;
+            let name = decode_utf16_z(&mon.description);
+            let current_input = ok.then_some((cur & 0xFF) as u8);
+            let current_input_label = current_input
+                .map(crate::platform::format_vcp_input_label)
+                .unwrap_or_else(|| "未知".to_string());
+            out.push(crate::platform::PhysicalMonitorInfo {
+                index: idx,
+                id: format!("dxva:{idx}"),
+                name: if name.is_empty() {
+                    format!("Monitor {}", idx + 1)
+                } else {
+                    name
+                },
+                ddc_supported: ok,
+                current_input,
+                current_input_label,
+            });
+            idx = idx.saturating_add(1);
+        }
+        unsafe {
+            (api.destroy_mons)(cnt, arr.as_ptr());
+        }
+    }
+    out
+}
+
+fn win_ddc_set_input(monitor_match: &str, input_code: u8) -> Result<String> {
+    let api = DxvaDdcApi::load().ok_or_else(|| anyhow!("无法加载 dxva2.dll"))?;
+    let needle = monitor_match.trim().to_ascii_lowercase();
+    let mut idx = 0u32;
+    let mut matched_name: Option<String> = None;
+    let mut last_err: Option<u32> = None;
+    for hm in enumerate_hmonitors_for_ddc() {
+        let mut cnt = 0u32;
+        if unsafe { (api.get_count)(hm, &mut cnt) } == 0 || cnt == 0 {
+            continue;
+        }
+        let mut arr: Vec<WinPhysicalMonitor> = (0..cnt)
+            .map(|_| WinPhysicalMonitor {
+                handle: std::ptr::null_mut(),
+                description: [0u16; 128],
+            })
+            .collect();
+        if unsafe { (api.get_mons)(hm, cnt, arr.as_mut_ptr()) } == 0 {
+            continue;
+        }
+        for mon in &arr {
+            let desc = decode_utf16_z(&mon.description);
+            let id = format!("dxva:{idx}");
+            let is_match = needle.is_empty()
+                || desc.to_ascii_lowercase().contains(&needle)
+                || id.contains(&needle);
+            if matched_name.is_none() && is_match {
+                let mut ok = false;
+                for _ in 0..2 {
+                    if unsafe { (api.set_vcp)(mon.handle, 0x60, input_code as u32) } != 0 {
+                        ok = true;
+                        break;
+                    }
+                    last_err = Some(unsafe { windows_sys::Win32::Foundation::GetLastError() });
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                if ok {
+                    matched_name = Some(if desc.is_empty() {
+                        format!("Monitor {}", idx + 1)
+                    } else {
+                        desc
+                    });
+                }
+            }
+            idx = idx.saturating_add(1);
+        }
+        unsafe {
+            (api.destroy_mons)(cnt, arr.as_ptr());
+        }
+        if matched_name.is_some() {
+            break;
+        }
+    }
+    matched_name.ok_or_else(|| {
+        anyhow!(
+            "Windows DDC/CI VCP 0x60 切源失败（可能无物理显示器或显示器未开启 DDC/CI，last_err={last_err:?}）"
+        )
+    })
 }
 
 #[cfg(test)]
@@ -2229,6 +2511,14 @@ mod tests {
             DdagrabProbeFailure::PermissionDenied
         );
         assert_eq!(
+            classify_ddagrab_failure("Failed to enumerate DXGI output 0"),
+            DdagrabProbeFailure::NoActiveDisplay
+        );
+        assert_eq!(
+            classify_ddagrab_failure("DXGI_ERROR_NOT_FOUND (0x887a0002)"),
+            DdagrabProbeFailure::NoActiveDisplay
+        );
+        assert_eq!(
             classify_ddagrab_failure("DXGI_ERROR_WAIT_TIMEOUT"),
             DdagrabProbeFailure::Transient
         );
@@ -2239,6 +2529,10 @@ mod tests {
         assert_eq!(
             ddagrab_retry_cooldown(DdagrabProbeFailure::PermissionDenied),
             Duration::from_secs(600)
+        );
+        assert_eq!(
+            ddagrab_retry_cooldown(DdagrabProbeFailure::NoActiveDisplay),
+            Duration::from_secs(30)
         );
         assert_eq!(
             ddagrab_retry_cooldown(DdagrabProbeFailure::Transient),

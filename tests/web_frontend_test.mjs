@@ -1908,6 +1908,12 @@ console.log('PASS [4/6]: Trust policy draft/confirm, copy discipline & gesture b
   const hideCursorMatch = bridgeSrc.match(/static void id_sidecar_hide_cursor_locked\(void\) \{[\s\S]*?\n\}\n/);
   const parkOriginMatch = bridgeSrc.match(/static void id_sidecar_schedule_park_at_origin\([\s\S]*?\n\}\n/);
   const inactivePointerMatch = bridgeSrc.match(/static void id_sidecar_record_inactive_pointer_event\([\s\S]*?\n\}\n/);
+  const suppressEchoMatch = bridgeSrc.match(/static BOOL id_sidecar_should_suppress_post_warp_echo\([\s\S]*?\n\}\n/);
+  const prepareCursorMatch = bridgeSrc.match(/static void id_prepare_cursor_for_mouse_action\([\s\S]*?\n\}\n/);
+  const injectMouseMatch = bridgeSrc.match(/void id_macos_inject_mouse\([\s\S]*?\n\}\n/);
+  const injectRightClickMatch = bridgeSrc.match(/static void id_inject_mouse_right_click\([\s\S]*?\n\}\n/);
+  const parkDelayMatch = injectMouseMatch && injectMouseMatch[0].match(/id_sidecar_complete_post\([^\n]*,\s*(\d+)\s*\);/);
+  const rightClickDelayMatch = injectRightClickMatch && injectRightClickMatch[0].match(/id_sidecar_complete_post\([^\n]*,\s*(\d+)\s*\);/);
   assert.ok(
     bridgeSrc.includes('id_sidecar_plan_touch')
       && beginTouchMatch
@@ -1919,8 +1925,19 @@ console.log('PASS [4/6]: Trust policy draft/confirm, copy discipline & gesture b
       && parkOriginMatch[0].includes('atomic_store_explicit(&gSidecarActive, NO, memory_order_release);')
       && inactivePointerMatch
       && inactivePointerMatch[0].includes('gSidecarRestoreOrigin.x + dx')
-      && inactivePointerMatch[0].includes('echoDist > 48.0'),
-    'macos/bridge_input_sidecar.inc.m must anchor to the live cursor (never a stale main-screen origin when already on iPad), keep same-display taps visible, and never snap back genuine cross-display mouse moves'
+      && inactivePointerMatch[0].includes('echoDist > 48.0')
+      && inactivePointerMatch[0].includes('echoDist > deltaMag * 0.35')
+      && !inactivePointerMatch[0].includes('deltaMag < 80.0')
+      && !inactivePointerMatch[0].includes('if (type == kCGEventMouseMoved && gSidecarRestoreGuardUntilNs != 0)')
+      && suppressEchoMatch
+      && !suppressEchoMatch[0].includes('deltaMag < 18.0')
+      && prepareCursorMatch
+      && prepareCursorMatch[0].includes('kCGEventMouseMoved')
+      && !prepareCursorMatch[0].includes('if (!useSidecar)')
+      && bridgeSrc.includes('CGEventSourceSetLocalEventsSuppressionInterval')
+      && parkDelayMatch && Number(parkDelayMatch[1]) >= 150
+      && rightClickDelayMatch && Number(rightClickDelayMatch[1]) >= 150,
+    'macos/bridge_input_sidecar.inc.m must anchor to the live cursor, suppress stale echoes at all velocities, avoid 250ms warp suppression, always emit MouseMoved before click, and delay park-back >= 150ms'
   );
   assert.ok(
     adminHtml.includes('ipadSidecarTouchChips'),

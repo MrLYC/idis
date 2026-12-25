@@ -129,6 +129,45 @@ impl SharedWebMuxer {
         }
     }
 
+    fn mux_frame_reset_same_sig(
+        g: &mut SharedMuxInner,
+        same_timeline: bool,
+        eff_fps: u32,
+        frame: &EncodedFrame,
+    ) -> Option<crate::fmp4::MuxedWsChunk> {
+        let prev_sig = if same_timeline {
+            g.last_idr_packet
+                .as_ref()
+                .map(|p| (p.width, p.height, p.codec.clone()))
+        } else {
+            None
+        };
+        let chunk = g
+            .muxer
+            .mux_frame_ws(frame.width, frame.height, &frame.annex_b)?;
+        // When SPS/PPS changes mid-timeline at identical `(width, height, codec)` (e.g. Windows
+        // `ddagrab <-> gdigrab` encoder swap without resize), reset the fMP4 muxer to `tfdt = 0`
+        // and bump `epoch` so browsers recreate/soft-reset their decoder instead of throwing
+        // `MEDIA_ERR_DECODE (code 3)`. Intentional resizes & H.264 level changes keep the same
+        // `epoch` to preserve macOS Video PiP `in_band_resize`.
+        let same_sig_reinit = same_timeline
+            && chunk.init_segment.is_some()
+            && chunk.is_keyframe
+            && prev_sig
+                .as_ref()
+                .is_some_and(|(w, h, c)| *w == frame.width && *h == frame.height && c == &chunk.codec);
+        if !same_sig_reinit {
+            return Some(chunk);
+        }
+        g.muxer = Fmp4Muxer::new(eff_fps);
+        g.epoch = g.epoch.saturating_add(1);
+        g.last_init_ws_frame = None;
+        g.recent_packets.clear();
+        g.last_idr_packet = None;
+        g.muxer
+            .mux_frame_ws(frame.width, frame.height, &frame.annex_b)
+    }
+
     /// Mux `frame` once for `frame_seq`, or return the already-muxed & pre-framed `Arc<MuxedWsPacket>`
     /// from the bounded 12-frame ring buffer. Enforces monotonic `frame_seq` so a viewer lagging
     /// more than 12 frames behind never re-muxes a stale frame into the shared timeline.
@@ -184,9 +223,7 @@ impl SharedWebMuxer {
             g.muxer.set_fps(eff_fps);
         }
 
-        let chunk = g
-            .muxer
-            .mux_frame_ws(frame.width, frame.height, &frame.annex_b)?;
+        let chunk = Self::mux_frame_reset_same_sig(&mut g, same_timeline, eff_fps, frame)?;
         if let Some(init) = chunk.init_segment {
             g.last_init_ws_frame = Some(Arc::new(build_ws_frame_with_prefix(0x2, 0x01, &init)));
             g.init_gen = g.init_gen.saturating_add(1);
@@ -1236,6 +1273,53 @@ mod tests {
         assert!(
             cache.latest_packet_for_source("ipad", 3).is_none(),
             "stale pre-lock/old-iPad IDR must never be served for a newer source_epoch"
+        );
+    }
+
+    #[test]
+    fn shared_web_muxer_resets_epoch_on_same_dims_sps_change_but_preserves_resize() {
+        let cache = SharedWebMuxer::new();
+        let f1 = make_test_frame(1280, 720);
+        let p1 = cache.mux_or_get(1, "standalone", 1, 30, &f1).unwrap();
+
+        // Different dimensions (resize) MUST keep the same epoch for PiP in-band resize.
+        let f_resize = make_test_frame(1920, 1080);
+        let p_resize = cache.mux_or_get(2, "standalone", 1, 30, &f_resize).unwrap();
+        assert_eq!(p_resize.epoch, p1.epoch);
+        assert!(p_resize.init_gen > p1.init_gen);
+
+        // Same dimensions + same codec profile/level with altered PPS MUST bump epoch cleanly.
+        let mut alt_annex_b = SYNTHETIC_H264_ANNEX_B.to_vec();
+        // Mutate the last byte of the PPS NAL (search for start code before 0x68).
+        let mut pps_mutated = false;
+        let mut i = 0;
+        while i + 5 < alt_annex_b.len() {
+            if alt_annex_b[i..i + 4] == [0, 0, 0, 1] && (alt_annex_b[i + 4] & 0x1F) == 8 {
+                let nal_start = i + 4;
+                if let Some(next_rel) = alt_annex_b[nal_start..]
+                    .windows(4)
+                    .position(|w| w == [0, 0, 0, 1])
+                {
+                    let last = nal_start + next_rel - 1;
+                    alt_annex_b[last] ^= 0x01;
+                    pps_mutated = true;
+                }
+                break;
+            }
+            i += 1;
+        }
+        assert!(pps_mutated, "test fixture must contain a PPS NAL");
+        let f_alt_pps = EncodedFrame {
+            width: 1920,
+            height: 1080,
+            bytes_per_row: 1920 * 4,
+            annex_b: alt_annex_b,
+            is_keyframe: true,
+        };
+        let p_swap = cache.mux_or_get(3, "standalone", 1, 30, &f_alt_pps).unwrap();
+        assert!(
+            p_swap.epoch > p_resize.epoch,
+            "same-dims/same-codec SPS/PPS change must bump epoch to avoid Chrome MEDIA_ERR_DECODE"
         );
     }
 

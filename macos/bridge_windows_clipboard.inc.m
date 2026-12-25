@@ -1060,19 +1060,28 @@ int32_t id_macos_capture_display_bounds(
     return 1;
 }
 
+static void id_disable_local_warp_suppression(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateCombinedSessionState);
+        if (src) {
+            CGEventSourceSetLocalEventsSuppressionInterval(src, 0.0);
+            CFRelease(src);
+        }
+    });
+}
+
 static void id_warp_cursor_to_display(
     CGDirectDisplayID targetDisplay,
     CGPoint localPt,
     CGPoint globalPt,
     BOOL usedFallback
 ) {
+    id_disable_local_warp_suppression();
     if (!usedFallback) {
         CGDisplayMoveCursorToPoint(targetDisplay, localPt);
-    } else {
-        // CoreGraphics's local display cache has not yet refreshed `targetDisplay`; warp using
-        // authoritative global coordinates from `SCDisplay.frame` directly.
-        CGWarpMouseCursorPosition(globalPt);
     }
+    CGWarpMouseCursorPosition(globalPt);
     CGAssociateMouseAndMouseCursorPosition(true);
 }
 

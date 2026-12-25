@@ -1889,6 +1889,22 @@ pub enum GlobalHotkeyAction {
     TogglePauseWebViewers,
     /// Demote the active Web controller back to view-only without disconnecting viewers.
     RevokeActiveWebController,
+    /// Toggle the iPad Wi-Fi listener (telemetry + data + Bonjour) on/off.
+    ToggleWifiPort,
+    /// Claim a shared external monitor back to this host via local DDC/CI and peer yield RPCs.
+    ClaimDisplay {
+        #[serde(default)]
+        input_code: u8,
+    },
+    /// Switch a shared external monitor to another paired cluster peer.
+    SwitchDisplayToPeer {
+        #[serde(default)]
+        peer_id: String,
+        #[serde(default)]
+        input_code: u8,
+    },
+    /// Cycle a shared external monitor through this host and paired cluster peers.
+    CycleDisplayHost,
     /// Inject a custom keyboard shortcut (e.g. `ctrl+left`, `cmd+tab`, `space`).
     Hotkey {
         keys: String,
@@ -1923,6 +1939,9 @@ impl GlobalHotkeyAction {
                 if *delta == 0 {
                     *delta = -120;
                 }
+            }
+            Self::SwitchDisplayToPeer { peer_id, .. } => {
+                *peer_id = peer_id.trim().to_string();
             }
             _ => {}
         }
@@ -1962,6 +1981,8 @@ impl GlobalHotkeyAction {
             Self::UndoLastAnnotation => "撤销当前屏上一笔涂鸦",
             Self::TogglePauseWebViewers => "暂停 / 恢复网页观众接入",
             Self::RevokeActiveWebController => "收回当前网页主控权",
+            Self::ToggleWifiPort => "开关 iPad 无线端口",
+            Self::CycleDisplayHost => "循环切换显示器主机",
             _ => return None,
         })
     }
@@ -1996,6 +2017,31 @@ impl GlobalHotkeyAction {
                     format!("向下滚动 ({delta})")
                 }
             }
+            Self::ClaimDisplay { input_code } => {
+                if *input_code > 0 {
+                    format!(
+                        "抢回外接显示器 ({})",
+                        crate::platform::format_vcp_input_label(*input_code)
+                    )
+                } else {
+                    "抢回外接显示器".to_string()
+                }
+            }
+            Self::SwitchDisplayToPeer {
+                peer_id,
+                input_code,
+            } => {
+                if !peer_id.is_empty() && *input_code > 0 {
+                    format!(
+                        "切屏到节点 {peer_id} ({})",
+                        crate::platform::format_vcp_input_label(*input_code)
+                    )
+                } else if !peer_id.is_empty() {
+                    format!("切屏到节点 {peer_id}")
+                } else {
+                    "切屏到集群节点".to_string()
+                }
+            }
             _ => String::new(),
         }
     }
@@ -2014,7 +2060,11 @@ impl GlobalHotkeyAction {
             | Self::DenyPendingRequest
             | Self::UndoLastAnnotation
             | Self::TogglePauseWebViewers
-            | Self::RevokeActiveWebController => return None,
+            | Self::RevokeActiveWebController
+            | Self::ToggleWifiPort
+            | Self::ClaimDisplay { .. }
+            | Self::SwitchDisplayToPeer { .. }
+            | Self::CycleDisplayHost => return None,
             Self::TogglePause => GestureAction::TogglePause,
             Self::Disconnect => GestureAction::Disconnect,
             Self::ToggleInput => GestureAction::ToggleInput,
@@ -2621,8 +2671,123 @@ pub struct UserConfigFile {
     /// Allow plain HTTP fallback on the TLS-enabled Web Admin port when accessed via IP or custom hostname (default: false).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tls_allow_http: bool,
+    #[serde(default, skip_serializing_if = "ClusterConfig::is_default")]
+    pub cluster: ClusterConfig,
     #[serde(default)]
     pub trusted_devices: Vec<TrustedDevice>,
+}
+
+/// Persistent trust record for a paired `idis` peer node (shared display switching & messaging).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PairedPeerConfig {
+    pub node_id: String,
+    pub name: String,
+    pub os: String,
+    pub endpoints: Vec<String>,
+    /// 256-bit HMAC-SHA256 shared secret (hex); persisted in `0600` YAML and NEVER exposed via Web state.
+    pub peer_key: String,
+    /// VCP `0x60` input code that switches the shared monitor TO this peer (e.g. `0x0F` DP1, `0x11` HDMI1).
+    pub input_code: u8,
+    pub paired_at_unix: u64,
+}
+
+pub(crate) fn sanitize_peer_endpoint(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return None;
+    }
+    if trimmed.len() > 256 || trimmed.bytes().any(|b| b <= b' ' || b == b'\\') {
+        return None;
+    }
+    let after_scheme = trimmed.split_once("://")?.1;
+    let host_part = after_scheme.split('/').next().unwrap_or("");
+    if host_part.is_empty() || host_part.contains('@') || host_part.contains('?') {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+impl PairedPeerConfig {
+    pub fn normalize(&mut self) -> bool {
+        self.node_id = self.node_id.trim().to_string();
+        self.name = self.name.trim().chars().take(64).collect();
+        self.os = self.os.trim().to_ascii_lowercase();
+        self.peer_key = self.peer_key.trim().to_ascii_lowercase();
+        let mut clean_eps = Vec::new();
+        for ep in &self.endpoints {
+            if let Some(s) = sanitize_peer_endpoint(ep) {
+                if !clean_eps.contains(&s) && clean_eps.len() < 8 {
+                    clean_eps.push(s);
+                }
+            }
+        }
+        self.endpoints = clean_eps;
+        !self.node_id.is_empty() && self.peer_key.len() >= 32
+    }
+}
+
+/// Decentralized peer-cluster configuration for LAN discovery, display switching, and HUD messaging.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClusterConfig {
+    pub enabled: bool,
+    pub node_id: String,
+    pub discovery_enabled: bool,
+    pub allow_insecure_peer_tls: bool,
+    /// VCP `0x60` input code that switches the shared monitor TO this host (e.g. `0x11` HDMI1).
+    pub local_input_code: u8,
+    /// Optional substring matching monitor name or ID (empty = first DDC-capable monitor).
+    pub monitor_match: String,
+    pub auto_claim_on_wake: bool,
+    pub auto_claim_on_unlock: bool,
+    /// Optional specific peer `node_id` asked to yield during auto-claim (empty = all paired peers).
+    pub auto_claim_peer_id: String,
+    pub peers: Vec<PairedPeerConfig>,
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            node_id: String::new(),
+            discovery_enabled: true,
+            allow_insecure_peer_tls: true,
+            local_input_code: 0,
+            monitor_match: String::new(),
+            auto_claim_on_wake: false,
+            auto_claim_on_unlock: false,
+            auto_claim_peer_id: String::new(),
+            peers: Vec::new(),
+        }
+    }
+}
+
+impl ClusterConfig {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub fn normalize(&mut self) {
+        self.node_id = self.node_id.trim().to_string();
+        if self.enabled && self.node_id.is_empty() {
+            self.node_id = crate::util::generate_random_hex(16);
+        }
+        self.monitor_match = self.monitor_match.trim().chars().take(128).collect();
+        self.auto_claim_peer_id = self.auto_claim_peer_id.trim().to_string();
+        let mut seen = std::collections::HashSet::new();
+        let mut valid_peers = Vec::new();
+        for mut peer in std::mem::take(&mut self.peers) {
+            if !peer.normalize() || peer.node_id == self.node_id {
+                continue;
+            }
+            if seen.insert(peer.node_id.clone()) && valid_peers.len() < 32 {
+                valid_peers.push(peer);
+            }
+        }
+        self.peers = valid_peers;
+    }
 }
 
 impl Default for UserConfigFile {
@@ -2684,6 +2849,7 @@ impl Default for UserConfigFile {
             tls_tailscale: false,
             tls_allow_http: false,
             trusted_devices: Vec::new(),
+            cluster: ClusterConfig::default(),
         }
     }
 }
@@ -2849,6 +3015,7 @@ impl UserConfigFile {
         self.gestures.screenshot_dir.clear();
         self.auto_screenshot.validate_and_normalize();
         self.ffmpeg_path = normalize_ffmpeg_path(&self.ffmpeg_path)?;
+        self.cluster.normalize();
         self.normalize_trusted_devices()?;
         Ok(())
     }
@@ -3665,7 +3832,7 @@ gestures:
         assert_eq!(blur_json, r#"{"kind":"toggle_privacy_blur"}"#);
 
         // Tier-1 Web/approval global hotkey actions: snake_case serde round-trip + labels + Host-only
-        let tier1_cases: [(GlobalHotkeyAction, &str, &str); 5] = [
+        let tier1_cases: [(GlobalHotkeyAction, &str, &str); 6] = [
             (
                 GlobalHotkeyAction::ApprovePendingOnce,
                 "approve_pending_once",
@@ -3691,6 +3858,11 @@ gestures:
                 "revoke_active_web_controller",
                 "收回当前网页主控权",
             ),
+            (
+                GlobalHotkeyAction::CycleDisplayHost,
+                "cycle_display_host",
+                "循环切换显示器主机",
+            ),
         ];
         for (mut action, snake, label) in tier1_cases {
             assert_eq!(action.describe(), label);
@@ -3713,6 +3885,42 @@ gestures:
             "ctrl+shift+esc"
         );
         assert!(normalize_hotkey_record_cancel_key("not_a_real_key").is_err());
+
+        // Cluster config defaults omitted from YAML, normalizes & round-trips cleanly.
+        assert!(UserConfigFile::default().cluster.is_default());
+        assert!(!UserConfigFile::default()
+            .to_yaml_string()
+            .unwrap()
+            .contains("cluster:"));
+        let mut cfg_c = UserConfigFile::default();
+        cfg_c.cluster.enabled = true;
+        cfg_c.cluster.local_input_code = 0x11;
+        cfg_c.cluster.auto_claim_on_wake = true;
+        cfg_c.cluster.peers.push(PairedPeerConfig {
+            node_id: "peer-win".into(),
+            name: "Studio".into(),
+            os: "Windows".into(),
+            endpoints: vec!["https://10.0.0.5:8787/".into(), "ftp://bad".into()],
+            peer_key: "ab".repeat(32),
+            input_code: 0x0F,
+            paired_at_unix: 100,
+        });
+        cfg_c.validate_and_normalize().unwrap();
+        assert!(!cfg_c.cluster.node_id.is_empty());
+        assert_eq!(cfg_c.cluster.peers[0].endpoints, vec!["https://10.0.0.5:8787"]);
+        assert_eq!(cfg_c.cluster.peers[0].os, "windows");
+        let parsed_c = UserConfigFile::from_yaml_str(&cfg_c.to_yaml_string().unwrap()).unwrap();
+        assert_eq!(parsed_c.cluster, cfg_c.cluster);
+        assert_eq!(
+            GlobalHotkeyAction::ClaimDisplay { input_code: 0x11 }.describe(),
+            "抢回外接显示器 (HDMI1)"
+        );
+        let mut sw = GlobalHotkeyAction::SwitchDisplayToPeer {
+            peer_id: " peer-win ".into(),
+            input_code: 0x0F,
+        };
+        sw.validate_and_normalize().unwrap();
+        assert_eq!(sw.describe(), "切屏到节点 peer-win (DP1)");
 
         // F1-F12 supported across parse_hotkey_spec, builtin hotkeys, and standalone/modified global hotkeys
         let expected_fn_vks: &[(&str, u32)] = &[

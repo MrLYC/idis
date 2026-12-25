@@ -753,8 +753,17 @@ impl InFlightController {
     fn try_trim_window(&mut self, ideal: u32, now: Instant) -> Option<u32> {
         self.expand_streak = 0;
         self.trim_streak = self.trim_streak.saturating_add(1);
-        if self.trim_streak >= Self::TRIM_STREAK_REQUIRED
-            && now.saturating_duration_since(self.last_change) >= Self::TRIM_COOLDOWN
+        // Apply extra hysteresis for a 1-slot trim so brief RTT/FPS wobble does not churn `limit`.
+        let (req_streak, req_cooldown) = if self.limit == ideal.saturating_add(1) {
+            (
+                Self::TRIM_STREAK_REQUIRED.saturating_mul(2),
+                Self::TRIM_COOLDOWN.saturating_mul(2),
+            )
+        } else {
+            (Self::TRIM_STREAK_REQUIRED, Self::TRIM_COOLDOWN)
+        };
+        if self.trim_streak >= req_streak
+            && now.saturating_duration_since(self.last_change) >= req_cooldown
         {
             self.limit = (self.limit - 1).max(ideal);
             self.trim_streak = 0;
@@ -1278,6 +1287,36 @@ mod tests {
         // USB stays tight at (4, 180ms) regardless.
         let usb = InFlightController::new(true, t0);
         assert_eq!(usb.suggested_pending_budget(), (4, Duration::from_millis(180)));
+    }
+
+    #[test]
+    fn in_flight_controller_avoids_single_slot_oscillation_on_steady_wifi_jitter() {
+        let t0 = Instant::now();
+        let mut wifi = InFlightController::new(false, t0);
+        let rtts = [40.0, 44.0, 52.0, 42.0, 54.0, 41.0, 49.0, 43.0];
+        let mut changes = Vec::new();
+        for s in 1..=90u64 {
+            let rtt = rtts[(s as usize) % rtts.len()];
+            let sample = AbrWindowSample {
+                sent_frames: 28,
+                dropped_frames: 0,
+                avg_send_ms: 0.2,
+                max_send_ms: 2,
+                avg_ack_rtt_ms: Some(rtt),
+                in_flight_saturated: s <= 25,
+            };
+            if let Some(lim) = wifi.evaluate(&sample, 30, t0 + Duration::from_secs(s)) {
+                changes.push((s, lim));
+            }
+        }
+        let trims = changes
+            .windows(2)
+            .filter(|w| w[1].1 < w[0].1)
+            .count();
+        assert!(
+            trims <= 1,
+            "steady 30fps Wi-Fi jitter (40-54ms) must not oscillate max_in_flight: {changes:?}"
+        );
     }
 }
 

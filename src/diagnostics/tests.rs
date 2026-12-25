@@ -516,6 +516,7 @@ fn quantitative_tuning_covers_resolution_mismatch_slow_decode_network_and_browse
             auto_max_in_flight: false,
             abr_tier: 0,
             rtt_ms: Some(190),
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -577,6 +578,7 @@ fn quantitative_tuning_covers_resolution_mismatch_slow_decode_network_and_browse
             auto_max_in_flight: true,
             abr_tier: 0,
             rtt_ms: Some(120),
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -610,6 +612,7 @@ fn quantitative_tuning_covers_resolution_mismatch_slow_decode_network_and_browse
             auto_max_in_flight: true,
             abr_tier: 0,
             rtt_ms: Some(25),
+            ..Default::default()
         }],
         ..rt_2048_aligned
     };
@@ -657,6 +660,7 @@ fn quantitative_tuning_covers_resolution_mismatch_slow_decode_network_and_browse
             auto_max_in_flight: false,
             abr_tier: 2,
             rtt_ms: Some(145),
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -1208,6 +1212,7 @@ fn long_session_low_drop_ratio_does_not_false_positive_or_downgrade_bitrate() {
             auto_max_in_flight: true,
             abr_tier: 0,
             rtt_ms: Some(72),
+            ..Default::default()
         }],
         ..Default::default()
     };
@@ -2436,7 +2441,8 @@ fn handshake_policy_decline_plaintext_admin_and_usbmuxd_escalation_rules() {
         assert_eq!(r.overall_status, Severity::Ok);
     }
 
-    // usbmuxd: never-seen on Windows is Info; escalates to Warn after >= 20 failures.
+    // usbmuxd: never-seen on non-macOS stays Info even after thousands of reconnects under Auto;
+    // escalates to Warn with deduplicated hint on CannotConnect or prior USB activity.
     let usb = |n: u64| RuntimeDiagnosticInput {
         usb_enabled: true,
         usb_usbmuxd_up: false,
@@ -2445,8 +2451,162 @@ fn handshake_policy_decline_plaintext_admin_and_usbmuxd_escalation_rules() {
     };
     let r = analyze_at(now, DiagnosticSymptom::Auto, &usb(5), &[], &[]);
     assert_eq!(r.overall_status, Severity::Info);
-    let r = analyze_at(now, DiagnosticSymptom::Auto, &usb(20), &[], &[]);
+    let r = analyze_at(now, DiagnosticSymptom::Auto, &usb(9834), &[], &[]);
+    assert_eq!(r.overall_status, Severity::Info);
+    let r = analyze_at(now, DiagnosticSymptom::CannotConnect, &usb(20), &[], &[]);
     assert_eq!(r.overall_status, Severity::Warn);
     let node = r.nodes.iter().find(|n| n.id == "usb_transport").unwrap();
-    assert!(node.evidence.iter().any(|e| e.remediation.contains("27015")));
+    assert!(node.evidence.iter().any(|e| {
+        e.remediation.contains("27015")
+            && e.remediation.matches("Apple Mobile Device Service").count() == 1
+    }));
+}
+
+#[test]
+fn win_no_active_display_and_unfocused_low_power_fps_rules() {
+    let now = 1_700_000_000u64;
+    let rt_headless = RuntimeDiagnosticInput {
+        os: "windows".into(),
+        arch: "x86_64".into(),
+        capture_degraded: true,
+        win_no_active_display: true,
+        ..Default::default()
+    };
+    let r_black = analyze_at(now, DiagnosticSymptom::BlackScreen, &rt_headless, &[], &[]);
+    assert_eq!(r_black.overall_status, Severity::Error);
+    assert!(r_black.root_cause_ids.contains(&"capture_ffmpeg".to_string()));
+    let cap_node = r_black.nodes.iter().find(|n| n.id == "capture_ffmpeg").unwrap();
+    assert!(cap_node.evidence.iter().any(|e| e.remediation.contains("虚拟显示器")));
+    assert!(
+        !cap_node.evidence.iter().any(|e| e.summary.contains("GDI gdigrab")),
+        "headless evidence must replace duplicate generic gdigrab fallback warning"
+    );
+
+    let r_auto = analyze_at(now, DiagnosticSymptom::Auto, &rt_headless, &[], &[]);
+    assert_eq!(r_auto.overall_status, Severity::Warn);
+
+    let log_ev = LogEntry {
+        ts: now,
+        level: "WARN".into(),
+        target: "idis::events".into(),
+        event_id: Some("IDIS-2306".into()),
+        message: "[IDIS-2306] Windows DXGI found no active display output (output_idx=0)".into(),
+    };
+    let r_log = analyze_at(
+        now,
+        DiagnosticSymptom::BlackScreen,
+        &RuntimeDiagnosticInput {
+            os: "windows".into(),
+            arch: "x86_64".into(),
+            ..Default::default()
+        },
+        &[log_ev],
+        &[],
+    );
+    assert!(r_log.root_cause_ids.contains(&"capture_ffmpeg".to_string()));
+
+    // Reproduce macOS host telemetry: cfg_fps=30, low_power=true, unfocused_fps_halved=true,
+    // target_fps=15, actual_fps=15.9, in_flight=1, max_in_flight=2, 22 lifetime drops / 44000 frames, RTT=43ms.
+    let rt_mbp = RuntimeDiagnosticInput {
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        screen_recording_required: true,
+        screen_recording_granted: true,
+        low_power: true,
+        active_ipad_sessions: 1,
+        cfg_fps: 30,
+        cfg_bitrate_mbps: 16,
+        cfg_hidpi: 2,
+        cfg_auto_max_in_flight: true,
+        ipad_sessions: vec![SessionTelemetryInput {
+            transport: "wifi".into(),
+            native_width: 2048,
+            native_height: 1536,
+            logical_width: 1024,
+            logical_height: 768,
+            coded_width: 2048,
+            coded_height: 1536,
+            hidpi: 2,
+            frames_sent: 44_000,
+            dropped_frames: 22,
+            actual_fps: 15.9,
+            actual_bitrate_kbps: 4000,
+            in_flight: 1,
+            max_in_flight: 2,
+            auto_max_in_flight: true,
+            abr_tier: 0,
+            target_fps: 15,
+            unfocused_fps_halved: true,
+            rtt_ms: Some(43),
+        }],
+        ..Default::default()
+    };
+    let r_mbp = analyze_at(now, DiagnosticSymptom::Auto, &rt_mbp, &[], &[]);
+    assert!(
+        !r_mbp.recommended_tuning.iter().any(|t| t.category == "client_decode_slow"),
+        "full-speed 15fps under low_power + unfocused_fps_halved must NOT false-positive as slow decoder"
+    );
+    let wifi_node = r_mbp.nodes.iter().find(|n| n.id == "wifi_transport").unwrap();
+    assert_eq!(wifi_node.status, Severity::Ok);
+}
+
+#[test]
+fn diagnostics_respects_custom_low_power_policy() {
+    let now = 1_700_000_000u64;
+    let custom_lp = crate::user_config::LowPowerConfig {
+        pause_web_sharing: false,
+        disable_p2p: false,
+        override_video: false,
+        trusted_devices_only: false,
+        allow_display_sleep: true,
+        hardware_power_efficiency: true,
+        ..Default::default()
+    };
+    let rt = RuntimeDiagnosticInput {
+        os: "macos".into(),
+        arch: "aarch64".into(),
+        screen_recording_required: true,
+        screen_recording_granted: true,
+        accessibility_required: true,
+        accessibility_granted: true,
+        low_power: true,
+        low_power_policy: Some(custom_lp.clone()),
+        wifi_enabled: true,
+        lan_ip_count: 1,
+        view_token_enabled: true,
+        max_web_viewers: 1,
+        viewer_listener_active: true,
+        ..Default::default()
+    };
+    for sym in [
+        DiagnosticSymptom::LagStutter,
+        DiagnosticSymptom::BlackScreen,
+        DiagnosticSymptom::CannotConnect,
+    ] {
+        let rep = analyze_at(now, sym, &rt, &[], &[]);
+        assert_eq!(rep.overall_status, Severity::Info, "sym={sym:?}: {rep:?}");
+        assert!(rep.root_cause_ids.is_empty(), "sym={sym:?}: {rep:?}");
+        let cfg_node = rep
+            .nodes
+            .iter()
+            .find(|n| n.id == "config_lifecycle")
+            .unwrap();
+        let det = &cfg_node.evidence[0].detail;
+        assert!(!det.contains("暂停对外网页观看"), "detail={det}");
+        assert!(!det.contains("15fps"), "detail={det}");
+        assert!(det.contains("允许显示器休眠"), "detail={det}");
+    }
+
+    // With pause_web_sharing=false, web_stream live-state checks MUST still run under low_power.
+    let rt_web_down = RuntimeDiagnosticInput {
+        view_token_enabled: true,
+        max_web_viewers: 1,
+        viewer_listener_active: false,
+        ..rt
+    };
+    let rep_web = analyze_at(now, DiagnosticSymptom::Auto, &rt_web_down, &[], &[]);
+    assert!(
+        rep_web.root_cause_ids.contains(&"web_stream".to_string()),
+        "web_stream probe must remain active when pause_web_sharing=false: {rep_web:?}"
+    );
 }

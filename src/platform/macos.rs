@@ -180,6 +180,14 @@ extern "C" {
         mods: *const u8,
         count: i32,
     );
+    fn id_macos_ddc_list_monitors(out_json: *mut c_char, out_cap: i32) -> i32;
+    fn id_macos_ddc_set_input(
+        monitor_match: *const c_char,
+        vcp_value: u8,
+        out_msg: *mut c_char,
+        out_cap: i32,
+    ) -> i32;
+    fn id_macos_register_display_wake_callback(cb: extern "C" fn());
     fn id_macos_process_resources(out_rss_bytes: *mut u64, out_threads: *mut u64) -> i32;
     fn id_macos_resolve_iface_ip(
         iface_name: *const c_char,
@@ -1268,6 +1276,98 @@ impl DisplayBackend for MacOsBackend {
                 id_macos_global_hotkey_set_bindings(slots.as_ptr(), vks.as_ptr(), mods.as_ptr(), n);
             }
         }
+    }
+
+    fn list_physical_monitors(&self) -> Vec<crate::platform::PhysicalMonitorInfo> {
+        let mut buf = vec![0u8; 16384];
+        let rc = unsafe {
+            id_macos_ddc_list_monitors(buf.as_mut_ptr() as *mut c_char, buf.len() as i32)
+        };
+        if rc < 0 {
+            return Vec::new();
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let Ok(raw_json) = std::str::from_utf8(&buf[..end]) else {
+            return Vec::new();
+        };
+        let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(raw_json) else {
+            return Vec::new();
+        };
+        items
+            .into_iter()
+            .filter_map(|v| {
+                let idx = v.get("index")?.as_u64()? as u32;
+                let id = v.get("id")?.as_str()?.to_string();
+                let name = v.get("name")?.as_str()?.to_string();
+                let ddc_supported = v
+                    .get("ddc_supported")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false);
+                let current_input = v
+                    .get("current_input")
+                    .and_then(|x| x.as_u64())
+                    .map(|n| n as u8);
+                let current_input_label = current_input
+                    .map(crate::platform::format_vcp_input_label)
+                    .unwrap_or_else(|| "未知".to_string());
+                Some(crate::platform::PhysicalMonitorInfo {
+                    index: idx,
+                    id,
+                    name,
+                    ddc_supported,
+                    current_input,
+                    current_input_label,
+                })
+            })
+            .collect()
+    }
+
+    fn set_monitor_input(&self, monitor_match: &str, input_code: u8) -> Result<String> {
+        let c_match = CString::new(monitor_match.trim())
+            .map_err(|_| anyhow!("monitor_match contains invalid NUL byte"))?;
+        let mut msg_buf = vec![0u8; 512];
+        let rc = unsafe {
+            id_macos_ddc_set_input(
+                c_match.as_ptr(),
+                input_code,
+                msg_buf.as_mut_ptr() as *mut c_char,
+                msg_buf.len() as i32,
+            )
+        };
+        let end = msg_buf.iter().position(|&b| b == 0).unwrap_or(msg_buf.len());
+        let msg = String::from_utf8_lossy(&msg_buf[..end]).trim().to_string();
+        if rc == 0 {
+            Ok(if msg.is_empty() {
+                "External Display".to_string()
+            } else {
+                msg
+            })
+        } else {
+            Err(anyhow!(if msg.is_empty() {
+                "macOS DDC/CI 切源失败（当前接口可能不支持 DDC/CI）".to_string()
+            } else {
+                msg
+            }))
+        }
+    }
+
+    fn register_display_wake_callback(&self, cb: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        use std::sync::{Arc, Mutex, OnceLock};
+        type WakeFn = Arc<dyn Fn() + Send + Sync>;
+        static WAKE_CB: OnceLock<Mutex<Option<WakeFn>>> = OnceLock::new();
+        extern "C" fn display_wake_trampoline() {
+            if let Some(lock) = WAKE_CB.get() {
+                let handler = lock.lock().ok().and_then(|g| g.clone());
+                if let Some(f) = handler {
+                    f();
+                }
+            }
+        }
+        let slot = WAKE_CB.get_or_init(|| Mutex::new(None));
+        if let Ok(mut g) = slot.lock() {
+            *g = Some(cb);
+        }
+        unsafe { id_macos_register_display_wake_callback(display_wake_trampoline) };
     }
 
     fn start_capture(

@@ -5170,3 +5170,45 @@ fn hotkey_revoke_active_web_controller_demotes_to_view_only() {
     drop(sub);
     reg.close_all();
 }
+
+#[test]
+fn hotkey_toggle_wifi_port_roundtrip_and_outcomes() {
+    use crate::user_config::GlobalHotkeyAction;
+    let (reg, _mock) = make_hotkey_web_admin_registry();
+
+    // JSON serde + Chinese label contract.
+    let json = serde_json::to_string(&GlobalHotkeyAction::ToggleWifiPort).unwrap();
+    assert_eq!(json, r#"{"kind":"toggle_wifi_port"}"#);
+    let parsed: GlobalHotkeyAction = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed, GlobalHotkeyAction::ToggleWifiPort);
+    assert_eq!(parsed.describe(), "开关 iPad 无线端口");
+
+    // Without handler -> blocked cleanly.
+    let snap = reg.execute_global_hotkey_entry(&hk_entry("hk-wifi", GlobalHotkeyAction::ToggleWifiPort), 1);
+    assert!(!snap.ok);
+    assert_eq!(snap.blocked_reason.as_deref(), Some("当前未启用 iPad 无线端口控制器"));
+
+    // Wire mock handler covering open -> close -> error.
+    let step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let step_cb = step.clone();
+    reg.set_wifi_port_toggle_handler(Arc::new(move || {
+        match step_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+            0 => Ok(Some(55694)),
+            1 => Ok(None),
+            _ => Err("开启 iPad 无线端口失败: bind error".to_string()),
+        }
+    }));
+
+    let open_snap = reg.execute_global_hotkey_entry(&hk_entry("hk-wifi", GlobalHotkeyAction::ToggleWifiPort), 1);
+    assert!(open_snap.ok);
+    assert_eq!(open_snap.detail.as_deref(), Some("已开启 iPad 无线端口（端口 55694）"));
+
+    let close_snap = reg.execute_global_hotkey_entry(&hk_entry("hk-wifi", GlobalHotkeyAction::ToggleWifiPort), 1);
+    assert!(close_snap.ok);
+    assert_eq!(close_snap.detail.as_deref(), Some("已关闭 iPad 无线端口"));
+
+    let err_snap = reg.execute_global_hotkey_entry(&hk_entry("hk-wifi", GlobalHotkeyAction::ToggleWifiPort), 1);
+    assert!(!err_snap.ok);
+    assert_eq!(err_snap.blocked_reason.as_deref(), Some("开启 iPad 无线端口失败: bind error"));
+    reg.close_all();
+}

@@ -139,6 +139,9 @@ function softResetViewerSourceBuffer(codec, preserveQueue = false) {
     currentCodec = codec;
     lastAppendedKind = 0;
     lastIdrBufferedTime = 0;
+    idrStartTimes = [];
+    pendingIdrStartHint = 0;
+    pendingIdrPrevRanges = 0;
     pendingSeekAfterReset = true;
     mseRecoverPending = false;
     return true;
@@ -187,7 +190,15 @@ function onViewerSourceBufferUpdateEnd(mySb, video) {
     return;
   }
   if (lastAppendedKind === 2 && video && video.buffered.length > 0) {
-    lastIdrBufferedTime = video.buffered.end(video.buffered.length - 1);
+    const bLen = video.buffered.length;
+    const idrStart = (bLen > pendingIdrPrevRanges || pendingIdrPrevRanges === 0)
+      ? video.buffered.start(bLen - 1)
+      : pendingIdrStartHint;
+    const bufStart = video.buffered.start(0);
+    idrStartTimes = idrStartTimes.filter((t) => t >= bufStart - 0.5 && Math.abs(t - idrStart) > 0.01);
+    idrStartTimes.push(idrStart);
+    if (idrStartTimes.length > 64) idrStartTimes.splice(0, idrStartTimes.length - 64);
+    lastIdrBufferedTime = video.buffered.end(bLen - 1);
   }
   lastAppendedKind = 0;
   trimAndChaseLive(video);
@@ -231,6 +242,9 @@ function resetMediaSource(codec, initToReplay = null) {
   mseRecoverPending = false;
   lastAppendedKind = 0;
   lastIdrBufferedTime = 0;
+  idrStartTimes = [];
+  pendingIdrStartHint = 0;
+  pendingIdrPrevRanges = 0;
   currentCodec = codec;
   pendingInit = initToReplay || null;
 
@@ -275,11 +289,20 @@ function requestStreamIdr() {
   sendWsJson({ type: 'need_idr' });
 }
 
+function snapshotPendingIdrStart(kind) {
+  if (kind !== 2) return;
+  const video = document.getElementById('screenVideo') as HTMLVideoElement | null;
+  const len = video?.buffered?.length ?? 0;
+  pendingIdrPrevRanges = len;
+  pendingIdrStartHint = len > 0 ? video.buffered.end(len - 1) : 0;
+}
+
 function pumpQueue() {
   if (!sourceBuffer || sourceBuffer.updating || sbQueue.length === 0) return;
   const next = sbQueue.shift();
   try {
     lastAppendedKind = next.kind;
+    snapshotPendingIdrStart(next.kind);
     sourceBuffer.appendBuffer(next.payload);
   } catch (e) {
     lastAppendedKind = 0;
@@ -366,22 +389,39 @@ function updateLivePlaybackCatchup(video, forceSeek, lastRangeStart, end, lag) {
   }
 }
 
+function pickActiveGopStart(ct) {
+  for (let i = idrStartTimes.length - 1; i >= 0; i--) {
+    if (idrStartTimes[i] <= ct + 0.05) return idrStartTimes[i];
+  }
+  return null;
+}
+
 function evictStaleMediaBuffer(video, start, lastRangeStart, end) {
-  // Evict dead pre-gap ranges first; otherwise evict old history only up to the latest safely-buffered
-  // IDR boundary so 2s and 8s GOP IPPP streams never orphan active P-frames.
+  // Evict dead pre-gap ranges first; otherwise evict old history strictly BEFORE the active
+  // GOP's IDR start timestamp so 15fps/2s/8s GOP IPPP streams never orphan active P-frames.
   if (lastRangeStart > start + 0.5 && video.currentTime >= lastRangeStart) {
     const gapEvictEnd = Math.min(lastRangeStart - 0.05, video.currentTime - 0.05);
     if (gapEvictEnd > start + 0.1) {
       try { sourceBuffer.remove(start, gapEvictEnd); } catch (_) {}
     }
-  } else if (end - start > 9.5 && video.currentTime - start > 3.0) {
-    const idrGuard = (lastIdrBufferedTime > start + 0.1 && lastIdrBufferedTime <= video.currentTime)
-      ? (lastIdrBufferedTime - 0.05)
-      : (video.currentTime - 1.2);
-    const removeEnd = Math.min(video.currentTime - 1.2, idrGuard);
-    if (removeEnd > start + 0.5) {
-      try { sourceBuffer.remove(start, removeEnd); } catch (_) {}
+    return;
+  }
+  if (end - start <= 9.5 || video.currentTime - start <= 3.0) return;
+  let removeEnd = 0;
+  if (idrStartTimes.length > 0) {
+    const activeGopStart = pickActiveGopStart(video.currentTime);
+    if (activeGopStart !== null && activeGopStart > start + 0.25) {
+      removeEnd = Math.min(video.currentTime - 1.2, activeGopStart - 0.15);
+    } else if (end - start > 30.0) {
+      removeEnd = video.currentTime - 1.2;
     }
+  } else if (lastIdrBufferedTime > start + 0.1 && lastIdrBufferedTime <= video.currentTime) {
+    removeEnd = Math.min(video.currentTime - 1.2, lastIdrBufferedTime - 0.05);
+  } else if (lastIdrBufferedTime === 0 || end - start > 30.0) {
+    removeEnd = video.currentTime - 1.2;
+  }
+  if (removeEnd > start + 0.5) {
+    try { sourceBuffer.remove(start, removeEnd); } catch (_) {}
   }
 }
 

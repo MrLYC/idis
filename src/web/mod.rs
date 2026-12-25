@@ -286,6 +286,7 @@ struct WebState {
     tls: Option<tls::TlsRuntime>,
     system_op: Mutex<SystemOpSnapshot>,
     active_admin_sse: AtomicUsize,
+    cluster_discovery: Mutex<Option<crate::cluster::discovery::ClusterDiscoveryHandle>>,
 }
 
 /// Live state of self-update & daemon restart operations exposed to Web Admin.
@@ -419,6 +420,61 @@ impl WebState {
         let fresh = crate::netinfo::detect_lan_ipv4s();
         *self.lan_ip_cache.lock().unwrap() = Some((Instant::now(), fresh.clone()));
         fresh
+    }
+
+    pub(super) fn build_local_peer_endpoints(&self) -> Vec<String> {
+        let scheme = if self.tls_enabled() { "https" } else { "http" };
+        let port = self.web_addr.port();
+        let mut out = Vec::new();
+        let mut push_unique = |ep: String| {
+            if !out.contains(&ep) {
+                out.push(ep);
+            }
+        };
+        if self.web_addr.ip().is_loopback() {
+            push_unique(format!("{scheme}://127.0.0.1:{port}"));
+            return out;
+        }
+        if let Some(dns) = self.tls_status().dns_name {
+            push_unique(format!("https://{dns}:{port}"));
+        }
+        for ip in self.cached_lan_ipv4s() {
+            push_unique(format!("{scheme}://{ip}:{port}"));
+        }
+        if let IpAddr::V4(v4) = self.web_addr.ip() {
+            if !v4.is_unspecified() {
+                push_unique(format!("{scheme}://{v4}:{port}"));
+            }
+        }
+        out
+    }
+
+    pub(super) fn sync_cluster_discovery(&self) {
+        let cfg = self.registry.cluster_config();
+        let should_run = cfg.enabled
+            && cfg.discovery_enabled
+            && !self.registry.config().mock
+            && !self.stopping.load(Ordering::Acquire)
+            && !self.global_stop.load(Ordering::Acquire);
+        if !should_run {
+            let old = self.cluster_discovery.lock().unwrap().take();
+            drop(old);
+            return;
+        }
+        if self.cluster_discovery.lock().unwrap().is_some() {
+            return;
+        }
+        let local = self
+            .registry
+            .local_peer_node_info(self.build_local_peer_endpoints());
+        let handle = crate::cluster::discovery::ClusterDiscoveryHandle::start(
+            local,
+            self.registry.cluster_manager(),
+        );
+        let mut slot = self.cluster_discovery.lock().unwrap();
+        if slot.is_none() {
+            *slot = handle;
+        }
     }
 
     /// Whether `ip` currently has an active exponential-backoff ban. Once a ban expires, the
@@ -1798,6 +1854,7 @@ impl WebServerHandle {
             let _ = t.join();
         }
         // 2) Close Viewer & Wi-Fi listeners and abort any in-flight approvals / Web viewers.
+        self.state.sync_cluster_discovery();
         self.state.sync_viewer_listener();
         self.state.wifi_controller.stop();
         self.state.cancel_pending_approvals(None, None);
@@ -2005,6 +2062,20 @@ fn handle_power_wifi_toggle(st: &WebState, open: bool) -> bool {
     }
 }
 
+fn handle_hotkey_wifi_port_toggle(st: &WebState) -> std::result::Result<Option<u16>, String> {
+    if st.wifi_controller.is_running() {
+        st.wifi_controller.stop();
+        return Ok(None);
+    }
+    if st.stopping.load(Ordering::Acquire) || st.global_stop.load(Ordering::Acquire) {
+        return Err("服务正在关闭，无法开启 iPad 无线端口".to_string());
+    }
+    st.wifi_controller
+        .start()
+        .map(|(tel_addr, _)| Some(tel_addr.port()))
+        .map_err(|e| format!("开启 iPad 无线端口失败: {e:#}"))
+}
+
 fn handle_power_web_toggle(st: &Arc<WebState>, open: bool) -> bool {
     if open {
         if st.stopping.load(Ordering::Acquire)
@@ -2144,6 +2215,13 @@ fn wire_registry_callbacks(registry: &Arc<SessionRegistry>, state: &Arc<WebState
         st_pwr_wifi_weak
             .upgrade()
             .is_some_and(|st| handle_power_wifi_toggle(&st, open))
+    }));
+    let st_hk_wifi_weak = Arc::downgrade(state);
+    registry.set_wifi_port_toggle_handler(Arc::new(move || {
+        st_hk_wifi_weak
+            .upgrade()
+            .ok_or_else(|| "网页控制服务未启动".to_string())
+            .and_then(|st| handle_hotkey_wifi_port_toggle(&st))
     }));
     let st_pwr_web_weak = Arc::downgrade(state);
     registry.set_power_web_toggle_handler(Arc::new(move |open| {
@@ -2416,12 +2494,14 @@ pub fn start_web_server_with_options(
         tls: tls_runtime,
         system_op: Mutex::new(SystemOpSnapshot::initial()),
         active_admin_sse: AtomicUsize::new(0),
+        cluster_discovery: Mutex::new(None),
     });
 
     wire_registry_callbacks(&registry, &state);
     // Open the dedicated 0.0.0.0 random-port Web Viewer listener immediately if startup already
     // enables Web viewing (`max_web_viewers > 0` and a view passcode is configured).
     state.sync_viewer_listener();
+    state.sync_cluster_discovery();
     spawn_tty_approval_thread(&state, &global_stop);
     let (wake, thread) = spawn_admin_accept_thread(listener, &state, &local_stop, &global_stop)?;
     let idle_thread =

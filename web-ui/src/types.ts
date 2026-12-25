@@ -635,6 +635,10 @@ export type GlobalHotkeyActionKind =
   | 'undo_last_annotation'
   | 'toggle_pause_web_viewers'
   | 'revoke_active_web_controller'
+  | 'toggle_wifi_port'
+  | 'claim_display'
+  | 'switch_display_to_peer'
+  | 'cycle_display_host'
   | 'hotkey'
   | 'right_click'
   | 'scroll';
@@ -646,6 +650,8 @@ export interface GlobalHotkeyAction {
   keys?: string;
   move_cursor_to_ipad?: boolean;
   delta?: number;
+  input_code?: number;
+  peer_id?: string;
 }
 
 export interface GlobalHotkeyEntry {
@@ -680,6 +686,101 @@ export interface AnnotationAdminSnapshot {
   palette_names?: string[];
 }
 
+export interface PhysicalMonitorInfo {
+  index: number;
+  id: string;
+  name: string;
+  ddc_supported: boolean;
+  current_input?: number | null;
+  current_input_label: string;
+}
+
+export interface DiscoveredPeer {
+  node_id: string;
+  name: string;
+  os: string;
+  version: string;
+  endpoints: string[];
+  ddc_supported: boolean;
+  last_seen_unix: number;
+}
+
+export interface PendingPeerPairRequest {
+  request_id: string;
+  requester_node_id: string;
+  requester_name: string;
+  requester_os: string;
+  requester_endpoints: string[];
+  verify_code: string;
+  remote_ip: string;
+  created_at_unix: number;
+}
+
+export interface OutgoingPairAttempt {
+  request_id: string;
+  target_endpoint: string;
+  target_name: string;
+  verify_code: string;
+  status: string;
+  detail?: string | null;
+  started_at_unix: number;
+}
+
+export interface PairedPeerInfo {
+  node_id: string;
+  name: string;
+  os: string;
+  endpoints: string[];
+  input_code: number;
+  input_label: string;
+  paired_at_unix: number;
+  online: boolean;
+  last_seen_unix: number;
+  host_locked: boolean;
+  version: string;
+  monitors: PhysicalMonitorInfo[];
+  last_error?: string | null;
+}
+
+export interface PeerMessageRecord {
+  id: number;
+  from_node_id: string;
+  from_name: string;
+  title: string;
+  message: string;
+  received_at_unix: number;
+}
+
+export interface DisplaySwitchRecord {
+  action: string;
+  target: string;
+  input_code: number;
+  input_label: string;
+  ok: boolean;
+  detail: string;
+  at_unix: number;
+}
+
+export interface ClusterState {
+  enabled: boolean;
+  node_id: string;
+  discovery_enabled: boolean;
+  allow_insecure_peer_tls: boolean;
+  local_input_code: number;
+  local_input_label: string;
+  monitor_match: string;
+  auto_claim_on_wake: boolean;
+  auto_claim_on_unlock: boolean;
+  auto_claim_peer_id: string;
+  local_monitors: PhysicalMonitorInfo[];
+  discovered_peers: DiscoveredPeer[];
+  pending_pair_requests: PendingPeerPairRequest[];
+  outgoing_pairs: OutgoingPairAttempt[];
+  peers: PairedPeerInfo[];
+  recent_messages: PeerMessageRecord[];
+  last_display_switch?: DisplaySwitchRecord | null;
+}
+
 export interface AdminState {
   host: HostInfo;
   connection: ConnectionInfo;
@@ -703,6 +804,7 @@ export interface AdminState {
   windows: ShareableWindowInfo[];
   auto_screenshot: AutoScreenshotStatus;
   gestures?: GesturesConfig;
+  cluster?: ClusterState;
   logs: (LogEntry | string)[];
 }
 

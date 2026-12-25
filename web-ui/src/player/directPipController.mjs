@@ -58,6 +58,9 @@ function createPipContext(deps) {
     awaitingIdr: true,
     lastAppendedKind: 0,
     lastIdrBufferedTime: 0,
+    idrStartTimes: [],
+    pendingIdrStartHint: 0,
+    pendingIdrPrevRanges: 0,
     lastNeedIdrAt: 0,
     streamGen: 0,
     pendingAttempt: null,
@@ -279,6 +282,9 @@ function detachMediaSource(ctx) {
   ctx.mediaSource = null;
   ctx.lastAppendedKind = 0;
   ctx.lastIdrBufferedTime = 0;
+  ctx.idrStartTimes = [];
+  ctx.pendingIdrStartHint = 0;
+  ctx.pendingIdrPrevRanges = 0;
   // Do NOT call `prevMs.removeSourceBuffer()` or `prevMs.endOfStream()` synchronously:
   // on macOS Chromium (especially inside VideoOverlayWindowMac / PWA app shims), forcing
   // synchronous SourceBuffer removal while VideoToolbox or PiP NSWindow is mid-teardown
@@ -586,6 +592,7 @@ function trimAndChaseLive(ctx, v) {
     currentTime: v.currentTime,
     playbackRate: v.playbackRate || 1.0,
     lastIdrBufferedTime: ctx.lastIdrBufferedTime,
+    idrStartTimes: ctx.idrStartTimes,
     paused: !!v.paused,
     userPaused: ctx.userPaused,
     forceSeek,
@@ -640,6 +647,12 @@ function pumpQueue(ctx) {
   const next = ctx.sbQueue.shift();
   try {
     ctx.lastAppendedKind = next.kind;
+    if (next.kind === 2) {
+      const v = ctx.videoEl;
+      const len = v && v.buffered ? v.buffered.length : 0;
+      ctx.pendingIdrPrevRanges = len;
+      ctx.pendingIdrStartHint = len > 0 ? v.buffered.end(len - 1) : 0;
+    }
     ctx.sourceBuffer.appendBuffer(next.payload);
   } catch (e) {
     ctx.lastAppendedKind = 0;
@@ -685,6 +698,9 @@ function softResetSourceBuffer(ctx, codec, preserveQueue = false) {
     ctx.currentCodec = codec;
     ctx.lastAppendedKind = 0;
     ctx.lastIdrBufferedTime = 0;
+    ctx.idrStartTimes = [];
+    ctx.pendingIdrStartHint = 0;
+    ctx.pendingIdrPrevRanges = 0;
     ctx.pendingSeekAfterReset = true;
     return true;
   } catch {
@@ -710,7 +726,16 @@ function attachSourceBufferListeners(ctx, v, mySb) {
       ctx.mediaAppendsSincePip++;
     }
     if (finishedKind === 2 && v.buffered && v.buffered.length > 0) {
-      ctx.lastIdrBufferedTime = v.buffered.end(v.buffered.length - 1);
+      const bLen = v.buffered.length;
+      const idrStart = (bLen > ctx.pendingIdrPrevRanges || ctx.pendingIdrPrevRanges === 0)
+        ? v.buffered.start(bLen - 1)
+        : ctx.pendingIdrStartHint;
+      const bufStart = v.buffered.start(0);
+      const nextStarts = ctx.idrStartTimes.filter((t) => t >= bufStart - 0.5 && Math.abs(t - idrStart) > 0.01);
+      nextStarts.push(idrStart);
+      if (nextStarts.length > 64) nextStarts.splice(0, nextStarts.length - 64);
+      ctx.idrStartTimes = nextStarts;
+      ctx.lastIdrBufferedTime = v.buffered.end(bLen - 1);
     }
     ctx.lastAppendedKind = 0;
     trimAndChaseLive(ctx, v);

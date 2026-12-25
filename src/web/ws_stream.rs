@@ -1040,6 +1040,8 @@ struct WsStreamSession<'a> {
     local_init_ws_frame: Option<Vec<u8>>,
     local_mux_epoch: u64,
     local_init_sent: bool,
+    local_had_frame_gap: bool,
+    local_last_sig: Option<(u32, u32, String)>,
     first_frame_sent: bool,
     last_sent_media_at: Option<Instant>,
     screen_started_at: Instant,
@@ -1304,15 +1306,21 @@ impl<'a> WsStreamSession<'a> {
         true
     }
 
+    fn reset_local_muxer(&mut self, fps: u32) {
+        self.local_muxer = crate::fmp4::Fmp4Muxer::new(fps.max(1));
+        self.local_init_ws_frame = None;
+        self.local_mux_epoch = self.local_mux_epoch.wrapping_add(1).max(1);
+        self.local_init_sent = false;
+        self.local_had_frame_gap = false;
+        self.local_last_sig = None;
+    }
+
     fn reset_state_for_screen_switch(&mut self, cur_screen_epoch: u64, has_target: bool) {
         self.last_screen_epoch = cur_screen_epoch;
         self.viewer_awaiting_idr = true;
         self.initial_seed_done = false;
         self.shared_src.reset();
-        self.local_muxer = crate::fmp4::Fmp4Muxer::new(30);
-        self.local_init_ws_frame = None;
-        self.local_mux_epoch = self.local_mux_epoch.wrapping_add(1).max(1);
-        self.local_init_sent = false;
+        self.reset_local_muxer(30);
         self.first_frame_sent = false;
         self.screen_started_at = Instant::now();
         self.offscreen_hint_sent = false;
@@ -1565,6 +1573,7 @@ impl<'a> WsStreamSession<'a> {
         );
         let meta = self.build_pinned_init_meta(pinned_id, &chunk.codec, &frame, fps.max(1), true);
         self.local_init_sent = true;
+        self.local_last_sig = Some((frame.width, frame.height, chunk.codec.clone()));
         let mut w = self.transport.shared_writer.lock().unwrap();
         if self.transport.kicked_io.load(Ordering::Acquire) {
             drop(w);
@@ -1675,6 +1684,9 @@ impl<'a> WsStreamSession<'a> {
 
     fn handle_frame_overflow(&mut self, frame: &EncodedFrame, is_default_stream: bool, ov: u64) {
         self.had_frame_gap = true;
+        if !is_default_stream {
+            self.local_had_frame_gap = true;
+        }
         let got_fresh_idr =
             frame.is_keyframe && crate::protocol::annexb::is_self_contained_idr(&frame.annex_b);
         if !got_fresh_idr {
@@ -1706,6 +1718,7 @@ impl<'a> WsStreamSession<'a> {
         if post_lock_epoch != self.last_lock_epoch {
             self.last_lock_epoch = post_lock_epoch;
             self.viewer_awaiting_idr = true;
+            self.local_had_frame_gap = true;
         }
         if self.transport.viewer_needs_idr.swap(false, Ordering::AcqRel) {
             self.viewer_awaiting_idr = true;
@@ -1715,6 +1728,7 @@ impl<'a> WsStreamSession<'a> {
             || self.transport.tab_hidden.load(Ordering::Acquire)
         {
             self.viewer_awaiting_idr = true;
+            self.local_had_frame_gap = true;
             return false;
         }
         if self.viewer_awaiting_idr && !frame.is_keyframe {
@@ -1740,18 +1754,40 @@ impl<'a> WsStreamSession<'a> {
         } else {
             vs.web_fps.max(1)
         };
+        if self.local_had_frame_gap && frame.is_keyframe {
+            self.reset_local_muxer(cur_fps);
+        }
         self.local_muxer.set_fps(cur_fps);
-        let Some(chunk) = self
+        let Some(mut chunk) = self
             .local_muxer
             .mux_frame(frame.width, frame.height, &frame.annex_b)
         else {
             self.viewer_awaiting_idr = true;
             return true;
         };
+        let same_sig_reinit = self.local_init_sent
+            && chunk.init_segment.is_some()
+            && chunk.is_keyframe
+            && self
+                .local_last_sig
+                .as_ref()
+                .is_some_and(|(w, h, c)| *w == frame.width && *h == frame.height && c == &chunk.codec);
+        if same_sig_reinit {
+            self.reset_local_muxer(cur_fps);
+            let Some(fresh) = self
+                .local_muxer
+                .mux_frame(frame.width, frame.height, &frame.annex_b)
+            else {
+                self.viewer_awaiting_idr = true;
+                return true;
+            };
+            chunk = fresh;
+        }
         let mut send_init = !self.local_init_sent;
         if let Some(init_seg) = chunk.init_segment {
             self.local_init_ws_frame =
                 Some(p2p::build_ws_frame_with_prefix(0x2, 0x01, &init_seg));
+            self.local_last_sig = Some((frame.width, frame.height, chunk.codec.clone()));
             send_init = true;
         }
         let media_ws = p2p::build_ws_frame_with_prefix(
@@ -1818,6 +1854,7 @@ impl<'a> WsStreamSession<'a> {
         let active_source_epoch = self.state.registry.web_source_epoch();
         if frame_source_epoch != 0 && frame_source_epoch != active_source_epoch {
             self.viewer_awaiting_idr = true;
+            self.had_frame_gap = true;
             self.throttled_request_keyframe(None, 300);
             return false;
         }
@@ -1825,6 +1862,7 @@ impl<'a> WsStreamSession<'a> {
         if post_lock_epoch != self.last_lock_epoch {
             self.last_lock_epoch = post_lock_epoch;
             self.viewer_awaiting_idr = true;
+            self.had_frame_gap = true;
         }
         if self.transport.viewer_needs_idr.swap(false, Ordering::AcqRel) {
             self.viewer_awaiting_idr = true;
@@ -1833,6 +1871,7 @@ impl<'a> WsStreamSession<'a> {
             || self.state.registry.is_web_lock_disconnect_blocking()
         {
             self.viewer_awaiting_idr = true;
+            self.had_frame_gap = true;
             return false;
         }
         if self.transport.tab_hidden.load(Ordering::Acquire) {
@@ -2298,6 +2337,8 @@ pub(super) fn handle_ws_stream(
         local_init_ws_frame: None,
         local_mux_epoch: 1,
         local_init_sent: false,
+        local_had_frame_gap: false,
+        local_last_sig: None,
         first_frame_sent: false,
         last_sent_media_at: None,
         screen_started_at: now,

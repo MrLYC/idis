@@ -1,7 +1,13 @@
 import { useState } from 'preact/hooks';
 import { apiPost } from '../api';
 import { useToast } from '../components/Toast';
-import type { AdminState, CaptureErrorInfo, PendingApproval, WebViewerInfo } from '../types';
+import type {
+  AdminState,
+  CaptureErrorInfo,
+  PendingApproval,
+  PendingPeerPairRequest,
+  WebViewerInfo,
+} from '../types';
 
 interface BannersAndPendingProps {
   state: AdminState;
@@ -346,10 +352,93 @@ function PendingAnnotRequestsCard({
   );
 }
 
+function PendingPeerPairRow({
+  item,
+  busy,
+  onDecide,
+}: {
+  item: PendingPeerPairRequest;
+  busy: boolean;
+  onDecide: (requestId: string, approve: boolean) => Promise<void>;
+}) {
+  return (
+    <div
+      class="row"
+      style={{
+        justifyContent: 'space-between',
+        padding: '8px 10px',
+        background: 'var(--panel)',
+        border: '1px solid var(--border)',
+        borderRadius: '8px',
+      }}
+    >
+      <div>
+        <strong>{item.requester_name || '未命名节点'}</strong>{' '}
+        <span class="badge info">{item.requester_os || 'peer'}</span>{' '}
+        <span class="badge ok" style={{ fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }}>
+          核验码 {item.verify_code}
+        </span>
+        <div style={{ color: 'var(--muted)', fontSize: '12px', marginTop: '2px' }}>
+          来源 <code>{item.remote_ip || '-'}</code>
+          {item.requester_endpoints[0] && <> · <code>{item.requester_endpoints[0]}</code></>}
+        </div>
+      </div>
+      <div class="row">
+        <button
+          type="button"
+          class="ok"
+          disabled={busy}
+          onClick={() => void onDecide(item.request_id, true)}
+        >
+          允许配对
+        </button>
+        <button
+          type="button"
+          class="danger"
+          disabled={busy}
+          onClick={() => void onDecide(item.request_id, false)}
+        >
+          拒绝
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function PendingPeerPairCard({
+  requests,
+  inFlight,
+  onDecide,
+}: {
+  requests: PendingPeerPairRequest[];
+  inFlight: Set<string>;
+  onDecide: (requestId: string, approve: boolean) => Promise<void>;
+}) {
+  return (
+    <div class="card pending-box" id="pendingPeerPairCard">
+      <h2>
+        <span>待审批集群配对</span>
+        <span class="badge warn" id="pendingPeerPairCount">{requests.length}</span>
+      </h2>
+      <div id="pendingPeerPairList" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+        {requests.map((item) => (
+          <PendingPeerPairRow
+            key={item.request_id}
+            item={item}
+            busy={inFlight.has(item.request_id)}
+            onDecide={onDecide}
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
 export function BannersAndPending({ state, onRefresh, onOpenConfigCard }: BannersAndPendingProps) {
   const showToast = useToast();
   const [inFlight, setInFlight] = useState<Set<number>>(new Set());
   const [annotInFlight, setAnnotInFlight] = useState<Set<number>>(new Set());
+  const [pairInFlight, setPairInFlight] = useState<Set<string>>(new Set());
   const { lastCapErr, isWin, needScreenRec, needAccessibility, showCapErr } = computeBannerFlags(state);
 
   const requestOsPermission = async (kind: string) => {
@@ -406,8 +495,29 @@ export function BannersAndPending({ state, onRefresh, onOpenConfigCard }: Banner
     }
   };
 
+  const decidePeerPair = async (requestId: string, approve: boolean) => {
+    if (pairInFlight.has(requestId)) return;
+    setPairInFlight((prev) => new Set(prev).add(requestId));
+    try {
+      const r = await apiPost('/api/admin/cluster/pair/decide', { request_id: requestId, approve });
+      if (!r.ok) {
+        showToast(r.data?.error || '处理集群配对请求失败', 'err');
+      } else {
+        showToast(approve ? '已批准集群节点配对' : '已拒绝集群节点配对', approve ? 'ok' : 'warn');
+      }
+      await onRefresh();
+    } finally {
+      setPairInFlight((prev) => {
+        const next = new Set(prev);
+        next.delete(requestId);
+        return next;
+      });
+    }
+  };
+
   const pending = state.pending_approvals || [];
   const annotRequests = (state.web_viewers || []).filter((v) => v.annotation_requested && !v.can_annotate);
+  const pairRequests = state.cluster?.pending_pair_requests || [];
 
   return (
     <>
@@ -436,6 +546,14 @@ export function BannersAndPending({ state, onRefresh, onOpenConfigCard }: Banner
           requests={annotRequests}
           inFlight={annotInFlight}
           onDecide={decideAnnotRequest}
+        />
+      )}
+
+      {pairRequests.length > 0 && (
+        <PendingPeerPairCard
+          requests={pairRequests}
+          inFlight={pairInFlight}
+          onDecide={decidePeerPair}
         />
       )}
     </>

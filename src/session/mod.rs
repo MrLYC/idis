@@ -1,5 +1,6 @@
 pub mod annotation;
 mod auto_screenshot;
+mod cluster_ops;
 mod config_store;
 mod data_channel;
 mod flow_control;
@@ -99,6 +100,8 @@ pub type ConfirmHandler = Arc<dyn Fn(&PendingDevice) -> ConfirmDecision + Send +
 pub type CancelPendingHandler = Arc<dyn Fn(Option<u64>, Option<&str>) + Send + Sync>;
 pub type WebViewerLimitHandler = Arc<dyn Fn(usize) + Send + Sync>;
 pub type CloseWebSharingHandler = Arc<dyn Fn() -> bool + Send + Sync>;
+pub type WifiPortToggleHandler =
+    Arc<dyn Fn() -> std::result::Result<Option<u16>, String> + Send + Sync>;
 
 /// Kind of the head pending approval surfaced to the host HUD and global-hotkey dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -525,6 +528,7 @@ pub struct SessionRegistry {
     close_web_sharing_handler: Mutex<Option<CloseWebSharingHandler>>,
     power_wifi_toggle_handler: Mutex<Option<PowerPortToggleHandler>>,
     power_web_toggle_handler: Mutex<Option<PowerPortToggleHandler>>,
+    wifi_port_toggle_handler: Mutex<Option<WifiPortToggleHandler>>,
     quick_open_web_qr_handler: Mutex<Option<QuickOpenWebQrHandler>>,
     allow_input: AtomicBool,
     allow_annotations: Arc<AtomicBool>,
@@ -662,6 +666,7 @@ pub struct SessionRegistry {
     tty_prompt_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<String>>>>,
     tty_reader_started: AtomicBool,
     cached_shareable_windows: Mutex<Option<(Instant, Vec<crate::platform::ShareableWindowInfo>)>>,
+    cluster: Arc<crate::cluster::ClusterManager>,
 }
 
 struct LoadedUserConfig {
@@ -1940,6 +1945,9 @@ impl SessionRegistry {
             Arc::new(Mutex::new(HashMap::new()));
         let web_subscribers: Arc<Mutex<Vec<WebSubscriberEntry>>> =
             Arc::new(Mutex::new(Vec::new()));
+        let cluster = Arc::new(crate::cluster::ClusterManager::new(
+            init_baseline.cluster.clone(),
+        ));
         let host_hud = Arc::new(Mutex::new(init_host_hud));
         let host_hud_osd: Arc<Mutex<Option<HostHudOsdState>>> = Arc::new(Mutex::new(None));
         let host_annot_weak_reg: Arc<Mutex<Option<Weak<SessionRegistry>>>> =
@@ -1991,6 +1999,7 @@ impl SessionRegistry {
             close_web_sharing_handler: Mutex::new(None),
             power_wifi_toggle_handler: Mutex::new(None),
             power_web_toggle_handler: Mutex::new(None),
+            wifi_port_toggle_handler: Mutex::new(None),
             quick_open_web_qr_handler: Mutex::new(None),
             allow_input: AtomicBool::new(ctrl.allow_input),
             allow_annotations: Arc::new(AtomicBool::new(extra.allow_annotations)),
@@ -2120,6 +2129,7 @@ impl SessionRegistry {
             tty_prompt_tx: Arc::new(Mutex::new(None)),
             tty_reader_started: AtomicBool::new(false),
             cached_shareable_windows: Mutex::new(None),
+            cluster,
         };
         reg.sync_global_hotkeys_to_backend(&reg.global_hotkeys());
         reg.sync_window_mask_metrics();
@@ -2288,6 +2298,11 @@ impl SessionRegistry {
     /// Whether host capture is currently running in a degraded fallback mode (e.g. Windows `gdigrab`).
     pub fn is_capture_degraded(&self) -> bool {
         self.backend.is_capture_degraded()
+    }
+
+    /// Whether Windows DXGI capture currently detects no active display output.
+    pub fn is_win_no_active_display(&self) -> bool {
+        self.backend.is_win_no_active_display()
     }
 
     /// Current monotonic Web video source epoch (bumped on every mode switch, owner failover,
@@ -2463,6 +2478,10 @@ impl SessionRegistry {
 
     pub fn set_power_wifi_toggle_handler(&self, handler: PowerPortToggleHandler) {
         *self.power_wifi_toggle_handler.lock().unwrap() = Some(handler);
+    }
+
+    pub fn set_wifi_port_toggle_handler(&self, handler: WifiPortToggleHandler) {
+        *self.wifi_port_toggle_handler.lock().unwrap() = Some(handler);
     }
 
     pub fn set_power_web_toggle_handler(&self, handler: PowerPortToggleHandler) {

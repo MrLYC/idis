@@ -2,9 +2,10 @@ use crate::platform::touch_cursor::{
     TouchCursorAnchor, TouchRestorePoint, TOUCH_POSITION_TOLERANCE_PX, TOUCH_RESTORE_DELAY_MS,
 };
 use crate::platform::{
-    bounded_frame_channel, latest_frame_channel, BonjourHandle, CaptureHandle, CaptureParams,
-    CursorState, DisplayBackend, EncodedFrame, FrameReceiver, FrameSender, HostPowerStatus,
-    HostSystemInfo, LinuxCaptureEnvStatus, LinuxFirewallInboundStatus, PowerSourceKind,
+    bounded_frame_channel, format_vcp_input_label, latest_frame_channel, BonjourHandle,
+    CaptureHandle, CaptureParams, CursorState, DisplayBackend, EncodedFrame, FrameReceiver,
+    FrameSender, HostPowerStatus, HostSystemInfo, LinuxCaptureEnvStatus,
+    LinuxFirewallInboundStatus, PhysicalMonitorInfo, PowerSourceKind,
     StandaloneVirtualDisplayHandle, WindowsFirewallInboundStatus,
 };
 use crate::protocol::messages::InputEvent;
@@ -92,6 +93,8 @@ impl MockTouchCursorSim {
 }
 
 /// Cross-platform mock backend for testing on Linux/CI without macOS frameworks.
+type DisplayWakeCb = Arc<dyn Fn() + Send + Sync>;
+
 pub struct MockBackend {
     pub recorded_inputs: Arc<Mutex<Vec<InputEvent>>>,
     pub recorded_sidecar_inputs: Arc<Mutex<Vec<(InputEvent, bool)>>>,
@@ -154,6 +157,11 @@ pub struct MockBackend {
     pub linux_firewall_status: Arc<AtomicU8>,
     pub linux_capture_env: Arc<Mutex<LinuxCaptureEnvStatus>>,
     pub capture_degraded: Arc<AtomicBool>,
+    pub win_no_active_display: Arc<AtomicBool>,
+    pub mock_physical_monitors: Arc<Mutex<Vec<PhysicalMonitorInfo>>>,
+    pub recorded_ddc_switches: Arc<Mutex<Vec<(String, u8)>>>,
+    pub fail_ddc_switch: Arc<AtomicBool>,
+    pub display_wake_cb: Arc<Mutex<Option<DisplayWakeCb>>>,
 }
 
 impl Default for MockBackend {
@@ -232,6 +240,11 @@ impl Default for MockBackend {
             )),
             linux_capture_env: Arc::new(Mutex::new(LinuxCaptureEnvStatus::default())),
             capture_degraded: Arc::new(AtomicBool::new(false)),
+            win_no_active_display: Arc::new(AtomicBool::new(false)),
+            mock_physical_monitors: Arc::new(Mutex::new(Vec::new())),
+            recorded_ddc_switches: Arc::new(Mutex::new(Vec::new())),
+            fail_ddc_switch: Arc::new(AtomicBool::new(false)),
+            display_wake_cb: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -323,6 +336,20 @@ impl MockBackend {
     /// Set simulated capture degraded fallback flag (e.g. Windows `gdigrab` fallback).
     pub fn set_capture_degraded(&self, degraded: bool) {
         self.capture_degraded.store(degraded, Ordering::Release);
+    }
+
+    /// Set simulated Windows headless / no-active-display flag for self-check E2E tests.
+    pub fn set_win_no_active_display(&self, no_display: bool) {
+        self.win_no_active_display
+            .store(no_display, Ordering::Release);
+    }
+
+    /// Fire the registered display-wake callback (simulates macOS `NSWorkspaceScreensDidWakeNotification`).
+    pub fn emit_display_wake(&self) {
+        let cb = self.display_wake_cb.lock().unwrap().clone();
+        if let Some(f) = cb {
+            f();
+        }
     }
 }
 
@@ -997,5 +1024,39 @@ impl DisplayBackend for MockBackend {
 
     fn is_capture_degraded(&self) -> bool {
         self.capture_degraded.load(Ordering::Acquire)
+    }
+
+    fn is_win_no_active_display(&self) -> bool {
+        self.win_no_active_display.load(Ordering::Acquire)
+    }
+
+    fn list_physical_monitors(&self) -> Vec<PhysicalMonitorInfo> {
+        self.mock_physical_monitors.lock().unwrap().clone()
+    }
+
+    fn set_monitor_input(&self, monitor_match: &str, input_code: u8) -> Result<String> {
+        self.recorded_ddc_switches
+            .lock()
+            .unwrap()
+            .push((monitor_match.to_string(), input_code));
+        if self.fail_ddc_switch.load(Ordering::Acquire) {
+            return Err(anyhow!("模拟本机 DDC/CI 切源失败"));
+        }
+        let needle = monitor_match.trim().to_ascii_lowercase();
+        let mut mons = self.mock_physical_monitors.lock().unwrap();
+        if let Some(m) = mons.iter_mut().find(|m| {
+            needle.is_empty()
+                || m.name.to_ascii_lowercase().contains(&needle)
+                || m.id.to_ascii_lowercase().contains(&needle)
+        }) {
+            m.current_input = Some(input_code);
+            m.current_input_label = format_vcp_input_label(input_code);
+            return Ok(m.name.clone());
+        }
+        Ok(format!("mock-monitor ({})", format_vcp_input_label(input_code)))
+    }
+
+    fn register_display_wake_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self.display_wake_cb.lock().unwrap() = Some(cb);
     }
 }

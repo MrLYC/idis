@@ -115,6 +115,40 @@ describe('fmp4Core', () => {
     assert.equal(r.awaitingIdr, true);
     assert.equal(r.needIdr, true);
     assert.deepEqual(r.queue.map((x) => x.kind), [1]);
+
+    // Contiguous IDR while NOT awaiting IDR with a small 1-3 P-frame burst preserves P-frames.
+    r = enqueueMediaSegment([{ kind: 3, payload: p }], 2, idr, false, 16);
+    assert.equal(r.dropped, false);
+    assert.deepEqual(r.queue.map((x) => x.kind), [3, 2]);
+
+    // Large backlog (>=4) still flushes stale media frames on IDR arrival.
+    const burst4 = Array.from({ length: 4 }, () => ({ kind: 3, payload: p }));
+    r = enqueueMediaSegment(burst4, 2, idr, false, 16);
+    assert.deepEqual(r.queue.map((x) => x.kind), [2]);
+  });
+
+  it('computeChasePlan evicts strictly before active GOP IDR start at 15fps', () => {
+    const evict15 = computeChasePlan({
+      start: 0,
+      end: 19.08,
+      currentTime: 18.19,
+      idrStartTimes: [0, 2, 4, 6, 8, 10, 12, 14, 16.98, 18.98],
+    });
+    assert.ok(Array.isArray(evict15.evictRange), 'must evict old history before active GOP');
+    assert.equal(evict15.evictRange[0], 0);
+    assert.ok(
+      evict15.evictRange[1] < 16.98,
+      `eviction must stop strictly before active GOP start 16.98, got ${evict15.evictRange[1]}`,
+    );
+
+    // Single huge GOP under 30s must NOT evict inside the active GOP.
+    const singleGop = computeChasePlan({
+      start: 0,
+      end: 11.1,
+      currentTime: 11.0,
+      idrStartTimes: [0],
+    });
+    assert.equal(singleGop.evictRange, null);
   });
 
   it('planQuotaRecovery preserves failed init segment and never evicts active playback position', () => {

@@ -316,7 +316,27 @@ fn probe_capture_crash_and_config(
             },
         );
     }
-    if rt.capture_degraded && rt.last_capture_error_code.is_none() {
+    if rt.win_no_active_display {
+        let sev = if symptom == DiagnosticSymptom::BlackScreen {
+            Severity::Error
+        } else {
+            Severity::Warn
+        };
+        push_evidence(
+            evidence_map,
+            "capture_ffmpeg",
+            DiagnosticEvidence {
+                kind: "live_state",
+                severity: sev,
+                event_id: None,
+                summary: "Windows 未检测到活跃显示器输出（主机可能处于无头或显示器休眠状态）".into(),
+                detail: "DXGI 枚举输出失败（Failed to enumerate DXGI output），回退到 GDI 抓屏可能只能输出纯黑画面。".into(),
+                remediation: "请唤醒/接通显示器、插入 HDMI/DP 虚拟欺骗器，或安装 Windows 虚拟显示器驱动后重检。".into(),
+                source_hint: "src/platform/windows.rs".into(),
+                count: 1,
+            },
+        );
+    } else if rt.capture_degraded && rt.last_capture_error_code.is_none() {
         push_evidence(
             evidence_map,
             "capture_ffmpeg",
@@ -391,32 +411,80 @@ fn probe_capture_crash_and_config(
             },
         );
     }
-    if rt.low_power {
-        let sev = if matches!(
-            symptom,
-            DiagnosticSymptom::CannotConnect
-                | DiagnosticSymptom::BlackScreen
-                | DiagnosticSymptom::LagStutter
-        ) {
-            Severity::Warn
-        } else {
-            Severity::Info
-        };
-        push_evidence(
-            evidence_map,
-            "config_lifecycle",
-            DiagnosticEvidence {
-                kind: "live_state",
-                severity: sev,
-                event_id: None,
-                summary: "极简省电模式当前已开启".into(),
-                detail: "省电模式会暂停所有对外网页观看、关闭 P2P 并限制 iPad 为 15fps / 4Mbps。".into(),
-                remediation: "如需恢复网页观看或高帧率画质，点击顶部状态条「省电模式」关闭。".into(),
-                source_hint: "src/session/config_store.rs".into(),
-                count: 1,
-            },
-        );
+    probe_low_power_state(symptom, rt, evidence_map);
+}
+
+fn effective_low_power_policy(rt: &RuntimeDiagnosticInput) -> crate::user_config::LowPowerConfig {
+    rt.low_power_policy.clone().unwrap_or_default()
+}
+
+fn low_power_symptom_severity(
+    symptom: DiagnosticSymptom,
+    lp: &crate::user_config::LowPowerConfig,
+) -> Severity {
+    let warns = match symptom {
+        DiagnosticSymptom::CannotConnect => lp.pause_web_sharing || lp.trusted_devices_only,
+        DiagnosticSymptom::BlackScreen => lp.pause_web_sharing,
+        DiagnosticSymptom::LagStutter => lp.override_video || lp.disable_p2p,
+        _ => false,
+    };
+    if warns {
+        Severity::Warn
+    } else {
+        Severity::Info
     }
+}
+
+fn build_low_power_detail(lp: &crate::user_config::LowPowerConfig) -> String {
+    let mut parts = Vec::new();
+    if lp.pause_web_sharing {
+        parts.push("暂停对外网页观看".to_string());
+    }
+    if lp.disable_p2p {
+        parts.push("关闭 P2P".to_string());
+    }
+    if lp.override_video {
+        parts.push(format!("限制 iPad 为 {}fps / {}Mbps", lp.fps, lp.bitrate_mbps));
+    }
+    if lp.trusted_devices_only {
+        parts.push("仅允许已信任设备自动接入".to_string());
+    }
+    if lp.allow_display_sleep {
+        parts.push("允许显示器休眠".to_string());
+    }
+    if lp.hardware_power_efficiency {
+        parts.push("硬件节能编码".to_string());
+    }
+    if parts.is_empty() {
+        "已启用节能轮询与低功耗策略。".to_string()
+    } else {
+        format!("当前生效策略：{}。", parts.join("、"))
+    }
+}
+
+fn probe_low_power_state(
+    symptom: DiagnosticSymptom,
+    rt: &RuntimeDiagnosticInput,
+    evidence_map: &mut EvidenceMap,
+) {
+    if !rt.low_power {
+        return;
+    }
+    let lp = effective_low_power_policy(rt);
+    push_evidence(
+        evidence_map,
+        "config_lifecycle",
+        DiagnosticEvidence {
+            kind: "live_state",
+            severity: low_power_symptom_severity(symptom, &lp),
+            event_id: None,
+            summary: "极简省电模式当前已开启".into(),
+            detail: build_low_power_detail(&lp),
+            remediation: "如需恢复完整功能或高帧率画质，点击顶部状态条「省电模式」关闭，或在「全局配置 → 省电策略」中调整。".into(),
+            source_hint: "src/session/config_store.rs".into(),
+            count: 1,
+        },
+    );
 }
 
 fn probe_auth_and_wifi_lan(
@@ -735,8 +803,7 @@ fn probe_usb_transport(
         && (rt.usb_usbmuxd_reconnects > 0
             || (rt.uptime_secs >= 5 && symptom == DiagnosticSymptom::CannotConnect))
     {
-        let never_seen_usb_on_non_macos = is_uninstalled_usbmuxd_on_non_macos(symptom, rt)
-            && rt.usb_usbmuxd_reconnects < USB_RECONNECT_WARN_THRESHOLD;
+        let never_seen_usb_on_non_macos = is_uninstalled_usbmuxd_on_non_macos(symptom, rt);
         let (severity, summary, remediation) = if never_seen_usb_on_non_macos {
             (
                 Severity::Info,
@@ -749,7 +816,7 @@ fn probe_usb_transport(
                 "USB 有线监听服务（usbmuxd）当前离线".to_string(),
                 if rt.usb_usbmuxd_reconnects >= USB_RECONNECT_WARN_THRESHOLD {
                     format!(
-                        "已连续重连失败 {} 次仍未连上 usbmuxd。Windows 请确认 Apple Mobile Device Service 正在运行且监听 127.0.0.1:27015；不需要有线连接可添加 --no-usb。{}",
+                        "已连续重连失败 {} 次仍未连上 usbmuxd。{} 如不需要有线连接可在启动参数添加 --no-usb。",
                         rt.usb_usbmuxd_reconnects,
                         usb_usbmuxd_os_hint(rt.os.as_str())
                     )
@@ -849,7 +916,7 @@ fn probe_web_stream(
     rt: &RuntimeDiagnosticInput,
     evidence_map: &mut EvidenceMap,
 ) {
-    if rt.low_power {
+    if rt.low_power && effective_low_power_policy(rt).pause_web_sharing {
         return;
     }
     if rt.view_token_enabled && rt.max_web_viewers > 0 && !rt.viewer_listener_active {

@@ -164,6 +164,7 @@ impl SessionRegistry {
         // Wake `web-port-idle-watchdog` immediately so ports whose wall-clock idle limit elapsed
         // while the host was asleep are closed promptly upon wake instead of waiting on a stale sleep.
         self.notify_lifecycle_wakeup();
+        self.trigger_auto_claim_on_wake();
     }
 
     pub fn lock_action_ipad(&self) -> LockAction {
@@ -577,6 +578,8 @@ impl SessionRegistry {
         }
         if locked {
             self.notify_auto_screenshot_wake();
+        } else {
+            self.on_host_unlocked_cluster_hook();
         }
     }
 

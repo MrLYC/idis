@@ -155,6 +155,8 @@ pub(super) fn build_diagnostic_report(
             max_in_flight: s.max_in_flight,
             auto_max_in_flight: s.auto_max_in_flight,
             abr_tier: s.abr.as_ref().map(|a| a.tier as u32).unwrap_or(0),
+            target_fps: s.abr.as_ref().map(|a| a.target_fps).unwrap_or(0),
+            unfocused_fps_halved: s.abr.as_ref().is_some_and(|a| a.unfocused_fps_halved),
             rtt_ms: s.abr.as_ref().and_then(|a| a.rtt_ms),
         })
         .collect();
@@ -196,6 +198,7 @@ pub(super) fn build_diagnostic_report(
         config_corrupt: state.registry.is_config_corrupt(),
         config_parse_error: state.registry.config_parse_error(),
         low_power: state.registry.is_low_power(),
+        low_power_policy: Some(state.registry.low_power_policy()),
         allow_input: state.registry.is_input_allowed(),
         host_screen_locked: state.registry.is_host_screen_locked(),
         host_lock_enforced: state.registry.is_host_lock_enforced(),
@@ -211,6 +214,7 @@ pub(super) fn build_diagnostic_report(
         linux_firewall_status: state.registry.linux_firewall_inbound_status(),
         linux_capture_env: state.registry.linux_capture_env_status(),
         capture_degraded: state.registry.is_capture_degraded(),
+        win_no_active_display: state.registry.is_win_no_active_display(),
         dynamic_port_min: state.registry.dynamic_port_range().0,
         dynamic_port_max: state.registry.dynamic_port_range().1,
         usb_enabled,

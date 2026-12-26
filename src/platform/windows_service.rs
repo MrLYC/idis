@@ -343,7 +343,9 @@ fn run_win_keep_awake_thread(state: Arc<(Mutex<crate::platform::KeepAwakeRegistr
             continue;
         }
         if mode == crate::platform::WinKeepAwakeMode::Off {
-            let _ = cvar.wait(guard);
+            if cvar.wait(guard).is_err() {
+                break;
+            }
         } else {
             let (guard, timeout_res) = match cvar.wait_timeout(guard, Duration::from_secs(30)) {
                 Ok(v) => v,
